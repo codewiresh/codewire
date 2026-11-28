@@ -475,7 +475,6 @@
       "inputs": [
         "crates/codewire-workspace-image/src/pin.rs",
         "deployments/k8s/orchestration/pod-runtime-image.digest",
-        "deployments/k8s/orchestration/workspace-systemd-image.digest",
         "images/workspace-disk/**",
         "scripts/ci/images/workspace-disk.sh",
         "scripts/ci/images/workspace-disk-inputs.py",
@@ -500,11 +499,6 @@
     "confidential_probe_image": {
       "kind": "file-set",
       "inputs": ["images/confidential-probe/**"]
-    },
-    "workspace_systemd_image": {
-      "kind": "composite",
-      "dependencies": ["workspace_image"],
-      "inputs": ["images/workspace-systemd/**"]
     },
     "confidential_workspace_acceptance_contract": {
       "kind": "file-set",

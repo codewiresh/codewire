@@ -130,14 +130,10 @@ probe_job="$(sed -n '/^  publish-confidential-probe:/,/^  scan-support-images:/p
 scan_job="$(sed -n '/^  scan-support-images:/,/^  propose-workspace-image-pin:/p' "$WORKFLOW")"
 pin_job="$(sed -n '/^  propose-workspace-image-pin:/,/^  # The cw-egress pin/p' "$WORKFLOW")"
 egress_pin_job="$(sed -n '/^  propose-egress-image-pin:/,/^  alias-support-pair:/p' "$WORKFLOW")"
-alias_job="$(sed -n '/^  alias-support-pair:/,/^  # The systemd workspace/p' "$WORKFLOW")"
-systemd_job="$(sed -n '/^  publish-workspace-systemd:/,$p' "$WORKFLOW")"
-# The systemd workspace (#5638) builds only for main's own commit, after the
-# pair is published or aliased, on the trusted builder, from this commit's
-# workspace index by digest. Its Harbor publish never moves latest and never
-# tolerates failure. One separate step mirrors it to GHCR by digest without
-# gating delivery, because the disk builder pulls it anonymously (#5602).
-# shellcheck disable=SC2016
+alias_job="$(sed -n '/^  alias-support-pair:/,$p' "$WORKFLOW")"
+if grep -Fq 'publish-workspace-systemd' "$WORKFLOW" || grep -Fq 'workspace-systemd' "$WORKFLOW"; then
+  fail 'retired separate workspace-systemd job must stay removed from support-images.yaml'
+fi
 # Step outputs reach a publisher's script only through env:, never as text
 # interpolated into it. Prints each line that breaks that.
 # A step output may reach an if, a step's environment, or the job's own
@@ -147,84 +143,6 @@ step_output_in_script() {
     grep -Ev '^ +(- )?if: |^          [A-Z][A-Z0-9_]*: \$\{\{ steps\.[a-z_]+\.outputs\.[a-z_]+ \}\}$' |
     grep -Ev "^      [a-z_]+: \\\$\\{\\{ steps\\.[a-z_]+\\.(outputs\\.[a-z_]+|outcome == 'success') \\}\\}\$" || true
 }
-systemd_job_violation() {
-  local job="$1"
-  [[ -n "$job" ]] || { echo 'no job publishes the systemd workspace image'; return; }
-  grep -Fqx "    needs: [support-selection, publish-support-images, alias-support-pair]" <<<"$job" ||
-    { echo 'the systemd workspace does not wait for the published or aliased pair'; return; }
-  local condition
-  for condition in "needs.support-selection.outputs.build_workspace_systemd_image == 'true'" \
-      "needs.support-selection.outputs.superseded == 'false'" \
-      "needs.support-selection.outputs.source_sha == github.sha" \
-      "(needs.publish-support-images.result == 'success' || needs.alias-support-pair.result == 'success')"; do
-    grep -E '^    if: ' <<<"$job" | grep -Fq "$condition" ||
-      { echo "the systemd workspace runs without: $condition"; return; }
-  done
-  grep -Fqx "      CODEWIRE_TRUSTED_BUILDKIT: '1'" <<<"$job" ||
-    { echo 'the systemd workspace does not build on the trusted BuildKit builder'; return; }
-  grep -Fqx '      OPENBAO_ROLE: codewire-source-support-publisher' <<<"$job" ||
-    { echo 'the systemd workspace does not use the support publisher identity'; return; }
-  grep -Fqx '        run: scripts/ci/images/build-push-image.sh workspace-systemd images/workspace-systemd/Dockerfile images/workspace-systemd' <<<"$job" ||
-    { echo 'the systemd workspace is not built by the canonical helper'; return; }
-  grep -Fqx '          CODEWIRE_BASE_IMAGE_REF: ${{ steps.base.outputs.ref }}' <<<"$job" ||
-    { echo 'the systemd workspace does not build on the chosen workspace index'; return; }
-  grep -Fqx '          CANDIDATE_SOURCE_SHA: ${{ steps.systemd.outputs.source_sha }}' <<<"$job" &&
-    [[ "$(grep -Fxc '          [[ "$CANDIDATE_SOURCE_SHA" == "$GITHUB_SHA" ]]' <<<"$job")" -eq 1 ]] ||
-    { echo 'the systemd workspace publisher does not verify its exact build source'; return; }
-  grep -Fqx '          CANDIDATE_REF: ${{ steps.systemd.outputs.candidate_ref }}' <<<"$job" &&
-    grep -Fqx '            "$CANDIDATE_REF" \' <<<"$job" ||
-    { echo 'the systemd workspace publisher omits the immutable candidate'; return; }
-  [[ -z "$(step_output_in_script "$job")" ]] ||
-    { echo 'the systemd workspace interpolates a step output into a script'; return; }
-  grep -Fq '"$CODEWIRE_IMAGE_REGISTRY/codewire/workspace-systemd"' <<<"$job" ||
-    { echo 'the systemd workspace publisher omits its Harbor repository'; return; }
-  local mirror_name='      - name: Mirror the systemd workspace image to GHCR without gating delivery'
-  [[ "$(grep -Fxc "$mirror_name" <<<"$job")" -eq 1 ]] ||
-    { echo 'the systemd workspace has no single GHCR mirror step'; return; }
-  local mirror rest
-  # The mirror step runs from its name to the next step; the rest is the job
-  # without it.
-  mirror="$(awk -v name="$mirror_name" '$0 == name { inside = 1; print; next }
-    inside && /^      - / { inside = 0 } inside { print }' <<<"$job")"
-  rest="$(awk -v name="$mirror_name" '$0 == name { inside = 1; next }
-    inside && /^      - / { inside = 0 } !inside { print }' <<<"$job")"
-  grep -Fqx '        continue-on-error: true' <<<"$mirror" &&
-    grep -Fqx '          OPENBAO_GHCR_ROLE: codewire-source-support-publisher' <<<"$mirror" &&
-    grep -Fqx '          OPENBAO_GHCR_AUDIENCE: openbao-codewire-source-support-publisher' <<<"$mirror" &&
-    grep -Fqx '          CANDIDATE_REF: ${{ steps.systemd.outputs.candidate_ref }}' <<<"$mirror" &&
-    grep -Fqx '            ghcr.io/codewiresh/workspace-systemd \' <<<"$mirror" &&
-    grep -Fqx '            "$GITHUB_SHA"' <<<"$mirror" ||
-    { echo 'the systemd GHCR mirror is not the digest copy of this build'; return; }
-  if grep -Eq 'secrets\.|github\.token|--support-pair|latest' <<<"$mirror"; then
-    echo 'the systemd GHCR mirror moves latest or holds another capability'
-    return
-  fi
-  if grep -Eq 'GHCR|ghcr\.io|secrets\.|github\.token|--support-pair|latest|continue-on-error' <<<"$rest"; then
-    echo 'the systemd workspace reaches GHCR outside its mirror, moves latest, tolerates failure or holds another capability'
-    return
-  fi
-}
-[[ -z "$(systemd_job_violation "$systemd_job")" ]] || fail "$(systemd_job_violation "$systemd_job")"
-systemd_mutations=(
-  'no build selection::s/build_workspace_systemd_image == .true. \&\& //'
-  'any commit::s/needs.support-selection.outputs.source_sha == github.sha \&\& //'
-  'pulled BuildKit::s/CODEWIRE_TRUSTED_BUILDKIT: .1./CODEWIRE_TRUSTED_BUILDKIT: '"'"'0'"'"'/'
-  'no exact source check::/== "$GITHUB_SHA" \]\]/d'
-  'an interpolated candidate::s/"$CANDIDATE_REF"/"${{ steps.systemd.outputs.candidate_ref }}"/'
-  'a GHCR copy::s#codewire/workspace-systemd"#codewire/workspace-systemd" ghcr.io/codewiresh/workspace-systemd#'
-  'tolerated failure::s/^      - name: Publish the systemd workspace image to Harbor without rebuilding$/&\n        continue-on-error: true/'
-  'no GHCR mirror::/^      - name: Mirror the systemd workspace image to GHCR without gating delivery$/d'
-  'a mirror that moves latest::s#^            ghcr.io/codewiresh/workspace-systemd \\$#            ghcr.io/codewiresh/workspace-systemd --latest \\#'
-  'a gating mirror::/^        continue-on-error: true$/d'
-  'a mirror without its GHCR identity::/^          OPENBAO_GHCR_ROLE: /d'
-  'the GHCR identity on the whole job::s/^      OPENBAO_AUDIENCE: openbao-codewire-source-support-publisher$/&\n      OPENBAO_GHCR_ROLE: codewire-source-support-publisher/'
-)
-for mutation in "${systemd_mutations[@]}"; do
-  label="${mutation%%::*}"
-  mutated="$(sed -e "${mutation#*::}" <<<"$systemd_job")"
-  [[ "$mutated" != "$systemd_job" ]] || fail "systemd job mutation did not apply: $label"
-  [[ -n "$(systemd_job_violation "$mutated")" ]] || fail "systemd job mutation was accepted: $label"
-done
 
 # The probe builds on the trusted BuildKit builder, never on a BuildKit image
 # this job pulls itself, except under the owner's exact-commit recovery.

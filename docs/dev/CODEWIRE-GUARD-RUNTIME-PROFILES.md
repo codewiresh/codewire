@@ -527,13 +527,10 @@ image it pins.
   the runtime signing key, so no other identity gains it. They run only on
   main's own events, never a pull request's or another branch's. Like
   pod-runtime, the disk is keyed by a planner fingerprint, of the pinned
-  workspace images (`crates/codewire-workspace-image/src/pin.rs` and
-  `deployments/k8s/orchestration/workspace-systemd-image.digest`, resolved by
+  workspace image (`crates/codewire-workspace-image/src/pin.rs`, resolved by
   `scripts/ci/images/workspace-disk-source.py`) and the disk's build inputs.
-  When `workspace-systemd-image.digest` holds a `sha256:` digest, the disk is
-  built from `ghcr.io/codewiresh/workspace-systemd@<digest>` and its `line`
-  names `codewire/workspace-systemd@<digest>`; when `unpinned`, it builds from
-  the canonical `workspace` pin. The jobs are skipped when a signed disk
+  The disk is built from `ghcr.io/codewiresh/workspace@<digest>` and its `line`
+  names `codewire/workspace@<digest>`. The jobs are skipped when a signed disk
   already carries that fingerprint's `fp-` tag.
 - **Inputs, prepared on the trusted light runner.** A job there compiles
   `codewire-local-vmm-smoke` and takes the runtime from the signed pod-runtime
@@ -549,7 +546,7 @@ image it pins.
   It pulls the workspace image anonymously from its public GHCR mirror, and
   refuses one whose digest is not the pinned digest. The `workspace-disk.sh
   line` value names the platform registry's reference at that digest
-  (`codewire/workspace` or `codewire/workspace-systemd`), as the hosted
+  (`codewire/workspace`), as the hosted
   policy requires; `line` checks only the digest. Its scratch is a
   dedicated volume on the node, because the build peaks at about 13 GB plus
   the pulled image, and the scratch parent's path is at most 28 bytes. The
