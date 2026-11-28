@@ -17,6 +17,7 @@ use crate::workspace_binding::PgBindingStore;
 pub mod admission;
 pub mod assignment;
 pub mod confidential_hold;
+mod enforcement_audit;
 pub mod front_door_hosts;
 pub mod gateway_check;
 pub mod interception_ca;

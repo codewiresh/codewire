@@ -9,7 +9,7 @@ use codewire_proto::codewire::v1::{
     GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse, Snapshot,
     SnapshotService, SnapshotState,
 };
-use codewire_server_core::connect::{auth_user, rpc_app_error};
+use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 
 use crate::api::ApiState;
@@ -43,6 +43,18 @@ impl SnapshotService for SnapshotConnectService {
         )
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let taken = crate::audit::What::Lifecycle(crate::audit::Lifecycle::SnapshotTaken {
+            snapshot: row.name.clone(),
+        });
+        super::audit::record_action(
+            &self.state.pool,
+            auth_context(&ctx).ok(),
+            &user,
+            request.org_id,
+            request.environment_id,
+            taken,
+        )
+        .await;
         connectrpc::Response::ok(CreateSnapshotResponse {
             snapshot: Some(proto_snapshot(row)).into(),
             ..Default::default()

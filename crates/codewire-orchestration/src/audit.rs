@@ -4,12 +4,14 @@
 //! [`open_session`], and the leader's `audit-log` loop keeps the partitions,
 //! moves what is finished and expires what is old.
 
+mod actor;
 pub mod allowed_since;
 mod bound;
 mod event;
 pub mod read;
 mod store;
 
+pub use actor::actor;
 pub use event::{
     Actor, Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal,
     RefusalOverflow, RefusalSource, Role, Size, Surface, What,
@@ -31,6 +33,35 @@ use std::time::Duration;
 use crate::lease_owner::INCARNATION_GRACE;
 use crate::worker::WorkerContext;
 use crate::worker::loops::Leadership;
+
+/// Records what the platform did to environment `environment_id`, under its
+/// organization: an action of the platform's own, such as an idle stop. A
+/// write that fails is logged; the action stands.
+pub async fn record_platform(pool: &sqlx::PgPool, environment_id: &str, what: What) {
+    let result = async {
+        let mut connection = pool.acquire().await?;
+        let org_id: Option<String> =
+            sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+                .bind(environment_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+        let Some(org_id) = org_id else {
+            return Ok::<_, AuditError>(());
+        };
+        let event = Event::once(
+            org_id,
+            environment_id,
+            Actor::Platform,
+            chrono::Utc::now(),
+            what,
+        );
+        record(&mut connection, &event).await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, environment_id, "audit log: recording a platform action failed");
+    }
+}
 
 /// How long events are kept.
 pub const RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);

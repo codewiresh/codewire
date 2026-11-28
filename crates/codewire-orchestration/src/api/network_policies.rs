@@ -922,6 +922,29 @@ pub async fn select_for_environment(
     environment_id: &str,
     reference: &str,
 ) -> AppResult<EnvironmentPolicyView> {
+    Ok(
+        reselect_for_environment(pool, user, org_id, environment_id, reference)
+            .await?
+            .now,
+    )
+}
+
+/// A selection's policy before and after it.
+pub struct Reselection {
+    pub before: EnvironmentPolicyView,
+    pub now: EnvironmentPolicyView,
+}
+
+/// [`select_for_environment`], with the policy the environment had, read
+/// under the same row lock after the caller is authorized, so the audit
+/// log's `from` is the one this selection replaced.
+pub async fn reselect_for_environment(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+    reference: &str,
+) -> AppResult<Reselection> {
     member_role(pool, user, org_id).await?;
     let mut tx = pool.begin().await?;
     let backend: Option<String> = sqlx::query_scalar(
@@ -947,10 +970,11 @@ pub async fn select_for_environment(
         Some("host") => return Err(super::host_placement::network_policy_unsupported()),
         Some(_) => {}
     }
+    let before = environment_policy_in(&mut tx, environment_id).await?;
     select_in(&mut tx, org_id, environment_id, reference).await?;
-    let view = environment_policy_in(&mut tx, environment_id).await?;
+    let now = environment_policy_in(&mut tx, environment_id).await?;
     tx.commit().await?;
-    Ok(view)
+    Ok(Reselection { before, now })
 }
 
 #[cfg(test)]

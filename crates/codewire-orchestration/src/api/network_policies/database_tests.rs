@@ -407,10 +407,13 @@ async fn db_an_environment_selects_a_policy_and_follows_its_current_revision() -
             (locked.reference.as_str(), locked.revision, locked.digest.as_str())
                 == ("locked", 0, BuiltinPolicy::Locked.digest_hex())
         );
-        let unselected =
-            select_for_environment(&db.pool, &alice, "np-env", "np-env-app", "hosted-default")
-                .await
-                .unwrap();
+        let Reselection {
+            before,
+            now: unselected,
+        } = reselect_for_environment(&db.pool, &alice, "np-env", "np-env-app", "hosted-default")
+            .await
+            .unwrap();
+        anyhow::ensure!(before.name == "locked", "replaced {}", before.name);
         anyhow::ensure!(unselected.reference.is_empty() && unselected.name == "open");
         let rows: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM platform_environment_network_policies WHERE environment_id = 'np-env-app'",

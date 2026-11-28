@@ -1164,6 +1164,12 @@ database_lane_orchestration_access() {
       'egress::reports::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "audit log hears what hosted egress enforces" egress-enforcement-audit \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'egress::enforcement_audit::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization membership credential matrix" organization-membership-credentials \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

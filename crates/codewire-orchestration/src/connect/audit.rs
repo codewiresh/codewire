@@ -445,5 +445,91 @@ fn proto_credentials(credentials: Credentials) -> AuditCredentials {
     }
 }
 
+/// Records what a request did to an environment, as its caller: after the
+/// action succeeded, never failing it. A write that fails is logged; the
+/// action stands.
+pub(crate) async fn record_action(
+    pool: &PgPool,
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+    user: &codewire_server_core::auth::AuthUser,
+    org_id: &str,
+    environment_id: &str,
+    what: What,
+) {
+    let actor = crate::audit::actor(pool, user, credential, org_id).await;
+    let event = crate::audit::Event::once(org_id, environment_id, actor, Utc::now(), what);
+    let written = async {
+        let mut connection = pool.acquire().await?;
+        crate::audit::record(&mut connection, &event).await
+    }
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(%error, environment_id, "audit log: recording an action failed");
+    }
+}
+
+/// `Created`, with the preset's name when it had one.
+pub(crate) async fn created(pool: &PgPool, preset_id: Option<&str>) -> What {
+    let preset = match preset_id {
+        Some(id) => sqlx::query_scalar("SELECT name FROM environment_presets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    What::Lifecycle(Lifecycle::Created {
+        preset,
+        from_snapshot: None,
+    })
+}
+
+/// A size as the audit log words it.
+pub(crate) fn size(cpu_millicores: i32, memory_mb: i32) -> Size {
+    Size {
+        vcpu: u32::try_from(cpu_millicores / 1000).unwrap_or(0),
+        memory_mib: u64::try_from(memory_mb).unwrap_or(0),
+    }
+}
+
+/// `Edited` for every environment that selects the policy `policy_id`,
+/// from the revision before `revision` to it, with the rules it added and
+/// removed.
+pub(crate) async fn record_policy_edited(
+    pool: &PgPool,
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+    user: &codewire_server_core::auth::AuthUser,
+    org_id: &str,
+    edited: (&str, &str, u32),
+    added: Vec<String>,
+    removed: Vec<String>,
+) {
+    let (policy_id, name, revision) = edited;
+    let selecting: Vec<String> = match sqlx::query_scalar(
+        "SELECT environment_id FROM platform_environment_network_policies WHERE policy_id = $1",
+    )
+    .bind(policy_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(selecting) => selecting,
+        Err(error) => {
+            tracing::warn!(%error, policy_id, "audit log: finding a policy's environments failed");
+            return;
+        }
+    };
+    for environment_id in selecting {
+        let edited = What::Policy(Policy::Edited {
+            policy: name.to_owned(),
+            from_revision: revision.saturating_sub(1),
+            to_revision: revision,
+            added: added.clone(),
+            removed: removed.clone(),
+        });
+        record_action(pool, credential, user, org_id, &environment_id, edited).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;

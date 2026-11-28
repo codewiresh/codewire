@@ -208,12 +208,19 @@ pub async fn record_enforcement(
                     .filter(|revision| *revision <= MAX_POLICY_REVISION)
                     .ok_or(ReportError::InvalidRecord)?,
             ),
-            Some(digest.to_vec()),
+            Some(digest.as_slice()),
             "",
         ),
         Enforcement::FailedClosed { detail } => ("failed_closed", None, None, detail.code()),
         Enforcement::Disconnected => ("disconnected", None, None, ""),
     };
+    let mut tx = pool.begin().await?;
+    let previous: Option<super::enforcement_audit::PreviousState> = sqlx::query_as(
+        "SELECT state, revision, digest, detail FROM sandbox_egress_enforcement WHERE pod_uid = $1 FOR UPDATE",
+    )
+    .bind(pod_uid)
+    .fetch_optional(&mut *tx)
+    .await?;
     // A row the sweep removed while its Pod stayed bound takes its
     // environment back from the live binding, orchestration's own record,
     // never from the report.
@@ -235,8 +242,16 @@ pub async fn record_enforcement(
     .bind(revision)
     .bind(digest)
     .bind(detail)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    let now = super::enforcement_audit::Reported {
+        state,
+        revision,
+        digest,
+        detail,
+    };
+    super::enforcement_audit::record_change(&mut tx, pod_uid, previous, &now).await;
+    tx.commit().await?;
     Ok(())
 }
 

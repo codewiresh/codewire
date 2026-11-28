@@ -427,3 +427,107 @@ database_case!(
         );
     }
 );
+
+database_case!(
+    db_an_action_names_a_person_or_a_key_as_they_were,
+    database,
+    pool,
+    {
+        use codewire_server_core::auth::CredentialContext;
+        sqlx::query(
+            "INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix) \
+         VALUES ('key-1', $1, $2, 'ci-runner', 'hash', 'cw_test')",
+        )
+        .bind(MEMBER)
+        .bind(ORG)
+        .execute(pool)
+        .await?;
+        let member = crate::audit::actor(pool, &user(MEMBER), None, ORG).await;
+        ensure!(
+            member
+                == Actor::User {
+                    id: MEMBER.into(),
+                    email: format!("{MEMBER}@example.test"),
+                    role: Role::Member,
+                },
+            "{member:?}"
+        );
+        let owner = crate::audit::actor(pool, &user(OWNER), None, ORG).await;
+        ensure!(
+            matches!(
+                owner,
+                Actor::User {
+                    role: Role::Owner,
+                    ..
+                }
+            ),
+            "{owner:?}"
+        );
+        let key = CredentialContext::ApiKey {
+            key_id: "key-1".into(),
+            scopes: Vec::new(),
+        };
+        let keyed = crate::audit::actor(pool, &user(MEMBER), Some(&key), ORG).await;
+        ensure!(
+            keyed
+                == Actor::ApiKey {
+                    id: "key-1".into(),
+                    name: "ci-runner".into(),
+                },
+            "{keyed:?}"
+        );
+        let staff = AuthUser {
+            is_admin: true,
+            ..user(OUTSIDER)
+        };
+        let staff = crate::audit::actor(pool, &staff, None, ORG).await;
+        ensure!(
+            matches!(
+                staff,
+                Actor::User {
+                    role: Role::Staff,
+                    ..
+                }
+            ),
+            "{staff:?}"
+        );
+    }
+);
+
+database_case!(
+    db_a_policy_edit_is_an_event_of_each_sandbox_that_selects_it,
+    database,
+    pool,
+    {
+        use crate::api::network_policies::{RuleInput, create_policy, select_for_environment};
+        let owner = user(OWNER);
+        let docs = [RuleInput {
+            target: "docs.rs",
+            ports: &[443],
+        }];
+        let policy = create_policy(pool, &owner, ORG, "walk-docs", None, &docs).await?;
+        select_for_environment(pool, &owner, ORG, ENV, "walk-docs").await?;
+        crate::connect::audit::record_policy_edited(
+            pool,
+            None,
+            &owner,
+            ORG,
+            (&policy.id, "walk-docs", 2),
+            vec!["crates.io:443".into()],
+            Vec::new(),
+        )
+        .await;
+        let detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM sandbox_audit_events WHERE environment_id = $1 AND action = 'edited'",
+    )
+    .bind(ENV)
+    .fetch_one(pool)
+    .await?;
+        ensure!(
+            detail
+                == serde_json::json!({"policy": "walk-docs", "from_revision": 1, "to_revision": 2,
+                                  "added": ["crates.io:443"], "removed": []}),
+            "{detail}"
+        );
+    }
+);

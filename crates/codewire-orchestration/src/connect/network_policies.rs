@@ -15,15 +15,15 @@ use codewire_proto::codewire::v1::{
     UpdateEnvironmentNetworkPolicyResponse, UpdateNetworkPolicyRequest,
     UpdateNetworkPolicyResponse,
 };
-use codewire_server_core::connect::{auth_user, rpc_app_error};
+use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
 use crate::api::network_policies::{
-    EnvironmentPolicyView, NetworkPolicyFlags, PolicyUsage, PolicyView, RuleInput, Selector,
-    UsageSelection, create_policy, delete_policy, get_policy, list_policies, policy_usage,
-    select_for_environment, update_policy,
+    EnvironmentPolicyView, NetworkPolicyFlags, PolicyUsage, PolicyView, Reselection, RuleInput,
+    Selector, UsageSelection, create_policy, delete_policy, get_policy, list_policies,
+    policy_usage, reselect_for_environment, update_policy,
 };
 
 /// `flags.hosted_egress` is the deployment's hosted egress switch, which
@@ -135,6 +135,27 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
         }
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let added = request
+            .allow
+            .iter()
+            .flat_map(|rule| match rule.ports.as_slice() {
+                [] => vec![rule.target.clone()],
+                ports => ports
+                    .iter()
+                    .map(|port| format!("{}:{port}", rule.target))
+                    .collect(),
+            })
+            .collect();
+        super::audit::record_policy_edited(
+            &self.pool,
+            auth_context(&ctx).ok(),
+            &user,
+            &request.org_id,
+            (&result.id, &result.name, result.revision),
+            added,
+            request.remove.clone(),
+        )
+        .await;
         connectrpc::Response::ok(UpdateNetworkPolicyResponse {
             policy: Some(proto_policy(result)).into(),
             ..Default::default()
@@ -169,9 +190,12 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
     ) -> ServiceResult<UpdateEnvironmentNetworkPolicyResponse> {
         let user = auth_user(&ctx)?.clone();
         let request = request.to_owned_message();
-        let result = async {
+        let Reselection {
+            before,
+            now: result,
+        } = async {
             self.flags.require()?;
-            select_for_environment(
+            reselect_for_environment(
                 &self.pool,
                 &user,
                 &request.org_id,
@@ -182,6 +206,21 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
         }
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        if before.name != result.name {
+            let selected = crate::audit::What::Policy(crate::audit::Policy::Selected {
+                from: before.name,
+                to: result.name.clone(),
+            });
+            super::audit::record_action(
+                &self.pool,
+                auth_context(&ctx).ok(),
+                &user,
+                &request.org_id,
+                &request.environment_id,
+                selected,
+            )
+            .await;
+        }
         connectrpc::Response::ok(UpdateEnvironmentNetworkPolicyResponse {
             network_policy: Some(proto_environment_policy(result, self.flags.hosted_egress)).into(),
             ..Default::default()

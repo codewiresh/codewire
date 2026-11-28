@@ -274,6 +274,16 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
                             idle_stop_seconds = candidate.idle_stop_seconds,
                             "reconciler: stopping an idle sandbox"
                         );
+                        let stopped = crate::audit::Lifecycle::Stopped {
+                            reason: Some(crate::audit::PlatformReason::Idle),
+                            idle_stop_seconds: u32::try_from(candidate.idle_stop_seconds).ok(),
+                        };
+                        crate::audit::record_platform(
+                            &ctx.pool,
+                            &candidate.id,
+                            crate::audit::What::Lifecycle(stopped),
+                        )
+                        .await;
                         if let Err(error) = super::loops::enqueue_environment_reconcile(
                             ctx,
                             &candidate.id,
