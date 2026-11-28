@@ -91,13 +91,29 @@ pub(crate) fn environment_command(location: VmLocation, command: &str, name: &st
     Address::from(location).command(command, name)
 }
 
+/// That no environment in `location` is named `target_ref`, and the command
+/// that lists them (docs/dev/CLI-PARITY.md, A1).
+fn no_environment(location: VmLocation, target_ref: &str) -> anyhow::Error {
+    let word = match location {
+        VmLocation::Local => "local",
+        VmLocation::Cloud => "cloud",
+    };
+    crate::error_report::with_next_step(
+        anyhow::anyhow!("no {word} environment is named {target_ref:?}"),
+        format!("cw {} ls", placement_flag(location)),
+    )
+}
+
+/// That no local environment is named `target_ref`, and the command that
+/// lists them.
+pub(crate) fn no_local_environment(target_ref: &str) -> anyhow::Error {
+    no_environment(VmLocation::Local, target_ref)
+}
+
 /// That no cloud environment is named `target_ref`, and the command that
 /// lists them.
 pub(crate) fn no_cloud_environment(target_ref: &str) -> anyhow::Error {
-    crate::error_report::with_next_step(
-        anyhow::anyhow!("no cloud environment is named {target_ref:?}"),
-        "cw --cloud ls",
-    )
+    no_environment(VmLocation::Cloud, target_ref)
 }
 
 /// That `name` has no credential profile its agent can use, and how to see

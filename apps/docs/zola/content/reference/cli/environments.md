@@ -378,7 +378,7 @@ it prints `{"environment": "ENV", "status": "complete"}`, or `"failed"` with
 → cw shell app
 ```
 
-## cw extend, protect, unprotect, cancel-delete, prune, nuke (cloud)
+## cw extend, protect, unprotect, cancel-delete, prune, nuke
 
 ```sh
 cw extend ENV [--hours N]                  # postpone a TTL deletion (default 1)
@@ -389,25 +389,29 @@ cw prune [--state error,creating,pending] [--dry-run] [-y]
 cw nuke [-y]                               # delete every environment in the organization; asks you to type a phrase
 ```
 
-These accept `--cloud` and refuse `--local`, except `prune`, which with
-`--local` means the next section. `prune` asks before it deletes and `nuke`
-asks you to type a phrase; without a terminal there is no one to ask, so
-both refuse unless `--yes` is given, as `cw rm` does.
+`extend`, `protect`, `unprotect`, `cancel-delete`, and `nuke` accept `--cloud`
+and refuse `--local`. `prune` works in both placements: it removes environments
+stuck in the matching states (default `error,creating,pending`), and with
+`--local` it also removes unused cached workspace images (see below). `prune`
+asks before it deletes and `nuke` asks you to type a phrase; without a terminal
+there is no one to ask, so both refuse unless `--yes` is given, as `cw rm`
+does.
 
 ## cw prune --local
 
 ```sh
-cw prune --local [--dry-run] [-y]
+cw prune --local [--state error,creating,pending] [--dry-run] [-y]
 ```
 
-Removing a local VM keeps the workspace image it was created from, so the
-next create downloads nothing: the newest pulled image of each of at most two
-image repositories stays on disk, most recently used first, and a newer image
-of a repository replaces its older one. `cw prune --local` lists those images
-and deletes them, freeing their disk except what another VM or a disk
-snapshot still uses; `--dry-run` only lists them and says what deleting would
-free. `--state` does not apply. The next create of a deleted image downloads
-it again.
+Removes local VMs stuck in matching states (by default `error`, `starting` for
+`creating`/`pending`, and `orphaned`) and deletes unused cached workspace
+images kept after their last VM is removed. Removing a local VM keeps the
+newest pulled image of each of at most two image repositories on disk so the
+next create downloads nothing; `cw prune --local` lists both stuck VMs and
+retained images, asks once, and deletes them, freeing image disk space except
+what another VM or a disk snapshot still uses. `--dry-run` previews what would
+be pruned and freed without deleting anything. The next create of a deleted
+image downloads it again.
 
 ## cw cp
 

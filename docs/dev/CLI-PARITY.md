@@ -24,12 +24,16 @@ Since then (2026-11-22), not yet observed on a surface:
   (ff0d91d276), P3 (07ad66bb3f), L1 (d3505ab915), N1's missing program
   (c9b80bf7c8) and L7 (bffcb26313); then R3 (e5aece4c8c), R2
   (868eae223d), H1 (643b739dbc), B1 (a5a66569a6), R8 (b5078084f3) and N2
-  (ef334abf33); then A1, S2, P4, R4, R5, N5, W2, W4, K2 and H2 (#6182).
-  A1 keeps one local sentence, "native local preview does not yet support",
-  until #6056 lands beside it. A source shows as `work (cloud)` or
-  `app-dev (local)`; the `platform:` and `local:` prefixes stay what a user
-  types in codewire.yaml and `--profile`.
-- **Open:** every other gap below, and N1's `exec -t` blank line.
+  (ef334abf33); then A1, S2, P4, R4, R5, N5, W2, W4, K2 and H2 (#6182);
+  then A1's remaining local sentence ("local environments do not support"),
+  N1's `exec -t` blank line and L5 (`prune` of stuck environments in both
+  placements, with unused cached workspace images local-only), plus the
+  representative local-and-cloud parity test
+  (`crates/codewire-cli-bin/tests/local_cloud_parity.rs`). A source shows as
+  `work (cloud)` or `app-dev (local)`; the `platform:` and `local:` prefixes
+  stay what a user types in codewire.yaml and `--profile`.
+- **Open:** the post-launch renderer and feature gaps below (S1, I1, K1, W1,
+  L2–L4, L6, A2, N3, N4, N6, P1, P2, R6, R7, W3, K4).
 
 The credentials tables are the audit as it ran on 2026-11-15. Since then:
 
@@ -575,7 +579,7 @@ for cloud environments", and `prune --local` goes to its own handler
 | `rm` without `--yes`: no terminal, `--output json`, at a terminal | "N was not removed: `cw rm` asks first, and there is no terminal to ask at; add `--yes` to remove it"; the JSON refusal; "Remove N (local VM) and everything on its disk? [y/N]" | Same, `cloud VM` | same (one confirmation, #4595) |
 | `rm --yes` | `✓ Environment N removed`, `local VM · environment disk removed`, `→ cw ls` | `✓ Removal started: N`, `cloud VM · state: destroying`, `→ cw --cloud ls` | intended: a cloud removal finishes after the command. **Gap L4** for the wording |
 | `rm` a missing environment | `Local environment "N" not found` | `Platform environment "N" not found` | A1 |
-| `prune` | Frees the workspace images kept after the last VM: `Images kept for the next local VM: …`, `Would free 1.9 GiB (dry run).` | Deletes environments stuck in error, creating or pending: "No environments to prune." | **Gap L5** |
+| `prune` | Deletes local environments stuck in `error`, `starting` (`creating`/`pending`) or `orphaned` states (with `--state`, `--dry-run`, list-and-confirm), plus unused cached workspace images kept after the last VM (`Images kept for the next local VM: …`); nothing to prune prints `No environments to prune.` | Deletes environments stuck in `error`, `creating` or `pending` (`--state`, `--dry-run`, list-and-confirm): `No environments to prune.` | Same in both now for stuck environments (L5); unused cached workspace images are local-only because the cloud keeps none |
 | `prune`, `nuke` without `--yes`, no terminal | `prune --local` refuses at once: "nothing was pruned: `cw prune` asks first, and there is no terminal to ask at; add `--yes` to prune", exit 1 | The same for `prune`, and for `nuke` ("nothing was nuked …") | Same in both now, and by the rule (bffcb26313); was L7: both read the answer from stdin and exited 0 at end of input |
 | `nuke` | "`cw nuke` is available only for cloud environments" | Deletes every environment in the organization after a typed confirmation (run once, with none there: "No environments to nuke.") | **Gap L6** |
 
@@ -590,8 +594,11 @@ for cloud environments", and `prune --local` goes to its own handler
   the one `rm` path checks it.
 - **L4.** One `rm` result: the same next step for both (`cw --PLACEMENT ls`),
   and no server state word.
-- **L5.** `prune` removes stuck environments in both placements; a local VM in
-  error is pruned too, and the kept images move to their own flag.
+- **L5.** `prune` removes stuck environments in both placements (`error`,
+  `creating`/`pending`, `starting`, `orphaned`) behind the same `--state`,
+  `--dry-run` and list-and-confirm flow; unused cached workspace images are
+  removed locally only, because the cloud keeps none (cw-pm decision,
+  2026-11-21). Same in both now.
 - **L6.** `nuke --local` removes every local VM, with the same typed
   confirmation.
 - **L7.** `prune` and `nuke` without `--yes` and without a terminal fail at
@@ -640,7 +647,7 @@ once after a restart had ended them.
 | --- | --- | --- | --- |
 | `exec --in ENV -- CMD`: output, exit status, `-e`, `-w`, stdin, the selected environment, an option after the command | Same results and refusals | Same | same |
 | `exec` a program that doesn't exist | "definitely-not-a-command: command not found", exit 127 | "cw: 1: exec: definitely-not-a-command: not found", exit 127 | Same in both now (c9b80bf7c8); was N1: "guest probe failed" and exit 1 locally |
-| `exec -t -- tty` | A blank line, then `/dev/pts/0` | `/dev/pts/0` | **Gap N1** |
+| `exec -t -- tty` | `/dev/pts/0` | `/dev/pts/0` | Same in both now; was N1: a blank line before `/dev/pts/0` locally because `LocalStream` sent `CloseStdin` on EOF, dropping `portable-pty`'s writer (`\n` + EOT) |
 | `exec`, `logs`, `msg` in a stopped environment | `Local environment N is stopped`, `→ cw --local start N` | `Cloud environment N is stopped`, `→ cw --cloud start N`, `msg` too | Same in both now (ef334abf33); was N2: "Failed_precondition: local environment is not in the required state" locally, and "The environment isn't running" for a cloud `msg` |
 | `shell ENV` at a terminal | A login shell; its exit status is cw's | The same, plus `via direct UDP` | same |
 | `shell ENV`, no terminal | Prints a prompt and waits until it is killed; a login-shell session stays running | Same | same |
@@ -662,7 +669,8 @@ once after a restart had ended them.
 
 - **N1.** `exec` behaves as `ssh HOST COMMAND` in both: a missing program
   exits 127 with the shell's message, and `-t` adds nothing to the output.
-  The missing program is the same in both now (c9b80bf7c8); `-t` is open.
+  Same in both now (c9b80bf7c8 for the missing program, and the shared `exec`
+  driver no longer sends `CloseStdin` when `-t` is set).
 - **N2.** One refusal for a stopped environment in every session command and
   `ls ENV`: "N is stopped", `→ cw --PLACEMENT start N`. No
   `Failed_precondition` or "required state". Same in both now (ef334abf33):

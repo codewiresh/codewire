@@ -82,8 +82,9 @@ and Delete. Deleting is immediate.
 
 Hosted-only lifecycle extras: `--ttl` deletes an environment after a
 lifetime (`cw extend ENV --hours N` postpones it); `cw protect ENV`
-refuses deletion until `cw unprotect`; `cw prune` removes
-environments stuck in error, creating or pending states.
+refuses deletion until `cw unprotect`. `cw prune` removes environments stuck
+in error, creating or pending states in both placements (and unused cached
+workspace images locally).
 
 ### Local VM
 

@@ -1,7 +1,7 @@
 ---
 title: Environment statuses
 description: The states cw info and the dashboard report for an environment.
-updated: 2026-11-12
+updated: 2026-11-28
 weight: 3
 ---
 
@@ -32,4 +32,5 @@ shows `StopReason: credit`. A sandbox someone stopped shows `stopped`, and
 `cw info` shows `StopReason: user`.
 
 `cw ls --state STATE` filters by state, and `cw prune` removes
-hosted environments stuck in `error`, `creating` or `pending`.
+environments stuck in `error`, `creating` or `pending` in both placements
+(and unused cached workspace images locally).

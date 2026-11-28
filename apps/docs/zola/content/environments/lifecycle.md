@@ -1,7 +1,7 @@
 ---
 title: Lifecycle
 description: Stop, start, resize and remove environments; give hosted sandboxes a lifetime, extend it, and protect them from deletion.
-updated: 2026-11-22
+updated: 2026-11-28
 weight: 5
 aliases: ["/guides/lifecycle"]
 ---
@@ -88,7 +88,8 @@ first; `-y` skips the question.
 Removing a local VM keeps the workspace image it was created from, so the
 next local VM from it downloads nothing: Codewire keeps the newest image of
 each of at most two image repositories, such as the workspace image across a
-`cw` update. `cw prune --local` deletes them and gives the disk back; see the
+`cw` update. `cw prune --local` deletes stuck local VMs and those retained
+images to give the disk back; see the
 [CLI reference](@/reference/cli/environments.md#cw-prune-local).
 
 ## Hosted sandboxes: one copy of the disk
@@ -140,9 +141,10 @@ these changes:
   ✓ desired state -> stopped
 ```
 
-`cw prune` deletes the organization's sandboxes stuck in error or creation,
-and `cw cancel-delete` cancels a pending deletion. See the
-[CLI reference](@/reference/cli/environments.md#cw-extend-protect-unprotect-cancel-delete-prune-nuke-cloud).
+`cw prune` deletes stuck environments in either placement (and unused cached
+workspace images locally), and `cw cancel-delete` cancels a pending cloud
+deletion. See the
+[CLI reference](@/reference/cli/environments.md#cw-extend-protect-unprotect-cancel-delete-prune-nuke).
 
 ## FAQ
 

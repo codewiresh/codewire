@@ -104,14 +104,7 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             let channel = tailnet
                 .exec(&ssh_line(&args, &env, &default_dir), tty)
                 .await?;
-            let code = drive(
-                SshStream {
-                    channel,
-                    tty: args.tty,
-                },
-                args.tty,
-            )
-            .await;
+            let code = drive(SshStream(channel), args.tty).await;
             // However the run ended, end the connection while this process
             // can still send: an interrupted command ends with it.
             tailnet.close(std::time::Duration::from_secs(5)).await;
@@ -227,20 +220,15 @@ fn ssh_line(
         .join(" ")
 }
 
-/// An SSH exec channel over the environment's tailnet, as a run. With a
-/// terminal the end of this side's input is not sent, as `ssh -t` does not
-/// send it: the terminal owns the command's input.
-struct SshStream {
-    channel: codewire_client::tailnet_session::InteractiveShell,
-    tty: bool,
-}
+/// An SSH exec channel over the environment's tailnet, as a run.
+struct SshStream(codewire_client::tailnet_session::InteractiveShell);
 
 impl RunStream for SshStream {
     async fn send(&self, request: RunRequest) -> anyhow::Result<()> {
-        let input = &self.channel.input;
+        let input = &self.0.input;
         match request.input {
             Some(run_request::Input::Stdin(bytes)) => input.write(&bytes).await,
-            Some(run_request::Input::CloseStdin(_)) if !self.tty => input.close().await,
+            Some(run_request::Input::CloseStdin(_)) => input.close().await,
             Some(run_request::Input::Resize(size)) => input.resize(size.columns, size.rows).await,
             _ => Ok(()),
         }
@@ -248,7 +236,7 @@ impl RunStream for SshStream {
 
     async fn next_output(&mut self) -> anyhow::Result<Option<RunResponse>> {
         use codewire_client::tailnet_session::ShellEvent;
-        Ok(self.channel.output.next().await.map(|event| RunResponse {
+        Ok(self.0.output.next().await.map(|event| RunResponse {
             event: Some(match event {
                 ShellEvent::Stdout(bytes) => run_response::Event::Stdout(bytes),
                 ShellEvent::Stderr(bytes) => run_response::Event::Stderr(bytes),
@@ -302,26 +290,63 @@ fn request(input: run_request::Input) -> RunRequest {
     }
 }
 
+/// A readable stdin source for [`drive_with_io`].
+trait InputSource {
+    async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>;
+}
+
+impl InputSource for crate::terminal_attach::TerminalInput {
+    async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        crate::terminal_attach::TerminalInput::read(self, buffer).await
+    }
+}
+
 /// Carries this terminal through one run and returns its exit status.
 /// Without `-t`, Ctrl-C ends the run here and the daemon ends the command;
-/// with `-t` the terminal is raw and Ctrl-C reaches the command.
-async fn drive(mut stream: impl RunStream, tty: bool) -> anyhow::Result<i32> {
-    use std::io::Write as _;
+/// with `-t` the terminal is raw, Ctrl-C reaches the command, and the end
+/// of this side's input is not sent, as `ssh -t` does not send it: the
+/// terminal owns the command's input, and closing a PTY master writer in
+/// `portable-pty` writes a newline and EOT into the terminal, adding a blank
+/// line before the command's output (docs/dev/CLI-PARITY.md, N1).
+async fn drive(stream: impl RunStream, allocate_tty: bool) -> anyhow::Result<i32> {
     let background = stdin_is_background_terminal();
-    let tty = tty && !background && std::io::stdin().is_terminal();
-    let _raw = tty
+    let raw_tty = allocate_tty && !background && std::io::stdin().is_terminal();
+    let _raw = raw_tty
         .then(RawModeGuard::enable)
         .transpose()
         .context("enabling raw mode")?;
     let mut stdin = crate::terminal_attach::terminal_input().await;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    drive_with_io(
+        stream,
+        &mut *stdin,
+        &mut stdout,
+        &mut stderr,
+        allocate_tty,
+        raw_tty,
+        background,
+    )
+    .await
+}
+
+async fn drive_with_io(
+    mut stream: impl RunStream,
+    stdin: &mut impl InputSource,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+    allocate_tty: bool,
+    raw_tty: bool,
+    background: bool,
+) -> anyhow::Result<i32> {
     let mut buffer = [0_u8; 8192];
     let mut stdin_open = !background;
-    if background {
+    if background && !allocate_tty {
         stream
             .send(request(run_request::Input::CloseStdin(Box::default())))
             .await?;
     }
-    let mut window = crate::terminal_attach::WindowSizeWatch::new(tty);
+    let mut window = crate::terminal_attach::WindowSizeWatch::new(raw_tty);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     loop {
@@ -329,9 +354,11 @@ async fn drive(mut stream: impl RunStream, tty: bool) -> anyhow::Result<i32> {
             read = stdin.read(&mut buffer), if stdin_open => match read {
                 Ok(0) | Err(_) => {
                     stdin_open = false;
-                    stream
-                        .send(request(run_request::Input::CloseStdin(Box::default())))
-                        .await?;
+                    if !allocate_tty {
+                        stream
+                            .send(request(run_request::Input::CloseStdin(Box::default())))
+                            .await?;
+                    }
                 }
                 Ok(read) => {
                     stream
@@ -339,7 +366,7 @@ async fn drive(mut stream: impl RunStream, tty: bool) -> anyhow::Result<i32> {
                         .await?;
                 }
             },
-            Some((columns, rows)) = window.changed(), if tty => {
+            Some((columns, rows)) = window.changed(), if raw_tty => {
                 stream
                     .send(request(run_request::Input::Resize(Box::new(RunResize {
                         columns: u32::from(columns),
@@ -348,15 +375,13 @@ async fn drive(mut stream: impl RunStream, tty: bool) -> anyhow::Result<i32> {
                     }))))
                     .await?;
             }
-            _ = &mut interrupt, if !tty => return Ok(130),
+            _ = &mut interrupt, if !raw_tty => return Ok(130),
             output = stream.next_output() => match output?.and_then(|output| output.event) {
                 Some(run_response::Event::Stdout(bytes)) => {
-                    let mut stdout = std::io::stdout();
                     stdout.write_all(&bytes)?;
                     stdout.flush()?;
                 }
                 Some(run_response::Event::Stderr(bytes)) => {
-                    let mut stderr = std::io::stderr();
                     stderr.write_all(&bytes)?;
                     stderr.flush()?;
                 }
@@ -631,5 +656,95 @@ mod tests {
             missing.starts_with("run no-such-command-here in "),
             "{missing}"
         );
+    }
+
+    struct SliceInput<'a>(&'a [u8]);
+
+    impl InputSource for SliceInput<'_> {
+        async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let take = buffer.len().min(self.0.len());
+            buffer[..take].copy_from_slice(&self.0[..take]);
+            self.0 = &self.0[take..];
+            Ok(take)
+        }
+    }
+
+    struct RecordingStream {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<run_request::Input>>>,
+        outputs: std::collections::VecDeque<RunResponse>,
+    }
+
+    impl RunStream for RecordingStream {
+        async fn send(&self, request: RunRequest) -> anyhow::Result<()> {
+            if let Some(input) = request.input {
+                self.sent.lock().unwrap().push(input);
+            }
+            Ok(())
+        }
+
+        async fn next_output(&mut self) -> anyhow::Result<Option<RunResponse>> {
+            // Yield once so immediate stdin EOF is processed before exit, matching
+            // a real remote command whose output arrives after local stdin closes.
+            tokio::task::yield_now().await;
+            Ok(self.outputs.pop_front())
+        }
+    }
+
+    /// `exec -t` never sends CloseStdin on local EOF or in the background,
+    /// matching `ssh -t` and avoiding the extra blank line from closing a
+    /// PTY writer (docs/dev/CLI-PARITY.md, N1). Without `-t`, CloseStdin is
+    /// sent as before (#4883).
+    #[tokio::test]
+    async fn tty_exec_does_not_close_stdin_on_eof_or_background() {
+        let run = |allocate_tty: bool, background: bool| async move {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stream = RecordingStream {
+                sent: sent.clone(),
+                outputs: std::collections::VecDeque::from([
+                    RunResponse {
+                        event: Some(run_response::Event::Stdout(b"/dev/pts/0\r\n".to_vec())),
+                        ..Default::default()
+                    },
+                    RunResponse {
+                        event: Some(run_response::Event::ExitCode(0)),
+                        ..Default::default()
+                    },
+                ]),
+            };
+            let mut stdin = SliceInput(b"");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = drive_with_io(
+                stream,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+                allocate_tty,
+                false,
+                background,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(stdout, b"/dev/pts/0\r\n");
+            assert!(stderr.is_empty());
+            let inputs = sent.lock().unwrap().clone();
+            drop(sent);
+            inputs
+        };
+
+        // With -t, neither EOF nor a background terminal sends CloseStdin.
+        assert!(run(true, false).await.is_empty());
+        assert!(run(true, true).await.is_empty());
+
+        // Without -t, both EOF and a background terminal close stdin.
+        assert!(matches!(
+            run(false, false).await.as_slice(),
+            [run_request::Input::CloseStdin(_)]
+        ));
+        assert!(matches!(
+            run(false, true).await.as_slice(),
+            [run_request::Input::CloseStdin(_)]
+        ));
     }
 }

@@ -221,6 +221,11 @@ pub(crate) async fn handle_policy_command(
             args.output,
             hint,
         )?);
+        if let Some(name) = args.name.as_deref()
+            && let Some(builtin) = BuiltinPolicy::from_name(name)
+        {
+            anyhow::bail!("the built-in policy {builtin} cannot be created; choose another name");
+        }
     }
     let platform = uses_platform(globals.placement);
     // A list says which store it read, and never asks (#4594).

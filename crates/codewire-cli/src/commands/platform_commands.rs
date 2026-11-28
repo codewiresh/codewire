@@ -78,7 +78,7 @@ pub(crate) async fn resolve_named_execution_target(
         Some(EnvironmentPlacement::Platform) => LocalAnswer::Absent,
         Some(EnvironmentPlacement::Local) => match native_environment(target_ref).await? {
             Some(environment) => return Ok(local_execution_target(&environment.name)),
-            None => anyhow::bail!("local environment {target_ref:?} not found"),
+            None => return Err(super::lifecycle_output::no_local_environment(target_ref)),
         },
         // Without a placement a local supervisor that cannot be asked never
         // blocks the cloud (#3560).
@@ -86,7 +86,7 @@ pub(crate) async fn resolve_named_execution_target(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     if placement == Some(EnvironmentPlacement::Local) {
-        anyhow::bail!("local environment {target_ref:?} not found");
+        return Err(super::lifecycle_output::no_local_environment(target_ref));
     }
 
     let platform = match resolve_platform(globals, paths, env) {

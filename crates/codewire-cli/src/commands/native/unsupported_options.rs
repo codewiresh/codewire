@@ -35,9 +35,18 @@ pub(super) fn reject_unsupported_native_create_options(args: &EnvCreateArgs) -> 
     }
     if !unsupported.is_empty() {
         anyhow::bail!(
-            "native local preview does not yet support: {}",
+            "local environments do not support: {}",
             unsupported.join(", ")
         );
+    }
+    if let Some(cpu) = args.cpu.as_deref() {
+        local_vm_vcpus(cpu)?;
+    }
+    if let Some(memory) = args.memory.as_deref() {
+        parse_native_memory(memory)?;
+    }
+    if let Some(disk) = args.disk.as_deref() {
+        parse_native_disk(disk)?;
     }
     parse_env_settings(&args.env, "cw create").map(drop)
 }
@@ -88,5 +97,59 @@ mod tests {
             panic!("expected a create");
         };
         reject_unsupported_native_create_options(&create).unwrap();
+    }
+
+    /// Refusals for cloud-only create options say "local environments", never
+    /// "native local preview" (docs/dev/CLI-PARITY.md, A1).
+    #[test]
+    fn unsupported_create_options_name_local_environments() {
+        let EnvCommand::Create(create) =
+            command(&["cw", "create", "--local", "--ttl", "1h", "--no-wait"])
+        else {
+            panic!("expected a create");
+        };
+        let message = reject_unsupported_native_create_options(&create)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            "local environments do not support: --ttl, asynchronous creation"
+        );
+    }
+
+    #[test]
+    fn invalid_resource_quantities_fail_before_host_preflight() {
+        let EnvCommand::Create(create) = command(&["cw", "create", "--local", "--cpu", "lots"])
+        else {
+            panic!("expected a create");
+        };
+        assert_eq!(
+            reject_unsupported_native_create_options(&create)
+                .unwrap_err()
+                .to_string(),
+            "invalid CPU quantity \"lots\"; use values such as 500m, 0.5, or 4"
+        );
+
+        let EnvCommand::Create(create) = command(&["cw", "create", "--local", "--memory", "lots"])
+        else {
+            panic!("expected a create");
+        };
+        assert!(
+            reject_unsupported_native_create_options(&create)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid native memory quantity")
+        );
+
+        let EnvCommand::Create(create) = command(&["cw", "create", "--local", "--disk", "lots"])
+        else {
+            panic!("expected a create");
+        };
+        assert!(
+            reject_unsupported_native_create_options(&create)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid native disk quantity")
+        );
     }
 }

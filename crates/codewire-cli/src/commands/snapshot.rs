@@ -162,7 +162,13 @@ async fn handle_local_snapshot_command(
     command: SnapshotCommand,
 ) -> anyhow::Result<()> {
     let status = |action: &'static str| {
-        move |status: tonic::Status| anyhow::anyhow!("couldn't {action}: {}", status.message())
+        move |status: tonic::Status| {
+            if status.code() == tonic::Code::NotFound {
+                anyhow::anyhow!("{}", status.message())
+            } else {
+                anyhow::anyhow!("couldn't {action}: {}", status.message())
+            }
+        }
     };
     let client = native_client().await?;
     match command {

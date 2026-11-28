@@ -321,7 +321,7 @@ pub(crate) async fn handle_env_command(
         }
         EnvCommand::Cp(args) => handle_unified_environment_cp(globals, placement, args).await,
         EnvCommand::Port(args) => handle_unified_environment_port(globals, placement, args).await,
-        // Locally, prune frees the images kept after their last VM (#4262).
+        // Locally, prune deletes stuck VMs and retained workspace images (#4717, #4262).
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         EnvCommand::Prune(args) if placement == Some(EnvironmentPlacement::Local) => {
             super::local_images::prune(args).await
@@ -1883,7 +1883,7 @@ pub(crate) async fn resolve_unified_environment_target(
             Some(environment) => {
                 return Ok(UnifiedEnvironmentTarget::NativeLocal(environment.name));
             }
-            None => anyhow::bail!("local environment {target_ref:?} not found"),
+            None => return Err(lifecycle_output::no_local_environment(target_ref)),
         },
         // Without a placement a local supervisor that cannot be asked never
         // blocks the cloud (#3560).
@@ -3265,7 +3265,7 @@ pub(crate) fn parse_prune_states(states: &str) -> BTreeSet<String> {
     states
         .split(',')
         .filter_map(trimmed_str)
-        .map(str::to_string)
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 

@@ -50,8 +50,8 @@ pub(crate) use profile::require_native_agent_profile;
 pub(crate) use lifecycle::{
     NativeCreated, hibernate_native_environment, local_vm_credentials, network_ref,
     print_native_created, remove_native_environment, restart_native_environment,
-    resume_native_environment, start_native_environment, stop_native_environment,
-    suspend_native_environment,
+    resume_native_environment, revoke_removed_environment_node, start_native_environment,
+    stop_native_environment, suspend_native_environment,
 };
 pub(crate) use local_https::{
     HttpsReport, NativeHttpsView, handle_local_https, https_report, print_created_https,
@@ -828,8 +828,8 @@ pub(crate) async fn create_native_environments_from_snapshot(
 }
 
 async fn create_from_snapshot(globals: &Globals, args: EnvCreateArgs) -> anyhow::Result<()> {
-    host_support::require_local_vm_host()?;
     reject_snapshot_create_options(&args)?;
+    host_support::require_local_vm_host()?;
     let client = native_boot_client().await?;
     // A fork of a VM checkpoint is created as a restore of its disk half,
     // which the supervisor resumes with the checkpoint's memory (#3046 R4).
@@ -2270,10 +2270,12 @@ where
     Ok(None)
 }
 
-async fn ensure_native_credential_authority(environment: &v1::Environment) -> anyhow::Result<()> {
+pub(super) async fn ensure_native_credential_authority(
+    env: &v1::Environment,
+) -> anyhow::Result<()> {
     drop(
         connect_native_credential_authority_if_required(
-            environment.requires_credential_authority,
+            env.requires_credential_authority,
             connect_local_credential_authority,
         )
         .await?,
@@ -3439,7 +3441,7 @@ fn native_codewire_yaml(
     let unsupported = native_unsupported_project_fields(&document);
     if !unsupported.is_empty() {
         anyhow::bail!(
-            "native local preview does not yet support {} fields: {}",
+            "local environments do not support {} fields: {}",
             path.display(),
             unsupported.join(", ")
         );

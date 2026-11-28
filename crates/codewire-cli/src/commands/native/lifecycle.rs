@@ -1043,7 +1043,7 @@ pub(super) fn report_removal(
 
 /// What became of a removed environment's Mesh node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum MeshNodeRemoval {
+pub(crate) enum MeshNodeRemoval {
     Revoked,
     /// Still registered, and why.
     Kept(String),
@@ -1052,7 +1052,7 @@ pub(super) enum MeshNodeRemoval {
 /// The client that deletes a Mesh-attached local environment revokes its
 /// node (#2697), with the credential of the attachment's own owner store, the
 /// one its enrollments were made with. The supervisor never holds one.
-async fn revoke_removed_environment_node(mesh: &v1::MeshAttachment) -> MeshNodeRemoval {
+pub(crate) async fn revoke_removed_environment_node(mesh: &v1::MeshAttachment) -> MeshNodeRemoval {
     let auth_source = match v1::MeshEnrollmentAuthSource::try_from(mesh.auth_source) {
         Ok(v1::MeshEnrollmentAuthSource::StandaloneLocal) => {
             codewire_local_vmm::mesh_enrollment::MeshEnrollmentAuthSource::StandaloneLocal
