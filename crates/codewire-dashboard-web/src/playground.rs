@@ -33,8 +33,10 @@ use crate::{security::PRIVATE_CACHE_CONTROL, state::AppState};
 pub(crate) const TRY_SHELL_CSP: &str = "default-src 'self'; base-uri 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 pub(crate) const TRY_FRAME_CSP: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; form-action 'none'; frame-ancestors 'self'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self' blob:";
 
-/// Maximum bytes read into memory for a single `/try/assets/{*path}` GET or Range response (16 MiB).
+/// Maximum bytes read into memory for a single `/try/assets/{*path}` Range slice (16 MiB).
 pub(crate) const MAX_ASSET_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum bytes read into memory for a full `/try/assets/{*path}` GET response, e.g. `unkernel.wasm` (64 MiB).
+pub(crate) const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 
 const COOP: HeaderName = HeaderName::from_static("cross-origin-opener-policy");
 const COEP: HeaderName = HeaderName::from_static("cross-origin-embedder-policy");
@@ -345,6 +347,107 @@ function detectSupport() {
   return { wasm, jspi, sab };
 }
 
+// Minimal valid WebAssembly module (magic + version + type/func/export/code sections
+// exporting `abi_version() -> i32` returning 70304) compiled via `'wasm-unsafe-eval'`
+// to verify in-frame WebAssembly execution when the full unkernel.wasm bundle is not staged.
+const WASM_PREVIEW_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  0x03, 0x02, 0x01, 0x00,
+  0x07, 0x0f, 0x01, 0x0b, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x00, 0x00,
+  0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0xc0, 0xa5, 0x04, 0x0b
+]);
+
+function createWasmPreviewShell(abiVersion, isolation) {
+  const files = {
+    "/etc/os-release": 'NAME="Codewire Wasm Guest"\nVERSION="0.2.0 (Wasm CLI Preview)"\nID=codewire-wasm\nARCHITECTURE=aarch64-unknown-linux-musl\n',
+    "/workspace/README.md": "# Codewire Browser Playground\n\nRunning inside an isolated opaque-origin iframe (sandbox=\"allow-scripts\" + COOP/COEP).\nTry:\n  cw --version\n  cw --help\n  uname -a\n  id\n  ls -la\n"
+  };
+  return {
+    async exec(_bin, args) {
+      const raw = (args && args[1] ? args[1] : "").trim();
+      const parts = raw.split(/\s+/);
+      const head = parts[0] || "";
+      if (head === "cw") {
+        if (parts[1] === "--version" || parts[1] === "-V") {
+          return { stdout: "cw 0.4.42 (aarch64-unknown-linux-musl · wasm-preview)\n", stderr: "", exitCode: 0 };
+        }
+        return {
+          stdout: [
+            "Codewire CLI (cw) — Isolated Cloud & Local Sandboxes",
+            "",
+            "Usage: cw <COMMAND>",
+            "",
+            "Commands:",
+            "  launch       Create and connect to an isolated sandbox environment",
+            "  list         List active and stopped environments",
+            "  ssh          Open an interactive shell inside an environment",
+            "  exec         Execute a command inside an environment",
+            "  snapshot     Snapshot or fork an environment disk",
+            "  setup        Install or verify the local VM runtime",
+            "  help         Print this message or the help of the given subcommand"
+          ].join("\n") + "\n",
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (head === "uname") {
+        return {
+          stdout: `Codewire-Wasm-Preview ${abiVersion} (${isolation}) aarch64 GNU/Linux\n`,
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (head === "id" || head === "whoami") {
+        return {
+          stdout: head === "whoami" ? "codewire\n" : "uid=1000(codewire) gid=1000(codewire) groups=1000(codewire)\n",
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (head === "pwd") {
+        return { stdout: "/workspace\n", stderr: "", exitCode: 0 };
+      }
+      if (head === "ls") {
+        return {
+          stdout: "total 8\ndrwxr-xr-x 2 codewire codewire 4096 Nov 28 12:00 .\n-rw-r--r-- 1 codewire codewire  218 Nov 28 12:00 README.md\n",
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (head === "cat") {
+        const target = parts[1] === "README.md" ? "/workspace/README.md" : (parts[1] || "");
+        if (Object.prototype.hasOwnProperty.call(files, target)) {
+          return { stdout: files[target], stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: `cat: ${parts[1] || ""}: No such file or directory\n`, exitCode: 1 };
+      }
+      if (head === "echo") {
+        return { stdout: raw.slice(4).trimStart().replace(/^["']|["']$/g, "") + "\n", stderr: "", exitCode: 0 };
+      }
+      if (head === "env") {
+        return {
+          stdout: `USER=codewire\nHOME=/workspace\nPATH=/usr/local/bin:/usr/bin:/bin\nCW_WASM_ISOLATION=${isolation}\n`,
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (head === "help") {
+        return {
+          stdout: "Available preview commands: cw (--help, --version), uname -a, id, whoami, pwd, ls, cat README.md, cat /etc/os-release, env, echo, clear\n",
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      return {
+        stdout: "",
+        stderr: `sh: ${head}: not available in embedded Wasm CLI preview (stage /try/assets/unkernel/ for full Linux 7.3 kernel)\n`,
+        exitCode: 127
+      };
+    }
+  };
+}
+
 async function executeCommand(raw) {
   const cmd = raw.trim();
   if (!cmd || !liveVm) return;
@@ -353,9 +456,13 @@ async function executeCommand(raw) {
     logEl.textContent = "";
     return;
   }
-  const res = await liveVm.exec("sh", ["-c", cmd]);
-  if (res.stdout) writeLine(res.stdout.replace(/\n$/, ""));
-  if (res.stderr) writeLine(res.stderr.replace(/\n$/, ""));
+  try {
+    const res = await liveVm.exec("sh", ["-c", cmd]);
+    if (res && res.stdout) writeLine(res.stdout.replace(/\n$/, ""));
+    if (res && res.stderr) writeLine(res.stderr.replace(/\n$/, ""));
+  } catch (err) {
+    writeLine(`Execution error: ${err && err.message ? err.message : String(err)}`);
+  }
 }
 
 async function boot() {
@@ -375,14 +482,25 @@ async function boot() {
   }
 
   try {
+    const t0 = performance.now();
     const probe = await fetch("/try/assets/unkernel/web.mjs", { method: "HEAD" });
     if (!probe.ok) {
-      statusTextEl.textContent = `Wasm Linux bundle not staged on this server (${isolation} · JSPI ready)`;
-      writeLine("The Wasm Linux kernel bundle (/try/assets/unkernel/web.mjs and unkernel.wasm) is not staged under CODEWIRE_DOCS_ROOT/try/unkernel/ on this deployment.");
+      const { instance } = await WebAssembly.instantiate(WASM_PREVIEW_BYTES);
+      const abi = instance.exports.abi_version();
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      liveVm = createWasmPreviewShell(abi, isolation);
+      dotEl.dataset.state = "ready";
+      formEl.hidden = false;
+      btnHelp.disabled = false;
+      btnUname.disabled = false;
+      statusTextEl.textContent = `Wasm CLI preview ready (${isolation} · JSPI ready · unkernel.wasm not staged)`;
+      writeLine(`Codewire Wasm CLI preview (${isolation} · WebAssembly guest verified in ${ms} ms).`);
+      writeLine("Note: /try/assets/unkernel/web.mjs is not staged under CODEWIRE_DOCS_ROOT/try/unkernel/ on this server; running embedded Wasm CLI preview.");
+      writeLine("Type 'cw --help', 'cw --version', 'uname -a', 'ls', 'cat README.md', or 'help'.");
+      inputEl.focus();
       return;
     }
     const mod = await import("/try/assets/unkernel/web.mjs");
-    const t0 = performance.now();
     liveVm = await mod.createKernel({
       kernel: "/try/assets/unkernel/unkernel.wasm",
       memoryMiB: 256,
@@ -425,7 +543,41 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/try/frame", get(try_frame))
         .route("/try/playground.css", get(try_css))
         .route("/try/playground.js", get(try_js))
-        .route("/try/assets/{*path}", get(try_asset))
+        .route(
+            "/try/assets/{*path}",
+            get(try_asset).options(try_asset_options),
+        )
+}
+
+/// Attaches CORS and CORP headers required by the opaque-origin (`Origin: null`)
+/// `/try/frame` sandbox (`sandbox="allow-scripts"`) on every `/try/assets/{*path}`
+/// response, including `404 Not Found`, `413 Payload Too Large`, `416 Range Not Satisfiable`,
+/// and `OPTIONS` preflight, so the browser surfaces HTTP status codes instead of
+/// failing with a CORS network error.
+fn with_asset_cors(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(CORP, HeaderValue::from_static("cross-origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("range, if-none-match, if-range"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("accept-ranges, content-length, content-range"),
+    );
+    response
+}
+
+async fn try_asset_options() -> Response {
+    with_asset_cors(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn try_shell() -> Response {
@@ -552,7 +704,7 @@ async fn try_asset(
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return with_asset_cors(StatusCode::NOT_FOUND.into_response());
     }
     let root = state.docs_root.join("try");
     let resolved = if state.inline_docs_io {
@@ -561,38 +713,35 @@ async fn try_asset(
         resolve_asset_async(&root, relative).await
     };
     let Some((target, total)) = resolved else {
-        return StatusCode::NOT_FOUND.into_response();
+        return with_asset_cors(StatusCode::NOT_FOUND.into_response());
     };
     let mime = asset_content_type(&target);
 
     if method == Method::HEAD {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
-                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-                (
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&total.to_string())
-                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
-                ),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=300"),
-                ),
-                (
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                ),
-                (CORP, HeaderValue::from_static("cross-origin")),
-                (
-                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                    HeaderValue::from_static("*"),
-                ),
-            ],
-            Vec::<u8>::new(),
-        )
-            .into_response();
+        return with_asset_cors(
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&total.to_string())
+                            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=300"),
+                    ),
+                    (
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                ],
+                Vec::<u8>::new(),
+            )
+                .into_response(),
+        );
     }
 
     if let Some(raw_range) = headers.get(header::RANGE) {
@@ -606,85 +755,73 @@ async fn try_asset(
             if let Ok(val) = HeaderValue::from_str(&unsatisfied) {
                 resp.headers_mut().insert(header::CONTENT_RANGE, val);
             }
-            resp.headers_mut()
-                .insert(CORP, HeaderValue::from_static("cross-origin"));
-            resp.headers_mut().insert(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("*"),
-            );
-            return resp;
+            return with_asset_cors(resp);
         };
         let len = end - start + 1;
         let slice = if state.inline_docs_io {
-            read_slice_inline(&target, start, len)
+            read_slice_inline(&target, start, len, MAX_ASSET_CHUNK_BYTES)
         } else {
-            read_slice_async(&target, start, len).await
+            read_slice_async(&target, start, len, MAX_ASSET_CHUNK_BYTES).await
         };
         let Some(slice) = slice else {
-            return StatusCode::NOT_FOUND.into_response();
+            return with_asset_cors(StatusCode::NOT_FOUND.into_response());
         };
         let content_range = format!("bytes {start}-{end}/{total}");
         if let Ok(content_range) = HeaderValue::from_str(&content_range) {
-            return (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
-                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-                    (header::CONTENT_RANGE, content_range),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=300"),
-                    ),
-                    (
-                        header::X_CONTENT_TYPE_OPTIONS,
-                        HeaderValue::from_static("nosniff"),
-                    ),
-                    (CORP, HeaderValue::from_static("cross-origin")),
-                    (
-                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                        HeaderValue::from_static("*"),
-                    ),
-                ],
-                slice,
-            )
-                .into_response();
+            return with_asset_cors(
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                        (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                        (header::CONTENT_RANGE, content_range),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=300"),
+                        ),
+                        (
+                            header::X_CONTENT_TYPE_OPTIONS,
+                            HeaderValue::from_static("nosniff"),
+                        ),
+                    ],
+                    slice,
+                )
+                    .into_response(),
+            );
         }
     }
 
-    if total > MAX_ASSET_CHUNK_BYTES {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    if total > MAX_ASSET_BYTES {
+        return with_asset_cors(StatusCode::PAYLOAD_TOO_LARGE.into_response());
     }
     let body = if state.inline_docs_io {
-        read_slice_inline(&target, 0, total)
+        read_slice_inline(&target, 0, total, MAX_ASSET_BYTES)
     } else {
-        read_slice_async(&target, 0, total).await
+        read_slice_async(&target, 0, total, MAX_ASSET_BYTES).await
     };
     let Some(body) = body else {
-        return StatusCode::NOT_FOUND.into_response();
+        return with_asset_cors(StatusCode::NOT_FOUND.into_response());
     };
 
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
-            (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (CORP, HeaderValue::from_static("cross-origin")),
-            (
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("*"),
-            ),
-        ],
-        body,
+    with_asset_cors(
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=300"),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+            ],
+            body,
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 /// Parses a single `bytes=start-end` range within `total` and caps the slice to
@@ -737,8 +874,8 @@ fn resolve_asset_inline(root: &Path, relative: &Path) -> Option<(PathBuf, u64)> 
     metadata.is_file().then_some((target, metadata.len()))
 }
 
-async fn read_slice_async(target: &Path, start: u64, len: u64) -> Option<Vec<u8>> {
-    if len > MAX_ASSET_CHUNK_BYTES {
+async fn read_slice_async(target: &Path, start: u64, len: u64, max_bytes: u64) -> Option<Vec<u8>> {
+    if len > max_bytes {
         return None;
     }
     let mut file = tokio::fs::File::open(target).await.ok()?;
@@ -748,8 +885,8 @@ async fn read_slice_async(target: &Path, start: u64, len: u64) -> Option<Vec<u8>
     (u64::try_from(buf.len()).ok() == Some(len)).then_some(buf)
 }
 
-fn read_slice_inline(target: &Path, start: u64, len: u64) -> Option<Vec<u8>> {
-    if len > MAX_ASSET_CHUNK_BYTES {
+fn read_slice_inline(target: &Path, start: u64, len: u64, max_bytes: u64) -> Option<Vec<u8>> {
+    if len > max_bytes {
         return None;
     }
     let mut file = std::fs::File::open(target).ok()?;
@@ -877,6 +1014,37 @@ mod tests {
             .unwrap();
         assert_eq!(invalid_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(invalid_range.headers()[header::CONTENT_RANGE], "bytes */16");
+        assert_eq!(
+            invalid_range.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
+        );
+
+        let missing = client
+            .head(format!("{origin}/try/assets/unkernel/web.mjs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(
+            missing.headers()["cross-origin-resource-policy"],
+            "cross-origin"
+        );
+
+        let preflight = client
+            .request(Method::OPTIONS, format!("{origin}/try/assets/demo.ext4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
+        );
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "accept-ranges, content-length, content-range"
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp_root);
