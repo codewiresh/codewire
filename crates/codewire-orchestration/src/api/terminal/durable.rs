@@ -28,10 +28,11 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{ApiState, require_sandbox_claim_ready, terminal_error};
 use crate::api::environment_daemon::{
-    attach_environment_daemon_session_core, get_environment_daemon_session_core,
+    EnvironmentDaemonSessionAttachment, attach_environment_daemon_session_core,
+    get_environment_daemon_session_core,
 };
 use crate::api::proxy::resolve_running_sandbox_target;
-use crate::api::socket_fence::{SocketAdmission, revoked_close, site};
+use crate::api::socket_fence::{SocketAdmission, SocketRevoked, revoked_close, site};
 use crate::api::socket_keepalive::{ping, pings};
 use crate::runtime::Placement;
 
@@ -253,70 +254,12 @@ pub(super) async fn websocket(
         Ok(ws) => ws,
         Err(error) => return error.into_response(),
     };
-    let attachment = timeout(ADMISSION_TIMEOUT, async {
-        let admission = SocketAdmission::headers(&state.auth, &headers)
-            .await
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
-        // An account cookie can change between inventory and upgrade. Never
-        // attach a previous account's saved shell under the successor account,
-        // even if both accounts can operate this environment.
-        require_account(&coordinates.account_id, &admission.user.user_id)?;
-        require_two_factor_eligible(&state.pool, &admission.user.user_id, &cookie).await?;
-        let target = resolve_running_sandbox_target(&state, &admission.user, &org_id, &env_id)
-            .await
-            .map_err(|(status, _)| status)?;
-        let (user, revoked) = admission
-            .fence(
-                &state.auth,
-                &state.pool,
-                &state.revocation,
-                &org_id,
-                site("terminal", &target.environment_id),
-            )
-            .await?;
-        let runtime = state
-            .runtime
-            .as_deref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        require_sandbox_claim_ready(
-            runtime,
-            &Placement::new(&target.namespace),
-            &target.environment_id,
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let record = get_environment_daemon_session_core(
-            &state,
-            &user,
-            &org_id,
-            &env_id,
-            &coordinates.session_id,
-        )
-        .await
-        .map_err(|error| error.into_response().status())?;
-        if record.session_id != coordinates.session_id
-            || !record.pty
-            || lifecycle(record.state).is_none()
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        attach_environment_daemon_session_core(
-            &state,
-            &user,
-            &org_id,
-            &env_id,
-            v1::AttachSessionRequest {
-                session_id: coordinates.session_id.clone(),
-                output_offset: coordinates.output_offset,
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|attachment| (attachment, revoked))
-        .map_err(|error| error.into_response().status())
-    })
+    let attachment = timeout(
+        ADMISSION_TIMEOUT,
+        admit(&state, &headers, &cookie, &coordinates, &org_id, &env_id),
+    )
     .await;
-    let (attachment, revoked) = match attachment {
+    let (attachment, revoked, user, credential) = match attachment {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(status)) => return terminal_error(status, "terminal session is unavailable"),
         Err(_) => {
@@ -333,6 +276,16 @@ pub(super) async fn websocket(
         .write_buffer_size(0)
         .max_write_buffer_size(2 * FRAME_BYTES)
         .on_upgrade(move |socket| async move {
+            // The audit log's session lasts as long as this one.
+            let _audit = crate::connect::audit::open_access(
+                &state,
+                Some(&credential),
+                &user,
+                &headers,
+                &env_id,
+                crate::audit::Surface::Terminal,
+            )
+            .await;
             let restart = drain.signal(Restart::Deadline);
             let (mut browser_output, mut browser_input) = socket.split();
             let (input, output) = attachment.into_stream_parts();
@@ -378,6 +331,83 @@ pub(super) async fn websocket(
             // The browser may already be gone; the viewer has ended either way.
             let _ = timeout(IO_TIMEOUT, browser_output.send(close_for(end))).await;
         })
+}
+
+/// The attachment a durable terminal upgrade admits: the browser's own
+/// account, its two-factor standing, a running Sandbox it may operate, and
+/// the pty session it names, attached at its offset.
+async fn admit(
+    state: &ApiState,
+    headers: &HeaderMap,
+    cookie: &str,
+    coordinates: &Coordinates,
+    org_id: &str,
+    env_id: &str,
+) -> Result<
+    (
+        EnvironmentDaemonSessionAttachment,
+        SocketRevoked,
+        codewire_server_core::auth::AuthUser,
+        codewire_server_core::auth::CredentialContext,
+    ),
+    StatusCode,
+> {
+    let admission = SocketAdmission::headers(&state.auth, headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // An account cookie can change between inventory and upgrade. Never
+    // attach a previous account's saved shell under the successor account,
+    // even if both accounts can operate this environment.
+    require_account(&coordinates.account_id, &admission.user.user_id)?;
+    require_two_factor_eligible(&state.pool, &admission.user.user_id, cookie).await?;
+    let target = resolve_running_sandbox_target(state, &admission.user, org_id, env_id)
+        .await
+        .map_err(|(status, _)| status)?;
+    let credential = admission.credential.clone();
+    let (user, revoked) = admission
+        .fence(
+            &state.auth,
+            &state.pool,
+            &state.revocation,
+            org_id,
+            site("terminal", &target.environment_id),
+        )
+        .await?;
+    let runtime = state
+        .runtime
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    require_sandbox_claim_ready(
+        runtime,
+        &Placement::new(&target.namespace),
+        &target.environment_id,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let record =
+        get_environment_daemon_session_core(state, &user, org_id, env_id, &coordinates.session_id)
+            .await
+            .map_err(|error| error.into_response().status())?;
+    if record.session_id != coordinates.session_id
+        || !record.pty
+        || lifecycle(record.state).is_none()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    attach_environment_daemon_session_core(
+        state,
+        &user,
+        org_id,
+        env_id,
+        v1::AttachSessionRequest {
+            session_id: coordinates.session_id.clone(),
+            output_offset: coordinates.output_offset,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|attachment| (attachment, revoked, user, credential))
+    .map_err(|error| error.into_response().status())
 }
 
 #[derive(Deserialize)]

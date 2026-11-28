@@ -531,5 +531,84 @@ pub(crate) async fn record_policy_edited(
     }
 }
 
+/// A session the audit log holds open: dropping it closes the session at
+/// that moment. An exec or preview folds instead and holds nothing.
+pub(crate) struct AccessGuard {
+    pool: PgPool,
+    session: Option<crate::audit::OpenSession>,
+}
+
+impl Drop for AccessGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let pool = self.pool.clone();
+        let closed = Utc::now();
+        tokio::spawn(async move {
+            if let Err(error) = crate::audit::close_session(&pool, &session, closed).await {
+                tracing::warn!(%error, "audit log: closing a session failed");
+            }
+        });
+    }
+}
+
+/// Records that `user` opened `surface` on environment `environment_id`
+/// from the address the trusted proxies report in `headers`, after the
+/// access was granted. The guard closes the session when it drops. A write
+/// that fails is logged, and the access stands.
+pub(crate) async fn open_access(
+    state: &crate::api::ApiState,
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+    user: &codewire_server_core::auth::AuthUser,
+    headers: &axum::http::HeaderMap,
+    environment_id: &str,
+    surface: crate::audit::Surface,
+) -> AccessGuard {
+    let session = async {
+        let org_id: Option<String> =
+            sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+                .bind(environment_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let Some(org_id) = org_id else {
+            return Ok(None);
+        };
+        let actor = crate::audit::actor(&state.pool, user, credential, &org_id).await;
+        let mut event = crate::audit::Event::once(
+            &org_id,
+            environment_id,
+            actor,
+            Utc::now(),
+            What::Access(surface),
+        );
+        if let Some(address) = codewire_server_core::client_address::forwarded_client_ip(headers) {
+            event = event.from_address(address);
+        }
+        match state.lease_owner.key() {
+            Some(incarnation) => crate::audit::open_session(&state.pool, incarnation, &event).await,
+            // A process with no incarnation can't hold a session open: the
+            // opening is recorded on its own.
+            None => {
+                let mut connection = state.pool.acquire().await?;
+                crate::audit::record(&mut connection, &event)
+                    .await
+                    .map(|()| None)
+            }
+        }
+    }
+    .await;
+    let session = session.unwrap_or_else(|error: crate::audit::AuditError| {
+        tracing::warn!(%error, environment_id, "audit log: recording an access failed");
+        None
+    });
+    AccessGuard {
+        pool: state.pool.clone(),
+        session,
+    }
+}
+
+#[cfg(test)]
+mod access_database_tests;
 #[cfg(test)]
 mod tests;

@@ -172,6 +172,7 @@ pub async fn terminal_websocket(
             Ok(target) => target,
             Err((status, msg)) => return terminal_error(status, msg),
         };
+    let credential = admission.credential.clone();
     let (user, revoked) = match admission
         .fence(
             &state.auth,
@@ -238,8 +239,18 @@ pub async fn terminal_websocket(
                 settle_terminal_lease(&failed_pool, &failed_lease, true).await;
             });
         })
-        .on_upgrade(move |socket| {
-            terminal_session(socket, client, pool, lease.id, fenced, revoked, restart)
+        .on_upgrade(move |socket| async move {
+            // The audit log's session lasts as long as this one.
+            let _audit = crate::connect::audit::open_access(
+                &state,
+                Some(&credential),
+                &user,
+                &headers,
+                &target.environment_id,
+                crate::audit::Surface::Terminal,
+            )
+            .await;
+            terminal_session(socket, client, pool, lease.id, fenced, revoked, restart).await;
         })
 }
 

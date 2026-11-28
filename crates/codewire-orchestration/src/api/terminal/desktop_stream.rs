@@ -86,7 +86,8 @@ pub(crate) async fn desktop_stream_websocket(
         let target = resolve_running_sandbox_target(&state, &admission.user, &org_id, &env_id)
             .await
             .map_err(|(status, _)| status)?;
-        let (_, revoked) = admission
+        let credential = admission.credential.clone();
+        let (user, revoked) = admission
             .fence(
                 &state.auth,
                 &state.pool,
@@ -106,10 +107,10 @@ pub(crate) async fn desktop_stream_websocket(
         )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        Ok::<_, StatusCode>((target, revoked))
+        Ok::<_, StatusCode>((target, revoked, user, credential))
     })
     .await;
-    let (target, revoked) = match admitted {
+    let (target, revoked, user, credential) = match admitted {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(status)) => return terminal_error(status, "desktop is unavailable"),
         Err(_) => {
@@ -148,6 +149,16 @@ pub(crate) async fn desktop_stream_websocket(
                         end = async {
                             match opened.await {
                                 Ok(desktop) => {
+                                    // The audit log's session lasts as long as this viewer.
+                                    let _audit = crate::connect::audit::open_access(
+                                        &state,
+                                        Some(&credential),
+                                        &user,
+                                        &headers,
+                                        &target.environment_id,
+                                        crate::audit::Surface::Desktop,
+                                    )
+                                    .await;
                                     relay(&mut browser_output, &mut browser_input, desktop, STALL)
                                         .await
                                 }

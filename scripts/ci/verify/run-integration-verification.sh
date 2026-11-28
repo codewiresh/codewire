@@ -1593,6 +1593,12 @@ database_lane_orchestration_workers() {
       'audit_reports::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "Sandbox audit log access matrix" sandbox-audit-access \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'connect::audit::access_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "abandoned lease sweep matrix" abandoned-lease-sweep \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

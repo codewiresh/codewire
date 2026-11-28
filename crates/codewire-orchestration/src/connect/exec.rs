@@ -104,9 +104,23 @@ impl ExecBackend for PlatformExecBackend {
         environment_id: &str,
     ) -> Result<DaemonClient, connectrpc::ConnectError> {
         let user = auth_user(ctx)?.clone();
-        environment_daemon_bridge_client_core(&self.state, &user, org_id, environment_id)
-            .await
-            .map_err(|error| render(&error, request_id(ctx)))
+        let client =
+            environment_daemon_bridge_client_core(&self.state, &user, org_id, environment_id)
+                .await
+                .map_err(|error| render(&error, request_id(ctx)))?;
+        // An exec folds per caller, address and hour: nothing stays open.
+        drop(
+            super::audit::open_access(
+                &self.state,
+                codewire_server_core::connect::auth_context(ctx).ok(),
+                &user,
+                ctx.headers(),
+                environment_id,
+                crate::audit::Surface::Exec,
+            )
+            .await,
+        );
+        Ok(client)
     }
 }
 

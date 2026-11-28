@@ -42,6 +42,9 @@ struct PlatformSessionBackend {
 struct PlatformSessionAttachment {
     inner: EnvironmentDaemonSessionAttachment,
     request_id: Option<String>,
+    /// The terminal session in the audit log, closed when the attachment
+    /// ends.
+    _audit: super::audit::AccessGuard,
 }
 
 #[async_trait]
@@ -223,9 +226,19 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         )
         .await
         .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        let audit = super::audit::open_access(
+            &self.state,
+            codewire_server_core::connect::auth_context(ctx).ok(),
+            &user,
+            ctx.headers(),
+            environment_id,
+            crate::audit::Surface::Terminal,
+        )
+        .await;
         Ok(PlatformSessionAttachment {
             inner,
             request_id: request_id(ctx).map(str::to_owned),
+            _audit: audit,
         })
     }
 }

@@ -42,6 +42,9 @@ pub(crate) fn revoked_close(revocation: Revocation) -> Message {
 /// and the check it re-reads once when it registers.
 pub(crate) struct SocketAdmission {
     pub(crate) user: AuthUser,
+    /// The credential the socket was admitted with, as the audit log names
+    /// its actor.
+    pub(crate) credential: codewire_server_core::auth::CredentialContext,
     admitted: Admitted,
     recheck: Recheck,
 }
@@ -60,6 +63,9 @@ impl SocketAdmission {
         Self {
             admitted: Admitted::session(&user.user_id, &session_id),
             user,
+            credential: codewire_server_core::auth::CredentialContext::SessionCookie {
+                session_id: session_id.clone(),
+            },
             recheck: Recheck::Ticket { session_id },
         }
     }
@@ -76,6 +82,7 @@ impl SocketAdmission {
         .ok_or(AppError::Unauthorized)?;
         Ok(Self {
             user: authentication.user,
+            credential: authentication.credential,
             admitted,
             recheck: Recheck::Headers(headers.clone()),
         })
@@ -97,6 +104,7 @@ impl SocketAdmission {
             user,
             admitted,
             recheck,
+            ..
         } = self;
         let recheck = async {
             match recheck {

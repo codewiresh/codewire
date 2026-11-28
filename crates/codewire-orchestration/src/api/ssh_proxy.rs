@@ -77,6 +77,7 @@ pub async fn ssh_proxy_websocket(
             Ok(target) => target,
             Err((status, msg)) => return ssh_error(status, msg),
         };
+    let credential = admission.credential.clone();
     let (user, revoked) = match admission
         .fence(
             &state.auth,
@@ -138,7 +139,17 @@ pub async fn ssh_proxy_websocket(
     );
 
     let restart = state.drain.signal(Restart::Deadline);
-    ws.protocols(["ssh"]).on_upgrade(move |socket| {
+    ws.protocols(["ssh"]).on_upgrade(move |socket| async move {
+        // The audit log's session lasts as long as this one.
+        let _audit = crate::connect::audit::open_access(
+            &state,
+            Some(&credential),
+            &user,
+            &headers,
+            &target.environment_id,
+            crate::audit::Surface::Ssh,
+        )
+        .await;
         ssh_proxy_session(
             socket,
             stream,
@@ -147,6 +158,7 @@ pub async fn ssh_proxy_websocket(
             revoked,
             restart,
         )
+        .await;
     })
 }
 
