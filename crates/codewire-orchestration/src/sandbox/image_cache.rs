@@ -92,10 +92,12 @@ pub const APPROVED_IMAGE_NAME_PATTERN: &str =
     "^[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$";
 
 const MAX_SETS: usize = 2;
-/// Workspace, daemon and DinD per set.
-const MAX_SET_IMAGES: usize = 3;
-/// The admission policy's image volume bound.
-pub const MAX_CACHED_IMAGES: usize = MAX_SETS * MAX_SET_IMAGES;
+/// The admission policy's image volume bound (`size(variables.volumes) <= 6`).
+pub const MAX_CACHED_IMAGES: usize = 6;
+/// Maximum images recorded in one release set: up to [`MAX_CACHED_IMAGES`]
+/// volume-mounted images plus the idle DinD image (which runs as the container
+/// image and consumes no volume slot).
+const MAX_SET_IMAGES: usize = MAX_CACHED_IMAGES + 1;
 const MAX_RETIRED: usize = 16;
 const IDLE_CONTAINER: &str = "idle";
 /// Image volumes mount at `<root>/<volume name>`.
@@ -199,38 +201,47 @@ pub struct DesiredSet {
 
 impl DesiredSet {
     /// Workspace default, daemon (also the daemon-init source) and DinD, in
-    /// that order. An empty `dind_image` means the template default. On a
-    /// `standard` deployment the workspace and DinD images give way to its
-    /// runtime image and workspace disk, which its Pods and warm members pull
-    /// instead (#5602); the daemon stays for the `commodity` creates of other
-    /// images, and the set keeps its three-image bound.
+    /// that order. An empty `dind_image` means the template default. When
+    /// `standard` is configured, caches its runtime image, every configured
+    /// workspace disk (`workspace_disks`), and the daemon image; when
+    /// `include_commodity` is also true (because `default_profile` or any warm
+    /// pool runs `commodity`), also includes the canonical workspace image and
+    /// DinD so commodity warm pools are not blocked by the image-cache gate.
     pub fn from_rendered(
         daemon_image: &str,
         dind_image: &str,
         standard: Option<&StandardRuntime>,
+        include_commodity: bool,
     ) -> Self {
         let dind = match dind_image.trim() {
             "" => DEFAULT_DIND_IMAGE,
             image => image,
         };
-        let rendered = match standard {
-            Some(runtime) => [
-                runtime.runtime_image(),
-                runtime.image_disk(),
-                daemon_image.trim(),
-            ],
-            None => [
-                canonical_workspace_runtime_image(),
-                daemon_image.trim(),
-                dind,
-            ],
-        };
+        let mut rendered: Vec<&str> = Vec::new();
+        match standard {
+            Some(runtime) => {
+                rendered.push(runtime.runtime_image());
+                for disk in runtime.workspace_disks() {
+                    rendered.push(disk.disk_image());
+                }
+                rendered.push(daemon_image.trim());
+                if include_commodity {
+                    rendered.push(canonical_workspace_runtime_image());
+                    rendered.push(dind);
+                }
+            }
+            None => {
+                rendered.push(canonical_workspace_runtime_image());
+                rendered.push(daemon_image.trim());
+                rendered.push(dind);
+            }
+        }
         let mut images = Vec::new();
         let mut skipped = 0;
         for image in rendered {
             if !is_approved_image(image) {
                 skipped += 1;
-            } else if !images.iter().any(|held| held == image) {
+            } else if !images.iter().any(|held| held == image) && images.len() < MAX_SET_IMAGES {
                 images.push(image.to_owned());
             }
         }
@@ -775,7 +786,7 @@ mod tests {
     #[test]
     fn desired_set_is_workspace_daemon_and_dind() {
         let daemon = crate::sandbox::template::TEST_SUPPORT_IMAGE;
-        let set = DesiredSet::from_rendered(daemon, "", None);
+        let set = DesiredSet::from_rendered(daemon, "", None, true);
         assert_eq!(
             set.images,
             [
@@ -788,8 +799,8 @@ mod tests {
         assert!(set.images.len() <= MAX_SET_IMAGES);
     }
 
-    /// #5602: a `standard` deployment caches the runtime image and the
-    /// workspace disk its Pods mount, and the daemon, in three images.
+    /// #5602: a `standard` deployment without commodity pools caches the
+    /// runtime image, every configured workspace disk, and the daemon.
     #[test]
     fn a_standard_set_is_runtime_disk_and_daemon() {
         let daemon = crate::sandbox::template::TEST_SUPPORT_IMAGE;
@@ -802,13 +813,56 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let set = DesiredSet::from_rendered(daemon, "", Some(&runtime));
+        let set = DesiredSet::from_rendered(daemon, "", Some(&runtime), false);
         assert_eq!(
             set.images,
             [runtime.runtime_image(), runtime.image_disk(), daemon]
         );
         assert_eq!(set.skipped, 0);
         assert!(set.images.len() <= MAX_SET_IMAGES);
+    }
+
+    /// #6735: caches every configured standard workspace disk and includes
+    /// commodity workspace + DinD when commodity is also active.
+    #[test]
+    fn standard_set_caches_all_disks_and_optional_commodity_images() {
+        let daemon = crate::sandbox::template::TEST_SUPPORT_IMAGE;
+        let rt_img = "registry.example.invalid/codewire/pod-runtime@sha256:4444444444444444444444444444444444444444444444444444444444444444";
+        let disk_a = "registry.example.invalid/codewire/workspace-disk@sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        let disk_b = "registry.example.invalid/codewire/workspace-disk@sha256:9999999999999999999999999999999999999999999999999999999999999999";
+        let runtime = StandardRuntime::from_config(
+            rt_img,
+            &[
+                crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                    workspace_image: "registry.example.invalid/codewire/workspace-systemd@sha256:8888888888888888888888888888888888888888888888888888888888888888".into(),
+                    disk_image: disk_a.into(),
+                    verity_root_hash: "6".repeat(64),
+                    verity_salt: "7".repeat(32),
+                },
+                crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                    workspace_image: "registry.example.invalid/codewire/workspace@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    disk_image: disk_b.into(),
+                    verity_root_hash: "b".repeat(64),
+                    verity_salt: "c".repeat(32),
+                },
+            ],
+        )
+        .unwrap();
+        let standard_only = DesiredSet::from_rendered(daemon, "", Some(&runtime), false);
+        assert_eq!(standard_only.images, [rt_img, disk_a, disk_b, daemon]);
+        let mixed = DesiredSet::from_rendered(daemon, "", Some(&runtime), true);
+        assert_eq!(
+            mixed.images,
+            [
+                rt_img,
+                disk_a,
+                disk_b,
+                daemon,
+                canonical_workspace_runtime_image(),
+                DEFAULT_DIND_IMAGE,
+            ]
+        );
+        assert!(mixed.images.len() <= MAX_SET_IMAGES);
     }
 
     #[test]
@@ -818,6 +872,7 @@ mod tests {
             "codewire-daemon:e2e",
             "localhost/codewire-ci/docker-dind:verified-66fd272fc375aad4c8fa06351c414e15bffe8cb015c171e1b8a8efe36a72cc1e",
             None,
+            true,
         );
         assert_eq!(set.images, [canonical_workspace_runtime_image()]);
         assert_eq!(set.skipped, 2);
@@ -1067,7 +1122,9 @@ mod tests {
         bad.sets[0].images.push("docker.io/evil/x:latest".into());
         assert!(CacheState::parse(&serde_json::to_string(&bad).unwrap()).is_err());
         let mut bad = state.clone();
-        bad.sets[0].images.push(GATEWAY_C.into());
+        while bad.sets[0].images.len() <= MAX_SET_IMAGES {
+            bad.sets[0].images.push(GATEWAY_C.into());
+        }
         assert!(CacheState::parse(&serde_json::to_string(&bad).unwrap()).is_err());
         let mut bad = state;
         bad.sets = vec![bad.sets[0].clone(); 3];

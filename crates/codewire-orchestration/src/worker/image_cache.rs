@@ -83,9 +83,32 @@ impl ImageCacheConfig {
                 &sandbox.daemon_image,
                 &sandbox.dind_image,
                 sandbox.standard_runtime.as_ref(),
+                includes_commodity_images(sandbox),
             ),
         }))
     }
+}
+
+/// Whether the image cache should also warm the `commodity` workspace and DinD
+/// images beside `standard` images: true whenever the deployment default or any
+/// configured warm pool runs `commodity`.
+fn includes_commodity_images(sandbox: &SandboxWorkerCfg) -> bool {
+    let default_profile = sandbox.runtime_profile.trim();
+    if default_profile == crate::sandbox::template::RUNTIME_PROFILE_COMMODITY {
+        return true;
+    }
+    if let Ok(Some(resolved)) = sandbox.configured_warm_pools() {
+        return resolved.pools.iter().any(|entry| {
+            let effective = entry
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|profile| !profile.is_empty())
+                .unwrap_or(default_profile);
+            effective == crate::sandbox::template::RUNTIME_PROFILE_COMMODITY
+        });
+    }
+    false
 }
 
 /// This Pod's identity, for its release lookup.
@@ -490,6 +513,7 @@ mod tests {
     #[test]
     fn standard_runtime_images_are_cached_on_commodity_default() {
         let mut cfg = sandbox_cfg();
+        cfg.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into();
         let d = "1".repeat(64);
         let d2 = "2".repeat(64);
         let b = "4".repeat(32);
@@ -505,8 +529,60 @@ mod tests {
             .desired
             .images;
         for expected in [
-            &rt,
+            rt.as_str(),
             &format!("registry.example.invalid/codewire/workspace-disk@sha256:{d2}"),
+            crate::sandbox::canonical_workspace_runtime_image(),
+            crate::sandbox::template::DEFAULT_DIND_IMAGE,
+        ] {
+            assert!(
+                images.iter().any(|img| img == expected),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_default_with_commodity_warm_pool_also_caches_commodity_images() {
+        let d1 = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let d3 = "3".repeat(64);
+        let rt = format!("registry.example.invalid/codewire/pod-runtime@sha256:{d1}");
+        let disk = format!("registry.example.invalid/codewire/workspace-disk@sha256:{d2}");
+        let ws = format!("registry.example.invalid/codewire/workspace-systemd@sha256:{d3}");
+        let config = crate::sandbox::runtime_config::SandboxRuntimeConfig::parse_json(
+            &serde_json::json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": rt,
+                    "workspace_disks": [{
+                        "workspace_image": ws,
+                        "disk_image": disk,
+                        "verity_root_hash": "a".repeat(64),
+                        "verity_salt": "b".repeat(32)
+                    }]
+                },
+                "warm_pool": {
+                    "pools": [
+                        { "cpu_millicores": 1000, "memory_mib": 4096, "disk_gib": 120, "members": 1, "profile": "commodity" }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cfg = sandbox_cfg();
+        cfg.apply_runtime_config(config, crate::sandbox::runtime_images::configured())
+            .unwrap();
+        let images = ImageCacheConfig::from_values(None, None, &cfg)
+            .unwrap()
+            .unwrap()
+            .desired
+            .images;
+        for expected in [
+            rt.as_str(),
+            disk.as_str(),
+            crate::sandbox::canonical_workspace_runtime_image(),
+            crate::sandbox::template::DEFAULT_DIND_IMAGE,
         ] {
             assert!(
                 images.iter().any(|img| img == expected),

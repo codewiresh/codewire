@@ -21,10 +21,10 @@ use std::sync::OnceLock;
 use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 
 use super::{SandboxWorkerCfg, workspace_binding_configured};
+use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::{Placement, PoolState, RenderingIntent, RuntimeDriver, WantedPool};
 use crate::sandbox::canonical_workspace_runtime_image;
 use crate::sandbox::template::CpuSharingRatio;
-use crate::sandbox::warm_pool::parse_warm_pool_shapes;
 use crate::worker::env_data::EnvironmentRow;
 
 /// Where one create claims from.
@@ -99,8 +99,8 @@ pub(crate) fn pool_candidate(
     image_ref: &str,
     intent: &RenderingIntent,
 ) -> Result<WantedPool, ColdReason> {
-    let configured = match parse_warm_pool_shapes(&cfg.warm_pool_shapes) {
-        Ok(configured) if !configured.is_empty() => configured,
+    let resolved = match cfg.configured_warm_pools() {
+        Ok(Some(resolved)) if !resolved.pools.is_empty() => resolved,
         _ => return Err(ColdReason::Unconfigured),
     };
     if env.isolation_tier != "standard" {
@@ -109,17 +109,32 @@ pub(crate) fn pool_candidate(
     if env.source_snapshot_id.is_some() {
         return Err(ColdReason::SourceSnapshot);
     }
-    let pool_profile = if cfg.warm_pool_runtime_profile.trim().is_empty() {
-        cfg.runtime_profile.as_str()
-    } else {
-        cfg.warm_pool_runtime_profile.as_str()
+    fn effective_profile<'a>(
+        profile_override: Option<&'a str>,
+        default_profile: &'a str,
+    ) -> &'a str {
+        profile_override
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .unwrap_or(default_profile)
+    }
+    let default_profile = cfg.runtime_profile.trim();
+    let pooled_image_for = |profile: &str| {
+        crate::sandbox::template::default_workspace_image(
+            profile,
+            cfg.standard_runtime.as_ref(),
+            canonical_workspace_runtime_image(),
+        )
     };
-    let pooled_image = crate::sandbox::template::default_workspace_image(
-        pool_profile,
-        cfg.standard_runtime.as_ref(),
-        canonical_workspace_runtime_image(),
-    );
-    if image_ref.trim() != pooled_image {
+    let env_profile = KubernetesRenderConfig::from(cfg)
+        .intent_runtime_spec(intent)
+        .profile;
+    let trimmed_image = image_ref.trim();
+    let any_profile_matches_image = resolved.pools.iter().any(|entry| {
+        trimmed_image
+            == pooled_image_for(effective_profile(entry.profile.as_deref(), default_profile))
+    });
+    if !any_profile_matches_image {
         return Err(ColdReason::Image);
     }
     if env.dedicated_cpu && cfg.cpu_sharing_ratio != CpuSharingRatio::NONE {
@@ -129,17 +144,32 @@ pub(crate) fn pool_candidate(
         return Err(ColdReason::Identity);
     }
     let shape = intent.shape;
-    let Some(entry) = configured
+    // Prefer a pool entry whose shape, member count, profile, and pooled image
+    // match this environment; otherwise fall back to any active entry of the
+    // exact shape so the driver reports `RenderingDiffers` when profiles differ.
+    let entry = resolved
+        .pools
         .iter()
-        .find(|entry| entry.shape == shape && entry.members > 0)
-    else {
-        return Err(ColdReason::Shape);
-    };
+        .find(|entry| {
+            let profile = effective_profile(entry.profile.as_deref(), default_profile);
+            entry.configured.shape == shape
+                && entry.configured.members > 0
+                && profile == env_profile
+                && trimmed_image == pooled_image_for(profile)
+        })
+        .or_else(|| {
+            resolved
+                .pools
+                .iter()
+                .find(|entry| entry.configured.shape == shape && entry.configured.members > 0)
+        })
+        .ok_or(ColdReason::Shape)?;
     // The driver renders the pool, and answers whether it renders at all
     // (`cold_shape`) and whether this environment's rendering is the pool's
     // (`cold_rendering`).
     Ok(WantedPool {
-        configured: *entry,
+        configured: entry.configured,
+        profile: entry.profile.clone(),
         allow_unpinned_images: cfg.allow_diagnostic_runtime,
     })
 }

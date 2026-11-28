@@ -9,6 +9,7 @@ pub mod daemon_exec;
 pub mod exec;
 pub mod host_keys;
 pub mod image_cache;
+pub mod runtime_config;
 pub mod runtime_images;
 pub mod sidecar;
 pub mod snapshots;

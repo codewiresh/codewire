@@ -104,7 +104,11 @@ pub(crate) fn render_pool(
     namespace: &str,
     wanted: &WantedPool,
 ) -> anyhow::Result<DesiredPool> {
-    render_pool_from(namespace, &config.pool(wanted.configured.shape)?, wanted)
+    render_pool_from(
+        namespace,
+        &config.pool_for_profile(wanted.configured.shape, wanted.profile.as_deref())?,
+        wanted,
+    )
 }
 
 /// Render one wanted pool from the options `opts` of its shape.

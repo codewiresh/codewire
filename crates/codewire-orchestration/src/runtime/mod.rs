@@ -196,6 +196,9 @@ pub enum PoolState {
 #[derive(Clone)]
 pub struct WantedPool {
     pub configured: ConfiguredShape,
+    /// Optional per-pool runtime profile override (`None` inherits the
+    /// deployment's default warm-pool runtime profile).
+    pub profile: Option<String>,
     /// Diagnostic runtimes only: members' images need not be digest-pinned.
     pub allow_unpinned_images: bool,
 }
@@ -210,6 +213,7 @@ impl std::fmt::Debug for WantedPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WantedPool")
             .field("configured", &self.configured)
+            .field("profile", &self.profile)
             .field("allow_unpinned_images", &self.allow_unpinned_images)
             .finish_non_exhaustive()
     }

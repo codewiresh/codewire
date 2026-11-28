@@ -388,7 +388,7 @@ pub(crate) fn pool_member_isolated(
         .standard_runtime
         .as_ref()
         .filter(|_| profile.profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD)
-        .map(crate::sandbox::template::StandardRuntime::image_disk_volume);
+        .map(|runtime| runtime.disk_for_or_primary(&opts.image).image_disk_volume());
     let token_volumes =
         pool_member_volumes(spec, hosted_egress, support_image, standard_disk.as_ref())?;
     // 4. Containers: root only where the rendering grants it, with its image.

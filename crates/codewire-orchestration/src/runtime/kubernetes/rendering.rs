@@ -152,7 +152,7 @@ impl KubernetesRenderConfig {
     /// The runtime `intent` renders on: the profile its create recorded
     /// (`environments.runtime_profile`, #5602), never the deployment's
     /// current default or `standard` disk, so neither moves it on a restart.
-    fn intent_runtime_spec(&self, intent: &RenderingIntent) -> RuntimeProfileSpec {
+    pub(crate) fn intent_runtime_spec(&self, intent: &RenderingIntent) -> RuntimeProfileSpec {
         let spec = self.runtime_spec(intent.isolation);
         // Confidential stays confidential, as its record says (0056's check).
         if intent.isolation == Isolation::Confidential {
@@ -313,7 +313,20 @@ impl KubernetesRenderConfig {
         shape: WorkspaceShape,
         member: &SandboxMode,
     ) -> anyhow::Result<TemplateOpts> {
-        self.as_sandbox(self.pool(shape)?, Some(member))
+        self.pool_of_profile(shape, None, member)
+    }
+
+    /// [`Self::pool_of`] with an optional per-pool runtime profile override.
+    pub fn pool_of_profile(
+        &self,
+        shape: WorkspaceShape,
+        profile_override: Option<&str>,
+        member: &SandboxMode,
+    ) -> anyhow::Result<TemplateOpts> {
+        self.as_sandbox(
+            self.pool_for_profile(shape, profile_override)?,
+            Some(member),
+        )
     }
 
     fn as_sandbox(
@@ -439,14 +452,26 @@ impl KubernetesRenderConfig {
     /// boot the canonical image and a configuration that cannot render
     /// identity-free workspaces render no pool.
     pub fn pool(&self, shape: WorkspaceShape) -> anyhow::Result<TemplateOpts> {
-        let configured = if self.warm_pool_runtime_profile.trim().is_empty() {
-            self.runtime_spec(Isolation::Standard)
-        } else {
-            runtime_profile_spec(
-                &self.warm_pool_runtime_profile,
-                &self.docker_mode,
-                self.dind_enabled,
-            )
+        self.pool_for_profile(shape, None)
+    }
+
+    /// [`Self::pool`] with an optional per-pool runtime profile override
+    /// (`SANDBOX_RUNTIME_CONFIG_JSON`'s `warm_pool.pools[].profile`).
+    pub fn pool_for_profile(
+        &self,
+        shape: WorkspaceShape,
+        profile_override: Option<&str>,
+    ) -> anyhow::Result<TemplateOpts> {
+        let effective_override = profile_override
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .or_else(|| {
+                let legacy = self.warm_pool_runtime_profile.trim();
+                (!legacy.is_empty()).then_some(legacy)
+            });
+        let configured = match effective_override {
+            Some(profile) => runtime_profile_spec(profile, &self.docker_mode, self.dind_enabled),
+            None => self.runtime_spec(Isolation::Standard),
         };
         anyhow::ensure!(
             configured.profile != RUNTIME_PROFILE_CONFIDENTIAL,

@@ -19,6 +19,7 @@ use codewire_daemon_proto::{
     POD_RUNTIME_WORKSPACE_INIT_IMAGE, POD_RUNTIME_WORKSPACE_INIT_SYSTEMD,
 };
 
+use crate::sandbox::runtime_config::{SANDBOX_RUNTIME_CONFIG_JSON_ENV, WorkspaceDiskConfig};
 use crate::sandbox::runtime_images::{RuntimeImages, SystemdWorkspaceImage};
 
 use super::runtime_policy::{
@@ -66,21 +67,143 @@ pub(super) const MIN_DISK_GIB: i64 = 8;
 const MAX_VCPUS: i64 = 32;
 const MEMORY_MIB_RANGE: std::ops::RangeInclusive<i64> = 128..=65_536;
 
-/// The runtime image and the published workspace image disk a deployment's
+/// One published dm-verity workspace disk for the `standard` runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardWorkspaceDisk {
+    workspace_image: String,
+    disk_image: String,
+    verity_root_hash: String,
+    verity_salt: String,
+    /// Whether this disk's workspace image boots systemd as its container's
+    /// first process ([`StandardRuntime::with_systemd_repository`]).
+    boots_systemd: bool,
+}
+
+impl StandardWorkspaceDisk {
+    /// [`POD_RUNTIME_WORKSPACE_INIT_ENV`] for this disk.
+    pub fn workspace_init(&self) -> &'static str {
+        if self.boots_systemd {
+            POD_RUNTIME_WORKSPACE_INIT_SYSTEMD
+        } else {
+            POD_RUNTIME_WORKSPACE_INIT_IMAGE
+        }
+    }
+
+    /// The workspace image this disk was built from, by digest.
+    pub fn workspace_image(&self) -> &str {
+        &self.workspace_image
+    }
+
+    /// The published workspace disk image, by digest.
+    pub fn disk_image(&self) -> &str {
+        &self.disk_image
+    }
+
+    /// The 64-hex dm-verity root hash (`CODEWIRE_IMAGE_DISK_ID`).
+    pub fn verity_root_hash(&self) -> &str {
+        &self.verity_root_hash
+    }
+
+    /// The 32-hex dm-verity salt (`CODEWIRE_IMAGE_DISK_BUILD_ID`).
+    pub fn verity_salt(&self) -> &str {
+        &self.verity_salt
+    }
+
+    /// Whether this disk boots systemd as its container's first process.
+    pub fn boots_systemd(&self) -> bool {
+        self.boots_systemd
+    }
+
+    /// The Pod's one image volume for this workspace disk, exactly as rendered.
+    pub fn image_disk_volume(&self) -> Value {
+        json!({
+            "name": IMAGE_DISK_VOLUME,
+            "image": { "reference": self.disk_image, "pullPolicy": "IfNotPresent" },
+        })
+    }
+}
+
+/// The runtime image and the published workspace image disks a deployment's
 /// `standard` workspaces run, parsed once at startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardRuntime {
     runtime_image: String,
-    image_disk: String,
-    image_disk_id: String,
-    build_id: String,
-    workspace_image: String,
-    /// Whether the disk's workspace image boots systemd as its container's
-    /// first process ([`Self::with_systemd_repository`]).
-    boots_systemd: bool,
+    /// Non-empty list of published dm-verity disks keyed by `workspace_image`.
+    workspace_disks: Vec<StandardWorkspaceDisk>,
 }
 
 impl StandardRuntime {
+    /// Construct from typed JSON configuration (`SANDBOX_RUNTIME_CONFIG_JSON`).
+    pub fn from_config(
+        runtime_image: &str,
+        workspace_disks: &[WorkspaceDiskConfig],
+    ) -> Result<Self, String> {
+        let runtime_image = runtime_image.trim();
+        if !crate::sandbox::warm_pool::digest_pinned(runtime_image) {
+            return Err(
+                "standard.runtime_image must name the runtime image by digest, such as \
+                 registry.example.com/codewire/pod-runtime@sha256:<digest>; see docs/CONFIGURATION.md"
+                    .to_owned(),
+            );
+        }
+        if workspace_disks.is_empty() {
+            return Err(
+                "standard.workspace_disks must contain at least one workspace disk entry"
+                    .to_owned(),
+            );
+        }
+        let mut parsed_disks = Vec::with_capacity(workspace_disks.len());
+        let mut seen_digests = std::collections::BTreeSet::new();
+        for (index, entry) in workspace_disks.iter().enumerate() {
+            let entry_num = index + 1;
+            let workspace_image = entry.workspace_image.trim();
+            let disk_image = entry.disk_image.trim();
+            let verity_root_hash = entry.verity_root_hash.trim();
+            let verity_salt = entry.verity_salt.trim();
+            if !crate::sandbox::warm_pool::digest_pinned(workspace_image) {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}].workspace_image must be pinned by @sha256:<64 hex>"
+                ));
+            }
+            if !crate::sandbox::warm_pool::digest_pinned(disk_image) {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}].disk_image must be pinned by @sha256:<64 hex>"
+                ));
+            }
+            if !lowercase_hex(verity_root_hash, 64) {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}].verity_root_hash must be 64 lowercase hex characters"
+                ));
+            }
+            if !lowercase_hex(verity_salt, 32) {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}].verity_salt must be 32 lowercase hex characters"
+                ));
+            }
+            let Some(digest) = manifest_digest(workspace_image) else {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}].workspace_image must be pinned by @sha256:<64 hex>"
+                ));
+            };
+            if !seen_digests.insert(digest.to_owned()) {
+                return Err(format!(
+                    "standard.workspace_disks[{entry_num}] duplicates workspace_image digest sha256:{digest}"
+                ));
+            }
+            parsed_disks.push(StandardWorkspaceDisk {
+                workspace_image: workspace_image.to_owned(),
+                disk_image: disk_image.to_owned(),
+                verity_root_hash: verity_root_hash.to_owned(),
+                verity_salt: verity_salt.to_owned(),
+                boots_systemd: false,
+            });
+        }
+        Ok(Self {
+            runtime_image: runtime_image.to_owned(),
+            workspace_disks: parsed_disks,
+        })
+    }
+
     /// [`STANDARD_RUNTIME_IMAGE_ENV`] and [`STANDARD_IMAGE_DISK_ENV`]: both,
     /// or neither for a deployment with no `standard` workspace. Anything
     /// else is refused, so a typo stops orchestration instead of rendering a
@@ -110,42 +233,69 @@ impl StandardRuntime {
         }
         Ok(Some(Self {
             runtime_image: runtime_image.to_owned(),
-            image_disk: reference.to_owned(),
-            image_disk_id: image_disk_id.to_owned(),
-            build_id: build_id.to_owned(),
-            workspace_image: workspace_image.to_owned(),
-            boots_systemd: false,
+            workspace_disks: vec![StandardWorkspaceDisk {
+                workspace_image: workspace_image.to_owned(),
+                disk_image: reference.to_owned(),
+                verity_root_hash: image_disk_id.to_owned(),
+                verity_salt: build_id.to_owned(),
+                boots_systemd: false,
+            }],
         }))
     }
 
-    /// This runtime, booting systemd when its disk was built from a
+    /// This runtime, booting systemd for every disk built from a
     /// digest-pinned image of the systemd workspace repository: a disk is the
     /// kind of the image it holds, by the rule a `commodity` create follows
     /// (docs/dev/SYSTEMD-WORKSPACE.md, "On the `standard` profile").
     pub fn with_systemd_repository(mut self, images: &RuntimeImages) -> Self {
-        self.boots_systemd =
-            images.systemd_workspace(&self.workspace_image) == SystemdWorkspaceImage::Pinned;
+        for disk in &mut self.workspace_disks {
+            disk.boots_systemd =
+                images.systemd_workspace(&disk.workspace_image) == SystemdWorkspaceImage::Pinned;
+        }
         self
     }
 
-    /// [`POD_RUNTIME_WORKSPACE_INIT_ENV`] for this runtime's disk.
+    /// All configured workspace disks, in configuration order.
+    pub fn workspace_disks(&self) -> &[StandardWorkspaceDisk] {
+        &self.workspace_disks
+    }
+
+    /// The primary (first configured) workspace disk.
+    pub fn primary_disk(&self) -> &StandardWorkspaceDisk {
+        self.workspace_disks
+            .first()
+            .expect("StandardRuntime always holds at least one workspace disk")
+    }
+
+    /// Look up the published disk whose workspace image shares `image`'s
+    /// manifest digest, whatever registry it names.
+    pub fn disk_for(&self, image: &str) -> Option<&StandardWorkspaceDisk> {
+        let digest = manifest_digest(image)?;
+        self.workspace_disks
+            .iter()
+            .find(|disk| manifest_digest(&disk.workspace_image) == Some(digest))
+    }
+
+    /// The disk matching `image` by manifest digest, or [`Self::primary_disk`]
+    /// when rendering against an arbitrary test image.
+    pub fn disk_for_or_primary(&self, image: &str) -> &StandardWorkspaceDisk {
+        self.disk_for(image).unwrap_or_else(|| self.primary_disk())
+    }
+
+    /// [`POD_RUNTIME_WORKSPACE_INIT_ENV`] for this runtime's primary disk.
     pub fn workspace_init(&self) -> &'static str {
-        if self.boots_systemd {
-            POD_RUNTIME_WORKSPACE_INIT_SYSTEMD
-        } else {
-            POD_RUNTIME_WORKSPACE_INIT_IMAGE
-        }
+        self.primary_disk().workspace_init()
     }
 
-    /// The workspace image this disk was built from, by digest.
+    /// The workspace image the primary disk was built from, by digest.
     pub fn workspace_image(&self) -> &str {
-        &self.workspace_image
+        self.primary_disk().workspace_image()
     }
 
-    /// Whether this disk boots systemd as its container's first process
+    /// Whether the primary disk boots systemd as its container's first process
     /// ([`Self::with_systemd_repository`]).
     pub fn boots_systemd(&self) -> bool {
-        self.boots_systemd
+        self.primary_disk().boots_systemd()
     }
 
     /// The runtime image the Pod's one container runs, by digest.
@@ -165,26 +315,22 @@ impl StandardRuntime {
             })
     }
 
-    /// The published workspace disk the Pod mounts read-only, by digest.
+    /// The primary published workspace disk the Pod mounts read-only, by digest.
     pub fn image_disk(&self) -> &str {
-        &self.image_disk
+        self.primary_disk().disk_image()
     }
 
-    /// The Pod's one image volume, its workspace disk, exactly as rendered.
-    /// A warm member's first bind admits this volume and no other image
-    /// volume (#5602).
+    /// The Pod's one image volume for the primary workspace disk, exactly as
+    /// rendered. A warm member's first bind admits this volume and no other
+    /// image volume (#5602).
     pub fn image_disk_volume(&self) -> Value {
-        json!({
-            "name": IMAGE_DISK_VOLUME,
-            "image": { "reference": self.image_disk, "pullPolicy": "IfNotPresent" },
-        })
+        self.primary_disk().image_disk_volume()
     }
 
-    /// Whether the VM boots `image`: it has the manifest digest of the
-    /// workspace image the disk was built from, whatever registry it names.
+    /// Whether the VM boots `image`: some configured workspace disk has the
+    /// manifest digest of `image`, whatever registry it names.
     pub fn boots(&self, image: &str) -> bool {
-        manifest_digest(image)
-            .is_some_and(|digest| Some(digest) == manifest_digest(&self.workspace_image))
+        self.disk_for(image).is_some()
     }
 
     /// [`Self::parse`] of this process's environment, with its configured
@@ -335,7 +481,8 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
     };
     anyhow::ensure!(
         opts.standard_runtime.is_some(),
-        "the standard runtime profile needs {STANDARD_RUNTIME_IMAGE_ENV} and {STANDARD_IMAGE_DISK_ENV}; see docs/CONFIGURATION.md"
+        "the standard runtime profile needs {SANDBOX_RUNTIME_CONFIG_JSON_ENV} (standard section) \
+         or {STANDARD_RUNTIME_IMAGE_ENV} and {STANDARD_IMAGE_DISK_ENV}; see docs/CONFIGURATION.md"
     );
     anyhow::ensure!(
         opts.disk_gib >= MIN_DISK_GIB,
@@ -421,12 +568,13 @@ pub(super) fn pod_spec(
             { "name": "codewire-run", "mountPath": "/codewire/run" },
         ],
     });
-    let mut volumes = vec![runtime.image_disk_volume(), run_volume()];
+    let disk = runtime.disk_for_or_primary(&opts.image);
+    let mut volumes = vec![disk.image_disk_volume(), run_volume()];
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
     ws["env"]
         .as_array_mut()
         .expect("workspace env")
-        .extend(settings(opts, runtime, egress));
+        .extend(settings(opts, runtime, disk, egress));
     apply_daemon_ready_probes(&mut ws, &opts.runtime_profile_spec());
 
     let mut spec = Map::new();
@@ -472,6 +620,7 @@ fn egress_mode(_opts: &TemplateOpts) -> &'static str {
 fn settings(
     opts: &TemplateOpts,
     runtime: &StandardRuntime,
+    disk: &StandardWorkspaceDisk,
     egress: &HostedEgressTemplate,
 ) -> Vec<Value> {
     let mut entries = vec![
@@ -500,16 +649,19 @@ fn settings(
         (POD_RUNTIME_EGRESS_MODE_ENV, egress_mode(opts).to_owned()),
         (
             POD_RUNTIME_WORKSPACE_IMAGE_ENV,
-            runtime.workspace_image.clone(),
+            disk.workspace_image().to_owned(),
         ),
         (
             POD_RUNTIME_WORKSPACE_INIT_ENV,
-            runtime.workspace_init().to_owned(),
+            disk.workspace_init().to_owned(),
         ),
-        (POD_RUNTIME_IMAGE_DISK_ID_ENV, runtime.image_disk_id.clone()),
+        (
+            POD_RUNTIME_IMAGE_DISK_ID_ENV,
+            disk.verity_root_hash().to_owned(),
+        ),
         (
             POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
-            runtime.build_id.clone(),
+            disk.verity_salt().to_owned(),
         ),
         (
             POD_RUNTIME_PLATFORM_PEERS_ENV,

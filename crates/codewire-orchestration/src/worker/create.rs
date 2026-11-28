@@ -308,6 +308,11 @@ pub struct SandboxWorkerCfg {
     pub warm_pool_max_node_percent: String,
     /// Optional runtime profile override for shared warm pools.
     pub warm_pool_runtime_profile: String,
+    /// Typed sandbox runtime configuration parsed from
+    /// `SANDBOX_RUNTIME_CONFIG_JSON` or `SANDBOX_RUNTIME_CONFIG_FILE` (#6735).
+    /// When `Some`, supersedes `runtime_profile`, `standard_runtime`, and the
+    /// legacy `warm_pool_*` string fields.
+    pub runtime_config: Option<crate::sandbox::runtime_config::SandboxRuntimeConfig>,
     /// `SANDBOX_COORDINATOR_EXTRA_ROOTS=true` mounts the public
     /// `codewire-coordinator-extra-roots` bundle into identity-free workspaces
     /// so the daemon can verify a local cluster's coordinator. Dev and
@@ -442,7 +447,31 @@ impl SandboxWorkerCfg {
         let credential_runtime =
             crate::sandbox::template::CredentialRuntimeTemplateConfig::from_env(&sandbox_namespace)
                 .expect("platform credential runtime configuration must be complete and canonical");
-        let runtime_profile = std::env::var("SANDBOX_RUNTIME_PROFILE").unwrap_or_default();
+        let runtime_config = crate::sandbox::runtime_config::SandboxRuntimeConfig::from_env()
+            .unwrap_or_else(|error| panic!("{error}"));
+        let runtime_profile = match &runtime_config {
+            Some(config) => config.default_profile.clone(),
+            None => std::env::var("SANDBOX_RUNTIME_PROFILE").unwrap_or_default(),
+        };
+        let standard_runtime = match &runtime_config {
+            Some(config) => config
+                .standard_runtime(crate::sandbox::runtime_images::configured())
+                .unwrap_or_else(|error| panic!("{error}")),
+            None => None,
+        };
+        let (warm_pool_shapes, warm_pool_max_node_percent, warm_pool_runtime_profile) =
+            if runtime_config.is_some() {
+                (String::new(), String::new(), String::new())
+            } else {
+                (
+                    std::env::var(crate::sandbox::warm_pool::WARM_POOL_SHAPES_ENV)
+                        .unwrap_or_default(),
+                    std::env::var(crate::worker::warm_pool::MAX_NODE_PERCENT_ENV)
+                        .unwrap_or_default(),
+                    std::env::var(crate::sandbox::warm_pool::WARM_POOL_RUNTIME_PROFILE_ENV)
+                        .unwrap_or_default(),
+                )
+            };
         let raw_storage_class =
             std::env::var(crate::sandbox::template::WORKSPACE_STORAGE_CLASS_ENV)
                 .unwrap_or_default();
@@ -505,7 +534,7 @@ impl SandboxWorkerCfg {
             derp_host: getenv("DERP_HOST", ""),
             // Read by main, which can fail startup on a malformed value.
             hosted_egress: Default::default(),
-            standard_runtime: None,
+            standard_runtime,
             derp_port: getenv("DERP_PORT", ""),
             stun_host: getenv("STUN_HOST", ""),
             stun_port: getenv("STUN_PORT", "3478"),
@@ -527,16 +556,10 @@ impl SandboxWorkerCfg {
             debug_tailnet: !std::env::var("CODEWIRE_DEBUG_TAILNET")
                 .unwrap_or_default()
                 .is_empty(),
-            warm_pool_shapes: std::env::var(crate::sandbox::warm_pool::WARM_POOL_SHAPES_ENV)
-                .unwrap_or_default(),
-            warm_pool_max_node_percent: std::env::var(
-                crate::worker::warm_pool::MAX_NODE_PERCENT_ENV,
-            )
-            .unwrap_or_default(),
-            warm_pool_runtime_profile: std::env::var(
-                crate::sandbox::warm_pool::WARM_POOL_RUNTIME_PROFILE_ENV,
-            )
-            .unwrap_or_default(),
+            warm_pool_shapes,
+            warm_pool_max_node_percent,
+            warm_pool_runtime_profile,
+            runtime_config,
             coordinator_extra_roots: getenv("SANDBOX_COORDINATOR_EXTRA_ROOTS", "false") == "true",
             ingress_namespace: getenv("SANDBOX_INGRESS_NAMESPACE", ""),
             ingress_pod_name: getenv("SANDBOX_INGRESS_POD_NAME", ""),
@@ -560,6 +583,64 @@ impl SandboxWorkerCfg {
                     .as_deref(),
             ),
         }
+    }
+    /// Validate and apply a [`SandboxRuntimeConfig`] to this configuration,
+    /// overriding `runtime_profile`, `standard_runtime`, and warm-pool
+    /// settings.
+    pub fn apply_runtime_config(
+        &mut self,
+        config: crate::sandbox::runtime_config::SandboxRuntimeConfig,
+        images: &crate::sandbox::runtime_images::RuntimeImages,
+    ) -> Result<(), crate::sandbox::runtime_config::RuntimeConfigError> {
+        config.validate()?;
+        let standard_runtime = config.standard_runtime(images)?;
+        self.runtime_profile = config.default_profile.clone();
+        self.standard_runtime = standard_runtime;
+        self.warm_pool_shapes.clear();
+        self.warm_pool_max_node_percent.clear();
+        self.warm_pool_runtime_profile.clear();
+        self.runtime_config = Some(config);
+        Ok(())
+    }
+
+    /// Whether warm pools are configured via either `SANDBOX_RUNTIME_CONFIG_JSON`
+    /// or the legacy `SANDBOX_WARM_POOL_SHAPES` variable.
+    pub fn has_warm_pools_configured(&self) -> bool {
+        match &self.runtime_config {
+            Some(config) => config.has_warm_pools(),
+            None => !self.warm_pool_shapes.trim().is_empty(),
+        }
+    }
+
+    /// Resolve configured warm pools from `SANDBOX_RUNTIME_CONFIG_JSON` when
+    /// present, or fall back to the legacy `SANDBOX_WARM_POOL_*` strings.
+    pub fn configured_warm_pools(
+        &self,
+    ) -> anyhow::Result<Option<crate::sandbox::runtime_config::ResolvedWarmPools>> {
+        if let Some(config) = &self.runtime_config {
+            return Ok(config.resolved_warm_pools());
+        }
+        let configured = crate::sandbox::warm_pool::parse_warm_pool_shapes(&self.warm_pool_shapes)?;
+        if configured.is_empty() {
+            return Ok(None);
+        }
+        let max_node_percent =
+            crate::worker::warm_pool::parse_max_node_percent(&self.warm_pool_max_node_percent)?;
+        let legacy_profile = (!self.warm_pool_runtime_profile.trim().is_empty())
+            .then(|| self.warm_pool_runtime_profile.trim().to_owned());
+        let pools = configured
+            .into_iter()
+            .map(
+                |configured| crate::sandbox::runtime_config::ResolvedWarmPool {
+                    configured,
+                    profile: legacy_profile.clone(),
+                },
+            )
+            .collect();
+        Ok(Some(crate::sandbox::runtime_config::ResolvedWarmPools {
+            max_node_percent,
+            pools,
+        }))
     }
 }
 
@@ -650,7 +731,18 @@ pub fn render_configured_warm_pool(
     shape: WorkspaceShape,
     replicas: i32,
 ) -> anyhow::Result<WarmPoolObjects> {
-    let opts = KubernetesRenderConfig::from(cfg).pool(shape)?;
+    render_configured_warm_pool_for_profile(cfg, shape, replicas, None)
+}
+
+/// [`render_configured_warm_pool`] with an optional per-pool runtime profile
+/// override (`SANDBOX_RUNTIME_CONFIG_JSON`'s `warm_pool.pools[].profile`).
+pub fn render_configured_warm_pool_for_profile(
+    cfg: &SandboxWorkerCfg,
+    shape: WorkspaceShape,
+    replicas: i32,
+    profile_override: Option<&str>,
+) -> anyhow::Result<WarmPoolObjects> {
+    let opts = KubernetesRenderConfig::from(cfg).pool_for_profile(shape, profile_override)?;
     render_warm_pool(
         &cfg.sandbox_namespace,
         &opts,

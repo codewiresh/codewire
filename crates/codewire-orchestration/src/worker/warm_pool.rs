@@ -27,15 +27,15 @@ use prometheus::{register_int_counter_vec, register_int_gauge};
 use tokio::sync::watch;
 
 use super::WorkerContext;
-use super::create::{SandboxWorkerCfg, render_configured_warm_pool};
+use super::create::{SandboxWorkerCfg, render_configured_warm_pool_for_profile};
 use super::image_cache::ImageCacheConfig;
 use super::loops::Leadership;
 use crate::runtime::{Placement, PoolPass, RuntimeDriver, WantedPool, WantedPools};
-use crate::sandbox::warm_pool::parse_warm_pool_shapes;
+use crate::sandbox::runtime_config::DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_NODE_PERCENT_ENV: &str = "SANDBOX_WARM_POOL_MAX_NODE_PERCENT";
-const DEFAULT_MAX_NODE_PERCENT: u8 = 25;
+const DEFAULT_MAX_NODE_PERCENT: u8 = DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
 /// How long a starting replica waits for its own revision's pools before it
 /// reports ready anyway, so a release never stalls on a pool (#3572).
 pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
@@ -44,7 +44,7 @@ pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
 /// never holds a start that has nothing to warm.
 const ROTATION_CHECK_BOUND: Duration = Duration::from_secs(15);
 
-fn parse_max_node_percent(value: &str) -> anyhow::Result<u8> {
+pub(crate) fn parse_max_node_percent(value: &str) -> anyhow::Result<u8> {
     if value.is_empty() {
         return Ok(DEFAULT_MAX_NODE_PERCENT);
     }
@@ -78,7 +78,7 @@ pub enum Startup {
 /// is drained and removed once unreferenced (review L7), still only on a
 /// capable controller.
 pub fn startup(cfg: &SandboxWorkerCfg, image_cache: anyhow::Result<Option<String>>) -> Startup {
-    if cfg.warm_pool_shapes.trim().is_empty() {
+    if !cfg.has_warm_pools_configured() {
         return Startup::Inert;
     }
     match image_cache.and_then(|namespace| WarmPoolConfig::from_cfg(cfg, namespace)) {
@@ -113,21 +113,27 @@ impl WarmPoolConfig {
         cfg: &SandboxWorkerCfg,
         image_cache_namespace: Option<String>,
     ) -> anyhow::Result<Option<Self>> {
-        let configured = parse_warm_pool_shapes(&cfg.warm_pool_shapes)?;
-        if configured.is_empty() {
+        let Some(resolved) = cfg.configured_warm_pools()? else {
             return Ok(None);
-        }
-        let max_node_percent = parse_max_node_percent(&cfg.warm_pool_max_node_percent)?;
+        };
+        let max_node_percent = resolved.max_node_percent;
         let namespace = cfg.sandbox_namespace.trim();
         anyhow::ensure!(!namespace.is_empty(), "sandbox namespace is not configured");
-        let pools = configured
+        let pools = resolved
+            .pools
             .into_iter()
-            .map(|configured| {
+            .map(|entry| {
                 // Rendered once here only to refuse a configuration that
                 // cannot render; the driver renders what it keeps.
-                render_configured_warm_pool(cfg, configured.shape, configured.members)?;
+                render_configured_warm_pool_for_profile(
+                    cfg,
+                    entry.configured.shape,
+                    entry.configured.members,
+                    entry.profile.as_deref(),
+                )?;
                 Ok(WantedPool {
-                    configured,
+                    configured: entry.configured,
+                    profile: entry.profile,
                     allow_unpinned_images: cfg.allow_diagnostic_runtime,
                 })
             })

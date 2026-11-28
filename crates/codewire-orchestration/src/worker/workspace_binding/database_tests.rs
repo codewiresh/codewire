@@ -2795,6 +2795,7 @@ fn wanted_pool() -> crate::runtime::WantedPool {
     };
     crate::runtime::WantedPool {
         configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 0 },
+        profile: None,
         allow_unpinned_images: false,
     }
 }

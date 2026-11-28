@@ -40,15 +40,38 @@ pub(super) fn pool_born_rendering(
         disk_gib: i64::from(env.disk_gb),
     };
     let config = KubernetesRenderConfig::from(cfg);
+    let profile_override = cfg
+        .configured_warm_pools()
+        .ok()
+        .flatten()
+        .and_then(|resolved| {
+            let env_profile = env.runtime_profile.trim();
+            resolved.pools.into_iter().find_map(|entry| {
+                let effective = entry
+                    .profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|profile| !profile.is_empty())
+                    .unwrap_or_else(|| cfg.runtime_profile.trim());
+                (entry.configured.shape == shape && effective == env_profile)
+                    .then_some(entry.profile)
+            })
+        })
+        .flatten();
     // With the switch on, a pool a create claims from is broker.
     anyhow::ensure!(
-        member.broker || config.pool(shape)?.hosted_egress.is_none(),
+        member.broker
+            || config
+                .pool_for_profile(shape, profile_override.as_deref())?
+                .hosted_egress
+                .is_none(),
         "a member that is not whole broker never binds while hosted egress is on"
     );
-    let rendering = config.pool_of(shape, member)?;
+    let rendering = config.pool_of_profile(shape, profile_override.as_deref(), member)?;
     Ok((
         WantedPool {
             configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 0 },
+            profile: profile_override,
             allow_unpinned_images: cfg.allow_diagnostic_runtime,
         },
         rendering,

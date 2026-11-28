@@ -109,7 +109,7 @@ pub(super) fn pool_birth(
         &observation.runtime.json,
     );
     let expected = config
-        .pool_of(pool.configured.shape, &member)
+        .pool_of_profile(pool.configured.shape, pool.profile.as_deref(), &member)
         .and_then(|opts| render_pool_from(namespace, &opts, pool))
         .map_err(|error| format!("pool rendering: {error:#}"))?
         .objects;
