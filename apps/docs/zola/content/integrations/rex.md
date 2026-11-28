@@ -1,7 +1,7 @@
 ---
 title: Rex
 description: Run commands, open shells and attach to sessions from Rex's command palette, see each session's state with its pane, and run a Rex server inside an environment.
-updated: 2026-11-21
+updated: 2026-11-28
 weight: 1
 aliases: ["/access/rex"]
 ---
@@ -81,9 +81,11 @@ defines: it installs Rex in the environment, and Rex then reaches the server
 by [forwarding its Unix socket](@/access/ssh-and-vscode.md#unix-sockets) over
 SSH, as it does on any machine.
 
-An environment has no systemd, so nothing starts the server at boot. Rex
-starts it the first time it connects, and again the first time after the
-environment has stopped and started.
+Cloud environments run systemd, so `rex server install` enables Rex's user
+service and systemd starts the server automatically whenever the environment
+starts. A local VM has no systemd, so Rex starts the server there the first
+time it connects, and again the first time after the local VM has stopped and
+started.
 
 The commands and output below are from a cloud environment named `my-rex`.
 For a local VM, create it with `--local` and use the host `cw-local-my-rex`;
@@ -103,16 +105,18 @@ rex server install ssh://cw-cloud-my-rex --label my-rex
 Rex connects with `ssh cw-cloud-my-rex`, through the block `cw setup ssh`
 wrote in your [OpenSSH config](@/access/ssh-and-vscode.md#openssh). It prints
 each command it runs in the environment, downloads Rex there, puts `rex` in
-`~/.local/bin` without sudo, starts the server, and adds a host labelled
-`my-rex` to your Rex hosts. Where it has no terminal to ask on, add `--yes`.
-It ends with a warning about systemd, which is expected in an environment:
+`~/.local/bin` without sudo, enables and starts the user service, and adds a
+host labelled `my-rex` to your Rex hosts. Where it has no terminal to ask on,
+add `--yes`:
 
 ```text
 Installed Rex in ~/.local/bin on cw-cloud-my-rex.
 The server on cw-cloud-my-rex answered through ssh.
-warning: cw-cloud-my-rex has no systemd, so nothing starts the server at boot. […]
 Added my-rex to your hosts. Reach it with: rex -S my-rex
 ```
+
+In a local VM, `rex server install` prints a warning that the VM has no
+systemd, which is expected there.
 
 ### Use it from your computer
 
@@ -152,7 +156,7 @@ connection, so there is nothing to keep running on your computer.
 | What happened | The server and its sessions | To reconnect |
 | --- | --- | --- |
 | Your computer disconnected | Keep running | Nothing; the next `rex -S my-rex` reconnects |
-| `cw stop my-rex`, then `cw start my-rex` | Stopped with the environment. The next connection starts the server again, and Rex lists its saved sessions, each with a new shell | Nothing; the next `rex -S my-rex` starts it |
+| `cw stop my-rex`, then `cw start my-rex` | Stopped with the environment. On cloud environments, systemd starts the server again at boot; on local VMs, the next connection starts it. Rex lists its saved sessions, each with a new shell | Nothing; the next `rex -S my-rex` reconnects (or starts it on a local VM) |
 
 While the environment is stopped, a command with `-S my-rex` answers
 `host "my-rex" could not be reached`.
