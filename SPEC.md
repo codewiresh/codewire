@@ -54,6 +54,41 @@ organization and counts toward its plan. A `cw_` **API key** is bound to
 exactly one organization and never inherits its owner's account-wide
 authority ([docs/dev/AUTH-POLICY.md](docs/dev/AUTH-POLICY.md)).
 
+### Automations
+
+Target, not shipped (#6750): an **automation** runs a command or agent
+prompt in a hosted Sandbox on a daily or weekly schedule in a named time
+zone. It can also run on demand.
+Each run records its trigger, status and result. Editing an automation
+affects future runs. The dashboard shows an empty state when the organization
+has no automations. The creation dialog can select a Sandbox preset or save
+and select a new one without leaving the flow. The automation keeps the
+selected Sandbox settings until the owner applies the current preset.
+
+Automations starts disabled for every organization, including organizations
+that already exist. A Codewire global administrator can enable or disable one
+organization in Admin → Organizations. Changes are audited. The dashboard
+offers Automations only for an enabled active organization. The service
+checks the active tenant, current membership, and enablement on every
+Automations request. Automation records and runs belong to exactly one
+organization. Preset selection uses the same organization access rules as
+Sandbox creation.
+
+The automation owner is the execution identity. Only the owner can edit the
+action or start a manual run with that identity. The launch path applies the
+same Sandbox authorization and quota checks for manual and scheduled runs.
+It resolves preset references and credential sources against current access
+at launch. Temporal Schedules supplies calendar triggers. Codewire checks the
+organization flag and the owner's current authority when admitting a run.
+Disabling the organization or removing the owner blocks new runs, including
+triggers that were already queued. Re-enabling the organization resumes future
+occurrences. A retry of the same occurrence uses the same run identity. The
+scheduler carries identifiers for the definition and occurrence. Secret
+values stay in the existing credential delivery path.
+
+The [Automations journey](docs/journeys/automations.md) covers the first run,
+the organization switch, and the scheduled launch boundary (#6750).
+
 ### Environments
 
 An **environment** is the product object: an isolated development machine with

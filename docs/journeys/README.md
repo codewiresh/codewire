@@ -8,6 +8,7 @@ runs the same commands and holds the result to the same standard.
 
 | File | Journey |
 | --- | --- |
+| [automations.md](automations.md) | Create and run a Sandbox automation, switch organizations, and disable scheduling before a launch (#6750). Written first, not yet observed |
 | [tool-compatibility.md](tool-compatibility.md) | Homepage compatibility cards and the Rex/Orca plugin setup guides: branding, links, agent rotation, themes and mobile layout |
 | [agent-quickstart.md](agent-quickstart.md) | Copy a setup prompt or follow the human walkthrough with the public TanStack Router and Vite example |
 | [public-controls.md](public-controls.md) | Public-site pill buttons and rounded segmented controls on the homepage and pricing page |
