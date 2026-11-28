@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="../../theme.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edit Sandbox · Codewire</title>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css">
+  <link rel="stylesheet" href="../../routes/environments.css">
+  <link rel="stylesheet" href="../../routes/terminal.css">
+  <link rel="stylesheet" href="sandbox-preview.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="sandbox-source-fields.js" defer></script>
+  <script src="sandbox-setup.js" defer></script>
+  <script src="edit-sandbox-sources-preview.js?v=sandbox-edit" type="module"></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-workspace">
+    <header class="cw-workspace-header">
+      <div class="cw-workspace-title">
+        <a class="cw-terminal-back" href="sandbox-preview.html" aria-label="Back to Sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></a>
+        <h1>quiet-mesa</h1>
+        <span class="cw-status cw-status--pill" data-tone="success">Running</span>
+      </div>
+      <div class="cw-workspace-actions">
+        <button class="cw-button cw-button--outline cw-button--small" type="button" id="open-source-editor" aria-haspopup="dialog" aria-controls="source-editor" disabled>Edit</button>
+      </div>
+    </header>
+    <div class="cw-workspace-main">
+      <div class="cw-workspace-notices">
+        <p class="cw-alert" id="source-editor-feedback" role="status" hidden></p>
+      </div>
+    </div>
+  </main>
+
+  <dialog class="cw-dialog cw-environment-create cw-sandbox-modal" id="source-editor" aria-labelledby="source-editor-title">
+    <header class="cw-drawer-header">
+      <div class="cw-create-title-row">
+        <div class="cw-sandbox-modal-heading">
+          <button class="cw-icon-button" type="button" data-sandbox-section-back aria-label="Back to Sandbox settings" hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+          <h2 id="source-editor-title" data-sandbox-modal-title tabindex="-1" autofocus>Edit Sandbox</h2>
+        </div>
+        <button class="cw-icon-button" type="button" aria-label="Close Edit Sandbox" data-close-source-editor>
+          <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg>
+        </button>
+      </div>
+    </header>
+    <form class="cw-environment-form" method="dialog" data-environment-form>
+      <div class="cw-drawer-body">
+        <div class="cw-sandbox-modal-overview" data-sandbox-overview>
+          <ul class="cw-sandbox-editor-sections" id="source-editor-sections"></ul>
+          <section class="cw-sandbox-section" id="source-editor-restart" aria-labelledby="source-editor-restart-title" hidden>
+            <header class="cw-create-panel-heading">
+              <h3 class="cw-sandbox-section-title" id="source-editor-restart-title">Restart Sandbox</h3>
+            </header>
+            <p class="cw-field-help" id="source-editor-restart-help">Changing credentials or application secrets restarts quiet-mesa and interrupts active sessions. Workspace data is kept.</p>
+            <label class="cw-choice">
+              <input class="cw-checkbox" type="checkbox" name="allow_restart" aria-describedby="source-editor-restart-help">
+              <span>I confirm the restart</span>
+            </label>
+          </section>
+        </div>
+        <fieldset class="cw-sandbox-editor-panels" id="source-editor-panels" aria-label="Sandbox settings" hidden></fieldset>
+      </div>
+      <footer class="cw-drawer-footer cw-sandbox-modal-footer" data-sandbox-main-actions>
+        <button class="cw-button cw-button--outline" type="button" data-close-source-editor>Cancel</button>
+        <button class="cw-button cw-button--accent" type="submit" disabled>Save changes</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

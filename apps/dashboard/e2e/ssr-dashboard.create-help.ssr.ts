@@ -155,3 +155,51 @@ test.describe("without JavaScript", () => {
     await expect(page.locator("#workspace-image-options option")).toHaveCount(3);
   });
 });
+
+test("Create Sandbox preview restores manual settings when a preset is cleared", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/sandbox-preview.html#sandbox`);
+  const modal = page.getByRole("dialog", { name: "Create Sandbox", exact: true });
+  await expect(modal).toBeInViewport();
+  await expect(modal.getByRole("textbox", { name: "Name", exact: true })).toHaveValue(/^[a-z]+-[a-z]+$/);
+  const preset = modal.getByLabel("Preset", { exact: true });
+  const cpu = modal.getByLabel("CPU", { exact: true });
+  await cpu.selectOption("4000");
+  await preset.selectOption("team-web");
+  await expect(modal.locator("[data-sandbox-preset-summary]")).toContainText("16 GiB RAM");
+  await expect(cpu).toBeHidden();
+  await preset.selectOption("");
+  await expect(cpu).toHaveValue("4000");
+
+  const network = modal.getByRole("button", { name: /^Network policy/ });
+  await network.click();
+  await expect(page.getByRole("heading", { name: "Network policy", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
+  await page.getByRole("radio", { name: "locked", exact: true }).check();
+  await page.getByRole("button", { name: "Back to Sandbox settings" }).click();
+  await expect(network).toContainText("locked");
+});
+
+test("Sandbox workspace preview edits ports, network policy, and credential sources together", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/edit-sandbox-sources-preview.html`);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Edit Sandbox", exact: true });
+  await expect(editor).toBeInViewport();
+  await editor.getByLabel("Internal port", { exact: true }).fill("8080");
+  await editor.getByRole("button", { name: /^Network policy/ }).click();
+  await page.getByRole("radio", { name: "review-only", exact: true }).check();
+  await page.getByRole("button", { name: "Back to Sandbox settings" }).click();
+  await editor.getByLabel("Include organization secrets", { exact: true }).check();
+  const save = editor.getByRole("button", { name: "Save changes", exact: true });
+  await expect(save).toBeDisabled();
+  await editor.getByLabel("I confirm the restart", { exact: true }).check();
+  await save.click();
+  await expect(page.getByText("Sandbox settings saved in this preview.")).toBeVisible();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(editor.getByLabel("Internal port", { exact: true })).toHaveValue("8080");
+  await expect(editor.getByRole("button", { name: /^Network policy/ })).toContainText("review-only");
+  await expect(editor.getByLabel("Include organization secrets", { exact: true })).toBeChecked();
+});

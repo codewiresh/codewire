@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="../../theme.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'none'">
+  <title>Sandboxes · Codewire</title>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css">
+  <link rel="stylesheet" href="../../routes/environments.css">
+  <link rel="stylesheet" href="sandbox-preview.css">
+  <script src="sandbox-repositories.js" defer></script>
+  <script src="sandbox-source-fields.js" defer></script>
+  <script src="sandbox-setup.js" defer></script>
+  <script src="sandbox-preview.js" type="module"></script>
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main-inner">
+    <div class="cw-page">
+      <section aria-labelledby="sandbox-list-title" data-screen="sandboxes">
+        <header class="cw-page-header">
+          <div class="cw-page-header-row">
+            <h1 class="cw-page-title" id="sandbox-list-title" tabindex="-1">Sandboxes</h1>
+            <a class="cw-button cw-button--accent" href="#sandbox" aria-haspopup="dialog">Create Sandbox</a>
+          </div>
+        </header>
+        <ul class="cw-list">
+          <li><a class="cw-nav-link" href="edit-sandbox-sources-preview.html">quiet-mesa</a></li>
+        </ul>
+      </section>
+
+      <section aria-label="Create Sandbox" data-screen="sandbox" hidden>
+        <dialog class="cw-dialog cw-environment-create cw-sandbox-modal" id="sandbox-drawer" aria-labelledby="sandbox-create-title">
+          <header class="cw-drawer-header">
+            <div class="cw-create-title-row">
+              <div class="cw-sandbox-modal-heading">
+                <button class="cw-icon-button" type="button" data-sandbox-section-back aria-label="Back to Sandbox settings" hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+                <h1 id="sandbox-create-title" data-sandbox-modal-title tabindex="-1">Create Sandbox</h1>
+              </div>
+              <a class="cw-icon-button" href="#sandboxes" aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+            </div>
+          </header>
+          <form class="cw-environment-form" id="sandbox-create-form" data-environment-form autocomplete="off">
+            <div class="cw-drawer-body" id="standalone-sandbox-setup">
+              <p class="cw-alert cw-alert--success" id="sandbox-create-feedback" role="status" hidden></p>
+            </div>
+            <footer class="cw-drawer-footer cw-sandbox-modal-footer" data-sandbox-main-actions>
+              <button class="cw-button cw-button--outline" id="save-sandbox-preset" type="button">Save as preset</button>
+              <button class="cw-button cw-button--accent" type="submit">Create Sandbox</button>
+            </footer>
+            <footer class="cw-drawer-footer cw-sandbox-modal-footer" data-sandbox-name-actions hidden>
+              <button class="cw-button cw-button--outline" type="button" data-cancel-preset-name>Cancel</button>
+              <button class="cw-button cw-button--accent" type="button" data-confirm-preset-name>Save preset</button>
+            </footer>
+          </form>
+        </dialog>
+      </section>
+
+      <section aria-labelledby="presets-title" data-screen="presets" hidden>
+        <header class="cw-page-header cw-page-header--stacked">
+          <div class="cw-page-header-row">
+            <h1 class="cw-page-title" id="presets-title" tabindex="-1">Presets</h1>
+            <a class="cw-button" href="#preset/new"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>New preset</span></a>
+          </div>
+          <p class="cw-page-description">Save resources and runtime settings for Sandboxes.</p>
+        </header>
+        <div class="cw-table-shell">
+          <table class="cw-table cw-preset-table" aria-labelledby="presets-title">
+            <thead><tr><th scope="col">Preset</th><th scope="col">Resources</th><th scope="col"><span class="cw-sr-only">Actions</span></th></tr></thead>
+            <tbody id="preset-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="preset-edit-title" data-screen="preset" hidden>
+        <a class="cw-sandbox-preview-back" id="preset-back" href="#presets"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg><span>Presets</span></a>
+        <header class="cw-page-header"><div><h1 class="cw-page-title" id="preset-edit-title" tabindex="-1">New preset</h1></div></header>
+        <form id="preset-edit-form" class="cw-sandbox-preview-stack">
+          <section class="cw-card" aria-labelledby="preset-basics-title">
+            <header class="cw-card-header"><h2 class="cw-card-title" id="preset-basics-title">Preset details</h2></header>
+            <div class="cw-card-content cw-sandbox-preview-fields">
+              <div class="cw-field">
+                <label class="cw-label" for="preset-name">Name</label>
+                <input class="cw-input" id="preset-name" name="name" maxlength="80" required placeholder="Team web">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="preset-description">Description</label>
+                <input class="cw-input" id="preset-description" name="description" maxlength="140" placeholder="Web development with Redis tools">
+              </div>
+            </div>
+          </section>
+          <section class="cw-card" aria-labelledby="preset-runtime-title">
+            <header class="cw-card-header"><div><h2 class="cw-card-title" id="preset-runtime-title">Resources and runtime</h2><p class="cw-card-description">These defaults apply when someone selects this preset.</p></div></header>
+            <div class="cw-card-content cw-sandbox-preview-stack" id="preset-runtime-fields"></div>
+          </section>
+          <footer class="cw-sandbox-preview-form-actions">
+            <p class="cw-field-help">Choose repositories and credentials when you configure a Sandbox.</p>
+            <div class="cw-sandbox-preview-actions">
+              <a class="cw-button cw-button--outline" id="preset-cancel" href="#presets">Cancel</a>
+              <button class="cw-button" type="submit">Save preset</button>
+            </div>
+          </footer>
+        </form>
+      </section>
+
+    </div>
+  </main>
+
+  <dialog class="cw-dialog" id="sandbox-github-connection" aria-labelledby="sandbox-github-connection-title">
+    <header class="cw-dialog-header"><h2 id="sandbox-github-connection-title">GitHub connection</h2></header>
+    <dl class="cw-dialog-body cw-sandbox-preview-summary">
+      <div><dt>Account</dt><dd id="sandbox-github-account"></dd></div>
+      <div><dt>Status</dt><dd>Connected</dd></div>
+    </dl>
+    <form class="cw-dialog-actions" method="dialog">
+      <button class="cw-button" autofocus>Done</button>
+    </form>
+  </dialog>
+
+  <template id="sandbox-preset-name-template">
+    <div class="cw-field" hidden>
+      <label class="cw-label" for="sandbox-new-preset-name">Name</label>
+      <input class="cw-input" id="sandbox-new-preset-name" type="text" maxlength="80" placeholder="e.g. Team workspace" aria-describedby="sandbox-new-preset-error">
+      <p class="cw-field-error" id="sandbox-new-preset-error" data-sandbox-preset-name-error role="alert" hidden>Enter a name for the preset.</p>
+    </div>
+  </template>
+
+  <template id="bash-editor-template">
+    <div class="cw-bash-editor">
+      <div class="cw-bash-toolbar">
+        <span class="cw-badge">Bash</span>
+        <div class="cw-bash-actions">
+          <input type="file" accept=".bash,.sh,text/plain" data-bash-editor-file aria-label="Choose Bash script" hidden>
+          <button type="button" class="cw-button cw-button--ghost cw-button--small" data-choose-bash-file>Choose file</button>
+          <button type="button" class="cw-icon-button" data-copy-bash disabled>
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="cw-bash-rows">
+        <div class="cw-bash-gutter" aria-hidden="true"><pre class="cw-bash-numbers"></pre></div>
+      </div>
+      <div class="cw-bash-footer">
+        <span>Files up to 64 KB</span><span data-bash-editor-feedback role="status"></span>
+      </div>
+    </div>
+  </template>
+
+  <template id="sandbox-repository-picker-template">
+    <div class="cw-sandbox-repository-picker">
+      <header class="cw-sandbox-repository-actions">
+        <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="button" data-open-repository-picker aria-expanded="false" popovertarget="sandbox-repository-options">
+          <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add repository</span>
+        </button>
+      </header>
+      <div class="cw-sandbox-repository-options" id="sandbox-repository-options" data-repository-options popover="auto">
+        <div class="cw-field">
+          <label class="cw-sr-only" for="sandbox-repository-search">Search GitHub or paste a Git URL</label>
+          <input class="cw-input" id="sandbox-repository-search" type="text" placeholder="Search GitHub or paste a Git URL" inputmode="search" autocomplete="off" spellcheck="false" data-repository-search autofocus>
+        </div>
+        <ul class="cw-sandbox-repository-results" aria-label="GitHub repositories" data-repository-results></ul>
+        <button class="cw-button cw-button--outline cw-button--small" type="button" data-add-pasted-repository hidden>Add URL</button>
+        <p class="cw-field-help" data-repository-picker-status role="status" hidden></p>
+        <button class="cw-button cw-button--outline cw-button--small" type="button" data-connect-sandbox-github hidden>Connect GitHub</button>
+        <button class="cw-link-button cw-sandbox-github-account" type="button" data-sandbox-github-account-button hidden></button>
+      </div>
+      <ul class="cw-sandbox-repository-list" aria-label="Selected repositories" data-selected-repositories></ul>
+      <p class="cw-sandbox-repository-empty" data-repository-empty>No repositories selected.</p>
+    </div>
+  </template>
+
+  <template id="sandbox-selected-repository-row">
+    <li class="cw-sandbox-repository-row">
+      <span></span>
+      <button class="cw-icon-button" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+    </li>
+  </template>
+
+  <template id="sandbox-section-summary">
+    <button class="cw-row-button cw-sandbox-section-toggle" type="button">
+      <span class="cw-sandbox-section-name"></span>
+      <span class="cw-sandbox-section-value"></span>
+      <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+    </button>
+  </template>
+
+  <template id="sandbox-name-control">
+    <div class="cw-input-group">
+      <button class="cw-icon-button" type="button" aria-label="Generate a new Sandbox name" title="Generate a new Sandbox name" data-generate-sandbox-name>
+        <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg?v=sandbox-name#icon-refresh"/></svg>
+      </button>
+      <span class="cw-sr-only" role="status" data-sandbox-name-announcement></span>
+    </div>
+  </template>
+
+  <template id="sandbox-network-policy-template">
+    <section aria-labelledby="sandbox-network-policy-title">
+      <h3 id="sandbox-network-policy-title" hidden>Network policy</h3>
+      <fieldset class="cw-sandbox-editor-panels">
+        <legend class="cw-sr-only">Available network policies</legend>
+        <ul class="cw-sandbox-option-list">
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-default-name">No policy selected</span>
+                <small id="network-policy-default-details">Use the default network access for this Sandbox.</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="" aria-labelledby="network-policy-default-name" aria-describedby="network-policy-default-details" checked>
+            </label>
+          </li>
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-open-name">open</span>
+                <small id="network-policy-open-details">Public destinations on TCP ports 22, 80, and 443.</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="open" aria-labelledby="network-policy-open-name" aria-describedby="network-policy-open-details">
+            </label>
+          </li>
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-locked-name">locked</span>
+                <small id="network-policy-locked-details">No public destinations. Terminal and SSH access stay available.</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="locked" aria-labelledby="network-policy-locked-name" aria-describedby="network-policy-locked-details">
+            </label>
+          </li>
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-docs-and-crates-name">docs-and-crates</span>
+                <small id="network-policy-docs-and-crates-details">docs.rs (443) · *.crates.io (22, 80, 443) · crates.io (443)</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="docs-and-crates" aria-labelledby="network-policy-docs-and-crates-name" aria-describedby="network-policy-docs-and-crates-details">
+            </label>
+          </li>
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-ci-runners-name">ci-runners</span>
+                <small id="network-policy-ci-runners-details">github.com, api.github.com, and registry.npmjs.org on TCP 443.</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="ci-runners" aria-labelledby="network-policy-ci-runners-name" aria-describedby="network-policy-ci-runners-details">
+            </label>
+          </li>
+          <li>
+            <label class="cw-sandbox-policy-option">
+              <span class="cw-sandbox-policy-copy">
+                <span id="network-policy-review-only-name">review-only</span>
+                <small id="network-policy-review-only-details">github.com on TCP 443.</small>
+              </span>
+              <input class="cw-radio" type="radio" name="network_policy" value="review-only" aria-labelledby="network-policy-review-only-name" aria-describedby="network-policy-review-only-details">
+            </label>
+          </li>
+        </ul>
+      </fieldset>
+    </section>
+  </template>
+
+  <template id="sandbox-preset-template">
+    <div class="cw-field">
+      <div class="cw-sandbox-preset-label">
+        <label class="cw-label cw-sandbox-section-title" for="sandbox-preset-picker">Preset</label>
+        <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="#presets">Manage presets</a>
+      </div>
+      <select class="cw-select" id="sandbox-preset-picker" data-sandbox-presets></select>
+      <p class="cw-field-help" data-sandbox-preset-summary hidden></p>
+      <div class="cw-sandbox-preset-actions" data-sandbox-preset-actions hidden>
+        <p class="cw-field-help" data-sandbox-preset-status role="status"></p>
+        <button class="cw-button cw-button--outline cw-button--small" type="button" data-sandbox-reset hidden>Reset to preset</button>
+        <button class="cw-button cw-button--outline cw-button--small" type="button" data-sandbox-apply hidden>Apply current preset</button>
+      </div>
+    </div>
+    <div class="cw-sandbox-preset-divider" data-sandbox-preset-divider><span>or</span></div>
+  </template>
+
+  <template id="preset-table-row">
+    <tr>
+      <th scope="row"><strong></strong><small></small></th>
+      <td><span></span><small></small></td>
+      <td><a class="cw-button cw-button--outline cw-button--small">Edit</a></td>
+    </tr>
+  </template>
+
+</body>
+</html>
