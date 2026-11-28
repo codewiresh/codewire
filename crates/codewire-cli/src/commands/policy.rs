@@ -21,6 +21,8 @@ use super::*;
 mod platform;
 mod refusal_log;
 
+pub(crate) use refusal_log::cloud::info_line as refusal_info_line;
+
 /// The one refusal for a server with network policies turned off, from
 /// `cw policy`, `create --policy` and `update --policy` alike
 /// (docs/dev/CLI-PARITY.md, P4), or `None` for any other error. It keeps the
@@ -36,10 +38,6 @@ pub(crate) fn policies_disabled(error: &codewire_client::ClientError) -> Option<
         )
     })
 }
-
-/// `cw --cloud policy log`'s answer until hosted Sandboxes keep a log (#4000).
-const NO_HOSTED_REFUSAL_LOG: &str =
-    "hosted Sandboxes have no refusal log yet; `cw --local policy log ENV` shows a local VM's";
 
 /// The ports a target gets when it names none: those `web` allows, so an
 /// allowed Git host also works over SSH.
@@ -113,7 +111,9 @@ pub(crate) enum PolicyCommand {
     Check(PolicyCheckArgs),
     #[command(about = "Delete a network policy no environment selects")]
     Delete(PolicyDeleteArgs),
-    #[command(about = "Show what a running local VM's network policy refused, and why")]
+    #[command(
+        about = "Show what a network policy refused, and why: a running local VM's, or with --cloud a Sandbox's"
+    )]
     Log(refusal_log::PolicyLogArgs),
 }
 
@@ -231,7 +231,9 @@ pub(crate) async fn handle_policy_command(
         eprintln!("Policies on this computer; your organization's are in `cw --cloud policy ls`:");
     }
     if let PolicyCommand::Log(log) = args.command {
-        anyhow::ensure!(!platform, NO_HOSTED_REFUSAL_LOG);
+        if platform {
+            return refusal_log::cloud::handle(globals, log).await;
+        }
         return refusal_log::handle(log).await;
     }
     if platform {

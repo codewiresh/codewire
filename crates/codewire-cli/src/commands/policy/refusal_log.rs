@@ -27,9 +27,15 @@ const MIN_SHORTENED: usize = 12;
 pub(crate) struct PolicyLogArgs {
     #[arg(
         value_name = "ENV",
-        help = "The running local VM whose refusals to show"
+        help = "The running local VM, or with --cloud the Sandbox, whose refusals to show"
     )]
     pub(crate) env: String,
+    #[arg(
+        long,
+        value_name = "WHEN",
+        help = "With --cloud: refusals since a duration ago, such as 24h or 90d, or a time; 7d by default"
+    )]
+    pub(crate) since: Option<String>,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
@@ -373,6 +379,11 @@ fn table(rows: &[Row], now_unix_ms: i64, columns: usize) -> String {
 /// revision of the user's policy gets none either, since an edit since may
 /// already allow it; `current` names each policy's current revision.
 fn next_step(rows: &[Row], current: &HashMap<String, u32>) -> Option<String> {
+    next_step_for(rows, current, "--local")
+}
+
+/// [`next_step`] for the store `flag` names, `--local` or `--cloud`.
+fn next_step_for(rows: &[Row], current: &HashMap<String, u32>, flag: &str) -> Option<String> {
     let row = rows
         .iter()
         .find(|row| row.allow_target().is_some() && row.policy.is_some())?;
@@ -380,10 +391,10 @@ fn next_step(rows: &[Row], current: &HashMap<String, u32>) -> Option<String> {
     match BuiltinPolicy::from_name(policy) {
         Some(BuiltinPolicy::Open | BuiltinPolicy::Web) => None,
         Some(BuiltinPolicy::Locked) => Some(format!(
-            "cw --local policy create NAME --from locked --allow {target}"
+            "cw {flag} policy create NAME --from locked --allow {target}"
         )),
         None if current.get(policy) == Some(&row.policy.as_ref()?.1) => {
-            Some(format!("cw --local policy allow {policy} {target}"))
+            Some(format!("cw {flag} policy allow {policy} {target}"))
         }
         None => None,
     }
@@ -446,6 +457,10 @@ fn now_unix_ms() -> i64 {
 pub(super) async fn handle(args: PolicyLogArgs) -> anyhow::Result<()> {
     use codewire_local_vmm::supervisor_client::EgressRefusalsRead;
 
+    anyhow::ensure!(
+        args.since.is_none(),
+        "--since reads a cloud Sandbox's refusals; a local VM's log lasts one run of the VM"
+    );
     let environment = crate::commands::environment::progress::terminal_text(&args.env);
     let mut client = crate::commands::native::native_client().await?;
     let log = match client.egress_refusals(&args.env).await {
@@ -504,5 +519,6 @@ pub(super) async fn handle(_args: PolicyLogArgs) -> anyhow::Result<()> {
     anyhow::bail!("local network policies need a Linux or macOS host")
 }
 
+pub(super) mod cloud;
 #[cfg(test)]
 mod tests;

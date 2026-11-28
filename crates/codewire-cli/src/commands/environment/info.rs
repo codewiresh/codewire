@@ -247,3 +247,89 @@ pub(crate) fn egress_label(environment: &Environment) -> Option<String> {
 pub(crate) fn env_created_label(environment: &Environment) -> &str {
     trimmed_str(&environment.created_at).unwrap_or("--")
 }
+
+/// `cw info` for a cloud environment.
+pub(super) async fn platform_info(
+    globals: &Globals,
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    args: EnvInfoArgs,
+) -> anyhow::Result<()> {
+    let environment_id =
+        resolve_environment_id(environment_client, org_id, &args.environment).await?;
+    let environment = environment_client
+        .get_environment(org_id, &environment_id)
+        .await
+        .context("get environment")?;
+    // Managed conversations are read only while it runs and isn't suspended (#2982).
+    let attention = if idle_suspend::awake(&environment) {
+        Some(
+            super::super::sessions::agents::managed_attention(
+                globals,
+                super::super::sessions::agents::AttentionEnvironment::Platform {
+                    id: environment_id.clone(),
+                    name: environment.name.clone(),
+                },
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    // Only text says what was refused; JSON reads `cw --cloud policy log`.
+    let refused = match args.output {
+        OutputFormat::Text => {
+            super::super::policy::refusal_info_line(
+                globals,
+                org_id,
+                &environment_id,
+                environment.name.as_deref().unwrap_or(&args.environment),
+            )
+            .await
+        }
+        OutputFormat::Json => None,
+    };
+    print_env_info(
+        &environment,
+        args.output,
+        attention.as_ref(),
+        refused.as_deref(),
+    )?;
+    Ok(())
+}
+
+/// `cw info` for a cloud environment and, while it runs, its managed
+/// conversations that need attention (#2982). The JSON gains
+/// `agents_attention` only when one does.
+pub(crate) fn print_env_info(
+    environment: &Environment,
+    output: OutputFormat,
+    attention: Option<&super::super::sessions::agents::ManagedAttentionReport>,
+    refused: Option<&str>,
+) -> anyhow::Result<()> {
+    match output {
+        OutputFormat::Json => {
+            let mut value = serde_json::to_value(environment)?;
+            if let Some(entries) =
+                attention.and_then(super::super::sessions::agents::managed_attention_json)
+            {
+                value["agents_attention"] = entries;
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?)
+        }
+        OutputFormat::Text => {
+            let mut text = format_env_info_text(environment);
+            if let Some(refused) = refused {
+                text.push_str(refused);
+            }
+            for row in attention
+                .map(super::super::sessions::agents::managed_attention_rows)
+                .unwrap_or_default()
+            {
+                text.push_str(&format!("{:<14} {row}\n", "Attention:"));
+            }
+            print!("{text}")
+        }
+    }
+    Ok(())
+}

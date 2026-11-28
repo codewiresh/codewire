@@ -259,6 +259,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             "resize",
             "extend",
             "report",
+            "audit",
             "access",
             "share",
             "protect",
@@ -579,6 +580,11 @@ enum Command {
         long_about = "Manage network policies: which destinations an environment may reach.\n\nA network policy is named and reusable, and every edit makes a new revision. `open` (every public destination on any TCP port, the default), `web` (every public destination on TCP 22, 80 and 443) and `locked` (nothing) are built in. This is not `cw network`, which manages Mesh networks."
     )]
     Policy(PolicyArgs),
+    #[command(
+        about = "Show a cloud Sandbox's audit log: access, lifecycle, policy, refusals and credential use",
+        long_about = "Show what happened to a cloud Sandbox and through it, newest first, grouped by day: who opened a terminal, SSH, exec, desktop or preview session and from where; created, started, stopped and resized it; changed its network policy; what its network policy refused; and which credentials it used. The last 7 days unless --since says otherwise; events are kept 90 days.\n\n  cw audit app\n  cw audit app --kind refused\n  cw audit app --since 24h --output json\n\nOwners and admins read every Sandbox's log; a member reads the logs of Sandboxes they can open. A local VM has no audit log; its refusals are in `cw --local policy log ENV`."
+    )]
+    Audit(commands::audit::AuditArgs),
     #[command(
         about = "Save, list and remove disk snapshots of stopped environments",
         long_about = "Save, list and remove disk snapshots.\n\nWith --cloud, a snapshot is a hosted environment's workspace disk, private to you, with Codewire's delivered sign-ins cleared from it. It is kept on the storage node that holds the environment's disk and is not backed up: if that node is lost, so is the snapshot. Start environments from one with `cw --cloud create --snapshot NAME [--count N]`; each gets fresh identity.\n\nLocally, a disk snapshot is a reusable copy of a stopped local VM's disks on this host, made in about a second where the filesystem shares blocks between files. Start environments from one with `cw create --local --snapshot NAME [--count N]`; each gets fresh identity.\n\n  cw stop app\n  cw snapshot create app --name good-toolchain\n  cw create --local --snapshot good-toolchain --count 3\n  cw snapshot ls\n  cw snapshot rm good-toolchain"
@@ -1134,6 +1140,7 @@ where
         Command::Credentials(args) => handle_credentials_command(&globals, args).await,
         Command::Identity(args) => handle_identity_command(&globals, args).await,
         Command::Policy(args) => handle_policy_command(&globals, args).await,
+        Command::Audit(args) => commands::audit::handle(&globals, args).await,
         Command::Snapshot(args) => handle_snapshot_command(&globals, args).await,
         Command::Checkpoint(args) => handle_checkpoint_command(&globals, args).await,
         Command::Network { command } => handle_network_command(&globals, command).await,

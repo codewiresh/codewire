@@ -92,8 +92,8 @@ Yesterday
   23:04  policy       Policy changed from open to walk-docs by ana@example.com
   18:02  access       Desktop opened by lee@example.com (admin) from
                       192.0.2.44 · 18:02–18:20
-  17:45  lifecycle    Resized by ana@example.com:
-                      2 vCPU · 4 GiB RAM → 4 vCPU · 8 GiB RAM
+  17:45  lifecycle    Resized by ana@example.com: 2 vCPU · 4 GiB RAM → 4 vCPU ·
+                      8 GiB RAM
   17:40  lifecycle    Snapshot taken by ana@example.com · before-resize
   09:30  lifecycle    Created by ana@example.com · preset Rust
 
@@ -339,7 +339,7 @@ rows are shown.
 
 $ cw info walk-docs          (the one line it adds, among its fields)
 
-Refused:     20 requests in the last 7 days, the last 1m ago; `cw --cloud policy log walk-docs` lists them
+Refused:       20 requests in the last 7 days, the last 1m ago; `cw --cloud policy log walk-docs` lists them
 
 A local VM's line reads "since the VM started" where this reads "in the
 last 7 days"; the rest is the same. It is left out when nothing was refused,

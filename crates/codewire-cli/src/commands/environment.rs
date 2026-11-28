@@ -34,7 +34,9 @@ pub(crate) use idle_stop::format_env_idle_stop_text;
 pub(crate) use idle_stop::print_env_idle_stop_status;
 #[cfg(test)]
 pub(crate) use idle_suspend::format_env_idle_suspend_text;
-pub(crate) use info::{env_created_label, env_state_label, format_env_info_text};
+#[cfg(test)]
+pub(crate) use info::format_env_info_text;
+pub(crate) use info::{env_created_label, env_state_label};
 use platform_create::handle_platform_env_create;
 #[cfg(test)]
 pub(crate) use policy_notice::policy_selection_notice;
@@ -654,28 +656,7 @@ async fn handle_platform_env_command_with_created(
             update::platform(globals, &platform, &environment_client, &org_id, args).await?;
         }
         EnvCommand::Info(args) => {
-            let environment_id =
-                resolve_environment_id(&environment_client, &org_id, &args.environment).await?;
-            let environment = environment_client
-                .get_environment(&org_id, &environment_id)
-                .await
-                .context("get environment")?;
-            // Managed conversations are read only while it runs and isn't suspended (#2982).
-            let attention = if idle_suspend::awake(&environment) {
-                Some(
-                    super::sessions::agents::managed_attention(
-                        globals,
-                        super::sessions::agents::AttentionEnvironment::Platform {
-                            id: environment_id.clone(),
-                            name: environment.name.clone(),
-                        },
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
-            print_env_info(&environment, args.output, attention.as_ref())?;
+            info::platform_info(globals, &environment_client, &org_id, args).await?;
         }
         EnvCommand::Report(args) => {
             let environment_id =
@@ -1951,6 +1932,16 @@ pub(crate) async fn resolve_unified_environment_target(
             .collect();
         platform_match = find_environment_match(&failed, target_ref)?;
     }
+    // Owners and admins read a deleted Sandbox's audit log by ID (SPEC.md
+    // "Sandbox audit log"). When no live Sandbox matched, pass an ID-shaped
+    // reference to orchestration so `AuditService` resolves it under its own
+    // authorization rules.
+    if platform_match.is_none()
+        && matches!(command, "audit" | "policy log")
+        && super::audit::looks_like_deleted_environment_id(target_ref)
+    {
+        platform_match = Some((target_ref.to_owned(), EnvironmentMatchKind::ExactId));
+    }
 
     if placement == Some(EnvironmentPlacement::Platform) {
         let Some((id, _)) = platform_match else {
@@ -2852,38 +2843,6 @@ pub(crate) fn filter_environments(
         })
         .cloned()
         .collect()
-}
-
-/// `cw info` for a cloud environment and, while it runs, its managed
-/// conversations that need attention (#2982). The JSON gains
-/// `agents_attention` only when one does.
-pub(crate) fn print_env_info(
-    environment: &Environment,
-    output: OutputFormat,
-    attention: Option<&super::sessions::agents::ManagedAttentionReport>,
-) -> anyhow::Result<()> {
-    match output {
-        OutputFormat::Json => {
-            let mut value = serde_json::to_value(environment)?;
-            if let Some(entries) =
-                attention.and_then(super::sessions::agents::managed_attention_json)
-            {
-                value["agents_attention"] = entries;
-            }
-            println!("{}", serde_json::to_string_pretty(&value)?)
-        }
-        OutputFormat::Text => {
-            let mut text = format_env_info_text(environment);
-            for row in attention
-                .map(super::sessions::agents::managed_attention_rows)
-                .unwrap_or_default()
-            {
-                text.push_str(&format!("{:<14} {row}\n", "Attention:"));
-            }
-            print!("{text}")
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn print_env_report(

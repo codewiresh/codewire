@@ -2075,6 +2075,7 @@ pub(crate) enum OutputFormat {
     Text,
 }
 
+pub(crate) mod audit;
 mod checkpoint;
 mod collaboration;
 mod core;

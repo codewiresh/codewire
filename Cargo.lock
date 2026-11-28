@@ -1529,6 +1529,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "codewire-access",
+ "codewire-audit-text",
  "codewire-client",
  "codewire-credential-broker",
  "codewire-cw-release",

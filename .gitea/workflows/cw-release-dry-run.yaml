@@ -61,6 +61,7 @@ on:
       - 'crates/codewire-egress-broker/**'
       - 'crates/codewire-egress-front-door/**'
       - 'crates/codewire-egress-front-door-bridge/**'
+      - 'crates/codewire-audit-text/**'
       - 'crates/codewire-egress-policy/**'
       - 'crates/codewire-egress-worker/**'
       - 'crates/codewire-ext4-scrub/**'
