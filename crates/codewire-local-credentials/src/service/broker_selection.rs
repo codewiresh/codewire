@@ -43,6 +43,23 @@ pub(super) async fn selection_change<S: ProtectedStore + 'static>(
         http_providers: config.http_providers.clone(),
         ..existing.config.clone()
     };
+    let profile_advanced = matches!(
+        (&existing.local_profile, asked.local_profile),
+        (Some(prev), Some(next))
+            if prev.environment_id == next.environment_id
+                && prev.profile_id == next.profile_id
+                && next.profile_revision > prev.profile_revision
+    );
+    if profile_advanced {
+        let under_advanced_profile = LocalBrokerProcessConfig {
+            managed_credential_clients: config.managed_credential_clients,
+            ..under_this_policy
+        };
+        if under_advanced_profile != *config || existing.platform != *asked.platform {
+            return Ok(SelectionChange::Refused);
+        }
+        return Ok(SelectionChange::Replace);
+    }
     if under_this_policy != *config
         || existing.projection != *asked.projection
         || existing.platform != *asked.platform

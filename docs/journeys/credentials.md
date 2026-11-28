@@ -1281,17 +1281,29 @@ appears after the page has loaded.
 
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
-Approved, not yet shipped (#6339). Written first.
+Live hot-sync of personal profile and secret edits shipped in #6736 (not yet
+observed on Dev); slot-only in-place placeholder reuse and edit-impact counts
+remain tracked in #6339.
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the
-  dashboard's profile editor; `cw --PLACEMENT ls` and the environment's
-  page, which show its profile and when that profile last changed.
+  dashboard's profile editor and secret editor; opening a new terminal tab or
+  starting a new Agent Chat session in a running Sandbox; starting a stopped
+  Sandbox.
 - **States to exercise:**
+  - a running Sandbox bound to a personal profile when a newly connected
+    provider (Antigravity, Claude, Codex, SSH, or API key) is added to or
+    changed in that profile, followed by opening a new terminal tab or starting
+    a new Agent Chat session without restarting or manually re-picking revision
+    `N+1`;
+  - a plain application secret edited in a bound secret source, followed by
+    opening a new terminal tab or Agent Chat session without restarting;
   - a running environment whose agent is mid-session when its profile's
     Anthropic API key is switched to another;
-  - the same profile then cleared of Anthropic;
-  - a profile selected by two running environments and one stopped one;
+  - the same profile then cleared of Anthropic (`unset`), verifying managed
+    login files / env vars are cleared on new launches;
+  - a profile selected by two running environments and one stopped one, then
+    starting the stopped one and confirming it boots on the latest revision;
   - an edit that starts a direct delivery (the Anthropic API key replaced by
     a Claude sign-in) on a profile one of whose environments another
     organization member can open;

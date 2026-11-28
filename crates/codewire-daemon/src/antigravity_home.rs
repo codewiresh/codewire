@@ -24,8 +24,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::agent_login::{
-    Document, LoginOutcome, LoginState, LoginWriter, PRIVATE_FILE_MODE, Removal, run_login_writer,
-    unix_now,
+    Document, LoginOutcome, LoginState, LoginWriter, PRIVATE_FILE_MODE, Removal, unix_now,
 };
 use crate::delivered_logins::antigravity::codewire_document;
 pub use crate::delivered_logins::antigravity::{
@@ -537,18 +536,29 @@ impl LoginWriter for AntigravityLoginWriter {
     }
 }
 
-pub(crate) async fn run_antigravity_login_writer(
+/// [`run_antigravity_login_writer_with_wakeup`] woken immediately when a
+/// hot-synced epoch activates (#6736).
+pub(crate) async fn run_antigravity_login_writer_with_wakeup(
     writer: AntigravityLoginWriter,
     source: impl AntigravityLoginSource,
     check_period: Duration,
     shutdown: watch::Receiver<bool>,
     settle: Option<crate::login_readiness::Settle>,
+    wakeup: std::sync::Arc<tokio::sync::Notify>,
 ) {
     let ask = || {
         let login = source.antigravity_login();
         async move { AntigravityLoginDelivery::from(login.await) }
     };
-    run_login_writer(writer, ask, check_period, shutdown, settle).await;
+    crate::agent_login::run_login_writer_with_wakeup(
+        writer,
+        ask,
+        check_period,
+        shutdown,
+        settle,
+        wakeup,
+    )
+    .await;
 }
 
 #[cfg(test)]

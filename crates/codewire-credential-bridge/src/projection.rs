@@ -97,17 +97,37 @@ impl CredentialBridge {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<codewire_access::ProjectedPlaceholders, Status> {
+        Ok(self.active_projection(deadline).await?.placeholders)
+    }
+
+    /// The active epoch's placeholders and hot-synced projection config
+    /// (#4001, #6736), waiting until `deadline` for an active epoch.
+    pub async fn active_projection(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<EpochProjection, Status> {
         loop {
             let admitted = self.host_admitted.notified();
             tokio::pin!(admitted);
             admitted.as_mut().enable();
             if let Some(active) = &self.inner.lock().await.active {
-                return Ok(active.placeholders.clone());
+                return Ok(active.projection.clone());
             }
             tokio::time::timeout_at(deadline, admitted)
                 .await
                 .map_err(|_| projection_unavailable())?;
         }
+    }
+
+    /// Snapshot of the currently active epoch's projection config without
+    /// waiting for a host to connect (#6736).
+    pub async fn current_projection(&self) -> Option<EpochProjection> {
+        self.inner
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .map(|active| active.projection.clone())
     }
 
     /// Request only this environment's already-selected values at an actual

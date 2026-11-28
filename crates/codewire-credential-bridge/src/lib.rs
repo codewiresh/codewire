@@ -113,6 +113,22 @@ pub struct CredentialBridgeOutput {
 /// draining one, relaying only the requests already sent on it. A local VM
 /// restored from a VM checkpoint moves the bridge to its new identity with
 /// [`CredentialBridge::rotate_identity`].
+/// Hot-synced epoch projection state carried on `CredentialBridgeOpen`
+/// (#4001, #6736). Material-free.
+#[derive(Clone, Debug, Default)]
+pub struct EpochProjection {
+    pub placeholders: ProjectedPlaceholders,
+    pub managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+    pub projection_selection_sha256: Option<[u8; 32]>,
+}
+
+/// Snapshot broadcast whenever a new bridge epoch activates (#6736).
+#[derive(Clone, Debug, Default)]
+pub struct EpochActivation {
+    pub epoch: u64,
+    pub projection: EpochProjection,
+}
+
 #[derive(Clone)]
 pub struct CredentialBridge {
     /// Written only while `inner` is locked, so an activation that holds
@@ -120,6 +136,7 @@ pub struct CredentialBridge {
     identity: Arc<std::sync::Mutex<BridgeIdentity>>,
     inner: Arc<Mutex<BridgeState>>,
     host_admitted: Arc<Notify>,
+    epochs: Arc<tokio::sync::watch::Sender<EpochActivation>>,
 }
 
 /// The environment and generation a bridge serves: what its Ready frame
@@ -257,8 +274,9 @@ struct ActiveHost {
     streams_request_body: bool,
     /// Whether the host's Open listed WebSocket upgrades.
     websockets: bool,
-    /// The placeholders the host's Open gave the Sandbox to project (#4001).
-    placeholders: ProjectedPlaceholders,
+    /// The placeholders and hot-synced projection config the host's Open gave
+    /// the Sandbox (#4001, #6736).
+    projection: EpochProjection,
 }
 
 struct PendingResponse {
@@ -379,7 +397,14 @@ impl CredentialBridge {
                 refused: None,
             })),
             host_admitted: Arc::new(Notify::new()),
+            epochs: Arc::new(tokio::sync::watch::channel(EpochActivation::default()).0),
         })
+    }
+
+    /// Subscribe to epoch activations carrying hot-synced projection state
+    /// (#6736).
+    pub fn subscribe_epochs(&self) -> tokio::sync::watch::Receiver<EpochActivation> {
+        self.epochs.subscribe()
     }
 
     /// Lower the response limit of requests whose body does not stream, for
@@ -1089,6 +1114,32 @@ impl PreparedBridgeConnection {
     where
         S: Stream<Item = Result<v1::CredentialBridgeHostMessage, Status>> + Send + 'static,
     {
+        self.activate_with_projection(
+            input,
+            capabilities,
+            EpochProjection {
+                placeholders,
+                managed_credential_clients: None,
+                projection_selection_sha256: None,
+            },
+            replacement,
+        )
+        .await
+    }
+
+    /// [`Self::activate_projecting`] carrying hot-synced epoch projection
+    /// config (`managed_credential_clients`, `projection_selection_sha256`)
+    /// alongside `placeholders` (#6736).
+    pub async fn activate_with_projection<S>(
+        self,
+        input: S,
+        capabilities: &[String],
+        projection: EpochProjection,
+        replacement: EpochReplacement,
+    ) -> Result<CredentialBridgeConnection, Status>
+    where
+        S: Stream<Item = Result<v1::CredentialBridgeHostMessage, Status>> + Send + 'static,
+    {
         if capabilities.len() > codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_CAPABILITIES
             || !capabilities.iter().all(|capability| {
                 codewire_daemon_proto::valid_credential_bridge_capability(capability)
@@ -1101,6 +1152,7 @@ impl PreparedBridgeConnection {
         let websockets = upgrade::listed(capabilities);
         let (cancel, cancelled) = oneshot::channel();
         let mut draining = None;
+        let broadcast_projection = projection.clone();
         let (epoch, closed, lost) = {
             let mut state = self.bridge.inner.lock().await;
             if self.output.is_closed() {
@@ -1126,7 +1178,7 @@ impl PreparedBridgeConnection {
                 logins,
                 streams_request_body,
                 websockets,
-                placeholders,
+                projection,
             });
             match (replacement, replaced) {
                 (EpochReplacement::Drain, Some(replaced)) => {
@@ -1148,6 +1200,10 @@ impl PreparedBridgeConnection {
                 }
             }
         };
+        self.bridge.epochs.send_replace(EpochActivation {
+            epoch,
+            projection: broadcast_projection,
+        });
         self.bridge.host_admitted.notify_waiters();
         for host in closed {
             let _ = host.cancel.send(());

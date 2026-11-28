@@ -83,6 +83,7 @@ pub(super) fn open_frame(key: &BindingKey, capabilities: &[String]) -> Option<Ve
                 environment_generation: key.generation,
                 capabilities: capabilities.to_vec(),
                 placeholders: Vec::new(),
+                ..Default::default()
             },
         )),
     };

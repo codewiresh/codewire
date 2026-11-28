@@ -492,6 +492,28 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
     )
     .await
     .unwrap();
+    // Updating the local profile automatically advanced the VM to the new revision (#6736).
+    let now = client.list_profiles().await.unwrap().remove(0).profile;
+    assert_eq!(
+        client
+            .get_environment_access_binding(&vm)
+            .await
+            .unwrap()
+            .binding
+            .profile_revision,
+        now.revision
+    );
+    // Explicitly pinning the VM back to the earlier revision still blocks deletion before the question.
+    client
+        .replace_environment_access_binding(
+            &vm,
+            &now.id,
+            now.revision,
+            &made_with.id,
+            made_with.revision,
+        )
+        .await
+        .unwrap();
     // The VM's revision still selects it: refused before the question.
     let refusal = delete::delete_credential_naming_vms(&mut client, unasked("openai/walk"), names)
         .await
@@ -512,7 +534,6 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
     );
 
     // `cw update` moves the VM to the profile as it is now; the delete goes.
-    let now = client.list_profiles().await.unwrap().remove(0).profile;
     client
         .replace_environment_access_binding(
             &vm,

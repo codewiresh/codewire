@@ -31,6 +31,17 @@ message CredentialBridgeOpen {
   // refuses an Open that carries any, and an unknown, repeated or malformed
   // entry refuses the whole Open.
   repeated CredentialBridgePlaceholder placeholders = 5;
+  // Canonical managed credential clients encoded by
+  // ManagedCredentialClients::encode for this epoch (#6736). Empty when
+  // omitted by an older relay/broker (the daemon keeps its boot configuration).
+  // Only orchestration's credential relay sets it; the client delegation path
+  // refuses a non-empty value.
+  string managed_credential_clients = 6;
+  // Canonical 32-byte SHA-256 projection selection digest for this epoch
+  // (#6736). Empty when omitted by an older relay/broker (the daemon keeps its
+  // boot digest). Only orchestration's credential relay sets it; the client
+  // delegation path refuses a non-empty value.
+  bytes projection_selection_sha256 = 7;
 }
 
 // One capability slot's placeholder. Not a secret, as it is worthless outside

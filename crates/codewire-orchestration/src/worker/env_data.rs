@@ -73,7 +73,7 @@ pub async fn load_environment(pool: &PgPool, env_id: &str) -> anyhow::Result<Env
 }
 
 /// The caller retains the existing environment authority row lock.
-pub(super) async fn load_environment_in(
+pub(crate) async fn load_environment_in(
     connection: &mut sqlx::PgConnection,
     env_id: &str,
 ) -> anyhow::Result<EnvironmentRow> {

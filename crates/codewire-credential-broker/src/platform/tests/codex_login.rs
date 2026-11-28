@@ -29,22 +29,14 @@ async fn select(f: &Fixture, entries: BTreeMap<CapabilitySlot, CredentialId>) ->
         .await?;
     let mut context = f.context.clone();
     context.authorized_credentials = entries.values().cloned().collect();
-    manager
-        .replace_binding(
-            &context,
-            &EnvironmentAccessBinding {
-                environment_id: f.context.environment_id.clone(),
-                profile_id: f.profile.id.clone(),
-                profile_revision: f.profile.revision,
-            },
-            EnvironmentAccessBinding {
+    ensure!(
+        manager.get_binding(&context).await?
+            == EnvironmentAccessBinding {
                 environment_id: f.context.environment_id.clone(),
                 profile_id: changed.id,
                 profile_revision: changed.revision,
-            },
-            &codewire_platform_credentials::PersonalConfirmation::SignIn(f.context.user_id.clone()),
-        )
-        .await?;
+            }
+    );
     f.authority
         .change(|session| session.context.authorized_credentials = context.authorized_credentials);
     Ok(())

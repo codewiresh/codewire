@@ -340,6 +340,23 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
         self.identities.ensure_live()?;
         Ok(current.session)
     }
+
+    async fn epoch_projection_config(
+        &self,
+    ) -> Result<Option<codewire_credential_broker::platform::EpochProjectionConfig>, Error> {
+        let managed_credential_clients = codewire_access::ManagedCredentialClients::decode(
+            &self.initial.scope.managed_credential_clients,
+        )
+        .map_err(|_| Error::Denied)?;
+        let projection_selection_sha256 =
+            self.initial.selection.sha256().map_err(|_| Error::Denied)?;
+        Ok(Some(
+            codewire_credential_broker::platform::EpochProjectionConfig {
+                managed_credential_clients,
+                projection_selection_sha256,
+            },
+        ))
+    }
 }
 
 pub(crate) struct Identities {

@@ -501,16 +501,8 @@ impl Fixture {
             profile_id: changed.id,
             profile_revision: changed.revision,
         };
-        manager
-            .replace_binding(
-                &context,
-                &previous,
-                selected.clone(),
-                &codewire_platform_credentials::PersonalConfirmation::SignIn(
-                    context.user_id.clone(),
-                ),
-            )
-            .await?;
+        // Personal profile updates atomically advance bound environments (#6736).
+        ensure!(manager.get_binding(&context).await? == selected);
         Ok(selected)
     }
 
@@ -552,24 +544,15 @@ impl Fixture {
                 self.profile.entries.clone(),
             )
             .await?;
-        manager
-            .replace_binding(
-                &self.context,
-                &EnvironmentAccessBinding {
-                    environment_id: self.context.environment_id.clone(),
-                    profile_id: self.profile.id.clone(),
-                    profile_revision: self.profile.revision,
-                },
-                EnvironmentAccessBinding {
+        // Personal profile updates atomically advance bound environments (#6736).
+        ensure!(
+            manager.get_binding(&self.context).await?
+                == EnvironmentAccessBinding {
                     environment_id: self.context.environment_id.clone(),
                     profile_id: changed.id,
                     profile_revision: changed.revision,
-                },
-                &codewire_platform_credentials::PersonalConfirmation::SignIn(
-                    self.context.user_id.clone(),
-                ),
-            )
-            .await?;
+                }
+        );
         Ok(())
     }
 

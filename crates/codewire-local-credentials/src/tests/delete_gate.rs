@@ -44,7 +44,8 @@ fn a_revoke_for_delete_refuses_a_credential_in_use_and_marks_a_free_one() {
     );
     unchanged(&authority);
 
-    // Only a VM's earlier revision selects it.
+    // Updating the local profile advances existing bindings to the new revision (#6736),
+    // while an explicit pin to an earlier revision still blocks deletion until replaced.
     let environment_id = environment("env-one");
     authority
         .create_environment_access_binding(EnvironmentAccessBinding {
@@ -60,6 +61,24 @@ fn a_revoke_for_delete_refuses_a_credential_in_use_and_marks_a_free_one() {
             profile_entries(&second.metadata.id),
         )
         .expect("update profile");
+    assert_eq!(
+        authority
+            .get_environment_access_binding(&environment_id)
+            .expect("advanced binding")
+            .binding
+            .profile_revision,
+        updated.profile.revision
+    );
+    // Explicitly pinning back to revision 1 still guards `first` from deletion.
+    authority
+        .replace_environment_access_binding(
+            &environment_id,
+            &profile.profile.id,
+            updated.profile.revision,
+            profile.profile.id.clone(),
+            profile.profile.revision,
+        )
+        .expect("pin earlier revision");
     assert_eq!(
         authority.revoke_for_delete(&first.metadata.id).map(|_| ()),
         Err(LocalCredentialError::CredentialInUse)

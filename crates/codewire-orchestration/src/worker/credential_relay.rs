@@ -89,6 +89,12 @@ struct Target {
     /// What the Pod's first bind stored (#4001): every epoch says so to the
     /// credential service.
     interception: bool,
+    /// Live projection selection digest; changes when a bound personal profile
+    /// is edited (#6736), replacing the relay so a fresh epoch carries the
+    /// updated grants, placeholders, managed clients, and digest immediately.
+    projection_selection_sha256: String,
+    /// Live encoded managed credential clients (#6736).
+    managed_credential_clients: String,
 }
 
 /// A live binding, and whether the broker can admit its epochs yet. Only the
@@ -99,7 +105,7 @@ struct Live {
     admissible: bool,
 }
 
-type TargetRow = (String, String, i64, String, bool, bool);
+type TargetRow = (String, String, i64, String, bool, bool, String, String);
 
 /// The live bindings of this sandbox namespace: the backend pointer names the
 /// binding, it is not released, and it carries the projection selection
@@ -113,7 +119,8 @@ macro_rules! live_targets {
         concat!(
             "SELECT b.environment_id, w.pod_uid, w.operation_generation, w.credential_scope, \
                     e.state = 'running' AND e.desired_state = 'started' \
-                    AND e.suspended_at IS NULL, w.interception \
+                    AND e.suspended_at IS NULL, w.interception, \
+                    w.projection_selection_sha256, w.managed_credential_clients \
                FROM sandbox_environment_backend b \
                JOIN sandbox_workspace_bindings w \
                  ON w.environment_id = b.environment_id AND w.pod_uid = b.pod_uid \
@@ -176,7 +183,16 @@ async fn live_target(
 }
 
 fn live_from_row(
-    (environment_id, pod_uid, generation, scope, admissible, interception): TargetRow,
+    (
+        environment_id,
+        pod_uid,
+        generation,
+        scope,
+        admissible,
+        interception,
+        projection_selection_sha256,
+        managed_credential_clients,
+    ): TargetRow,
 ) -> Option<Live> {
     let target = Uuid::parse_str(&environment_id)
         .ok()
@@ -187,6 +203,8 @@ fn live_from_row(
                 generation: u64::try_from(generation).ok().filter(|value| *value > 0)?,
                 scope: WorkspaceCredentialScope::parse(&scope)?,
                 interception,
+                projection_selection_sha256,
+                managed_credential_clients,
             })
         });
     if target.is_none() {

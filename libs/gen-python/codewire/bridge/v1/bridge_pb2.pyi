@@ -84,18 +84,22 @@ ENVIRONMENT_PROJECTION_SOURCE_PROJECT: EnvironmentProjectionSource
 ENVIRONMENT_PROJECTION_SOURCE_USER: EnvironmentProjectionSource
 
 class CredentialBridgeOpen(_message.Message):
-    __slots__ = ("protocol_version", "environment_id", "environment_generation", "capabilities", "placeholders")
+    __slots__ = ("protocol_version", "environment_id", "environment_generation", "capabilities", "placeholders", "managed_credential_clients", "projection_selection_sha256")
     PROTOCOL_VERSION_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_GENERATION_FIELD_NUMBER: _ClassVar[int]
     CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
     PLACEHOLDERS_FIELD_NUMBER: _ClassVar[int]
+    MANAGED_CREDENTIAL_CLIENTS_FIELD_NUMBER: _ClassVar[int]
+    PROJECTION_SELECTION_SHA256_FIELD_NUMBER: _ClassVar[int]
     protocol_version: int
     environment_id: str
     environment_generation: int
     capabilities: _containers.RepeatedScalarFieldContainer[str]
     placeholders: _containers.RepeatedCompositeFieldContainer[CredentialBridgePlaceholder]
-    def __init__(self, protocol_version: _Optional[int] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., capabilities: _Optional[_Iterable[str]] = ..., placeholders: _Optional[_Iterable[_Union[CredentialBridgePlaceholder, _Mapping]]] = ...) -> None: ...
+    managed_credential_clients: str
+    projection_selection_sha256: bytes
+    def __init__(self, protocol_version: _Optional[int] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., capabilities: _Optional[_Iterable[str]] = ..., placeholders: _Optional[_Iterable[_Union[CredentialBridgePlaceholder, _Mapping]]] = ..., managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[bytes] = ...) -> None: ...
 
 class CredentialBridgePlaceholder(_message.Message):
     __slots__ = ("capability_slot", "placeholder")

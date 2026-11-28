@@ -765,22 +765,14 @@ async fn bind_two_capabilities(
         .await?;
     let mut context = f.context.clone();
     context.authorized_credentials = [codex.clone(), anthropic.clone()].into_iter().collect();
-    manager
-        .replace_binding(
-            &context,
-            &EnvironmentAccessBinding {
-                environment_id: context.environment_id.clone(),
-                profile_id: f.profile.id.clone(),
-                profile_revision: f.profile.revision,
-            },
-            EnvironmentAccessBinding {
+    ensure!(
+        manager.get_binding(&context).await?
+            == EnvironmentAccessBinding {
                 environment_id: context.environment_id.clone(),
                 profile_id: revised.id.clone(),
                 profile_revision: revised.revision,
-            },
-            &codewire_platform_credentials::PersonalConfirmation::SignIn(context.user_id.clone()),
-        )
-        .await?;
+            }
+    );
     super::recapture(f, Some(&revised)).await?;
     Ok((codex, anthropic))
 }

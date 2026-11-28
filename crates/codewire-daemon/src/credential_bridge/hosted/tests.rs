@@ -45,6 +45,7 @@ fn open(bridge: &CredentialBridge) -> v1::CredentialBridgeHostMessage {
                 environment_generation: config.environment_generation,
                 capabilities: Vec::new(),
                 placeholders: Vec::new(),
+                ..Default::default()
             },
         )),
     }

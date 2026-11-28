@@ -122,6 +122,7 @@ impl Harness {
                         environment_generation: config.environment_generation,
                         capabilities: Vec::new(),
                         placeholders: Vec::new(),
+                        ..Default::default()
                     },
                 )),
             }))

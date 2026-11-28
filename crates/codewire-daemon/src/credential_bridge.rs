@@ -26,6 +26,7 @@ use crate::{CredentialBridgeConfig, CredentialBridgeTransport};
 
 mod hosted;
 pub(crate) use hosted::WORKSPACE_AUTHORIZATION;
+mod hotsync;
 mod ssh_ingress;
 use ssh_ingress::SshIngress;
 
@@ -93,6 +94,7 @@ pub(crate) struct CredentialIngress {
     ssh: Option<SshIngress>,
     bridge: SharedCredentialBridge,
     owner: CredentialBridge,
+    config: CredentialBridgeConfig,
     socket: SocketGuard,
 }
 
@@ -197,6 +199,7 @@ impl CredentialBridge {
 
     /// The placeholders the active epoch gave this Sandbox to project
     /// (#4001), waiting until `deadline` for the first host.
+    #[cfg(test)]
     pub(crate) async fn projected_placeholders(
         &self,
         deadline: tokio::time::Instant,
@@ -218,34 +221,31 @@ impl CredentialBridge {
         &self,
         config: &'a crate::Config,
     ) -> std::borrow::Cow<'a, crate::Config> {
-        let hosted = config
-            .credential_bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.transport == CredentialBridgeTransport::Hosted);
-        if !hosted || config.interception.is_none() {
+        let Some(bridge_config) = config.credential_bridge.as_ref() else {
             return std::borrow::Cow::Borrowed(config);
-        }
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(codewire_workload_secrets::PROJECTION_REQUEST_LIFETIME_MS);
-        let placeholders = self
-            .projected_placeholders(deadline)
-            .await
-            .unwrap_or_default();
-        let mut launch = config.clone();
-        launch.interception = config.interception.as_ref().map(|interception| {
-            let interception = interception.with_anthropic(placeholders.anthropic().cloned());
-            let interception = match placeholders.github() {
-                Some(github) => interception.with_github(
-                    github.clone(),
-                    codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
-                ),
-                None => interception,
-            };
-            match placeholders.gemini() {
-                Some(gemini) => interception.with_gemini(gemini.clone()),
-                None => interception,
-            }
-        });
+        };
+        let hosted_intercepted = bridge_config.transport == CredentialBridgeTransport::Hosted
+            && config.interception.is_some();
+        let projection = if hosted_intercepted {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(codewire_workload_secrets::PROJECTION_REQUEST_LIFETIME_MS);
+            self.shared()
+                .ok()
+                .map(|shared| shared.active_projection(deadline))
+        } else {
+            None
+        };
+        let projection = match projection {
+            Some(future) => future.await.unwrap_or_default(),
+            None => match self.shared() {
+                Ok(shared) => match shared.current_projection().await {
+                    Some(projection) => projection,
+                    None => return std::borrow::Cow::Borrowed(config),
+                },
+                Err(_) => return std::borrow::Cow::Borrowed(config),
+            },
+        };
+        let launch = hotsync::apply_epoch_projection(config, &projection);
         #[cfg(target_os = "linux")]
         if let Some(gh_config) = &self.gh_config {
             gh_config.prepare(
@@ -345,7 +345,7 @@ impl CredentialBridge {
                 biased;
                 _ = self.owner.shutdown.cancelled() => return Err(hosted::unavailable()),
                 result = read_open(&mut input, identity, deadline, self.intercepted, false) => match result? {
-                    Opening::Open(capabilities, placeholders) => (capabilities, placeholders),
+                    Opening::Open(capabilities, projection) => (capabilities, projection),
                     Opening::Refused(_) => {
                         return Err(Status::invalid_argument(
                             "credential bridge must begin with open",
@@ -370,7 +370,7 @@ impl CredentialBridge {
         let Some(epoch) = self.owner.epoch_token() else {
             return Err(hosted::unavailable());
         };
-        if let Some((capabilities, placeholders)) = local_capabilities {
+        if let Some((capabilities, projection)) = local_capabilities {
             // Keep the local eager-Open contract: RPC headers are sent only
             // after this already-authenticated host has actually activated.
             // The local authority starts the next broker before the current
@@ -378,7 +378,7 @@ impl CredentialBridge {
             // epoch finishes only the requests already sent on it, for at
             // most 90 seconds, and new ones go here.
             let connection = prepared
-                .activate_projecting(input, &capabilities, placeholders, EpochReplacement::Drain)
+                .activate_with_projection(input, &capabilities, projection, EpochReplacement::Drain)
                 .await?;
             drop(self.owner.tasks.spawn(async move {
                 let _permit = permit;
@@ -407,8 +407,8 @@ impl CredentialBridge {
                 _ = epoch.cancelled() => return,
                 result = read_open(&mut input, identity, deadline, intercepted, true) => result,
             };
-            let (capabilities, placeholders) = match admitted {
-                Ok(Opening::Open(capabilities, placeholders)) => (capabilities, placeholders),
+            let (capabilities, projection) = match admitted {
+                Ok(Opening::Open(capabilities, projection)) => (capabilities, projection),
                 Ok(Opening::Refused(refusal)) => {
                     prepared.refuse(refusal).await;
                     return;
@@ -424,7 +424,7 @@ impl CredentialBridge {
             // only the requests already sent on it, for at most 90 seconds,
             // and new ones go here.
             let Ok(connection) = prepared
-                .activate_projecting(input, &capabilities, placeholders, EpochReplacement::Drain)
+                .activate_with_projection(input, &capabilities, projection, EpochReplacement::Drain)
                 .await
             else {
                 return;
@@ -586,6 +586,7 @@ impl CredentialBridge {
             ssh,
             bridge: bridge.clone(),
             owner: self.clone(),
+            config: config.clone(),
             socket,
         }))
     }
@@ -608,7 +609,7 @@ fn bind_hosted_loopback(address: std::net::SocketAddr) -> io::Result<TcpListener
 /// A host's first frame: an Open, or the broker's named refusal of the epoch
 /// (#6406), which only a hosted relay sends.
 enum Opening {
-    Open(Vec<String>, codewire_access::ProjectedPlaceholders),
+    Open(Vec<String>, codewire_credential_bridge::EpochProjection),
     Refused(codewire_access::Refusal),
 }
 
@@ -672,18 +673,8 @@ where
             "credential bridge capabilities are invalid",
         ));
     }
-    if !intercepted && !open.placeholders.is_empty() {
-        return Err(Status::invalid_argument(
-            "credential bridge placeholders are not projected here",
-        ));
-    }
-    let placeholders = codewire_access::ProjectedPlaceholders::from_entries(
-        open.placeholders
-            .iter()
-            .map(|entry| (entry.capability_slot.as_str(), entry.placeholder.as_str())),
-    )
-    .map_err(|_| Status::invalid_argument("credential bridge placeholders are invalid"))?;
-    Ok(Opening::Open(open.capabilities, placeholders))
+    let projection = hotsync::parse_open_projection(&open, intercepted)?;
+    Ok(Opening::Open(open.capabilities, projection))
 }
 
 impl CredentialIngress {
@@ -698,9 +689,8 @@ impl CredentialIngress {
             .fallback(handle_provider_request)
             .with_state(bridge);
         let _socket = self.socket;
-        let _ssh_socket = self.ssh.as_ref().map(|ssh| ssh.socket.clone());
         let _cancel_on_drop = self.owner.cancel_on_drop();
-        if self.loopback.is_none() && self.ssh.is_none() {
+        if self.loopback.is_none() && self.ssh.is_none() && self.owner.shared_bridge().is_none() {
             return axum::serve(self.listener, router)
                 .with_graceful_shutdown(shutdown)
                 .await;
@@ -748,14 +738,8 @@ impl CredentialIngress {
         };
         let ssh_stop = drain.stop.clone();
         let ssh_owner = drain.owner.clone();
-        let ssh = async move {
-            if let Some(ssh) = self.ssh {
-                ssh.serve(ssh_owner, ssh_stop.cancelled_owned()).await
-            } else {
-                ssh_stop.cancelled().await;
-                Ok(())
-            }
-        };
+        let ssh_config = self.config;
+        let ssh = hotsync::serve_dynamic_ssh(self.ssh, ssh_config, ssh_owner, ssh_stop);
         serve_ingress_listeners(unix, tcp, ssh, shutdown, failed, drain).await
     }
 }

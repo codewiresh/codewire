@@ -518,3 +518,20 @@ impl std::io::Write for CaptureWriter {
         Ok(())
     }
 }
+
+#[test]
+fn delegation_selection_rejects_hotsync_open_fields() {
+    let mut with_clients = opening();
+    with_clients
+        .runtime
+        .get_or_insert_default()
+        .managed_credential_clients = "v1:codex".to_owned();
+    assert!(selection(with_clients, "synthetic-owner").is_err());
+
+    let mut with_digest = opening();
+    with_digest
+        .runtime
+        .get_or_insert_default()
+        .projection_selection_sha256 = vec![0x11; 32];
+    assert!(selection(with_digest, "synthetic-owner").is_err());
+}

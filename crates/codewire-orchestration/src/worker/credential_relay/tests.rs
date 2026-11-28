@@ -8,6 +8,8 @@ fn target(environment: u128, pod_uid: &str, generation: u64) -> Target {
         generation,
         scope: WorkspaceCredentialScope::Pod,
         interception: false,
+        projection_selection_sha256: "a".repeat(64),
+        managed_credential_clients: "v1:none".to_owned(),
     }
 }
 
@@ -45,10 +47,16 @@ fn a_replaced_pod_generation_or_scope_is_a_new_relay() {
     let current = target(1, "pod-a", 3);
     let mut environment_scope = current.clone();
     environment_scope.scope = WorkspaceCredentialScope::Environment;
+    let mut changed_digest = current.clone();
+    changed_digest.projection_selection_sha256 = "b".repeat(64);
+    let mut changed_clients = current.clone();
+    changed_clients.managed_credential_clients = "v1:codex".to_owned();
     for changed in [
         target(1, "pod-b", 3),
         target(1, "pod-a", 4),
         environment_scope,
+        changed_digest,
+        changed_clients,
     ] {
         assert_eq!(
             plan([current.clone()].iter(), std::slice::from_ref(&changed)),
@@ -71,6 +79,8 @@ fn only_a_canonical_live_binding_is_a_target() {
             scope.to_owned(),
             false,
             true,
+            "a".repeat(64),
+            "v1:none".to_owned(),
         )
     };
     assert_eq!(
@@ -82,6 +92,8 @@ fn only_a_canonical_live_binding_is_a_target() {
                 generation: 3,
                 scope: WorkspaceCredentialScope::Pod,
                 interception: true,
+                projection_selection_sha256: "a".repeat(64),
+                managed_credential_clients: "v1:none".into(),
             },
             admissible: false,
         })

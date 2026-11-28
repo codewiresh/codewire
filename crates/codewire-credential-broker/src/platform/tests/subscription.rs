@@ -70,22 +70,14 @@ pub(super) async fn bind_token(f: &Fixture) -> Result<CredentialRecord> {
     let changed = manager
         .update(&f.owner, &f.profile.id, f.profile.revision, entries)
         .await?;
-    manager
-        .replace_binding(
-            &context,
-            &EnvironmentAccessBinding {
+    ensure!(
+        manager.get_binding(&context).await?
+            == EnvironmentAccessBinding {
                 environment_id: context.environment_id.clone(),
-                profile_id: f.profile.id.clone(),
-                profile_revision: f.profile.revision,
-            },
-            EnvironmentAccessBinding {
-                environment_id: context.environment_id.clone(),
-                profile_id: changed.id.clone(),
+                profile_id: changed.id,
                 profile_revision: changed.revision,
-            },
-            &codewire_platform_credentials::PersonalConfirmation::SignIn(context.user_id.clone()),
-        )
-        .await?;
+            }
+    );
     Ok(token)
 }
 

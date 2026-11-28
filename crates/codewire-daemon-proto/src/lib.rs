@@ -517,6 +517,21 @@ pub const CREDENTIAL_BRIDGE_INTERCEPTED_HEADER: &str = "x-codewire-credential-br
 /// it into the daemon's `CredentialBridgeOpen.placeholders`, and never logs or
 /// forwards the header itself.
 pub const CREDENTIAL_BRIDGE_PLACEHOLDERS_HEADER: &str = "x-codewire-credential-bridge-placeholders";
+/// Response header on the broker's admitted `CredentialBridge` stream: the
+/// canonical encoded `ManagedCredentialClients` for this epoch (#6736). The
+/// relay copies it into `CredentialBridgeOpen.managed_credential_clients` so
+/// the running daemon hot-syncs managed clients, login writers, and SSH ingress
+/// when a bound personal profile is edited without restarting the sandbox.
+pub const CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER: &str =
+    "x-codewire-credential-bridge-managed-clients";
+/// Response header on the broker's admitted `CredentialBridge` stream: the
+/// lowercase hex-encoded 32-byte projection selection SHA-256 digest for this
+/// epoch (#6736). The relay copies the decoded 32 bytes into
+/// `CredentialBridgeOpen.projection_selection_sha256` so subsequent launches
+/// inside the running daemon project secrets against the updated profile
+/// revision without restarting the sandbox.
+pub const CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER: &str =
+    "x-codewire-credential-bridge-selection-sha256";
 /// Bytes in a front-door epoch handle.
 pub const CREDENTIAL_BRIDGE_EPOCH_HANDLE_BYTES: usize = 32;
 /// The broker serves `CodexLoginRequest` on this epoch. A daemon sends that
@@ -1294,6 +1309,7 @@ mod tests {
                     environment_generation: 7,
                     capabilities: Vec::new(),
                     placeholders: Vec::new(),
+                    ..Default::default()
                 },
             )),
         };

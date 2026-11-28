@@ -145,6 +145,10 @@ fn target(environment: &Environment, pod_uid: &str, generation: u64) -> Target {
         generation,
         scope: WorkspaceCredentialScope::Pod,
         interception: false,
+        projection_selection_sha256: SELECTION.to_owned(),
+        managed_credential_clients: codewire_access::ManagedCredentialClients::default()
+            .encode()
+            .to_owned(),
     }
 }
 

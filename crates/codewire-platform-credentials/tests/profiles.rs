@@ -365,26 +365,36 @@ async fn concurrent_profile_cas_preserves_immutable_bound_revision_until_explici
         ensure!(profiles.get(&user, &original.id).await? == updated);
         ensure!(profiles.get_revision(&user, &original.id, 1).await? == original);
         ensure!(profiles.get_revision(&user, &original.id, 3).await == Err(Error::NotFound));
-        ensure!(profiles.get_binding(&context).await? == selected);
-        let old_grants = profiles.evaluate_grants(&context).await?.grants;
-        ensure!(
-            old_grants.len() == 1
-                && old_grants[0].credential_id == first.metadata.id
-                && old_grants[0]
-                    .profile
-                    .as_ref()
-                    .is_some_and(|profile| profile.revision == 1)
-        );
+        // Personal profile edits atomically advance bound environments to the new revision (#6736).
         let replacement = binding(&context, &updated);
-        profiles
-            .replace_binding(
-                &context,
-                &selected,
-                replacement.clone(),
-                &PersonalConfirmation::SignIn(context.user_id.clone()),
-            )
-            .await?;
         ensure!(profiles.get_binding(&context).await? == replacement);
+        // Cross-tenant update attempts must return NotFound without locking the
+        // victim's platform_environment_access_bindings rows (#6736).
+        let other_user = db.user("other-profile-updater").await?;
+        let mut holder = db.pool.begin().await?;
+        sqlx::query(
+            "SELECT environment_id FROM platform_environment_access_bindings \
+             WHERE environment_id=$1 FOR UPDATE",
+        )
+        .bind(context.environment_id.as_str())
+        .fetch_one(&mut *holder)
+        .await?;
+        let mut contender = db.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='150ms'")
+            .execute(&mut *contender)
+            .await?;
+        let cross_tenant = profiles
+            .update_in(
+                &mut contender,
+                &other_user,
+                &original.id,
+                2,
+                BTreeMap::new(),
+            )
+            .await;
+        contender.rollback().await?;
+        holder.rollback().await?;
+        ensure!(cross_tenant == Err(Error::NotFound));
         let new_grants = profiles.evaluate_grants(&context).await?.grants;
         ensure!(new_grants.len() == updated.entries.len());
         ensure!(new_grants.iter().all(|grant| {
@@ -407,7 +417,7 @@ async fn concurrent_profile_cas_preserves_immutable_bound_revision_until_explici
         );
         ensure!(profiles.delete_binding(&context, &selected).await == Err(Error::StaleBinding));
         profiles.delete_binding(&context, &replacement).await?;
-        // An explicit old revision selection is supported, never an implicit rebind.
+        // An explicit old revision selection is still supported via create_binding.
         profiles
             .create_binding(
                 &context,
@@ -415,7 +425,15 @@ async fn concurrent_profile_cas_preserves_immutable_bound_revision_until_explici
                 &PersonalConfirmation::SignIn(context.user_id.clone()),
             )
             .await?;
-        ensure!(profiles.evaluate_grants(&context).await?.grants == old_grants);
+        let old_grants = profiles.evaluate_grants(&context).await?.grants;
+        ensure!(
+            old_grants.len() == 1
+                && old_grants[0].credential_id == first.metadata.id
+                && old_grants[0]
+                    .profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.revision == 1)
+        );
         let generations: (i64, i64) = sqlx::query_as(
             "SELECT environment_operation_generation, \
              (SELECT count(*) FROM platform_access_profile_revisions WHERE profile_id=$2) \
@@ -566,8 +584,8 @@ async fn credential_deletion_fences_current_and_bound_revisions_but_not_unused_h
         let store = db.store(Arc::new(SyntheticKek::default()));
         let credential = store
             .create(
-                &user,
-                registration("Selected", Kind::OAuth),
+                &org,
+                registration("Selected", Kind::ApiKey),
                 &value(OLD_VALUE),
             )
             .await?;
@@ -580,52 +598,46 @@ async fn credential_deletion_fences_current_and_bound_revisions_but_not_unused_h
         )
         .await?;
         let profiles = profiles(&db);
-        // The user's first profile is their default, which is never deleted.
-        profiles
-            .create(&user, name("default"), BTreeMap::new())
-            .await?;
+        // Organization profiles keep rebind-only semantics (#6354, #6736), so
+        // updating to rev 2 leaves the Sandbox pinned on rev 1 fencing delete.
         let profile = profiles
-            .create(&user, name("work"), entries(&credential.metadata.id))
+            .create(&org, name("work"), entries(&credential.metadata.id))
             .await?;
         let selected = profiles
             .create_binding(
                 &context,
                 binding(&context, &profile),
-                &PersonalConfirmation::SignIn(context.user_id.clone()),
+                &PersonalConfirmation::None,
             )
             .await?;
         let revoked = store
-            .revoke(&user, &credential.metadata.id, credential.version)
+            .revoke(&org, &credential.metadata.id, credential.version)
             .await?;
         ensure!(
             store
-                .delete_revoked(&user, &credential.metadata.id, revoked.version)
+                .delete_revoked(&org, &credential.metadata.id, revoked.version)
                 .await
                 == Err(CredentialError::CredentialInUse)
         );
         let empty = profiles
-            .update(&user, &profile.id, 1, BTreeMap::new())
+            .update(&org, &profile.id, 1, BTreeMap::new())
             .await?;
         ensure!(
             store
-                .delete_revoked(&user, &credential.metadata.id, revoked.version)
+                .delete_revoked(&org, &credential.metadata.id, revoked.version)
                 .await
                 == Err(CredentialError::CredentialInUse)
         );
-        ensure!(profiles.delete(&user, &profile.id, 1).await == Err(Error::StaleRevision));
-        ensure!(profiles.delete(&user, &profile.id, 2).await == Err(Error::ProfileInUse));
+        ensure!(profiles.delete(&org, &profile.id, 1).await == Err(Error::StaleRevision));
+        ensure!(profiles.delete(&org, &profile.id, 2).await == Err(Error::ProfileInUse));
         profiles.delete_binding(&context, &selected).await?;
         store
-            .delete_revoked(&user, &credential.metadata.id, revoked.version)
+            .delete_revoked(&org, &credential.metadata.id, revoked.version)
             .await?;
-        ensure!(profiles.get_revision(&user, &profile.id, 1).await? == profile);
+        ensure!(profiles.get_revision(&org, &profile.id, 1).await? == profile);
         ensure!(
             profiles
-                .create_binding(
-                    &context,
-                    selected,
-                    &PersonalConfirmation::SignIn(context.user_id.clone())
-                )
+                .create_binding(&context, selected, &PersonalConfirmation::None)
                 .await
                 == Err(Error::NotFound)
         );
@@ -633,22 +645,21 @@ async fn credential_deletion_fences_current_and_bound_revisions_but_not_unused_h
             .create_binding(
                 &context,
                 binding(&context, &empty),
-                &PersonalConfirmation::SignIn(context.user_id.clone()),
+                &PersonalConfirmation::None,
             )
             .await?;
         ensure!(profiles.evaluate_grants(&context).await?.grants.is_empty());
         profiles
             .delete_binding(&context, &binding(&context, &empty))
             .await?;
-        profiles.delete(&user, &profile.id, 2).await?;
+        profiles.delete(&org, &profile.id, 2).await?;
         let counts: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM platform_access_profile_revisions), \
              (SELECT count(*) FROM platform_access_profile_entries)",
         )
         .fetch_one(&db.pool)
         .await?;
-        // Only the default's one empty revision remains.
-        ensure!(counts == (1, 0));
+        ensure!(counts == (0, 0));
         Ok(())
     }
     .await;
@@ -743,8 +754,15 @@ async fn profile_authority_role_cannot_read_material_or_call_a_provider() -> Res
         ensure!(authority.get(&user, &original.id).await? == original);
         let empty = authority.update(&user, &original.id, 1, BTreeMap::new()).await?;
         ensure!(authority.get_revision(&user, &original.id, 1).await? == original);
-        authority.replace_binding(&context, &selected, binding(&context, &empty), &PersonalConfirmation::SignIn(context.user_id.clone())).await?;
-        authority.delete_binding(&context, &binding(&context, &empty)).await?;
+        // Personal profile updates atomically advance bound environments (#6736);
+        // exercise replace_binding by switching to default and back.
+        let empty_binding = binding(&context, &empty);
+        let default_binding = binding(&context, &default);
+        ensure!(authority.get_binding(&context).await? == empty_binding);
+        ensure!(authority.replace_binding(&context, &selected, empty_binding.clone(), &PersonalConfirmation::SignIn(context.user_id.clone())).await == Err(Error::StaleBinding));
+        authority.replace_binding(&context, &empty_binding, default_binding.clone(), &PersonalConfirmation::SignIn(context.user_id.clone())).await?;
+        authority.replace_binding(&context, &default_binding, empty_binding.clone(), &PersonalConfirmation::SignIn(context.user_id.clone())).await?;
+        authority.delete_binding(&context, &empty_binding).await?;
         authority.delete(&user, &original.id, 2).await?;
         for sql in [
             "SELECT ciphertext FROM public.platform_credential_material",
@@ -930,33 +948,27 @@ async fn personal_confirmation_is_exact_to_each_rebind_and_disappears_on_clear()
                 &PersonalConfirmation::SignIn(user.id().clone()),
             )
             .await?;
-        let old_metadata = profiles.get_binding_metadata(&context).await?;
         let next = profiles
             .update(&user, &personal.id, 1, BTreeMap::new())
             .await?;
-        ensure!(profiles.get_binding_metadata(&context).await? == old_metadata);
-        for replacement in [selected.clone(), binding(&context, &next)] {
+        // Personal profile updates atomically advance bound environments while
+        // preserving existing personal confirmation (#6736).
+        let current = binding(&context, &next);
+        let advanced_metadata = profiles.get_binding_metadata(&context).await?;
+        ensure!(
+            advanced_metadata.binding == current
+                && advanced_metadata.personal_confirmation
+                    == PersonalConfirmation::SignIn(user.id().clone())
+        );
+        for replacement in [selected.clone(), current.clone()] {
             ensure!(
                 profiles
-                    .replace_binding(
-                        &context,
-                        &selected,
-                        replacement,
-                        &PersonalConfirmation::None
-                    )
+                    .replace_binding(&context, &current, replacement, &PersonalConfirmation::None)
                     .await
                     == Err(Error::UnsupportedEntry)
             );
-            ensure!(profiles.get_binding_metadata(&context).await? == old_metadata);
+            ensure!(profiles.get_binding_metadata(&context).await? == advanced_metadata);
         }
-        let current = profiles
-            .replace_binding(
-                &context,
-                &selected,
-                binding(&context, &next),
-                &PersonalConfirmation::SignIn(user.id().clone()),
-            )
-            .await?;
         ensure!(
             profiles
                 .replace_binding(

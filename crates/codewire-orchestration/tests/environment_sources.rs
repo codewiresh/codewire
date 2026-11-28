@@ -409,24 +409,29 @@ async fn source_replacement_revalidates_owner_membership_credential_and_pinned_r
                 .await?;
         tx.commit().await?;
         let owner = codewire_access::Owner::User(OwnerId::parse(ALICE)?);
+        let parsed_profile_id = AccessProfileId::parse(profile_id)?;
+        let current_entries = profiles.get(&owner, &parsed_profile_id).await?.entries;
         profiles
-            .update(
-                &owner,
-                &AccessProfileId::parse(profile_id)?,
-                1,
-                Default::default(),
-            )
+            .update(&owner, &parsed_profile_id, 1, current_entries)
             .await?;
+        // Personal profile updates atomically advance bound environments to rev 2 (#6736),
+        // so a stale CAS expecting rev 1 conflicts while expecting rev 2 succeeds.
         request.expected = selected.selection.clone();
         request.replacement.secrets.organization = true;
+        let mut tx = profiles.begin_transaction().await?;
+        ensure!(
+            replace_environment_sources_in(&mut tx, &profiles, &alice(), ORG, ENV, &request)
+                .await
+                .is_err()
+        );
+        tx.rollback().await?;
+        request.expected.profile_revision = Some(2);
+        request.replacement.profile_revision = Some(2);
         let mut tx = profiles.begin_transaction().await?;
         let updated =
             replace_environment_sources_in(&mut tx, &profiles, &alice(), ORG, ENV, &request)
                 .await?;
-        ensure!(
-            updated.selection.profile_revision == Some(1),
-            "application edit silently advanced pinned profile"
-        );
+        ensure!(updated.selection.profile_revision == Some(2));
         tx.commit().await?;
         request.expected = updated.selection;
         request.replacement.secrets.organization = false;

@@ -469,16 +469,16 @@ fn a_placeholder_follows_the_binding_not_the_vm_generation() {
         )
         .unwrap()
         .profile;
-    fixture
-        .authority
-        .replace_environment_access_binding(
-            environment,
-            &binding.profile_id,
-            binding.profile_revision,
-            binding.profile_id.clone(),
-            bumped.revision,
-        )
-        .unwrap();
+    // Updating the local profile already advanced `environment` to `bumped.revision` (#6736).
+    assert_eq!(
+        fixture
+            .authority
+            .get_environment_access_binding(environment)
+            .unwrap()
+            .binding
+            .profile_revision,
+        bumped.revision
+    );
     let next_revision = fixture.leased(environment, 8, codex());
 
     // Another credential: the profile that selects `second`.

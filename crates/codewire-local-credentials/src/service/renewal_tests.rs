@@ -310,6 +310,7 @@ impl Lifecycle {
             network_policy_allows_github: true,
             network_policy_allowed_hosts: Default::default(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         };
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (state, mut state_rx) = watch::channel(BrokerProcessState::Starting);

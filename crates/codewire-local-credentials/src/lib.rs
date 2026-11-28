@@ -1658,6 +1658,18 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             return Err(LocalCredentialError::StaleProfileRevision);
         }
         insert_profile_revision(&transaction, &profile, now)?;
+        transaction
+            .execute(
+                "UPDATE environment_access_bindings
+                 SET profile_revision = ?2, updated_at_unix_ms = ?3
+                 WHERE profile_id = ?1 AND profile_revision < ?2",
+                params![
+                    id.as_str(),
+                    i64::try_from(revision).map_err(|_| LocalCredentialError::CorruptMetadata)?,
+                    i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
+                ],
+            )
+            .map_err(database_error)?;
         transaction.commit().map_err(database_error)?;
         load_profile(&connection, id)
     }

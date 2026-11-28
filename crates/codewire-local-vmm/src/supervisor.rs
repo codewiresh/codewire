@@ -1839,7 +1839,10 @@ impl Supervisor {
             .get_environment_access_binding(&expected.environment_id)
             .await
             .map_err(credential_control_error)?;
-        if current.binding != expected {
+        if current.binding.environment_id != expected.environment_id
+            || current.binding.profile_id != expected.profile_id
+            || current.binding.profile_revision < expected.profile_revision
+        {
             return Err(SupervisorError::EnvironmentAccessUnavailable);
         }
         Ok(())
@@ -1944,15 +1947,21 @@ impl Supervisor {
             .get_environment_access_binding(&expected.environment_id)
             .await
             .map_err(credential_control_error)?;
-        if &binding.binding != expected {
+        if binding.binding.environment_id != expected.environment_id
+            || binding.binding.profile_id != expected.profile_id
+            || binding.binding.profile_revision < expected.profile_revision
+        {
             return Err(SupervisorError::EnvironmentAccessUnavailable);
         }
         let revision = authority
-            .get_profile_revision(&expected.profile_id, expected.profile_revision)
+            .get_profile_revision(
+                &binding.binding.profile_id,
+                binding.binding.profile_revision,
+            )
             .await
             .map_err(credential_control_error)?;
-        if revision.profile.id != expected.profile_id
-            || revision.profile.revision != expected.profile_revision
+        if revision.profile.id != binding.binding.profile_id
+            || revision.profile.revision != binding.binding.profile_revision
         {
             return Err(SupervisorError::EnvironmentAccessUnavailable);
         }

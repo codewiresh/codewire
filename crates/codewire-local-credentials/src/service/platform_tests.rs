@@ -86,6 +86,7 @@ async fn platform_generation_reuses_only_the_exact_owner_binding() {
         network_policy_allows_github: true,
         network_policy_allowed_hosts: Default::default(),
         serves_bound_secrets: false,
+        managed_credential_clients: None,
     };
     let selected = binding(directory.path().join("explicit-platform-config"));
     let (finish, completed) = tokio::sync::oneshot::channel();
@@ -97,6 +98,7 @@ async fn platform_generation_reuses_only_the_exact_owner_binding() {
             projection: None,
             platform: Some(selected.clone()),
             local_profile: None,
+            boot_secrets: Default::default(),
             shutdown: watch::channel(false).0,
             state: watch::channel(BrokerProcessState::Running).1,
             task: tokio::spawn(async {
@@ -237,6 +239,7 @@ impl RunningBroker {
             network_policy_allows_github: true,
             network_policy_allowed_hosts: ["api.anthropic.com".to_owned()].into(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         };
         let selected = binding(directory.join("explicit-platform-config"));
         let (shutdown, mut stopping) = watch::channel(false);
@@ -250,6 +253,7 @@ impl RunningBroker {
                 projection: None,
                 platform: Some(selected.clone()),
                 local_profile: None,
+                boot_secrets: Default::default(),
                 shutdown,
                 state: watch::channel(BrokerProcessState::Running).1,
                 task: tokio::spawn(async move {
@@ -622,6 +626,7 @@ async fn a_platform_boots_front_door_follows_its_pairing_secret() {
         network_policy_allows_github: true,
         network_policy_allowed_hosts: Default::default(),
         serves_bound_secrets: false,
+        managed_credential_clients: None,
     };
     let sent = binding(directory.path().join("explicit-platform-config"));
     let mut serving = sent.clone();
@@ -635,6 +640,7 @@ async fn a_platform_boots_front_door_follows_its_pairing_secret() {
             projection: None,
             platform: Some(serving),
             local_profile: None,
+            boot_secrets: Default::default(),
             shutdown: watch::channel(false).0,
             state: watch::channel(BrokerProcessState::Running).1,
             task: tokio::spawn(async {

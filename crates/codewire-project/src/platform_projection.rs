@@ -28,11 +28,11 @@ pub struct PlatformProjectionSelectionError;
 /// to a selection digest that come from code rather than from the environment.
 struct ReservedNames {
     runtime: &'static [&'static str],
-    slots: [(&'static str, &'static [&'static str]); 5],
+    slots: &'static [(&'static str, &'static [&'static str])],
 }
 
 /// The slots' names, unchanged since claim-time binding shipped.
-const SLOT_NAMES_1: [(&str, &[&str]); 5] = [
+const SLOT_NAMES_1: &[(&str, &[&str])] = &[
     ("codex", &["CODEX_HOME"]),
     ("openai", &["OPENAI_BASE_URL", "OPENAI_API_KEY"]),
     (
@@ -60,6 +60,40 @@ const SLOT_NAMES_1: [(&str, &[&str]); 5] = [
     ("ssh", &["SSH_AUTH_SOCK"]),
 ];
 
+/// Adds Gemini API key and Antigravity slots (#6555, #6736).
+const SLOT_NAMES_2: &[(&str, &[&str])] = &[
+    ("codex", &["CODEX_HOME"]),
+    ("openai", &["OPENAI_BASE_URL", "OPENAI_API_KEY"]),
+    (
+        "anthropic",
+        &[
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+    ),
+    (
+        "github",
+        &[
+            "GH_HOST",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ],
+    ),
+    ("ssh", &["SSH_AUTH_SOCK"]),
+    (
+        "gemini",
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+    ),
+    ("antigravity", &[]),
+];
+
 /// Every version of the reserved names a release has shipped, oldest first
 /// (#6005). A binding captures its selection digest under the version current
 /// when its Pod was bound, and the Sandbox keeps that version until its next
@@ -69,7 +103,7 @@ const SLOT_NAMES_1: [(&str, &[&str]); 5] = [
 /// shipped one, and a version is removed only once a query shows no live
 /// binding still needs it. A rollback to code without a version restarts the
 /// Sandboxes bound under it, since that code cannot reproduce their digest.
-const RESERVED_NAMES: [ReservedNames; 2] = [
+const RESERVED_NAMES: [ReservedNames; 3] = [
     ReservedNames {
         runtime: &[
             "CODEWIRE_MESH_URL",
@@ -91,6 +125,18 @@ const RESERVED_NAMES: [ReservedNames; 2] = [
             "CODEWIRE_WORKSPACE_SHIM_LISTEN_FD",
         ],
         slots: SLOT_NAMES_1,
+    },
+    // Gemini and Antigravity slots (#6555, #6736).
+    ReservedNames {
+        runtime: &[
+            "CODEWIRE_MESH_URL",
+            "CODEWIRE_MESH_AUTH_TOKEN",
+            "CODEWIRE_MESH_NETWORK",
+            "CODEWIRE_MESH_INVITE_CODE",
+            "CODEWIRE_MANAGED_CREDENTIAL_CLIENTS",
+            "CODEWIRE_WORKSPACE_SHIM_LISTEN_FD",
+        ],
+        slots: SLOT_NAMES_2,
     },
 ];
 
@@ -129,9 +175,9 @@ pub fn platform_projection_reserved_keys_at<'a>(
 ) -> Result<BTreeSet<String>, PlatformProjectionSelectionError> {
     let mut selected = Vec::new();
     for slot in slots {
-        // The closed catalog currently admits exactly these five slots. Bound
+        // The closed catalog currently admits at most these seven slots. Bound
         // collection before validating via the same helper used by bootstrap.
-        if selected.len() == 5 {
+        if selected.len() == 7 {
             return Err(PlatformProjectionSelectionError);
         }
         selected.push(slot);
@@ -142,7 +188,7 @@ pub fn platform_projection_reserved_keys_at<'a>(
     let mut reserved: BTreeSet<String> =
         names.runtime.iter().map(|key| (*key).to_owned()).collect();
     for (slot, keys) in names.slots {
-        if selected.contains(&slot) {
+        if selected.contains(slot) {
             reserved.extend(keys.iter().map(|key| (*key).to_owned()));
         }
     }
@@ -189,7 +235,9 @@ impl PlatformProjectionSelection {
         let slots: Vec<&str> = RESERVED_NAMES[ReservedNamesVersion::CURRENT.0]
             .slots
             .iter()
-            .filter(|(_, keys)| keys.iter().all(|key| self.reserved_keys.contains(*key)))
+            .filter(|(_, keys)| {
+                !keys.is_empty() && keys.iter().all(|key| self.reserved_keys.contains(*key))
+            })
             .map(|(slot, _)| *slot)
             .collect();
         if platform_projection_reserved_keys(slots.iter().copied())? != self.reserved_keys {
@@ -434,9 +482,29 @@ mod tests {
         })
     }
 
+    fn all_slot_subsets() -> impl Iterator<Item = Vec<&'static str>> {
+        let slots = [
+            "codex",
+            "openai",
+            "anthropic",
+            "github",
+            "ssh",
+            "gemini",
+            "antigravity",
+        ];
+        (0..128).map(move |bits| {
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| bits & (1 << index) != 0)
+                .map(|(_, slot)| *slot)
+                .collect()
+        })
+    }
+
     #[test]
     fn the_current_reserved_names_are_the_codes() {
-        for slots in slot_subsets() {
+        for slots in all_slot_subsets() {
             assert_eq!(
                 platform_projection_reserved_keys(slots.iter().copied()).unwrap(),
                 reserved_names_from_code(&slots),
@@ -447,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_shipped_reserved_names_version_never_changes() {
-        // Every name each version gives every subset of the slot catalog. A
+        // Every name each version gives every subset of the 5-slot catalog. A
         // running Sandbox's digest was computed under one of these, so a
         // change here restarts or refuses it (#6005).
         let shipped: Vec<String> = ReservedNamesVersion::newest_first()
@@ -469,10 +537,11 @@ mod tests {
             shipped,
             [
                 "70aa4d0a2e5b6e670cc367eb9aa223200df7e76689d83d76cd56a038573d7b17",
+                "70aa4d0a2e5b6e670cc367eb9aa223200df7e76689d83d76cd56a038573d7b17",
                 "27584dc70eb8ae01d7bac830c16438c83d8cb6fac5ea2ae50e109575320114be",
             ]
         );
-        assert_eq!(ReservedNamesVersion::CURRENT.number(), 2);
+        assert_eq!(ReservedNamesVersion::CURRENT.number(), 3);
         // Version 1 is the code before #5924, which added only this name.
         let first = ReservedNamesVersion::newest_first().last().unwrap();
         for slots in slot_subsets() {
@@ -483,6 +552,20 @@ mod tests {
                 expected
             );
         }
+        // Version 3 adds Gemini reserved keys and accepts all 7 catalog slots.
+        let seven = platform_projection_reserved_keys([
+            "codex",
+            "openai",
+            "anthropic",
+            "github",
+            "ssh",
+            "gemini",
+            "antigravity",
+        ])
+        .unwrap();
+        assert!(seven.contains("GEMINI_API_KEY"));
+        assert!(seven.contains("GOOGLE_API_KEY"));
+        assert!(seven.contains("GOOGLE_GEMINI_BASE_URL"));
     }
 
     #[test]

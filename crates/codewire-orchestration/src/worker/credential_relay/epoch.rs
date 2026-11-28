@@ -614,6 +614,9 @@ enum Unadmitted {
     /// The broker's admission carried placeholders this relay can't take
     /// whole (#4001).
     BrokerPlaceholders,
+    /// The broker's admission carried malformed hot-sync projection headers
+    /// (#6736).
+    BrokerProjectionConfig,
     Activation,
 }
 
@@ -699,7 +702,8 @@ impl Unadmitted {
             | Self::BrokerTimeout
             | Self::BrokerUnreachable(_)
             | Self::BrokerRefused(_)
-            | Self::BrokerPlaceholders => "broker",
+            | Self::BrokerPlaceholders
+            | Self::BrokerProjectionConfig => "broker",
         }
     }
 
@@ -716,6 +720,7 @@ impl Unadmitted {
             Self::BrokerUnreachable(_) => "broker_unreachable",
             Self::BrokerRefused(_) => "broker_refused",
             Self::BrokerPlaceholders => "broker_placeholders_invalid",
+            Self::BrokerProjectionConfig => "broker_projection_config_invalid",
             Self::Activation => "daemon_activation",
         }
     }
@@ -867,6 +872,10 @@ async fn run_epoch_on(
             // Whole or not at all: the daemon never projects part of a set.
             let placeholders = broker_placeholders(response.metadata(), config.interception)
                 .ok_or(Some(Unadmitted::BrokerPlaceholders))?;
+            let managed_clients = broker_managed_clients(response.metadata())
+                .ok_or(Some(Unadmitted::BrokerProjectionConfig))?;
+            let selection_sha256 = broker_selection_sha256(response.metadata())
+                .ok_or(Some(Unadmitted::BrokerProjectionConfig))?;
             // For the relay alone: the daemon's Open carries only the
             // capabilities, and no header reaches it.
             let handle = response
@@ -903,7 +912,12 @@ async fn run_epoch_on(
                 return Err(None);
             }
             let sender = prepared
-                .activate(&capabilities, &placeholders)
+                .activate_with_projection(
+                    &capabilities,
+                    &placeholders,
+                    managed_clients,
+                    selection_sha256,
+                )
                 .await
                 .map_err(|_| Some(Unadmitted::Activation))?;
             let _ = admitted.send(Admitted {
@@ -1249,6 +1263,61 @@ pub(super) fn broker_placeholders(
         (true, Some(value), None) => ProjectedPlaceholders::from_header(value.to_str().ok()?).ok(),
         _ => None,
     }
+}
+
+/// The hot-synced managed credential clients the broker admitted for this
+/// epoch (#6736). Absent from an older broker (`Some(None)`), refused if
+/// repeated or malformed (`None`).
+pub(super) fn broker_managed_clients(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Option<Option<codewire_access::ManagedCredentialClients>> {
+    let mut values = metadata
+        .get_all(codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER)
+        .iter();
+    match (values.next(), values.next()) {
+        (None, _) => Some(None),
+        (Some(value), None) => {
+            codewire_access::ManagedCredentialClients::decode(value.to_str().ok()?)
+                .ok()
+                .map(Some)
+        }
+        _ => None,
+    }
+}
+
+/// The hot-synced 32-byte projection selection digest the broker admitted for
+/// this epoch (#6736). Absent from an older broker (`Some(None)`), refused if
+/// repeated or not 64 lowercase hex characters (`None`).
+pub(super) fn broker_selection_sha256(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Option<Option<[u8; 32]>> {
+    let mut values = metadata
+        .get_all(codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER)
+        .iter();
+    match (values.next(), values.next()) {
+        (None, _) => Some(None),
+        (Some(value), None) => parse_hex_sha256(value.to_str().ok()?).map(Some),
+        _ => None,
+    }
+}
+
+fn parse_hex_sha256(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0_u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = nibble(bytes[index * 2])?;
+        let low = nibble(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(out)
 }
 
 /// One frame on its way to the broker, with the bytes it holds.

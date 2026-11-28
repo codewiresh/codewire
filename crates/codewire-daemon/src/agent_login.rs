@@ -238,12 +238,32 @@ pub(crate) trait LoginWriter: Send + 'static {
 /// retrying sooner with jittered backoff while nothing is delivered. Stops
 /// when `shutdown` turns true. `settle`, a local VM's, settles on the first
 /// decided outcome: one that doesn't retry soon (#6123).
+#[cfg(test)]
 pub(crate) async fn run_login_writer<W, F, A>(
+    writer: W,
+    ask: A,
+    check_period: Duration,
+    shutdown: watch::Receiver<bool>,
+    settle: Option<crate::login_readiness::Settle>,
+) where
+    W: LoginWriter,
+    F: Future<Output = W::Delivery> + Send,
+    A: FnMut() -> F + Send,
+{
+    let wakeup = std::sync::Arc::new(tokio::sync::Notify::new());
+    run_login_writer_with_wakeup(writer, ask, check_period, shutdown, settle, wakeup).await;
+}
+
+/// [`run_login_writer`] with an explicit wakeup signal so hot-synced epoch
+/// activations trigger an immediate refresh without waiting `check_period`
+/// (#6736).
+pub(crate) async fn run_login_writer_with_wakeup<W, F, A>(
     mut writer: W,
     mut ask: A,
     check_period: Duration,
     mut shutdown: watch::Receiver<bool>,
     mut settle: Option<crate::login_readiness::Settle>,
+    wakeup: std::sync::Arc<tokio::sync::Notify>,
 ) where
     W: LoginWriter,
     F: Future<Output = W::Delivery> + Send,
@@ -289,6 +309,9 @@ pub(crate) async fn run_login_writer<W, F, A>(
         tokio::select! {
             biased;
             () = stopped(&mut shutdown) => return,
+            () = wakeup.notified() => {
+                retry = Retry::new(check_period);
+            }
             () = tokio::time::sleep(delay) => {}
         }
     }

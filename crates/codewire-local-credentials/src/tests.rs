@@ -1876,16 +1876,27 @@ fn environment_bindings_pin_revisions_survive_restart_and_guard_deletion() {
             profile_entries(&second.metadata.id),
         )
         .expect("update profile");
+    // Updating a local profile automatically advances existing environment bindings (#6736).
     let grants = authority
         .evaluate_environment_grants(&environment_id, 7)
-        .expect("evaluate pinned grants");
+        .expect("evaluate advanced grants");
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].environment_generation, 7);
     assert_eq!(
         grants[0].profile.as_ref().map(|granted| granted.revision),
-        Some(profile.profile.revision)
+        Some(updated_profile.profile.revision)
     );
-    assert_eq!(grants[0].credential_id, first.metadata.id);
+    assert_eq!(grants[0].credential_id, second.metadata.id);
+    // Explicitly pinning back to revision 1 still keeps `first` in use until replaced.
+    let pinned_old = authority
+        .replace_environment_access_binding(
+            &environment_id,
+            &profile.profile.id,
+            updated_profile.profile.revision,
+            profile.profile.id.clone(),
+            profile.profile.revision,
+        )
+        .expect("explicitly pin earlier revision");
     assert_eq!(
         authority.delete_credential(&first.metadata.id),
         Err(LocalCredentialError::CredentialInUse)
@@ -1902,7 +1913,7 @@ fn environment_bindings_pin_revisions_survive_restart_and_guard_deletion() {
         authority
             .list_environment_access_bindings()
             .expect("list bindings"),
-        vec![created.clone()]
+        vec![pinned_old.clone()]
     );
     assert_eq!(
         authority.replace_environment_access_binding(

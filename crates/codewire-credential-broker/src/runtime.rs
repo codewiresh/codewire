@@ -2927,15 +2927,7 @@ mod tests {
                     BTreeMap::from([(CapabilitySlot::codex(), credential_id.clone())]),
                 )
                 .unwrap();
-            self.authority
-                .replace_environment_access_binding(
-                    &self.environment_id,
-                    &binding.profile_id,
-                    binding.profile_revision,
-                    replacement.profile.id,
-                    replacement.profile.revision,
-                )
-                .unwrap();
+            assert_eq!(replacement.profile.revision, binding.profile_revision + 1);
             // The selected credential is valid under the new revision;
             // failures below must be continuity denial, not missing access.
             let grant = self.current_grant();

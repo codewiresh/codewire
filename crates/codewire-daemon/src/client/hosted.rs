@@ -147,6 +147,20 @@ impl PreparedHostedCredentialBridge {
         capabilities: &[String],
         placeholders: &codewire_access::ProjectedPlaceholders,
     ) -> Result<CredentialBridgeResponseSender, SessionClientError> {
+        self.activate_with_projection(capabilities, placeholders, None, None)
+            .await
+    }
+
+    /// [`Self::activate`] with hot-synced epoch projection config (#6736):
+    /// canonical encoded `managed_credential_clients` and 32-byte
+    /// `projection_selection_sha256` from the broker's admission headers.
+    pub async fn activate_with_projection(
+        self,
+        capabilities: &[String],
+        placeholders: &codewire_access::ProjectedPlaceholders,
+        managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+        projection_selection_sha256: Option<[u8; 32]>,
+    ) -> Result<CredentialBridgeResponseSender, SessionClientError> {
         let forwarded =
             known_credential_bridge_capabilities(capabilities.iter().map(String::as_str));
         self.input
@@ -164,6 +178,12 @@ impl PreparedHostedCredentialBridge {
                                 placeholder: placeholder.as_str().to_owned(),
                             })
                             .collect(),
+                        managed_credential_clients: managed_credential_clients
+                            .map(|clients| clients.encode().to_owned())
+                            .unwrap_or_default(),
+                        projection_selection_sha256: projection_selection_sha256
+                            .map(|digest| digest.to_vec())
+                            .unwrap_or_default(),
                     },
                 )),
             })

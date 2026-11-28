@@ -1367,10 +1367,20 @@ async fn owner_only_rpc_persists_exact_bindings_and_returns_material_free_grants
         profile_id: profile.profile.id.clone(),
         profile_revision: updated.profile.revision,
     };
+    // Updating the local profile automatically advanced the bound environment (#6736).
+    let ensured_after_update = control
+        .ensure_environment_access_binding(
+            &updated_binding,
+            &"user/bound".parse::<AccessProfileReference>().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ensured_after_update.binding, updated_binding);
+    // Ensure with the stale revision fails precondition.
     assert_eq!(
         control
             .ensure_environment_access_binding(
-                &updated_binding,
+                &binding,
                 &"user/bound".parse::<AccessProfileReference>().unwrap(),
             )
             .await
@@ -1379,6 +1389,16 @@ async fn owner_only_rpc_persists_exact_bindings_and_returns_material_free_grants
         Code::FailedPrecondition
     );
     let reference = "user/bound".parse::<AccessProfileReference>().unwrap();
+    let replaced = control
+        .apply_environment_access_binding(
+            &environment_id,
+            Some(&updated_binding),
+            Some((&binding, &reference)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.binding.profile_revision, binding.profile_revision);
     let replaced = control
         .apply_environment_access_binding(
             &environment_id,

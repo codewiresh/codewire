@@ -49,9 +49,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{CODEX_HOME_MODE, CodexHome};
 pub use crate::agent_login::Removal;
-use crate::agent_login::{
-    Document, LoginOutcome, LoginState, LoginWriter, run_login_writer, scrub, unix_now,
-};
+use crate::agent_login::{Document, LoginOutcome, LoginState, LoginWriter, scrub, unix_now};
 #[cfg(test)]
 use crate::agent_login::{LOGIN_RETRY_MIN, Retry};
 use crate::delivered_logins::codex::codewire_document;
@@ -727,6 +725,7 @@ impl LoginWriter for CodexLoginWriter {
 /// `check_period` ([`CODEX_LOGIN_CHECK_PERIOD`] outside Kind), retrying sooner
 /// with jittered backoff while no epoch is admitted or the broker is
 /// unavailable. Stops when `shutdown` turns true.
+#[cfg(test)]
 pub(crate) async fn run_codex_login_writer(
     writer: CodexLoginWriter,
     source: impl CodexLoginSource,
@@ -738,7 +737,32 @@ pub(crate) async fn run_codex_login_writer(
         let login = source.codex_login();
         async move { CodexLoginDelivery::from(login.await) }
     };
-    run_login_writer(writer, ask, check_period, shutdown, settle).await;
+    crate::agent_login::run_login_writer(writer, ask, check_period, shutdown, settle).await;
+}
+
+/// [`run_codex_login_writer`] woken immediately when a hot-synced epoch
+/// activates (#6736).
+pub(crate) async fn run_codex_login_writer_with_wakeup(
+    writer: CodexLoginWriter,
+    source: impl CodexLoginSource,
+    check_period: Duration,
+    shutdown: watch::Receiver<bool>,
+    settle: Option<crate::login_readiness::Settle>,
+    wakeup: std::sync::Arc<tokio::sync::Notify>,
+) {
+    let ask = || {
+        let login = source.codex_login();
+        async move { CodexLoginDelivery::from(login.await) }
+    };
+    crate::agent_login::run_login_writer_with_wakeup(
+        writer,
+        ask,
+        check_period,
+        shutdown,
+        settle,
+        wakeup,
+    )
+    .await;
 }
 
 #[cfg(test)]

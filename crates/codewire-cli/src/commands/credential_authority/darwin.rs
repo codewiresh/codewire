@@ -356,6 +356,11 @@ impl LocalBrokerProcessSpawner for CwLocalCredentialProcessSpawner {
         if config.serves_bound_secrets {
             command.arg("--serves-bound-secrets");
         }
+        if let Some(clients) = config.managed_credential_clients {
+            command
+                .arg("--managed-credential-clients")
+                .arg(clients.encode());
+        }
         command.args(lookup.arguments());
         if secrets_fd.is_some() {
             command
@@ -658,6 +663,7 @@ mod tests {
             network_policy_allows_github: false,
             network_policy_allowed_hosts: Default::default(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         };
         let (_authority, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut child = LocalBrokerProcessSpawner::spawn(
@@ -749,6 +755,7 @@ mod tests {
             network_policy_allows_github: false,
             network_policy_allowed_hosts: Default::default(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         };
         let secrets = codewire_local_credentials::BrokerBootSecrets::new([(
             codewire_local_credentials::BootSecretPurpose::FrontDoorPairing,

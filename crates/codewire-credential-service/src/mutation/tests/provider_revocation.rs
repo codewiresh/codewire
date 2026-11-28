@@ -933,6 +933,12 @@ async fn a_revoke_first_delete_a_sandbox_holds_on_an_earlier_revision_is_refused
             profile_id: profile.id.clone(),
             profile_revision: profile.revision,
         };
+        // `unset`: the profile as it is now no longer selects it, while a
+        // Sandbox still pinned to the earlier revision (e.g., before rebind or
+        // when live capture could not advance) continues to fence delete (#6211).
+        manager
+            .update(&alice()?, &profile.id, profile.revision, BTreeMap::new())
+            .await?;
         manager
             .create_binding(
                 &context,
@@ -941,10 +947,6 @@ async fn a_revoke_first_delete_a_sandbox_holds_on_an_earlier_revision_is_refused
                     context.user_id.clone(),
                 ),
             )
-            .await?;
-        // `unset`: the profile as it is now no longer selects it.
-        manager
-            .update(&alice()?, &profile.id, profile.revision, BTreeMap::new())
             .await?;
         let (status, value) = delete_revoking(&h, &record).await?;
         refused_in_use(status, &value)?;

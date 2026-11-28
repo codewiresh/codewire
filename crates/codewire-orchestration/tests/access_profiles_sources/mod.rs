@@ -97,22 +97,28 @@ async fn source_binding_requires_exact_consent_creator_member_and_active_generat
             json!({"accessProfileId":id(&profile)?,"expectedRevision":"1","entries":[]})).await?;
         let second = source_binding(&updated["accessProfile"]);
         let metadata = h.rpc.ok("GetEnvironmentAccessProfile", Auth::Alice, json!({"environmentId":ENV})).await?;
-        ensure!(metadata["binding"] == binding(&profile), "profile edit silently rebound environment");
+        // Personal profile edits atomically advance bound environments (#6736).
+        ensure!(metadata["binding"] == binding(&updated["accessProfile"]) && metadata["personalCredentialsConfirmed"] == true);
         h.rpc.error("DeleteAccessProfile", Auth::Alice,
             json!({"accessProfileId":id(&profile)?,"expectedRevision":"2"}), "failed_precondition").await?;
-        request = source_replacement(first.clone(), second.clone());
+        // Changing sources while keeping a personal profile still requires
+        // explicit personal confirmation; a stale expected revision conflicts.
+        let mut with_org_secrets = second.clone();
+        with_org_secrets.secrets.organization = true;
+        request = source_replacement(second.clone(), with_org_secrets.clone());
         request.confirm_personal_credentials = false;
         ensure!(matches!(admit_sources(&h.db, &alice, ENV, &request).await, Err(AppError::Precondition(_))));
         request.confirm_personal_credentials = true;
-        request.expected = second.clone();
-        ensure!(matches!(admit_sources(&h.db, &alice, ENV, &request).await, Err(AppError::Conflict(_))));
         request.expected = first.clone();
+        ensure!(matches!(admit_sources(&h.db, &alice, ENV, &request).await, Err(AppError::Conflict(_))));
+        request.expected = second.clone();
         admit_sources(&h.db, &alice, ENV, &request).await?;
-        let mut clear = source_replacement(first.clone(), Default::default());
-        ensure!(matches!(admit_sources(&h.db, &alice, ENV, &clear).await, Err(AppError::Conflict(_))));
-        clear.expected = second.clone();
-        ensure!(matches!(admit_sources(&h.db, &source_actor(BOB), ENV, &clear).await, Err(AppError::NotFound(_))));
-        admit_sources(&h.db, &alice, ENV, &clear).await?;
+        let mut clear_org = source_replacement(first.clone(), Default::default());
+        ensure!(matches!(admit_sources(&h.db, &alice, ENV, &clear_org).await, Err(AppError::Conflict(_))));
+        clear_org.expected = with_org_secrets;
+        ensure!(matches!(admit_sources(&h.db, &source_actor(BOB), ENV, &clear_org).await, Err(AppError::NotFound(_))));
+        admit_sources(&h.db, &alice, ENV, &clear_org).await?;
+        let mut clear = source_replacement(second.clone(), Default::default());
         h.rpc.error("GetEnvironmentAccessProfile", Auth::Alice, json!({"environmentId":ENV}), "not_found").await?;
 
         // A newly selected stale revision now fails; only an already-pinned

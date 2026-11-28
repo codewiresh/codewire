@@ -298,10 +298,12 @@ fn selection(
 ) -> Result<OwnerLocalSelection, PlatformBridgeAuthenticationError> {
     use PlatformBridgeAuthenticationError::Denied;
     let runtime = open.runtime.into_option().ok_or(Denied)?;
-    // Only orchestration's relay gives a hosted Sandbox placeholders
-    // (#4001); a client never sets them.
+    // Only orchestration's relay gives a hosted Sandbox placeholders or
+    // hot-synced epoch projection config (#4001, #6736); a client never sets them.
     if runtime.protocol_version != CREDENTIAL_BRIDGE_PROTOCOL_VERSION
         || !runtime.placeholders.is_empty()
+        || !runtime.managed_credential_clients.is_empty()
+        || !runtime.projection_selection_sha256.is_empty()
     {
         return Err(Denied);
     }

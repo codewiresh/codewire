@@ -288,6 +288,7 @@ async fn old_credential_bridge_epoch_is_ended_and_old_generation_refused_after_r
                     environment_generation: 1,
                     capabilities: Vec::new(),
                     placeholders: Vec::new(),
+                    ..Default::default()
                 },
             )),
         }))
@@ -331,6 +332,7 @@ async fn old_credential_bridge_epoch_is_ended_and_old_generation_refused_after_r
                     environment_generation: 1,
                     capabilities: Vec::new(),
                     placeholders: Vec::new(),
+                    ..Default::default()
                 },
             )),
         }))
@@ -354,6 +356,7 @@ async fn old_credential_bridge_epoch_is_ended_and_old_generation_refused_after_r
                     environment_generation: 2,
                     capabilities: Vec::new(),
                     placeholders: Vec::new(),
+                    ..Default::default()
                 },
             )),
         }))

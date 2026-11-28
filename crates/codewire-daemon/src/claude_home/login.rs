@@ -51,8 +51,7 @@ use tokio::sync::watch;
 
 use super::ClaudeHome;
 use crate::agent_login::{
-    Document, LoginOutcome, LoginState, LoginWriter, PRIVATE_FILE_MODE, Removal, run_login_writer,
-    scrub, unix_now,
+    Document, LoginOutcome, LoginState, LoginWriter, PRIVATE_FILE_MODE, Removal, scrub, unix_now,
 };
 pub use crate::delivered_logins::claude::{
     CLAUDE_CREDENTIALS_FILE_NAME, CLAUDE_LOGIN_KEY, CLAUDE_MANAGED_MARKER,
@@ -720,6 +719,7 @@ impl LoginWriter for ClaudeLoginWriter {
 /// ([`crate::config::CODEX_LOGIN_CHECK_PERIOD`] outside Kind), retrying
 /// sooner with jittered backoff while nothing is delivered. Stops when
 /// `shutdown` turns true.
+#[cfg(test)]
 pub(crate) async fn run_claude_login_writer(
     writer: ClaudeLoginWriter,
     source: impl ClaudeLoginSource,
@@ -731,7 +731,32 @@ pub(crate) async fn run_claude_login_writer(
         let login = source.claude_login();
         async move { ClaudeLoginDelivery::from(login.await) }
     };
-    run_login_writer(writer, ask, check_period, shutdown, settle).await;
+    crate::agent_login::run_login_writer(writer, ask, check_period, shutdown, settle).await;
+}
+
+/// [`run_claude_login_writer`] woken immediately when a hot-synced epoch
+/// activates (#6736).
+pub(crate) async fn run_claude_login_writer_with_wakeup(
+    writer: ClaudeLoginWriter,
+    source: impl ClaudeLoginSource,
+    check_period: Duration,
+    shutdown: watch::Receiver<bool>,
+    settle: Option<crate::login_readiness::Settle>,
+    wakeup: std::sync::Arc<tokio::sync::Notify>,
+) {
+    let ask = || {
+        let login = source.claude_login();
+        async move { ClaudeLoginDelivery::from(login.await) }
+    };
+    crate::agent_login::run_login_writer_with_wakeup(
+        writer,
+        ask,
+        check_period,
+        shutdown,
+        settle,
+        wakeup,
+    )
+    .await;
 }
 
 #[cfg(test)]

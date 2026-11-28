@@ -44,6 +44,11 @@ pub struct LocalBrokerProcessConfig {
     /// swap one into a request to its host: it needs outbound HTTPS even with
     /// no provider selected.
     pub serves_bound_secrets: bool,
+    /// Managed clients selected for a local profile, forwarded on local
+    /// `CredentialBridgeOpen.managed_credential_clients` so the guest daemon
+    /// hot-syncs login writers and SSH ingress on profile edits (#6736).
+    /// Absent for platform-delegated relays or environments without a local profile.
+    pub managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
 }
 
 impl LocalBrokerProcessConfig {
@@ -53,7 +58,8 @@ impl LocalBrokerProcessConfig {
             return Err(LocalBrokerSpawnError::TooManyAllowedHosts { count });
         }
         if self.environment_generation == 0
-            || (self.platform_delegated && !self.http_providers.is_empty())
+            || (self.platform_delegated
+                && (!self.http_providers.is_empty() || self.managed_credential_clients.is_some()))
             || !valid_environment_name(&self.environment_name)
             || !self
                 .network_policy_allowed_hosts
@@ -215,6 +221,7 @@ mod tests {
             network_policy_allows_github: true,
             network_policy_allowed_hosts: Default::default(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         }
     }
 

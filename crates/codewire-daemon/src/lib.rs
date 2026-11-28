@@ -41,6 +41,8 @@ mod lifecycle;
 pub mod local_transport;
 #[cfg(target_os = "linux")]
 pub mod login_cleanup;
+#[cfg(target_os = "linux")]
+mod login_hotsync;
 pub mod login_readiness;
 #[cfg(target_os = "linux")]
 pub mod platform_managed;

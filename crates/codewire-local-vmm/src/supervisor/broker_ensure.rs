@@ -83,6 +83,16 @@ pub(super) async fn ensure_credential_broker(
             authority_predates_bound_host_policy(),
         ));
     }
+    if let Some(expected) = request.local_profile.as_ref()
+        && let Ok(current) = client
+            .get_environment_access_binding(&expected.environment_id)
+            .await
+        && current.binding.environment_id == expected.environment_id
+        && current.binding.profile_id == expected.profile_id
+        && current.binding.profile_revision >= expected.profile_revision
+    {
+        request.local_profile = Some(current.binding);
+    }
     client
         .ensure_environment_broker(
             &request.environment_id,

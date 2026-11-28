@@ -236,6 +236,7 @@ impl FrontDoorHostSession {
                         .map(|&capability| capability.to_owned())
                         .collect(),
                     placeholders: Vec::new(),
+                    ..Default::default()
                 },
             )),
         };

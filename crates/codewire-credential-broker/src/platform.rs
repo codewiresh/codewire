@@ -298,6 +298,15 @@ impl PlatformRuntimeSession {
     }
 }
 
+/// Hot-synced epoch projection config read from the bound authority at epoch
+/// admission (#6736). Material-free; informs the relay and workspace daemon of
+/// the live managed clients and projection selection digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochProjectionConfig {
+    pub managed_credential_clients: codewire_access::ManagedCredentialClients,
+    pub projection_selection_sha256: [u8; 32],
+}
+
 /// Trusted runtime authority, not an adapter for guest-provided coordinates.
 /// Revalidate live Pod UIDs/deletion, environment generation, owner/policy and
 /// the verified identity's deadline on every call. No implementation is supplied
@@ -305,6 +314,15 @@ impl PlatformRuntimeSession {
 #[async_trait]
 pub trait PlatformRuntimeAuthority: Send + Sync {
     async fn current_session(&self) -> Result<PlatformRuntimeSession, PlatformRuntimeError>;
+
+    /// The admitted epoch's managed credential clients and projection selection
+    /// digest (#6736), sent in the bridge response headers so the workspace
+    /// daemon can hot-sync when a bound personal profile is edited.
+    async fn epoch_projection_config(
+        &self,
+    ) -> Result<Option<EpochProjectionConfig>, PlatformRuntimeError> {
+        Ok(None)
+    }
 
     /// Reevaluate an owner's exact explicit profile selection without a hosted
     /// environment row. The owner-OAuth implementation must compare the entire

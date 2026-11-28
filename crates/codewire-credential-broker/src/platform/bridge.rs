@@ -429,7 +429,7 @@ where
         I: Stream<Item = Result<v1::CredentialBridgeGuestMessage, Status>> + Send + 'static,
         F: Future<Output = Result<(Arc<B>, I), PlatformBridgeAuthenticationError>> + Send,
     {
-        let (stream, expires_at_unix, _, _) = self.serve(admission, Joinable::No).await?;
+        let (stream, expires_at_unix, _, _, _) = self.serve(admission, Joinable::No).await?;
         Ok((stream, expires_at_unix))
     }
 
@@ -466,7 +466,7 @@ where
             said.store(intercepted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, projected) = self
+        let (stream, expires_at_unix, handle, projected, _) = self
             .serve(admission, Joinable::Binding(intercepted))
             .await?;
         let joinable = match (handle, projected) {
@@ -512,7 +512,7 @@ where
             declared.store(wanted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, _) = self
+        let (stream, expires_at_unix, handle, _, _) = self
             .serve(admission, Joinable::Owner(owner, front_door))
             .await?;
         Ok((
@@ -591,6 +591,7 @@ where
             u64,
             Option<EpochHandle>,
             Option<ProjectedPlaceholders>,
+            Option<super::EpochProjectionConfig>,
         ),
         Status,
     >
@@ -648,6 +649,7 @@ where
             environment_id,
             generation,
             projected,
+            projection_config,
         } = admission?;
         sink.epoch.ensure_live().map_err(bridge_status)?;
         let expires_at_unix = sink.epoch.expires_at_unix;
@@ -679,7 +681,13 @@ where
                     let _ = sink.output.try_send(Err(bridge_status(error)));
                 }
             })?;
-            return Ok((ReceiverStream::new(receiver), expires_at_unix, None, None));
+            return Ok((
+                ReceiverStream::new(receiver),
+                expires_at_unix,
+                None,
+                None,
+                projection_config,
+            ));
         };
         // An intercepted hosted epoch is served only with the placeholders it
         // derived at admission.
@@ -715,6 +723,7 @@ where
             expires_at_unix,
             Some(handle),
             projected,
+            projection_config,
         ))
     }
 
@@ -867,6 +876,11 @@ where
             // unwrap or lease credential material; a hosted epoch evaluates
             // its first authority decision from it.
             provider.admit_authority().await.map_err(lease_status)?;
+            let projection_config = provider
+                .authority
+                .epoch_projection_config()
+                .await
+                .map_err(runtime_status)?;
             if intercepted && !self.state.hosted_placeholders {
                 self.log_placeholders_off();
             }
@@ -901,11 +915,11 @@ where
             } else {
                 (None, None)
             };
-            Ok::<_, Status>((admitted, projected, bound))
+            Ok::<_, Status>((admitted, projected, bound, projection_config))
         })
         .await
         .map_err(|_| denied())??;
-        let (admitted, projected, bound) = admitted;
+        let (admitted, projected, bound, projection_config) = admitted;
         let provider = PlatformBrokerLeaseProvider { bound, ..provider };
         epoch.ensure_live().map_err(bridge_status)?;
         // A forward from here would leave from the platform, past the
@@ -935,6 +949,7 @@ where
             environment_id,
             generation,
             projected,
+            projection_config,
         })
     }
 }
@@ -970,6 +985,9 @@ struct Admission<A, U> {
     generation: u64,
     /// An intercepted epoch's projected placeholders; `None` for any other.
     projected: Option<ProjectedPlaceholders>,
+    /// Hot-synced epoch projection config (#6736); `None` when the authority
+    /// does not advertise one.
+    projection_config: Option<super::EpochProjectionConfig>,
 }
 
 /// What an intercepted epoch's admission gives the relay alone, in its
@@ -1075,50 +1093,74 @@ where
         &self,
         request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
     ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
-        self.serve_authenticated_joinable(async move {
-            let (metadata, _, input) = request.into_parts();
-            // Preserve the private Pod path: no frame consumption, domain
-            // lookup or material access precedes its existing authenticator.
-            let authority = self.state.authenticator.authenticate(&metadata).await?;
-            // Read only on the relay-authenticated stream, after its
-            // authentication; anything but one exact value refuses the epoch.
-            let intercepted = intercepted(&metadata, self.state.hosted_placeholders)
-                .ok_or(PlatformBridgeAuthenticationError::Denied)?;
-            Ok((authority, input, intercepted))
-        })
-        .await
-        .and_then(|(stream, expires_at_unix, joinable)| {
-            let mut response = Response::new(stream);
-            for capability in PLATFORM_CREDENTIAL_BRIDGE_CAPABILITIES {
-                response.metadata_mut().append(
-                    codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
-                    tonic::metadata::MetadataValue::from_static(capability),
-                );
-            }
-            // The verified expiry at which this epoch ends, so the relay can
-            // admit the next one first. Not a credential; digits only.
-            response.metadata_mut().insert(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER,
-                tonic::metadata::MetadataValue::from(expires_at_unix),
+        let intercepted = Arc::new(AtomicBool::new(false));
+        let said = Arc::clone(&intercepted);
+        let (stream, expires_at_unix, handle, projected, projection_config) = self
+            .serve(
+                async move {
+                    let (metadata, _, input) = request.into_parts();
+                    // Preserve the private Pod path: no frame consumption, domain
+                    // lookup or material access precedes its existing authenticator.
+                    let authority = self.state.authenticator.authenticate(&metadata).await?;
+                    // Read only on the relay-authenticated stream, after its
+                    // authentication; anything but one exact value refuses the epoch.
+                    let is_intercepted =
+                        self::intercepted(&metadata, self.state.hosted_placeholders)
+                            .ok_or(PlatformBridgeAuthenticationError::Denied)?;
+                    said.store(is_intercepted, Ordering::Release);
+                    Ok((authority, input))
+                },
+                Joinable::Binding(intercepted),
+            )
+            .await?;
+        let mut response = Response::new(stream);
+        for capability in PLATFORM_CREDENTIAL_BRIDGE_CAPABILITIES {
+            response.metadata_mut().append(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
+                tonic::metadata::MetadataValue::from_static(capability),
             );
-            // For the relay only, and only for an intercepted epoch: the
-            // handle never reaches the daemon or the guest, and the relay
-            // copies the placeholders into the daemon's Open. Exactly one
-            // placeholders value, empty when the binding grants no projected
-            // slot. Neither is logged.
-            if let Some(JoinableEpoch {
-                handle,
-                placeholders,
-            }) = joinable
-            {
-                response.metadata_mut().insert_bin(
-                    codewire_daemon_proto::CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
-                    handle,
-                );
-                insert_placeholders(response.metadata_mut(), &placeholders)?;
-            }
-            Ok(response)
-        })
+        }
+        // The verified expiry at which this epoch ends, so the relay can
+        // admit the next one first. Not a credential; digits only.
+        response.metadata_mut().insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER,
+            tonic::metadata::MetadataValue::from(expires_at_unix),
+        );
+        // For the relay only, and only for an intercepted epoch: the
+        // handle never reaches the daemon or the guest, and the relay
+        // copies the placeholders into the daemon's Open. Exactly one
+        // placeholders value, empty when the binding grants no projected
+        // slot. Neither is logged.
+        if let (Some(handle), Some(placeholders)) = (handle, projected) {
+            response.metadata_mut().insert_bin(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
+                handle.header_value(),
+            );
+            insert_placeholders(response.metadata_mut(), &placeholders)?;
+        }
+        // Hot-synced managed clients and projection selection digest (#6736).
+        if let Some(config) = projection_config {
+            let clients_value = tonic::metadata::MetadataValue::try_from(
+                config.managed_credential_clients.encode(),
+            )
+            .map_err(|_| unavailable())?;
+            response.metadata_mut().insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
+                clients_value,
+            );
+            let digest_hex: String = config
+                .projection_selection_sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let digest_value = tonic::metadata::MetadataValue::try_from(digest_hex.as_str())
+                .map_err(|_| unavailable())?;
+            response.metadata_mut().insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
+                digest_value,
+            );
+        }
+        Ok(response)
     }
 
     async fn front_door_bridge(

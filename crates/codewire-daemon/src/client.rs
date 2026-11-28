@@ -913,6 +913,25 @@ impl SessionClient {
         environment_generation: u64,
         capabilities: &[&str],
     ) -> Result<CredentialBridgeConnection, SessionClientError> {
+        self.open_credential_bridge_with_clients(
+            environment_id,
+            environment_generation,
+            capabilities,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::open_credential_bridge_with_capabilities`], also forwarding
+    /// hot-synced `managed_credential_clients` on `CredentialBridgeOpen` for
+    /// local profile edits (#6736).
+    pub async fn open_credential_bridge_with_clients(
+        &self,
+        environment_id: Uuid,
+        environment_generation: u64,
+        capabilities: &[&str],
+        managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+    ) -> Result<CredentialBridgeConnection, SessionClientError> {
         if environment_id.is_nil() || environment_generation == 0 {
             return Err(SessionClientError::InvalidCredential);
         }
@@ -927,6 +946,10 @@ impl SessionClient {
                         environment_generation,
                         capabilities: listed,
                         placeholders: Vec::new(),
+                        managed_credential_clients: managed_credential_clients
+                            .map(|clients| clients.encode().to_owned())
+                            .unwrap_or_default(),
+                        projection_selection_sha256: Vec::new(),
                     },
                 )),
             })

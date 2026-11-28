@@ -111,13 +111,14 @@ pub(crate) fn binding_bootstrap_check(
                 .iter()
                 .any(|digest| hex(digest) == *bound)
         });
-    if binding.projection_selection_sha256 != digest && !earlier {
+    let matches_current = binding.projection_selection_sha256 == digest;
+    if !matches_current && !earlier {
         BootstrapCheck::Stale("projection selection")
     } else if digest.is_some() && binding.operation_generation != identity.operation_generation {
         BootstrapCheck::Stale("generation")
-    } else if earlier {
-        BootstrapCheck::EarlierReservedNames
-    } else {
+    } else if matches_current {
         BootstrapCheck::Current
+    } else {
+        BootstrapCheck::EarlierReservedNames
     }
 }

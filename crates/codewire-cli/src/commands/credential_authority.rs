@@ -643,6 +643,11 @@ impl LocalBrokerProcessSpawner for CwLocalCredentialProcessSpawner {
         if config.serves_bound_secrets {
             command.arg("--serves-bound-secrets");
         }
+        if let Some(clients) = config.managed_credential_clients {
+            command
+                .arg("--managed-credential-clients")
+                .arg(clients.encode());
+        }
         command.args(lookup.arguments());
         if secrets_fd.is_some() {
             command

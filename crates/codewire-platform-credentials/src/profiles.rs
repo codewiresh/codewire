@@ -4,8 +4,9 @@
 //! not unchecked request fields. This store fences their exact database scope;
 //! it does not authenticate a user or establish original OAuth/client authority.
 //! Authorized credential identities still come from that trusted caller.
-//! Only same-owner entries are supported. Profile edits publish a new immutable
-//! revision; an existing environment keeps its explicitly selected revision.
+//! Only same-owner entries are supported. Personal profile edits publish a new
+//! immutable revision and advance existing environment bindings to it (#6736);
+//! organization profiles keep rebind-only semantics (#6354).
 //! A rename relabels the profile row and publishes no revision.
 //! A user with any personal profile has exactly one default: their first
 //! profile becomes it, it moves only to another of their own profiles, and it
@@ -17,8 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use codewire_access::{
     AccessError, AccessProfile, AccessProfileId, AccessProfileName, AvailableGrants,
     CapabilitySlot, CredentialId, CredentialMetadata, DerivedGrant, EnvironmentAccessBinding,
-    GrantContext, GrantPlacement, Owner, OwnerId, Placement, ProviderCatalog, ProviderId,
-    derive_account_github_grant, derive_available_grants, validate_profile_entries,
+    EnvironmentId, GrantContext, GrantPlacement, Owner, OwnerId, Placement, ProviderCatalog,
+    ProviderId, derive_account_github_grant, derive_available_grants, validate_profile_entries,
 };
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -139,6 +140,16 @@ impl PersonalConfirmation {
 }
 
 /// Profile authority with no KEK provider or protected-material read path.
+/// An environment whose binding revision was advanced by
+/// [`PlatformAccessProfileStore::update_in`], paired with its revision before
+/// the update so callers can revert that single environment inside the same
+/// transaction if a live workspace binding cannot capture the new revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvancedEnvironmentBinding {
+    pub environment_id: EnvironmentId,
+    pub previous_revision: u64,
+}
+
 #[derive(Clone)]
 pub struct PlatformAccessProfileStore {
     pool: PgPool,
@@ -442,8 +453,11 @@ impl PlatformAccessProfileStore {
         Ok((profiles, default))
     }
 
-    /// CAS advances the current pointer without editing any existing revision
-    /// or binding. Slot removal, including removal of the final slot, is explicit.
+    /// CAS advances the current pointer without editing any existing revision.
+    /// For personal profiles (`Owner::User`), every existing environment binding
+    /// for this profile is atomically advanced to the new revision (#6736);
+    /// organization profiles keep rebind-only semantics (#6354). Slot removal,
+    /// including removal of the final slot, is explicit.
     pub async fn update(
         &self,
         owner: &Owner,
@@ -451,11 +465,65 @@ impl PlatformAccessProfileStore {
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfile, Error> {
+        let mut tx = self.begin_transaction().await?;
+        let (profile, _) = self
+            .update_in(&mut tx, owner, id, expected_revision, entries)
+            .await?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(profile)
+    }
+
+    /// Transactional half of [`Self::update`], returning the new profile
+    /// revision and the environment bindings whose revisions were advanced so
+    /// callers can synchronize live workspace bindings in the same transaction
+    /// (#6736).
+    ///
+    /// For personal profiles, `platform_environment_access_bindings` rows
+    /// belonging to `owner`'s profile are locked in `environment_id` order
+    /// before `platform_access_profiles` to match
+    /// `replace_environment_sources_in`'s lock order without locking another
+    /// tenant's bindings. Only those exact locked bindings are advanced.
+    pub async fn update_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+    ) -> Result<(AccessProfile, Vec<AdvancedEnvironmentBinding>), Error> {
         let expected = generation(expected_revision)?;
         let next = expected.checked_add(1).ok_or(Error::InvalidInput)?;
-        let mut tx = self.begin_transaction().await?;
-        lock_owner(&mut tx, owner).await?;
-        let current = load_profile(&mut tx, owner, id, None, true).await?;
+        lock_owner(tx, owner).await?;
+        let bound_environments = match owner {
+            Owner::User(user_id) => {
+                let rows: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT b.environment_id, b.profile_revision \
+                     FROM platform_environment_access_bindings b \
+                     WHERE b.profile_id=$1 \
+                       AND EXISTS ( \
+                           SELECT 1 FROM platform_access_profiles p \
+                           WHERE p.id=b.profile_id AND p.user_id=$2 \
+                       ) \
+                     ORDER BY b.environment_id FOR UPDATE OF b",
+                )
+                .bind(id.as_str())
+                .bind(user_id.as_str())
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(database_error)?;
+                rows.into_iter()
+                    .map(|(env_id, previous_revision)| {
+                        Ok(AdvancedEnvironmentBinding {
+                            environment_id: EnvironmentId::parse(env_id)
+                                .map_err(|_| Error::CorruptRecord)?,
+                            previous_revision: positive(previous_revision)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?
+            }
+            Owner::Organization(_) => Vec::new(),
+        };
+        let current = load_profile(tx, owner, id, None, true).await?;
         if current.revision != expected_revision {
             return Err(Error::StaleRevision);
         }
@@ -464,9 +532,9 @@ impl PlatformAccessProfileStore {
             entries,
             ..current
         };
-        let credentials = load_credentials(&mut tx, &profile).await?;
+        let credentials = load_credentials(tx, &profile).await?;
         validate_profile_entries(&profile, &credentials, &self.catalog).map_err(access_error)?;
-        insert_revision(&mut tx, &profile).await?;
+        insert_revision(tx, &profile).await?;
         let changed = sqlx::query(
             "UPDATE platform_access_profiles SET current_revision=$3,updated_at=now() \
              WHERE id=$1 AND current_revision=$2",
@@ -474,14 +542,34 @@ impl PlatformAccessProfileStore {
         .bind(id.as_str())
         .bind(expected)
         .bind(next)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(database_error)?;
         if changed.rows_affected() != 1 {
             return Err(Error::StaleRevision);
         }
-        tx.commit().await.map_err(database_error)?;
-        Ok(profile)
+        let advanced_bindings: Vec<AdvancedEnvironmentBinding> = bound_environments
+            .into_iter()
+            .filter(|binding| (binding.previous_revision as i64) < next)
+            .collect();
+        if matches!(owner, Owner::User(_)) && !advanced_bindings.is_empty() {
+            let env_ids: Vec<&str> = advanced_bindings
+                .iter()
+                .map(|binding| binding.environment_id.as_str())
+                .collect();
+            sqlx::query(
+                "UPDATE platform_environment_access_bindings \
+                 SET profile_revision=$2,updated_at=now() \
+                 WHERE profile_id=$1 AND environment_id = ANY($3) AND profile_revision<$2",
+            )
+            .bind(id.as_str())
+            .bind(next)
+            .bind(&env_ids)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        }
+        Ok((profile, advanced_bindings))
     }
 
     /// Relabel the profile without publishing a revision. The name lives on

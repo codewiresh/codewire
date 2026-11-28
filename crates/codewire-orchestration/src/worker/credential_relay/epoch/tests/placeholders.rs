@@ -203,3 +203,53 @@ async fn the_brokers_placeholders_reach_the_open_whole_and_never_a_log() {
         );
     }
 }
+
+#[test]
+fn broker_hotsync_headers_parse_and_reject_malformed_or_duplicate_values() {
+    let empty = MetadataMap::new();
+    assert_eq!(broker_managed_clients(&empty), Some(None));
+    assert_eq!(broker_selection_sha256(&empty), Some(None));
+
+    let clients =
+        codewire_access::ManagedCredentialClients::from_profile_slots(["codex", "antigravity"])
+            .unwrap();
+    let digest = [0xab_u8; 32];
+    let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut valid = MetadataMap::new();
+    valid.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
+        clients.encode().parse().unwrap(),
+    );
+    valid.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
+        hex_digest.parse().unwrap(),
+    );
+    assert_eq!(broker_managed_clients(&valid), Some(Some(clients)));
+    assert_eq!(broker_selection_sha256(&valid), Some(Some(digest)));
+
+    // Duplicate headers are rejected.
+    let mut dup = valid.clone();
+    dup.append(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
+        clients.encode().parse().unwrap(),
+    );
+    dup.append(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
+        hex_digest.parse().unwrap(),
+    );
+    assert_eq!(broker_managed_clients(&dup), None);
+    assert_eq!(broker_selection_sha256(&dup), None);
+
+    // Malformed values (including uppercase hex) are rejected.
+    let mut bad = MetadataMap::new();
+    bad.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
+        "v99:bogus".parse().unwrap(),
+    );
+    bad.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
+        "AB".repeat(32).parse().unwrap(),
+    );
+    assert_eq!(broker_managed_clients(&bad), None);
+    assert_eq!(broker_selection_sha256(&bad), None);
+}

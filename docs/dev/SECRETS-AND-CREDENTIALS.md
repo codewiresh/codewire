@@ -341,8 +341,10 @@ One test fails when:
 
 The first profile `set` creates the profile if absent. Enrollment does not
 silently select an identity. Profiles retain immutable revisions and current
-user/organization authorization. Editing a profile does not advance existing
-environment bindings. So a local credential is in use while a profile selects
+user/organization authorization. Editing a personal profile automatically
+advances existing environment bindings to the new revision and hot-syncs running
+environments (#6736); organization profiles keep rebind-only semantics (#6354).
+So a local credential is in use while a profile selects
 it or a local VM is bound to a profile revision that does, and
 `cw credentials --local delete` of one in use changes nothing: it is refused
 before any revoke. The refusal names the profile and the `unset` that frees
@@ -1780,22 +1782,70 @@ own call and leaves these selections alone. Selection changes use a confirmed ma
 invalidate old grants and retain workspace data. Secret-value changes affect
 the next managed launch; existing processes retain inherited values. Install
 completion follows the existing setup identity/marker rules; startup runs per
-boot. Profile edits alone never rebind an environment. That changes under
-[Profile edits reach running environments](#profile-edits-reach-running-environments-approved-not-yet-shipped).
+boot. Editing a personal profile automatically advances bound environments and
+hot-syncs running ones without a restart or manual rebind
+([Live hot-sync of personal profile and secret edits](#live-hot-sync-of-personal-profile-and-secret-edits-6736));
+organization profiles keep rebind-only semantics (#6354).
 
 `cw use` selects execution only. Saved platform selections must bind the exact
 server/organization; stale local or platform selections must not fall back to a
 different environment. Cached local-only environments retain offline operation;
 platform-backed material needs its platform authority online.
 
-### Profile edits reach running environments (approved, not yet shipped)
+### Live hot-sync of personal profile and secret edits (#6736)
 
-**Approved, not yet shipped** (owner, 2026-11-24; #6339). An edit to a personal
-profile takes effect in every environment that selects it, hosted Sandboxes
-and local VMs alike, on that environment's next request. No restart and no
-second command are needed. A stopped environment picks it up when it starts.
-This section is the design. The change that ships it rewrites the passages it
-names and removes this heading.
+Editing a personal credential profile (`Owner::User`) or editing plain
+application secrets takes effect in running environments without a sandbox
+restart or manual revision re-bind:
+
+- **Automatic revision advance.** Saving a new revision of a personal profile
+  atomically advances every environment binding for that profile
+  (`platform_environment_access_bindings` on hosted, `environment_access_bindings`
+  on local) to the new revision. Stopped or restarted environments pick up the
+  latest revision automatically when they start. Organization profiles
+  (`Owner::Organization`) keep rebind-only semantics (#6354): editing one leaves
+  existing environment bindings pinned until explicitly rebound.
+- **Live workspace binding sync and epoch rotation (hosted).** In the same
+  transaction as a personal profile save, orchestration updates each live
+  Pod-scoped `sandbox_workspace_bindings` row for the profile's bound
+  environments with the new `managed_credential_clients` and
+  `projection_selection_sha256` (skipping any environment whose declared
+  `project_spec.environment` collides with a newly reserved key so its running
+  Pod is not corrupted) and notifies the credential relay. The credential relay
+  detects the binding change, rotates the environment's credential bridge epoch,
+  and carries the broker-admitted `managed_credential_clients`,
+  `projection_selection_sha256`, and `placeholders` on `CredentialBridgeOpen`.
+  `cw-egress` observes the updated `managed_credential_clients` on its
+  assignment watch and reloads the Pod's front-door interception hosts.
+- **Live projection refresh inside `codewire-daemon`.** When a new epoch
+  activates with updated managed clients, placeholders, or selection digest,
+  `codewire-daemon` immediately:
+  - applies the active epoch's managed clients, placeholders, and projection
+    selection digest to every subsequent managed launch (new terminal tabs,
+    `cw exec`, and new Agent Chat sessions), converging `gh` configuration and
+    requesting fresh application secret projections;
+  - syncs managed home configuration (`~/.codex/config.toml`,
+    `~/.claude/settings.json`, SSH `known_hosts`);
+  - starts, wakes immediately, or stops and clears the managed login writers
+    (Antigravity, Claude, Codex) as their slots are added, changed, or removed;
+  - starts or stops the managed SSH agent ingress socket as the `ssh` slot is
+    added or removed.
+- **Local profiles and VMs.** Updating a local profile advances its
+  `environment_access_bindings` to the new revision in the same SQLite
+  transaction, allows running local brokers to replace onto the advanced
+  revision of the same profile, and lets stopped or restarted local VMs boot
+  directly on the advanced revision.
+- **Plain secret edits.** Adding, updating, renaming, or deleting plain
+  organization, project, or user secrets takes effect on the next managed
+  launch (new terminal tab or Agent Chat session) without restarting the
+  sandbox; host-bound secrets keep their `#4003` first-bind invariant.
+
+### Follow-on: slot-only placeholders and edit UX (#6339, approved, not yet shipped)
+
+The remaining parts of #6339 build on #6736: slot-only `cwp1_` placeholder
+derivation so already-running processes keep working across in-place key swaps
+without relaunching, direct-delivery edit confirmation prompts, and "Applied to
+N running…" CLI/dashboard counts. Its design rules remain:
 
 - **An environment selects a profile, not a revision.** Today a bind records
   the profile revision it was made from, and the environment keeps that

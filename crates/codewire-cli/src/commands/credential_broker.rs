@@ -210,6 +210,10 @@ pub(crate) struct LocalCredentialBrokerArgs {
     /// HTTPS without a provider, to the address the egress broker admitted.
     #[arg(long)]
     pub(crate) serves_bound_secrets: bool,
+    /// Hot-synced managed credential clients for a bound local profile,
+    /// forwarded on `CredentialBridgeOpen.managed_credential_clients` (#6736).
+    #[arg(long)]
+    pub(crate) managed_credential_clients: Option<String>,
     /// No broker serves this generation: start whatever resolves, leaving a
     /// provider host with no address unserved (#5286).
     #[arg(long, conflicts_with = "may_not_resolve")]
@@ -316,6 +320,16 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     anyhow::ensure!(
         !args.platform_delegated || http_providers.is_empty(),
         "platform relay cannot select local provider transport"
+    );
+    let managed_credential_clients = args
+        .managed_credential_clients
+        .as_deref()
+        .map(codewire_access::ManagedCredentialClients::decode)
+        .transpose()
+        .context("invalid broker managed credential clients")?;
+    anyhow::ensure!(
+        !args.platform_delegated || managed_credential_clients.is_none(),
+        "platform relay cannot select local managed credential clients"
     );
     anyhow::ensure!(
         args.runner_socket.is_absolute()
@@ -439,6 +453,7 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
         environment_uuid,
         args.environment_generation,
         capabilities,
+        managed_credential_clients,
     );
     let (bridge, open_bridge) = if args.platform_delegated {
         (None, Some(open_bridge))
@@ -691,12 +706,14 @@ async fn open_guest_bridge(
     environment_id: Uuid,
     environment_generation: u64,
     capabilities: Vec<&'static str>,
+    managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
 ) -> anyhow::Result<codewire_daemon::client::CredentialBridgeConnection> {
     daemon
-        .open_credential_bridge_with_capabilities(
+        .open_credential_bridge_with_clients(
             environment_id,
             environment_generation,
             &capabilities,
+            managed_credential_clients,
         )
         .await
         .context("open guest credential bridge")
@@ -1130,5 +1147,34 @@ mod lookup_tests {
             &hosts(&["api.anthropic.com", "github.com"])
         ));
         assert!(!lookup_allows(&early, &hosts(&["api.openai.com"])));
+    }
+
+    #[test]
+    fn managed_credential_clients_flag_parses_and_decodes() {
+        let clients = codewire_access::ManagedCredentialClients::from_profile_slots([
+            "codex",
+            "antigravity",
+            "ssh",
+        ])
+        .unwrap();
+        let line = [
+            "broker",
+            "--authority-fd=3",
+            "--environment-id=environment",
+            "--environment-generation=1",
+            "--environment-name=name",
+            "--runner-socket=/runner.sock",
+            "--protected-store=file",
+            "--protected-store-directory=/root/protected-v1",
+            "--managed-credential-clients",
+            clients.encode(),
+            "--start-whatever-resolves",
+        ];
+        let parsed = <Broker as clap::Parser>::try_parse_from(line).unwrap().args;
+        let decoded = codewire_access::ManagedCredentialClients::decode(
+            parsed.managed_credential_clients.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded, clients);
     }
 }

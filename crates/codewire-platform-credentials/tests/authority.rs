@@ -179,17 +179,19 @@ async fn restricted_broker_enrolls_refreshes_and_uses_exact_bound_grants() -> Re
         let profile = manager
             .create(&user, name("work"), entries(&initial.metadata.id))
             .await?;
+        // Publish an empty rev 2 before pinning the environment to rev 1 so
+        // this test exercises exact historical-revision evaluation and deletion
+        // fencing (personal updates on already-bound environments advance them
+        // automatically under #6736).
+        manager
+            .update(&user, &profile.id, 1, BTreeMap::new())
+            .await?;
         manager
             .create_binding(
                 &context,
                 binding(&context, &profile),
                 &PersonalConfirmation::SignIn(context.user_id.clone()),
             )
-            .await?;
-        // Metadata management stays orchestration-owned. A new current revision
-        // must not silently replace the environment's exact immutable binding.
-        manager
-            .update(&user, &profile.id, 1, BTreeMap::new())
             .await?;
         let runtime = profiles(&pool);
         let unwrap_before = provider.unwrap_calls.load(Ordering::SeqCst);
@@ -721,10 +723,11 @@ async fn environment_and_profile_helpers_fence_binding_and_revision_changes() ->
                 manager.replace_binding(&context, &binding(&context, &alternate), binding(&context, &profile), &PersonalConfirmation::SignIn(context.user_id.clone())).await?;
             }
         }
-        // The still-pinned revision is not replaced by a metadata edit.
+        // Personal profile edits atomically advance bound environments (#6736).
         ensure!(manager.get(&user, &profile.id).await?.revision == 2);
+        ensure!(manager.get_binding(&context).await?.profile_revision == 2);
         let grants = profiles(&pool).evaluate_grants(&context).await?.grants;
-        ensure!(grants.len() == 1 && grants[0].profile.as_ref().is_some_and(|profile| profile.revision == 1));
+        ensure!(grants.is_empty());
         pool.close().await;
         Ok(())
     }.await;

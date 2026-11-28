@@ -134,6 +134,14 @@ impl Withheld {
             network_policy_allows_github: true,
             network_policy_allowed_hosts: BTreeSet::new(),
             serves_bound_secrets: false,
+            managed_credential_clients: Some(
+                codewire_access::ManagedCredentialClients::from_profile_slots([
+                    "openai",
+                    "anthropic",
+                    "ssh",
+                ])
+                .unwrap(),
+            ),
         };
         let (shutdown, mut stopping) = watch::channel(false);
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -146,6 +154,7 @@ impl Withheld {
                 projection: None,
                 platform: None,
                 local_profile: Some(binding.clone()),
+                boot_secrets: Default::default(),
                 shutdown,
                 state: watch::channel(BrokerProcessState::Running).1,
                 task: tokio::spawn(async move {
@@ -370,5 +379,105 @@ async fn an_ssh_identitys_state_never_changes_the_running_broker() {
             .running
     );
     withheld.untouched().await;
+    withheld.end().await;
+}
+
+/// #6736: advancing a bound local profile to a new revision replaces the
+/// running broker onto the updated revision's providers within the same
+/// generation without requiring a VM restart.
+#[tokio::test(start_paused = true)]
+async fn an_advanced_local_profile_revision_replaces_the_running_broker() {
+    let directory = tempfile::tempdir().unwrap();
+    let withheld = Withheld::new(directory.path(), &[OpenAiApiKey, AnthropicApiKey]).await;
+
+    // Edit the bound profile to drop Anthropic and keep only OpenAI.
+    let updated = withheld
+        .authority
+        .update_profile(
+            &withheld.binding.profile_id,
+            withheld.binding.profile_revision,
+            BTreeMap::from([(
+                CapabilitySlot::openai(),
+                withheld
+                    .authority
+                    .get_profile(&withheld.binding.profile_id)
+                    .unwrap()
+                    .profile
+                    .entries[&CapabilitySlot::openai()]
+                    .clone(),
+            )]),
+        )
+        .unwrap();
+    assert_eq!(updated.profile.revision, 2);
+    // The local authority automatically advanced the environment's binding.
+    assert_eq!(
+        withheld
+            .authority
+            .get_environment_access_binding(&withheld.binding.environment_id)
+            .unwrap()
+            .binding
+            .profile_revision,
+        2
+    );
+
+    // Refreshing running brokers for this profile stops the old broker and
+    // launches one serving only the new revision's provider set and updated
+    // hot-synced managed_credential_clients (Anthropic + SSH removed).
+    withheld
+        .manager
+        .refresh_profile(&updated.profile.id, updated.profile.revision)
+        .await;
+    assert!(withheld.stopped());
+    let told = withheld.launches();
+    assert!(
+        !told.is_empty()
+            && told.iter().all(|config| {
+                config.http_providers == set(&[OpenAiApiKey])
+                    && config.managed_credential_clients
+                        == Some(
+                            codewire_access::ManagedCredentialClients::from_profile_slots([
+                                "openai",
+                            ])
+                            .unwrap(),
+                        )
+            }),
+        "{told:?}"
+    );
+
+    // Re-adding SSH in revision 3 propagates `ManagedCredentialClient::Ssh`
+    // into the refreshed broker's `managed_credential_clients`.
+    let with_ssh = withheld
+        .authority
+        .update_profile(
+            &withheld.binding.profile_id,
+            updated.profile.revision,
+            BTreeMap::from([
+                (
+                    CapabilitySlot::openai(),
+                    updated.profile.entries[&CapabilitySlot::openai()].clone(),
+                ),
+                (CapabilitySlot::parse("ssh").unwrap(), withheld.ssh.clone()),
+            ]),
+        )
+        .unwrap();
+    withheld.launches.lock().unwrap().clear();
+    withheld
+        .manager
+        .refresh_profile(&with_ssh.profile.id, with_ssh.profile.revision)
+        .await;
+    let told_ssh = withheld.launches();
+    assert!(
+        !told_ssh.is_empty()
+            && told_ssh.iter().all(|config| {
+                config.managed_credential_clients
+                    == Some(
+                        codewire_access::ManagedCredentialClients::from_profile_slots([
+                            "openai", "ssh",
+                        ])
+                        .unwrap(),
+                    )
+            }),
+        "{told_ssh:?}"
+    );
     withheld.end().await;
 }

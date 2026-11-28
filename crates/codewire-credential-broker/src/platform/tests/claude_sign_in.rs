@@ -7,7 +7,6 @@
 use bytes::Bytes;
 use codewire_daemon_proto::codewire::bridge::v1::{CredentialBridgeRequest, CredentialHttpHeader};
 use codewire_platform_credentials::CredentialRegistration;
-use codewire_platform_credentials::PersonalConfirmation;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use zeroize::Zeroizing;
 
@@ -161,22 +160,14 @@ async fn bind_sign_in(f: &Fixture, material: &ProtectedValue) -> Result<Credenti
     let changed = manager
         .update(&f.owner, &f.profile.id, f.profile.revision, entries)
         .await?;
-    manager
-        .replace_binding(
-            &context,
-            &EnvironmentAccessBinding {
+    ensure!(
+        manager.get_binding(&context).await?
+            == EnvironmentAccessBinding {
                 environment_id: context.environment_id.clone(),
-                profile_id: f.profile.id.clone(),
-                profile_revision: f.profile.revision,
-            },
-            EnvironmentAccessBinding {
-                environment_id: context.environment_id.clone(),
-                profile_id: changed.id.clone(),
+                profile_id: changed.id,
                 profile_revision: changed.revision,
-            },
-            &PersonalConfirmation::SignIn(context.user_id.clone()),
-        )
-        .await?;
+            }
+    );
     Ok(sign_in)
 }
 
@@ -522,22 +513,14 @@ async fn the_claude_login_delivers_only_the_creators_own_active_sign_in() -> Res
                     let changed = manager
                         .update(&f.owner, &current.id, current.revision, entries)
                         .await?;
-                    manager
-                        .replace_binding(
-                            &context,
-                            &EnvironmentAccessBinding {
+                    ensure!(
+                        manager.get_binding(&context).await?
+                            == EnvironmentAccessBinding {
                                 environment_id: context.environment_id.clone(),
-                                profile_id: current.id.clone(),
-                                profile_revision: current.revision,
-                            },
-                            EnvironmentAccessBinding {
-                                environment_id: context.environment_id.clone(),
-                                profile_id: changed.id.clone(),
+                                profile_id: changed.id,
                                 profile_revision: changed.revision,
-                            },
-                            &PersonalConfirmation::SignIn(context.user_id.clone()),
-                        )
-                        .await?;
+                            }
+                    );
                     let (_pool, adapter) = hosted(&f).await?;
                     adapter.lease_claude_login(Uuid::new_v4()).await
                 }

@@ -199,11 +199,28 @@ impl AccessProfiles {
     ) -> AppResult<(AccessProfile, bool)> {
         let owner = personal_owner(user)?;
         positive_revision(expected_revision)?;
-        let profile = self
+        let id = profile_id(id)?;
+        let mut tx = self
             .profiles
-            .update(&owner, &profile_id(id)?, expected_revision, entries)
+            .begin_transaction()
             .await
             .map_err(profile_error)?;
+        let (profile, advanced_bindings) = self
+            .profiles
+            .update_in(&mut tx, &owner, &id, expected_revision, entries)
+            .await
+            .map_err(profile_error)?;
+        for binding in &advanced_bindings {
+            sync_live_workspace_binding(
+                &mut tx,
+                &profile.id,
+                &binding.environment_id,
+                binding.previous_revision,
+                profile.revision,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(database_error)?;
         self.with_default(&owner, profile).await
     }
 
@@ -448,6 +465,118 @@ fn unavailable() -> AppError {
 fn database_error(_: sqlx::Error) -> AppError {
     unavailable()
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveBindingSyncPlan {
+    /// Update `sandbox_workspace_bindings` to match the advanced profile revision.
+    Update(crate::worker::workspace_binding::CapturedBootstrap),
+    /// Leave this environment's `platform_environment_access_bindings.profile_revision`
+    /// at its previous revision so it never diverges from `sandbox_workspace_bindings`.
+    RevertToPreviousRevision,
+}
+
+fn plan_live_workspace_binding_sync(
+    captured: Option<crate::worker::workspace_binding::CapturedBootstrap>,
+) -> LiveBindingSyncPlan {
+    match captured {
+        Some(captured) => LiveBindingSyncPlan::Update(captured),
+        None => LiveBindingSyncPlan::RevertToPreviousRevision,
+    }
+}
+
+/// Synchronize any live Pod-scoped workspace binding for `environment_id` after
+/// its bound personal profile advanced to a new revision (#6736). Runs inside
+/// the profile update transaction so the credential relay, egress assignment
+/// watch, and credential service observe the updated `managed_credential_clients`
+/// and `projection_selection_sha256` atomically with `profile_revision`.
+///
+/// If loading the environment fails while a live Pod binding exists, the error
+/// propagates so the entire transaction rolls back rather than committing
+/// mismatched revisions. If `pod_scope_capture` returns `None` (e.g., a newly
+/// added slot collides with a project environment key) or the live Pod binding's
+/// `operation_generation` no longer matches, this environment's
+/// `platform_environment_access_bindings.profile_revision` is reverted to
+/// `previous_revision` inside the same transaction so both tables stay aligned.
+async fn sync_live_workspace_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    profile_id: &AccessProfileId,
+    environment_id: &EnvironmentId,
+    previous_revision: u64,
+    new_revision: u64,
+) -> AppResult<()> {
+    let live_pods: Vec<String> = sqlx::query_scalar(
+        "SELECT pod_uid FROM sandbox_workspace_bindings \
+         WHERE environment_id = $1 AND released_at IS NULL AND credential_scope = 'pod' \
+         ORDER BY pod_uid FOR UPDATE",
+    )
+    .bind(environment_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    if live_pods.is_empty() {
+        return Ok(());
+    }
+    let env = crate::worker::env_data::load_environment_in(&mut *tx, environment_id.as_str())
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                environment_id = environment_id.as_str(),
+                %error,
+                "access profile hot-sync: failed to load environment for live binding sync; rolling back"
+            );
+            unavailable()
+        })?;
+    let synced = match plan_live_workspace_binding_sync(
+        crate::worker::workspace_binding::pod_scope_capture(&env),
+    ) {
+        LiveBindingSyncPlan::Update(captured) => {
+            let result = sqlx::query(
+                "UPDATE sandbox_workspace_bindings \
+                    SET managed_credential_clients = $2, \
+                        projection_selection_sha256 = $3 \
+                  WHERE environment_id = $1 \
+                    AND released_at IS NULL \
+                    AND credential_scope = 'pod' \
+                    AND operation_generation = $4",
+            )
+            .bind(environment_id.as_str())
+            .bind(&captured.managed_credential_clients)
+            .bind(&captured.projection_selection_sha256)
+            .bind(captured.operation_generation)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+            result.rows_affected() > 0
+        }
+        LiveBindingSyncPlan::RevertToPreviousRevision => false,
+    };
+    if !synced {
+        let prev = i64::try_from(previous_revision).map_err(|_| invalid_profile())?;
+        let next = i64::try_from(new_revision).map_err(|_| invalid_profile())?;
+        tracing::warn!(
+            environment_id = environment_id.as_str(),
+            previous_revision,
+            new_revision,
+            "access profile hot-sync: keeping environment binding at previous revision because live workspace binding could not capture the new selection"
+        );
+        sqlx::query(
+            "UPDATE platform_environment_access_bindings \
+                SET profile_revision = $3, \
+                    updated_at = now() \
+              WHERE environment_id = $1 \
+                AND profile_id = $2 \
+                AND profile_revision = $4",
+        )
+        .bind(environment_id.as_str())
+        .bind(profile_id.as_str())
+        .bind(prev)
+        .bind(next)
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+    }
+    Ok(())
+}
 pub(crate) fn profile_error(error: PlatformProfileError) -> AppError {
     use PlatformProfileError as E;
     match error {
@@ -503,5 +632,22 @@ mod tests {
         }
         assert!(pagination(1, "invalid token").is_err());
         assert!(parse_binding("env", "profile", 0).is_err());
+    }
+
+    #[test]
+    fn live_binding_sync_reverts_on_capture_collision_and_updates_on_capture() {
+        assert_eq!(
+            plan_live_workspace_binding_sync(None),
+            LiveBindingSyncPlan::RevertToPreviousRevision
+        );
+        let captured = crate::worker::workspace_binding::CapturedBootstrap {
+            operation_generation: 3,
+            projection_selection_sha256: Some("ab".repeat(32)),
+            managed_credential_clients: "v1:codex".to_owned(),
+        };
+        assert_eq!(
+            plan_live_workspace_binding_sync(Some(captured.clone())),
+            LiveBindingSyncPlan::Update(captured)
+        );
     }
 }

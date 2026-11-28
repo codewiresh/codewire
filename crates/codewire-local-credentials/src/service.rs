@@ -419,6 +419,7 @@ struct BrokerProcessEntry {
     projection: Option<crate::LocalEnvironmentProjectionBinding>,
     platform: Option<crate::PlatformCredentialBinding>,
     local_profile: Option<EnvironmentAccessBinding>,
+    boot_secrets: crate::BrokerBootSecrets,
     shutdown: watch::Sender<bool>,
     state: watch::Receiver<BrokerProcessState>,
     task: tokio::task::JoinHandle<()>,
@@ -651,6 +652,8 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
                 running: false,
             });
         }
+        let managed_credential_clients =
+            (!platform_delegated && request.local_profile.is_some()).then_some(clients);
         let config = LocalBrokerProcessConfig {
             environment_id: request.environment_id,
             environment_generation: request.environment_generation,
@@ -661,6 +664,7 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
             network_policy_allows_github: request.network_policy_allows_github,
             network_policy_allowed_hosts: request.network_policy_allowed_hosts,
             serves_bound_secrets: broker_child::serves_bound_secrets(request.projection.as_ref()),
+            managed_credential_clients,
         };
         config.validate().map_err(broker_child::invalid_config)?;
         let spawner = self.spawner.as_ref().cloned().ok_or_else(|| {
@@ -724,6 +728,7 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
                 projection: request.projection,
                 platform: request.platform,
                 local_profile: request.local_profile,
+                boot_secrets: request.boot_secrets,
                 shutdown: shutdown_tx,
                 state: state_rx.clone(),
                 task,
@@ -737,6 +742,44 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
         drop(entries);
         let running = wait_for_broker_running(&mut state_rx).await.is_ok();
         Ok(broker_runtime(config, running))
+    }
+
+    async fn refresh_profile(&self, profile_id: &AccessProfileId, new_revision: u64) {
+        let requests: Vec<BrokerEnsureRequest> = {
+            let entries = self.entries.lock().await;
+            entries
+                .values()
+                .filter_map(|entry| {
+                    let binding = entry.local_profile.as_ref()?;
+                    if &binding.profile_id != profile_id || binding.profile_revision >= new_revision
+                    {
+                        return None;
+                    }
+                    let mut updated = binding.clone();
+                    updated.profile_revision = new_revision;
+                    Some(BrokerEnsureRequest {
+                        environment_id: entry.config.environment_id.clone(),
+                        environment_generation: entry.generation,
+                        environment_name: entry.config.environment_name.clone(),
+                        runner_socket: entry.config.runner_socket.clone(),
+                        projection: entry.projection.clone(),
+                        platform: entry.platform.clone(),
+                        local_profile: Some(updated),
+                        network_policy_allows_github: entry.config.network_policy_allows_github,
+                        network_policy_allowed_hosts: entry
+                            .config
+                            .network_policy_allowed_hosts
+                            .clone(),
+                        boot_secrets: entry.boot_secrets.clone(),
+                    })
+                })
+                .collect()
+        };
+        for request in requests {
+            // Best-effort hot-sync refresh: the profile revision already
+            // committed; any broker start outcome is recorded by `ensure`.
+            let _ = self.ensure(request).await;
+        }
     }
 
     async fn stop(
@@ -1415,6 +1458,9 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         let profile =
             run_blocking(move || authority.update_profile(&id, request.expected_revision, entries))
                 .await?;
+        self.brokers
+            .refresh_profile(&profile.profile.id, profile.profile.revision)
+            .await;
         Ok(Response::new(profile_record_to_proto(profile)))
     }
 
@@ -2069,6 +2115,7 @@ mod drain_tests {
             network_policy_allows_github: true,
             network_policy_allowed_hosts: Default::default(),
             serves_bound_secrets: false,
+            managed_credential_clients: None,
         };
         manager.entries.lock().await.insert(
             environment_id.clone(),
@@ -2078,6 +2125,7 @@ mod drain_tests {
                 projection: None,
                 platform: None,
                 local_profile: None,
+                boot_secrets: Default::default(),
                 shutdown: watch::channel(false).0,
                 state: watch::channel(BrokerProcessState::Running).1,
                 task,
