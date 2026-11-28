@@ -24,17 +24,17 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-11-25. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-11-28. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
 | --- | --- | --- | --- | --- | --- |
-| `policy-select` | #2537 | observed 2026-11-16, source 40a2877e7 (under the old `open`; the port rule under its new name, `web`, not yet observed) | not yet observed | n/a | n/a |
+| `policy-select` | #2537 | observed 2026-11-16, source 40a2877e7 (under the old `open`; the port rule under its new name, `web`, not yet observed) | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon; including `web` and `open` port rules) | n/a | n/a |
 | `policy-builtins` | #3997 | not yet observed | not yet observed | partly observed 2026-11-24, Dev source d9abce139c (cloud: list, check, the default, web, locked, the widening notice, UDP) | not yet observed |
-| `policy-project-file` | #2537, #4835 | no command yet | no command yet | no command yet | no command yet |
+| `policy-project-file` | #2537, #4835 | not yet observed | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-28, released v0.4.43 (cloud create refuses `network.policy` as local-only) | not yet observed |
 | `policy-hosted` | #4000, #4211 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (steps 1 to 5 and 8, and the enforcement half; step 6 not walked); the built-ins under their new names 2026-11-24, d9abce139c | not yet observed |
 | `policy-dashboard` | #5114, #5116, #5117 | n/a | n/a | not yet observed | not yet observed |
-| `policy-protected` | #2537, #4000 | observed 2026-11-16, source 40a2877e7 | not yet observed | observed 2026-11-24, Dev source 7862128013 (#4000 comment 137354) | not yet observed |
+| `policy-protected` | #2537, #4000 | observed 2026-11-16, source 40a2877e7 | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-24, Dev source 7862128013 (#4000 comment 137354) | not yet observed |
 | `locked-refuses-managed-github` | #4926 | not yet observed | not yet observed | n/a | n/a |
 | `egress-late-answer` | #4948 | not yet observed | not yet observed | n/a | n/a |
 | `refusal-log` | #5058, #4000, #3997 | observed 2026-11-21, a build of 385cf721d9, c403fcf960 after a rebase onto main (the egress broker's rows; an intercepted host's rows, slice 2, not yet observed; the UDP rows not yet observed) | not yet observed | no command yet (#4000) | no command yet (#4000) |
@@ -183,6 +183,39 @@ Issue: #2537. Code: `crates/codewire-egress-policy`,
     22, 80 and 443 only, so `example.com:8443` was refused under it. That
     rule is `web` now, and the rename is not yet observed
     (`policy-builtins`).
+  - macOS local VM (Apple silicon, macOS 27.2.1), 2026-11-28, released `cw`
+    v0.4.43 (runtime `5905b31b7a35`), in a throwaway `HOME` (all scratch VMs
+    and policies removed by exact name afterwards):
+    - `policy list` showed `open`, `web` and `locked` and the UDP line;
+      `policy create` from `example.com,*.example.org` reported revision 1;
+      `policy check` allowed `example.com:443`, `www.example.org:443`,
+      `example.com:8443` under `open` and `example.com:443` under `web`, and
+      refused `example.org:443` and `example.net:443` with `(name not
+      allowed)` and `example.com:8443` under `web` with `(port not allowed)`;
+    - a VM created with `--policy`: `cw info` showed `egress-walk-policy ·
+      rev 1`; `curl` to `example.com` printed `200`; to `example.net` it
+      failed within 1 ms with `curl: (6)`;
+    - `policy allow … example.net` reported revision 2 and `Enforced now in:
+      egress-walk`, and the same `curl` printed `200` with no restart
+      (generation stayed 1);
+    - with a second VM on the policy and TLS keep-alive connections held open
+      to `example.net` and `example.com` in each: `policy rm … example.net`
+      reported revision 3 and `Enforced now in: egress-walk, egress-walk-2`,
+      and in both VMs the connection to `example.net` ended (`EOF`) while the
+      one to `example.com` still answered `HTTP/1.1 200 OK`; re-allowing
+      `example.net` (revision 4) was enforced in both;
+    - `cw update … --policy locked` on the running VM: `cw info` showed
+      `locked`, and `example.com`, `example.net` and `1.1.1.1` were each
+      refused within 1 ms while the second VM still reached `example.com`;
+      `--policy web` served `example.com:443` (`200`) and refused
+      `example.com:8443` within 1 ms (`curl: (7)`); `--policy open` printed
+      the widening notice and served both names again with no restart;
+    - failure states: `cw update … --policy` and `cw create --local --policy`
+      with a nonexistent name were refused (`no local network policy is named
+      …`), the update leaving the VM on `locked` and the create stopping at
+      "Preparing sources" with nothing created; `policy delete` was refused
+      while VMs selected the policy, naming them, and succeeded once none
+      did.
 
 ## `policy-builtins`: the built-ins `open`, `web` and `locked`, and the default
 
@@ -306,9 +339,10 @@ Issue: #2537 step C, pull request #4835.
   - the file tries to define a rule (an `allow` key);
   - the file names a policy that does not exist;
   - the same file given to `cw --cloud create`.
-- **Driving it:** no command yet; the key lands with #4835. Then: create a VM
-  from a directory whose `codewire.yaml` names `egress-walk-policy`, and read
-  `cw info`.
+- **Driving it:** create a VM from a directory whose `codewire.yaml` names
+  `egress-walk-policy`, and read `cw info`; repeat with `--policy locked`,
+  with an `allow` rule key, with a policy name that does not exist, and with
+  `cw --cloud create`.
 - **Proof:**
   - with no flag, the create's review and its result both show the file's
     policy and that it came from `codewire.yaml`, and `cw info` shows it;
@@ -320,7 +354,28 @@ Issue: #2537 step C, pull request #4835.
     ignored.
 - **Gotchas:** the file is read at create. Editing it later does not change a
   running VM; `cw update ENV --policy REF` does.
-- **Observed:** not yet observed.
+- **Observed:**
+  - macOS local VM (Apple silicon, macOS 27.2.1), 2026-11-28, released `cw`
+    v0.4.43 (runtime `5905b31b7a35`), in a throwaway `HOME`:
+    - `codewire.yaml` naming `egress-walk-policy` with no flag: create showed
+      `Policy: egress-walk-policy (codewire.yaml)`, `cw info` showed
+      `egress-walk-policy · rev 4`, `curl` to `example.com` printed `200` and
+      `example.org` failed within 1 ms (`curl: (6)`);
+    - the same directory with `--policy locked`: create showed `Policy:
+      locked (--policy)`, `cw info` showed `locked`, and `example.com` failed
+      within 1 ms (`curl: (6)`);
+    - `codewire.yaml` with `network.allow`: refused before anything was
+      created (``network.allow: unknown field `allow`, expected one of
+      policy``);
+    - `codewire.yaml` naming a policy that does not exist: create showed
+      `Policy: no-such-policy (codewire.yaml)` and stopped at "Preparing
+      sources" (`no local network policy is named no-such-policy`) with
+      nothing created.
+  - Dev, 2026-11-28, released `cw` v0.4.43: `cw --cloud create` from a
+    directory whose `codewire.yaml` carried `network: { policy: open }` was
+    refused before anything was created (`network.policy is local-only and is
+    not supported by platform placement`).
+  - Not yet observed: Linux local VM.
 
 ## `policy-hosted`: an organization's policies for hosted Sandboxes
 
@@ -598,6 +653,19 @@ Issues: #2537, #4000.
       was still refused;
     - the same refusals held with hosted egress switched off and the broker
       settings kept (#6070's proof, #6070 comment 137297).
+  - macOS local VM (Apple silicon, macOS 27.2.1), 2026-11-28, released `cw`
+    v0.4.43 (runtime `5905b31b7a35`), in a throwaway `HOME`:
+    - `policy check open` refused `192.168.1.10:443`, `127.0.0.1:443` and
+      `169.254.169.254:80`, each with `(protected address)`;
+    - `policy create --allow '169.254.169.254,192.168.1.10'` was refused
+      (`the range includes protected addresses`);
+    - from the VM under `open`, `169.254.169.254`, `192.168.1.10`, `10.0.0.1`
+      and the host's own address (ports 80 and 22) were each refused within
+      1 ms (`curl: (7)`);
+    - `localtest.me` failed as a lookup (`curl: (6)`) under `open` and again
+      from the VM after switching it to a policy allowing `localtest.me`
+      (whose `policy check` printed `Allowed: localtest.me:80 … when the name
+      answers public addresses`).
 
 ## `locked-refuses-managed-github`: a policy that does not allow GitHub refuses the managed credential
 

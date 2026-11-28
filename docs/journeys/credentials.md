@@ -9,7 +9,7 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-25. Every step not listed as observed is **not yet
+Updated 2026-11-28. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
@@ -31,7 +31,7 @@ observed**.
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
 | `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, and main 8880d56e7, 2026-11-21 (a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone, 0700 and 0600; a root with nothing set uses Secret Service and says so first; the upgraded root, the 0644 refusal and a due refresh not yet observed) | the macOS file store; not part of this check | local stores only |
-| `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | partly observed: step 6 with a running VM holding the credential, `main` at 3e020c3405, 2026-11-25 (#6128); the other steps not yet observed (#4928) | not yet observed (#4928) |
+| `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
 | `cred-wording` | not yet observed | not yet observed | not yet observed |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
 | `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
@@ -1118,6 +1118,70 @@ sign-in and a Codex sign-in both named after their email address.
   ChatGPT sign-in also printed `OpenAI didn't confirm revoking the ChatGPT
   sign-in: OpenAI couldn't be reached. …`, because the featured build never
   reaches the provider.
+
+  Steps 1 to 6 on macOS (Apple silicon, macOS 27.2.1), released `cw` v0.4.43
+  (runtime `5905b31b7a35`), 2026-11-28, in a throwaway `HOME` and throwaway
+  keychain (`CODEWIRE_LOCAL_CREDENTIAL_KEYCHAIN`), with synthetic Anthropic
+  and OpenAI API keys (every scratch VM, credential and keychain removed
+  afterwards):
+  - steps 1 and 2: `add anthropic --name walk-4928` and `add openai --name
+    walk-4928` both succeeded; `list` showed `walk-4928` as `Anthropic API
+    key` and as `OpenAI API key`; `get walk-4928` answered `✗ "walk-4928"
+    names more than one credential (anthropic, openai); name one, for example
+    anthropic/walk-4928` and left `list` unchanged;
+  - step 3: `get openai/walk-4928` showed only the OpenAI key, and `rename
+    openai/walk-4928 walk-4928-codex` and back moved only it;
+  - step 4: `connect claude-token --name walk-4928 --yes` and `add anthropic
+    --name WALK-4928` each answered `✗ "walk-4928" is in use in anthropic by
+    an Anthropic API key; choose another name, for example walk-4928-2`;
+    `add anthropic --name github/x` was refused as starting with `github/`,
+    which reads as a provider;
+  - step 5: profile `same-4928` held `Anthropic API key: walk-4928, OpenAI
+    API key: walk-4928`; in local VM `same-4928` (`placeholders only`),
+    `https://api.anthropic.com/v1/models` with the 48-character `cwp1_`
+    `ANTHROPIC_AUTH_TOKEN` placeholder through the front door and
+    `$OPENAI_BASE_URL/models` each answered HTTP 401 from the provider itself
+    for the synthetic key;
+  - step 6: the first `delete openai/walk-4928 --yes` was refused naming
+    profile `same-4928` and `cw credentials --local --profile same-4928 unset
+    openai`; after that `unset`, the second delete was refused before any
+    revoke naming local VM `same-4928` and `cw update same-4928 --profile
+    local:same-4928`, keeping `walk-4928  OpenAI API key  active` in `list`;
+    after `cw --local update same-4928 --profile local:same-4928 --yes`,
+    `delete openai/walk-4928 --yes` removed only the OpenAI key.
+  - Not walked: a store holding a literal `github/work`.
+
+  Step 7 on Dev, 2026-11-28, Dev source `af17223b15` with released `cw`
+  v0.4.43, as the synthetic personal-walk identity
+  (`scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions 1`),
+  with synthetic Anthropic and OpenAI API keys (Sandbox, profile and both
+  credentials removed by exact name afterwards):
+  - steps 1 to 4 with `--cloud`: both `walk-4928` keys added; `list` showed
+    both kinds; `get walk-4928` refused naming `(anthropic, openai)` and
+    suggesting `anthropic/walk-4928`; `get` and `rename` of
+    `openai/walk-4928` acted only on OpenAI; `connect claude-token --name
+    walk-4928 --yes` and `add anthropic --name WALK-4928` each refused naming
+    the Anthropic API key and suggesting `walk-4928-2`; `add anthropic --name
+    github/x` was refused as starting with `github/`, which reads as a
+    provider;
+  - step 5 and dashboard: profile `same-4928` held both `walk-4928` keys; in
+    Sandbox `same-4928`, `https://api.anthropic.com/v1/models` with the
+    48-character `cwp1_` `ANTHROPIC_AUTH_TOKEN` placeholder and
+    `$OPENAI_BASE_URL/models` each answered HTTP 401 from the provider
+    itself; the Dev dashboard at `/settings/credentials/` answered HTTP 200
+    and showed `walk-4928` twice with `OpenAI API key` and `Anthropic API
+    key` beside each name, and profile `same-4928` listing `Anthropic:
+    walk-4928` and `OpenAI API: walk-4928`;
+  - step 6: `delete openai/walk-4928 --yes` was refused naming profile
+    `same-4928` and `cw credentials --cloud --profile same-4928 unset
+    openai`; after that `unset`, the second delete was refused naming Sandbox
+    `same-4928` and `cw update same-4928 --profile platform:same-4928` while
+    keeping `walk-4928  OpenAI API key  active` in `list`; after `cw --cloud
+    update same-4928 --profile same-4928 --yes`, `delete openai/walk-4928
+    --yes` removed only the OpenAI key.
+  - Not walked: step 8 (non-member lookup of an organization's shared-name
+    credentials, covered by `crates/codewire-orchestration/tests/credentials.rs`)
+    and a store holding a literal `github/work`.
 - **Gotchas:**
   - A `cw` older than the change, talking to a store that already holds the
     same name twice, is refused by the store rather than given one of them.
