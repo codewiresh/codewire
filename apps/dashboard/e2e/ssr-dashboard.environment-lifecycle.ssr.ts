@@ -635,8 +635,8 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await resizeDialog.getByRole("button", { name: "Done", exact: true }).click();
     const [deferred] = await sql`SELECT state, cpu_millicores, memory_mb FROM environments WHERE id = ${environmentId}`;
     expect(deferred).toMatchObject({ state: "stopped", cpu_millicores: 2000, memory_mb: 4096 });
-    await expect(page.locator("[data-sandbox-resources]")).toHaveCount(2);
-    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["2 vCPU · 4 GiB · 120 GiB", "2 vCPU · 4 GiB · 120 GiB"], { timeout: 30_000 });
+    await expect(page.locator("[data-sandbox-resources]")).toHaveCount(3);
+    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["2 vCPU · 4 GiB · 120 GiB", "2 vCPU · 4 GiB · 120 GiB", "2 vCPU · 4 GiB · 120 GiB"], { timeout: 30_000 });
     await page.goto(`/${slug}/`);
     row = page.locator("tr", { hasText: environmentName }).first();
     await expect(row.locator(".cw-status")).toContainText("stopped");

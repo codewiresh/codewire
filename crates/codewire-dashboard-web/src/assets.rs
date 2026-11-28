@@ -977,6 +977,8 @@ mod tests {
                 "data-terminal-tab-actions",
                 "data-terminal-menu",
                 "data-sandbox-menu",
+                "sandbox-details-card",
+                "cw-workspace-title-trigger",
                 "data-sandbox-last-event",
                 "data-sandbox-lifetime",
             ] {

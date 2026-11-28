@@ -1193,6 +1193,9 @@ pub(crate) struct EnvironmentRow {
     pub(crate) vscode_url: String,
     pub(crate) ports: Vec<EnvironmentPortRow>,
     pub(crate) sources: Option<EnvironmentSourcesSummaryView>,
+    /// Selected network policy name (`open`, `web`, `locked`, or custom policy
+    /// name), or empty when platform network policies are off.
+    pub(crate) network_policy: String,
     /// Capabilities of the bound profile revision whose credential needs the
     /// viewer now, in the broker's words. Empty unless the viewer owns that
     /// profile and its credential metadata could be read for this render.
@@ -1214,6 +1217,61 @@ impl EnvironmentRow {
         let revision = sources.selection.profile_revision?;
         let id = sources.profile_id();
         (!id.is_empty()).then_some((id, revision))
+    }
+
+    /// The bound secret project ID, when one is selected.
+    pub(crate) fn bound_secret_project(&self) -> Option<&str> {
+        let id = self.sources.as_ref()?.project_id();
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// Display label for the Sandbox's bound credential profile.
+    pub(crate) fn credential_profile_label(&self) -> &str {
+        let Some(sources) = self.sources.as_ref() else {
+            return "None";
+        };
+        if sources.profile.is_empty() {
+            "None"
+        } else if !sources.profile_name.is_empty() {
+            &sources.profile_name
+        } else {
+            &sources.profile
+        }
+    }
+
+    /// Display summary for the Sandbox's selected application secrets.
+    pub(crate) fn secrets_label(&self) -> String {
+        let Some(sources) = self.sources.as_ref() else {
+            return "None".to_owned();
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        if !sources.project.is_empty() {
+            if !sources.project_name.is_empty() {
+                parts.push(&sources.project_name);
+            } else {
+                parts.push(&sources.project);
+            }
+        }
+        if sources.personal {
+            parts.push("Personal");
+        }
+        if sources.organization {
+            parts.push("Organization");
+        }
+        if parts.is_empty() {
+            "None".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Display label for the Sandbox's selected network policy.
+    pub(crate) fn network_policy_label(&self) -> &str {
+        if self.network_policy.is_empty() {
+            "None"
+        } else {
+            &self.network_policy
+        }
     }
 
     /// What the Sandbox's page says about its state (#3772).
@@ -1276,6 +1334,8 @@ pub(crate) struct EnvironmentSourcesSummaryView {
     pub(crate) selection: codewire_proto::codewire::v1::EnvironmentSourceSelection,
     pub(crate) operation_generation: u64,
     pub(crate) project: String,
+    /// The organization's name for the bound secret project, when readable.
+    pub(crate) project_name: String,
     pub(crate) organization: bool,
     pub(crate) personal: bool,
     pub(crate) profile: String,

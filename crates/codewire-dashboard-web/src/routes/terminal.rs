@@ -75,7 +75,8 @@ pub(super) async fn page(
         crate::billing_banner::price_sandbox(facts, &mut environment);
     }
     super::environments::apply_confidential_visibility(&state, &mut environment);
-    environment_connect::mark_bound_credential_attention(&state, cookie, &mut environment).await;
+    environment_connect::hydrate_bound_sources(&state, cookie, &organization.id, &mut environment)
+        .await;
     let websocket_origin =
         match browser_websocket_origin(&state.public_origin, &state.browser_api_origin) {
             Some(origin) => origin,

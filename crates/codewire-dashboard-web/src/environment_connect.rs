@@ -1010,6 +1010,18 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         ),
         ports: environment.ports.into_iter().map(port_row).collect(),
         sources,
+        network_policy: environment
+            .network_policy
+            .as_option()
+            .map(|policy| {
+                let name = policy.name.trim();
+                if !name.is_empty() {
+                    name.to_owned()
+                } else {
+                    policy.reference.trim().to_owned()
+                }
+            })
+            .unwrap_or_default(),
         credential_attention: Vec::new(),
     }
 }
@@ -1060,22 +1072,60 @@ pub(crate) async fn mark_credential_attention(
     }
 }
 
-/// The Sandbox page's notices, read for its exact bound profile revision.
-pub(crate) async fn mark_bound_credential_attention(
+/// The Sandbox page's bound metadata: credential profile attention/name and
+/// secret project name, read concurrently when bound. Both reads are advisory
+/// and never hold up or fail the page.
+pub(crate) async fn hydrate_bound_sources(
     state: &AppState,
     cookie: HeaderValue,
+    org_id: &str,
     row: &mut EnvironmentRow,
 ) {
-    let Some((id, revision)) = row
-        .bound_profile()
-        .filter(|_| !row.deletion_started())
-        .map(|(id, revision)| (id.to_owned(), revision))
-    else {
+    if row.deletion_started() {
         return;
-    };
-    let profiles =
-        crate::credentials_connect::bound_profile_attention(state, cookie, &id, revision).await;
-    apply_credential_attention(std::slice::from_mut(row), &profiles);
+    }
+    let profile = row
+        .bound_profile()
+        .map(|(id, revision)| (id.to_owned(), revision));
+    let project_id = row.bound_secret_project().map(str::to_owned);
+    let profile_cookie = cookie.clone();
+    let project_cookie = cookie;
+    let (profiles, project_name) = tokio::join!(
+        async {
+            match profile {
+                Some((id, revision)) => {
+                    crate::credentials_connect::bound_profile_attention(
+                        state,
+                        profile_cookie,
+                        &id,
+                        revision,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            }
+        },
+        async {
+            match project_id {
+                Some(id) => {
+                    crate::environment_sources::secret_project_name(
+                        state,
+                        project_cookie,
+                        org_id,
+                        &id,
+                    )
+                    .await
+                }
+                None => None,
+            }
+        },
+    );
+    if !profiles.is_empty() {
+        apply_credential_attention(std::slice::from_mut(row), &profiles);
+    }
+    if let (Some(name), Some(sources)) = (project_name, row.sources.as_mut()) {
+        sources.project_name = name;
+    }
 }
 
 fn source_summary(environment: &Environment) -> Option<crate::view::EnvironmentSourcesSummaryView> {
@@ -1117,6 +1167,7 @@ fn source_summary(environment: &Environment) -> Option<crate::view::EnvironmentS
         selection: selection.clone(),
         operation_generation: environment.operation_generation,
         project: secrets.project,
+        project_name: String::new(),
         organization: secrets.organization,
         personal,
         profile,

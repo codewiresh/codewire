@@ -45,7 +45,8 @@ const app = document.querySelector("[data-dashboard-app]");
   const fieldHelpTriggers = new WeakMap();
   const positionFieldHelp = (trigger, help) => {
     const bounds = trigger.getBoundingClientRect();
-    const width = Math.min(288, window.innerWidth - 16);
+    const measured = help.matches(":popover-open") ? help.getBoundingClientRect().width : 0;
+    const width = measured > 0 ? measured : Math.min(288, window.innerWidth - 16);
     help.style.left = `${Math.max(8, Math.min(bounds.left, window.innerWidth - width - 8))}px`;
     help.style.top = `${bounds.bottom + 8}px`;
     if (help.matches(":popover-open")) {

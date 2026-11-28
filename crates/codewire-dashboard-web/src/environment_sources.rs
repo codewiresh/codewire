@@ -25,6 +25,8 @@ use crate::{
 const PAGE_SIZE: i32 = 100;
 const MAX_PAGES: usize = 10;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sandbox detail metadata is advisory: a slow read never holds up the page.
+const ADVISORY_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {
     BrowserTransport {
@@ -122,6 +124,23 @@ fn github_connections(
         });
     }
     Ok(())
+}
+
+/// One bound secret project's name for the Sandbox details card. Advisory:
+/// a slow or failed read returns `None` and never holds up the page.
+pub(crate) async fn secret_project_name(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    project_id: &str,
+) -> Option<String> {
+    let list = tokio::time::timeout(ADVISORY_TIMEOUT, projects(state, cookie, org_id))
+        .await
+        .ok()?
+        .ok()?;
+    list.into_iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.name)
 }
 
 async fn projects(

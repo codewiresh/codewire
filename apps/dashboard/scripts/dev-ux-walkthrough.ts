@@ -1358,6 +1358,11 @@ export async function runDevUxWalkthrough(page: Page, options: {
   // since the page's status updates by itself (owner, 2026-11-13, #4542).
   await stage("sandbox-menu", async () => {
     const sandboxMenu = await workspaceMenu(page, "More actions");
+    const menuDetails = sandboxMenu.locator(".cw-workspace-details");
+    await expect(menuDetails.locator(".cw-menu-heading")).toHaveCount(0);
+    for (const label of ["Preset", "Resources", "Credential profile", "Secrets", "Network policy", "Created", "Running time", "ID"]) {
+      await expect(menuDetails.locator("dt").filter({ hasText: label })).toHaveCount(1);
+    }
     const items = sandboxMenu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
     const open = sandboxMenu.getByRole("link", { name: "Open in VS Code", exact: true });
     await expect(items.first()).toHaveText("Open in VS Code");
@@ -1367,11 +1372,16 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(button(sandboxMenu, "Delete")).toBeVisible();
     await expect(page.getByRole("button", { name: /Refresh sandbox status/ })).toHaveCount(0);
     await page.keyboard.press("Escape");
+    const titleTrigger = page.locator(".cw-workspace-title h1 > .cw-workspace-title-trigger");
+    await titleTrigger.hover();
+    await expect(page.locator("#sandbox-details-card")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#sandbox-details-card")).toBeHidden();
   });
   await stage("resize-dismissal", async () => {
     // The detail page shows the exact resources and the scheduled deletion
     // that Delete after = 1h requested.
-    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB"]);
+    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB"]);
     const deadline = Date.parse((await page.locator("[data-sandbox-lifetime] time").getAttribute("datetime")) ?? "");
     expect(deadline).toBeGreaterThan(Date.now());
     expect(deadline).toBeLessThanOrEqual(Date.now() + 65 * 60_000);

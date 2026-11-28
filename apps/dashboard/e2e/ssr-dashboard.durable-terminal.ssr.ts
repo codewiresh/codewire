@@ -2789,6 +2789,72 @@ test("Sandbox Resize keeps a no-JavaScript form that scripts never draw", async 
   } finally { await scripted.close(); }
 });
 
+test("Sandbox info card opens on title hover or focus and matches the More actions menu without uppercase heading", { tag: "@mobile" }, async ({ page }) => {
+  await transport(page);
+  await openFixture(page);
+  const titleTrigger = page.locator(".cw-workspace-title h1 > button.cw-workspace-title-trigger");
+  const card = page.locator("#sandbox-details-card");
+  const expectedTerms = [
+    "Preset",
+    "Resources",
+    "Credential profile",
+    "Secrets",
+    "Network policy",
+    "Created",
+    "Running time",
+    "Rate",
+    "ID",
+  ];
+  const expectedValues = [
+    "Custom",
+    "1 vCPU · 2 GiB · 10 GiB",
+    "Work",
+    "backend-api · Personal",
+    "open",
+    "just now",
+    "6m",
+    "$0.07287/h",
+    "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+  ];
+
+  // Neither copy renders the old uppercase Sandbox heading.
+  await expect(page.locator(".cw-workspace-details .cw-menu-heading")).toHaveCount(0);
+  await expect(page.locator("#sandbox-details-title")).toHaveCount(0);
+
+  // Opening via title hover (desktop) or tap (mobile) displays the full info card within the viewport.
+  await expect(card).toBeHidden();
+  if ((page.viewportSize()?.width ?? 0) > 672) await titleTrigger.hover();
+  else await titleTrigger.tap();
+  await expect(card).toBeVisible();
+  await expect(card.locator(".cw-workspace-details")).toHaveAttribute("aria-label", "Sandbox details");
+  await expect(card.locator(".cw-workspace-details dt")).toHaveText(expectedTerms);
+  await expect(card.locator(".cw-workspace-details dd")).toHaveText(expectedValues);
+  const bounds = await card.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+
+  await page.keyboard.press("Escape");
+  await expect(card).toBeHidden();
+
+  // Keyboard focus from the Back link reaches the title trigger and reveals the info card.
+  await page.getByRole("link", { name: "Back to Sandboxes", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  await expect(titleTrigger).toBeFocused();
+  await expect(card).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(card).toBeHidden();
+
+  // The More actions menu shows the exact same details card without the uppercase heading.
+  const menu = await openMenu(page, "More actions");
+  const menuDetails = menu.locator(".cw-workspace-details");
+  await expect(menuDetails).toBeVisible();
+  await expect(menuDetails).toHaveAttribute("aria-label", "Sandbox details");
+  await expect(menuDetails.locator("dt")).toHaveText(expectedTerms);
+  await expect(menuDetails.locator("dd")).toHaveText(expectedValues);
+});
+
 test("inventory Stop retains its native fallback when refreshed metadata is invalid", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
@@ -2948,7 +3014,7 @@ test("live detail pauses stale actions and leaves an open Resize draft unchanged
     resources: "2 vCPU · 4 GiB · 20 GiB", cpuMillicores: 2000, memoryMib: 4096, diskGib: 20,
     startEligible: false, stopEligible: true, deleteEligible: true, deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: false };
   await advance(page, 5000); // the failed read is retried 5 s later
-  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources, state.detail.resources]);
+  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources, state.detail.resources, state.detail.resources]);
   await expect(resize.getByLabel("CPU", { exact: true })).toHaveValue("4000");
   await expect(resize.getByRole("button", { name: "Review resize" })).toBeEnabled();
   // Closed, the dialog follows the Sandbox's current resources again.

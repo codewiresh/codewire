@@ -2431,6 +2431,7 @@ mod tests {
                     selection: Default::default(),
                     operation_generation: 1,
                     project: String::new(),
+                    project_name: String::new(),
                     organization: false,
                     personal: false,
                     profile: String::new(),
@@ -3036,6 +3037,7 @@ mod tests {
                 vscode_url: "https://vscode.invalid".into(),
                 ports: Vec::new(),
                 sources: None,
+                network_policy: String::new(),
                 credential_attention: Vec::new(),
             }],
             environments_loading: false,
@@ -3131,6 +3133,7 @@ mod tests {
             vscode_url: "https://vscode.invalid".into(),
             ports: Vec::new(),
             sources: None,
+            network_policy: String::new(),
             credential_attention: Vec::new(),
         }
     }
@@ -3876,7 +3879,17 @@ mod tests {
         row.resources = "1 vCPU · 2 GiB · 10 GiB".into();
         row.last_event = "6m ago".into();
         let html = render_terminal(&organization, row.clone());
-        assert!(html.contains("<h1>quiet-mesa</h1><span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span><span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
+        assert!(html.contains("<h1><button class=\"cw-workspace-title-trigger\" type=\"button\" popovertarget=\"sandbox-details-card\" popovertargetaction=\"show\" data-field-help-trigger>quiet-mesa</button></h1><div class=\"cw-field-help-popover cw-workspace-details-popover\" id=\"sandbox-details-card\" popover=\"auto\" data-field-help-popover>"));
+        assert!(html.contains("<span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span><span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
+        assert!(!html.contains("sandbox-details-title"));
+        assert!(!html.contains(">Sandbox</h2>"));
+        assert_eq!(
+            html.matches(
+                "<section class=\"cw-workspace-details\" aria-label=\"Sandbox details\"><dl>"
+            )
+            .count(),
+            2
+        );
         assert!(html.contains("<dt>Last event</dt><dd data-sandbox-last-event>6m ago</dd>"));
         assert!(html.contains(&format!("href=\"vscode://vscode-remote/ssh-remote+cw-cloud-{ID}/workspace\" data-sandbox-action=\"connect\"><span>Open in VS Code</span><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg#icon-external\"/></svg></a>")));
         for (state, label) in [
@@ -3898,6 +3911,95 @@ mod tests {
         row.shutdown_at_label = "17 Sep 2026, 00:26 UTC".into();
         let html = render_terminal(&organization, row);
         assert!(html.contains("<dt>Auto-delete</dt><dd data-sandbox-lifetime><time datetime=\"2026-09-17T00:26:00.123456789Z\">17 Sep 2026, 00:26 UTC</time></dd>"));
+    }
+
+    #[test]
+    fn sandbox_details_card_renders_credential_profile_secrets_and_network_policy_in_menu_and_title_popover()
+     {
+        use codewire_proto::codewire::v1::{
+            Environment, EnvironmentNetworkPolicy, EnvironmentState,
+        };
+        const ID: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        const PROJECT_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const PROFILE_ID: &str = "22222222-2222-4222-8222-222222222222";
+        let organization = test_organization();
+
+        // Empty sources and unset network policy default to None.
+        let bare = lifecycle_test_row(ID, "quiet-mesa", EnvironmentState::Running);
+        assert_eq!(bare.credential_profile_label(), "None");
+        assert_eq!(bare.secrets_label(), "None");
+        assert_eq!(bare.network_policy_label(), "None");
+        let bare_html = render_terminal(&organization, bare);
+        for expected in [
+            "<dt>Credential profile</dt><dd>None</dd>",
+            "<dt>Secrets</dt><dd>None</dd>",
+            "<dt>Network policy</dt><dd>None</dd>",
+        ] {
+            assert_eq!(bare_html.matches(expected).count(), 2, "missing {expected}");
+        }
+
+        // Bound profile, secret project + personal + organization secrets, and custom network policy.
+        let mut hydrated = environment_connect::environment_row(Environment {
+            id: ID.into(),
+            name: "quiet-mesa".into(),
+            state: EnvironmentState::Running.into(),
+            preset_name: "Rust".into(),
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            disk_gb: 20,
+            total_running_seconds: 3660,
+            network_policy: Some(EnvironmentNetworkPolicy {
+                reference: format!("platform:id:{PROJECT_ID}"),
+                name: "docs-and-crates".into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        });
+        hydrated.hourly_rate = "$0.14487/h".into();
+        hydrated.sources = Some(crate::view::EnvironmentSourcesSummaryView {
+            selection: Default::default(),
+            operation_generation: 3,
+            project: format!("platform:id:{PROJECT_ID}"),
+            project_name: "backend-api".into(),
+            organization: true,
+            personal: true,
+            profile: format!("platform:id:{PROFILE_ID}"),
+            profile_revision: "2".into(),
+            profile_name: "Work".into(),
+        });
+        assert_eq!(hydrated.credential_profile_label(), "Work");
+        assert_eq!(
+            hydrated.secrets_label(),
+            "backend-api · Personal · Organization"
+        );
+        assert_eq!(hydrated.network_policy_label(), "docs-and-crates");
+        let html = render_terminal(&organization, hydrated);
+        assert!(!html.contains("sandbox-details-title"));
+        assert!(!html.contains(">Sandbox</h2>"));
+        assert_eq!(
+            html.matches(
+                "<section class=\"cw-workspace-details\" aria-label=\"Sandbox details\"><dl>"
+            )
+            .count(),
+            2
+        );
+        for expected in [
+            "<dt>Preset</dt><dd>Rust</dd>",
+            "<dt>Resources</dt><dd data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</dd>",
+            "<dt>Credential profile</dt><dd>Work</dd>",
+            "<dt>Secrets</dt><dd>backend-api · Personal · Organization</dd>",
+            "<dt>Network policy</dt><dd>docs-and-crates</dd>",
+            "<dt>Running time</dt><dd>1h 1m</dd>",
+            "<dt>Rate</dt><dd>$0.14487/h</dd>",
+            &format!("<dt>ID</dt><dd>{ID}</dd>"),
+        ] {
+            assert_eq!(
+                html.matches(expected).count(),
+                2,
+                "expected 2 copies of {expected}"
+            );
+        }
     }
 
     /// Rows and lifecycle copy say "deleted"; the list filter says it too,
@@ -4243,6 +4345,7 @@ mod tests {
                     selection,
                     operation_generation: 9,
                     project: format!("platform:id:{id}"),
+                    project_name: String::new(),
                     organization: false,
                     personal: true,
                     profile: String::new(),

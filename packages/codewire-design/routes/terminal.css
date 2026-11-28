@@ -18,6 +18,8 @@
 .cw-workspace-header { display: flex; min-width: 0; min-height: var(--console-header); align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--cw-workspace-gutter) var(--space-2) var(--cw-workspace-icon-start); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); }
 .cw-workspace-title { display: flex; min-width: 0; align-items: center; gap: var(--space-3); }
 .cw-workspace-title h1 { min-width: 0; margin: 0; overflow: hidden; color: var(--fg-primary); font-family: var(--font-sans); font-size: var(--text-body); font-weight: var(--weight-semibold); line-height: var(--leading-tight); text-overflow: ellipsis; white-space: nowrap; }
+.cw-workspace-title h1:has(> .cw-workspace-title-trigger) { overflow: visible; }
+.cw-workspace-title-trigger { display: block; max-width: 100%; overflow: hidden; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; font: inherit; line-height: inherit; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .cw-workspace-title .cw-status { flex: none; }
 .cw-workspace-resources { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-tight); white-space: nowrap; }
 .cw-terminal-back { display: inline-grid; width: var(--icon-button-size); height: var(--icon-button-size); flex: none; place-items: center; border-radius: var(--radius-md); color: var(--fg-secondary); text-decoration: none; }
@@ -26,8 +28,10 @@
 .cw-workspace-actions form { display: contents; }
 .cw-workspace-more { --button-padding-x: var(--space-2); width: var(--control-height-sm); }
 .cw-workspace-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
-/* Sandbox facts in the menu, on the menu items' inset. */
-.cw-workspace-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-1) var(--space-3); margin: 0; padding: 0 var(--space-2) var(--space-1-5); }
+.cw-workspace-details-popover { width: min(var(--control-width), calc(100vw - var(--space-8))); max-height: calc(100vh - var(--space-4)); }
+/* Sandbox facts in the menu and title card, on the menu items' inset. */
+.cw-workspace-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-1) var(--space-3); margin: 0; padding: var(--space-1-5) var(--space-2); }
+.cw-workspace-details-popover .cw-workspace-details dl { padding: 0; }
 .cw-workspace-details dl div { display: contents; }
 .cw-workspace-details dt { color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-body); }
 .cw-workspace-details dd { min-width: 0; margin: 0; color: var(--fg-secondary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-body); overflow-wrap: anywhere; }
