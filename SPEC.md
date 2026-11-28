@@ -389,6 +389,7 @@ fan-out where a service needs it.
 | Rust SDK | `crates/codewire` | The `codewire.v1` client: configuration, the Connect transport, bearer tokens, typed errors and every public service wrapper. `codewire-client` builds on it and re-exports it (#3511). |
 | Hosted daemon | `crates/codewire-daemon`, `crates/codewire-workspace-access`, `crates/codewire-daemon-bridge` | `cw __hosted-daemon`: sessions, files, the SSH server, the tailnet peer and the credential bridge inside a hosted sandbox. |
 | Guest daemon | the same crates | The daemon inside a local VM, from the runtime pack the release pins. |
+| Audit words | `crates/codewire-audit-text` | One Sandbox audit event as the sentence and details `cw audit` prints and the dashboard's Audit log page shows (#6189), so the two never word an event differently. |
 | Release identity | `crates/codewire-cw-release` | The immutable version store behind the managed installation and `cw upgrade` ([docs/dev/CLI-MANAGED-INSTALL.md](docs/dev/CLI-MANAGED-INSTALL.md)). |
 
 ### Native apps

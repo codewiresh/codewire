@@ -1460,6 +1460,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-audit-text"
+version = "0.1.0"
+dependencies = [
+ "buffa-types",
+ "codewire-egress-policy",
+ "codewire-project",
+ "codewire-proto",
+ "codewire-workspace-hack",
+]
+
+[[package]]
 name = "codewire-billing"
 version = "0.1.0"
 dependencies = [

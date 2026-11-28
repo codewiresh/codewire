@@ -82,6 +82,8 @@ map_token() {
       want "$token" workspace-services credentials ;;
     rust_pkg_codewire_daemon_bridge) want "$token" workspace-services ;;
     rust_pkg_codewire_dashboard_web | web) want "$token" dashboard-browser ;;
+    # The words of an audit event, for the dashboard's Audit log page and `cw audit`.
+    rust_pkg_codewire_audit_text) want "$token" dashboard-browser ;;
     # The IdP and its OIDC library sign every browser in and own edge routes;
     # it sends the verification and two-factor email.
     rust_pkg_codewire_idp | rust_pkg_codewire_oidc) want "$token" dashboard-browser edge-contract ;;
