@@ -17,6 +17,7 @@ export const designFixtureSpecs = [
   "ssr-dashboard.desktop-panel.ssr.ts",
   "ssr-dashboard.durable-terminal.ssr.ts",
   "ssr-dashboard.legal-pages.ssr.ts",
+  "ssr-dashboard.onboarding.ssr.ts",
   "ssr-dashboard.organization-layout.ssr.ts",
   "ssr-dashboard.personal-api-keys.ssr.ts",
   "ssr-dashboard.personal-secrets.ssr.ts",

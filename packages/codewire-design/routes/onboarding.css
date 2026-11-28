@@ -146,11 +146,19 @@
   border-bottom-right-radius: var(--radius-lg);
 }
 
+.cw-onboarding-close {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-3);
+  margin: 0;
+}
+
 .cw-onboarding-header {
   display: grid;
   justify-items: center;
   gap: var(--space-1-5);
   margin-bottom: var(--space-5);
+  padding-inline: var(--space-8);
   text-align: center;
 }
 
@@ -197,10 +205,28 @@
 }
 
 .cw-onboarding-step-dot {
+  display: block;
   width: var(--onboarding-step-dot);
   height: var(--onboarding-step-dot);
   border-radius: var(--radius-pill);
   background: var(--border-hover);
+  transition: background-color 120ms ease, width 150ms ease;
+}
+
+a.cw-onboarding-step-dot {
+  position: relative;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+a.cw-onboarding-step-dot::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--space-1-5));
+}
+
+a.cw-onboarding-step-dot:hover {
+  background: var(--fg-secondary);
 }
 
 .cw-onboarding-step-dot[data-state="done"] {
@@ -210,6 +236,12 @@
 .cw-onboarding-step-dot[data-state="current"] {
   width: var(--onboarding-step-dot-active);
   background: var(--fg-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cw-onboarding-step-dot {
+    transition: none;
+  }
 }
 
 /* Step 2: three vertically stacked plan cards. */

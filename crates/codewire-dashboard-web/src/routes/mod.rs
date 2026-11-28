@@ -187,6 +187,10 @@ fn onboarding_routes() -> Router<AppState> {
             "/onboarding/workspace/_actions/create",
             post(onboarding::create_workspace_action).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/onboarding/_actions/dismiss",
+            post(onboarding::dismiss_action).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/{slug}/onboarding/plan", get(onboarding::plan_page))
         .route(
             "/{slug}/onboarding/plan/_actions/choose",

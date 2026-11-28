@@ -578,6 +578,7 @@ pub(crate) struct OnboardingPlanTemplate<'a> {
 #[template(path = "onboarding-two-factor.html")]
 pub(crate) struct OnboardingTwoFactorTemplate<'a> {
     pub(crate) chrome: &'a OnboardingChrome,
+    pub(crate) two_factor_enabled: bool,
     pub(crate) qr_svg: &'a str,
     pub(crate) secret: &'a str,
     pub(crate) grouped_secret: &'a str,

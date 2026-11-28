@@ -1,0 +1,47 @@
+import { expect, test } from "./helpers/fixture-test";
+
+test.use({ storageState: { cookies: [], origins: [] }, contextOptions: { reducedMotion: "reduce" } });
+
+test("onboarding overlay places the X close button in the upper right and renders clickable step dots", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/onboarding.html`);
+
+  const shell = page.locator(".cw-onboarding-shell");
+  const closeForm = shell.locator("form.cw-onboarding-close");
+  const closeButton = closeForm.getByRole("button", { name: "Close onboarding", exact: true });
+  const heading = shell.getByRole("heading", { level: 1, name: "Name your organization" });
+
+  await expect(closeForm).toHaveAttribute("method", "post");
+  await expect(closeForm).toHaveAttribute("action", "/onboarding/_actions/dismiss");
+  await expect(closeForm.locator('input[name="_csrf"]')).toHaveValue("synthetic-fixture-csrf");
+  await expect(closeButton).toBeVisible();
+
+  const shellBox = (await shell.boundingBox())!;
+  const closeBox = (await closeButton.boundingBox())!;
+  const headingBox = (await heading.boundingBox())!;
+  // Close button sits in the upper-right quadrant of the card without overlapping the title.
+  expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(shellBox.x + shellBox.width);
+  expect(closeBox.x).toBeGreaterThan(shellBox.x + shellBox.width / 2);
+  expect(closeBox.y).toBeGreaterThanOrEqual(shellBox.y);
+  expect(closeBox.x).toBeGreaterThanOrEqual(headingBox.x + headingBox.width - 1);
+
+  const stepper = page.getByRole("navigation", { name: "Step 1 of 5", exact: true });
+  const dots = stepper.locator("a.cw-onboarding-step-dot");
+  await expect(dots).toHaveCount(5);
+  expect(
+    await dots.evaluateAll((nodes) => nodes.map((node) => node.getAttribute("href"))),
+  ).toEqual([
+    "/onboarding/workspace",
+    "/example-org/onboarding/plan",
+    "/example-org/onboarding/2fa",
+    "/example-org/onboarding/code",
+    "/example-org/onboarding/ai",
+  ]);
+  await expect(dots.first()).toHaveAttribute("aria-current", "step");
+  await expect(dots.first()).toHaveAttribute("data-state", "current");
+
+  const width = page.viewportSize()!.width;
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  expect(shellBox.x + shellBox.width).toBeLessThanOrEqual(width + 1);
+});

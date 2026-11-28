@@ -1,9 +1,11 @@
-//! First-run 5-step onboarding overlay (#6659):
+//! First-run 5-step onboarding overlay (#6659, #6739):
 //! 1. Name organization (`/onboarding/workspace`) — pre-2FA admitted
 //! 2. Choose a plan (`/{slug}/onboarding/plan`) — pre-2FA admitted
-//! 3. Secure account / 2FA (`/{slug}/onboarding/2fa`) — auto-skips if 2FA already enabled
+//! 3. Secure account / 2FA (`/{slug}/onboarding/2fa`) — directly viewable; Step 2 skips past it when 2FA is already enabled
 //! 4. Connect your code (`/{slug}/onboarding/code`)
 //! 5. Bring your AI subscription (`/{slug}/onboarding/ai`) -> marks `onboarding_completed_at`
+//!
+//! Also serves `POST /onboarding/_actions/dismiss` for the upper-right X close button on every step.
 
 use axum::{
     Form, Json,
@@ -247,6 +249,31 @@ fn format_totp_secret(secret: &str) -> (String, String) {
     (grouped, masked)
 }
 
+fn next_after_plan(identity: &IdentityUser, org_slug: &str) -> String {
+    if identity.two_factor_enabled() {
+        format!("/{org_slug}/onboarding/code")
+    } else {
+        format!("/{org_slug}/onboarding/2fa")
+    }
+}
+
+/// Best-effort lookup of the signed-in user's first organization slug, used so
+/// Step 1's step indicator dots link to Steps 2–5 whenever an org already exists.
+async fn first_org_slug(state: &AppState, headers: &HeaderMap) -> String {
+    let Ok(cookie) = canonical_cookie(headers) else {
+        return String::new();
+    };
+    organizations(state, cookie)
+        .await
+        .ok()
+        .and_then(|orgs| {
+            orgs.into_iter()
+                .find(|org| valid_organization_slug(&org.slug))
+                .map(|org| org.slug)
+        })
+        .unwrap_or_default()
+}
+
 /// Step 1: Name organization (`GET /onboarding/workspace`). Admits pre-2FA sessions.
 pub(super) async fn workspace_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let identity = match authenticated_identity(&state, &headers).await {
@@ -254,9 +281,10 @@ pub(super) async fn workspace_page(State(state): State<AppState>, headers: Heade
         Err(WebError::Unauthorized) => return login_redirect(ONBOARDING_WORKSPACE_PATH, &headers),
         Err(error) => return error_page(error),
     };
+    let org_slug = first_org_slug(&state, &headers).await;
     let csrf = page_csrf_token(&headers);
     let form = OrganizationFormView::default();
-    let chrome = chrome(1, &identity, "", csrf.clone());
+    let chrome = chrome(1, &identity, &org_slug, csrf.clone());
     with_csrf_cookie(
         render_page(OnboardingWorkspaceTemplate {
             chrome: &chrome,
@@ -286,8 +314,9 @@ pub(super) async fn create_workspace_action(
         ..Default::default()
     };
     validate_organization_form(&mut form);
+    let org_slug = first_org_slug(&state, &headers).await;
     let csrf = page_csrf_token(&headers);
-    let chrome = chrome(1, &identity, "", csrf.clone());
+    let chrome = chrome(1, &identity, &org_slug, csrf.clone());
     if form.has_errors() {
         return with_csrf_cookie(
             render_template(
@@ -324,6 +353,49 @@ pub(super) async fn create_workspace_action(
     }
 }
 
+/// Dismisses onboarding from any step (`POST /onboarding/_actions/dismiss`).
+/// Marks `users.onboarding_completed_at` best-effort and lands on
+/// `/{org_slug}/sandboxes/` when an organization exists, or `/` otherwise.
+pub(super) async fn dismiss_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<crate::view::CsrfSubmission>,
+) -> Response {
+    let Ok(cookie) = canonical_cookie(&headers) else {
+        return login_redirect(ONBOARDING_WORKSPACE_PATH, &headers);
+    };
+    let identity = match authenticated_identity(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(WebError::Unauthorized) => return login_redirect(ONBOARDING_WORKSPACE_PATH, &headers),
+        Err(error) => return error_page(error),
+    };
+    if !valid_form(&state, &headers, &form.csrf) {
+        return error_page(WebError::CsrfRejected);
+    }
+    if !identity.onboarding_completed()
+        && let Ok(response) = post_json_with_origin::<_, CompleteOnboardingResponse>(
+            &state,
+            "/api/auth/complete-onboarding",
+            cookie.clone(),
+            &EmptyRequest {},
+        )
+        .await
+        && response.status == StatusCode::UNAUTHORIZED
+    {
+        return login_redirect(ONBOARDING_WORKSPACE_PATH, &headers);
+    }
+    let destination = match organizations(&state, cookie).await {
+        Ok(orgs) => orgs
+            .into_iter()
+            .find(|org| valid_organization_slug(&org.slug))
+            .map(|org| format!("/{}/sandboxes/", org.slug))
+            .unwrap_or_else(|| "/".to_owned()),
+        Err(WebError::Unauthorized) => return login_redirect(ONBOARDING_WORKSPACE_PATH, &headers),
+        Err(_) => "/".to_owned(),
+    };
+    redirect(destination, &headers)
+}
+
 /// Step 2: Choose a plan (`GET /{slug}/onboarding/plan`). Admits pre-2FA sessions.
 pub(super) async fn plan_page(
     State(state): State<AppState>,
@@ -345,9 +417,6 @@ pub(super) async fn plan_page(
         Err(WebError::Unauthorized) => return login_redirect(&continuation, &headers),
         Err(error) => return error_page(error),
     };
-    if !facts.billing_enabled {
-        return redirect(format!("/{}/onboarding/2fa", org.slug), &headers);
-    }
     let csrf = page_csrf_token(&headers);
     let chrome = chrome(2, &identity, &org.slug, csrf.clone());
     let error = if !query.canceled.is_empty() {
@@ -384,10 +453,11 @@ pub(super) async fn choose_plan_action(
         return error_page(WebError::NotFound);
     }
     let continuation = format!("/{slug}/onboarding/plan");
-    let (_, org, cookie) = match resolve_org(&state, &headers, &slug, &continuation, false).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
+    let (identity, org, cookie) =
+        match resolve_org(&state, &headers, &slug, &continuation, false).await {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
     if !valid_form(&state, &headers, &form.csrf) {
         return error_page(WebError::CsrfRejected);
     }
@@ -398,12 +468,12 @@ pub(super) async fn choose_plan_action(
             Err(error) => return error_page(error),
         };
     if !facts.billing_enabled {
-        return redirect(format!("/{}/onboarding/2fa", org.slug), &headers);
+        return redirect(next_after_plan(&identity, &org.slug), &headers);
     }
     let plan = form.plan.trim().to_ascii_lowercase();
     match plan.as_str() {
         "payg" => match billing_connect::activate_payg_plan(&state, cookie, org.id).await {
-            Ok(()) => redirect(format!("/{}/onboarding/2fa", org.slug), &headers),
+            Ok(()) => redirect(next_after_plan(&identity, &org.slug), &headers),
             Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
                 format!("/{}/onboarding/plan?error=payg-card-required", org.slug),
                 &headers,
@@ -513,7 +583,7 @@ pub(super) async fn payg_card_finish_action(
             "Session expired. Reload the page and try again.",
         );
     }
-    let (_, org, cookie) = match resolve_org_json(&state, &headers, &slug).await {
+    let (identity, org, cookie) = match resolve_org_json(&state, &headers, &slug).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -551,7 +621,7 @@ pub(super) async fn payg_card_finish_action(
     private_card_json(
         StatusCode::OK,
         CardSetupAnswer {
-            location: format!("/{}/onboarding/2fa", org.slug),
+            location: next_after_plan(&identity, &org.slug),
             ..Default::default()
         },
     )
@@ -568,15 +638,16 @@ pub(super) async fn plan_return(
         return error_page(WebError::NotFound);
     }
     let continuation = format!("/{slug}/onboarding/plan");
-    let (_, org, cookie) = match resolve_org(&state, &headers, &slug, &continuation, false).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
+    let (identity, org, cookie) =
+        match resolve_org(&state, &headers, &slug, &continuation, false).await {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
     if query.session_id.trim().is_empty() {
         return redirect(format!("/{}/onboarding/plan", org.slug), &headers);
     }
     match billing_connect::reconcile_plan_checkout(&state, cookie, org.id, query.session_id).await {
-        Ok(()) => redirect(format!("/{}/onboarding/2fa", org.slug), &headers),
+        Ok(()) => redirect(next_after_plan(&identity, &org.slug), &headers),
         Err(_) => redirect(
             format!("/{}/onboarding/plan?error=reconcile-failed", org.slug),
             &headers,
@@ -584,8 +655,9 @@ pub(super) async fn plan_return(
     }
 }
 
-/// Step 3: Secure account / 2FA (`GET /{slug}/onboarding/2fa`). Auto-skips if
-/// 2FA is already enabled on the account.
+/// Step 3: Secure account / 2FA (`GET /{slug}/onboarding/2fa`). Direct visits
+/// always render Step 3; when 2FA is already enabled on the account, the page
+/// renders a read-only confirmation state instead of starting a new enrollment.
 pub(super) async fn two_factor_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -600,8 +672,21 @@ pub(super) async fn two_factor_page(
             Ok(resolved) => resolved,
             Err(response) => return response,
         };
+    let csrf = page_csrf_token(&headers);
+    let chrome = chrome(3, &identity, &org.slug, csrf.clone());
     if identity.two_factor_enabled() {
-        return redirect(format!("/{}/onboarding/code", org.slug), &headers);
+        return with_csrf_cookie(
+            render_page(OnboardingTwoFactorTemplate {
+                chrome: &chrome,
+                two_factor_enabled: true,
+                qr_svg: "",
+                secret: "",
+                grouped_secret: "",
+                masked_secret: "",
+                error: "",
+            }),
+            csrf_cookie(&state.public_origin, &csrf),
+        );
     }
     let setup = match post_json::<_, TwoFactorEnableResponse>(
         &state,
@@ -624,11 +709,10 @@ pub(super) async fn two_factor_page(
         return error_page(WebError::IdentityUnavailable);
     };
     let (grouped_secret, masked_secret) = format_totp_secret(&setup.secret);
-    let csrf = page_csrf_token(&headers);
-    let chrome = chrome(3, &identity, &org.slug, csrf.clone());
     with_csrf_cookie(
         render_page(OnboardingTwoFactorTemplate {
             chrome: &chrome,
+            two_factor_enabled: false,
             qr_svg: &qr_svg,
             secret: &setup.secret,
             grouped_secret: &grouped_secret,
@@ -772,30 +856,5 @@ pub(super) async fn complete_action(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn totp_secret_formats_grouped_and_masked() {
-        let (grouped, masked) = format_totp_secret("jbswy3dpehpk3pxp");
-        assert_eq!(grouped, "JBSW Y3DP EHPK 3PXP");
-        assert_eq!(masked, "JBSW •••• •••• 3PXP");
-    }
-
-    #[test]
-    fn private_card_json_sets_no_store_and_vary_cookie() {
-        let response = private_card_json(
-            StatusCode::OK,
-            CardSetupAnswer {
-                client_secret: "seti_secret_test".into(),
-                ..Default::default()
-            },
-        );
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-store"
-        );
-        assert_eq!(response.headers().get(header::VARY).unwrap(), "Cookie");
-    }
-}
+#[path = "onboarding_tests.rs"]
+mod tests;

@@ -13,11 +13,32 @@
   <body class="cw-body cw-onboarding-body" data-route="onboarding-2fa">
     {% include "onboarding-backdrop.html" %}
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-2fa-title">
+        {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
           <h1 id="onboarding-2fa-title">Secure your account</h1>
           <p class="cw-onboarding-subtitle">Add an authenticator app to protect your sandboxes and credentials.</p>
         </header>
         {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
+        {% if two_factor_enabled %}
+        <div class="cw-onboarding-providers">
+          <div class="cw-onboarding-provider-row">
+            <div class="cw-onboarding-provider-left">
+              <div class="cw-onboarding-provider-icon" aria-hidden="true">
+                <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg>
+              </div>
+              <div>
+                <h2 class="cw-onboarding-provider-title">Two-factor authentication is enabled on your account</h2>
+                <p class="cw-onboarding-provider-desc">Your sandboxes and credentials are protected by an authenticator app.</p>
+              </div>
+            </div>
+            <span class="cw-badge" data-tone="success">Enabled</span>
+          </div>
+        </div>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/code">Continue</a>
+        <div class="cw-onboarding-skip">
+          <a class="cw-link-button" href="/settings/security/">Manage two-factor authentication</a>
+        </div>
+        {% else %}
         <form method="post" action="/setup-2fa/_actions/verify">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
           <input type="hidden" name="return_to" value="/{{ chrome.org_slug }}/onboarding/code">
@@ -54,6 +75,7 @@
             <button class="cw-link-button" type="submit">Set up later</button>
           </form>
         </div>
+        {% endif %}
       </section>
     {% include "onboarding-footer.html" %}
   </body>
