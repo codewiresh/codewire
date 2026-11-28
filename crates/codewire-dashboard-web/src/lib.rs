@@ -14,6 +14,7 @@ mod admin_connect;
 mod admin_sandbox_counts;
 mod analytics;
 mod assets;
+mod audit_connect;
 mod auth;
 mod billing_banner;
 mod billing_connect;

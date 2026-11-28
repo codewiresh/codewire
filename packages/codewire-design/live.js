@@ -1,6 +1,6 @@
 // The page's one live stream (#4762; private-docs designs/live-updates.md
 // §2.4, §3a). It relays /_events/live as DOM events on <body>:
-// codewire:live:sandbox, :resize and :credit carry ids in `detail`
+// codewire:live:sandbox, :resize, :credit and :audit carry ids in `detail`
 // ({organization, environment}); codewire:live:resync means "refresh
 // everything shown". Regions subscribe and re-fetch through routes that
 // re-authorize; this script never fetches page content itself.
@@ -14,7 +14,7 @@
 // timer for server state the live-state rule allows.
 (() => {
   if (typeof window.EventSource !== "function") return;
-  const KINDS = ["sandbox", "resize", "credit", "resync"];
+  const KINDS = ["sandbox", "resize", "credit", "audit", "resync"];
   const FALLBACK_MS = 60_000;
   // EventSource retries a dropped stream by itself; this many failures in a
   // row without an event means it isn't coming back soon.

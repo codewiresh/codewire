@@ -408,6 +408,15 @@ pub(crate) struct NetworkPolicyTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-audit.html")]
+pub(crate) struct SandboxAuditTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::sandbox_audit::AuditPageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
 #[template(path = "hosts.html")]
 pub(crate) struct HostsTemplate<'a> {
     pub(crate) view: &'a DashboardView,

@@ -32,6 +32,8 @@ pub(crate) const ORGANIZATIONS_STYLE_PATH: &str = "/assets/codewire/routes/organ
 pub(crate) const HOSTS_STYLE_PATH: &str = "/assets/codewire/routes/hosts-v1.css";
 pub(crate) const NETWORK_POLICIES_STYLE_PATH: &str =
     "/assets/codewire/routes/network-policies-v1.css";
+pub(crate) const SANDBOX_AUDIT_STYLE_PATH: &str = "/assets/codewire/routes/sandbox-audit-v1.css";
+pub(crate) const SANDBOX_AUDIT_SCRIPT_PATH: &str = "/assets/codewire/sandbox-audit-v1.js";
 pub(crate) const SECRET_MANAGEMENT_STYLE_PATH: &str =
     "/assets/codewire/routes/secret-management-v1.css";
 pub(crate) const ENVIRONMENTS_STYLE_PATH: &str = "/assets/codewire/routes/environments-v3.css";
@@ -111,6 +113,10 @@ const ORGANIZATIONS_STYLES: &str =
 const HOSTS_STYLES: &str = include_str!("../../../packages/codewire-design/routes/hosts.css");
 const NETWORK_POLICIES_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/network-policies.css");
+const SANDBOX_AUDIT_STYLES: &str =
+    include_str!("../../../packages/codewire-design/routes/sandbox-audit.css");
+const SANDBOX_AUDIT_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/sandbox-audit.js");
 const SECRET_MANAGEMENT_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/secret-management.css");
 const ENVIRONMENTS_STYLES: &str =
@@ -220,6 +226,16 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         NETWORK_POLICIES_STYLE_PATH,
         CSS,
         NETWORK_POLICIES_STYLES.as_bytes(),
+    ),
+    (
+        SANDBOX_AUDIT_STYLE_PATH,
+        CSS,
+        SANDBOX_AUDIT_STYLES.as_bytes(),
+    ),
+    (
+        SANDBOX_AUDIT_SCRIPT_PATH,
+        JS,
+        SANDBOX_AUDIT_SCRIPT.as_bytes(),
     ),
     (
         SECRET_MANAGEMENT_STYLE_PATH,

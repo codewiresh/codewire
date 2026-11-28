@@ -32,6 +32,7 @@ mod organizations;
 mod personal_api_keys;
 mod personal_secrets;
 mod public;
+pub(crate) mod sandbox_audit;
 mod sandbox_resize;
 mod sandbox_rows;
 mod secrets_presets;
@@ -782,6 +783,12 @@ fn sandbox_routes() -> Router<AppState> {
             get(sandbox_detail_slash_redirect),
         )
         .route("/{slug}/{environment_id}/", get(terminal::page))
+        .route("/{slug}/{environment_id}/audit", get(slash_redirect))
+        .route("/{slug}/{environment_id}/audit/", get(sandbox_audit::page))
+        .route(
+            "/{slug}/{environment_id}/audit/_actions/allow",
+            post(sandbox_audit::allow),
+        )
         .route(
             "/{slug}/{environment_id}/_actions/resize/plan",
             post(sandbox_resize::plan).layer(DefaultBodyLimit::max(2048)),

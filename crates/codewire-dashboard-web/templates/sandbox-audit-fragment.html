@@ -1,0 +1,1 @@
+{% match fragment %}{% when crate::routes::sandbox_audit::view::Fragment::Text with (text) %}{{ text }}{% when crate::routes::sandbox_audit::view::Fragment::Code with (text) %}<code>{{ text }}</code>{% when crate::routes::sandbox_audit::view::Fragment::Time with { iso, text } %}<time datetime="{{ iso }}">{{ text }}</time>{% endmatch %}

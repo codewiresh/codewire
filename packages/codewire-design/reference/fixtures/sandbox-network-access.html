@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'nonce-codewire-terminal-design-preview'; style-src-attr 'none'">
+  <title>Sandbox Network access fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/environments.css"><link rel="stylesheet" href="../../routes/terminal.css">
+  <link rel="stylesheet" href="../../routes/sandbox-audit.css">
+  <link rel="stylesheet" href="/assets/codewire/xterm-6.0.0.css">
+</head>
+<body class="cw-body cw-terminal-page" data-durable-terminal-page>
+  <!-- Browser control fixture. Responses are synthetic; this page does not launch a real shell. -->
+  <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+    <aside class="cw-sidebar-slot">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button><button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button></header>
+        <div class="cw-console-org-switcher">
+          <details class="cw-menu cw-org-switcher">
+            <summary class="cw-button cw-button--outline cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-org-switcher-label">Personal</span><svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu"><h2 class="cw-menu-heading">Organizations</h2><ul><li><a href="#personal">Personal <span class="cw-menu-meta">owner</span></a></li><li><a href="#new-organization">＋ New Organization</a></li></ul></section>
+          </details>
+        </div>
+        <section class="cw-console-sandboxes" aria-label="Sandboxes">
+          <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+          <header class="cw-console-rail-heading"><button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button><h2>Sandboxes</h2><details class="cw-menu cw-rail-filter" data-rail-filter><summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary><div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes"><button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button></div></details><a class="cw-icon-button" href="#sandbox-inventory" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a></header>
+          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false">
+            <ul class="cw-rail-list">
+              <li><a class="cw-rail-row" href="#quiet-mesa"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">quiet-mesa</span><span class="cw-rail-state">eu</span></a></li>
+              <li><a class="cw-rail-row" href="#amber-loop"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">amber-loop</span><span class="cw-rail-state">eu</span></a></li>
+              <li><a class="cw-rail-row" href="#dry-harbor"><span class="cw-rail-dot" aria-hidden="true"></span><span class="cw-rail-name">dry-harbor</span><span class="cw-rail-state">us</span></a></li>
+            </ul>
+          </div>
+        </section>
+        <section class="cw-console-admin">
+    <h2 class="cw-section-label">Admin</h2>
+    <ul>
+      <li><a class="cw-nav-link" href="#admin">Overview</a></li>
+      <li><a class="cw-nav-link" href="#admin-accounts">Accounts</a></li>
+      <li><a class="cw-nav-link" href="#admin-organizations">Organizations</a></li>
+      <li><a class="cw-nav-link" href="#admin-audit">Audit Log</a></li>
+      <li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li>
+      <li><a class="cw-nav-link" href="#admin-billing">Billing Catalog</a></li>
+    </ul>
+  </section>
+  <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg>Get Started</a></li><li><a class="cw-nav-link" href="#updates"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg>Updates</a></li><li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg>Documentation</a></li>
+        </ul>
+        <div class="cw-console-footer"><details class="cw-menu cw-account-menu"><summary class="cw-button cw-button--ghost"><span class="cw-org-initial" aria-hidden="true">E</span><span class="cw-account-name">Example user</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary><div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up"><div class="cw-user-menu-identity"><strong>Example user</strong><span>Authenticated account</span></div><a href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg>Settings</a><button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span data-theme-label>Theme: System</span></button><form data-sign-out><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg>Sign Out</button></form></div></details></div>
+      </nav>
+    </aside>
+    <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+    <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+    <aside class="cw-mobile-drawer">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button><button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button></header>
+        <div class="cw-console-org-switcher">
+          <details class="cw-menu cw-org-switcher">
+            <summary class="cw-button cw-button--outline cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-org-switcher-label">Personal</span><svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu"><h2 class="cw-menu-heading">Organizations</h2><ul><li><a href="#personal">Personal <span class="cw-menu-meta">owner</span></a></li><li><a href="#new-organization">＋ New Organization</a></li></ul></section>
+          </details>
+        </div>
+        <section class="cw-console-sandboxes" aria-label="Sandboxes">
+          <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+          <header class="cw-console-rail-heading"><button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button><h2>Sandboxes</h2><details class="cw-menu cw-rail-filter" data-rail-filter><summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary><div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes"><button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button><button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button></div></details><a class="cw-icon-button" href="#sandbox-inventory" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a></header>
+          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false">
+            <ul class="cw-rail-list">
+              <li><a class="cw-rail-row" href="#quiet-mesa"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">quiet-mesa</span><span class="cw-rail-state">eu</span></a></li>
+              <li><a class="cw-rail-row" href="#amber-loop"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">amber-loop</span><span class="cw-rail-state">eu</span></a></li>
+              <li><a class="cw-rail-row" href="#dry-harbor"><span class="cw-rail-dot" aria-hidden="true"></span><span class="cw-rail-name">dry-harbor</span><span class="cw-rail-state">us</span></a></li>
+            </ul>
+          </div>
+        </section>
+        <section class="cw-console-admin">
+    <h2 class="cw-section-label">Admin</h2>
+    <ul>
+      <li><a class="cw-nav-link" href="#admin">Overview</a></li>
+      <li><a class="cw-nav-link" href="#admin-accounts">Accounts</a></li>
+      <li><a class="cw-nav-link" href="#admin-organizations">Organizations</a></li>
+      <li><a class="cw-nav-link" href="#admin-audit">Audit Log</a></li>
+      <li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li>
+      <li><a class="cw-nav-link" href="#admin-billing">Billing Catalog</a></li>
+    </ul>
+  </section>
+  <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg>Get Started</a></li><li><a class="cw-nav-link" href="#updates"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg>Updates</a></li><li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg>Documentation</a></li>
+        </ul>
+        <div class="cw-console-footer"><details class="cw-menu cw-account-menu"><summary class="cw-button cw-button--ghost"><span class="cw-org-initial" aria-hidden="true">E</span><span class="cw-account-name">Example user</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary><div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up"><div class="cw-user-menu-identity"><strong>Example user</strong><span>Authenticated account</span></div><a href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg>Settings</a><button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span data-theme-label>Theme: System</span></button><form data-sign-out><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg>Sign Out</button></form></div></details></div>
+      </nav>
+    </aside>
+    <div class="cw-main cw-workspace" data-sandbox-observation data-sandbox-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+      <header class="cw-workspace-header">
+        <div class="cw-workspace-title"><a class="cw-terminal-back" href="sandboxes.html?search=quiet-mesa&amp;state=running" aria-label="Back to Sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></a><h1>walk-docs</h1><span class="cw-status cw-status--pill" data-sandbox-state data-tone="success">running</span><span class="cw-workspace-resources" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span></div>
+        <div class="cw-workspace-actions" data-sandbox-actions>
+          <noscript><a class="cw-button cw-button--outline cw-button--small" href="/fixture-org/?ports=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">Manage Ports</a></noscript>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="sandbox-ports" data-sandbox-action="ports">Ports</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="sandbox-network" aria-haspopup="dialog">Network</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="sandbox-stop" data-sandbox-action="stop">Stop</button>
+          <form method="post" action="/fixture-org/_actions/sandboxes/start"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="return_to" value="detail"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><input type="hidden" name="list_search" value="quiet-mesa"><input type="hidden" name="list_state" value="running"><button class="cw-button cw-button--outline cw-button--small" type="submit" data-sandbox-action="start" hidden>Start</button></form>
+          <details class="cw-menu" data-sandbox-menu data-menu-close-on-action>
+            <summary class="cw-button cw-button--outline cw-button--small cw-workspace-more" title="More actions"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg><span class="cw-sr-only">More actions</span></summary>
+            <div class="cw-menu-panel cw-menu-panel--end cw-workspace-menu-panel">
+              <section class="cw-workspace-details" aria-labelledby="sandbox-details-title"><h2 class="cw-menu-heading" id="sandbox-details-title">Sandbox</h2><dl><div><dt>Preset</dt><dd>Custom</dd></div><div><dt>Resources</dt><dd data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</dd></div><div><dt>Created</dt><dd>just now</dd></div><div><dt>Running time</dt><dd>6m</dd></div><div><dt>Rate</dt><dd>€0.07287/h</dd></div><div><dt>ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div></dl></section>
+              <hr class="cw-menu-separator">
+              <a class="cw-menu-item" href="vscode://vscode-remote/ssh-remote+cw-cloud-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb/workspace" data-sandbox-action="connect"><span>Open in VS Code</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a>
+              <a class="cw-menu-item" href="sandbox-audit.html">Audit log</a>
+              <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-resize" data-resize-open hidden>Resize</button>
+              <p class="cw-row-menu-note" id="sandbox-resize-setup-note" data-resize-setup-note hidden>Resize is available when setup finishes.</p>
+              <noscript><details class="cw-disclosure cw-menu-resize" data-sandbox-resize><summary>Resize</summary><form method="post" action="/fixture-org/_actions/sandboxes/resize/plan"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><div class="cw-field"><label class="cw-label" for="resize-fallback-cpu">CPU</label><select class="cw-select" id="resize-fallback-cpu" name="cpu_millicores" required><option value="1000" selected>1 vCPU</option><option value="2000">2 vCPU</option><option value="4000">4 vCPU</option><option value="8000">8 vCPU</option></select></div><div class="cw-field"><label class="cw-label" for="resize-fallback-memory">Memory</label><select class="cw-select" id="resize-fallback-memory" name="memory_mb" required><option value="2048" selected>2 GiB</option><option value="4096">4 GiB</option><option value="8192">8 GiB</option><option value="16384">16 GiB</option></select></div><div class="cw-field"><label class="cw-label" for="resize-fallback-disk">Disk (GiB)</label><input class="cw-input" id="resize-fallback-disk" name="disk_gb" type="number" min="1" max="200" value="10" required></div><button class="cw-button cw-button--small" type="submit" data-sandbox-action="resize" data-sandbox-confirm>Review resize</button></form></details></noscript>
+              <hr class="cw-menu-separator">
+              <button class="cw-menu-item cw-menu-danger" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-delete" data-sandbox-action="delete">Delete</button>
+            </div>
+          </details>
+        </div>
+      </header>
+      <main class="cw-workspace-main">
+        <div class="cw-workspace-notices">
+          <p class="cw-alert" role="status" id="fixture-lifecycle-message" hidden>Sandbox start accepted. Waiting for its observed state.</p>
+          <p class="cw-alert" data-sandbox-observation-status role="status" hidden></p>
+          <p class="cw-field-help" data-sandbox-deleted hidden><a class="cw-link-button" href="sandboxes.html?search=quiet-mesa&amp;state=running">Back to Sandboxes</a></p>
+          <a class="cw-field-help" href="terminal-tabs.html?list_search=quiet-mesa&amp;list_state=running" data-sandbox-observation-reload hidden>Reload Sandbox status</a>
+        </div>
+        <dialog class="cw-dialog" data-dialog data-sandbox-resize id="sandbox-resize" data-resize-account-id="account-a" data-resize-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-resize-org-slug="fixture-org" aria-labelledby="sandbox-resize-title">
+          <header class="cw-dialog-header"><button class="cw-button cw-button--ghost cw-dialog-back" type="button" data-resize-back hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></button><h2 id="sandbox-resize-title">Resize walk-docs</h2></header>
+          <section class="cw-dialog-body" aria-label="Resize resources" data-resize-content>
+            <p>Review the proposed change before applying it. Some changes require a restart.</p>
+            <form id="sandbox-resize-plan-form" data-resize-plan-form><input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+              <fieldset data-resize-inputs><legend>Requested resources</legend>
+                <div class="cw-field"><label class="cw-label" for="resize-cpu">CPU</label><select class="cw-select" id="resize-cpu" name="cpu_millicores" required><option value="750" selected data-resize-current>750 millicores (current)</option><option value="1000">1 vCPU</option><option value="2000">2 vCPU</option><option value="4000">4 vCPU</option><option value="8000">8 vCPU</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="resize-memory">Memory</label><select class="cw-select" id="resize-memory" name="memory_mb" required><option value="1536" selected data-resize-current>1536 MiB (current)</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option><option value="8192">8 GiB</option><option value="16384">16 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="resize-disk">Disk (GiB)</label><input class="cw-input" id="resize-disk" name="disk_gb" type="number" min="1" max="200" value="10" required></div>
+              </fieldset>
+            </form>
+            <section aria-labelledby="resize-review-title" data-resize-plan hidden><h3 id="resize-review-title">Proposed change</h3>
+              <p data-resize-summary></p><p data-resize-mode></p><p class="cw-alert" data-resize-disk-warning hidden>Growing the workspace disk cannot be undone. You cannot shrink it back to its previous size.</p>
+              <form id="sandbox-resize-apply-form" data-resize-apply-form><fieldset data-resize-consents hidden><legend>Confirm this change</legend>
+                <label class="cw-choice" data-resize-restart-consent hidden><input class="cw-checkbox" type="checkbox" name="allow_restart">Allow a restart of this Sandbox.</label>
+                <label class="cw-choice" data-resize-session-consent hidden><input class="cw-checkbox" type="checkbox" name="force">Allow the active terminal sessions shown in this review to end.</label>
+              </fieldset></form>
+            </section>
+            <p role="status" data-resize-status></p><button class="cw-button cw-button--outline" type="button" data-resize-observe hidden>Check resize status</button>
+          </section>
+          <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close data-resize-cancel>Cancel</button><button class="cw-button cw-button--outline" type="button" data-dialog-close data-resize-done hidden>Done</button><button class="cw-button" type="submit" form="sandbox-resize-plan-form" data-resize-review>Review resize</button><button class="cw-button" type="submit" form="sandbox-resize-apply-form" data-resize-apply hidden>Apply resize</button></footer>
+        </dialog>
+        <dialog class="cw-dialog" data-dialog id="sandbox-stop" aria-labelledby="sandbox-stop-title"><header class="cw-dialog-header"><h2 id="sandbox-stop-title">Stop walk-docs?</h2></header><p class="cw-dialog-body">Running processes and terminal sessions will end. Workspace files are kept so you can start the Sandbox again. Stopping does not cancel automatic deletion. Starting again reschedules the deadline when a lifetime is configured. Protected Sandboxes are exempt from automatic deletion.</p><form class="cw-dialog-actions" method="post" action="/fixture-org/_actions/sandboxes/stop"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><input type="hidden" name="return_to" value="detail"><input type="hidden" name="list_search" value="quiet-mesa"><input type="hidden" name="list_state" value="running"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button" type="submit" data-sandbox-action="stop" data-sandbox-confirm>Stop Sandbox</button></form></dialog>
+        <dialog class="cw-dialog" data-dialog id="sandbox-delete" aria-labelledby="sandbox-delete-title"><header class="cw-dialog-header"><h2 id="sandbox-delete-title">Delete walk-docs?</h2></header><p class="cw-dialog-body">This permanently deletes the Sandbox and its workspace files. This cannot be undone.</p><form class="cw-dialog-actions" method="post" action="/fixture-org/_actions/sandboxes/delete"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><input type="hidden" name="return_to" value="detail"><input type="hidden" name="list_search" value="quiet-mesa"><input type="hidden" name="list_state" value="running"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button cw-danger-button" type="submit" data-sandbox-action="delete" data-sandbox-confirm>Delete Sandbox</button></form></dialog>
+        <dialog class="cw-dialog" data-dialog id="setup-reclone" aria-labelledby="setup-reclone-title" aria-describedby="setup-reclone-description">
+          <header class="cw-dialog-header"><h2 id="setup-reclone-title">Retry cloning?</h2></header>
+          <p class="cw-dialog-body" id="setup-reclone-description">Retrying setup clones your repositories again. Cloning deletes each repository's directory and any edits made there. Files elsewhere in the Sandbox are kept.</p>
+          <form class="cw-dialog-actions" method="post" action="/fixture-org/_actions/sandboxes/retry-setup">
+            <input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><input type="hidden" name="confirm_reclone" value="1"><input type="hidden" name="list_search" value="quiet-mesa"><input type="hidden" name="list_state" value="running">
+            <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+            <button class="cw-button cw-danger-button" type="submit">Delete and retry</button>
+          </form>
+        </dialog>
+        <dialog class="cw-dialog cw-port-dialog" data-dialog id="sandbox-ports" aria-labelledby="sandbox-ports-title" hx-get="terminal-ports.html" hx-trigger="codewire:dialog-open" hx-request='{"timeout":30000}' hx-target="#sandbox-ports-content">
+          <header class="cw-dialog-header"><h2 id="sandbox-ports-title">Ports · walk-docs</h2></header>
+          <p class="cw-dialog-body cw-alert cw-alert--error" data-dialog-load-error role="alert" hidden>The ports could not be refreshed. Reopen this dialog to check the current state before trying again.</p>
+          <div class="cw-dialog-body" id="sandbox-ports-content"><p>Loading preview ports…</p></div>
+          <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Done</button></footer>
+        </dialog>
+        <section class="cw-sandbox-terminal cw-durable-terminal" aria-label="Sandbox terminal" data-durable-terminal data-terminal-readiness data-terminal-org-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-terminal-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-terminal-org-slug="fixture-org" data-terminal-running="true">
+          <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+          <header class="cw-terminal-tabs-bar">
+            <nav aria-label="Terminal tabs"><ul role="tablist" aria-label="Terminal tabs" data-terminal-tabs></ul></nav>
+            <button class="cw-icon-button cw-terminal-new" type="button" data-terminal-new disabled aria-label="New terminal" title="New terminal"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+            <details class="cw-menu cw-terminal-menu" data-terminal-menu data-menu-close-on-action>
+              <summary class="cw-icon-button" title="Terminal actions"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg><span class="cw-sr-only">Terminal actions</span></summary>
+              <div class="cw-menu-panel cw-menu-panel--end cw-terminal-menu-panel">
+                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-terminal-rename disabled aria-keyshortcuts="F2">Rename terminal<span class="cw-menu-meta" aria-hidden="true">F2</span></button>
+                <div class="cw-terminal-tab-actions" data-terminal-tab-actions></div>
+                <form class="cw-menu-section cw-terminal-existing" data-terminal-existing-form><label for="existing-terminal">Existing terminal</label><select class="cw-select" id="existing-terminal" data-terminal-existing disabled><option value="">Choose an existing terminal</option></select><button class="cw-button cw-button--outline cw-button--small" type="submit" disabled>Open terminal</button></form>
+                <button class="cw-menu-item" type="button" data-terminal-refresh>Refresh sessions</button>
+              </div>
+            </details>
+          </header>
+          <p class="cw-terminal-limit" id="terminal-limit" data-terminal-limit hidden>Up to 8 terminals can be open at once. Close one to open another.</p>
+          <p class="cw-terminal-session-message" role="status" data-terminal-message>Loading terminal sessions…</p><a class="cw-terminal-reload" href="terminal-tabs.html?list_search=quiet-mesa&amp;list_state=running" data-terminal-reload hidden>Reload page</a>
+          <section class="cw-sandbox-notice" aria-label="Sandbox status" data-sandbox-notice data-kind="none" data-tone="neutral" data-graphic="" hidden>
+            <p class="cw-sandbox-notice-text" role="status" data-sandbox-notice-text></p>
+            <div class="cw-sandbox-notice-actions"><button class="cw-button cw-button--small" type="submit" data-sandbox-action="start" data-sandbox-confirm data-sandbox-notice-action="start" hidden>Start</button><form method="post" action="/fixture-org/_actions/sandboxes/retry-setup"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"><input type="hidden" name="list_search" value="quiet-mesa"><input type="hidden" name="list_state" value="running"><button class="cw-button cw-button--outline cw-button--small" type="submit" data-sandbox-notice-action="retry-setup" hidden>Retry setup</button></form><button class="cw-button cw-danger-button cw-button--small" type="button" data-sandbox-action="delete" data-sandbox-confirm data-sandbox-notice-action="delete" hidden>Delete</button><a class="cw-button cw-button--outline cw-button--small" href="terminal-tabs.html" data-sandbox-notice-action="refresh" hidden>Refresh status</a><button class="cw-icon-button cw-sandbox-notice-dismiss" type="button" data-sandbox-notice-dismiss aria-label="Dismiss" title="Dismiss" hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></div>
+          </section>
+          <div class="cw-terminal-empty" data-terminal-empty-state><p role="status" data-terminal-empty>A terminal opens here when the Sandbox is ready. Leaving this page disconnects the browser; the shell keeps running until you close it or stop the Sandbox.</p><button class="cw-button cw-button--outline cw-button--small" type="button" data-terminal-retry hidden>Retry</button></div>
+          <dialog class="cw-dialog" data-dialog data-terminal-rename-dialog id="rename-terminal" aria-labelledby="rename-terminal-title" aria-describedby="rename-terminal-description">
+            <header class="cw-dialog-header"><h2 id="rename-terminal-title">Rename terminal</h2></header>
+            <form method="dialog" data-terminal-rename-form>
+              <section class="cw-dialog-body" aria-label="Terminal naming"><label class="cw-label" for="terminal-name">Terminal name</label><input class="cw-input" id="terminal-name" data-terminal-name maxlength="64" required autocomplete="off" spellcheck="false"><p class="cw-field-help" id="rename-terminal-description">Saved in this browser tab. Renaming does not change or restart the shell. Do not put secrets in the name.</p></section>
+              <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button><button class="cw-button" type="submit">Save name</button></footer>
+            </form>
+          </dialog>
+          <div class="cw-terminal-panels" data-terminal-panels hidden></div>
+          <template data-terminal-tab-template><li class="cw-terminal-tab-item" role="presentation" data-terminal-tab-item><button class="cw-terminal-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-keyshortcuts="F2 Delete" data-terminal-tab><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-prompt"/></svg><span class="cw-terminal-tab-label" data-terminal-tab-label></span></button><button class="cw-terminal-tab-close" type="button" tabindex="-1" title="Close terminal" data-terminal-close-session><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button><button class="cw-terminal-tab-close" type="button" tabindex="-1" title="Remove tab" data-terminal-remove-tab hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li><section class="cw-terminal-tab-panel" data-terminal-tab-panel role="tabpanel"><h2 class="cw-sr-only">Terminal</h2><p class="cw-terminal-notice" data-terminal-history-gap role="status" hidden>Older terminal output is unavailable. Showing recent history.</p><div class="cw-terminal-panel cw-terminal-panel--fullscreen" data-terminal-root aria-label="Interactive terminal"></div></section><div class="cw-terminal-session-status" data-terminal-session-status><p class="cw-terminal-connection" data-terminal-connection role="status" data-tone="warning"><span data-terminal-connection-label>Connecting…</span></p><button class="cw-link-button" type="button" data-terminal-toggle hidden>Reconnect</button><p class="cw-terminal-copy-status" data-terminal-copy-status role="status"></p></div><div class="cw-terminal-tab-action-group" data-terminal-tab-action-group><button class="cw-menu-item" type="button" data-terminal-copy disabled>Copy selection</button><button class="cw-menu-item" type="button" data-terminal-replay>Replay recent output</button></div></template>
+          <dialog class="cw-dialog" data-dialog data-terminal-close-dialog aria-labelledby="close-terminal-title"><header class="cw-dialog-header"><h2 id="close-terminal-title">Close terminal?</h2></header><p class="cw-dialog-body">This stops this terminal’s shell and its processes. Leaving the page or disconnecting keeps the shell running.</p><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-terminal-cancel-close>Cancel</button><button class="cw-button cw-danger-button" type="button" data-terminal-confirm-close>Close terminal</button></footer></dialog>
+          <footer class="cw-workspace-statusbar">
+            <div class="cw-terminal-statuses" data-terminal-statuses></div>
+            <dl class="cw-workspace-facts"><div><dt>Last event</dt><dd data-sandbox-last-event>just now</dd></div><div><dt>Auto-delete</dt><dd data-sandbox-lifetime>off</dd></div><div class="cw-workspace-fact-id"><dt class="cw-sr-only">Sandbox ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div></dl>
+          </footer>
+        </section>
+        <section class="cw-desktop" aria-label="Sandbox desktop" data-desktop-panel data-desktop-org-slug="fixture-org" data-desktop-org-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-desktop-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-desktop-sandbox-running="true" hidden>
+          <header class="cw-desktop-bar">
+            <p class="cw-desktop-status" role="status" data-desktop-status>Checking the desktop…</p>
+            <div class="cw-desktop-actions"><button class="cw-button cw-button--small" type="button" data-desktop-start hidden>Start desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-reconnect hidden>Reconnect</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-paste hidden>Paste to desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-copy hidden disabled>Copy from desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-release hidden>Release keyboard</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-stop hidden>Stop desktop</button></div>
+          </header>
+          <p class="cw-desktop-note" role="status" data-desktop-note hidden></p>
+          <div class="cw-desktop-screen" aria-label="Desktop" data-desktop-screen hidden></div>
+          <noscript><p class="cw-desktop-status">The desktop viewer needs JavaScript. Open it with <code>cw desktop bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</code>.</p></noscript>
+        </section>
+      </main>
+    </div>
+  </div>
+
+    <div class="cw-dialog-backdrop" role="presentation"><section class="cw-dialog cw-network-access" role="dialog" aria-modal="true" aria-labelledby="sandbox-network-title"><header class="cw-dialog-header"><h2 id="sandbox-network-title">Network access · walk-docs</h2></header><div class="cw-dialog-body"><dl><div><dt>Policy</dt><dd><a href="network-policy.html">walk-docs</a> · rev 2</dd></div><div><dt>Status</dt><dd>Enforced · rev 2</dd></div><div><dt>Refused</dt><dd>20 requests in the last 7 days, the last 1m ago</dd></div></dl></div><footer class="cw-dialog-actions"><a class="cw-button cw-button--outline" href="sandbox-audit-refused.html">Show refusals</a><button class="cw-button cw-button--outline" type="button" data-dialog-close>Done</button></footer></section></div>
+</body>
+</html>

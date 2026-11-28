@@ -405,8 +405,8 @@ test("the header keeps its actions on one line and the selected tab carries the 
   await artifactScreenshot(page, "workspace-1440.png");
 });
 
-// More actions lists Open in VS Code with the Resize and Delete items, under
-// the Sandbox's details; its icon says it opens outside the page, and the
+// More actions lists Open in VS Code, the Audit log, and the Resize and
+// Delete items, under the Sandbox's details; its icon says it opens outside the page, and the
 // link's name is its words alone (owner, 2026-11-13, #4542).
 test("More actions lists Open in VS Code, marked as opening outside the page, with Resize and Delete", { tag: "@mobile" }, async ({ page }) => {
   await transport(page);
@@ -422,8 +422,10 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   const icon = (await open.locator("svg").boundingBox())!;
   expect(icon.x).toBeGreaterThanOrEqual(label.x + label.width);
   expect(Math.abs(icon.y + icon.height / 2 - (label.y + label.height / 2))).toBeLessThanOrEqual(1);
+  // The Sandbox's Audit log is a page of its own (#6189).
+  await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
-  await expect(items).toHaveText(["Open in VS Code", "Resize", "Delete"]);
+  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Resize", "Delete"]);
 });
 
 test("the status bar follows the selected terminal's connection", async ({ page }) => {

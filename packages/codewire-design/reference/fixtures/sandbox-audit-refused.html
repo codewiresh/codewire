@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sandbox audit log, refused only fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/sandbox-audit.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><a href="sandboxes.html" aria-current="page">sandboxes</a><span>/</span><span class="cw-mono">walk-docs</span><span>/</span><strong>audit log</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-org-management-page"><div class="cw-org-management-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+<h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+<ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html" aria-current="page">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="/example-org/members/">Members</a></li><li><a class="cw-nav-link" href="/example-org/billing/">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main cw-audit">
+    <header class="cw-page-header cw-page-header--stacked cw-audit-header"><div class="cw-page-header-row"><h1 class="cw-page-title">Audit log</h1><a class="cw-button cw-button--outline cw-button--small" href="sandbox-network-access.html">Open walk-docs</a></div><p>Everything that happened to walk-docs: who opened it, what it did and what it was refused. Kept for 90 days.</p></header>
+    <form class="cw-audit-filters" method="get" action="#" data-audit-filters>
+      <fieldset class="cw-audit-kinds"><legend>Show</legend><label class="cw-toggle-chip"><input class="cw-checkbox" type="checkbox" name="kind" value="access"><span>Access</span></label><label class="cw-toggle-chip"><input class="cw-checkbox" type="checkbox" name="kind" value="lifecycle"><span>Lifecycle</span></label><label class="cw-toggle-chip"><input class="cw-checkbox" type="checkbox" name="kind" value="policy"><span>Policy</span></label><label class="cw-toggle-chip"><input class="cw-checkbox" type="checkbox" name="kind" value="refused" checked><span>Refused</span></label><label class="cw-toggle-chip"><input class="cw-checkbox" type="checkbox" name="kind" value="credentials"><span>Credentials</span></label></fieldset>
+      <div class="cw-audit-range"><label class="cw-audit-label" for="audit-range">Time</label><select class="cw-select" id="audit-range" name="range"><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="90d">Last 90 days</option></select></div>
+      <noscript><button class="cw-button cw-button--outline cw-button--small" type="submit">Apply</button></noscript>
+    </form>
+    <section class="cw-audit-day" aria-labelledby="audit-day-today"><h2 id="audit-day-today">Today</h2>
+      <ol class="cw-audit-list">
+        <li class="cw-audit-event" data-kind="refused" data-new><time datetime="2026-11-23T14:38">14:38</time><span class="cw-status cw-status--pill" data-tone="warning">Refused</span><div class="cw-audit-copy"><p>Refused <code>pypi.org:443</code> (tcp)</p><p class="cw-audit-meta">name not allowed by walk-docs rev 2 · 3× · 14:38–14:40</p></div><div class="cw-audit-action"><span class="cw-audit-new">New</span><form method="post" action="#"><input type="hidden" name="_csrf" value="design-fixture-only"><button class="cw-button cw-button--outline cw-button--small" type="submit" aria-label="Allow pypi.org:443 in walk-docs">Allow</button></form></div></li>
+        <li class="cw-audit-event" data-kind="refused"><time datetime="2026-11-23T14:06">14:06</time><span class="cw-status cw-status--pill" data-tone="warning">Refused</span><div class="cw-audit-copy"><p>Refused <code>8.8.8.8:53</code> (udp)</p><p class="cw-audit-meta">UDP not carried · 4× · 14:06–14:07</p></div><div></div></li>
+        <li class="cw-audit-event" data-kind="refused"><time datetime="2026-11-23T14:05">14:05</time><span class="cw-status cw-status--pill" data-tone="warning">Refused</span><div class="cw-audit-copy"><p>Refused <code>crates.io:443</code> (tcp)</p><p class="cw-audit-meta">name not allowed by walk-docs rev 1 · 12× · 14:05–14:09</p></div><div class="cw-audit-action">Allowed since rev 2</div></li>
+        <li class="cw-audit-event" data-kind="refused"><time datetime="2026-11-23T14:05">14:05</time><span class="cw-status cw-status--pill" data-tone="warning">Refused</span><div class="cw-audit-copy"><p>Refused (a name cw won't show) (dns)</p><p class="cw-audit-meta">name not allowed by walk-docs rev 1 · 1×</p></div><div></div></li>
+      </ol>
+    </section>
+    <div class="cw-audit-more"><p>Showing refused events from the last 7 days.</p></div>
+  
+  </div></div></div></main>
+</body>
+</html>
