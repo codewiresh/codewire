@@ -483,6 +483,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         created_at: Some(proto_timestamp(&membership.created_at)?).into(),
         updated_at: Some(proto_timestamp(&membership.updated_at)?).into(),
         agent_chat: membership.agent_chat,
+        automations: membership.automations,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -529,6 +530,7 @@ fn proto_organization_with_members(
         deletion_operation_id: organization.deletion_operation_id,
         deletion_failure_code: organization.deletion_failure_code,
         agent_chat: organization.agent_chat,
+        automations: organization.automations,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -670,6 +672,7 @@ mod tests {
             deletion_operation_id: Some("op_test".into()),
             deletion_failure_code: Some("billing_unavailable".into()),
             agent_chat: false,
+            automations: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

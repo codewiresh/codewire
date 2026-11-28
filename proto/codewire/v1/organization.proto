@@ -106,6 +106,8 @@ message Organization {
   optional string deletion_operation_id = 8;
   optional string deletion_failure_code = 9;
   bool agent_chat = 10;
+  // Whether this organization has access to Automations.
+  bool automations = 11;
 }
 
 message OrganizationMembership {

@@ -131,6 +131,11 @@ service AdminService {
   rpc SetOrganizationAgentChat(SetOrganizationAgentChatRequest)
       returns (SetOrganizationAgentChatResponse);
 
+  // SetOrganizationAutomations changes one organization's access to Automations
+  // and writes an audit entry when that value changes.
+  rpc SetOrganizationAutomations(SetOrganizationAutomationsRequest)
+      returns (SetOrganizationAutomationsResponse);
+
   // ListStandardRuntimeOrganizations lists the organizations moved onto the
   // `standard` runtime profile, by slug.
   rpc ListStandardRuntimeOrganizations(ListStandardRuntimeOrganizationsRequest)
@@ -200,6 +205,7 @@ message Organization {
   // New sandboxes reserve a CPU per vCPU instead of sharing.
   bool dedicated_cpu = 7;
   bool agent_chat = 8;
+  bool automations = 9;
 }
 
 message ListOrganizationsRequest {}
@@ -609,6 +615,17 @@ message SetOrganizationAgentChatResponse {
   string organization_id = 1;
   bool agent_chat = 2;
   bool previous_agent_chat = 3;
+}
+
+message SetOrganizationAutomationsRequest {
+  string organization_id = 1;
+  bool automations = 2;
+}
+
+message SetOrganizationAutomationsResponse {
+  string organization_id = 1;
+  bool automations = 2;
+  bool previous_automations = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

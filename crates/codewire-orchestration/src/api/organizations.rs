@@ -141,6 +141,7 @@ pub struct OrgWithMembers {
     pub deletion_operation_id: Option<String>,
     pub deletion_failure_code: Option<String>,
     pub agent_chat: bool,
+    pub automations: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -154,7 +155,8 @@ pub(crate) async fn get_organization_core(
 
     let org_row = sqlx::query(
         r#"SELECT id, name, slug, created_by, created_at, updated_at,
-                  deletion_state, deletion_operation_id, deletion_failure_code, agent_chat
+                  deletion_state, deletion_operation_id, deletion_failure_code,
+                  agent_chat, automations_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(&org_id)
@@ -223,6 +225,9 @@ pub(crate) async fn get_organization_core(
             .try_get("deletion_failure_code")
             .map_err(AppError::from)?,
         agent_chat: org_row.try_get("agent_chat").map_err(AppError::from)?,
+        automations: org_row
+            .try_get("automations_enabled")
+            .map_err(AppError::from)?,
     })
 }
 
@@ -1214,6 +1219,7 @@ pub struct OrgWithRole {
     /// The caller is the only owner, so cannot leave (#4519).
     pub only_owner: bool,
     pub agent_chat: bool,
+    pub automations: bool,
 }
 
 #[derive(Debug)]
@@ -1293,7 +1299,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                              SELECT 1 FROM org_members other
                              WHERE other.org_id = o.id AND other.role = 'owner'
                                AND other.user_id <> m.user_id)) AS only_owner,
-                         o.billing_status, o.trial_ends_at, o.agent_chat,
+                         o.billing_status, o.trial_ends_at, o.agent_chat, o.automations_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1336,6 +1342,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             joined_at: joined_at.map(format_time),
             only_owner: r.try_get("only_owner").map_err(AppError::from)?,
             agent_chat: r.try_get("agent_chat").map_err(AppError::from)?,
+            automations: r.try_get("automations_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1417,6 +1424,7 @@ mod tests {
             joined_at: None,
             only_owner: false,
             agent_chat: false,
+            automations: false,
         }
     }
 

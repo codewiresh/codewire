@@ -86,6 +86,9 @@ const (
 	// AdminServiceSetOrganizationAgentChatProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationAgentChat RPC.
 	AdminServiceSetOrganizationAgentChatProcedure = "/codewire.admin.v1.AdminService/SetOrganizationAgentChat"
+	// AdminServiceSetOrganizationAutomationsProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationAutomations RPC.
+	AdminServiceSetOrganizationAutomationsProcedure = "/codewire.admin.v1.AdminService/SetOrganizationAutomations"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -169,6 +172,9 @@ type AdminServiceClient interface {
 	// managed agent sessions for one organization, and writes an audit entry.
 	// Setting the value it already has changes nothing.
 	SetOrganizationAgentChat(context.Context, *connect.Request[v1.SetOrganizationAgentChatRequest]) (*connect.Response[v1.SetOrganizationAgentChatResponse], error)
+	// SetOrganizationAutomations changes one organization's access to Automations
+	// and writes an audit entry when that value changes.
+	SetOrganizationAutomations(context.Context, *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error)
 	// ListStandardRuntimeOrganizations lists the organizations moved onto the
 	// `standard` runtime profile, by slug.
 	ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error)
@@ -331,6 +337,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAgentChat")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationAutomations: connect.NewClient[v1.SetOrganizationAutomationsRequest, v1.SetOrganizationAutomationsResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationAutomationsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAutomations")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -385,6 +397,7 @@ type adminServiceClient struct {
 	getClusterCapacity                *connect.Client[v1.GetClusterCapacityRequest, v1.GetClusterCapacityResponse]
 	setOrganizationDedicatedCpu       *connect.Client[v1.SetOrganizationDedicatedCpuRequest, v1.SetOrganizationDedicatedCpuResponse]
 	setOrganizationAgentChat          *connect.Client[v1.SetOrganizationAgentChatRequest, v1.SetOrganizationAgentChatResponse]
+	setOrganizationAutomations        *connect.Client[v1.SetOrganizationAutomationsRequest, v1.SetOrganizationAutomationsResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -486,6 +499,11 @@ func (c *adminServiceClient) SetOrganizationAgentChat(ctx context.Context, req *
 	return c.setOrganizationAgentChat.CallUnary(ctx, req)
 }
 
+// SetOrganizationAutomations calls codewire.admin.v1.AdminService.SetOrganizationAutomations.
+func (c *adminServiceClient) SetOrganizationAutomations(ctx context.Context, req *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error) {
+	return c.setOrganizationAutomations.CallUnary(ctx, req)
+}
+
 // ListStandardRuntimeOrganizations calls
 // codewire.admin.v1.AdminService.ListStandardRuntimeOrganizations.
 func (c *adminServiceClient) ListStandardRuntimeOrganizations(ctx context.Context, req *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {
@@ -579,6 +597,9 @@ type AdminServiceHandler interface {
 	// managed agent sessions for one organization, and writes an audit entry.
 	// Setting the value it already has changes nothing.
 	SetOrganizationAgentChat(context.Context, *connect.Request[v1.SetOrganizationAgentChatRequest]) (*connect.Response[v1.SetOrganizationAgentChatResponse], error)
+	// SetOrganizationAutomations changes one organization's access to Automations
+	// and writes an audit entry when that value changes.
+	SetOrganizationAutomations(context.Context, *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error)
 	// ListStandardRuntimeOrganizations lists the organizations moved onto the
 	// `standard` runtime profile, by slug.
 	ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error)
@@ -737,6 +758,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAgentChat")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationAutomationsHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationAutomationsProcedure,
+		svc.SetOrganizationAutomations,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAutomations")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -806,6 +833,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationDedicatedCpuHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationAgentChatProcedure:
 			adminServiceSetOrganizationAgentChatHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationAutomationsProcedure:
+			adminServiceSetOrganizationAutomationsHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -895,6 +924,10 @@ func (UnimplementedAdminServiceHandler) SetOrganizationDedicatedCpu(context.Cont
 
 func (UnimplementedAdminServiceHandler) SetOrganizationAgentChat(context.Context, *connect.Request[v1.SetOrganizationAgentChatRequest]) (*connect.Response[v1.SetOrganizationAgentChatResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationAgentChat is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationAutomations(context.Context, *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationAutomations is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {

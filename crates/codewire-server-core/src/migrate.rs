@@ -127,9 +127,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0070.
+    // (which equals the 41-migration history it replaced), 0002 to 0071.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "bd919cb74c5aa7b2db1a1de2d866c13af51ce33496d326e1970223dccae5fb0a";
+        "013d0904da978adbdca6974ed8372d1c5512540c0c4ca4324d060457ced3034a";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -291,6 +291,8 @@ mod tests {
     const APPLIED_SANDBOX_POD_FRONT_DOOR_HOSTS_CHECKSUM: &str = "86f645b905fea4aa2adc9589d0f773ef9e6a2a124486d556563401e6240bb1b744efefc3bac397b5df44028befa62cde";
     // SHA-384 of 0070_first_bind_bound_secrets.sql (#4003).
     const APPLIED_FIRST_BIND_BOUND_SECRETS_CHECKSUM: &str = "9ef6aa847a02c3c3cb1a11433348aa38d5a81362df7918af72912fdf763a8f45c0152032dbcac88df17c22a69224f9ed";
+    // SHA-384 of 0071_organization_automations.sql (#6750).
+    const APPLIED_ORGANIZATION_AUTOMATIONS_CHECKSUM: &str = "18391863e78c444368a772b9c34e7a29129a4cca9163fc70751ac8a9bfecaf8fec1db0933031202e1d87083e3b21fc1f";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1442,6 +1444,7 @@ mod tests {
             (68, APPLIED_HOST_ENVIRONMENT_SSH_HOST_KEYS_CHECKSUM),
             (69, APPLIED_SANDBOX_POD_FRONT_DOOR_HOSTS_CHECKSUM),
             (70, APPLIED_FIRST_BIND_BOUND_SECRETS_CHECKSUM),
+            (71, APPLIED_ORGANIZATION_AUTOMATIONS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1472,12 +1475,12 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 70
+                first.len() == 71
                     && first.iter().map(|migration| migration.0).eq([
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                         22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70
+                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
                     ])
                     && first.iter().all(|migration| migration.2)
             );

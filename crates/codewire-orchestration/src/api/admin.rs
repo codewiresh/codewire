@@ -24,6 +24,8 @@ use super::environments::{
 
 #[cfg(test)]
 mod agent_chat_database_tests;
+#[cfg(test)]
+mod automations_database_tests;
 pub mod capacity;
 pub mod credit;
 #[cfg(test)]
@@ -157,12 +159,14 @@ pub struct AdminOrg {
     pub billing_status: String,
     pub dedicated_cpu: bool,
     pub agent_chat: bool,
+    pub automations: bool,
 }
 
 /// Shared global organization query used by AdminService.
 pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult<Vec<AdminOrg>> {
     let rows = sqlx::query(
-        r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu, agent_chat
+        r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
+                  agent_chat, automations_enabled
            FROM organizations
            ORDER BY name ASC"#,
     )
@@ -185,6 +189,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             billing_status: r.try_get("billing_status").map_err(AppError::from)?,
             dedicated_cpu: r.try_get("dedicated_cpu").map_err(AppError::from)?,
             agent_chat: r.try_get("agent_chat").map_err(AppError::from)?,
+            automations: r.try_get("automations_enabled").map_err(AppError::from)?,
         });
     }
 
@@ -932,6 +937,59 @@ pub(crate) async fn set_organization_agent_chat_core(
     Ok(previous)
 }
 
+/// Updates the organization switch and its audit entry in one transaction.
+pub(crate) async fn set_organization_automations_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    automations: bool,
+) -> AppResult<bool> {
+    let failure = |action: &'static str| {
+        move |error| {
+            tracing::error!(error = %error, action, "admin: organization automations");
+            AppError::InternalMsg("failed to update the organization's Automations setting".into())
+        }
+    };
+    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
+    let previous: Option<bool> = sqlx::query_scalar(
+        "SELECT automations_enabled FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("read the organization"))?;
+    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous == automations {
+        return Ok(previous);
+    }
+    sqlx::query(
+        "UPDATE organizations SET automations_enabled = $2, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(organization_id)
+    .bind(automations)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("update the organization"))?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.automations_set', $1, $2, 'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({
+        "organization_id": organization_id,
+        "previous": previous,
+        "automations": automations,
+    }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("record the audit entry"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit the update"))?;
+    Ok(previous)
+}
+
 /// Shared quota read used by AdminService.
 pub(crate) async fn get_organization_environment_quota_core(
     pool: &sqlx::PgPool,
@@ -1224,6 +1282,7 @@ pub struct AdminOrganizationOverview {
     pub created_at: Option<chrono::NaiveDateTime>,
     pub dedicated_cpu: bool,
     pub agent_chat: bool,
+    pub automations: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1249,10 +1308,11 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
+        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
-                  dedicated_cpu, agent_chat
+                  dedicated_cpu, agent_chat, automations_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1269,6 +1329,7 @@ pub(crate) async fn get_organization_overview_core(
         billing_exempt,
         dedicated_cpu,
         agent_chat,
+        automations,
     )) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1364,6 +1425,7 @@ pub(crate) async fn get_organization_overview_core(
         created_at,
         dedicated_cpu,
         agent_chat,
+        automations,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

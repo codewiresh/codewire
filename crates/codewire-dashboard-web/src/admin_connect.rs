@@ -12,12 +12,12 @@ use codewire_admin_proto::codewire::admin::v1::{
     ListStandardRuntimeOrganizationsRequest, ListSubscriptionMigrationsRequest,
     ListSystemdOrganizationsRequest, PlanSpec, PreviewSubscriptionMigrationRequest,
     RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
-    SetOrganizationAgentChatRequest, SetOrganizationConfidentialEnvironmentsRequest,
-    SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
-    SetOrganizationRateCardRequest, SetOrganizationStandardRuntimeRequest,
-    SetOrganizationSystemdEnvironmentsRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
-    SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
-    UpdateSettingRequest,
+    SetOrganizationAgentChatRequest, SetOrganizationAutomationsRequest,
+    SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
+    SetOrganizationEnvironmentQuotaRequest, SetOrganizationRateCardRequest,
+    SetOrganizationStandardRuntimeRequest, SetOrganizationSystemdEnvironmentsRequest,
+    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
+    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -312,6 +312,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) dedicated_cpu: bool,
     /// Organization opted in to Agent chat tabs in the Sandbox view.
     pub(crate) agent_chat: bool,
+    pub(crate) automations: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -971,6 +972,7 @@ pub(crate) async fn organization(
     Ok(AdminOrganizationView {
         dedicated_cpu: organization.dedicated_cpu,
         agent_chat: organization.agent_chat,
+        automations: organization.automations,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1121,6 +1123,22 @@ pub(crate) async fn set_organization_agent_chat(
         .set_organization_agent_chat(SetOrganizationAgentChatRequest {
             organization_id: organization_id.to_owned(),
             agent_chat,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_automations(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    automations: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_automations(SetOrganizationAutomationsRequest {
+            organization_id: organization_id.to_owned(),
+            automations,
             ..Default::default()
         })
         .await?;

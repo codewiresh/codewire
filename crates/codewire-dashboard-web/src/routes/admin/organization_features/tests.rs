@@ -24,7 +24,27 @@ fn submission(
         dedicated_cpu: checked(dedicated_cpu.1),
         agent_chat_was: agent_chat.0,
         agent_chat: checked(agent_chat.1),
+        automations_was: None,
+        automations: None,
     }
+}
+
+#[test]
+fn automations_has_its_own_switch() {
+    let mut form = submission(
+        (None, false),
+        (None, false),
+        (None, false),
+        (None, false),
+        (Some(true), true),
+    );
+    form.automations_was = Some(false);
+    form.automations = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::Automations, true)]);
+
+    form.automations_was = Some(true);
+    form.automations = None;
+    assert_eq!(changes(&form), [(Feature::Automations, false)]);
 }
 
 #[test]

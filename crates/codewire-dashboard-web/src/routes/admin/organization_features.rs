@@ -1,6 +1,7 @@
 //! An organization's feature switches on its admin page, one list of
 //! checkboxes saved together (#5602): confidential environments, systemd
-//! workspaces, the standard runtime and dedicated CPU. Each switch the page
+//! workspaces, the standard runtime, dedicated CPU, Agent chat and
+//! Automations. Each switch the page
 //! could read carries the value it showed; only the switches whose box now
 //! differs are changed, each through its own audited call, in this order.
 
@@ -37,6 +38,8 @@ pub(in crate::routes) struct FeaturesSubmission {
     dedicated_cpu: Option<String>,
     agent_chat_was: Option<bool>,
     agent_chat: Option<String>,
+    automations_was: Option<bool>,
+    automations: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub(super) enum Feature {
     Standard,
     DedicatedCpu,
     AgentChat,
+    Automations,
 }
 
 /// The switches the administrator changed, with their new values: each one
@@ -72,6 +76,11 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             Feature::AgentChat,
             form.agent_chat_was,
             form.agent_chat.is_some(),
+        ),
+        (
+            Feature::Automations,
+            form.automations_was,
+            form.automations.is_some(),
         ),
     ]
     .into_iter()
@@ -133,6 +142,15 @@ pub(in crate::routes) async fn set_organization_features(
             Feature::AgentChat => {
                 admin_connect::set_organization_agent_chat(&state, cookie, organization_id, enabled)
                     .await
+            }
+            Feature::Automations => {
+                admin_connect::set_organization_automations(
+                    &state,
+                    cookie,
+                    organization_id,
+                    enabled,
+                )
+                .await
             }
         };
         match result {
