@@ -77,6 +77,7 @@ pub struct AdmittedCwRuntimeAsset {
     pub provenance: CwRuntimeProvenance,
     pub pack_sha256: String,
     bytes: Vec<u8>,
+    payload: Option<Vec<u8>>,
     payload_offset: usize,
 }
 
@@ -115,19 +116,25 @@ impl AdmittedCwRuntimeAsset {
 
     /// `pack_sha256` is the hash of `bytes`, computed once by the caller.
     fn decode(bytes: Vec<u8>, pack_sha256: String) -> Result<Self, CwRuntimeError> {
-        let (provenance, payload) =
+        let (provenance, decoded) =
             decode_runtime_pack(&bytes).map_err(CwRuntimeError::InvalidCatalog)?;
-        let payload_offset = bytes.len() - payload.len();
+        let (payload, payload_offset) = match decoded {
+            std::borrow::Cow::Borrowed(slice) => (None, bytes.len() - slice.len()),
+            std::borrow::Cow::Owned(owned) => (Some(owned), 0),
+        };
         Ok(Self {
             provenance,
             pack_sha256,
             bytes,
+            payload,
             payload_offset,
         })
     }
 
     fn payload(&self) -> &[u8] {
-        &self.bytes[self.payload_offset..]
+        self.payload
+            .as_deref()
+            .unwrap_or(&self.bytes[self.payload_offset..])
     }
 
     pub(crate) fn pack(&self) -> &[u8] {

@@ -21,6 +21,7 @@ import stat
 import struct
 import sys
 import tarfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/ci/release"))
 import cw_release as release  # noqa: E402
@@ -316,7 +317,8 @@ def build(artifact_path, output):
 
 def pack(image_path, index_sha256, output):
     cw, provenance = admit(read_regular(image_path, MAX_ARCHIVE, private=True), index_sha256)
-    data = b"CWRPACK1" + struct.pack("<QQ", len(provenance), len(cw)) + provenance + cw
+    compressed = zlib.compress(cw, level=6)
+    data = b"CWRPACK1" + struct.pack("<QQ", len(provenance), len(compressed)) + provenance + compressed
     fresh_output(output)
     write(output / "runtime.pack", data, 0o400)
     lock = {"schema_version": 1, "image_index_sha256": index_sha256,

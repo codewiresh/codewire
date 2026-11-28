@@ -1,5 +1,9 @@
 //! Public identity and bounded membership of an immutable cw runtime catalog.
 //! Runtime selection is independent of the boot and workspace generations.
+use std::borrow::Cow;
+use std::io::Read as _;
+
+use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -32,7 +36,11 @@ pub const CW_RUNTIME_ELF_MACHINE: u16 = 183;
 
 /// A fixed two-object transport, with no archive paths, links or extension
 /// records. The externally admitted pack digest and image index select it.
-pub fn decode_runtime_pack(bytes: &[u8]) -> Result<(CwRuntimeProvenance, &[u8]), &'static str> {
+/// The payload is either the raw static ELF or a single zlib stream that
+/// decompresses to the exact size and SHA-256 bound by `provenance`.
+pub fn decode_runtime_pack(
+    bytes: &[u8],
+) -> Result<(CwRuntimeProvenance, Cow<'_, [u8]>), &'static str> {
     if !(CW_RUNTIME_PACK_HEADER_BYTES..=CW_RUNTIME_MAX_PACK).contains(&bytes.len())
         || bytes.get(..8) != Some(CW_RUNTIME_PACK_MAGIC.as_slice())
     {
@@ -43,7 +51,7 @@ pub fn decode_runtime_pack(bytes: &[u8]) -> Result<(CwRuntimeProvenance, &[u8]),
     let payload_len = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
         .map_err(|_| "cw runtime payload length overflow")?;
     if !(1..=CW_RUNTIME_MAX_PROVENANCE).contains(&provenance_len)
-        || !(64..=CW_RUNTIME_MAX_BYTES).contains(&payload_len)
+        || !(8..=CW_RUNTIME_MAX_BYTES).contains(&payload_len)
     {
         return Err("cw runtime pack exceeds its object bounds");
     }
@@ -52,8 +60,24 @@ pub fn decode_runtime_pack(bytes: &[u8]) -> Result<(CwRuntimeProvenance, &[u8]),
         return Err("cw runtime pack has truncated or trailing bytes");
     }
     let provenance = CwRuntimeProvenance::decode(&bytes[CW_RUNTIME_PACK_HEADER_BYTES..start])?;
-    let payload = &bytes[start..];
-    provenance.validate_payload(payload)?;
+    let raw_payload = &bytes[start..];
+    let payload = if raw_payload.starts_with(b"\x7fELF") {
+        Cow::Borrowed(raw_payload)
+    } else {
+        let expected =
+            usize::try_from(provenance.payload.size).map_err(|_| "cw runtime payload overflow")?;
+        let mut decoder = ZlibDecoder::new(raw_payload);
+        let mut decompressed = Vec::with_capacity(expected.min(64 * 1024));
+        (&mut decoder)
+            .take(provenance.payload.size.saturating_add(1))
+            .read_to_end(&mut decompressed)
+            .map_err(|_| "invalid compressed cw runtime payload")?;
+        if decoder.total_in() != raw_payload.len() as u64 {
+            return Err("cw runtime pack has trailing compressed bytes");
+        }
+        Cow::Owned(decompressed)
+    };
+    provenance.validate_payload(&payload)?;
     Ok((provenance, payload))
 }
 
@@ -362,6 +386,28 @@ mod tests {
         changed = pack;
         *changed.last_mut().unwrap() ^= 1;
         assert!(decode_runtime_pack(&changed).is_err());
+
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &cw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut zpack = CW_RUNTIME_PACK_MAGIC.to_vec();
+        zpack.extend_from_slice(&(provenance.len() as u64).to_le_bytes());
+        zpack.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        zpack.extend_from_slice(&provenance);
+        zpack.extend_from_slice(&compressed);
+        let (zidentity, zdecoded) = decode_runtime_pack(&zpack).unwrap();
+        assert_eq!(zdecoded.as_ref(), cw.as_slice());
+        assert_eq!(zidentity, identity);
+
+        let mut trailing = compressed.clone();
+        trailing.push(0);
+        let mut bad_zpack = CW_RUNTIME_PACK_MAGIC.to_vec();
+        bad_zpack.extend_from_slice(&(provenance.len() as u64).to_le_bytes());
+        bad_zpack.extend_from_slice(&(trailing.len() as u64).to_le_bytes());
+        bad_zpack.extend_from_slice(&provenance);
+        bad_zpack.extend_from_slice(&trailing);
+        assert!(decode_runtime_pack(&bad_zpack).is_err());
     }
     #[test]
     fn catalog_admits_retained_history_independently_of_the_active_default() {

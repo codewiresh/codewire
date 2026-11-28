@@ -31,6 +31,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zlib
 
 PACKAGE = Path(__file__).resolve().parents[2] / "crates/codewire-local-vmm/macos-vz-runner"
 ENTITLEMENTS = PACKAGE / "developer-entitlements.plist"
@@ -345,18 +346,29 @@ def check_cw_runtime(directory: Path) -> dict:
     provenance_size = int.from_bytes(pack[8:16], "little")
     payload_size = int.from_bytes(pack[16:24], "little")
     if (pack[:8] != CW_RUNTIME_PACK_MAGIC or not 1 <= provenance_size <= CW_RUNTIME_MAX_PROVENANCE
-            or not 64 <= payload_size <= CW_RUNTIME_MAX_BYTES
+            or not 8 <= payload_size <= CW_RUNTIME_MAX_BYTES
             or 24 + provenance_size + payload_size != len(pack)):
         refuse("%s has invalid framing" % CW_RUNTIME_PACK)
-    payload = pack[24 + provenance_size:]
+    raw_payload = pack[24 + provenance_size:]
     try:
         provenance = json.loads(pack[24:24 + provenance_size])
         identity = provenance["payload"]
-        valid = (provenance["image_index_sha256"] == lock["image_index_sha256"]
+        expected_size = identity["size"]
+        if raw_payload.startswith(b"\x7fELF"):
+            payload = raw_payload
+        else:
+            if type(expected_size) is not int or not 64 <= expected_size <= CW_RUNTIME_MAX_BYTES:
+                raise ValueError("invalid payload size")
+            decompressor = zlib.decompressobj()
+            payload = decompressor.decompress(raw_payload, expected_size + 1)
+            if not decompressor.eof or decompressor.unconsumed_tail or decompressor.unused_data:
+                raise ValueError("invalid compressed payload")
+        valid = (64 <= len(payload) <= CW_RUNTIME_MAX_BYTES
+                 and provenance["image_index_sha256"] == lock["image_index_sha256"]
                  and identity["target"] == CW_RUNTIME_TARGET
                  and identity["sha256"] == hashlib.sha256(payload).hexdigest()
                  and identity["size"] == len(payload))
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, zlib.error):
         valid = False
     if not valid:
         refuse("its provenance does not bind this image and a %s payload" % CW_RUNTIME_TARGET)

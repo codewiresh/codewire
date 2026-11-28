@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -561,12 +562,28 @@ def runtime_transports(executable, identity, work, tool=RUNTIME_IMAGE_TOOL):
     return image_dir, pack_dir, receipt, lock
 
 
+def _decode_pack_payload(provenance, raw_payload):
+    if raw_payload.startswith(b"\x7fELF"):
+        return raw_payload
+    expected = provenance.get("payload", {}).get("size") if isinstance(provenance, dict) else None
+    require(type(expected) is int and 64 <= expected <= CW_RUNTIME_MAX_BYTES, "runtime pack payload size is invalid")
+    try:
+        decompressor = zlib.decompressobj()
+        payload = decompressor.decompress(raw_payload, expected + 1)
+    except zlib.error as error:
+        raise ReleaseError(f"runtime pack payload decompression failed: {error}") from None
+    require(decompressor.eof and not decompressor.unconsumed_tail and not decompressor.unused_data,
+            "runtime pack compressed payload is truncated or has trailing bytes")
+    return payload
+
+
 def decode_pack(data):
     require(len(data) >= 24 and data[:8] == b"CWRPACK1", "runtime pack framing is invalid")
     provenance_len, payload_len = struct.unpack_from("<QQ", data, 8)
-    require(24 + provenance_len + payload_len == len(data), "runtime pack has truncated or trailing bytes")
+    require(1 <= provenance_len <= CW_RUNTIME_MAX_PROVENANCE and 8 <= payload_len <= CW_RUNTIME_MAX_BYTES
+            and 24 + provenance_len + payload_len == len(data), "runtime pack has truncated or trailing bytes")
     provenance = parse_json(data[24:24 + provenance_len], 16 * 1024)
-    return provenance, data[24 + provenance_len:]
+    return provenance, _decode_pack_payload(provenance, data[24 + provenance_len:])
 
 
 def check_transports(executable_bytes, identity, oci_archive, image_receipt, pack_bytes, lock_bytes,
@@ -773,10 +790,11 @@ def check_cw_runtime_pack(lock_bytes, pack_bytes, target, revision, version=None
             "cw runtime pack does not match its lock")
     require(len(pack_bytes) >= 24 and pack_bytes[:8] == CW_RUNTIME_PACK_MAGIC, "cw runtime pack has invalid framing")
     provenance_size, payload_size = struct.unpack_from("<QQ", pack_bytes, 8)
-    require(1 <= provenance_size <= CW_RUNTIME_MAX_PROVENANCE and 64 <= payload_size <= CW_RUNTIME_MAX_BYTES
+    require(1 <= provenance_size <= CW_RUNTIME_MAX_PROVENANCE and 8 <= payload_size <= CW_RUNTIME_MAX_BYTES
             and 24 + provenance_size + payload_size == len(pack_bytes), "cw runtime pack has invalid framing")
-    payload = pack_bytes[24 + provenance_size:]
     provenance = parse_json(pack_bytes[24:24 + provenance_size])
+    payload = _decode_pack_payload(provenance, pack_bytes[24 + provenance_size:])
+    require(64 <= len(payload) <= CW_RUNTIME_MAX_BYTES, "cw runtime pack has invalid framing")
     identity = provenance.get("payload") if isinstance(provenance, dict) else None
     require(isinstance(identity, dict) and provenance.get("image_index_sha256") == lock["image_index_sha256"]
             and identity.get("target") == target and identity.get("source_revision") == revision

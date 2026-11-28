@@ -671,6 +671,8 @@ class CwRuntimeBuilderTest(unittest.TestCase):
         producer = (ROOT / "scripts/dev/build-native-managed-agent.py").read_text()
         self.assertNotIn("os.environ.copy()", producer)
         self.assertIn('"PATH": path,', producer)
+        self.assertIn('"--profile", "runtime"', producer)
+        self.assertNotIn('"--profile", "ci"', producer)
 
     def test_bad_invocations_are_refused_before_docker(self):
         base = fx.scratch("runtime-cw.")

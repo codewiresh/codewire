@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 spec = importlib.util.spec_from_file_location("cw_image", Path(__file__).with_name("cw-runtime-image.py"))
 image = importlib.util.module_from_spec(spec)
@@ -161,8 +162,8 @@ class Admission(unittest.TestCase):
             self.assertEqual(lock["pack"]["sha256"], image.sha(data))
             self.assertEqual(data[:8], b"CWRPACK1")
             provenance_len, payload_len = struct.unpack_from("<QQ", data, 8)
-            self.assertEqual(payload_len, len(self.cw))
-            self.assertEqual(data[24 + provenance_len:], self.cw)
+            self.assertEqual(payload_len, len(data) - 24 - provenance_len)
+            self.assertEqual(zlib.decompress(data[24 + provenance_len:]), self.cw)
             self.assertEqual(image.decode(data[24:24 + provenance_len])["payload"], self.metadata)
             self.assertNotIn(str(task), json.dumps(lock))
 

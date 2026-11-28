@@ -463,7 +463,7 @@ impl RuntimeCache {
         {
             return Err(RuntimeRefusal::Capacity);
         }
-        self.publish_member(provenance, binary)
+        self.publish_member(provenance, &binary)
             .map_err(|_| RuntimeRefusal::Collision)?;
         if state.catalog.runtime(&provenance.payload.sha256).is_none() {
             state.catalog.runtimes.push(provenance.as_ref().clone());

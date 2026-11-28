@@ -203,14 +203,16 @@ def check_cw_runtime(directory: Path, target: str, revision: str) -> tuple:
     provenance_size = int.from_bytes(pack_bytes[8:16], "little")
     payload_size = int.from_bytes(pack_bytes[16:24], "little")
     if (pack_bytes[:8] != macos.CW_RUNTIME_PACK_MAGIC or not 1 <= provenance_size <= macos.CW_RUNTIME_MAX_PROVENANCE
-            or not 64 <= payload_size <= macos.CW_RUNTIME_MAX_BYTES
+            or not 8 <= payload_size <= macos.CW_RUNTIME_MAX_BYTES
             or 24 + provenance_size + payload_size != len(pack_bytes)):
         refuse("%s has invalid framing" % macos.CW_RUNTIME_PACK)
-    payload = pack_bytes[24 + provenance_size:]
+    raw_payload = pack_bytes[24 + provenance_size:]
     try:
         provenance = release.parse_json(pack_bytes[24:24 + provenance_size])
+        payload = release._decode_pack_payload(provenance, raw_payload)
         identity = provenance["payload"]
-        bound = (provenance["image_index_sha256"] == lock["image_index_sha256"]
+        bound = (64 <= len(payload) <= macos.CW_RUNTIME_MAX_BYTES
+                 and provenance["image_index_sha256"] == lock["image_index_sha256"]
                  and identity["target"] == target and identity["source_revision"] == revision
                  and identity["sha256"] == release.sha256(payload) and identity["size"] == len(payload))
     except (release.ReleaseError, KeyError, TypeError):

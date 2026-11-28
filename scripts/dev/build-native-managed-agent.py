@@ -152,14 +152,14 @@ def main():
         # The build record embeds exactly these explicit inputs.
         **release.build_environment(version, revision, before),
     }
-    command = [str(tools / "cargo"), *subcommand, "--offline", "--locked", "--profile", "ci",
+    command = [str(tools / "cargo"), *subcommand, "--offline", "--locked", "--profile", "runtime",
                "--target", args.target, "-p", "codewire-cli-bin", "--bin", "cw"]
     log = args.output / "build.log"
     with log.open("wb") as output:
         exit_code = bounded_build(command, environment, output, BUILD_HANG_GUARD_SECONDS)
     if exit_code:
         raise RuntimeError(f"static cw build exit{exit_code}; inspect {log}")
-    binary = target_dir / args.target / "ci/cw"
+    binary = target_dir / args.target / "runtime/cw"
     data, identity, inputs = release.admit_build(
         ROOT, binary, binary.with_name("cw.d"), args.target, version, revision, before, rustc,
         (target_dir, public_cargo / "registry", public_cargo / "git"), targets=TARGETS)
