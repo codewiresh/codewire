@@ -186,7 +186,7 @@ k="${ANTHROPIC_AUTH_TOKEN-}"
 echo "key_is_placeholder=$(printf %s "$k" | grep -c "^cwp1_")"
 echo "key_is_canary=$(printf %s "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}${OPENAI_API_KEY-}" | grep -c CWCANARY)"
 echo "base_url_set=$([ -n "${ANTHROPIC_BASE_URL-}" ] && echo 1 || echo 0)"
-s=$(curl -s -o /dev/null --max-time 15 -w "%{http_code}" https://$h/v1/models 2>/dev/null)
+s=$(env -u SSL_CERT_DIR curl -s -o /dev/null --max-time 15 -w "%{http_code}" https://$h/v1/models 2>/dev/null)
 echo "system_store_http=$s"
 probe() { b=$(mktemp); hd=$(mktemp); c=$(curl -s -o $b -D $hd --max-time 30 -w "%{http_code}" --cacert $d/ca.pem -H "$1" -H "$v" https://$h/v1/models 2>/dev/null)
   t=$(jq -r ".error.type // \"none\"" $b 2>/dev/null || echo unparsed)
