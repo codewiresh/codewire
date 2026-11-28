@@ -183,7 +183,13 @@ for path in sys.argv[1:]:
 print(count)
 PY
 )" || fail 'an APT helper RUN does not keep the apt snapshot cache out of its layer'
-[[ "$apt_runs" == 8 ]] || fail "expected eight APT helper RUN steps (base 1, workspace 5, workspace-systemd 1, cw-runtime 1), found $apt_runs"
+[[ "$apt_runs" == 8 ]] || fail "expected eight APT helper RUN steps (base 1, workspace 6, cw-runtime 1), found $apt_runs"
+grep -qF '      systemd systemd-sysv dbus dbus-user-session libpam-systemd && \' "$workspace_dockerfile" ||
+  fail 'workspace image does not install systemd packages directly'
+grep -qxF 'COPY --chown=0:0 --chmod=0644 images/workspace/systemd/codewire-daemon.service /etc/systemd/system/codewire-daemon.service' \
+  "$workspace_dockerfile" || fail 'workspace image does not install codewire-daemon.service'
+grep -qxF 'USER codewire' "$workspace_dockerfile" ||
+  fail 'workspace image must still finish as USER codewire for non-systemd runtimes'
 # The cache host is CI configuration; no image input may name it.
 if git -C "$ROOT" grep -nIE 'apt-snapshot-cache|forgejo-runner-control|svc\.cluster\.local' -- \
     images scripts/ci/images "${tracked_dockerfiles[@]}" docker-bake.hcl; then

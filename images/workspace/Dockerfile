@@ -472,6 +472,33 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
 COPY --from=workspace-tailscale --chown=0:0 --chmod=0755 /out/ /usr/local/bin/
 RUN tailscale version && tailscaled --version
 
+# systemd inside the workspace image (docs/dev/SYSTEMD-WORKSPACE.md, #5638).
+# On `standard` workspaces guest init boots `/sbin/init` as container PID 1
+# and masks `codewire-daemon.service`; on `commodity`, confidential, Kind, and
+# local VMs the container keeps `USER codewire` and its normal entrypoint so
+# the systemd layer stays inert.
+RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
+    apt-get-with-retry update && apt-get-with-retry install -y --no-install-recommends \
+      systemd systemd-sysv dbus dbus-user-session libpam-systemd && \
+    rm -rf /var/lib/apt/lists/*
+RUN systemctl mask \
+      console-getty.service getty.target systemd-firstboot.service systemd-initctl.socket \
+      apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer \
+      e2scrub_all.timer fstrim.timer motd-news.timer \
+      systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service && \
+    : > /etc/machine-id && \
+    systemctl set-default multi-user.target && \
+    ldconfig && touch /etc/.updated /var/.updated && \
+    install -d -m 0755 /var/lib/systemd/linger /etc/systemd/system.conf.d /etc/systemd/user.conf.d && \
+    : > /var/lib/systemd/linger/codewire
+COPY --chown=0:0 --chmod=0644 images/workspace/systemd/stop-timeout.conf /etc/systemd/system.conf.d/10-codewire-stop-timeout.conf
+COPY --chown=0:0 --chmod=0644 images/workspace/systemd/stop-timeout.conf /etc/systemd/user.conf.d/10-codewire-stop-timeout.conf
+COPY --chown=0:0 --chmod=0755 images/workspace/systemd/codewire-daemon-run /usr/local/libexec/codewire/codewire-daemon-run
+COPY --chown=0:0 --chmod=0644 images/workspace/systemd/codewire-daemon.service /etc/systemd/system/codewire-daemon.service
+RUN systemctl enable codewire-daemon.service && \
+    systemd-analyze verify /etc/systemd/system/codewire-daemon.service
+ENV container=oci
+
 # Keep the source-built CLI after the moving developer tools. The final image proves
 # and exposes the exact binary built from this source tree.
 COPY --from=stock-ssh-fixture /out/ /opt/codewire/fixtures/openssh/
