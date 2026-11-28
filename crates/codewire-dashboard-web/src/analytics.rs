@@ -1,8 +1,14 @@
 //! The analytics tag (infra#2677): Umami's tracker, served from the
-//! dashboard's own assets, counting page views without cookies on every page,
-//! signed in or not. A deployment turns it on with `CODEWIRE_ANALYTICS_ORIGIN`
-//! and `CODEWIRE_ANALYTICS_WEBSITE_ID`; with neither, no page carries it, so a
-//! self-hosted deployment reports to no one.
+//! dashboard's own assets, counting page views and CTA clicks without
+//! analytics cookies on every page, signed in or not. A deployment turns it on
+//! with `CODEWIRE_ANALYTICS_ORIGIN` and `CODEWIRE_ANALYTICS_WEBSITE_ID`; with
+//! neither, no page carries it, so a self-hosted deployment reports to no one.
+//!
+//! Signed-out public pages stay 100% cookie-free and anonymous. On uncached
+//! signed-in pages, `authenticated_identity` records the account's immutable
+//! user identifier for the request and the hook calls `umami.identify(user_id)`
+//! (with no data object, and never an email or name) so signed-in product
+//! analytics are associated with the account.
 //!
 //! A public page sends its path and title; every other page sends only its
 //! route pattern, such as `/:slug/:environment_id/`, and a fixed title, so no
@@ -11,6 +17,8 @@
 //! carries (an invitation, a reset or verification token, a device code) is
 //! in the query or the fragment, so no path holds one either;
 //! `routes::analytics_tests` keeps every path parameter to names and IDs.
+
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context as _, bail};
 use askama::Template as _;
@@ -41,6 +49,27 @@ struct AnalyticsTag<'a> {
     /// The route pattern a page outside the public site sends in place of
     /// its address and title.
     route: Option<String>,
+    /// The authenticated account's immutable identifier on uncached signed-in
+    /// pages, passed to `umami.identify` by `analytics.js`.
+    user_id: Option<String>,
+}
+
+tokio::task_local! {
+    static AUTHENTICATED_USER: Mutex<Option<String>>;
+}
+
+/// Records the authenticated account's immutable identifier for the active
+/// request so `tag_pages` can pass it to `umami.identify` on uncached
+/// signed-in pages.
+pub(crate) fn record_authenticated_user(user_id: &str) {
+    if user_id.is_empty() {
+        return;
+    }
+    // Outside `tag_pages` (for example unit tests or unconfigured deployments),
+    // no task-local slot is bound and discarding the AccessError is expected.
+    let _ = AUTHENTICATED_USER.try_with(|slot| {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(user_id.to_owned());
+    });
 }
 
 /// The public site's pages, whose path and title say nothing about an
@@ -91,13 +120,27 @@ pub(crate) async fn tag_pages(
             .get::<MatchedPath>()
             .map(MatchedPath::as_str),
     );
-    let response = next.run(request).await;
+    let track = state.analytics.is_some() && !fragment;
+    let (response, user_id) = if track && route.is_some() {
+        AUTHENTICATED_USER
+            .scope(Mutex::new(None), async {
+                let response = next.run(request).await;
+                let user_id = AUTHENTICATED_USER
+                    .with(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+                (response, user_id)
+            })
+            .await
+    } else {
+        (next.run(request).await, None)
+    };
     let Some(analytics) = state.analytics.as_ref().filter(|_| !fragment) else {
         return response;
     };
     if !taggable(&response) || response.body().size_hint().exact().is_none() {
         return response;
     }
+    // Never embed a user identifier in a publicly cacheable response.
+    let user_id = user_id.filter(|_| !is_publicly_cacheable(&response));
     let (mut parts, body) = response.into_parts();
     // Every HTML page is rendered whole in memory before it is sent, so
     // reading it back holds nothing new.
@@ -106,7 +149,7 @@ pub(crate) async fn tag_pages(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         );
     };
-    match tag_page(&body, analytics, route) {
+    match tag_page(&body, analytics, route, user_id) {
         Some(page) => {
             parts.headers.remove(header::CONTENT_LENGTH);
             let status = parts.status;
@@ -118,6 +161,18 @@ pub(crate) async fn tag_pages(
         }
         None => Response::from_parts(parts, Body::from(body)),
     }
+}
+
+fn is_publicly_cacheable(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("public"))
+        })
 }
 
 /// Whether `response` is HTML under a policy that already allows the page's
@@ -141,7 +196,12 @@ fn taggable(response: &Response) -> bool {
 /// beside the header, so it gains the connection too; one whose meta policy
 /// doesn't hold exactly one `connect-src 'self'`, such as a docs redirect, is
 /// served as built.
-fn tag_page(body: &[u8], analytics: &Analytics, route: Option<String>) -> Option<String> {
+fn tag_page(
+    body: &[u8],
+    analytics: &Analytics,
+    route: Option<String>,
+    user_id: Option<String>,
+) -> Option<String> {
     let page = std::str::from_utf8(body).ok()?;
     let (head, rest) = page.split_once("</head>")?;
     let head = if head.contains(r#"http-equiv="Content-Security-Policy""#) {
@@ -155,7 +215,14 @@ fn tag_page(body: &[u8], analytics: &Analytics, route: Option<String>) -> Option
     } else {
         head.to_owned()
     };
-    let tag = AnalyticsTag { analytics, route }.render().ok()?;
+    let tag = AnalyticsTag {
+        analytics,
+        route,
+        user_id,
+    }
+    .render()
+    .ok()?;
+    let tag = crate::assets::versioned(&tag).unwrap_or(tag);
     Some(format!("{head}{tag}\n</head>{rest}"))
 }
 

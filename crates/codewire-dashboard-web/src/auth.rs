@@ -99,7 +99,9 @@ pub(crate) async fn authenticated_identity(
         .json::<Option<IdentityEnvelope>>()
         .await
         .map_err(|_| WebError::IdentityUnavailable)?;
-    identity_from_envelope(envelope)
+    let user = identity_from_envelope(envelope)?;
+    crate::analytics::record_authenticated_user(&user.id);
+    Ok(user)
 }
 
 fn identity_from_envelope(envelope: Option<IdentityEnvelope>) -> Result<IdentityUser, WebError> {

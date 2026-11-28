@@ -144,11 +144,19 @@ async fn the_tag_sends_only_from_the_public_host_with_no_query_and_its_own_hook(
     ] {
         assert!(body.contains(&attribute), "{attribute}");
     }
-    // Error reports, web vitals and a client-chosen salt stay off: each is
-    // on only when its attribute is present.
-    for attribute in ["data-errors", "data-performance", "data-salt", "data-tag"] {
+    // Error reports, web vitals, Do Not Track opt-out and a client-chosen salt
+    // stay off: each is on only when its attribute is present.
+    for attribute in [
+        "data-do-not-track",
+        "data-errors",
+        "data-performance",
+        "data-salt",
+        "data-tag",
+    ] {
         assert!(!PARTIAL.contains(attribute), "{attribute}");
     }
+    assert!(!body.contains("data-analytics-user-id"));
+    assert!(!body.contains("data-analytics-consent"));
     // The hook loads first: both are deferred, so they run in order.
     assert!(body.find(HOOK).unwrap() < body.find(TRACKER).unwrap());
     server.abort();
@@ -452,4 +460,133 @@ async fn a_streamed_page_is_sent_as_it_is_made() {
     send.send(Ok("</body></html>".into())).await.unwrap();
     drop(send);
     server.abort();
+}
+
+/// Signed-in dashboard pages identify the authenticated account with its
+/// immutable user ID (never email or name), while signed-out pages and shared
+/// public/docs pages stay 100% anonymous and cookie-free.
+#[tokio::test]
+async fn signed_in_pages_carry_the_account_user_id_while_public_pages_stay_anonymous() {
+    use axum::{Json, routing::get};
+
+    const USER_ID: &str = "account-analytics-123";
+    const EMAIL: &str = "analytics-owner@example.test";
+    const NAME: &str = "Synthetic Owner";
+    let valid_cookie = format!("{SESSION_COOKIE_NAME}=valid-analytics-session");
+
+    let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_origin = format!("http://{}", idp_listener.local_addr().unwrap());
+    let expected_cookie = valid_cookie.clone();
+    let idp_app = axum::Router::new().route(
+        "/api/auth/get-session",
+        get(move |headers: axum::http::HeaderMap| {
+            let expected = expected_cookie.clone();
+            async move {
+                let authorized = headers
+                    .get(header::COOKIE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|cookie| cookie == expected);
+                if authorized {
+                    Json(serde_json::json!({
+                        "user": {
+                            "id": USER_ID,
+                            "email": EMAIL,
+                            "name": NAME,
+                            "two_factor_enabled": true,
+                            "email_verified": true,
+                            "onboarding_completed": true,
+                            "created_at": "2026-10-01T00:00:00Z"
+                        }
+                    }))
+                } else {
+                    Json(serde_json::json!(null))
+                }
+            }
+        }),
+    );
+    let idp_server = tokio::spawn(async move { axum::serve(idp_listener, idp_app).await.unwrap() });
+
+    let docs = DocsRoot::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut config = crate::test_support::unreachable_config();
+    config.identity_origin_string = idp_origin;
+    config.docs_root = docs.0.clone();
+    config.analytics = crate::analytics::parse(
+        Some(ORIGIN.into()),
+        Some(WEBSITE.into()),
+        &config.public_origin,
+    )
+    .unwrap();
+    let server =
+        tokio::spawn(async move { axum::serve(listener, crate::app(config)).await.unwrap() });
+
+    let client = client();
+
+    // Signed-in dashboard page (/settings/) carries the immutable user ID and
+    // route pattern, never email or name in the analytics script tag.
+    let signed_in = client
+        .get(format!("{origin}/settings/"))
+        .header(header::COOKIE, &valid_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    let signed_in_body = signed_in.text().await.unwrap();
+    let (head, _) = signed_in_body.split_once("</head>").unwrap();
+    assert!(
+        head.contains(r#"data-analytics-route="/settings/""#),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!(r#"data-analytics-user-id="{USER_ID}""#)),
+        "{head}"
+    );
+    assert!(!head.contains(EMAIL), "{head}");
+    assert!(!head.contains(NAME), "{head}");
+
+    // Signed-out public and docs pages set no cookies and carry no user ID.
+    for path in ["/", "/pricing", "/privacy", "/terms", "/docs"] {
+        let signed_out = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(signed_out.status(), StatusCode::OK, "{path}");
+        assert!(
+            signed_out.headers().get(header::SET_COOKIE).is_none(),
+            "{path} should set no cookie when signed out"
+        );
+        let body = signed_out.text().await.unwrap();
+        assert!(
+            !body.contains("data-analytics-user-id") && !body.contains(USER_ID),
+            "{path} leaked user ID"
+        );
+
+        // Even when requested with a valid session cookie, public and docs
+        // pages never embed a user ID so shared caches stay anonymous.
+        let with_session = client
+            .get(format!("{origin}{path}"))
+            .header(header::COOKIE, &valid_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(with_session.status(), StatusCode::OK, "{path}");
+        let body = with_session.text().await.unwrap();
+        assert!(
+            !body.contains("data-analytics-user-id") && !body.contains(USER_ID),
+            "{path} leaked user ID"
+        );
+    }
+
+    // Signed-out pages carry no user ID.
+    let login = client
+        .get(format!("{origin}/login"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(login.contains(r#"data-analytics-route="/login""#));
+    assert!(!login.contains("data-analytics-user-id"));
+
+    server.abort();
+    idp_server.abort();
 }

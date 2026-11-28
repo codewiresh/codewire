@@ -1,4 +1,6 @@
-// The before-send hook drops every same-origin referrer, a path-token one included (infra#2677).
+// The before-send hook drops every same-origin referrer, rewrites non-public routes to route
+// patterns with a fixed title, keeps signed-out pages anonymous and cookie-free, and calls
+// umami.identify(userId) with no data object on signed-in pages (infra#2677).
 import { beforeAll, expect, test } from 'bun:test';
 
 let hook;
@@ -45,10 +47,13 @@ test('an event without a referrer passes through', () => {
 
 // A page inside the account (the server marked the hook's script with its route pattern) sends only
 // that pattern and a fixed title, never its own address or title.
-const onPage = (route, send) => {
+const onPage = (route, send, userId = null) => {
   globalThis.document = {
-    querySelector: (selector) =>
-      selector === 'script[data-analytics-route]' && route ? { dataset: { analyticsRoute: route } } : null,
+    querySelector: (selector) => {
+      if (selector === 'script[data-analytics-route]' && route) return { dataset: { analyticsRoute: route } };
+      if (selector === 'script[data-analytics-user-id]' && userId) return { dataset: { analyticsUserId: userId } };
+      return null;
+    },
   };
   try { return send(); } finally { delete globalThis.document; }
 };
@@ -65,4 +70,135 @@ test('a page inside the account sends its route pattern and a fixed title', () =
 test('a public page, with no route on its script, keeps its address and title', () => {
   const payload = onPage(null, () => hook('event', { url: 'https://codewire.sh/pricing', title: 'Pricing' }));
   expect(payload).toEqual({ url: 'https://codewire.sh/pricing', title: 'Pricing' });
+});
+
+let instanceId = 0;
+async function loadAnalytics({
+  url = 'https://codewire.sh/pricing',
+  route = null,
+  userId = null,
+  readyState = 'interactive',
+} = {}) {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const identifyCalls = [];
+  const cookieWrites = [];
+
+  const mockDocument = {
+    readyState,
+    get cookie() {
+      return '';
+    },
+    set cookie(header) {
+      cookieWrites.push(header);
+    },
+    querySelector: (selector) => {
+      if (selector === 'script[data-analytics-route]' && route) return { dataset: { analyticsRoute: route } };
+      if (selector === 'script[data-analytics-user-id]' && userId) return { dataset: { analyticsUserId: userId } };
+      return null;
+    },
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch: (type, event = {}) => {
+      for (const fn of docListeners.get(type) ?? []) fn(event);
+    },
+  };
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocation = globalThis.location;
+
+  const mockWindow = {
+    umami: {
+      identify: (...args) => identifyCalls.push(args),
+    },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+  };
+
+  globalThis.window = mockWindow;
+  globalThis.document = mockDocument;
+  globalThis.location = new URL(url);
+  try {
+    await import(`./analytics.js?instance=${++instanceId}`);
+    return {
+      cookieWrites,
+      identifyCalls,
+      beforeSend: mockWindow.codewireAnalyticsBeforeSend,
+      fireDomReady: () => {
+        mockDocument.readyState = 'interactive';
+        mockDocument.dispatch('DOMContentLoaded');
+      },
+      restore: () => {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDocument;
+        globalThis.location = prevLocation;
+      },
+    };
+  } catch (err) {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.location = prevLocation;
+    throw err;
+  }
+}
+
+test('a signed-out public page writes no cookies, never calls umami.identify, and strips any stray id', async () => {
+  const env = await loadAnalytics({ url: 'https://codewire.sh/pricing' });
+  try {
+    env.fireDomReady();
+    expect(env.cookieWrites).toEqual([]);
+    expect(env.identifyCalls).toEqual([]);
+    expect(env.beforeSend('event', { url: 'https://codewire.sh/pricing', title: 'Pricing', id: 'stray' })).toEqual({
+      url: 'https://codewire.sh/pricing',
+      title: 'Pricing',
+    });
+    expect(env.beforeSend('identify', { url: 'https://codewire.sh/pricing', id: 'stray' })).toBe(false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('a signed-in page calls umami.identify with the account user id and no data object, while keeping route patterns and fixed titles', async () => {
+  const env = await loadAnalytics({
+    url: 'https://codewire.sh/acme-corp/sandbox-0123/',
+    route: '/:slug/:environment_id/',
+    userId: 'account-analytics-123',
+  });
+  try {
+    env.fireDomReady();
+    expect(env.cookieWrites).toEqual([]);
+    expect(env.identifyCalls).toEqual([['account-analytics-123']]);
+    expect(env.identifyCalls[0].length).toBe(1);
+
+    const identifyPayload = env.beforeSend('identify', {
+      url: 'https://codewire.sh/acme-corp/sandbox-0123/',
+      title: 'payments-api · Acme Corp',
+      referrer: 'https://codewire.sh/acme-corp/',
+      id: 'account-analytics-123',
+    });
+    expect(identifyPayload).toEqual({
+      url: 'https://codewire.sh/:slug/:environment_id/',
+      title: 'Codewire',
+      referrer: '',
+      id: 'account-analytics-123',
+    });
+    expect(JSON.stringify(identifyPayload)).not.toContain('acme');
+    expect(JSON.stringify(identifyPayload)).not.toContain('payments-api');
+
+    // Even if an event fires before identify() ran, beforeSend attaches the user id.
+    const eventPayload = env.beforeSend('event', {
+      url: 'https://codewire.sh/acme-corp/sandbox-0123/',
+      title: 'payments-api · Acme Corp',
+    });
+    expect(eventPayload.id).toBe('account-analytics-123');
+    expect(eventPayload.url).toBe('https://codewire.sh/:slug/:environment_id/');
+    expect(eventPayload.title).toBe('Codewire');
+  } finally {
+    env.restore();
+  }
 });
