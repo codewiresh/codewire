@@ -35,7 +35,7 @@ separately.
 | `policy-hosted` | #4000, #4211 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (steps 1 to 5 and 8, and the enforcement half; step 6 not walked); the built-ins under their new names 2026-11-24, d9abce139c | not yet observed |
 | `policy-dashboard` | #5114, #5116, #5117 | n/a | n/a | not yet observed | not yet observed |
 | `policy-protected` | #2537, #4000 | observed 2026-11-16, source 40a2877e7 | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-24, Dev source 7862128013 (#4000 comment 137354) | not yet observed |
-| `locked-refuses-managed-github` | #4926 | not yet observed | not yet observed | n/a | n/a |
+| `locked-refuses-managed-github` | #4926 | partly observed 2026-11-28, source f883f3a943 (synthetic-broker build, interception off: `open`, `locked`, both-hosts, `github.com`-only, live allow and back to `open` with no restart; platform-profile state and real private-repo clone not yet walked) | not yet observed | n/a | n/a |
 | `egress-late-answer` | #4948 | not yet observed | not yet observed | n/a | n/a |
 | `refusal-log` | #5058, #4000, #3997 | observed 2026-11-21, a build of 385cf721d9, c403fcf960 after a rebase onto main (the egress broker's rows; an intercepted host's rows, slice 2, not yet observed; the UDP rows not yet observed) | not yet observed | no command yet (#4000) | no command yet (#4000) |
 | `refusal-in-environment` | #4015 | no command yet | no command yet | no command yet | no command yet |
@@ -48,7 +48,7 @@ separately.
 | `agent-codex-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-claude-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-github` | #3999 | no command yet | partly observed 2026-11-19, v0.4.24 (read only) | n/a | n/a |
-| `no-token-at-rest` | #3999 (#4897), #4001, #6194 | no command yet | no command yet | no command yet | no command yet |
+| `no-token-at-rest` | #3999 (#4897), #4001, #6194 | partly observed 2026-11-28, released v0.4.43 (shape scan on disks, VM checkpoint, logs and host state with synthetic Anthropic and OpenAI keys under interception, exit 0; real sign-ins not yet walked) | not yet observed | partly observed 2026-11-28, Dev source af17223b15 / f883f3a943, released v0.4.43 (shape scan on Sandbox filesystem, session logs, readable process `environ`/`cmdline` and streamed Dev cluster logs with synthetic Anthropic and OpenAI keys, exit 0; `--processes` as root blocked by dropped `CAP_SYS_PTRACE` and real sign-ins not yet walked) | not yet observed |
 | `agent-own-key` | #3999, #4001 | partly observed 2026-11-21, main e62d4d033 (`locked`: another key and no key refused, the placeholder served; an unselected provider's host refused under every policy, #5555) | no command yet | no command yet | no command yet |
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
@@ -714,7 +714,50 @@ rule.
     GitHub, a user's own token goes through the VM's network as before.
   - Hosted Sandboxes do not apply network policies yet, so this step is local
     only.
-- **Observed:** not yet observed.
+- **Observed:**
+  - **Linux local VM:** partly observed 2026-11-28 on an x86_64 KVM host with
+    `cw 0.1.0` built from `main` at `f883f3a943`
+    (`cw-local-credential-broker-smoke`, `local-broker-synthetic-smoke`
+    feature) and the `v0.4.43` Linux local VM runtime (`a69838cd3530`), in an
+    isolated throwaway `HOME` with `egress-intercept` set to `off` (loopback
+    route), binding a synthetic GitHub credential (`synthetic-smoke`) and a
+    generated SSH key in profile `gh-4926` on VM `gh-4926`:
+    - Across all six live policy transitions on the running VM,
+      `/proc/sys/kernel/random/boot_id` stayed
+      `7503a236-9210-4b74-ad18-605560cbac4c` (`Generation: 1`, zero restarts).
+    - Under initial `open`, `gh api user` exited `0`
+      (`{"id":1,"login":"synthetic-smoke"}`); `git ls-remote` passed the
+      policy check and reached the synthetic broker upstream (HTTP `502`
+      because the synthetic transport does not mock `git-upload-pack`, not a
+      `403` policy refusal).
+    - After live `cw --local update gh-4926 --policy locked`, both
+      `gh api user` (exit `1`, HTTP `403`) and `git ls-remote` (exit `128`,
+      HTTP `403`) were refused before any lease with
+      `network_policy_refuses_github`: *"This environment's network policy
+      does not allow GitHub, so Codewire's GitHub connection is not used here.
+      To use it, select a network policy that allows github.com and
+      api.github.com on port 443."*
+    - After live `cw --local update gh-4926 --policy gh-both`
+      (`github.com:443` and `api.github.com:443`), `gh api user` exited `0`
+      (`synthetic-smoke`) and `git ls-remote` passed the policy check again.
+    - After live `cw --local update gh-4926 --policy gh-only`
+      (`github.com:443` only), both `gh api user` and `git ls-remote` were
+      refused HTTP `403` with the same `network_policy_refuses_github`
+      message.
+    - After live `cw --local policy allow gh-only api.github.com:443` (rev 2,
+      `Enforced now in: gh-4926`), `gh api user` exited `0`
+      (`synthetic-smoke`) and `git ls-remote` passed the policy check again.
+    - After live `cw --local update gh-4926 --policy open`, `gh api user`
+      exited `0` (`synthetic-smoke`), with `boot_id` unchanged.
+    - Log check: `credentials-v1/logs/brokers.log` recorded six
+      `broker_spawned` and `broker_ready` pairs (one per boot and live policy
+      transition), confirming broker replacement on each switch; the broker's
+      own refusal log line did not reach `brokers.log`, `supervisor.log` or
+      `runner-*.log` (the local broker does not install a log subscriber to
+      `brokers.log`).
+    - All scratch VMs, policies and credentials were removed by exact name.
+    - Not yet observed: a local VM on a platform profile, a real `git clone`
+      against a live private GitHub repository, and macOS local VM.
 
 ## `egress-late-answer`: a late answer refuses only its own request
 
@@ -1829,7 +1872,9 @@ The shape scan:
   [--processes] [--exclude PATH]... [--image DIGEST [--image-disk PATH:DIR]...
   [--image-blobs DIR]... [--write-baseline FILE | --baseline FILE]]
   [--scanned FILE] PATH...`. A log streamed from elsewhere is a PATH such as
-  `<(kubectl logs …)`. No walk runs it yet. Searching for a real token
+  `<(kubectl logs …)`. The shape scan has been walked with synthetic
+  credentials below; real sign-in walks have not run it yet. Searching for a
+  real token
   means reading it, so the scan never shows what it read, and for a real
   sign-in
   `agent-claude` also checks the other side: the login file holds a
@@ -1857,7 +1902,93 @@ The shape scan:
     access token is in the guest by the listed exception, and the canary
     scan looks for it only after the VM is deleted. The shape scan reports
     it as a finding wherever interception is on.
-- **Observed:** not yet observed.
+- **Observed:**
+  - **Linux local VM:** partly observed 2026-11-28 on an x86_64 KVM host with
+    released `cw v0.4.43` (Linux local VM runtime `a69838cd3530`, default
+    workspace image `sha256:60cbebbf2629...`),
+    in an isolated throwaway `HOME` with a private Secret Service:
+    - Created VM `shape-6194` with no credential profile, stopped it, and
+      wrote the image baseline with
+      `scripts/ci/verify/scan-token-shapes.py --write-baseline` across
+      `root.raw:/lower` and OCI `engine/content/blobs` (`495 s`, `96,884`
+      files, `82` baseline lines, scanner hash `f423be8c9751...`).
+    - Bound synthetic Anthropic and OpenAI API keys in profile `shape-6194`,
+      updated and started `shape-6194` (`cw --local info` showed
+      `placeholders only: agents never hold your tokens`), and exercised both
+      intercepted routes inside the VM (`https://api.anthropic.com/v1/models`
+      and `$OPENAI_BASE_URL/models`, both returning HTTP `401`).
+    - Planted four random controls: guest home file plain and base64
+      (`ctrl-guest-home`), live guest process memory (`ctrl-ckpt-mem`), host
+      state directory (`ctrl-host-state`), and host logs directory
+      (`ctrl-log`). Created VM checkpoint `ckpt-6194` (`4.0 GiB` memory, 2
+      disks, `10.8 GiB` total) and stopped `shape-6194`.
+    - Ran `scan-token-shapes.py` with `--debugfs /usr/bin/debugfs`, `--image`,
+      `--baseline`, `--image-disk` for both the VM `root.raw:/lower` and the
+      checkpoint `root.raw:/lower`, and `--image-blobs` across `.codewire`,
+      `.config`, `.local/state` and `.cache/codewire` (excluding only
+      `.local/share/keyrings`). Exited `0` in `833 s` across `193,772` files
+      with `0` unexcused findings:
+      - All four controls were caught at every planted medium:
+        `ctrl-ckpt-mem` (14 hits in `vmm/memory-ranges`), `ctrl-guest-home`
+        (plain and base64 in VM `state.raw` raw and filesystem, checkpoint
+        `state.raw` raw and filesystem, and `vmm/memory-ranges`),
+        `ctrl-host-state` (in `native-v1/`) and `ctrl-log` (in
+        `native-v1/logs/`).
+      - Counted `placeholder cwp1 32` and `baseline aws-access-key-id 12`.
+      - Bound-shape `baseline-image` excusals in unchanged `/lower` files
+        (identical across VM `root.raw` and checkpoint `root.raw`) and
+        verified OCI blobs: `github` in `/lower/usr/local/bin/gh` (4 each),
+        `/lower/opt/codewire/agents/npm/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`
+        (2 each),
+        `/lower/opt/codewire/agents/pipx/venvs/aider-chat/lib/python3.12/site-packages/scipy/optimize/_highspy/_core.cpython-312-x86_64-linux-gnu.so`
+        (4 plus 1 `cut:github` each), and blobs `1c772f4a6d80...` (3) and
+        `93ecadfb44b6...` (2); `openai` in that `codex` binary (4 each) and
+        blob `1c772f4a6d80...` (2); `google-api-key` in
+        `/lower/etc/chromium.d/apikeys` (2 each) and blob `5402f9f775ad...`
+        (1); `refresh-token-field` in
+        `/lower/opt/codewire/agents/npm/lib/node_modules/@google/gemini-cli/bundle/chunk-{2DHAEQE2,72GZSNV7,MLY4WQFO}.js`
+        (8 each, 24 per disk) and blob `1c772f4a6d80...` (12).
+    - Walk output leak check came back clean (zero control or synthetic
+      credential bytes printed); checkpoint, VM, profile and credentials were
+      removed by exact name.
+  - **Dev hosted Sandbox:** partly observed 2026-11-28 on Dev (source
+    `af17223b15` / `f883f3a943`) with released `cw v0.4.43` under a synthetic
+    personal-walk identity:
+    - Bound synthetic Anthropic and OpenAI API keys in profile
+      `shape-6194-212425` and created Sandbox `shape-6194-212425`, exercising
+      both routes inside the Sandbox (`https://api.anthropic.com/v1/models`
+      with `ANTHROPIC_AUTH_TOKEN` `cwp1_` placeholder and
+      `$OPENAI_BASE_URL/models`, both returning HTTP `401`).
+    - Copied `scan-token-shapes.py` and `scan-credential-canaries.py` into
+      `/workspace/.scan-6194/` and verified their SHA-256 checksums inside
+      the Sandbox.
+    - Findings from the walk:
+      - Running `scan-token-shapes.py --processes` as root inside the hosted
+        Sandbox exited `2` (`cannot read it; run the scan as root` on
+        cross-UID `/proc/<pid>/environ`) because hosted Sandboxes drop
+        `CAP_SYS_PTRACE` (`CapEff: 00000000a80425fb`).
+      - Scanning `/etc` inside the running Sandbox without an image baseline
+        reports Debian's shipped `/etc/chromium.d/apikeys` (`google-api-key`,
+        offset `114`, length `39`).
+    - Running `scan-token-shapes.py` as root over `/home`, `/workspace`,
+      `/run`, `/tmp`, `/var/log` and `/etc` (excluding `/workspace/.scan-6194`
+      and `/etc/chromium.d/apikeys`) exited `0` across `4,840` files, caught
+      both planted controls (`ctrl-anth-home` in
+      `/home/codewire/.walk-6194-control.txt` and `ctrl-oai-log` in
+      `/tmp/walk-6194-session.log`) and found `0` real tokens.
+    - Streaming all readable `uid=1000` and `uid=0` `/proc/*/environ` and
+      `/proc/*/cmdline` entries into `scan-token-shapes.py` exited `0`,
+      counted `placeholder cwp1 3`, caught `ctrl-anth-home` and found `0`
+      real tokens.
+    - Streaming Dev cluster logs (`codewire-egress` `egress` container,
+      `codewire-credential-service` and the Sandbox pod; `68,924` bytes) via
+      process substitution into `scan-token-shapes.py` on the walker's host
+      exited `0`, caught `ctrl-stream-log` at offset `68924` and found `0`
+      real tokens.
+    - Walk output leak check came back clean; Sandbox, profile and
+      credentials were removed by exact name.
+  - Not yet observed: real provider sign-ins (`agent-claude`, `agent-codex`,
+    `agent-github`) on local VM or Dev, macOS local VM, and Production.
 
 ## `agent-own-key`: a process with its own key is left alone
 
