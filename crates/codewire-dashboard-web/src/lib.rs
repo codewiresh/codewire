@@ -34,6 +34,7 @@ mod mailto;
 mod network_policies_connect;
 mod organization_connect;
 mod personal_api_keys_connect;
+mod playground;
 mod public_rates;
 mod raw_auth;
 mod response;
@@ -90,6 +91,7 @@ pub fn app(config: Config) -> Router {
             state.clone(),
             analytics::tag_pages,
         ))
+        .merge(playground::router())
         .with_state(state)
         .layer(axum::middleware::map_response(
             security::mark_unmarked_responses_private,

@@ -373,7 +373,7 @@ flowchart TB
 | Credential service | `crates/codewire-credential-service`, `crates/codewire-credential-broker`, `crates/codewire-platform-credentials`, `crates/codewire-workload-secrets` | The isolated broker that holds platform provider material and application secrets and answers typed requests. |
 | Tailnet | `crates/codewire-coordinator`, `crates/codewire-derp`, `crates/codewire-udp-relay`, `crates/codewire-tailnet` | Coordination of environment and client nodes, the DERP relay and STUN edge, the shared UDP relay, and the WireGuard transport library. |
 | Codewire Mesh | `crates/codewire-mesh` | The network control plane for nodes that are not hosted sandboxes: local VMs and trusted hosts, with its own database. |
-| Dashboard | `crates/codewire-dashboard-web`, `packages/codewire-design`, `apps/dashboard` | The server-rendered HTML dashboard (Askama templates, HTMX), its design system, image and browser tests. It is the backend-for-frontend: browser JavaScript holds no bearer token. It also serves `/docs`, the site built from `apps/docs/zola` (`CODEWIRE_DOCS_ROOT`), `/updates`, the posts of a configured Liminal CMS site (see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#updates-page)), and the `install.sh` installer. |
+| Dashboard | `crates/codewire-dashboard-web`, `packages/codewire-design`, `apps/dashboard` | The server-rendered HTML dashboard (Askama templates, HTMX), its design system, image and browser tests. It is the backend-for-frontend: browser JavaScript holds no bearer token. It also serves `/docs`, the site built from `apps/docs/zola` (`CODEWIRE_DOCS_ROOT`), `/updates`, the posts of a configured Liminal CMS site (see [docs/CONFIGURATION.md](docs/CONFIGURATION.md#updates-page)), `/try` and `/try/frame`, the isolated zero-backend browser Linux playground (where both `/try` and `/try/frame` carry `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, `/try` embeds `/try/frame` with `sandbox="allow-scripts"` in an opaque origin and `allow="cross-origin-isolated"`, and only `/try/frame` carries `script-src 'self' 'wasm-unsafe-eval'` with `frame-ancestors 'self'` and no session or CSRF cookies, leaving the dashboard's own CSP unchanged), and the `install.sh` installer. |
 
 PostgreSQL holds product state (two separate schema histories: the application
 database and the Mesh database,
@@ -707,7 +707,14 @@ Host requirements on Linux: x86_64, KVM, Linux 6.2 or later with
 Landlock, e2fsprogs, and a Secret Service for local values; `cw` refuses to
 run local VMs as root. On macOS: Apple Silicon, macOS 26 or later; the runtime
 ships its own e2fsprogs and git, and the helper must be signed with the
-virtualization entitlement.
+virtualization entitlement. Target, not yet default: on a Linux host without
+`/dev/kvm`, the Wasm Linux kernel runner (`codewire-wasm-runner`) boots an
+`aarch64` guest root and disks under a WebAssembly-compiled Linux kernel,
+bridging `AF_VSOCK` to the supervisor's `hybrid-vsock` socket and Cloud
+Hypervisor API socket, and discovering `kwblk` disks (`/dev/wd[a-z]`) by their
+`/sys/class/block/wd*/serial` attribute or the kernel command line's
+`codewire.kwblk_serials=wda:SERIAL,...` mapping
+([docs/journeys/local-vm-linux.md](docs/journeys/local-vm-linux.md)).
 
 ### Supervisor
 

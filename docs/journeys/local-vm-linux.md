@@ -11,6 +11,8 @@ Updated 2026-11-15.
 | ID | Linux |
 | --- | --- |
 | `linux-vm-image-disk` | not yet observed (#4646 trial branch) |
+| `linux-vm-wasm-runner` | not yet observed |
+| `browser-wasm-playground` | not yet observed |
 
 ## `linux-vm-image-disk`: one shared image disk per image (#4646)
 
@@ -35,4 +37,33 @@ Here the builder guest runs under Cloud Hypervisor; the Mac's twin is
   - the second create's time is recorded with no build;
   - a file written under `/usr` in A is absent in B;
   - S0's `guest_stages` and `vm_started` lines give the times.
+- **Observed:** not yet observed.
+
+## `linux-vm-wasm-runner`: KVM-less local VM under the Wasm Linux runner
+
+- **Entry points:** `crates/codewire-vmm-guest-probe/src/guest/disks.rs` and `crates/codewire-local-vmm/wasm-runner/codewire-wasm-runner.mjs`.
+- **States to exercise:**
+  - guest disk discovery of `kwblk` devices (`/dev/wd[a-z]`) by `/sys/class/block/wd*/serial` or `codewire.kwblk_serials=wda:SERIAL,...` on the kernel command line;
+  - refusal when a required disk serial is absent, duplicated across `vd*` and `wd*` devices, exceeds 64 ASCII-graphic bytes, or when `/proc/cmdline` repeats `codewire.kwblk_serials=`;
+  - booting the `aarch64` guest initramfs under `crates/codewire-local-vmm/wasm-runner/codewire-wasm-runner.mjs` with Cloud Hypervisor CLI flags (`--api-socket`, `--vsock`, `--disk`, `--initramfs`, `--cmdline`), refusing `--landlock` and `--seccomp` unless externally confined, answering `/api/v1/vmm.ping`, `/api/v1/vm.info` and `/api/v1/vm.shutdown` (while returning 501 Not Implemented for `/api/v1/vm.add-disk`, `/api/v1/vm.pause`, `/api/v1/vm.resume` and `/api/v1/vm.snapshot`), and bridging binary-safe `hybrid-vsock` streams (`CONNECT <port>` and `<vsock.sock>_<port>`).
+- **Driving it:** run `cargo test -p codewire-vmm-guest-probe` and the Wasm runner smoke against `crates/codewire-local-vmm/wasm-runner/codewire-wasm-runner.mjs`.
+- **Proof:**
+  - `find_disk_by_serial` resolves `/dev/wda`, `/dev/wdb` and `/dev/wdc` from `codewire.kwblk_serials` and rejects duplicates, oversized serials or duplicate `codewire.kwblk_serials=` tokens;
+  - `/api/v1/vm.info` reports `"state":"Running"`, `/api/v1/vm.add-disk` returns HTTP 501 Not Implemented, `--landlock` is refused, and `CONNECT <port>` streams arbitrary binary bytes over `AF_VSOCK` to the Wasm guest without UTF-8 corruption.
+- **Observed:** not yet observed.
+
+## `browser-wasm-playground`: zero-backend browser Linux playground on `/try`
+
+- **Entry points:** `GET /try`, `GET /try/frame` and `GET /try/assets/{*path}` on `crates/codewire-dashboard-web`.
+- **States to exercise:**
+  - opening `/try`, which sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, omits `'wasm-unsafe-eval'`, sets no session or CSRF cookies, and embeds `/try/frame` with `sandbox="allow-scripts"` (opaque origin, no `allow-same-origin`) and `allow="cross-origin-isolated"`;
+  - opening `/try/frame`, which carries `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`, and a scoped `Content-Security-Policy` with `script-src 'self' 'wasm-unsafe-eval'` and `frame-ancestors 'self'`, and sets no CSRF or session cookies;
+  - bounded `HEAD` and `Range: bytes=start-end` requests against `/try/assets/{*path}`, including `416 Range Not Satisfiable` (`Content-Range: bytes */<total>`) on out-of-bounds or malformed ranges without loading full files into memory;
+  - verifying that `/docs` and authenticated dashboard pages still omit `'wasm-unsafe-eval'` from their `Content-Security-Policy`;
+  - booting the interactive Wasm kernel in `/try/frame` when `/try/assets/unkernel/web.mjs` is staged, and rendering an explicit unavailable status when the Wasm bundle or browser JSPI is absent.
+- **Driving it:** `cargo test -p codewire-dashboard-web` and visiting `/try` in a browser.
+- **Proof:**
+  - `/try` and `/try/frame` return 200 with exact `COOP`, `COEP` and `CSP` headers, `sandbox="allow-scripts"` without `allow-same-origin`, and no `set-cookie`;
+  - `/try/assets/{*path}` answers `206 Partial Content` on valid ranges, `416 Range Not Satisfiable` on invalid ranges, and `200 OK` with empty body on `HEAD`;
+  - `/docs` keeps `DOCS_CSP` without `'wasm-unsafe-eval'`.
 - **Observed:** not yet observed.

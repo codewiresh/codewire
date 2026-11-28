@@ -1,13 +1,32 @@
-//! Finding the VM's virtio block disks by serial.
+//! Finding the VM's block disks (`vd*` virtio-blk or `wd*` Wasm `kwblk`) by serial.
 
 use super::*;
+
+const KWBLK_SERIALS_PREFIX: &str = "codewire.kwblk_serials=";
+const MAX_DISK_SERIAL_LEN: usize = 64;
 
 pub fn find_disk_by_serial(
     sys_block_path: &Path,
     dev_path: &Path,
     expected_serial: &str,
 ) -> Result<PathBuf> {
+    let cmdline = fs::read_to_string("/proc/cmdline").ok();
+    find_disk_by_serial_with_cmdline(
+        sys_block_path,
+        dev_path,
+        expected_serial,
+        cmdline.as_deref(),
+    )
+}
+
+pub(crate) fn find_disk_by_serial_with_cmdline(
+    sys_block_path: &Path,
+    dev_path: &Path,
+    expected_serial: &str,
+    cmdline: Option<&str>,
+) -> Result<PathBuf> {
     ensure!(!expected_serial.is_empty(), "disk serial must not be empty");
+    let kwblk_serials = cmdline.map(parse_kwblk_serials).transpose()?;
     let mut matches = Vec::new();
     for entry in fs::read_dir(sys_block_path)
         .with_context(|| format!("read block-device class {}", sys_block_path.display()))?
@@ -18,13 +37,22 @@ pub fn find_disk_by_serial(
             continue;
         }
         let serial_path = entry.path().join("serial");
-        let Ok(serial) = read_bounded(&serial_path, 64) else {
-            continue;
+        let serial = if let Ok(raw) = read_bounded(&serial_path, 64) {
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            Some(text.trim_end_matches(['\r', '\n']).to_owned())
+        } else if name.as_bytes().starts_with(b"wd") {
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            kwblk_serials
+                .as_ref()
+                .and_then(|map| map.get(name_str).cloned())
+        } else {
+            None
         };
-        let Ok(serial) = std::str::from_utf8(&serial) else {
-            continue;
-        };
-        if serial.trim_end_matches(['\r', '\n']) == expected_serial {
+        if serial.as_deref() == Some(expected_serial) {
             matches.push(dev_path.join(name));
         }
     }
@@ -34,6 +62,42 @@ pub fn find_disk_by_serial(
         [] => bail!("virtio block disk with required serial is absent"),
         _ => bail!("multiple virtio block disks use the required serial"),
     }
+}
+
+fn parse_kwblk_serials(cmdline: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut seen_token = false;
+    for token in cmdline.split_ascii_whitespace() {
+        let Some(spec) = token.strip_prefix(KWBLK_SERIALS_PREFIX) else {
+            continue;
+        };
+        ensure!(
+            !seen_token,
+            "duplicate codewire.kwblk_serials token in kernel command line"
+        );
+        seen_token = true;
+        ensure!(!spec.is_empty(), "codewire.kwblk_serials must not be empty");
+        for pair in spec.split(',') {
+            let Some((device, serial)) = pair.split_once(':') else {
+                bail!("malformed codewire.kwblk_serials entry");
+            };
+            ensure!(
+                valid_kwblk_name(device.as_bytes()) && valid_disk_serial(serial),
+                "invalid device or serial in codewire.kwblk_serials"
+            );
+            ensure!(
+                map.insert(device.to_owned(), serial.to_owned()).is_none(),
+                "duplicate device in codewire.kwblk_serials"
+            );
+        }
+    }
+    Ok(map)
+}
+
+fn valid_disk_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= MAX_DISK_SERIAL_LEN
+        && serial.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 pub(super) fn wait_for_disk_by_serial(
@@ -46,7 +110,12 @@ pub(super) fn wait_for_disk_by_serial(
     loop {
         match find_disk_by_serial(sys_block_path, dev_path, serial) {
             Ok(path) => return Ok(path),
-            Err(error) if error.to_string().starts_with("multiple ") => return Err(error),
+            Err(error)
+                if error.to_string().starts_with("multiple ")
+                    || error.to_string().contains("codewire.kwblk_serials") =>
+            {
+                return Err(error);
+            }
             Err(error) if Instant::now() >= deadline => {
                 return Err(error).with_context(|| format!("discover required {serial} disk"));
             }
@@ -57,7 +126,13 @@ pub(super) fn wait_for_disk_by_serial(
 
 fn valid_virtio_block_name(name: &OsStr) -> bool {
     let name = name.as_bytes();
-    name.len() >= 3 && name.starts_with(b"vd") && name[2..].iter().all(u8::is_ascii_lowercase)
+    name.len() >= 3
+        && (name.starts_with(b"vd") || name.starts_with(b"wd"))
+        && name[2..].iter().all(u8::is_ascii_lowercase)
+}
+
+fn valid_kwblk_name(name: &[u8]) -> bool {
+    name.len() >= 3 && name.starts_with(b"wd") && name[2..].iter().all(u8::is_ascii_lowercase)
 }
 
 pub(super) fn validate_block_device(path: &Path) -> Result<()> {
@@ -68,4 +143,79 @@ pub(super) fn validate_block_device(path: &Path) -> Result<()> {
         "guest disk path is not a block device"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn kwblk_disks_discover_serials_from_sysfs_or_cmdline_and_refuse_duplicates() {
+        let temporary = TempDir::new().unwrap();
+        let sys = temporary.path().join("sys");
+        let dev = temporary.path().join("dev");
+        fs::create_dir_all(&sys).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+        for name in ["wda", "wdb", "wdc", "wda1"] {
+            fs::create_dir(sys.join(name)).unwrap();
+        }
+        let cmdline =
+            "console=hvc0 rdinit=/init codewire.kwblk_serials=wda:CWSTATE1,wdb:CWROOT1,wdc:CWSEED1";
+
+        assert_eq!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(cmdline)).unwrap(),
+            dev.join("wda")
+        );
+        assert_eq!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, ROOT_DISK_SERIAL, Some(cmdline)).unwrap(),
+            dev.join("wdb")
+        );
+        assert_eq!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, SEED_DISK_SERIAL, Some(cmdline)).unwrap(),
+            dev.join("wdc")
+        );
+
+        // A duplicate serial across two kwblk disks is refused.
+        let dup_serial = "console=hvc0 codewire.kwblk_serials=wda:CWSTATE1,wdb:CWSTATE1";
+        assert!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(dup_serial))
+                .unwrap_err()
+                .to_string()
+                .contains("multiple")
+        );
+
+        // A duplicate device or non-kwblk device in codewire.kwblk_serials is refused.
+        let dup_dev = "console=hvc0 codewire.kwblk_serials=wda:CWSTATE1,wda:CWROOT1";
+        assert!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(dup_dev))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate device")
+        );
+        let bad_dev = "console=hvc0 codewire.kwblk_serials=vda:CWSTATE1";
+        assert!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(bad_dev))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid device")
+        );
+
+        // A duplicate codewire.kwblk_serials= token or oversized serial (>64 bytes) is refused.
+        let dup_token =
+            "console=hvc0 codewire.kwblk_serials=wda:CWSTATE1 codewire.kwblk_serials=wdb:CWROOT1";
+        assert!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(dup_token))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate codewire.kwblk_serials token")
+        );
+        let oversized = format!("console=hvc0 codewire.kwblk_serials=wda:{}", "A".repeat(65));
+        assert!(
+            find_disk_by_serial_with_cmdline(&sys, &dev, STATE_DISK_SERIAL, Some(&oversized))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid device or serial")
+        );
+    }
 }
