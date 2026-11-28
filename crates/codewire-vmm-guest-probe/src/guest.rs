@@ -615,6 +615,7 @@ pub async fn run_daemon() -> Result<()> {
         config.managed_credential_clients,
         config.interception.is_some(),
     );
+    antigravity_home.prepare(Path::new(WORKSPACE_PATH));
     codewire_daemon::login_cleanup::clear_codex_login_when_intercepting(
         &codex_home,
         config.interception.is_some(),

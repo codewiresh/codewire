@@ -271,39 +271,76 @@ impl ClaudeHome {
 #[derive(Clone, Debug)]
 pub struct WorkspaceTrust {
     home: ClaudeHome,
+    antigravity: crate::antigravity_home::AntigravityHome,
     written: Arc<Mutex<Vec<String>>>,
+    antigravity_written: Arc<Mutex<Vec<String>>>,
 }
 
 impl WorkspaceTrust {
     pub fn new(home: ClaudeHome) -> Self {
+        let mut antigravity = crate::antigravity_home::AntigravityHome::new(home.root());
+        if let Some(owner) = home.owner() {
+            antigravity = antigravity.for_owner(owner);
+        }
         Self {
             home,
+            antigravity,
             written: Arc::default(),
+            antigravity_written: Arc::default(),
         }
     }
 
-    /// Trust any repository that appeared under the workspace. A failure is
-    /// logged and never stops the launch: Claude Code then asks once.
+    /// Trust any repository that appeared under the workspace in both Claude
+    /// Code (`~/.claude.json`) and Antigravity CLI
+    /// (`~/.gemini/antigravity-cli/settings.json`). A failure is logged and
+    /// never stops the launch: the agent then asks once.
     pub fn refresh(&self) {
         let trusted = trusted_folders(Path::new(&self.home.workspace));
-        let mut written = self
-            .written
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if *written == trusted {
-            return;
-        }
-        match self.home.mark(&[], &trusted) {
-            Ok(outcome) => {
-                if outcome != ClaudeOnboardingSync::UserOwned {
-                    *written = trusted;
+        {
+            let mut written = self
+                .written
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *written != trusted {
+                match self.home.mark(&[], &trusted) {
+                    Ok(outcome) => {
+                        if outcome != ClaudeOnboardingSync::UserOwned {
+                            *written = trusted.clone();
+                        }
+                        tracing::info!(
+                            claude_trust = ?outcome,
+                            "Claude Code workspace trust refreshed"
+                        );
+                    }
+                    Err(error) => tracing::warn!(
+                        error_kind = ?error.kind(),
+                        "Claude Code home unavailable; workspace trust was not refreshed"
+                    ),
                 }
-                tracing::info!(claude_trust = ?outcome, "Claude Code workspace trust refreshed");
             }
-            Err(error) => tracing::warn!(
-                error_kind = ?error.kind(),
-                "Claude Code home unavailable; workspace trust was not refreshed"
-            ),
+        }
+        {
+            let mut written = self
+                .antigravity_written
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *written != trusted {
+                match self.antigravity.sync_settings_with_folders(&trusted) {
+                    Ok(outcome) => {
+                        if outcome != crate::antigravity_home::AntigravitySettingsSync::UserOwned {
+                            *written = trusted;
+                        }
+                        tracing::info!(
+                            antigravity_settings = ?outcome,
+                            "Antigravity CLI workspace trust refreshed"
+                        );
+                    }
+                    Err(error) => tracing::warn!(
+                        error_kind = ?error.kind(),
+                        "Antigravity CLI home unavailable; workspace trust was not refreshed"
+                    ),
+                }
+            }
         }
     }
 }
@@ -936,7 +973,25 @@ mod tests {
         assert_eq!(written(&home)["theme"], json!("dark"));
         assert_eq!(trusted("second"), json!(true));
         assert_eq!(trusted("first"), json!(true));
-        assert!(other_entries(&home).is_empty());
+        // Antigravity CLI settings.json is also refreshed with the newly cloned repo.
+        let agy_path = crate::antigravity_home::AntigravityHome::new(home.root()).settings_path();
+        let agy: Value = serde_json::from_slice(&fs::read(&agy_path).unwrap()).unwrap();
+        assert_eq!(
+            agy["colorScheme"],
+            json!(crate::antigravity_home::ANTIGRAVITY_DEFAULT_COLOR_SCHEME)
+        );
+        assert_eq!(agy["consumerOnboardingComplete"], json!(true));
+        assert_eq!(agy["enterpriseOnboardingComplete"], json!(true));
+        assert_eq!(
+            agy["trustedWorkspaces"],
+            json!([
+                folder(""),
+                home.root().to_string_lossy().into_owned(),
+                folder("first"),
+                folder("second"),
+            ])
+        );
+        assert_eq!(other_entries(&home), [".gemini"]);
     }
 
     #[test]

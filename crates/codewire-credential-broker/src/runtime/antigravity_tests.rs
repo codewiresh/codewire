@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use bytes::Bytes;
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_MANAGED_REFRESH_TOKEN, ANTIGRAVITY_PROD_HOST,
-    CapabilitySlot, CredentialAuthKind, CredentialPlaceholder,
+    ANTIGRAVITY_USERINFO_HOST, CapabilitySlot, CredentialAuthKind, CredentialPlaceholder,
 };
 use codewire_daemon_proto::codewire::bridge::v1;
 use codewire_workload_secrets::{CodexLoginContext, ProjectionRecipient};
@@ -186,20 +187,36 @@ impl BrokerUpstreamTransport for Arc<RecordingUpstream> {
     }
 }
 
-fn fresh_antigravity_bundle() -> Vec<u8> {
+fn fresh_antigravity_bundle_with_email(email: Option<&str>) -> Vec<u8> {
+    let id_token = email.map(|email| {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = serde_json::json!({
+            "iss": "https://accounts.google.com",
+            "aud": crate::provider_oauth::antigravity::ANTIGRAVITY_OAUTH_CLIENT_ID,
+            "email": email,
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        Zeroizing::new(format!("{header}.{payload}.synthetic-sig"))
+    });
     let scope = ANTIGRAVITY_REQUIRED_SCOPES.join(" ");
     import_antigravity_tokens(AntigravityIssuedTokens {
         access_token: Zeroizing::new(REAL_ACCESS.to_owned()),
         refresh_token: Some(Zeroizing::new(REAL_REFRESH.to_owned())),
         expires_in: 3600,
         scope: Some(scope),
-        id_token: None,
+        id_token,
     })
     .unwrap()
     .into_parts()
     .0
     .into_bytes()
     .to_vec()
+}
+
+fn fresh_antigravity_bundle() -> Vec<u8> {
+    fresh_antigravity_bundle_with_email(None)
 }
 
 fn guest_request(
@@ -515,4 +532,305 @@ async fn antigravity_login_seals_only_placeholder_and_refuses_real_delivery() {
     assert_eq!(opened.login.placeholder(), OURS);
     assert!(!opened.login.placeholder().contains(REAL_ACCESS));
     assert!(!opened.login.placeholder().contains(REAL_REFRESH));
+}
+
+fn front_door_userinfo_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: Vec<(&str, &str)>,
+) -> v1::CredentialBridgeRequest {
+    v1::CredentialBridgeRequest {
+        request_id: Uuid::new_v4().to_string(),
+        capability_slot: "antigravity".to_owned(),
+        route: "antigravity-api".to_owned(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers: headers
+            .into_iter()
+            .map(|(name, value)| v1::CredentialHttpHeader {
+                name: name.to_owned(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect(),
+        body: Vec::new(),
+        streamed_body: false,
+        intercepted_host: ANTIGRAVITY_USERINFO_HOST.to_owned(),
+        destination_ip: String::new(),
+        intercept_decision: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn antigravity_userinfo_answers_locally_from_account_hint_without_dialing_upstream() {
+    let provider = Arc::new(AntigravitySignInProvider::new(
+        fresh_antigravity_bundle_with_email(Some("dev@example.test")),
+    ));
+    let upstream = Arc::new(RecordingUpstream::ok(
+        b"{\"should\":\"never-dial\"}".to_vec(),
+    ));
+    let broker = OpenAiBroker::new(provider, upstream.clone())
+        .unwrap()
+        .with_untouched_forwards_refused();
+
+    let resp = broker
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/oauth2/v2/userinfo",
+            "",
+            vec![("authorization", &format!("Bearer {OURS}"))],
+        ))
+        .await
+        .unwrap();
+    let (status, headers, raw) = read_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "email": "dev@example.test",
+            "verified_email": true,
+        })
+    );
+    assert!(parsed.get("picture").is_none());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains(REAL_ACCESS));
+    assert!(!text.contains(REAL_REFRESH));
+    assert!(
+        upstream.seen.lock().unwrap().is_empty(),
+        "userinfo with our placeholder must never dial www.googleapis.com"
+    );
+
+    // Fallback to empty email when account_hint is absent.
+    let provider_no_email = Arc::new(AntigravitySignInProvider::new(fresh_antigravity_bundle()));
+    let broker_no_email = OpenAiBroker::new(provider_no_email, upstream.clone()).unwrap();
+    let resp = broker_no_email
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/oauth2/v2/userinfo",
+            "",
+            vec![("authorization", &format!("Bearer {OURS}"))],
+        ))
+        .await
+        .unwrap();
+    let (status, _, raw) = read_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap(),
+        serde_json::json!({
+            "email": "",
+            "verified_email": true,
+        })
+    );
+    assert!(upstream.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn antigravity_userinfo_refuses_other_paths_methods_queries_and_foreign_placeholders() {
+    const FOREIGN_PLACEHOLDER: &str = "cwp1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let provider = Arc::new(AntigravitySignInProvider::new(
+        fresh_antigravity_bundle_with_email(Some("dev@example.test")),
+    ));
+    let upstream = Arc::new(RecordingUpstream::ok(b"{}".to_vec()));
+    let broker = OpenAiBroker::new(provider, upstream.clone())
+        .unwrap()
+        .with_network_policy_allowing_hosts([ANTIGRAVITY_USERINFO_HOST]);
+
+    let auth_ours = format!("Bearer {OURS}");
+
+    // Non-GET, non-/oauth2/v2/userinfo path, or any query string with our
+    // placeholder -> 403 path_not_served.
+    for (method, path, query) in [
+        ("POST", "/oauth2/v2/userinfo", ""),
+        ("GET", "/drive/v3/files", ""),
+        ("GET", "/storage/v1/b", ""),
+        ("GET", "/oauth2/v2/userinfo/extra", ""),
+        ("GET", "/oauth2/v2/userinfo", "alt=json"),
+    ] {
+        let resp = broker
+            .execute_front_door(front_door_userinfo_request(
+                method,
+                path,
+                query,
+                vec![("authorization", &auth_ours)],
+            ))
+            .await
+            .unwrap();
+        let (status, headers, _) = read_body(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}?{query}");
+        assert_eq!(
+            headers.get(codewire_access::REFUSAL_HEADER).unwrap(),
+            "path_not_served",
+            "{method} {path}?{query}"
+        );
+    }
+
+    // Credential conflicts (extra credential header or key/access_token query param) -> 400.
+    for (query, headers) in [
+        (
+            "",
+            vec![
+                ("authorization", auth_ours.as_str()),
+                ("cookie", "session=abc"),
+            ],
+        ),
+        (
+            "access_token=other",
+            vec![("authorization", auth_ours.as_str())],
+        ),
+        ("key=other", vec![("authorization", auth_ours.as_str())]),
+    ] {
+        let resp = broker
+            .execute_front_door(front_door_userinfo_request(
+                "GET",
+                "/oauth2/v2/userinfo",
+                query,
+                headers,
+            ))
+            .await
+            .unwrap();
+        let (status, headers, _) = read_body(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query={query}");
+        assert_eq!(
+            headers.get(codewire_access::REFUSAL_HEADER).unwrap(),
+            "credential_conflict"
+        );
+    }
+
+    // Foreign cwp1_ placeholder (twice, covering both uncached and cached-foreign paths),
+    // disallowed carrier, and query placeholder -> 400 InvalidRequest, never forwarded.
+    let auth_foreign = format!("Bearer {FOREIGN_PLACEHOLDER}");
+    for attempt in 0..2 {
+        let err = broker
+            .execute_front_door(front_door_userinfo_request(
+                "GET",
+                "/oauth2/v2/userinfo",
+                "",
+                vec![("authorization", &auth_foreign)],
+            ))
+            .await
+            .err()
+            .expect("foreign placeholder must be refused");
+        assert_eq!(err, BrokerRequestError::InvalidRequest, "attempt {attempt}");
+    }
+    let err = broker
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/oauth2/v2/userinfo",
+            &format!("access_token={OURS}"),
+            vec![],
+        ))
+        .await
+        .err()
+        .expect("query placeholder must be refused");
+    assert_eq!(err, BrokerRequestError::InvalidRequest);
+    let err = broker
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/oauth2/v2/userinfo",
+            "",
+            vec![("x-goog-api-key", OURS)],
+        ))
+        .await
+        .err()
+        .expect("disallowed header placeholder must be refused");
+    assert_eq!(err, BrokerRequestError::InvalidRequest);
+
+    // AntigravityApiAdapter::prepare_credential must structurally refuse www.googleapis.com.
+    let bundle = fresh_antigravity_bundle_with_email(Some("dev@example.test"));
+    let credential = crate::antigravity_oauth::AntigravityOAuthCredential::parse(&bundle).unwrap();
+    let validated = broker
+        .antigravity_adapter
+        .validate_request(
+            &Method::POST,
+            "/v1internal:loadCodeAssist",
+            None,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(
+        broker
+            .antigravity_adapter
+            .prepare_credential(ANTIGRAVITY_USERINFO_HOST, &credential, validated)
+            .is_err()
+    );
+
+    assert!(
+        upstream.seen.lock().unwrap().is_empty(),
+        "no refused request on www.googleapis.com may reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_userinfo_without_placeholder_follows_untouched_forward_policy() {
+    let provider = Arc::new(AntigravitySignInProvider::new(
+        fresh_antigravity_bundle_with_email(Some("dev@example.test")),
+    ));
+    let upstream = Arc::new(RecordingUpstream::ok(b"{\"items\":[]}".to_vec()));
+
+    // 1. Local with www.googleapis.com allowed by network policy -> forwarded untouched.
+    let local_allowed = OpenAiBroker::new(provider.clone(), upstream.clone())
+        .unwrap()
+        .with_network_policy_allowing_hosts([ANTIGRAVITY_USERINFO_HOST]);
+    let resp = local_allowed
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/storage/v1/b",
+            "project=my-proj",
+            vec![("authorization", "Bearer user-own-token")],
+        ))
+        .await
+        .unwrap();
+    let (status, _, body) = read_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"{\"items\":[]}");
+    {
+        let sent = upstream.seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1,
+            "https://www.googleapis.com/storage/v1/b?project=my-proj"
+        );
+        assert_eq!(
+            sent[0].2.get(header::AUTHORIZATION).unwrap(),
+            "Bearer user-own-token"
+        );
+    }
+
+    // 2. Local without www.googleapis.com in network policy -> NameNotAllowed.
+    let local_restricted = OpenAiBroker::new(provider.clone(), upstream.clone()).unwrap();
+    let err = local_restricted
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/storage/v1/b",
+            "",
+            vec![("authorization", "Bearer user-own-token")],
+        ))
+        .await
+        .err()
+        .expect("restricted local policy must refuse untouched forward");
+    assert_eq!(err, BrokerRequestError::NameNotAllowed);
+
+    // 3. Hosted / cloud -> SelectedCredentialOnly.
+    let cloud = OpenAiBroker::new(provider, upstream.clone())
+        .unwrap()
+        .with_untouched_forwards_refused();
+    let err = cloud
+        .execute_front_door(front_door_userinfo_request(
+            "GET",
+            "/oauth2/v2/userinfo",
+            "",
+            vec![("authorization", "Bearer user-own-token")],
+        ))
+        .await
+        .err()
+        .expect("cloud must refuse untouched forward");
+    assert_eq!(err, BrokerRequestError::SelectedCredentialOnly);
+    assert_eq!(upstream.seen.lock().unwrap().len(), 1);
 }

@@ -421,6 +421,15 @@ RUN printf '\n%s\nset +h\n' \
 # wrapper installs its native, self-updating build in the home on first use.
 COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/
 COPY --chmod=0755 images/workspace/agent-upgrade/ /opt/codewire/agents/upgrade/
+# Pre-seed Antigravity CLI (`agy`) defaults so first launch skips color scheme,
+# onboarding, and workspace-trust prompts even before daemon token sync or in
+# standalone containers.
+RUN install -d -m 0700 /etc/skel/.gemini /etc/skel/.gemini/antigravity-cli && \
+    printf '%s\n' '{"colorScheme":"colorblind-friendly dark","consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"trustedWorkspaces":["/workspace","/home/codewire"]}' \
+      >/etc/skel/.gemini/antigravity-cli/settings.json && \
+    chmod 0600 /etc/skel/.gemini/antigravity-cli/settings.json && \
+    install -d -m 0700 -o codewire -g codewire /home/codewire/.gemini /home/codewire/.gemini/antigravity-cli && \
+    install -m 0600 -o codewire -g codewire /etc/skel/.gemini/antigravity-cli/settings.json /home/codewire/.gemini/antigravity-cli/settings.json
 # A hosted Sandbox is Ready before its pod-local Docker daemon listens, so
 # `docker` waits, bounded, for that socket and then runs the real CLI
 # unchanged (Program #2238). Plugins are found in their usual directories.

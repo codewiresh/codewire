@@ -1317,11 +1317,18 @@ async fn serve_hosted_daemon(
     // from `~/.claude/.credentials.json`. A selection change restarts the
     // Sandbox.
     #[cfg(target_os = "linux")]
-    codewire_daemon::claude_home::ClaudeHome::new(&config.home_root, &config.workspace_root)
-        .prepare(
-            config.managed_credential_clients,
-            config.interception.is_some(),
-        );
+    {
+        codewire_daemon::claude_home::ClaudeHome::new(&config.home_root, &config.workspace_root)
+            .prepare(
+                config.managed_credential_clients,
+                config.interception.is_some(),
+            );
+        // Antigravity CLI (`agy`) prompts for color scheme, onboarding, and
+        // workspace trust unless `~/.gemini/antigravity-cli/settings.json`
+        // records them; prepare the file alongside Claude Code before listening.
+        codewire_daemon::antigravity_home::AntigravityHome::new(&config.home_root)
+            .prepare(&config.workspace_root);
+    }
     // Stock `gh` reaches the GitHub API route only through this daemon's Unix
     // ingress socket. While the GitHub client is selected, sessions are given
     // Codewire's own `gh` configuration directory; its one file is written

@@ -177,6 +177,9 @@ where
                 "antigravity",
                 Some(host @ (RouteHost::AntigravityDaily | RouteHost::AntigravityProd)),
             ) => self.execute_antigravity_swap(host, request).await,
+            ("antigravity", Some(RouteHost::AntigravityUserinfo)) => {
+                self.execute_antigravity_userinfo(request).await
+            }
             ("antigravity", Some(RouteHost::AntigravityOAuth)) => {
                 self.execute_antigravity_token(request).await
             }

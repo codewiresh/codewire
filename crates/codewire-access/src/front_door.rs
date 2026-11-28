@@ -64,15 +64,23 @@ pub const ANTIGRAVITY_PROD_HOST: &str = "cloudcode-pa.googleapis.com";
 /// Google OAuth token endpoint (`oauth2.googleapis.com`), served for managed
 /// refresh when the `antigravity` slot is selected (#6555).
 pub const ANTIGRAVITY_OAUTH_HOST: &str = "oauth2.googleapis.com";
+/// Google OAuth userinfo host (`www.googleapis.com`), bound for the
+/// `antigravity` slot strictly to answer `GET /oauth2/v2/userinfo` locally
+/// from `account_hint` without ever sending the real `cloud-platform` token to
+/// `www.googleapis.com`.
+pub const ANTIGRAVITY_USERINFO_HOST: &str = "www.googleapis.com";
 /// The Antigravity API hosts where pinned `POST /v1internal:` calls swap the
 /// environment's placeholder for the leased Google access token (#6555).
 pub const ANTIGRAVITY_API_HOSTS: [&str; 2] = [ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_PROD_HOST];
 /// Every front-door host served for an Antigravity sign-in (#6555).
-/// `www.googleapis.com` is permanently excluded.
-pub const ANTIGRAVITY_HOSTS: [&str; 3] = [
+/// `www.googleapis.com` is bound strictly to answer `GET /oauth2/v2/userinfo`
+/// locally from `account_hint` without ever injecting the real token onto
+/// `www.googleapis.com`.
+pub const ANTIGRAVITY_HOSTS: [&str; 4] = [
     ANTIGRAVITY_DAILY_HOST,
     ANTIGRAVITY_PROD_HOST,
     ANTIGRAVITY_OAUTH_HOST,
+    ANTIGRAVITY_USERINFO_HOST,
 ];
 /// Whether GitHub's hosts are served at all. On: a placeholder sent outside
 /// GitHub's route is refused on that route (#5087, #5149), and both
@@ -422,5 +430,23 @@ mod tests {
         );
         assert!(binds_github(github));
         assert!(!binds_github(clients(&["anthropic", "ssh"])));
+    }
+
+    #[test]
+    fn antigravity_hosts_including_userinfo_are_served_for_antigravity_slot_only() {
+        let antigravity = clients(&["antigravity"]);
+        assert_eq!(names(antigravity), ANTIGRAVITY_HOSTS);
+        assert!(names(antigravity).contains(&ANTIGRAVITY_USERINFO_HOST));
+        assert!(binds_antigravity(antigravity));
+        for (chosen, selection) in every_selection() {
+            let served = names(selection);
+            let selected = chosen.contains(&"antigravity");
+            assert_eq!(
+                served.contains(&ANTIGRAVITY_USERINFO_HOST),
+                selected,
+                "{chosen:?}"
+            );
+            assert_eq!(binds_antigravity(selection), selected, "{chosen:?}");
+        }
     }
 }

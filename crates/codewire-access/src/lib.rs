@@ -48,11 +48,11 @@ pub use credential_types::{
 pub use first_bind::{EpochBoundSecret, FirstBindSecret};
 pub use front_door::{
     ANTHROPIC_API_HOST, ANTIGRAVITY_API_HOSTS, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS,
-    ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST, CHATGPT_HOST, CHATGPT_WILDCARD,
-    CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, FRONT_DOOR_HOSTS, FrontDoorHost, GEMINI_API_HOST,
-    GITHUB_HOSTS, GITHUB_INTERCEPTED, INTERCEPT_PORT, OPENAI_API_HOST, ROUTED_SUFFIXES,
-    binds_antigravity, binds_gemini, binds_github, front_door_hosts, one_label_under,
-    routed_suffix,
+    ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, CHATGPT_HOST,
+    CHATGPT_WILDCARD, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, FRONT_DOOR_HOSTS, FrontDoorHost,
+    GEMINI_API_HOST, GITHUB_HOSTS, GITHUB_INTERCEPTED, INTERCEPT_PORT, OPENAI_API_HOST,
+    ROUTED_SUFFIXES, binds_antigravity, binds_gemini, binds_github, front_door_hosts,
+    one_label_under, routed_suffix,
 };
 pub use grant::{
     AvailableGrants, DerivedGrant, GrantContext, GrantPlacement, GrantProfile, UngrantedGitHub,

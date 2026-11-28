@@ -319,7 +319,7 @@ impl RouteTable {
     }
 
     /// The defaults, with optional intercepted hosts: Claude's token host,
-    /// GitHub's two hosts, Gemini's API host, and Antigravity's three hosts
+    /// GitHub's two hosts, Gemini's API host, and Antigravity's hosts
     /// (all front-door-only, routed by host with no loopback prefix, #6555).
     fn with_optional_hosts_full(
         claude_token_host: bool,

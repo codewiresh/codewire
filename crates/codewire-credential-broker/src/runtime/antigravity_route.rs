@@ -12,9 +12,12 @@
 //!   when the 10-minute forced-refresh cooldown allows.
 
 use bytes::Bytes;
-use codewire_access::{BrokerOperationId, DerivedGrant, Refusal, RefusalProvider};
+use codewire_access::{
+    ANTIGRAVITY_USERINFO_HOST, BrokerOperationId, DerivedGrant, Refusal, RefusalProvider,
+};
 use futures::stream;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::forced_refresh::{
@@ -151,6 +154,104 @@ where
             validated,
         )
         .await
+    }
+
+    /// Antigravity's `www.googleapis.com` front-door handler:
+    /// - Answers `GET /oauth2/v2/userinfo` (no query string) carrying our
+    ///   environment's `cwp1_` placeholder in `Authorization: Bearer` locally
+    ///   using the leased credential's `account_hint` — NEVER dialing
+    ///   `www.googleapis.com` and NEVER sending the real `cloud-platform`
+    ///   Google OAuth token to `www.googleapis.com`.
+    /// - Refuses our `cwp1_` placeholder on every other method, path, or query
+    ///   on `www.googleapis.com` (`403 path_not_served`), and refuses any
+    ///   foreign `cwp1_` placeholder or disallowed carrier (`400`) or
+    ///   credential conflict (`400 credential_conflict`).
+    /// - For requests carrying NO `cwp1_` placeholder, delegates to
+    ///   [`Self::forward_antigravity`] so `untouched_forward_allowed` forwards
+    ///   untouched when local network policy permits `www.googleapis.com:443`
+    ///   and refuses on cloud or under restricted policy.
+    pub(super) async fn execute_antigravity_userinfo(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        const USERINFO_PATH: &str = "/oauth2/v2/userinfo";
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = Presented::of_for(&request.headers, SwapCarrier::AntigravityBearer);
+        let validated = self
+            .antigravity_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let presented = match presented {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => {
+                return self
+                    .forward_antigravity(ANTIGRAVITY_USERINFO_HOST, validated)
+                    .await;
+            }
+            Presented::Placeholder(placeholder) => placeholder,
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let operation = BrokerOperationId::parse(crate::antigravity::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        if query_has_google_credential_param(request.query.as_deref()) {
+            return Ok(credential_conflict_response());
+        }
+        if request.method != Method::GET || request.path != USERINFO_PATH || request.query.is_some()
+        {
+            return Ok(path_not_served_response(ANTIGRAVITY_USERINFO_HOST));
+        }
+        let purpose = OAuthPurpose::Operation {
+            slot: request.slot,
+            operation,
+            route: request.route,
+        };
+        let credential = self.antigravity_oauth_credential(lease, &purpose)?;
+        let email = credential
+            .account_hint()
+            .filter(|hint| crate::antigravity_oauth::is_valid_account_hint(hint))
+            .unwrap_or("");
+        let body = serde_json::to_vec(&UserinfoAnswer {
+            email,
+            verified_email: true,
+        })
+        .expect("fixed fields always serialize");
+        drop(credential);
+        Ok(super::token_host::json_response(StatusCode::OK, body))
     }
 
     async fn serve_antigravity(
@@ -303,6 +404,12 @@ where
         )
         .await
     }
+}
+
+#[derive(Serialize)]
+struct UserinfoAnswer<'a> {
+    email: &'a str,
+    verified_email: bool,
 }
 
 fn path_not_served_response(host: &'static str) -> BrokerHttpResponse {

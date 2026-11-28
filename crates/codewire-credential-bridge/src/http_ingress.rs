@@ -11,8 +11,8 @@ use std::net::Ipv6Addr;
 
 use axum::http::{HeaderMap, Method, Uri, header::HOST, uri::Authority};
 use codewire_access::{
-    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST, GEMINI_API_HOST,
-    Refusal, Unforwarded,
+    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
+    ANTIGRAVITY_USERINFO_HOST, GEMINI_API_HOST, Refusal, Unforwarded,
 };
 
 pub use codewire_access::{
@@ -161,7 +161,9 @@ pub fn intercepted_host_route(host: &str) -> Option<(&'static str, &'static str)
         GITHUB_GIT_HOST => Some(("github", "github-https")),
         GITHUB_API_HOST => Some(("github", "github-api")),
         GEMINI_API_HOST => Some(("gemini", "gemini-api")),
-        ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST => Some(("antigravity", "antigravity-api")),
+        ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST | ANTIGRAVITY_USERINFO_HOST => {
+            Some(("antigravity", "antigravity-api"))
+        }
         ANTIGRAVITY_OAUTH_HOST => Some(("antigravity", "antigravity-oauth-token")),
         _ => None,
     }

@@ -8,11 +8,13 @@ use codewire_access::HttpProvider;
 #[cfg(feature = "platform")]
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
-    AvailableGrants, CapabilitySlot, FRONT_DOOR_HOSTS, GEMINI_API_HOST, GITHUB_HOSTS,
+    ANTIGRAVITY_USERINFO_HOST, AvailableGrants, CapabilitySlot, FRONT_DOOR_HOSTS, GEMINI_API_HOST,
+    GITHUB_HOSTS,
 };
 #[cfg(not(feature = "platform"))]
 use codewire_access::{
-    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST, GEMINI_API_HOST,
+    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
+    ANTIGRAVITY_USERINFO_HOST, GEMINI_API_HOST,
 };
 use codewire_egress_policy::intercept::InterceptBinding;
 use futures::StreamExt as _;
@@ -320,6 +322,7 @@ fn slot_hosts(slot: &str) -> &'static [&'static str] {
             ANTIGRAVITY_DAILY_HOST,
             ANTIGRAVITY_PROD_HOST,
             ANTIGRAVITY_OAUTH_HOST,
+            ANTIGRAVITY_USERINFO_HOST,
         ],
         _ => &[],
     }
@@ -715,6 +718,7 @@ fn provider_host(target: &url::Url) -> &'static str {
         Some(ANTIGRAVITY_DAILY_HOST) => ANTIGRAVITY_DAILY_HOST,
         Some(ANTIGRAVITY_PROD_HOST) => ANTIGRAVITY_PROD_HOST,
         Some(ANTIGRAVITY_OAUTH_HOST) => ANTIGRAVITY_OAUTH_HOST,
+        Some(ANTIGRAVITY_USERINFO_HOST) => ANTIGRAVITY_USERINFO_HOST,
         Some(host) if routed_host(host) => "chatgpt-routed-origin",
         _ => "other",
     }
@@ -740,6 +744,7 @@ pub(crate) enum RouteHost {
     AntigravityDaily,
     AntigravityProd,
     AntigravityOAuth,
+    AntigravityUserinfo,
 }
 
 impl RouteHost {
@@ -756,6 +761,7 @@ impl RouteHost {
             Self::AntigravityDaily => ANTIGRAVITY_DAILY_HOST,
             Self::AntigravityProd => ANTIGRAVITY_PROD_HOST,
             Self::AntigravityOAuth => ANTIGRAVITY_OAUTH_HOST,
+            Self::AntigravityUserinfo => ANTIGRAVITY_USERINFO_HOST,
         }
     }
 
@@ -771,7 +777,11 @@ impl RouteHost {
             ("github", "github-api") => &[Self::GitHubApi],
             ("github", "github-https") => &[Self::GitHub],
             ("gemini", "gemini-api") => &[Self::GeminiApi],
-            ("antigravity", "antigravity-api") => &[Self::AntigravityDaily, Self::AntigravityProd],
+            ("antigravity", "antigravity-api") => &[
+                Self::AntigravityDaily,
+                Self::AntigravityProd,
+                Self::AntigravityUserinfo,
+            ],
             ("antigravity", "antigravity-oauth-token") => &[Self::AntigravityOAuth],
             _ => &[],
         }
@@ -869,6 +879,7 @@ fn selected_hosts(
                 ANTIGRAVITY_DAILY_HOST,
                 ANTIGRAVITY_PROD_HOST,
                 ANTIGRAVITY_OAUTH_HOST,
+                ANTIGRAVITY_USERINFO_HOST,
             ][..],
             HttpProvider::AntigravitySignInEnrollment
             | HttpProvider::AntigravityTokenRevocation => &[ANTIGRAVITY_OAUTH_HOST][..],
@@ -939,7 +950,7 @@ fn validate_target(
         Some(GEMINI_API_HOST) => {
             selected.contains(&HttpProvider::GeminiApiKey) && transparent_method(method)
         }
-        Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST) => {
+        Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST | ANTIGRAVITY_USERINFO_HOST) => {
             selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method)
         }
         Some(ANTIGRAVITY_OAUTH_HOST) => {
@@ -1360,6 +1371,19 @@ mod tests {
             RouteHost::interceptable(&github),
             BTreeSet::from(["api.github.com", "github.com"])
         );
+        let antigravity = grants(&[("antigravity", "antigravity-api")]);
+        assert_eq!(
+            RouteHost::interceptable(&antigravity),
+            BTreeSet::from([
+                ANTIGRAVITY_DAILY_HOST,
+                ANTIGRAVITY_PROD_HOST,
+                ANTIGRAVITY_USERINFO_HOST,
+            ])
+        );
+        assert_eq!(
+            RouteHost::intercepted("antigravity", "antigravity-api", ANTIGRAVITY_USERINFO_HOST),
+            Some(RouteHost::AntigravityUserinfo)
+        );
     }
 
     /// Bound, GitHub's two hosts get leaves exactly as far as the grants'
@@ -1533,6 +1557,7 @@ mod tests {
                     "daily-cloudcode-pa.googleapis.com",
                     "cloudcode-pa.googleapis.com",
                     "oauth2.googleapis.com",
+                    "www.googleapis.com",
                 ],
             ),
             (HttpProvider::GitHubOAuth, &["api.github.com", "github.com"]),

@@ -17,7 +17,7 @@ use av_credential_proxy::{
 };
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_LOGIN_OPERATION, ANTIGRAVITY_LOGIN_ROUTE,
-    ANTIGRAVITY_PROD_HOST, CredentialAuthKind, CredentialStatus,
+    ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, CredentialAuthKind, CredentialStatus,
 };
 use http::{HeaderMap, Method};
 use url::Url;
@@ -164,6 +164,18 @@ fn base_url_for_host(host: &str) -> Result<&'static str, CredentialBrokerError> 
     }
 }
 
+/// Base URLs admitted for untouched forwarding only. `www.googleapis.com` is
+/// allowed here for local untouched forwards carrying no Codewire placeholder,
+/// and is deliberately excluded from [`base_url_for_host`] so
+/// [`AntigravityApiAdapter::prepare_credential`] can never inject the real
+/// `cloud-platform` Google OAuth token onto `www.googleapis.com`.
+fn forward_base_url_for_host(host: &str) -> Result<&'static str, CredentialBrokerError> {
+    match host {
+        ANTIGRAVITY_USERINFO_HOST => Ok("https://www.googleapis.com"),
+        _ => base_url_for_host(host),
+    }
+}
+
 /// Credential-free validated request.
 #[derive(Clone)]
 pub struct ValidatedAntigravityRequest(TransparentRequest);
@@ -177,7 +189,7 @@ impl ValidatedAntigravityRequest {
         self,
         host: &str,
     ) -> Result<(Method, Url, HeaderMap, Vec<u8>), CredentialBrokerError> {
-        let base_url = base_url_for_host(host)?;
+        let base_url = forward_base_url_for_host(host)?;
         let target = self.0.target(base_url)?;
         let TransparentRequest {
             method,

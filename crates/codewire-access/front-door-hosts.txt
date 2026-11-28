@@ -10,3 +10,4 @@ generativelanguage.googleapis.com
 github.com
 oauth2.googleapis.com
 platform.claude.com
+www.googleapis.com

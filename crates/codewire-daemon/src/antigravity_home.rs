@@ -37,13 +37,38 @@ use crate::private_files::{Entry, FileOwner, OwnedEntry, PrivateDirectory};
 /// Container-local state: a new container starts empty.
 pub const ANTIGRAVITY_LOGIN_STATE_DIRECTORY: &str = "/tmp/codewire-antigravity-login";
 pub const ANTIGRAVITY_LOGIN_LAPSE: Duration = crate::agent_login::LOGIN_LAPSE;
+/// Antigravity CLI's user settings file in `~/.gemini/antigravity-cli`.
+pub const ANTIGRAVITY_SETTINGS_FILE_NAME: &str = "settings.json";
+/// Default color scheme set when `colorScheme` is absent or not a string.
+pub const ANTIGRAVITY_DEFAULT_COLOR_SCHEME: &str = "colorblind-friendly dark";
 const CONFIG_DIR_MODE: u32 = 0o700;
 const TOKEN_FILE_MODE: u32 = PRIVATE_FILE_MODE;
+const SETTINGS_FILE_MODE: u32 = PRIVATE_FILE_MODE;
 const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const MAX_LEFTOVERS: usize = 64;
 const MANAGED_EXPIRY_RFC3339: &str = "2099-01-01T00:00:00Z";
 
-/// One home's Antigravity CLI token path and optional file owner.
+/// What one settings pass did. It names no file contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntigravitySettingsSync {
+    /// `~/.gemini/antigravity-cli/settings.json` was missing and now holds
+    /// the defaults and trusted workspaces.
+    Created,
+    /// Missing onboarding flags, color scheme, or trusted workspaces were
+    /// added to the existing file.
+    Marked,
+    /// Every required setting and trusted workspace was already present:
+    /// nothing was written.
+    Current,
+    /// The home, `~/.gemini`, `~/.gemini/antigravity-cli`, or the file is the
+    /// user's (a symlink, another uid's or oversized file, invalid JSON, a
+    /// non-object, or a non-string-array `trustedWorkspaces`), or the file
+    /// changed while it was checked. Nothing was touched.
+    UserOwned,
+}
+
+/// One home's Antigravity CLI config/token paths and optional file owner.
 #[derive(Clone, Debug)]
 pub struct AntigravityHome {
     root: PathBuf,
@@ -68,6 +93,92 @@ impl AntigravityHome {
             .join(ANTIGRAVITY_CONFIG_PARENT_DIR)
             .join(ANTIGRAVITY_CONFIG_DIR_NAME)
             .join(ANTIGRAVITY_TOKEN_FILE_NAME)
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root
+            .join(ANTIGRAVITY_CONFIG_PARENT_DIR)
+            .join(ANTIGRAVITY_CONFIG_DIR_NAME)
+            .join(ANTIGRAVITY_SETTINGS_FILE_NAME)
+    }
+
+    /// Prepare `~/.gemini/antigravity-cli/settings.json` before the daemon
+    /// listens so `agy` skips first-run color scheme, onboarding, and
+    /// workspace-trust prompts. A failure is logged and never stops the daemon.
+    pub fn prepare(&self, workspace_root: &Path) {
+        match self.sync_settings(workspace_root) {
+            Ok(outcome) => {
+                tracing::info!(
+                    antigravity_settings = ?outcome,
+                    "Antigravity CLI settings prepared"
+                );
+            }
+            Err(error) => tracing::warn!(
+                error_kind = ?error.kind(),
+                "Antigravity CLI settings unavailable; agy may stop at a first-run screen"
+            ),
+        }
+    }
+
+    /// Atomically read/merge/write `~/.gemini/antigravity-cli/settings.json`
+    /// so color scheme, onboarding completion flags, and trusted workspaces
+    /// (the workspace root, the user's home directory, and all discovered Git
+    /// repositories under `workspace_root`) are present while preserving any
+    /// existing user-configured keys.
+    pub fn sync_settings(&self, workspace_root: &Path) -> io::Result<AntigravitySettingsSync> {
+        let folders = crate::claude_home::trusted_folders(workspace_root);
+        self.sync_settings_with_folders(&folders)
+    }
+
+    /// [`Self::sync_settings`] using an already-discovered `trusted_folders`
+    /// slice (workspace root first, followed by discovered Git repositories).
+    pub(crate) fn sync_settings_with_folders(
+        &self,
+        workspace_folders: &[String],
+    ) -> io::Result<AntigravitySettingsSync> {
+        let Some(config) = open_config(&self.root, true, self.owner)? else {
+            return Ok(AntigravitySettingsSync::UserOwned);
+        };
+        let trusted = required_trusted_workspaces(&self.root, workspace_folders);
+        let temporary = format!(
+            ".{ANTIGRAVITY_SETTINGS_FILE_NAME}.codewire.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entry = match config.read(ANTIGRAVITY_SETTINGS_FILE_NAME, MAX_SETTINGS_BYTES)? {
+            Entry::Absent => {
+                let created = config.install_new(
+                    &temporary,
+                    ANTIGRAVITY_SETTINGS_FILE_NAME,
+                    &render_settings(default_settings(&trusted))?,
+                    SETTINGS_FILE_MODE,
+                )?;
+                return Ok(if created {
+                    AntigravitySettingsSync::Created
+                } else {
+                    AntigravitySettingsSync::UserOwned
+                });
+            }
+            Entry::Foreign => return Ok(AntigravitySettingsSync::UserOwned),
+            Entry::Owned(entry) => entry,
+        };
+        let contents = match merge_settings(&entry.contents, &trusted)? {
+            SettingsMerge::NotOurs => return Ok(AntigravitySettingsSync::UserOwned),
+            SettingsMerge::Current => return Ok(AntigravitySettingsSync::Current),
+            SettingsMerge::Merged(contents) => contents,
+        };
+        let replaced = config.replace_unchanged(
+            &temporary,
+            ANTIGRAVITY_SETTINGS_FILE_NAME,
+            &entry,
+            MAX_SETTINGS_BYTES,
+            &contents,
+            entry.mode & SETTINGS_FILE_MODE,
+        )?;
+        Ok(if replaced {
+            AntigravitySettingsSync::Marked
+        } else {
+            AntigravitySettingsSync::UserOwned
+        })
     }
 
     /// Remove Codewire's managed Antigravity token file, leaving any user-owned
@@ -119,6 +230,7 @@ impl From<Result<OpenedAntigravityLogin, LoginFailure>> for AntigravityLoginDeli
 #[derive(Debug)]
 pub struct AntigravityLoginWriter {
     home: PathBuf,
+    workspace_root: Option<PathBuf>,
     owner: Option<FileOwner>,
     state: LoginState,
     failing_since: Option<u64>,
@@ -134,6 +246,7 @@ impl AntigravityLoginWriter {
     ) -> Self {
         Self {
             home: home.into(),
+            workspace_root: None,
             owner: None,
             state: LoginState::load(state_directory.into(), generation, "antigravity"),
             failing_since: Some(now_unix),
@@ -148,6 +261,11 @@ impl AntigravityLoginWriter {
 
     pub fn for_owner(mut self, owner: FileOwner) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(workspace_root.into());
         self
     }
 
@@ -219,7 +337,20 @@ impl AntigravityLoginWriter {
         let Some(config) = open_config(&self.home, true, self.owner)? else {
             return Ok(AntigravityLoginSync::UserOwned);
         };
-        self.install(&config, binding, &login)
+        let outcome = self.install(&config, binding, &login)?;
+        if let Some(workspace_root) = &self.workspace_root {
+            let mut agy_home = AntigravityHome::new(&self.home);
+            if let Some(owner) = self.owner {
+                agy_home = agy_home.for_owner(owner);
+            }
+            if let Err(error) = agy_home.sync_settings(workspace_root) {
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    "Antigravity CLI settings could not be synced after token delivery"
+                );
+            }
+        }
+        Ok(outcome)
     }
 
     fn install(
@@ -445,6 +576,97 @@ fn remove(config: &PrivateDirectory) -> io::Result<Removal> {
     }
 }
 
+enum SettingsMerge {
+    NotOurs,
+    Current,
+    Merged(Vec<u8>),
+}
+
+/// Ordered, deduplicated workspaces that must appear in `trustedWorkspaces`:
+/// the workspace root (first in `workspace_folders`), the user's home
+/// directory, and every discovered Git repository under the workspace root.
+fn required_trusted_workspaces(home_root: &Path, workspace_folders: &[String]) -> Vec<String> {
+    let mut required = Vec::with_capacity(workspace_folders.len() + 1);
+    let mut push_unique = |path: String| {
+        if !required.iter().any(|existing| existing == &path) {
+            required.push(path);
+        }
+    };
+    if let Some(workspace_root) = workspace_folders.first() {
+        push_unique(workspace_root.clone());
+    }
+    push_unique(home_root.to_string_lossy().into_owned());
+    for repo in workspace_folders.iter().skip(1) {
+        push_unique(repo.clone());
+    }
+    required
+}
+
+fn default_settings(trusted: &[String]) -> Map<String, Value> {
+    let mut settings = Map::new();
+    apply_settings_defaults(&mut settings, trusted);
+    settings
+}
+
+fn merge_settings(contents: &[u8], trusted: &[String]) -> io::Result<SettingsMerge> {
+    let Ok(Value::Object(mut settings)) = serde_json::from_slice(contents) else {
+        return Ok(SettingsMerge::NotOurs);
+    };
+    if let Some(existing) = settings.get("trustedWorkspaces") {
+        let Some(items) = existing.as_array() else {
+            return Ok(SettingsMerge::NotOurs);
+        };
+        if !items.iter().all(Value::is_string) {
+            return Ok(SettingsMerge::NotOurs);
+        }
+    }
+    if !apply_settings_defaults(&mut settings, trusted) {
+        return Ok(SettingsMerge::Current);
+    }
+    render_settings(settings).map(SettingsMerge::Merged)
+}
+
+fn apply_settings_defaults(settings: &mut Map<String, Value>, trusted: &[String]) -> bool {
+    let mut changed = false;
+    if !settings.get("colorScheme").is_some_and(Value::is_string) {
+        settings.insert(
+            "colorScheme".to_owned(),
+            Value::String(ANTIGRAVITY_DEFAULT_COLOR_SCHEME.to_owned()),
+        );
+        changed = true;
+    }
+    for key in ["consumerOnboardingComplete", "enterpriseOnboardingComplete"] {
+        if settings.get(key) != Some(&Value::Bool(true)) {
+            settings.insert(key.to_owned(), Value::Bool(true));
+            changed = true;
+        }
+    }
+    let workspaces = settings
+        .entry("trustedWorkspaces".to_owned())
+        .or_insert_with(|| {
+            changed = true;
+            Value::Array(Vec::new())
+        });
+    if let Value::Array(items) = workspaces {
+        for folder in trusted {
+            if !items
+                .iter()
+                .any(|existing| existing.as_str() == Some(folder.as_str()))
+            {
+                items.push(Value::String(folder.clone()));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn render_settings(settings: Map<String, Value>) -> io::Result<Vec<u8>> {
+    let mut output = serde_json::to_vec_pretty(&settings).map_err(io::Error::other)?;
+    output.push(b'\n');
+    Ok(output)
+}
+
 fn temporary_name(purpose: &str) -> String {
     format!(
         ".{ANTIGRAVITY_TOKEN_FILE_NAME}.codewire.{}.{purpose}",
@@ -476,7 +698,8 @@ pub(crate) fn login_writer(
         bridge.environment_generation,
         unix_now(),
     )
-    .intercepting();
+    .intercepting()
+    .with_workspace_root(&config.workspace_root);
     if let Some(owner) = owner {
         writer = writer.for_owner(owner);
     }

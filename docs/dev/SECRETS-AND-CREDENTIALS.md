@@ -1067,7 +1067,8 @@ retirement direction above (#6280) and closing the loopback egress-policy bypass
 
 Owner approved the plan (2026-11-25T21:33Z and 2026-11-25T21:35Z, #6555):
 built-in public installed-app OAuth client constants (zero OpenBao dependency
-for `--cloud` or `--local`) and permanent exclusion of `www.googleapis.com`.
+for `--cloud` or `--local`) and never injecting the real `cloud-platform` token
+onto `www.googleapis.com`.
 
 - **Ownership and lifecycle:** Personal sign-in only (`CredentialAuthKind::OAuth`;
   organizations cannot hold or bind it). Enrolled via `cw credentials
@@ -1185,16 +1186,29 @@ for `--cloud` or `--local`) and permanent exclusion of `www.googleapis.com`.
       `selected_credential_only` to every bound host, binding
       `oauth2.googleapis.com` while `antigravity` is selected also refuses
       unrelated `oauth2.googleapis.com` traffic in that Sandbox.
-  - **`www.googleapis.com` permanently excluded:** `www.googleapis.com` is
-    **not** bound in the front door and Codewire never injects the Antigravity
-    token onto `GET /oauth2/v2/userinfo` or any other path of
-    `www.googleapis.com` (binding a shared GCP API host with a
-    `cloud-platform`-scoped token creates unacceptable blast radius and breaks
-    unrelated GCS/Drive traffic under hosted `selected_credential_only`).
-    `id_token_email` is already supplied in `antigravity-oauth-token`; a
-    `cwp1_` placeholder reaching unbound `www.googleapis.com` is an opaque
-    per-environment HMAC tag carrying zero provider material and safely
-    receives a non-fatal 401.
+  - `www.googleapis.com` on port 443 (capability slot `antigravity`, route
+    `antigravity-api`):
+    - Bound for `antigravity` strictly to answer `GET /oauth2/v2/userinfo` (no
+      query string) locally in `codewire-credential-broker` from the leased
+      credential's `account_hint` (`200 OK`, `content-type: application/json`,
+      `{"email":"<account_hint>","verified_email":true}`, omitting `"picture"`
+      so `agy`'s `fetchPeopleInfo` skips avatar download) when carrying this
+      environment's `cwp1_` placeholder in `Authorization: Bearer <cwp1_...>`
+      with no credential conflict. Codewire **never** dials `www.googleapis.com`
+      with or injects the real `cloud-platform`-scoped Google OAuth token onto
+      `www.googleapis.com` (`AntigravityApiAdapter::prepare_credential` refuses
+      `www.googleapis.com`).
+    - Our `cwp1_` placeholder on any other method, path, or query of
+      `www.googleapis.com` is refused (`403 path_not_served`); a foreign
+      `cwp1_` placeholder, disallowed carrier, or query placeholder is refused
+      (`400`); and a credential conflict header or `key`/`access_token` query
+      parameter alongside our Bearer placeholder is refused
+      (`400 credential_conflict`).
+    - Requests to `www.googleapis.com` carrying no `cwp1_` placeholder follow
+      the standard untouched-forward rule (`untouched_forward_allowed`):
+      forwarded untouched locally when the network policy allows
+      `www.googleapis.com:443` by rule (`NameNotAllowed` otherwise), and
+      refused (`403 selected_credential_only`) in a hosted Sandbox.
 - **Shape scan:** `scripts/ci/verify/scan-token-shapes.py` promotes
   `"google-oauth"` (`ya29\.`) and `"jwt-google"` (already in `SHAPES` /
   `PROVIDER_ISSUERS`) into `BOUND_SHAPES`, adds Google refresh tokens

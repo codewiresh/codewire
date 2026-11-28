@@ -250,7 +250,9 @@ async fn apply_epoch(
     let prev_clients = *current_clients;
     let sync_codex = codex_home.clone();
     let sync_claude = claude_home.clone();
+    let sync_antigravity = antigravity_home.clone();
     let sync_home_root = base_config.home_root.clone();
+    let sync_workspace_root = base_config.workspace_root.clone();
     let sync_gh = gh_config.cloned();
     let sync_interception = effective_config.interception.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -264,6 +266,11 @@ async fn apply_epoch(
                 && !prev_clients.contains(ManagedCredentialClient::Anthropic)
             {
                 let _ = sync_claude.sync(next_clients);
+            }
+            if next_clients.contains(ManagedCredentialClient::Antigravity)
+                && !prev_clients.contains(ManagedCredentialClient::Antigravity)
+            {
+                let _ = sync_antigravity.sync_settings(&sync_workspace_root);
             }
             if next_clients.contains(ManagedCredentialClient::Ssh)
                 && !prev_clients.contains(ManagedCredentialClient::Ssh)
