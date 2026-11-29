@@ -74,6 +74,10 @@ class SandboxIdentityFixture:
         self.record("ResumeIdentityMinting", request)
         return pb.ResumeIdentityMintingResponse(changed=False)
 
+    def mint_local_identity_token(self, request, ctx):
+        self.record("MintLocalIdentityToken", request)
+        return pb.MintLocalIdentityTokenResponse(token="synthetic-local-jwt", expires_at=1800000000)
+
 
 class SandboxIdentityTestCase(unittest.TestCase):
     def setUp(self):

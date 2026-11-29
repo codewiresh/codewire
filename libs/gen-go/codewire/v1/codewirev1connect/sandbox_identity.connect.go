@@ -54,6 +54,9 @@ const (
 	// SandboxIdentityServiceResumeIdentityMintingProcedure is the fully-qualified name of the
 	// SandboxIdentityService's ResumeIdentityMinting RPC.
 	SandboxIdentityServiceResumeIdentityMintingProcedure = "/codewire.v1.SandboxIdentityService/ResumeIdentityMinting"
+	// SandboxIdentityServiceMintLocalIdentityTokenProcedure is the fully-qualified name of the
+	// SandboxIdentityService's MintLocalIdentityToken RPC.
+	SandboxIdentityServiceMintLocalIdentityTokenProcedure = "/codewire.v1.SandboxIdentityService/MintLocalIdentityToken"
 )
 
 // SandboxIdentityServiceClient is a client for the codewire.v1.SandboxIdentityService service.
@@ -84,6 +87,14 @@ type SandboxIdentityServiceClient interface {
 	// ResumeIdentityMinting removes the stop StopIdentityMinting made for the
 	// same target. Resuming an organization leaves its Sandboxes' own stops.
 	ResumeIdentityMinting(context.Context, *connect.Request[v1.ResumeIdentityMintingRequest]) (*connect.Response[v1.ResumeIdentityMintingResponse], error)
+	// MintLocalIdentityToken issues a short-lived ES256 OIDC workload identity
+	// token for a local VM owned by the signed-in caller in `org_id` (#6755).
+	// The token carries `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`,
+	// `owner_user_id`, and `org_id`, with a lifetime capped at 300 seconds.
+	// Refused when sandbox identity is disabled, when an API key is presented,
+	// when the caller is not an active member of `org_id`, when the organization
+	// is stopped/suspended/deleting, or when `resource` is not registered.
+	MintLocalIdentityToken(context.Context, *connect.Request[v1.MintLocalIdentityTokenRequest]) (*connect.Response[v1.MintLocalIdentityTokenResponse], error)
 }
 
 // NewSandboxIdentityServiceClient constructs a client for the codewire.v1.SandboxIdentityService
@@ -141,6 +152,12 @@ func NewSandboxIdentityServiceClient(httpClient connect.HTTPClient, baseURL stri
 			connect.WithSchema(sandboxIdentityServiceMethods.ByName("ResumeIdentityMinting")),
 			connect.WithClientOptions(opts...),
 		),
+		mintLocalIdentityToken: connect.NewClient[v1.MintLocalIdentityTokenRequest, v1.MintLocalIdentityTokenResponse](
+			httpClient,
+			baseURL+SandboxIdentityServiceMintLocalIdentityTokenProcedure,
+			connect.WithSchema(sandboxIdentityServiceMethods.ByName("MintLocalIdentityToken")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -153,6 +170,7 @@ type sandboxIdentityServiceClient struct {
 	removeIdentityAudience       *connect.Client[v1.RemoveIdentityAudienceRequest, v1.RemoveIdentityAudienceResponse]
 	stopIdentityMinting          *connect.Client[v1.StopIdentityMintingRequest, v1.StopIdentityMintingResponse]
 	resumeIdentityMinting        *connect.Client[v1.ResumeIdentityMintingRequest, v1.ResumeIdentityMintingResponse]
+	mintLocalIdentityToken       *connect.Client[v1.MintLocalIdentityTokenRequest, v1.MintLocalIdentityTokenResponse]
 }
 
 // GetEnvironmentIdentityGroups calls
@@ -192,6 +210,11 @@ func (c *sandboxIdentityServiceClient) ResumeIdentityMinting(ctx context.Context
 	return c.resumeIdentityMinting.CallUnary(ctx, req)
 }
 
+// MintLocalIdentityToken calls codewire.v1.SandboxIdentityService.MintLocalIdentityToken.
+func (c *sandboxIdentityServiceClient) MintLocalIdentityToken(ctx context.Context, req *connect.Request[v1.MintLocalIdentityTokenRequest]) (*connect.Response[v1.MintLocalIdentityTokenResponse], error) {
+	return c.mintLocalIdentityToken.CallUnary(ctx, req)
+}
+
 // SandboxIdentityServiceHandler is an implementation of the codewire.v1.SandboxIdentityService
 // service.
 type SandboxIdentityServiceHandler interface {
@@ -221,6 +244,14 @@ type SandboxIdentityServiceHandler interface {
 	// ResumeIdentityMinting removes the stop StopIdentityMinting made for the
 	// same target. Resuming an organization leaves its Sandboxes' own stops.
 	ResumeIdentityMinting(context.Context, *connect.Request[v1.ResumeIdentityMintingRequest]) (*connect.Response[v1.ResumeIdentityMintingResponse], error)
+	// MintLocalIdentityToken issues a short-lived ES256 OIDC workload identity
+	// token for a local VM owned by the signed-in caller in `org_id` (#6755).
+	// The token carries `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`,
+	// `owner_user_id`, and `org_id`, with a lifetime capped at 300 seconds.
+	// Refused when sandbox identity is disabled, when an API key is presented,
+	// when the caller is not an active member of `org_id`, when the organization
+	// is stopped/suspended/deleting, or when `resource` is not registered.
+	MintLocalIdentityToken(context.Context, *connect.Request[v1.MintLocalIdentityTokenRequest]) (*connect.Response[v1.MintLocalIdentityTokenResponse], error)
 }
 
 // NewSandboxIdentityServiceHandler builds an HTTP handler from the service implementation. It
@@ -274,6 +305,12 @@ func NewSandboxIdentityServiceHandler(svc SandboxIdentityServiceHandler, opts ..
 		connect.WithSchema(sandboxIdentityServiceMethods.ByName("ResumeIdentityMinting")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sandboxIdentityServiceMintLocalIdentityTokenHandler := connect.NewUnaryHandler(
+		SandboxIdentityServiceMintLocalIdentityTokenProcedure,
+		svc.MintLocalIdentityToken,
+		connect.WithSchema(sandboxIdentityServiceMethods.ByName("MintLocalIdentityToken")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.SandboxIdentityService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SandboxIdentityServiceGetEnvironmentIdentityGroupsProcedure:
@@ -290,6 +327,8 @@ func NewSandboxIdentityServiceHandler(svc SandboxIdentityServiceHandler, opts ..
 			sandboxIdentityServiceStopIdentityMintingHandler.ServeHTTP(w, r)
 		case SandboxIdentityServiceResumeIdentityMintingProcedure:
 			sandboxIdentityServiceResumeIdentityMintingHandler.ServeHTTP(w, r)
+		case SandboxIdentityServiceMintLocalIdentityTokenProcedure:
+			sandboxIdentityServiceMintLocalIdentityTokenHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -325,4 +364,8 @@ func (UnimplementedSandboxIdentityServiceHandler) StopIdentityMinting(context.Co
 
 func (UnimplementedSandboxIdentityServiceHandler) ResumeIdentityMinting(context.Context, *connect.Request[v1.ResumeIdentityMintingRequest]) (*connect.Response[v1.ResumeIdentityMintingResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.ResumeIdentityMinting is not implemented"))
+}
+
+func (UnimplementedSandboxIdentityServiceHandler) MintLocalIdentityToken(context.Context, *connect.Request[v1.MintLocalIdentityTokenRequest]) (*connect.Response[v1.MintLocalIdentityTokenResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.MintLocalIdentityToken is not implemented"))
 }

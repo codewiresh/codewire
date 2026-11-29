@@ -9,10 +9,10 @@ use codewire_proto::codewire::v1::{
     EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
     GetEnvironmentIdentityGroupsResponse, IdentityAudience, IdentityAudienceGroups,
     IdentityGroupUser, IdentityGroupUserReason, ListIdentityAudiencesRequest,
-    ListIdentityAudiencesResponse, RegisterIdentityAudienceRequest,
-    RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest,
-    RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse,
-    SandboxIdentityService, SetEnvironmentIdentityGroupsRequest,
+    ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
+    RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse,
+    RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest,
+    ResumeIdentityMintingResponse, SandboxIdentityService, SetEnvironmentIdentityGroupsRequest,
     SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
@@ -28,15 +28,24 @@ use crate::api::identity::groups::{
 };
 use crate::api::identity::stops::{StopTarget, resume_minting, stop_minting};
 use crate::identity::audience::AudienceDenylist;
+use crate::identity::mint::{IdentityMinting, LocalMintRequest, MintRefusal};
 
-pub fn router(pool: PgPool, denylist: AudienceDenylist) -> connectrpc::Router {
-    connectrpc::Router::new()
-        .add_service(Arc::new(SandboxIdentityConnectService { pool, denylist }))
+pub fn router(
+    pool: PgPool,
+    denylist: AudienceDenylist,
+    minting: Option<Arc<IdentityMinting>>,
+) -> connectrpc::Router {
+    connectrpc::Router::new().add_service(Arc::new(SandboxIdentityConnectService {
+        pool,
+        denylist,
+        minting,
+    }))
 }
 
 struct SandboxIdentityConnectService {
     pool: PgPool,
     denylist: AudienceDenylist,
+    minting: Option<Arc<IdentityMinting>>,
 }
 
 #[allow(refining_impl_trait)]
@@ -201,6 +210,59 @@ impl SandboxIdentityService for SandboxIdentityConnectService {
             ..Default::default()
         })
     }
+
+    async fn mint_local_identity_token(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, MintLocalIdentityTokenRequest>,
+    ) -> ServiceResult<MintLocalIdentityTokenResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let response = mint_local_for_user(
+            self.minting.as_deref(),
+            &user,
+            request.org_id,
+            request.vm_id,
+            request.resource,
+            request.environment_name,
+        )
+        .await?;
+        connectrpc::Response::ok(response)
+    }
+}
+
+async fn mint_local_for_user(
+    minting: Option<&IdentityMinting>,
+    user: &codewire_server_core::auth::AuthUser,
+    org_id: &str,
+    vm_id: &str,
+    resource: &str,
+    environment_name: Option<&str>,
+) -> Result<MintLocalIdentityTokenResponse, connectrpc::ConnectError> {
+    if user.via_api_key {
+        return Err(MintRefusal::IdentityStopped.connect());
+    }
+    let Some(minting) = minting else {
+        return Err(MintRefusal::IdentityUnavailable.connect());
+    };
+    let issued = minting
+        .mint_local(
+            LocalMintRequest {
+                org_id,
+                owner_user_id: &user.user_id,
+                vm_id,
+                resource,
+                environment_name,
+            },
+            Utc::now(),
+        )
+        .await
+        .map_err(MintRefusal::connect)?;
+    Ok(MintLocalIdentityTokenResponse {
+        token: issued.token.to_string(),
+        expires_at: issued.expires_at,
+        ..Default::default()
+    })
 }
 
 fn target(environment_id: &str) -> StopTarget<'_> {
@@ -284,5 +346,57 @@ fn proto_audience(view: AudienceView) -> IdentityAudience {
         created_by: view.created_by,
         created_at: Some(proto_timestamp(view.created_at)).into(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codewire_server_core::auth::AuthUser;
+    use connectrpc::ErrorCode;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn mint_local_is_refused_when_sandbox_identity_is_disabled() {
+        let user = AuthUser {
+            user_id: "user_1".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let error = mint_local_for_user(
+            None,
+            &user,
+            "org_1",
+            "7b1f2e3d-4c5b-4a69-8877-665544332211",
+            "https://k8s.walk.example",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message.as_deref(), Some("identity_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn mint_local_refuses_api_keys() {
+        let user = AuthUser {
+            user_id: "user_1".into(),
+            org_id: Some("org_1".into()),
+            is_admin: false,
+            via_api_key: true,
+        };
+        let error = mint_local_for_user(
+            None,
+            &user,
+            "org_1",
+            "7b1f2e3d-4c5b-4a69-8877-665544332211",
+            "https://k8s.walk.example",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.message.as_deref(), Some("identity_stopped"));
     }
 }

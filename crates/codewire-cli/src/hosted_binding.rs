@@ -521,7 +521,7 @@ fn identity_refusal(error: &ConnectError) -> IdentityRefusal {
             IdentityRefusal::IdentityUnavailable | IdentityRefusal::KeyNotYetPublished => {
                 error.code == ErrorCode::Unavailable
             }
-            IdentityRefusal::Unrecognized => false,
+            IdentityRefusal::LocalLoginRequired | IdentityRefusal::Unrecognized => false,
         });
     let added_later = || {
         error.message.as_deref().is_some_and(|message| {

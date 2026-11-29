@@ -31,6 +31,7 @@ nothing yet (#4667), and no release has these. The contract is
 | `identity-rotation` | #4662 | not yet observed | not yet observed |
 | `identity-audit` | #4663, #4664 | observed (2026-11-24) | not yet observed |
 | `identity-files` | #4664 | observed, except the dashboard's files view (2026-11-25) | not yet observed |
+| `identity-local-vm` | #6755 | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -398,6 +399,48 @@ nothing yet (#4667), and no release has these. The contract is
   - The daemon log names the audience and file at each change, and holds no
     token.
   - The dashboard's files view is not yet observed.
+
+## 13. `identity-local-vm`: a local VM mints tokens when signed in via `cw login` and fails closed offline
+
+- **Entry points:** `cw --local`, `cw login`, `cw logout`, `cw identity token
+  --resource URI`, `/codewire/run/identity.sock`, and
+  `/codewire/run/identity/NAME.jwt` inside a local VM on Linux and macOS.
+- **States to exercise:**
+  - a local VM started while signed in to an organization via `cw login` with a
+    registered audience (and a `--file` audience);
+  - a local VM when signed out on the host (offline / no active org login);
+  - an unregistered audience, and an organization kill switch (`cw identity
+    stop --org`);
+  - an OpenBao / verifier JWT role that matches `codewire.sh.placement`.
+- **Driving it:**
+  1. On the host, sign out (`cw logout`). Inside a running local VM:
+     `cw identity token --resource https://k8s.walk.example` exits `2` and
+     prints
+     `✗ Mint sandbox identity token: local OIDC identity requires an active organization login; run 'cw login' on the host.`
+     No `/codewire/run/identity/*.jwt` files exist.
+  2. On the host, sign in to `$ORG` with `cw login` (and `cw org set $ORG`).
+     Inside the local VM:
+     - `stat -c '%a' /codewire/run/identity.sock` prints `600`, and
+       `stat -f -c %T /codewire/run` prints `tmpfs`.
+     - `cw identity token --resource https://k8s.walk.example` prints a compact
+       ES256 JWS whose decoded claims carry `iss: "$ISSUER_BASE/orgs/$ORG"`,
+       `aud: "https://k8s.walk.example"`, `exp - iat <= 300`,
+       `groups: ["$ORG:all"]`, and
+       `codewire.sh: {"org_id": "$ORG", "sandbox_id": "local:<vm_uuid>", "placement": "local", "owner_user_id": "<user_id>"}`.
+     - An OpenBao JWT role trusting `$ISSUER_BASE/orgs/$ORG` with no placement
+       restriction accepts the token; a role pinned to
+       `codewire.sh.placement == "cloud"` refuses it.
+  3. With a `--file vault` audience registered in `$ORG`,
+     `/codewire/run/identity/vault.jwt` appears (`0600`, directory `0700`,
+     `tmpfs`) and stays refreshed at half life.
+  4. Run `cw identity stop --org` and verify renewal fails with
+     `identity_stopped` and `/codewire/run/identity/vault.jwt` is deleted. Run
+     `cw identity resume --org` to restore.
+- **Proof:** the offline exit code and message, decoded JWT claims (including
+  `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`, `owner_user_id`, and
+  TTL `<= 300`), verifier accept/refuse responses, `stat` lines, and one
+  `identity_mints` row per signature with `environment_id = "local:<vm_uuid>"`.
+- **Observed:** not yet observed.
 
 ## The other steps
 

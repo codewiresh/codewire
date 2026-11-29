@@ -530,13 +530,18 @@ impl TemporalSettings {
 fn sandbox_identity_router(
     api_state: &codewire_orchestration::api::ApiState,
     identity: Option<&(Box<IdentitySettings>, SocketAddr)>,
+    minting: Option<Arc<codewire_orchestration::identity::mint::IdentityMinting>>,
 ) -> connectrpc::Router {
     let denylist = codewire_orchestration::identity::audience::AudienceDenylist::for_deployment(
         &api_state.frontend_url,
         &api_state.preview_base_domain,
         identity.map(|(settings, _)| settings.issuer_base.as_str()),
     );
-    codewire_orchestration::connect::sandbox_identity::router(api_state.pool.clone(), denylist)
+    codewire_orchestration::connect::sandbox_identity::router(
+        api_state.pool.clone(),
+        denylist,
+        minting,
+    )
 }
 
 /// The routes of what a Sandbox may reach and do, and what it did: platform
@@ -969,7 +974,7 @@ async fn main() -> anyhow::Result<()> {
         .with_egress(egress_settings)
         .with_reserved_hosts(secrets.reserved_hosts().clone())
         .with_server_url(&api_state.frontend_url)
-        .with_identity(identity_minting),
+        .with_identity(identity_minting.clone()),
     );
     // There is no plaintext form: inside a cluster it serves TLS with the
     // internal identity, and outside one no workspace exists to call it, so
@@ -1017,7 +1022,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let app = AppBuilder::new("codewire-orchestration")
         .with_unary_connect_routes_auth(
-            sandbox_identity_router(&api_state, identity.as_ref()),
+            sandbox_identity_router(&api_state, identity.as_ref(), identity_minting),
             connect_auth.clone(),
         )
         .with_health_and_db_probe(pool.clone(), move || {

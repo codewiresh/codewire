@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use super::IdentityFile;
-use crate::private_files::PrivateDirectory;
+use crate::private_files::{FileOwner, PrivateDirectory};
 
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -36,13 +36,13 @@ impl From<io::Error> for Unusable {
     }
 }
 
-/// The directory at `path` when it exists as the daemon's own, created by
-/// nobody.
-fn existing(path: &Path) -> io::Result<Option<PrivateDirectory>> {
+/// The directory at `path` when it exists as the daemon's own (or `owner`'s),
+/// created by nobody.
+fn existing(path: &Path, owner: Option<FileOwner>) -> io::Result<Option<PrivateDirectory>> {
     let (Some(parent), Some(name)) = (path.parent(), file_name(path)) else {
         return Ok(None);
     };
-    match PrivateDirectory::open_home(parent)? {
+    match PrivateDirectory::open_home_for(parent, owner)? {
         Some(parent) => match parent.open_child(name) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             opened => opened,
@@ -57,8 +57,8 @@ fn file_name(path: &Path) -> Option<&str> {
 
 /// Remove every `*.jwt` and `.*.tmp` an earlier daemon in this Pod left in
 /// the directory at `path`, if there is one. Nothing is created.
-pub(super) fn remove_leftovers(path: &Path) -> io::Result<()> {
-    let Some(directory) = existing(path)? else {
+pub(super) fn remove_leftovers(path: &Path, owner: Option<FileOwner>) -> io::Result<()> {
+    let Some(directory) = existing(path, owner)? else {
         return Ok(());
     };
     for name in directory.names_with_prefix("", MAX_LEFTOVERS)? {
@@ -75,11 +75,15 @@ impl TokenDirectory {
     /// wider mode through its descriptor, then check through the same
     /// descriptor that it is on a memory file system. `/codewire/run` may be
     /// root's (a volume's root) or the daemon's.
-    pub(super) fn open(path: &Path, in_memory: MemoryCheck) -> Result<Self, Unusable> {
+    pub(super) fn open(
+        path: &Path,
+        in_memory: MemoryCheck,
+        owner: Option<FileOwner>,
+    ) -> Result<Self, Unusable> {
         let (Some(parent), Some(name)) = (path.parent(), file_name(path)) else {
             return Err(Unusable::NotPrivate);
         };
-        let parent = PrivateDirectory::open_home(parent)?.ok_or(Unusable::NotPrivate)?;
+        let parent = PrivateDirectory::open_home_for(parent, owner)?.ok_or(Unusable::NotPrivate)?;
         let directory = parent
             .open_or_create_child(name, DIRECTORY_MODE)?
             .ok_or(Unusable::NotPrivate)?;

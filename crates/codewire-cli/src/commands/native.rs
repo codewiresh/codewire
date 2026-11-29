@@ -14,7 +14,7 @@ use super::native_progress::NativeProgress;
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::runner_service::{RunnerEntrypointConfig, serve_runner};
 use codewire_local_vmm::supervisor::{
-    NativeRuntimeConfig, NativeSupervisorClient, inspect_orphans, serve_supervisor,
+    NativeRuntimeConfig, NativeSupervisorClient, inspect_orphans, serve_supervisor_with_identity,
 };
 use codewire_local_vmm::workspace::{
     WorkspaceSelection, WorkspaceSourceMode, resolve_workspace_mode,
@@ -36,6 +36,7 @@ pub(crate) mod dev_store;
 pub(crate) mod error_view;
 pub(crate) mod host_create;
 mod host_support;
+mod identity;
 mod info_text;
 mod lifecycle;
 mod local_https;
@@ -91,15 +92,21 @@ pub(crate) fn local_credential_root(env: &impl config::Env) -> anyhow::Result<Pa
 
 pub(crate) async fn run_native_supervisor(args: NativeSupervisorArgs) -> anyhow::Result<()> {
     let executable = canonical_current_executable()?;
-    serve_supervisor(NativeRuntimeConfig {
-        root: args.root,
-        artifact_root: args.artifact_root,
-        artifact_lock: args.artifact_lock,
-        mesh_data_dir: args.mesh_data_dir,
-        platform_config_dir: args.platform_config_dir,
-        credential_authority_root: args.credential_authority_root,
-        executable,
-    })
+    let identity_client = std::sync::Arc::new(identity::NativeLocalIdentityClient::new(
+        args.platform_config_dir.clone(),
+    ));
+    serve_supervisor_with_identity(
+        NativeRuntimeConfig {
+            root: args.root,
+            artifact_root: args.artifact_root,
+            artifact_lock: args.artifact_lock,
+            mesh_data_dir: args.mesh_data_dir,
+            platform_config_dir: args.platform_config_dir,
+            credential_authority_root: args.credential_authority_root,
+            executable,
+        },
+        identity_client,
+    )
     .await
     .context("run native local supervisor")
 }

@@ -187,6 +187,16 @@ mod at {
             Self::open_owned(path, true, None)
         }
 
+        /// [`Self::open_home`] where entries created in the directory belong to
+        /// `owner` (used in local VMs where the guest daemon runs as root and
+        /// creates identity files for the workload user).
+        pub(crate) fn open_home_for(
+            path: &Path,
+            owner: Option<FileOwner>,
+        ) -> io::Result<Option<Self>> {
+            Self::open_owned(path, true, owner)
+        }
+
         fn owner_uid(&self) -> u32 {
             self.owner
                 .map_or_else(|| rustix::process::geteuid().as_raw(), |owner| owner.uid)

@@ -8,7 +8,9 @@ contract for groups, audiences and minting (#4663, #4664). It was written
 before the code. The issuer that publishes each organization's keys is in
 [CONFIGURATION.md](../CONFIGURATION.md#sandbox-identity), and the journey is
 [`docs/journeys/sandbox-identity.md`](../journeys/sandbox-identity.md).
-Hosted Sandboxes only; local VMs and hosts come later, by a separate design.
+Local VMs (`cw --local`) also mint tokens from the active organization's issuer
+when the host user is signed in via `cw login` (#6755); host-placed Sandboxes
+come separately (#4669).
 
 **Status:** groups, audiences, kill switches, minting, the socket and
 `cw identity token` are on main and run on Dev; no release has them yet. The
@@ -30,9 +32,14 @@ A compact JWS, ES256, signed by the environment's OpenBao transit key:
 - **`jti`:** 128 random bits, base64url.
 - **`groups`:** `<org id>:all`, then `<org id>:<group>` for each of the
   Sandbox's groups the registration may see, sorted.
-- **`codewire.sh`:** `org_id` and `sandbox_id`. `created_by` and
-  `environment_name` only when the registration opts in to them. `created_by`
-  is the creator's stable user ID, never an email address or a name.
+- **`codewire.sh`:** `org_id`, `sandbox_id`, and `placement` (`"cloud"` for
+  hosted Sandboxes, `"local"` for local VMs). Local VM tokens also carry
+  `owner_user_id` (the authenticated host owner's stable user ID) and format
+  `sandbox_id` as `local:<vm_uuid>` with `exp - iat` capped at 300 seconds
+  and `groups` containing `<org id>:all` only. `created_by` and
+  `environment_name` are included only when the registration opts in to them.
+  `created_by` is the creator's stable user ID, never an email address or a
+  name.
 
 No `nonce`, `auth_time`, `acr`, `amr`, `azp`, email or name. These are
 workload identity tokens, not RFC 9068 access tokens.
@@ -223,6 +230,36 @@ enforced here, never in the daemon.
   so every process can read the files and call the socket. The limits and the
   groups rules above are what hold.
 - **Logs** name the audience, never the token.
+
+## Local VMs
+
+When a local VM (`cw --local`) runs on Linux or macOS (#6755):
+
+- **In the guest:** the guest daemon binds `/codewire/run/identity.sock` (mode
+  `0600`, owned by the workload user) on a dedicated memory-backed `tmpfs`
+  bind-mounted read-only at `/codewire/run` inside the workspace container, and
+  keeps registered `--file NAME` tokens current at
+  `/codewire/run/identity/NAME.jwt` (directory `0700`, files `0600`, owned by
+  the workload user, on `tmpfs`).
+- **Host supervisor proxy:** the host supervisor opens an authenticated
+  `DaemonService.IdentityBridge` stream to each running local VM's guest daemon
+  and forwards mint requests to `SandboxIdentityService.MintLocalIdentityToken`
+  using the host's saved `cw login` OAuth token and active organization. The
+  supervisor supplies the running VM's authoritative UUID and display name; the
+  guest cannot forge `vm_id`, `org_id`, or `owner_user_id`, and no signing key
+  ever resides on the host.
+- **Claims and limits:** local VM tokens carry `placement: "local"`,
+  `sandbox_id: "local:<vm_uuid>"`, `owner_user_id`, `org_id`, `aud` (canonical
+  registered audience), `groups: ["<org id>:all"]`, and TTL capped at 300
+  seconds. The platform enforces `CODEWIRE_IDENTITY_ENABLED=true`, OAuth-only
+  authentication (API keys refused), active organization membership, org-level
+  kill switches (`cw identity stop --org`), per-VM and per-org rate limits, and
+  records every signature in `identity_mints`.
+- **Offline refusal:** when the host is not signed in via `cw login` (or has no
+  active organization selected), `/codewire/run/identity.sock` answers `401`
+  `local_login_required`, projected token files are cleared, and `cw identity
+  token` exits `2` with:
+  `✗ Mint sandbox identity token: local OIDC identity requires an active organization login; run 'cw login' on the host.`
 
 ## Audit
 

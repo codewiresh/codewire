@@ -15,7 +15,7 @@ use super::directory::{self, MemoryCheck, TokenDirectory, Unusable};
 use super::{IdentityFile, IdentityFiles};
 use crate::access::WorkspaceAccessGrant;
 use crate::identity_socket::{IdentityRefusal, IdentityTokenSource, IdentityTokens};
-use crate::private_files::PrivateDirectory;
+use crate::private_files::{FileOwner, PrivateDirectory};
 
 /// At start, and whenever several files are due, one call every this often.
 const SPACING: Duration = Duration::from_millis(500);
@@ -48,6 +48,33 @@ const UNAVAILABLE: Backoff = Backoff {
 /// Capped at a minute, so a resumed Sandbox gets its file back within one.
 const REFUSED: Backoff = UNAVAILABLE;
 
+/// A stream of identity-file lists, either from a hosted access grant or a
+/// local VM's host-supervisor identity bridge (#6755).
+pub(super) trait FilesWatcher {
+    fn current(&mut self) -> Option<IdentityFiles>;
+    async fn changed(&mut self) -> bool;
+}
+
+impl FilesWatcher for watch::Receiver<WorkspaceAccessGrant> {
+    fn current(&mut self) -> Option<IdentityFiles> {
+        self.borrow_and_update().identity_files().cloned()
+    }
+
+    async fn changed(&mut self) -> bool {
+        watch::Receiver::changed(self).await.is_ok()
+    }
+}
+
+impl FilesWatcher for watch::Receiver<Option<IdentityFiles>> {
+    fn current(&mut self) -> Option<IdentityFiles> {
+        self.borrow_and_update().clone()
+    }
+
+    async fn changed(&mut self) -> bool {
+        watch::Receiver::changed(self).await.is_ok()
+    }
+}
+
 /// Keep the files at `path` current from each grant's list, until
 /// `shutdown` changes.
 pub async fn serve<S: IdentityTokenSource>(
@@ -56,8 +83,9 @@ pub async fn serve<S: IdentityTokenSource>(
     tokens: Arc<IdentityTokens<S>>,
     shutdown: watch::Receiver<bool>,
 ) {
-    run(
+    run_with_owner(
         path,
+        None,
         PrivateDirectory::is_in_memory,
         grants,
         tokens,
@@ -66,26 +94,60 @@ pub async fn serve<S: IdentityTokenSource>(
     .await;
 }
 
+/// Keep the files at `path` current for `owner` (used in local VMs where the
+/// guest daemon runs as root and serves the workload user, #6755), until
+/// `shutdown` changes.
+pub async fn serve_for_owner<S: IdentityTokenSource>(
+    path: PathBuf,
+    owner: Option<FileOwner>,
+    files: watch::Receiver<Option<IdentityFiles>>,
+    tokens: Arc<IdentityTokens<S>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_with_owner(
+        path,
+        owner,
+        PrivateDirectory::is_in_memory,
+        files,
+        tokens,
+        shutdown,
+    )
+    .await;
+}
+
 /// [`serve`] with the memory check given.
+#[cfg(test)]
 pub(super) async fn run<S: IdentityTokenSource>(
     path: PathBuf,
     in_memory: MemoryCheck,
-    mut grants: watch::Receiver<WorkspaceAccessGrant>,
+    grants: watch::Receiver<WorkspaceAccessGrant>,
+    tokens: Arc<IdentityTokens<S>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_with_owner(path, None, in_memory, grants, tokens, shutdown).await;
+}
+
+pub(super) async fn run_with_owner<S: IdentityTokenSource, W: FilesWatcher>(
+    path: PathBuf,
+    owner: Option<FileOwner>,
+    in_memory: MemoryCheck,
+    mut watcher: W,
     tokens: Arc<IdentityTokens<S>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if let Err(error) = directory::remove_leftovers(&path) {
+    if let Err(error) = directory::remove_leftovers(&path, owner) {
         tracing::warn!(error = %error, "sandbox identity files left over could not be listed");
     }
     let mut files = Files {
         tokens,
         path,
+        owner,
         in_memory,
         directory: None,
         served: BTreeMap::new(),
         calls: VecDeque::new(),
     };
-    let first = grants.borrow_and_update().identity_files().cloned();
+    let first = watcher.current();
     if let Some(list) = first
         && files.follow(&list).is_err()
     {
@@ -95,11 +157,11 @@ pub(super) async fn run<S: IdentityTokenSource>(
         let wake = files.next_wake();
         tokio::select! {
             _ = shutdown.changed() => return,
-            changed = grants.changed() => {
-                if changed.is_err() {
+            changed = watcher.changed() => {
+                if !changed {
                     return;
                 }
-                let list = grants.borrow_and_update().identity_files().cloned();
+                let list = watcher.current();
                 if let Some(list) = list
                     && files.follow(&list).is_err()
                 {
@@ -124,6 +186,7 @@ struct Stopped;
 struct Files<S> {
     tokens: Arc<IdentityTokens<S>>,
     path: PathBuf,
+    owner: Option<FileOwner>,
     in_memory: MemoryCheck,
     /// Opened at the first list with a file in it.
     directory: Option<TokenDirectory>,
@@ -205,7 +268,7 @@ impl<S: IdentityTokenSource> Files<S> {
             }
         }
         if self.directory.is_none() && !self.served.is_empty() {
-            match TokenDirectory::open(&self.path, self.in_memory) {
+            match TokenDirectory::open(&self.path, self.in_memory, self.owner) {
                 Ok(directory) => self.directory = Some(directory),
                 Err(unusable) => {
                     log_unusable(unusable);

@@ -50,6 +50,8 @@ pub enum IdentityRefusal {
     ResourceExhausted,
     IdentityUnavailable,
     KeyNotYetPublished,
+    /// Local VM host has no active `cw login` organization session (#6755).
+    LocalLoginRequired,
     /// A refusal orchestration named that this daemon doesn't know: one
     /// added later. The socket answers it as `identity_unavailable`, and a
     /// token file treats it as every refusal but the passing ones: the file
@@ -58,13 +60,14 @@ pub enum IdentityRefusal {
 }
 
 impl IdentityRefusal {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::InvalidTarget,
         Self::NotRunning,
         Self::IdentityStopped,
         Self::ResourceExhausted,
         Self::IdentityUnavailable,
         Self::KeyNotYetPublished,
+        Self::LocalLoginRequired,
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,6 +78,7 @@ impl IdentityRefusal {
             Self::ResourceExhausted => "resource_exhausted",
             Self::IdentityUnavailable => "identity_unavailable",
             Self::KeyNotYetPublished => "key_not_yet_published",
+            Self::LocalLoginRequired => "local_login_required",
             Self::Unrecognized => "unrecognized",
         }
     }
@@ -88,6 +92,7 @@ impl IdentityRefusal {
     pub fn status(self) -> StatusCode {
         match self {
             Self::InvalidTarget => StatusCode::BAD_REQUEST,
+            Self::LocalLoginRequired => StatusCode::UNAUTHORIZED,
             Self::IdentityStopped => StatusCode::FORBIDDEN,
             Self::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
             Self::NotRunning
@@ -199,6 +204,15 @@ impl<S: IdentityTokenSource> IdentityTokens<S> {
 /// Bind the socket at `path`, mode 0600, replacing a socket a previous
 /// daemon left; anything else there is refused.
 pub fn bind(path: &Path) -> io::Result<(UnixListener, PlatformSocket)> {
+    bind_with_owner(path, None)
+}
+
+/// [`bind`], optionally giving the bound socket to `owner` (used in a local VM
+/// where the guest daemon runs as root and the workload runs as `owner`).
+pub fn bind_with_owner(
+    path: &Path,
+    owner: Option<crate::private_files::FileOwner>,
+) -> io::Result<(UnixListener, PlatformSocket)> {
     use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -208,6 +222,9 @@ pub fn bind(path: &Path) -> io::Result<(UnixListener, PlatformSocket)> {
     }
     let bound = crate::platform_sockets::bind(path, "the daemon's identity socket")?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if let Some(owner) = owner {
+        std::os::unix::fs::lchown(path, Some(owner.uid), Some(owner.gid))?;
+    }
     Ok(bound)
 }
 

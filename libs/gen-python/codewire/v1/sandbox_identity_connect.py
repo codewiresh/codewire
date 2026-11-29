@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .sandbox_identity_pb2 import GetEnvironmentIdentityGroupsRequest, GetEnvironmentIdentityGroupsResponse, ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse, SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse
+from .sandbox_identity_pb2 import GetEnvironmentIdentityGroupsRequest, GetEnvironmentIdentityGroupsResponse, ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse, RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse, SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -54,6 +54,9 @@ class SandboxIdentityService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def resume_identity_minting(self, request: ResumeIdentityMintingRequest, ctx: RequestContext[ResumeIdentityMintingRequest, ResumeIdentityMintingResponse]) -> ResumeIdentityMintingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def mint_local_identity_token(self, request: MintLocalIdentityTokenRequest, ctx: RequestContext[MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse]) -> MintLocalIdentityTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -139,6 +142,16 @@ class SandboxIdentityServiceASGIApplication(ConnectASGIApplication[SandboxIdenti
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.resume_identity_minting,
+                ),
+                "/codewire.v1.SandboxIdentityService/MintLocalIdentityToken": Endpoint.unary(
+                    method=MethodInfo(
+                        name="MintLocalIdentityToken",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=MintLocalIdentityTokenRequest,
+                        output=MintLocalIdentityTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.mint_local_identity_token,
                 ),
             },
             interceptors=interceptors,
@@ -322,6 +335,26 @@ class SandboxIdentityServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def mint_local_identity_token(
+        self,
+        request: MintLocalIdentityTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MintLocalIdentityTokenResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="MintLocalIdentityToken",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=MintLocalIdentityTokenRequest,
+                output=MintLocalIdentityTokenResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class SandboxIdentityServiceSync(Protocol):
     def get_environment_identity_groups(self, request: GetEnvironmentIdentityGroupsRequest, ctx: RequestContext[GetEnvironmentIdentityGroupsRequest, GetEnvironmentIdentityGroupsResponse]) -> GetEnvironmentIdentityGroupsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -342,6 +375,9 @@ class SandboxIdentityServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def resume_identity_minting(self, request: ResumeIdentityMintingRequest, ctx: RequestContext[ResumeIdentityMintingRequest, ResumeIdentityMintingResponse]) -> ResumeIdentityMintingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def mint_local_identity_token(self, request: MintLocalIdentityTokenRequest, ctx: RequestContext[MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse]) -> MintLocalIdentityTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -425,6 +461,16 @@ class SandboxIdentityServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.resume_identity_minting,
+                ),
+                "/codewire.v1.SandboxIdentityService/MintLocalIdentityToken": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="MintLocalIdentityToken",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=MintLocalIdentityTokenRequest,
+                        output=MintLocalIdentityTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.mint_local_identity_token,
                 ),
             },
             interceptors=interceptors,
@@ -596,6 +642,25 @@ class SandboxIdentityServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.SandboxIdentityService",
                 input=ResumeIdentityMintingRequest,
                 output=ResumeIdentityMintingResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def mint_local_identity_token(
+        self,
+        request: MintLocalIdentityTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MintLocalIdentityTokenResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="MintLocalIdentityToken",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=MintLocalIdentityTokenRequest,
+                output=MintLocalIdentityTokenResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

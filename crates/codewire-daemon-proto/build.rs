@@ -45,6 +45,7 @@ const SKIP_DEBUG: &[&str] = &[
     ".codewire.bridge.v1.CredentialSshSignature",
     ".daemon.v1.DesktopRunning",
     ".daemon.v1.ExecStartRequest",
+    ".daemon.v1.IdentityBridgeIssuedToken",
     ".daemon.v1.LaunchSessionRequest",
     ".daemon.v1.PtyStartRequest",
 ];

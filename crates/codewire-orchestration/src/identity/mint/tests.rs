@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use super::cache::{CacheKey, TokenCache};
-use super::store::{MintStoreUnavailable, MintSubject, Registration};
+use super::store::{LocalSubject, MintStoreUnavailable, MintSubject, Registration};
 use super::*;
 use crate::identity::keys::tests::{at, key_read, key_set};
 use crate::identity::transit::TransitStage;
@@ -48,6 +48,7 @@ fn registration() -> Registration {
 pub(crate) struct FakeStore {
     environment_id: String,
     pub(crate) subject: Mutex<Option<MintSubject>>,
+    pub(crate) local_subject: Mutex<Option<LocalSubject>>,
     registrations: Mutex<HashMap<String, Registration>>,
     subject_reads: AtomicUsize,
     records: Mutex<Vec<MintRecord>>,
@@ -63,6 +64,11 @@ impl FakeStore {
         Arc::new(Self {
             environment_id: environment_id.to_owned(),
             subject: Mutex::new(Some(running_subject())),
+            local_subject: Mutex::new(Some(LocalSubject {
+                org: OrgStanding::Active,
+                user_suspended: false,
+                org_stopped: false,
+            })),
             registrations: Mutex::new(HashMap::from([(AUDIENCE.to_owned(), registration())])),
             subject_reads: AtomicUsize::new(0),
             records: Mutex::new(Vec::new()),
@@ -72,6 +78,10 @@ impl FakeStore {
 
     pub(crate) fn change(&self, change: impl FnOnce(&mut MintSubject)) {
         change(self.subject.lock().unwrap().as_mut().unwrap());
+    }
+
+    pub(crate) fn change_local(&self, change: impl FnOnce(&mut LocalSubject)) {
+        change(self.local_subject.lock().unwrap().as_mut().unwrap());
     }
 
     fn register(&self, change: impl FnOnce(&mut Registration)) {
@@ -98,6 +108,18 @@ impl MintStore for FakeStore {
         assert_eq!(environment_id, self.environment_id);
         self.subject_reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.subject.lock().unwrap().clone())
+    }
+
+    async fn local_subject(
+        &self,
+        org_id: &str,
+        _user_id: &str,
+    ) -> Result<Option<LocalSubject>, MintStoreUnavailable> {
+        if org_id != ORG {
+            return Ok(None);
+        }
+        self.subject_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.local_subject.lock().unwrap().clone())
     }
 
     async fn registration(
@@ -547,6 +569,8 @@ fn the_cache_holds_a_bounded_number_of_tokens() {
         trust_domain: &trust,
         org_id: ORG,
         environment_id: SANDBOX,
+        placement: TokenPlacement::Cloud,
+        owner_user_id: None,
         created_by: "user_2b8f",
         environment_name: None,
         groups: &[],
@@ -597,5 +621,217 @@ fn the_cache_holds_a_bounded_number_of_tokens() {
             .get(&key("https://c.example"), &subject, 1_302)
             .is_none(),
         "half its lifetime"
+    );
+}
+
+#[tokio::test]
+async fn local_vm_mint_issues_300s_token_with_local_placement_and_records_mint() {
+    let store = FakeStore::new();
+    let signer = FakeSigner::new();
+    let minting = minting(signer.clone(), store.clone(), MintingSwitch::On);
+    let now = at(NOW);
+
+    let issued = minting
+        .mint_local(
+            LocalMintRequest {
+                org_id: ORG,
+                owner_user_id: "user_2b8f",
+                vm_id: SANDBOX,
+                resource: "HTTPS://K8S.WALK.EXAMPLE:443",
+                environment_name: Some("dev-local"),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(issued.expires_at, now.timestamp() + 300);
+
+    let decoded = claims(&issued.token);
+    assert_eq!(
+        decoded["iss"],
+        json!(format!("https://identity.codewire.example/orgs/{ORG}"))
+    );
+    assert_eq!(
+        decoded["sub"],
+        json!(format!(
+            "spiffe://sandboxes.codewire.example/org/{ORG}/sandbox/local:{SANDBOX}"
+        ))
+    );
+    assert_eq!(decoded["aud"], json!(AUDIENCE));
+    assert_eq!(decoded["groups"], json!([format!("{ORG}:all")]));
+    assert_eq!(
+        decoded["codewire.sh"],
+        json!({
+            "org_id": ORG,
+            "sandbox_id": format!("local:{SANDBOX}"),
+            "placement": "local",
+            "owner_user_id": "user_2b8f",
+        })
+    );
+
+    let records = store.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].environment_id, format!("local:{SANDBOX}"));
+    assert_eq!(records[0].org_id, ORG);
+    assert_eq!(records[0].audience, AUDIENCE);
+    assert_eq!(records[0].groups_version, 0);
+
+    // Cached until half-life (150s) — no second signature or mint row.
+    let cached = minting
+        .mint_local(
+            LocalMintRequest {
+                org_id: ORG,
+                owner_user_id: "user_2b8f",
+                vm_id: SANDBOX,
+                resource: AUDIENCE,
+                environment_name: Some("dev-local"),
+            },
+            now + chrono::Duration::seconds(149),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached.token.as_str(), issued.token.as_str());
+    assert_eq!(store.records().len(), 1);
+}
+
+#[tokio::test]
+async fn local_vm_mint_refuses_bad_vm_id_unregistered_audience_and_stopped_states() {
+    let store = FakeStore::new();
+    let signer = FakeSigner::new();
+    let minting = minting(signer, store.clone(), MintingSwitch::On);
+    let now = at(NOW);
+
+    // Non-UUID or nil UUID vm_id is refused.
+    for bad_vm in [
+        "",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "local:7b1f2e3d-4c5b-4a69-8877-665544332211",
+    ] {
+        assert_eq!(
+            minting
+                .mint_local(
+                    LocalMintRequest {
+                        org_id: ORG,
+                        owner_user_id: "user_2b8f",
+                        vm_id: bad_vm,
+                        resource: AUDIENCE,
+                        environment_name: None,
+                    },
+                    now,
+                )
+                .await
+                .err(),
+            Some(MintRefusal::InvalidTarget),
+            "{bad_vm}"
+        );
+    }
+
+    // Unregistered audience is refused.
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: ORG,
+                    owner_user_id: "user_2b8f",
+                    vm_id: SANDBOX,
+                    resource: "https://unregistered.example",
+                    environment_name: None,
+                },
+                now,
+            )
+            .await
+            .err(),
+        Some(MintRefusal::InvalidTarget)
+    );
+
+    // Org kill switch refuses even after a token was cached.
+    let _ = minting
+        .mint_local(
+            LocalMintRequest {
+                org_id: ORG,
+                owner_user_id: "user_2b8f",
+                vm_id: SANDBOX,
+                resource: AUDIENCE,
+                environment_name: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    store.change_local(|s| s.org_stopped = true);
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: ORG,
+                    owner_user_id: "user_2b8f",
+                    vm_id: SANDBOX,
+                    resource: AUDIENCE,
+                    environment_name: None,
+                },
+                now,
+            )
+            .await
+            .err(),
+        Some(MintRefusal::IdentityStopped)
+    );
+    store.change_local(|s| {
+        s.org_stopped = false;
+        s.user_suspended = true;
+    });
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: ORG,
+                    owner_user_id: "user_2b8f",
+                    vm_id: SANDBOX,
+                    resource: AUDIENCE,
+                    environment_name: None,
+                },
+                now,
+            )
+            .await
+            .err(),
+        Some(MintRefusal::IdentityStopped)
+    );
+    store.change_local(|s| {
+        s.user_suspended = false;
+        s.org = OrgStanding::Deleting;
+    });
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: ORG,
+                    owner_user_id: "user_2b8f",
+                    vm_id: SANDBOX,
+                    resource: AUDIENCE,
+                    environment_name: None,
+                },
+                now,
+            )
+            .await
+            .err(),
+        Some(MintRefusal::IdentityStopped)
+    );
+
+    // Non-member (different org) is refused.
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: "other-org",
+                    owner_user_id: "user_2b8f",
+                    vm_id: SANDBOX,
+                    resource: AUDIENCE,
+                    environment_name: None,
+                },
+                now,
+            )
+            .await
+            .err(),
+        Some(MintRefusal::IdentityStopped)
     );
 }

@@ -3363,6 +3363,16 @@ mod tests {
 
     #[tonic::async_trait]
     impl DaemonService for RecordingTonicDaemon {
+        type IdentityBridgeStream =
+            tokio_stream::wrappers::ReceiverStream<Result<v1::IdentityBridgeGuestMessage, Status>>;
+
+        async fn identity_bridge(
+            &self,
+            _request: Request<tonic::Streaming<v1::IdentityBridgeHostMessage>>,
+        ) -> Result<Response<Self::IdentityBridgeStream>, Status> {
+            Err(Status::unimplemented("fixture unused identity bridge RPC"))
+        }
+
         async fn read_daemon_log(
             &self,
             _request: Request<v1::ReadDaemonLogRequest>,

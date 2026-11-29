@@ -7,11 +7,11 @@ pub use codewire_proto::codewire::v1::{
     EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
     GetEnvironmentIdentityGroupsResponse, IdentityAudience, IdentityAudienceGroups,
     IdentityGroupUser, IdentityGroupUserReason, ListIdentityAudiencesRequest,
-    ListIdentityAudiencesResponse, RegisterIdentityAudienceRequest,
-    RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest,
-    RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse,
-    SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse,
-    StopIdentityMintingRequest, StopIdentityMintingResponse,
+    ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
+    RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse,
+    RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest,
+    ResumeIdentityMintingResponse, SetEnvironmentIdentityGroupsRequest,
+    SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse,
 };
 
 use crate::{ClientError, CodewireClient};
@@ -89,6 +89,17 @@ impl CodewireClient {
     ) -> Result<ResumeIdentityMintingResponse, ClientError> {
         self.sandbox_identity
             .resume_identity_minting_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn mint_local_identity_token(
+        &self,
+        request: MintLocalIdentityTokenRequest,
+    ) -> Result<MintLocalIdentityTokenResponse, ClientError> {
+        self.sandbox_identity
+            .mint_local_identity_token_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

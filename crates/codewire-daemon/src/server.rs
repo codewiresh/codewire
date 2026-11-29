@@ -186,6 +186,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -249,6 +250,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -292,6 +294,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -321,6 +324,37 @@ where
         None,
         Some(rotations),
         None,
+        None,
+        incoming,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_grpc_with_incoming`] with local VM identity socket and files enabled,
+/// for tests.
+#[cfg(all(test, unix))]
+pub(crate) async fn serve_local_identity_for_tests<I, IO, IE, F>(
+    config: Config,
+    local_identity: crate::identity_bridge::LocalIdentityConfig,
+    incoming: I,
+    shutdown: F,
+) -> Result<()>
+where
+    I: Stream<Item = std::result::Result<IO, IE>> + Send + 'static,
+    IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    IE: Into<Box<dyn Error + Send + Sync>>,
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve(
+        config,
+        DaemonRuntimeState::ready(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(local_identity),
         incoming,
         shutdown,
     )
@@ -351,6 +385,7 @@ where
         config,
         DaemonRuntimeState::ready(),
         Some(logins),
+        None,
         None,
         None,
         None,
@@ -392,6 +427,7 @@ where
         Some((app_ports, pod_uid)),
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -406,13 +442,18 @@ where
 /// With `rotations`, the guest can rotate the daemon's token and credential
 /// bridge identity when the VM resumes from a VM checkpoint
 /// ([`crate::auth_rotation`]). `ReadDaemonLog` answers from `recent_log`,
-/// which the caller's log subscriber fills.
+/// which the caller's log subscriber fills. With `local_identity`, the guest
+/// daemon also serves `/codewire/run/identity.sock` and the projected
+/// `/codewire/run/identity/<NAME>.jwt` files over the host supervisor's
+/// `IdentityBridge` (#6755).
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_native_grpc_with_incoming<I, IO, IE, F>(
     config: Config,
     codex_home: crate::codex_home::CodexHome,
     rotations: Option<crate::auth_rotation::RotationRequests>,
     recent_log: crate::recent_log::RecentLog,
+    local_identity: Option<crate::identity_bridge::LocalIdentityConfig>,
     incoming: I,
     shutdown: F,
 ) -> Result<()>
@@ -438,6 +479,7 @@ where
         None,
         rotations,
         Some(recent_log),
+        local_identity,
         incoming,
         shutdown,
     )
@@ -477,6 +519,11 @@ type HostControlBinding = crate::host_control::HostControlBinding;
 #[cfg(not(target_os = "linux"))]
 type HostControlBinding = std::convert::Infallible;
 
+#[cfg(unix)]
+type LocalIdentity = crate::identity_bridge::LocalIdentityConfig;
+#[cfg(not(unix))]
+type LocalIdentity = std::convert::Infallible;
+
 #[allow(clippy::too_many_arguments)] // Each entry point passes its own subset.
 async fn serve<I, IO, IE, F>(
     config: Config,
@@ -491,6 +538,8 @@ async fn serve<I, IO, IE, F>(
     rotations: Option<crate::auth_rotation::RotationRequests>,
     // A local guest daemon's recent log.
     recent_log: Option<crate::recent_log::RecentLog>,
+    // A local guest daemon's OIDC sandbox identity socket and token files (#6755).
+    local_identity: Option<LocalIdentity>,
     incoming: I,
     shutdown: F,
 ) -> Result<()>
@@ -534,6 +583,16 @@ where
     if let Some(recent_log) = recent_log {
         implementation = implementation.with_recent_log(recent_log);
     }
+    #[cfg(unix)]
+    let identity_bridge = local_identity
+        .as_ref()
+        .map(|_| crate::identity_bridge::LocalIdentityBridge::new());
+    #[cfg(unix)]
+    if let Some(bridge) = &identity_bridge {
+        implementation = implementation.with_identity_bridge(bridge.clone());
+    }
+    #[cfg(not(unix))]
+    let _ = local_identity;
     #[cfg(target_os = "linux")]
     if let Some(trust) = workspace_trust {
         implementation = implementation.with_before_launch(move || trust.refresh());
@@ -594,12 +653,58 @@ where
             requests,
             auth.clone(),
             bridge_owner.shared_bridge(),
+            #[cfg(unix)]
+            identity_bridge.clone(),
         )))
     });
     let incoming = incoming.map(move |result| {
         result.map(|io| auth.bind_connection(ShutdownIo::new(io, Arc::clone(&incoming_shutdown))))
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    #[cfg(unix)]
+    let _local_identity_tasks = match (local_identity, identity_bridge.as_ref()) {
+        (Some(cfg), Some(bridge)) => {
+            let mut handles = Vec::new();
+            match crate::identity_socket::bind_with_owner(&cfg.socket_path, cfg.owner) {
+                Ok((listener, platform)) => {
+                    let tokens = bridge.tokens();
+                    let socket_shutdown = wait_for_shutdown(shutdown_rx.clone());
+                    handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
+                        let _platform = platform;
+                        if let Err(error) =
+                            crate::identity_socket::serve(listener, tokens, socket_shutdown).await
+                        {
+                            tracing::warn!(error = %error, "local sandbox identity socket stopped");
+                        }
+                    })));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        path = %cfg.socket_path.display(),
+                        "local sandbox identity socket unavailable"
+                    );
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let files_rx = bridge.subscribe_files();
+                let tokens = bridge.tokens();
+                let files_shutdown = shutdown_rx.clone();
+                handles.push(AbortOnDropHandle::new(tokio::spawn(
+                    crate::identity_files::serve_for_owner(
+                        cfg.files_dir,
+                        cfg.owner,
+                        files_rx,
+                        tokens,
+                        files_shutdown,
+                    ),
+                )));
+            }
+            handles
+        }
+        _ => Vec::new(),
+    };
     #[cfg(target_os = "linux")]
     let _login_hotsync = logins.and_then(|logins| {
         let gh_config = hotsync_config

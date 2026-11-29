@@ -23,7 +23,7 @@ pub(crate) struct IdentityTokenArgs {
     resource: String,
 }
 
-/// No identity socket: this is not a cloud Sandbox.
+/// No identity socket: this is not a Sandbox.
 #[derive(Debug)]
 pub(crate) struct OutsideSandbox;
 
@@ -35,11 +35,29 @@ impl fmt::Display for OutsideSandbox {
 
 impl std::error::Error for OutsideSandbox {}
 
-/// The status `error` exits with, when it is [`OutsideSandbox`].
+/// Local VM has no active `cw login` organization session on the host (#6755).
+#[derive(Debug)]
+pub(crate) struct LocalLoginRequired;
+
+impl fmt::Display for LocalLoginRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "mint sandbox identity token: local OIDC identity requires an active organization login; run 'cw login' on the host.",
+        )
+    }
+}
+
+impl std::error::Error for LocalLoginRequired {}
+
+/// The status `error` exits with, when it is [`OutsideSandbox`] or [`LocalLoginRequired`].
 pub fn exit_code(error: &anyhow::Error) -> Option<i32> {
-    error
-        .downcast_ref::<OutsideSandbox>()
-        .map(|_| OUTSIDE_SANDBOX_EXIT_CODE)
+    if error.downcast_ref::<OutsideSandbox>().is_some()
+        || error.downcast_ref::<LocalLoginRequired>().is_some()
+    {
+        Some(OUTSIDE_SANDBOX_EXIT_CODE)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -63,6 +81,7 @@ async fn token_at(socket: &Path, resource: &str) -> anyhow::Result<zeroize::Zero
 
     fetch(socket, resource).await.map_err(|error| match error {
         FetchError::NoSocket => OutsideSandbox.into(),
+        FetchError::Refused(IdentityRefusal::LocalLoginRequired) => LocalLoginRequired.into(),
         FetchError::Refused(refusal) => {
             let why = match refusal {
                 IdentityRefusal::InvalidTarget => {
@@ -74,7 +93,9 @@ async fn token_at(socket: &Path, resource: &str) -> anyhow::Result<zeroize::Zero
                 }
                 IdentityRefusal::ResourceExhausted => "too many token requests; try again shortly",
                 // The socket answers no refusal it doesn't know by name.
-                IdentityRefusal::IdentityUnavailable | IdentityRefusal::Unrecognized => {
+                IdentityRefusal::IdentityUnavailable
+                | IdentityRefusal::Unrecognized
+                | IdentityRefusal::LocalLoginRequired => {
                     "identity tokens are unavailable right now"
                 }
                 IdentityRefusal::KeyNotYetPublished => {
@@ -185,6 +206,20 @@ mod tests {
             "`cw identity token` works only inside a cloud Sandbox"
         );
         assert_eq!(exit_code(&error), Some(2));
+    }
+
+    #[tokio::test]
+    async fn local_vm_without_host_login_prints_exact_offline_refusal_and_exits_2() {
+        use crate::output::{Charset, Style};
+
+        let (_directory, socket) = daemon("401 Unauthorized", "local_login_required").await;
+        let error = token(&socket).await.unwrap_err();
+        assert_eq!(exit_code(&error), Some(2));
+        assert_eq!(crate::failure_exit_code(&error), 2);
+        assert_eq!(
+            crate::error_report::render(&error, Style::new(false, Charset::Unicode)),
+            "✗ Mint sandbox identity token: local OIDC identity requires an active organization login; run 'cw login' on the host.\n"
+        );
     }
 
     #[test]

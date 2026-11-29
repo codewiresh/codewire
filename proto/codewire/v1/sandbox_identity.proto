@@ -7,10 +7,10 @@ import "google/protobuf/timestamp.proto";
 
 // SandboxIdentityService manages the records behind sandbox identity
 // (`cw identity`, #4663; docs/dev/SANDBOX-IDENTITY.md): each hosted
-// Sandbox's identity groups, the audiences an organization registered, and
-// the switches that stop minting for one Sandbox or a whole organization.
-// Minting itself is WorkspaceBindingService.IssueIdentityToken, from inside a
-// Sandbox; nothing here issues a token.
+// Sandbox's identity groups, the audiences an organization registered,
+// the switches that stop minting for one Sandbox or a whole organization,
+// and short-lived local VM identity token minting (#6755).
+// Cloud Sandbox minting is WorkspaceBindingService.IssueIdentityToken.
 //
 // Every method needs a signed-in caller who is a member of `org_id`; a
 // non-member is told the organization does not exist, and a Sandbox of
@@ -55,6 +55,15 @@ service SandboxIdentityService {
   // ResumeIdentityMinting removes the stop StopIdentityMinting made for the
   // same target. Resuming an organization leaves its Sandboxes' own stops.
   rpc ResumeIdentityMinting(ResumeIdentityMintingRequest) returns (ResumeIdentityMintingResponse);
+
+  // MintLocalIdentityToken issues a short-lived ES256 OIDC workload identity
+  // token for a local VM owned by the signed-in caller in `org_id` (#6755).
+  // The token carries `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`,
+  // `owner_user_id`, and `org_id`, with a lifetime capped at 300 seconds.
+  // Refused when sandbox identity is disabled, when an API key is presented,
+  // when the caller is not an active member of `org_id`, when the organization
+  // is stopped/suspended/deleting, or when `resource` is not registered.
+  rpc MintLocalIdentityToken(MintLocalIdentityTokenRequest) returns (MintLocalIdentityTokenResponse);
 }
 
 // A Sandbox's groups, stored bare: a token names each as `<org id>:<group>`.
@@ -203,4 +212,25 @@ message ResumeIdentityMintingRequest {
 message ResumeIdentityMintingResponse {
   // False when minting was not stopped for this target.
   bool changed = 1;
+}
+
+message MintLocalIdentityTokenRequest {
+  // The organization whose OIDC issuer signs the token.
+  string org_id = 1;
+  // The local VM's canonical non-nil UUID. The server formats `sandbox_id`
+  // as `local:<vm_uuid>`.
+  string vm_id = 2;
+  // The requested audience URI, matched in canonical form against the
+  // organization's registered audiences.
+  string resource = 3;
+  // Optional local VM display name, included only when the audience
+  // registration opts in to `claim_environment_name`.
+  optional string environment_name = 4;
+}
+
+message MintLocalIdentityTokenResponse {
+  // The compact ES256 JWS. Never logged.
+  string token = 1 [debug_redact = true];
+  // Token expiry, Unix seconds.
+  int64 expires_at = 2;
 }

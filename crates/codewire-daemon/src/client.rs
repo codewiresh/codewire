@@ -785,6 +785,103 @@ pub struct CredentialBridgeResponseSender {
     _hosted_lifetime: Option<Arc<hosted::HostedLifetime>>,
 }
 
+/// Authenticated host side of one local VM OIDC identity bridge (#6755).
+pub struct IdentityBridgeConnection {
+    input: mpsc::Sender<v1::IdentityBridgeHostMessage>,
+    output: Streaming<v1::IdentityBridgeGuestMessage>,
+}
+
+/// Cloneable sender half of an authenticated local VM identity bridge.
+#[derive(Clone)]
+pub struct IdentityBridgeSender {
+    input: mpsc::Sender<v1::IdentityBridgeHostMessage>,
+}
+
+impl IdentityBridgeConnection {
+    pub fn sender(&self) -> IdentityBridgeSender {
+        IdentityBridgeSender {
+            input: self.input.clone(),
+        }
+    }
+
+    pub async fn next_request(
+        &mut self,
+    ) -> Result<Option<v1::IdentityBridgeTokenRequest>, SessionClientError> {
+        let Some(message) = self.output.message().await? else {
+            return Ok(None);
+        };
+        match message.payload {
+            Some(v1::identity_bridge_guest_message::Payload::TokenRequest(request)) => {
+                Ok(Some(request))
+            }
+            None => Err(SessionClientError::Status(tonic::Status::invalid_argument(
+                "identity bridge guest message missing payload",
+            ))),
+        }
+    }
+}
+
+impl IdentityBridgeSender {
+    pub async fn send_issued(
+        &self,
+        request_id: u64,
+        token: String,
+        expires_at: i64,
+    ) -> Result<(), SessionClientError> {
+        self.input
+            .send(v1::IdentityBridgeHostMessage {
+                payload: Some(v1::identity_bridge_host_message::Payload::TokenResponse(
+                    v1::IdentityBridgeTokenResponse {
+                        request_id,
+                        result: Some(v1::identity_bridge_token_response::Result::Issued(
+                            v1::IdentityBridgeIssuedToken { token, expires_at },
+                        )),
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| SessionClientError::RequestClosed)
+    }
+
+    pub async fn send_refusal(
+        &self,
+        request_id: u64,
+        refusal: &str,
+    ) -> Result<(), SessionClientError> {
+        self.input
+            .send(v1::IdentityBridgeHostMessage {
+                payload: Some(v1::identity_bridge_host_message::Payload::TokenResponse(
+                    v1::IdentityBridgeTokenResponse {
+                        request_id,
+                        result: Some(v1::identity_bridge_token_response::Result::Refusal(
+                            refusal.to_owned(),
+                        )),
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| SessionClientError::RequestClosed)
+    }
+
+    pub async fn send_files_update(
+        &self,
+        authenticated: bool,
+        file_audiences: Vec<v1::IdentityBridgeFileAudience>,
+    ) -> Result<(), SessionClientError> {
+        self.input
+            .send(v1::IdentityBridgeHostMessage {
+                payload: Some(v1::identity_bridge_host_message::Payload::FilesUpdate(
+                    v1::IdentityBridgeFilesUpdate {
+                        authenticated,
+                        file_audiences,
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| SessionClientError::RequestClosed)
+    }
+}
+
 impl SessionClient {
     /// Build a daemon client over a caller-provided transport channel.
     ///
@@ -961,6 +1058,32 @@ impl SessionClient {
             .await?
             .into_inner();
         Ok(CredentialBridgeConnection { input, output })
+    }
+
+    /// Open the private `IdentityBridge` stream to a local VM guest daemon (#6755).
+    pub async fn open_identity_bridge(
+        &self,
+        authenticated: bool,
+        file_audiences: Vec<v1::IdentityBridgeFileAudience>,
+    ) -> Result<IdentityBridgeConnection, SessionClientError> {
+        let (input, receiver) = mpsc::channel(32);
+        input
+            .send(v1::IdentityBridgeHostMessage {
+                payload: Some(v1::identity_bridge_host_message::Payload::Open(
+                    v1::IdentityBridgeOpen {
+                        authenticated,
+                        file_audiences,
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| SessionClientError::RequestClosed)?;
+        let mut client = self.inner.clone();
+        let output = client
+            .identity_bridge(self.authorized(ReceiverStream::new(receiver)))
+            .await?
+            .into_inner();
+        Ok(IdentityBridgeConnection { input, output })
     }
 
     /// Prepare the existing private RPC without eagerly sending Open. Hosted

@@ -23,6 +23,7 @@ mod halt;
 use halt::{HaltReason, fatal_drain_error};
 mod hibernate;
 mod hibernate_ports;
+pub mod identity;
 mod idle_sleep;
 mod local_https;
 mod managed_runtime;
@@ -495,6 +496,13 @@ fn admit_supervisor_info(
 }
 
 pub async fn serve_supervisor(config: NativeRuntimeConfig) -> Result<(), SupervisorError> {
+    serve_supervisor_with_identity(config, Arc::new(identity::OfflineLocalIdentityClient)).await
+}
+
+pub async fn serve_supervisor_with_identity(
+    config: NativeRuntimeConfig,
+    identity_client: Arc<dyn identity::LocalIdentityPlatformClient>,
+) -> Result<(), SupervisorError> {
     config.validate()?;
     let root = prepare_runtime_root(&config.root)?;
     let lock = SupervisorLock::acquire(&root)?;
@@ -577,6 +585,7 @@ pub async fn serve_supervisor(config: NativeRuntimeConfig) -> Result<(), Supervi
         hold_drains: Arc::default(),
     };
     local_https_task.spawn(service.clone());
+    identity::IdentityProxyTask::new(identity_client).spawn(service.clone());
     let socket = config.supervisor_socket();
     let (listener, socket_identity) = bind_owner_only_listener(&socket)?;
     let connections = crate::uds::Connections::new();

@@ -195,3 +195,23 @@ class ResumeIdentityMintingResponse(_message.Message):
     CHANGED_FIELD_NUMBER: _ClassVar[int]
     changed: bool
     def __init__(self, changed: _Optional[bool] = ...) -> None: ...
+
+class MintLocalIdentityTokenRequest(_message.Message):
+    __slots__ = ("org_id", "vm_id", "resource", "environment_name")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    VM_ID_FIELD_NUMBER: _ClassVar[int]
+    RESOURCE_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_NAME_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    vm_id: str
+    resource: str
+    environment_name: str
+    def __init__(self, org_id: _Optional[str] = ..., vm_id: _Optional[str] = ..., resource: _Optional[str] = ..., environment_name: _Optional[str] = ...) -> None: ...
+
+class MintLocalIdentityTokenResponse(_message.Message):
+    __slots__ = ("token", "expires_at")
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
+    token: str
+    expires_at: int
+    def __init__(self, token: _Optional[str] = ..., expires_at: _Optional[int] = ...) -> None: ...

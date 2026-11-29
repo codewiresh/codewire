@@ -12,8 +12,20 @@ use super::config::IssuerBase;
 use super::keys::SigningKey;
 use super::transit::JwsSignature;
 
-/// No token lives longer than this, whatever a registration says.
+/// No cloud token lives longer than this, whatever a registration says.
 pub(crate) const MAX_LIFETIME_SECONDS: i64 = 600;
+/// No local VM token lives longer than this (#6755).
+pub(crate) const LOCAL_MAX_LIFETIME_SECONDS: i64 = 300;
+
+/// Where the Sandbox runs: `"cloud"` for hosted Sandboxes, `"local"` for local
+/// VMs (#6755). Verifiers can match this claim to accept both or restrict a
+/// role to cloud Sandboxes only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TokenPlacement {
+    Cloud,
+    Local,
+}
 
 /// `sandboxes.<deployment domain>`, the trust domain of every Sandbox's
 /// SPIFFE ID. The deployment domain is the host of its public origin
@@ -57,6 +69,9 @@ pub(crate) struct TokenSubject {
 struct CodewireClaims {
     org_id: String,
     sandbox_id: String,
+    placement: TokenPlacement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,6 +85,9 @@ pub(crate) struct SubjectFacts<'a> {
     pub(crate) trust_domain: &'a TrustDomain,
     pub(crate) org_id: &'a str,
     pub(crate) environment_id: &'a str,
+    pub(crate) placement: TokenPlacement,
+    /// Present on local VM tokens: the authenticated host owner's stable user ID.
+    pub(crate) owner_user_id: Option<&'a str>,
     /// The creator's stable user ID.
     pub(crate) created_by: &'a str,
     pub(crate) environment_name: Option<&'a str>,
@@ -103,6 +121,10 @@ impl TokenSubject {
         let mut groups = Vec::with_capacity(visible.len() + 1);
         groups.push(format!("{org}:all"));
         groups.extend(visible);
+        let max_lifetime = match facts.placement {
+            TokenPlacement::Cloud => MAX_LIFETIME_SECONDS,
+            TokenPlacement::Local => LOCAL_MAX_LIFETIME_SECONDS,
+        };
         Self {
             iss: format!("{}/orgs/{org}", facts.issuer_base.as_str()),
             sub: format!(
@@ -115,13 +137,15 @@ impl TokenSubject {
             codewire: CodewireClaims {
                 org_id: org.to_owned(),
                 sandbox_id: facts.environment_id.to_owned(),
+                placement: facts.placement,
+                owner_user_id: facts.owner_user_id.map(str::to_owned),
                 created_by: facts.claim_created_by.then(|| facts.created_by.to_owned()),
                 environment_name: facts
                     .environment_name
                     .filter(|_| facts.claim_environment_name)
                     .map(str::to_owned),
             },
-            lifetime_seconds: facts.lifetime_seconds.clamp(1, MAX_LIFETIME_SECONDS),
+            lifetime_seconds: facts.lifetime_seconds.clamp(1, max_lifetime),
         }
     }
 }
@@ -237,6 +261,8 @@ mod tests {
             trust_domain: trust,
             org_id: ORG,
             environment_id: SANDBOX,
+            placement: TokenPlacement::Cloud,
+            owner_user_id: None,
             created_by: "user_2b8f",
             environment_name: Some("app"),
             groups,
@@ -293,10 +319,44 @@ mod tests {
                 "iat": 1_794_600_000, "nbf": 1_794_600_000, "exp": 1_794_600_600,
                 "jti": "Rk0xMjM0NTY3ODkwYWJjZA",
                 "groups": [format!("{ORG}:all"), format!("{ORG}:builders"), format!("{ORG}:data-readers")],
-                "codewire.sh": {"org_id": ORG, "sandbox_id": SANDBOX},
+                "codewire.sh": {"org_id": ORG, "sandbox_id": SANDBOX, "placement": "cloud"},
             })
         );
         assert_eq!(signature, SIGNATURE);
+    }
+
+    #[test]
+    fn a_local_vm_token_carries_local_placement_owner_and_300s_cap() {
+        let issuer = IssuerBase::parse("https://identity.codewire.example").unwrap();
+        let trust = TrustDomain::from_public_origin("https://codewire.example").unwrap();
+        let local_id = format!("local:{SANDBOX}");
+        let mut local = facts(&issuer, &trust, &[]);
+        local.environment_id = &local_id;
+        local.placement = TokenPlacement::Local;
+        local.owner_user_id = Some("user_2b8f");
+        local.lifetime_seconds = 600;
+        let subject = TokenSubject::new(&local);
+        let unsigned = UnsignedToken::new(&subject, key(7), 1_794_600_000, "local-jti");
+        assert_eq!(unsigned.expires_at(), 1_794_600_300);
+        let token = unsigned.signed(&signature());
+        let (_, claims, _) = parts(&token);
+        assert_eq!(
+            claims,
+            json!({
+                "iss": format!("https://identity.codewire.example/orgs/{ORG}"),
+                "sub": format!("spiffe://sandboxes.codewire.example/org/{ORG}/sandbox/local:{SANDBOX}"),
+                "aud": "https://k8s.walk.example",
+                "iat": 1_794_600_000, "nbf": 1_794_600_000, "exp": 1_794_600_300,
+                "jti": "local-jti",
+                "groups": [format!("{ORG}:all")],
+                "codewire.sh": {
+                    "org_id": ORG,
+                    "sandbox_id": format!("local:{SANDBOX}"),
+                    "placement": "local",
+                    "owner_user_id": "user_2b8f",
+                },
+            })
+        );
     }
 
     #[test]
@@ -337,7 +397,7 @@ mod tests {
         );
         assert_eq!(
             claims["codewire.sh"],
-            json!({"org_id": ORG, "sandbox_id": SANDBOX, "created_by": "user_2b8f", "environment_name": "app"})
+            json!({"org_id": ORG, "sandbox_id": SANDBOX, "placement": "cloud", "created_by": "user_2b8f", "environment_name": "app"})
         );
         assert_eq!(claims["exp"], json!(1_120));
 
@@ -352,7 +412,7 @@ mod tests {
         assert_eq!(claims["groups"], json!([format!("{ORG}:all")]));
         assert_eq!(
             claims["codewire.sh"],
-            json!({"org_id": ORG, "sandbox_id": SANDBOX})
+            json!({"org_id": ORG, "sandbox_id": SANDBOX, "placement": "cloud"})
         );
     }
 

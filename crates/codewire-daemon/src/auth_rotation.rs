@@ -204,8 +204,13 @@ pub(crate) async fn serve_rotations(
     mut requests: RotationRequests,
     auth: DaemonAuth,
     bridge: Option<SharedCredentialBridge>,
+    #[cfg(unix)] identity_bridge: Option<crate::identity_bridge::LocalIdentityBridge>,
 ) {
     while let Some((identity, reply)) = requests.receiver.recv().await {
+        #[cfg(unix)]
+        if let Some(identity_bridge) = &identity_bridge {
+            identity_bridge.clear_for_resume();
+        }
         let _ = reply.send(rotate(&auth, bridge.as_ref(), identity).await);
     }
 }
@@ -370,6 +375,8 @@ mod tests {
             requests,
             auth.clone(),
             Some(bridge.clone()),
+            #[cfg(unix)]
+            None,
         ));
 
         let fork = Uuid::new_v4();

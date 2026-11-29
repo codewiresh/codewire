@@ -44,6 +44,15 @@ pub(crate) struct MintSubject {
     pub(crate) groups_version: i64,
 }
 
+/// A local VM owner's standing in an organization, read for one local mint (#6755).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalSubject {
+    pub(crate) org: OrgStanding,
+    pub(crate) user_suspended: bool,
+    /// An org-level kill switch is on (`identity_minting_stops` with `environment_id IS NULL`).
+    pub(crate) org_stopped: bool,
+}
+
 /// An organization's registration of one audience.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct Registration {
@@ -74,6 +83,12 @@ pub(crate) trait MintStore: Send + Sync {
         &self,
         environment_id: &str,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable>;
+
+    async fn local_subject(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Option<LocalSubject>, MintStoreUnavailable>;
 
     async fn registration(
         &self,
@@ -118,6 +133,14 @@ struct SubjectRow {
     name: Option<String>,
     groups: Option<Vec<String>>,
     groups_version: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct LocalSubjectRow {
+    org_active: bool,
+    org_suspended: bool,
+    user_suspended: bool,
+    org_stopped: bool,
 }
 
 fn unavailable(what: &'static str) -> impl FnOnce(sqlx::Error) -> MintStoreUnavailable {
@@ -171,6 +194,40 @@ impl MintStore for PgMintStore {
             name: row.name,
             groups: row.groups.unwrap_or_default(),
             groups_version: row.groups_version.unwrap_or(0),
+        }))
+    }
+
+    async fn local_subject(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Option<LocalSubject>, MintStoreUnavailable> {
+        let row: Option<LocalSubjectRow> = sqlx::query_as(
+            r#"SELECT o.deletion_state = 'active' AS org_active,
+                      o.suspended_at IS NOT NULL AS org_suspended,
+                      (u.suspended_at IS NOT NULL OR NOT u.enabled) AS user_suspended,
+                      EXISTS (SELECT 1 FROM identity_minting_stops s
+                               WHERE s.org_id = o.id
+                                 AND s.environment_id IS NULL)
+                          AS org_stopped
+                 FROM organizations o
+                 JOIN org_members m ON m.org_id = o.id AND m.user_id = $2
+                 JOIN users u ON u.id = m.user_id
+                WHERE o.id = $1"#,
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable("local subject lookup"))?;
+        Ok(row.map(|row| LocalSubject {
+            org: match (row.org_active, row.org_suspended) {
+                (false, _) => OrgStanding::Deleting,
+                (true, true) => OrgStanding::Suspended,
+                (true, false) => OrgStanding::Active,
+            },
+            user_suspended: row.user_suspended,
+            org_stopped: row.org_stopped,
         }))
     }
 

@@ -27,9 +27,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
+use super::audience::CanonicalAudience;
 use super::config::{IdentitySettings, IssuerBase, MintingSwitch, SignerConfig};
 use super::keys::{KeySet, SigningKey, SigningRefusal};
-use super::token::{SubjectFacts, TokenSubject, TrustDomain, UnsignedToken, new_jti};
+use super::token::{
+    LOCAL_MAX_LIFETIME_SECONDS, SubjectFacts, TokenPlacement, TokenSubject, TrustDomain,
+    UnsignedToken, new_jti,
+};
 use super::transit::{JwsSignature, TransitError, TransitKeyClient};
 use breaker::CircuitBreaker;
 pub use breaker::{TRIP_AFTER_FAILURES, TRIP_FOR};
@@ -78,6 +82,15 @@ impl MintRefusal {
             Self::IdentityUnavailable | Self::KeyNotYetPublished => ConnectError::unavailable(name),
         }
     }
+}
+
+/// Inputs for minting a local VM's short-lived OIDC identity token (#6755).
+pub struct LocalMintRequest<'a> {
+    pub org_id: &'a str,
+    pub owner_user_id: &'a str,
+    pub vm_id: &'a str,
+    pub resource: &'a str,
+    pub environment_name: Option<&'a str>,
 }
 
 /// An issued token. Never logged.
@@ -203,6 +216,8 @@ impl IdentityMinting {
             trust_domain: &self.trust_domain,
             org_id: &sandbox.org_id,
             environment_id,
+            placement: TokenPlacement::Cloud,
+            owner_user_id: None,
             created_by: &sandbox.created_by,
             environment_name: sandbox.name.as_deref(),
             groups: &sandbox.groups,
@@ -268,6 +283,139 @@ impl IdentityMinting {
             audience,
             kid,
             "sandbox identity token minted"
+        );
+        Ok(IssuedToken { token, expires_at })
+    }
+
+    /// Mint a short-lived OIDC identity token for a local VM owned by
+    /// `request.owner_user_id` in `request.org_id` (#6755).
+    ///
+    /// Carries `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`,
+    /// `owner_user_id`, `org_id`, and `aud: <canonical resource>`, with TTL
+    /// capped at 300 seconds and `<org_id>:all` only (no cloud Sandbox groups).
+    pub async fn mint_local(
+        &self,
+        request: LocalMintRequest<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<IssuedToken, MintRefusal> {
+        if !self.breaker.allows(std::time::Instant::now()) {
+            return Err(MintRefusal::IdentityUnavailable);
+        }
+        if request.resource.len() > codewire_daemon_proto::IDENTITY_RESOURCE_MAX_BYTES {
+            return Err(MintRefusal::InvalidTarget);
+        }
+        let audience =
+            CanonicalAudience::parse(request.resource).map_err(|_| MintRefusal::InvalidTarget)?;
+        let valid_vm_id = uuid::Uuid::parse_str(request.vm_id)
+            .is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == request.vm_id);
+        if !valid_vm_id {
+            return Err(MintRefusal::InvalidTarget);
+        }
+        let sandbox_id = format!("local:{}", request.vm_id);
+        if !self.limits.admit_local(&sandbox_id) {
+            return Err(MintRefusal::ResourceExhausted);
+        }
+        let local = self
+            .store
+            .local_subject(request.org_id, request.owner_user_id)
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?
+            .ok_or(MintRefusal::IdentityStopped)?;
+        if !self.limits.admit_org(request.org_id) {
+            return Err(MintRefusal::ResourceExhausted);
+        }
+        if local.org != OrgStanding::Active || local.user_suspended || local.org_stopped {
+            return Err(MintRefusal::IdentityStopped);
+        }
+        let registration = self
+            .store
+            .registration(request.org_id, audience.as_str())
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?
+            .ok_or(MintRefusal::InvalidTarget)?;
+        let environment_name = request
+            .environment_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 128);
+        let subject = TokenSubject::new(&SubjectFacts {
+            issuer_base: &self.issuer_base,
+            trust_domain: &self.trust_domain,
+            org_id: request.org_id,
+            environment_id: &sandbox_id,
+            placement: TokenPlacement::Local,
+            owner_user_id: Some(request.owner_user_id),
+            created_by: request.owner_user_id,
+            environment_name,
+            groups: &[],
+            audience: audience.as_str(),
+            visible_groups: registration.visible_groups.as_deref(),
+            lifetime_seconds: i64::from(registration.lifetime_seconds)
+                .min(LOCAL_MAX_LIFETIME_SECONDS),
+            claim_created_by: registration.claim_created_by,
+            claim_environment_name: registration.claim_environment_name,
+        });
+        let key = CacheKey {
+            environment_id: sandbox_id.clone(),
+            audience: audience.as_str().to_owned(),
+            groups_version: 0,
+            audience_version: registration.version,
+        };
+        let issued_at = now.timestamp();
+        if let Some(cached) = self.cache.get(&key, &subject, issued_at) {
+            return Ok(IssuedToken {
+                token: cached.token,
+                expires_at: cached.expires_at,
+            });
+        }
+
+        let signing_key = self.signing_key(now).await?;
+        let jti = new_jti().map_err(|_| MintRefusal::IdentityUnavailable)?;
+        let unsigned = UnsignedToken::new(&subject, signing_key, issued_at, &jti);
+        let signature = match self
+            .signer
+            .sign(signing_key, unsigned.signing_input())
+            .await
+        {
+            Ok(signature) => {
+                self.breaker.signed();
+                signature
+            }
+            Err(error) => {
+                self.breaker.failed(std::time::Instant::now());
+                tracing::warn!(
+                    error = %error,
+                    audience = audience.as_str(),
+                    "local sandbox identity signing failed"
+                );
+                return Err(MintRefusal::IdentityUnavailable);
+            }
+        };
+        let expires_at = unsigned.expires_at();
+        let kid = signing_key.kid();
+        // A token whose mint isn't logged is never handed out.
+        self.store
+            .record(&MintRecord {
+                jti,
+                environment_id: sandbox_id.clone(),
+                org_id: request.org_id.to_owned(),
+                audience: audience.as_str().to_owned(),
+                kid: kid.clone(),
+                groups_version: 0,
+                audience_version: registration.version,
+                minted_at: now,
+            })
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?;
+        let token = unsigned.signed(&signature);
+        self.cache
+            .insert(key, subject, token.clone(), issued_at, expires_at);
+        tracing::info!(
+            environment_id = %sandbox_id,
+            org_id = request.org_id,
+            audience = audience.as_str(),
+            kid,
+            placement = "local",
+            "local sandbox identity token minted"
         );
         Ok(IssuedToken { token, expires_at })
     }

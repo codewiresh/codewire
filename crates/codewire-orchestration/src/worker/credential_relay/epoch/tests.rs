@@ -104,6 +104,10 @@ macro_rules! daemon_service {
             type ForwardUnixStream = ReceiverStream<Result<daemon_v1::ForwardTcpMessage, Status>>;
             type AttachSessionStream = ReceiverStream<Result<daemon_v1::SessionAttachMessage, Status>>;
             type CredentialBridgeStream = ReceiverStream<Result<v1::CredentialBridgeGuestMessage, Status>>;
+            type IdentityBridgeStream = ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
+            async fn identity_bridge(&self, _request: Request<Streaming<daemon_v1::IdentityBridgeHostMessage>>) -> Result<Response<Self::IdentityBridgeStream>, Status> {
+                Err(Status::unimplemented("fixture unused identity bridge RPC"))
+            }
             async fn credential_bridge(&self, request: Request<Streaming<v1::CredentialBridgeHostMessage>>) -> Result<Response<Self::CredentialBridgeStream>, Status> {
                 assert_eq!(request.metadata().get(DAEMON_AUTH_TOKEN_HEADER).unwrap(), DAEMON_TOKEN);
                 let metadata = request.metadata().clone();

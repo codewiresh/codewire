@@ -42,6 +42,7 @@ pub const MAX_TRACKED_ORGS: usize = 4 * 1024;
 
 pub(crate) struct MintLimits {
     sandboxes: RateLimiter<IpAddr>,
+    local_vms: RateLimiter<String>,
     orgs: RateLimiter<String>,
     replica: RateLimiter<()>,
     reviews: Arc<Semaphore>,
@@ -51,6 +52,7 @@ impl Default for MintLimits {
     fn default() -> Self {
         Self {
             sandboxes: RateLimiter::new(SANDBOX_PER_SECOND, SANDBOX_BURST, MAX_TRACKED_SANDBOXES),
+            local_vms: RateLimiter::new(SANDBOX_PER_SECOND, SANDBOX_BURST, MAX_TRACKED_SANDBOXES),
             orgs: RateLimiter::new(ORG_PER_SECOND, ORG_BURST, MAX_TRACKED_ORGS),
             replica: RateLimiter::new(REPLICA_PER_SECOND, REPLICA_BURST, 1),
             reviews: Arc::new(Semaphore::new(MAX_REVIEWS_IN_FLIGHT)),
@@ -63,6 +65,12 @@ impl MintLimits {
     pub(crate) fn admit_peer(&self, peer: IpAddr) -> bool {
         let now = Instant::now();
         self.sandboxes.try_take(peer, now) && self.replica.try_take((), now)
+    }
+
+    /// The per-local-VM, then the per-replica limit (#6755).
+    pub(crate) fn admit_local(&self, local_key: &str) -> bool {
+        let now = Instant::now();
+        self.local_vms.try_take(local_key.to_owned(), now) && self.replica.try_take((), now)
     }
 
     pub(crate) fn admit_org(&self, org_id: &str) -> bool {
@@ -87,6 +95,7 @@ impl MintLimits {
     ) -> Self {
         Self {
             sandboxes: RateLimiter::new(sandbox.0, sandbox.1, MAX_TRACKED_SANDBOXES),
+            local_vms: RateLimiter::new(sandbox.0, sandbox.1, MAX_TRACKED_SANDBOXES),
             orgs: RateLimiter::new(org.0, org.1, MAX_TRACKED_ORGS),
             replica: RateLimiter::new(replica.0, replica.1, 1),
             reviews: Arc::new(Semaphore::new(reviews)),

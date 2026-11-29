@@ -62,6 +62,9 @@ pub struct DaemonServiceImpl {
     suspend: Option<std::sync::Arc<crate::suspend::Suspend>>,
     /// A hosted daemon's hibernate and post-restore re-bind in a standard VM (#6647).
     hibernate: Option<std::sync::Arc<crate::hibernate::Hibernate>>,
+    /// A local VM guest daemon's host-supervisor OIDC identity bridge (#6755).
+    #[cfg(unix)]
+    identity_bridge: Option<crate::identity_bridge::LocalIdentityBridge>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +179,8 @@ impl DaemonServiceImpl {
                 .map(|platform| std::sync::Arc::new(crate::suspend::Suspend::new(platform))),
             hibernate: crate::hibernate::installed()
                 .map(|platform| std::sync::Arc::new(crate::hibernate::Hibernate::new(platform))),
+            #[cfg(unix)]
+            identity_bridge: None,
         }
     }
 
@@ -276,6 +281,15 @@ impl DaemonServiceImpl {
         self.credential_bridge.clone()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn with_identity_bridge(
+        mut self,
+        bridge: crate::identity_bridge::LocalIdentityBridge,
+    ) -> Self {
+        self.identity_bridge = Some(bridge);
+        self
+    }
+
     pub(crate) fn auth(&self) -> crate::auth_rotation::DaemonAuth {
         self.auth.clone()
     }
@@ -289,6 +303,10 @@ impl DaemonService for DaemonServiceImpl {
     type ForwardUnixStream = ReceiverStream<Result<v1::ForwardTcpMessage, Status>>;
     type AttachSessionStream = ReceiverStream<Result<v1::SessionAttachMessage, Status>>;
     type CredentialBridgeStream = codewire_credential_bridge::CredentialBridgeOutput;
+    #[cfg(unix)]
+    type IdentityBridgeStream = crate::identity_bridge::IdentityBridgeOutput;
+    #[cfg(not(unix))]
+    type IdentityBridgeStream = ReceiverStream<Result<v1::IdentityBridgeGuestMessage, Status>>;
 
     async fn get_capabilities(
         &self,
@@ -419,6 +437,26 @@ impl DaemonService for DaemonServiceImpl {
             );
         }
         Ok(response)
+    }
+
+    async fn identity_bridge(
+        &self,
+        request: Request<Streaming<v1::IdentityBridgeHostMessage>>,
+    ) -> Result<Response<Self::IdentityBridgeStream>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        #[cfg(unix)]
+        {
+            let Some(bridge) = &self.identity_bridge else {
+                return Err(Status::unimplemented("identity bridge is not enabled"));
+            };
+            let output = bridge.connect(request.into_inner()).await?;
+            Ok(Response::new(output))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Status::unimplemented("identity bridge is not enabled"))
+        }
     }
 
     async fn launch_session(

@@ -33,6 +33,8 @@ pub mod host_control;
 mod host_process;
 #[cfg(unix)]
 pub mod hosted_state;
+#[cfg(unix)]
+pub mod identity_bridge;
 pub mod identity_files;
 #[cfg(unix)]
 pub mod identity_socket;
@@ -79,6 +81,8 @@ pub use config::{
     codex_login_check_period,
 };
 pub use durable_session::NeverRestarts;
+#[cfg(unix)]
+pub use identity_bridge::LocalIdentityConfig;
 pub use server::serve_grpc_with_incoming;
 #[cfg(target_os = "linux")]
 pub use server::{

@@ -264,6 +264,21 @@ fn workspace_oci_config_with_options(
             .context("workspace mounts")?
             .extend(super::hosted::container_mounts());
         configuration["linux"]["seccomp"] = hosted_seccomp_policy();
+    } else {
+        // Local VM OIDC sandbox identity (#6755): memory-backed `/codewire/run`
+        // mounted read-only into the workspace container so `cw identity token`
+        // can connect to `/codewire/run/identity.sock` (0600, workload uid) and
+        // read `/codewire/run/identity/<NAME>.jwt` (0600, workload uid) without
+        // the workload being able to tamper with the directory or plant links.
+        configuration["mounts"]
+            .as_array_mut()
+            .context("workspace mounts")?
+            .push(serde_json::json!({
+                "destination": "/codewire/run",
+                "type": "none",
+                "source": LOCAL_IDENTITY_RUN_PATH,
+                "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
+            }));
     }
     if systemd_workspace {
         // `/run/lock` must be its own tmpfs mountpoint: without `CAP_SYS_ADMIN`,

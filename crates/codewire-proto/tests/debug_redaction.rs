@@ -185,6 +185,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.v1.JoinMeshNetworkRequest" => v1::JoinMeshNetworkRequest,
         "codewire.v1.LaunchSessionRequest" => v1::LaunchSessionRequest,
         "codewire.v1.MeshKeyValue" => v1::MeshKeyValue,
+        "codewire.v1.MintLocalIdentityTokenResponse" => v1::MintLocalIdentityTokenResponse,
         "codewire.v1.OpenHostTunnelRequest" => v1::OpenHostTunnelRequest,
         "codewire.v1.OpenHostTunnelResponse" => v1::OpenHostTunnelResponse,
         "codewire.v1.RedeemMeshNodeEnrollmentRequest" => v1::RedeemMeshNodeEnrollmentRequest,

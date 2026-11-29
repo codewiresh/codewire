@@ -128,7 +128,7 @@ mod directory;
 mod renewal;
 
 #[cfg(target_os = "linux")]
-pub use renewal::serve;
+pub use renewal::{serve, serve_for_owner};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

@@ -147,6 +147,7 @@ const ROOT_UPPER_PATH: &str = "/generation/upper";
 const ROOT_WORK_PATH: &str = "/generation/work";
 const ROOT_MERGED_PATH: &str = "/generation/merged";
 const CONTAINER_CONTROL_PATH: &str = "/run/codewire/container";
+const LOCAL_IDENTITY_RUN_PATH: &str = "/run/codewire/identity-run";
 const CONTAINER_IDENTITY_PATH: &str = "/run/codewire/container/identity.json";
 const CONTAINER_MACHINE_ID_PATH: &str = "/run/codewire/container/machine-id";
 const CONTAINER_HOSTNAME: &str = "codewire";
@@ -657,11 +658,17 @@ pub async fn run_daemon() -> Result<()> {
             }
         }
     };
+    let local_identity = Some(codewire_daemon::LocalIdentityConfig {
+        socket_path: PathBuf::from(LOCAL_IDENTITY_RUN_PATH).join("identity.sock"),
+        files_dir: PathBuf::from(LOCAL_IDENTITY_RUN_PATH).join("identity"),
+        owner: Some(workload),
+    });
     let daemon = codewire_daemon::serve_native_grpc_with_incoming(
         config,
         codex_home,
         Some(rotations),
         recent_log,
+        local_identity,
         HostOnlyIncoming::new(listener.incoming()),
         shutdown_signal(),
     );
@@ -3791,9 +3798,18 @@ fn prepare_container_control(
         (RUNC_STATE_PATH, 0o700),
         (RUNC_PROCESS_PATH, 0o700),
         (CONTAINER_CONTROL_PATH, 0o700),
+        (LOCAL_IDENTITY_RUN_PATH, 0o755),
     ] {
         create_dir(Path::new(path), mode)?;
     }
+    mount_fs(
+        "tmpfs",
+        LOCAL_IDENTITY_RUN_PATH,
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "mode=0755,size=4m",
+    )
+    .context("mount memory-backed local identity directory")?;
 
     let identity = GuestIdentity::from_seed(seed);
     identity.validate()?;
