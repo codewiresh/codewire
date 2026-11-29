@@ -19,7 +19,7 @@ observed**.
 | `cred-openai-key` | not yet observed | not yet observed | not yet observed |
 | `cred-anthropic-key` | not yet observed | not yet observed | not yet observed |
 | `cred-gemini-key` | not yet observed | not yet observed | not yet observed |
-| `cred-antigravity-sign-in` | not yet observed | not yet observed | not yet observed |
+| `cred-antigravity-sign-in` | not yet observed | not yet observed | partly observed on Dev, 2026-11-29, Dev source `04e7529b3c` (#6555): real `agy -p` turn (`WALKOK`, exit 0), local `www.googleapis.com/oauth2/v2/userinfo` broker response (`200`), `0600` placeholder-only `antigravity-oauth-token`, `scan-token-shapes.py` clean (`placeholder cwp1 1`, exit 0), `daily-cloudcode-pa.googleapis.com` boundary refusals (`403` on `GET /v1internal:loadCodeAssist` and on `POST` without placeholder), and `cw credentials --cloud rotate` refusal all observed; two Dev bugs found (`cw credentials --cloud --profile ... set antigravity` refused in `credential_input.rs` until patched locally; `oauth2.googleapis.com` omitted from intercepted leaf SANs so managed refresh failed TLS); browser sign-in/revoke/delete, `locked` policy, and dashboard steps not yet observed |
 | `cred-claude-setup-token` | not yet observed | not yet observed | not yet observed |
 | `cred-claude-sign-in` | observed, #4798 at f5657302c, 2026-11-15 (steps 1–4; the plan and `/usage`, step 5, not yet observed) | observed, cw v0.4.24 on macOS 27.2.1, 2026-11-19 (every step: the login file holds only a placeholder, `claude -p` answers, `/status` names the plan and `/usage` shows its weekly usage; #3999 comment 117487) | link screen and paste prompt observed, v0.4.18, 2026-11-14; a completed sign-in not yet observed; dashboard sign-in not yet observed |
 | `cred-ssh-key` | not yet observed | not yet observed | not yet observed |
@@ -1664,4 +1664,49 @@ Proposed, not yet shipped (#6555). Written first. The rules are in
     **Reconnect** on the row, displays real brand marks for every provider
     (GitHub, Codex, Claude, Antigravity, Gemini, OpenAI, Anthropic, SSH), and
     offers an **Antigravity** selector in Create profile and Edit profile.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-11-29, Dev source `04e7529b3c`
+  (`codewire/deploy` `8ab966b4`, #6555), using a real connected Antigravity
+  OAuth sign-in in the personal Dev account:
+  - **Passed:**
+    - `cw credentials --cloud list --output json` lists the connected
+      Antigravity sign-in (`provider: google`, `authentication_kind: oauth`,
+      `status: active`, with the connected Google account email as
+      `account_hint`).
+    - `cw credentials --cloud rotate` refuses with exit 1 (`This credential
+      comes from a provider sign-in, so it isn't pasted; reconnect it with cw
+      credentials connect and its --name`).
+    - Inside a scratch Dev Sandbox bound to a temporary profile holding the
+      `antigravity` slot (`egress_enforcement: enforced`),
+      `~/.gemini/antigravity-cli/antigravity-oauth-token` (mode `0600`) held
+      only `auth_method: "consumer"`, `id_token_email`, a 48-char `cwp1_`
+      `token.access_token`, and `token.refresh_token:
+      "codewire-managed-no-refresh-token"` (no `ya29.` or `1//0` token).
+    - `daily-cloudcode-pa.googleapis.com:443` and `www.googleapis.com:443`
+      presented leaf certificates signed by `Codewire hosted egress CA`.
+    - `GET https://www.googleapis.com/oauth2/v2/userinfo` with the `cwp1_`
+      placeholder returned `HTTP 200` locally from the broker with
+      `{"email": ..., "verified_email": true}`.
+    - Boundary checks on `daily-cloudcode-pa.googleapis.com` refused both
+      `GET /v1internal:loadCodeAssist` with the placeholder (`HTTP 403`) and
+      `POST /v1internal:loadCodeAssist` without a placeholder (`HTTP 403`).
+    - A real `agy -p "reply with WALKOK and nothing else"` (`agy` 1.5.18)
+      succeeded through the hosted front door with no login prompt (`WALKOK`,
+      exit 0).
+    - `scripts/ci/verify/scan-token-shapes.py /home/codewire/.gemini
+      /workspace` after the real `agy` turn exited 0 with `placeholder cwp1 1`
+      and zero real Google token shapes at rest.
+  - **Failed on `04e7529b3c` (two bugs diagnosed):**
+    - `cw credentials --cloud --profile <name> set antigravity <cred>` failed
+      in the shipped `04e7529b3c` CLI (`slot_provider` and
+      `supported_profile_slot` in `crates/codewire-cli/src/commands/credential_input.rs`
+      omitted `"antigravity"`); the profile binding step above ran with a
+      local two-line CLI patch.
+    - `POST https://oauth2.googleapis.com/token` managed refresh failed at TLS
+      handshake (`SSL: UNEXPECTED_EOF_WHILE_READING`, no leaf certificate)
+      because `RouteHost::of_route("antigravity", "antigravity-api")` in
+      `crates/codewire-credential-broker/src/network.rs` omitted
+      `RouteHost::AntigravityOAuth`, leaving `oauth2.googleapis.com` out of the
+      signed interception leaf SANs.
+  - **Not yet observed:** Linux local VM, Mac local VM, CLI browser sign-in /
+    reconnect / revoke / delete, `locked` egress policy, non-intercepted
+    placement, and dashboard UI surfaces.
