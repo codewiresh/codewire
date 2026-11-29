@@ -16,13 +16,19 @@ use codewire_server_core::org_deletion::unresolved_organization_mutation_leases;
 use uuid::Uuid;
 
 use super::super::ApiState;
+use super::super::environments::require_selected_secret_project_environment;
 use super::super::secret_projects::{
-    list_project_secrets_core, rename_project_secret_core, set_project_secret_core,
+    create_project_environment_core, delete_project_environment_core,
+    delete_project_environment_secret_core, delete_secret_project_core,
+    list_project_environment_secrets_core, list_project_environments_core,
+    list_project_secrets_core, rename_project_environment_core,
+    rename_project_environment_secret_core, rename_project_secret_core,
+    set_project_environment_secret_core, set_project_secret_core,
 };
 use super::{
     SECRET_BINDING_UNAVAILABLE, SECRET_BOUND_RENAME, SECRET_VALUE_REQUIRED, list_secrets_core,
-    list_user_secrets_core, rename_secret_core, rename_user_secret_core, set_secret_core,
-    set_user_secret_core,
+    list_user_secrets_core, preview_workload_secret_resolution_core, rename_secret_core,
+    rename_user_secret_core, set_secret_core, set_user_secret_core,
 };
 use crate::worker::secrets::{BindingWrite, SecretStore};
 
@@ -467,5 +473,345 @@ async fn db_binding_is_refused_in_a_set_with_no_slot() {
         .execute(&state.pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
+}
+
+/// Project environments CRUD, running-Sandbox delete guard, start refusal after
+/// delete (`secrets_environment_missing`), preview precedence, and project
+/// deletion cleaning `/environments/*` secrets (#6314).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_project_environments_crud_precedence_guards_and_cascade_cleanup() {
+    use codewire_workload_secrets::WorkloadSecretSource;
+
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let owner = fixture.user("owner");
+    let member = fixture.user("member");
+    let org = fixture.id.as_str();
+    let project_id = fixture.project_id.as_str();
+
+    // Member cannot create a project environment.
+    let (status, _, _) = refusal(
+        create_project_environment_core(state, &member, org, project_id, "prod")
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let prod = create_project_environment_core(state, &owner, org, project_id, "prod")
+        .await
+        .unwrap();
+    assert_eq!(prod.name, "prod");
+    assert_eq!(prod.secret_count, 0);
+
+    // Case-insensitive duplicate is refused.
+    let (status, _, _) = refusal(
+        create_project_environment_core(state, &owner, org, project_id, "PROD")
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Set secrets at every tier and check preview precedence:
+    // Organization < Project < ProjectEnvironment < User < ExplicitEnvironment.
+    set_secret_core(state, &owner, org, "ORG_ONLY", VALUE, BindingWrite::Keep)
+        .await
+        .unwrap();
+    set_secret_core(state, &owner, org, "SHARED", VALUE, BindingWrite::Keep)
+        .await
+        .unwrap();
+    set_project_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        "PROJ_ONLY",
+        VALUE,
+        BindingWrite::Keep,
+    )
+    .await
+    .unwrap();
+    set_project_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        "SHARED",
+        VALUE,
+        BindingWrite::Keep,
+    )
+    .await
+    .unwrap();
+    set_project_environment_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        &prod.id,
+        "SHARED",
+        VALUE,
+        BindingWrite::Keep,
+    )
+    .await
+    .unwrap();
+    set_project_environment_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        &prod.id,
+        "ENV_ONLY",
+        VALUE,
+        bind(&["api.env.example.com"]),
+    )
+    .await
+    .unwrap();
+    set_user_secret_core(state, &owner, "USER_WINS", VALUE, BindingWrite::Keep)
+        .await
+        .unwrap();
+    set_project_environment_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        &prod.id,
+        "USER_WINS",
+        VALUE,
+        BindingWrite::Keep,
+    )
+    .await
+    .unwrap();
+
+    let preview = preview_workload_secret_resolution_core(
+        state,
+        &owner,
+        org,
+        true,
+        Some(project_id),
+        Some(&prod.id),
+        true,
+        &["EXPLICIT_WINS".into()],
+    )
+    .await
+    .unwrap();
+    let by_key: std::collections::BTreeMap<_, _> = preview
+        .into_iter()
+        .map(|entry| (entry.key.clone(), entry))
+        .collect();
+    assert_eq!(
+        by_key["ORG_ONLY"].source,
+        WorkloadSecretSource::Organization
+    );
+    assert_eq!(by_key["PROJ_ONLY"].source, WorkloadSecretSource::Project);
+    assert_eq!(
+        by_key["SHARED"].source,
+        WorkloadSecretSource::ProjectEnvironment
+    );
+    assert_eq!(
+        by_key["SHARED"].overridden_sources,
+        vec![
+            WorkloadSecretSource::Organization,
+            WorkloadSecretSource::Project
+        ]
+    );
+    assert_eq!(
+        by_key["ENV_ONLY"].source,
+        WorkloadSecretSource::ProjectEnvironment
+    );
+    assert_eq!(by_key["USER_WINS"].source, WorkloadSecretSource::User);
+    assert_eq!(
+        by_key["USER_WINS"].overridden_sources,
+        vec![WorkloadSecretSource::ProjectEnvironment]
+    );
+    assert_eq!(
+        by_key["EXPLICIT_WINS"].source,
+        WorkloadSecretSource::ExplicitEnvironment
+    );
+
+    // Rename and list env secrets.
+    rename_project_environment_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        &prod.id,
+        "SHARED",
+        "SHARED_RENAMED",
+    )
+    .await
+    .unwrap();
+    let env_secrets =
+        list_project_environment_secrets_core(state, &member, org, project_id, &prod.id)
+            .await
+            .unwrap()
+            .secrets;
+    assert!(env_secrets.iter().any(|s| s.key == "SHARED_RENAMED"));
+    assert!(
+        env_secrets
+            .iter()
+            .find(|s| s.key == "ENV_ONLY")
+            .unwrap()
+            .binding
+            .is_some()
+    );
+    delete_project_environment_secret_core(state, &owner, org, project_id, &prod.id, "USER_WINS")
+        .await
+        .unwrap();
+
+    // Rename the environment itself.
+    let renamed =
+        rename_project_environment_core(state, &owner, org, project_id, &prod.id, "production")
+            .await
+            .unwrap();
+    assert_eq!(renamed.name, "production");
+
+    // Seed a running Sandbox selecting this project environment.
+    let preset_id = Uuid::new_v4().to_string();
+    let sandbox_id = Uuid::new_v4().to_string();
+    let project_spec = serde_json::json!({
+        "schema_version": 1,
+        "secrets": {
+            "project": format!("platform:id:{project_id}"),
+            "environment": format!("platform:id:{}", prod.id),
+            "organization": false
+        }
+    });
+    sqlx::query(
+        "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) \
+         VALUES ($1, $2, 'test-preset', 'ready', $3)",
+    )
+    .bind(&preset_id)
+    .bind(org)
+    .bind(&project_spec)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO environments (id, org_id, created_by, preset_id, type, name, state, desired_state, project_spec) \
+         VALUES ($1, $2, $3, $4, 'sandbox', 'api-prod', 'running', 'started', $5)",
+    )
+    .bind(&sandbox_id)
+    .bind(org)
+    .bind(&owner.user_id)
+    .bind(&preset_id)
+    .bind(&project_spec)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    // List reports selected_by = [api-prod] and secret_count = 2.
+    let listed = list_project_environments_core(state, &member, org, project_id)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "production");
+    assert_eq!(listed[0].secret_count, 2);
+    assert_eq!(listed[0].selected_by.len(), 1);
+    assert_eq!(listed[0].selected_by[0].name, "api-prod");
+
+    // Start guard passes while environment exists.
+    require_selected_secret_project_environment(&state.pool, org, &sandbox_id)
+        .await
+        .unwrap();
+
+    // Deleting without force is refused while a running Sandbox selects it.
+    let (status, _, detail) = refusal(
+        delete_project_environment_core(state, &owner, org, project_id, &prod.id, false).await,
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        detail.contains("api-prod"),
+        "detail should name running sandbox: {detail}"
+    );
+
+    // Deleting with force succeeds and removes its secret rows.
+    delete_project_environment_core(state, &owner, org, project_id, &prod.id, true)
+        .await
+        .unwrap();
+
+    // Start guard now refuses with secrets_environment_missing (412).
+    let (status, code, _) =
+        refusal(require_selected_secret_project_environment(&state.pool, org, &sandbox_id).await);
+    assert_eq!(
+        (status, code),
+        (
+            StatusCode::PRECONDITION_FAILED,
+            "secrets_environment_missing"
+        )
+    );
+
+    // Create a second environment, store a secret in it, then delete the whole
+    // project and verify `/environments/*` tenant_secrets rows are cleaned up!
+    let stg = create_project_environment_core(state, &owner, org, project_id, "stg")
+        .await
+        .unwrap();
+    set_project_environment_secret_core(
+        state,
+        &owner,
+        org,
+        project_id,
+        &stg.id,
+        "STG_KEY",
+        VALUE,
+        BindingWrite::Keep,
+    )
+    .await
+    .unwrap();
+    // An orphan environment ref without a canonical `platform:id:` project ref
+    // must fail closed even while the environment row exists.
+    for orphan_spec in [
+        serde_json::json!({
+            "secrets": { "environment": format!("platform:id:{}", stg.id) }
+        }),
+        serde_json::json!({
+            "secrets": {
+                "project": "local:other",
+                "environment": format!("platform:id:{}", stg.id)
+            }
+        }),
+    ] {
+        sqlx::query("UPDATE environments SET project_spec = $1 WHERE id = $2")
+            .bind(orphan_spec)
+            .bind(&sandbox_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (status, code, _) = refusal(
+            require_selected_secret_project_environment(&state.pool, org, &sandbox_id).await,
+        );
+        assert_eq!(
+            (status, code),
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "secrets_environment_missing"
+            )
+        );
+    }
+    sqlx::query("DELETE FROM environments WHERE id = $1")
+        .bind(&sandbox_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+        .bind(&preset_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    delete_secret_project_core(state, &owner, org, project_id)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenant_secrets WHERE path LIKE $1")
+            .bind(format!("/projects/{org}/{project_id}%"))
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "deleting project must delete /environments/* secrets"
+    );
+
+    fixture.assert_no_unresolved_leases().await;
     fixture.cleanup().await;
 }

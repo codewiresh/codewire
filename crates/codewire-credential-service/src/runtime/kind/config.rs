@@ -176,7 +176,7 @@ async fn assert_restricted_role(pool: &PgPool, expected_role: &str) -> Result<()
                  'oidc_access_tokens','oidc_clients', \
                  'platform_access_profiles','platform_access_profile_revisions', \
                  'platform_access_profile_entries','platform_environment_access_bindings', \
-                 'tenant_secrets','tenant_secret_deks','secret_projects' \
+                 'tenant_secrets','tenant_secret_deks','secret_projects','secret_project_environments' \
              ]::text[]) AS authority(name) \
              WHERE pg_catalog.has_table_privilege(current_user,'public.'||authority.name, \
                  'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') \

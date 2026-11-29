@@ -23,6 +23,10 @@ impl SupervisorRpc {
         let environment = self.supervisor.environment(&name).map_err(Status::from)?;
         require_expected_environment(&environment, expected_environment_id)?;
         reject_environment_workload_secrets(&environment).map_err(Status::from)?;
+        self.supervisor
+            .require_local_secret_project_environment(&environment)
+            .await
+            .map_err(Status::from)?;
         let existing = self
             .supervisor
             .core()

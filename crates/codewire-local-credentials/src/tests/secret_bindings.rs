@@ -5,6 +5,7 @@ use super::*;
 
 /// Give a current store schema 7's `workload_secrets`, rows unchanged.
 pub(super) fn downgrade_to_schema_seven(connection: &Connection) {
+    super::project_environments::downgrade_to_schema_eight(connection);
     connection
         .execute_batch(
             "ALTER TABLE workload_secrets DROP COLUMN binding;

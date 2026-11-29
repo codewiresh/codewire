@@ -100,7 +100,7 @@ class CredentialDelegationProfile(_message.Message):
     def __init__(self, profile_id: _Optional[str] = ..., profile_revision: _Optional[int] = ...) -> None: ...
 
 class CredentialDelegationOpen(_message.Message):
-    __slots__ = ("runtime", "org_id", "selection_sha256", "project_id", "user_secrets", "organization_secrets", "profile", "ordinary_environment_keys", "reserved_environment_keys", "front_door", "bound_secrets")
+    __slots__ = ("runtime", "org_id", "selection_sha256", "project_id", "user_secrets", "organization_secrets", "profile", "ordinary_environment_keys", "reserved_environment_keys", "front_door", "bound_secrets", "project_environment_id")
     RUNTIME_FIELD_NUMBER: _ClassVar[int]
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     SELECTION_SHA256_FIELD_NUMBER: _ClassVar[int]
@@ -112,6 +112,7 @@ class CredentialDelegationOpen(_message.Message):
     RESERVED_ENVIRONMENT_KEYS_FIELD_NUMBER: _ClassVar[int]
     FRONT_DOOR_FIELD_NUMBER: _ClassVar[int]
     BOUND_SECRETS_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
     runtime: _bridge_pb2.CredentialBridgeOpen
     org_id: str
     selection_sha256: bytes
@@ -123,7 +124,8 @@ class CredentialDelegationOpen(_message.Message):
     reserved_environment_keys: _containers.RepeatedScalarFieldContainer[str]
     front_door: bool
     bound_secrets: LocalBootBoundSecrets
-    def __init__(self, runtime: _Optional[_Union[_bridge_pb2.CredentialBridgeOpen, _Mapping]] = ..., org_id: _Optional[str] = ..., selection_sha256: _Optional[bytes] = ..., project_id: _Optional[str] = ..., user_secrets: _Optional[bool] = ..., organization_secrets: _Optional[bool] = ..., profile: _Optional[_Union[CredentialDelegationProfile, _Mapping]] = ..., ordinary_environment_keys: _Optional[_Iterable[str]] = ..., reserved_environment_keys: _Optional[_Iterable[str]] = ..., front_door: _Optional[bool] = ..., bound_secrets: _Optional[_Union[LocalBootBoundSecrets, _Mapping]] = ...) -> None: ...
+    project_environment_id: str
+    def __init__(self, runtime: _Optional[_Union[_bridge_pb2.CredentialBridgeOpen, _Mapping]] = ..., org_id: _Optional[str] = ..., selection_sha256: _Optional[bytes] = ..., project_id: _Optional[str] = ..., user_secrets: _Optional[bool] = ..., organization_secrets: _Optional[bool] = ..., profile: _Optional[_Union[CredentialDelegationProfile, _Mapping]] = ..., ordinary_environment_keys: _Optional[_Iterable[str]] = ..., reserved_environment_keys: _Optional[_Iterable[str]] = ..., front_door: _Optional[bool] = ..., bound_secrets: _Optional[_Union[LocalBootBoundSecrets, _Mapping]] = ..., project_environment_id: _Optional[str] = ...) -> None: ...
 
 class CredentialDelegationKeepalive(_message.Message):
     __slots__ = ()

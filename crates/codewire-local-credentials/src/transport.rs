@@ -22,7 +22,7 @@ use crate::{LocalCredentialError, ensure_private_root, validate_private_parent};
 // provider-catalog changes that leave the wire layout intact, with its
 // AUTHORITY_PROTOCOL_CHANGES row. An older authority in the range keeps
 // serving until a boot command finds no local VM running and replaces it.
-pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 39;
+pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 40;
 /// The oldest authority protocol this cw works with (v0.3.388's). A running
 /// authority in [minimum, current] keeps serving after a cw update.
 pub(crate) const MINIMUM_AUTHORITY_PROTOCOL_VERSION: u32 = 15;
@@ -127,6 +127,10 @@ const AUTHORITY_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         39,
         "GetPlatformBootBoundSecrets asks the platform for a platform boot's sealed record of its platform sources' bound secrets, and a platform binding carries that record to its delegation (#4003)",
     ),
+    (
+        40,
+        "secret project environments (store schema 9): environment CRUD, environment-scoped workload secrets, and optional project_environment_id on projections and platform bindings (#6314)",
+    ),
 ];
 const _: () = assert!(MINIMUM_AUTHORITY_PROTOCOL_VERSION <= AUTHORITY_PROTOCOL_VERSION);
 
@@ -205,10 +209,14 @@ pub enum AuthorityFeature {
     /// carries to its delegation (#4003). An older authority has no such
     /// call and drops the record, so its platform boots record nothing.
     PlatformBootBoundSecrets,
+    /// Secret project environments and their scoped workload secrets (#6314).
+    /// An older authority lacks these RPCs and drops `project_environment_id`
+    /// on bindings.
+    SecretProjectEnvironments,
 }
 
 impl AuthorityFeature {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::PlatformGithub,
         Self::ClaudeSignIn,
         Self::DefaultProfile,
@@ -227,6 +235,7 @@ impl AuthorityFeature {
         Self::SecretBindings,
         Self::BootBoundSecrets,
         Self::PlatformBootBoundSecrets,
+        Self::SecretProjectEnvironments,
     ];
 
     /// The protocol that introduced it.
@@ -250,6 +259,7 @@ impl AuthorityFeature {
             Self::SecretBindings => 37,
             Self::BootBoundSecrets => 38,
             Self::PlatformBootBoundSecrets => 39,
+            Self::SecretProjectEnvironments => 40,
         }
     }
 

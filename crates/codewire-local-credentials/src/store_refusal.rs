@@ -48,6 +48,8 @@ pub enum StoreRefusal {
     SecretBindingInvalid,
     /// A rename of a bound secret.
     SecretBoundRename,
+    /// A selected project environment was deleted or does not exist (#6314).
+    SecretsEnvironmentMissing,
 }
 
 /// The status metadata key that lists, comma-joined and sorted, the providers
@@ -75,6 +77,7 @@ impl StoreRefusal {
             Self::BoundHostProvider => "bound_host_provider",
             Self::SecretBindingInvalid => "secret_binding_invalid",
             Self::SecretBoundRename => "secret_bound_rename",
+            Self::SecretsEnvironmentMissing => "secrets_environment_missing",
         }
     }
 

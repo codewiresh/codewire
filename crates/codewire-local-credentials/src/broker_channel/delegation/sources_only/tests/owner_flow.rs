@@ -111,6 +111,7 @@ fn organization_sources() -> PlatformProjectionSelection {
         organization: "organization".into(),
         organization_selected: true,
         project_id: None,
+        project_environment_id: None,
         user_selected: false,
         profile: None,
         ordinary_keys: Default::default(),

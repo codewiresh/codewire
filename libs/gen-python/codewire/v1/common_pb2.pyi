@@ -84,14 +84,16 @@ class ProjectResources(_message.Message):
     def __init__(self, cpu_millicores: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_gib: _Optional[int] = ...) -> None: ...
 
 class ProjectSecretBindings(_message.Message):
-    __slots__ = ("project", "organization", "user")
+    __slots__ = ("project", "organization", "user", "environment")
     PROJECT_FIELD_NUMBER: _ClassVar[int]
     ORGANIZATION_FIELD_NUMBER: _ClassVar[int]
     USER_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
     project: str
     organization: bool
     user: ProjectStoragePlacement
-    def __init__(self, project: _Optional[str] = ..., organization: _Optional[bool] = ..., user: _Optional[_Union[ProjectStoragePlacement, str]] = ...) -> None: ...
+    environment: str
+    def __init__(self, project: _Optional[str] = ..., organization: _Optional[bool] = ..., user: _Optional[_Union[ProjectStoragePlacement, str]] = ..., environment: _Optional[str] = ...) -> None: ...
 
 class ProjectCredentialBinding(_message.Message):
     __slots__ = ("profile",)

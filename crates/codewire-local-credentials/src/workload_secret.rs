@@ -6,17 +6,24 @@
 //! protected-store references.
 
 mod binding;
+mod environments;
 #[cfg(test)]
 mod held_store_tests;
 mod projection;
 mod schema;
 pub use binding::BindingWrite;
 use binding::WrittenBinding;
+pub use environments::LocalSecretProjectEnvironment;
+use environments::{
+    list_project_environment_ids, load_project_environment_by_name, require_project_environment,
+    validate_project_environment_name,
+};
 pub(crate) use projection::BoundSecretLease;
 pub use projection::BoundSecretLeaseRefusal;
 pub use projection::LocalLaunchSecretSelection;
 pub(crate) use schema::{
-    WORKLOAD_SECRETS_SCHEMA, has_secret_binding_columns, upgrade_secret_bindings_schema,
+    has_project_environments_schema, has_secret_binding_columns,
+    upgrade_project_environments_schema, upgrade_secret_bindings_schema, workload_secrets_schema,
 };
 
 use std::collections::BTreeSet;
@@ -57,6 +64,7 @@ pub struct LocalSecretProject {
     pub id: Uuid,
     pub name: String,
     pub secret_count: u64,
+    pub environment_count: u64,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -65,6 +73,7 @@ pub struct LocalSecretProject {
 pub struct WorkloadSecretSelection {
     pub organization: bool,
     pub project: Option<String>,
+    pub project_environment: Option<String>,
     pub user: bool,
     pub explicit_environment_keys: BTreeSet<String>,
 }
@@ -73,6 +82,10 @@ pub struct WorkloadSecretSelection {
 enum SecretScope<'a> {
     User,
     Project(&'a Uuid),
+    ProjectEnvironment {
+        project_id: &'a Uuid,
+        environment_id: &'a Uuid,
+    },
 }
 
 impl SecretScope<'_> {
@@ -80,6 +93,7 @@ impl SecretScope<'_> {
         match self {
             Self::User => "user",
             Self::Project(_) => "project",
+            Self::ProjectEnvironment { .. } => "project_environment",
         }
     }
 
@@ -87,6 +101,7 @@ impl SecretScope<'_> {
         match self {
             Self::User => LOCAL_OWNER_ID.to_owned(),
             Self::Project(id) => id.to_string(),
+            Self::ProjectEnvironment { environment_id, .. } => environment_id.to_string(),
         }
     }
 
@@ -94,6 +109,14 @@ impl SecretScope<'_> {
         match self {
             Self::User => None,
             Self::Project(id) => Some(id.to_string()),
+            Self::ProjectEnvironment { project_id, .. } => Some(project_id.to_string()),
+        }
+    }
+
+    fn project_environment_id(self) -> Option<String> {
+        match self {
+            Self::User | Self::Project(_) => None,
+            Self::ProjectEnvironment { environment_id, .. } => Some(environment_id.to_string()),
         }
     }
 }
@@ -160,6 +183,21 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         self.with_secret_material(|material| {
             let connection = material.connection();
             require_project(connection, &id)?;
+            for environment_id in list_project_environment_ids(connection, &id)? {
+                let scope = SecretScope::ProjectEnvironment {
+                    project_id: &id,
+                    environment_id: &environment_id,
+                };
+                for secret_id in list_secret_ids(connection, scope)? {
+                    delete_secret(material, secret_id)?;
+                }
+            }
+            connection
+                .execute(
+                    "DELETE FROM secret_project_environments WHERE project_id = ?1",
+                    [id.to_string()],
+                )
+                .map_err(database_error)?;
             for secret_id in list_secret_ids(connection, SecretScope::Project(&id))? {
                 delete_secret(material, secret_id)?;
             }
@@ -282,6 +320,26 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
                     metadata_sources
                         .push((WorkloadSecretSource::Project, secret.metadata.key.clone()));
                 }
+                if let Some(environment_name) = selection.project_environment.as_deref() {
+                    let environment = load_project_environment_by_name(
+                        connection,
+                        &project.id,
+                        environment_name,
+                    )?
+                    .ok_or(LocalCredentialError::SecretProjectEnvironmentNotFound)?;
+                    for secret in list_internal_secrets(
+                        connection,
+                        SecretScope::ProjectEnvironment {
+                            project_id: &project.id,
+                            environment_id: &environment.id,
+                        },
+                    )? {
+                        metadata_sources.push((
+                            WorkloadSecretSource::ProjectEnvironment,
+                            secret.metadata.key.clone(),
+                        ));
+                    }
+                }
             }
             if selection.user {
                 for secret in list_internal_secrets(connection, SecretScope::User)? {
@@ -394,15 +452,17 @@ fn set_secret<S: ProtectedStore>(
             transaction
                 .execute(
                     "INSERT INTO workload_secrets(
-                       id, scope_kind, scope_id, project_id, key, material_generation,
-                       protected_entry_id, material_state, created_at_unix_ms, updated_at_unix_ms,
+                       id, scope_kind, scope_id, project_id, project_environment_id, key,
+                       material_generation, protected_entry_id, material_state,
+                       created_at_unix_ms, updated_at_unix_ms,
                        binding, binding_id, binding_generation
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 'pending_write', ?7, ?7, ?8, ?9, ?10)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 'pending_write', ?8, ?8, ?9, ?10, ?11)",
                     params![
                         id.to_string(),
                         scope.kind(),
                         scope.id(),
                         scope.project_id(),
+                        scope.project_environment_id(),
                         key,
                         entry.expose_reference(),
                         to_i64(now)?,
@@ -661,7 +721,9 @@ fn load_project(
         .query_row(
             "SELECT p.name, p.created_at_unix_ms, p.updated_at_unix_ms,
                     (SELECT COUNT(*) FROM workload_secrets s
-                     WHERE s.scope_kind = 'project' AND s.scope_id = p.id AND s.material_state = 'ready')
+                     WHERE s.scope_kind = 'project' AND s.scope_id = p.id AND s.material_state = 'ready'),
+                    (SELECT COUNT(*) FROM secret_project_environments e
+                     WHERE e.project_id = p.id)
              FROM secret_projects p WHERE p.id = ?1 AND p.owner_id = ?2",
             params![id.to_string(), LOCAL_OWNER_ID],
             |row| {
@@ -670,17 +732,19 @@ fn load_project(
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(database_error)?
         .ok_or(LocalCredentialError::SecretProjectNotFound)
-        .and_then(|(name, created, updated, count)| {
+        .and_then(|(name, created, updated, count, environment_count)| {
             Ok(LocalSecretProject {
                 id: *id,
                 name,
                 secret_count: from_i64(count)?,
+                environment_count: from_i64(environment_count)?,
                 created_at_unix_ms: from_i64(created)?,
                 updated_at_unix_ms: from_i64(updated)?,
             })
@@ -944,6 +1008,11 @@ fn secret_entry_id(id: Uuid, generation: u64) -> Result<ProtectedEntryId, LocalC
 fn validate_selection(selection: &WorkloadSecretSelection) -> Result<(), LocalCredentialError> {
     if let Some(project) = &selection.project {
         validate_project_name(project)?;
+    } else if selection.project_environment.is_some() {
+        return Err(LocalCredentialError::InvalidWorkloadSecret);
+    }
+    if let Some(environment) = &selection.project_environment {
+        validate_project_environment_name(environment)?;
     }
     for key in &selection.explicit_environment_keys {
         validate_secret_key(key)?;
@@ -1084,6 +1153,7 @@ mod tests {
         let selection = WorkloadSecretSelection {
             organization: false,
             project: Some("development".into()),
+            project_environment: None,
             user: true,
             explicit_environment_keys: BTreeSet::from(["EXPLICIT".into()]),
         };

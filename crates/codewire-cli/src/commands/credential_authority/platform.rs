@@ -255,6 +255,7 @@ fn opening(
         org_id: binding.selection.organization.clone(),
         selection_sha256: binding.selection_sha256.to_vec(),
         project_id: binding.selection.project_id.clone(),
+        project_environment_id: binding.selection.project_environment_id.clone(),
         user_secrets: binding.selection.user_selected,
         organization_secrets: binding.selection.organization_selected,
         profile: binding

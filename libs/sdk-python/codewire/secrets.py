@@ -6,20 +6,28 @@ from codewire._context import ConnectContext
 from codewire._convert import proto_to_dict
 from codewire.v1.secret_connect import SecretServiceClientSync
 from codewire.v1.secret_pb2 import (
+    CreateSecretProjectEnvironmentRequest,
     CreateSecretProjectRequest,
+    DeleteProjectEnvironmentSecretRequest,
     DeleteProjectSecretRequest,
+    DeleteSecretProjectEnvironmentRequest,
     DeleteSecretProjectRequest,
     DeleteSecretRequest,
     DeleteUserSecretRequest,
+    ListProjectEnvironmentSecretsRequest,
     ListProjectSecretsRequest,
+    ListSecretProjectEnvironmentsRequest,
     ListSecretProjectsRequest,
     ListSecretsRequest,
     ListUserSecretsRequest,
     PreviewWorkloadSecretResolutionRequest,
+    RenameProjectEnvironmentSecretRequest,
     RenameProjectSecretRequest,
+    RenameSecretProjectEnvironmentRequest,
     RenameSecretRequest,
     RenameUserSecretRequest,
     SecretBinding,
+    SetProjectEnvironmentSecretRequest,
     SetProjectSecretRequest,
     SetSecretRequest,
     SetUserSecretRequest,
@@ -97,6 +105,7 @@ class Secrets:
         *,
         organization: bool = False,
         secret_project_id: str = "",
+        secret_project_environment_id: str = "",
         user: bool = False,
         explicit_environment_keys: list[str] | None = None,
     ) -> list[dict]:
@@ -107,6 +116,7 @@ class Secrets:
                 org_id=self._context.resolve_org_id(),
                 organization=organization,
                 secret_project_id=secret_project_id,
+                secret_project_environment_id=secret_project_environment_id,
                 user=user,
                 explicit_environment_keys=explicit_environment_keys or [],
             ),
@@ -187,6 +197,124 @@ class SecretProjects:
             RenameProjectSecretRequest(
                 org_id=self._context.resolve_org_id(),
                 secret_project_id=project_id,
+                key=old_key,
+                new_key=new_key,
+            ),
+        )
+
+    def list_environments(self, project_id: str) -> list[dict]:
+        request = ListSecretProjectEnvironmentsRequest(
+            org_id=self._context.resolve_org_id(), secret_project_id=project_id
+        )
+        return _list_all(
+            self._context,
+            self._client.list_secret_project_environments,
+            request,
+            "environments",
+        )
+
+    def create_environment(self, project_id: str, name: str) -> dict:
+        response = self._context.unary(
+            self._client.create_secret_project_environment,
+            CreateSecretProjectEnvironmentRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                name=name,
+            ),
+        )
+        if not response.HasField("environment"):
+            raise RuntimeError("secret project environment response omitted environment")
+        return proto_to_dict(response.environment)
+
+    def rename_environment(
+        self, project_id: str, environment_id: str, new_name: str
+    ) -> dict:
+        response = self._context.unary(
+            self._client.rename_secret_project_environment,
+            RenameSecretProjectEnvironmentRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                environment_id=environment_id,
+                new_name=new_name,
+            ),
+        )
+        if not response.HasField("environment"):
+            raise RuntimeError("secret project environment response omitted environment")
+        return proto_to_dict(response.environment)
+
+    def delete_environment(
+        self, project_id: str, environment_id: str, *, force: bool = False
+    ) -> None:
+        self._context.unary(
+            self._client.delete_secret_project_environment,
+            DeleteSecretProjectEnvironmentRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                environment_id=environment_id,
+                force=force,
+            ),
+        )
+
+    def list_environment_secrets(
+        self, project_id: str, environment_id: str
+    ) -> list[dict]:
+        request = ListProjectEnvironmentSecretsRequest(
+            org_id=self._context.resolve_org_id(),
+            secret_project_id=project_id,
+            environment_id=environment_id,
+        )
+        return _list_all(
+            self._context,
+            self._client.list_project_environment_secrets,
+            request,
+            "secrets",
+        )
+
+    def set_environment_secret(
+        self,
+        project_id: str,
+        environment_id: str,
+        key: str,
+        value: str,
+        *,
+        binding: dict | None = None,
+        plain: bool = False,
+    ) -> None:
+        """Set a project environment secret, and bind it to hosts or make it plain."""
+        self._context.unary(
+            self._client.set_project_environment_secret,
+            SetProjectEnvironmentSecretRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                environment_id=environment_id,
+                key=key,
+                value=value,
+                **_binding_change(binding, plain),
+            ),
+        )
+
+    def delete_environment_secret(
+        self, project_id: str, environment_id: str, key: str
+    ) -> None:
+        self._context.unary(
+            self._client.delete_project_environment_secret,
+            DeleteProjectEnvironmentSecretRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                environment_id=environment_id,
+                key=key,
+            ),
+        )
+
+    def rename_environment_secret(
+        self, project_id: str, environment_id: str, old_key: str, new_key: str
+    ) -> None:
+        self._context.unary(
+            self._client.rename_project_environment_secret,
+            RenameProjectEnvironmentSecretRequest(
+                org_id=self._context.resolve_org_id(),
+                secret_project_id=project_id,
+                environment_id=environment_id,
                 key=old_key,
                 new_key=new_key,
             ),

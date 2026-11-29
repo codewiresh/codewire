@@ -1233,6 +1233,7 @@ fn the_final_reconcile_is_skipped_only_for_the_runtime_create_reconciled() {
         organization: "org-1".into(),
         organization_selected: true,
         project_id: None,
+        project_environment_id: None,
         user_selected: false,
         profile: None,
         ordinary_keys: ["API_URL".to_string()].into(),
@@ -1296,6 +1297,7 @@ fn a_setup_command_carries_only_the_projects_ordinary_environment() {
         environment: BTreeMap::from([("APP_MODE".into(), "test".into())]),
         secrets: codewire_project::SecretBindings {
             project: "project-store".into(),
+            environment: String::new(),
             organization: true,
             user: None,
         },

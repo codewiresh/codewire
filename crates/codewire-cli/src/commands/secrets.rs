@@ -510,6 +510,7 @@ fn workload_secret_source_label(source: WorkloadSecretSource) -> &'static str {
     match source {
         WorkloadSecretSource::Organization => "organization",
         WorkloadSecretSource::Project => "project",
+        WorkloadSecretSource::ProjectEnvironment => "project_environment",
         WorkloadSecretSource::User => "user",
         WorkloadSecretSource::ExplicitEnvironment => "explicit_environment",
     }

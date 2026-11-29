@@ -79,11 +79,13 @@ import {
   SecretBindingSchema,
   SecretHeaderPresentationSchema,
   SecretMetadataSchema,
+  SecretProjectEnvironmentSchema,
   SecretProjectSchema,
   type ResolvedWorkloadSecretMetadata as ProtoResolvedWorkloadSecretMetadata,
   type SecretBinding as ProtoSecretBinding,
   type SecretMetadata as ProtoSecretMetadata,
   type SecretProject as ProtoSecretProject,
+  type SecretProjectEnvironment as ProtoSecretProjectEnvironment,
 } from "@codewire/proto-ts/gen/codewire/v1/secret_pb";
 import type {
   APIKeyData,
@@ -113,6 +115,7 @@ import type {
   SecretMetadata,
   SecretPresentation,
   SecretProject,
+  SecretProjectEnvironment,
   PresetData,
   StartupScriptUpdate,
   UpdatePresetRequest,
@@ -491,6 +494,7 @@ function fromProtoProjectSpec(value: ProtoProjectSpec | undefined): ProjectSpec 
     secrets: value.secrets
       ? {
           project: optionalString(value.secrets.project),
+          environment: optionalString(value.secrets.environment),
           organization: value.secrets.organization,
           user: value.secrets.user === undefined
             ? undefined
@@ -538,6 +542,7 @@ function toProtoProjectSpec(value: ProjectSpec | undefined) {
     secrets: value.secrets
       ? {
           project: value.secrets.project ?? "",
+          environment: value.secrets.environment ?? "",
           organization: value.secrets.organization === undefined
             ? false
             : explicitBoolean(
@@ -623,6 +628,7 @@ export function fromProtoEnvironmentSourceSelection(
   const secrets = value.secrets
     ? {
         project: optionalString(value.secrets.project),
+        environment: optionalString(value.secrets.environment),
         organization: value.secrets.organization,
         user: value.secrets.user === undefined
           ? undefined
@@ -644,6 +650,7 @@ export function fromProtoEnvironmentSourceSelection(
   }
   if (
     (secrets?.project && !canonicalPlatformId(secrets.project)) ||
+    (secrets?.environment && !canonicalPlatformId(secrets.environment)) ||
     (credentials && !canonicalPlatformId(credentials.profile))
   ) {
     throw new Error(
@@ -674,6 +681,7 @@ export function toProtoEnvironmentSourceSelection(
     secrets: value.secrets
       ? {
           project: value.secrets.project ?? "",
+          environment: value.secrets.environment ?? "",
           organization: value.secrets.organization === undefined
             ? false
             : explicitBoolean(
@@ -1076,6 +1084,8 @@ function workloadSecretSource(value: ProtoWorkloadSecretSource): WorkloadSecretS
       return "organization";
     case ProtoWorkloadSecretSource.PROJECT:
       return "project";
+    case ProtoWorkloadSecretSource.PROJECT_ENVIRONMENT:
+      return "project_environment";
     case ProtoWorkloadSecretSource.USER:
       return "user";
     case ProtoWorkloadSecretSource.EXPLICIT_ENVIRONMENT:
@@ -1102,6 +1112,26 @@ export function fromProtoSecretProject(value: ProtoSecretProject): SecretProject
     name: value.name,
     org_id: value.orgId,
     secret_count: value.secretCount === 0n ? undefined : numberFromInt64(value.secretCount),
+    environment_count:
+      value.environmentCount === 0n ? undefined : numberFromInt64(value.environmentCount),
+  };
+}
+
+export function fromProtoSecretProjectEnvironment(
+  value: ProtoSecretProjectEnvironment,
+): SecretProjectEnvironment {
+  return {
+    id: value.id,
+    secret_project_id: value.secretProjectId,
+    org_id: value.orgId,
+    name: value.name,
+    secret_count: numberFromInt64(value.secretCount),
+    selected_by: value.selectedBy.map((item) => ({
+      id: item.id,
+      name: item.name,
+    })),
+    created_at: timestampString(value.createdAt) ?? "",
+    updated_at: timestampString(value.updatedAt) ?? "",
   };
 }
 
@@ -1310,7 +1340,7 @@ export function assertRuntimeConverterCoverage(): void {
     [1, "cpu_millicores"], [2, "memory_mib"], [3, "disk_gib"],
   ]));
   assertDescriptorCoverage("project secrets", ProjectSecretBindingsSchema.fields, new Map([
-    [1, "project"], [4, "organization"], [6, "user"],
+    [1, "project"], [4, "organization"], [6, "user"], [7, "environment"],
   ]));
   assertDescriptorCoverage("project credentials", ProjectCredentialBindingSchema.fields, new Map([
     [1, "profile"],
@@ -1395,6 +1425,9 @@ export function assertRuntimeConverterCoverage(): void {
   ]));
   assertDescriptorCoverage("secret basic-user presentation", SecretBasicUserPresentationSchema.fields, new Map());
   assertDescriptorCoverage("secret project", SecretProjectSchema.fields, new Map([
-    [1, "id"], [2, "org_id"], [3, "name"], [4, "secret_count"], [5, "created_at"],
+    [1, "id"], [2, "org_id"], [3, "name"], [4, "secret_count"], [5, "created_at"], [6, "environment_count"],
+  ]));
+  assertDescriptorCoverage("secret project environment", SecretProjectEnvironmentSchema.fields, new Map([
+    [1, "id"], [2, "secret_project_id"], [3, "org_id"], [4, "name"], [5, "secret_count"], [6, "selected_by"], [7, "created_at"], [8, "updated_at"],
   ]));
 }

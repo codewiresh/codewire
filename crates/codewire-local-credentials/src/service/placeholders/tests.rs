@@ -138,6 +138,7 @@ fn platform(directory: &Path) -> v1::PlatformCredentialBinding {
             organization: "synthetic-org".into(),
             organization_selected: false,
             project_id: None,
+            project_environment_id: None,
             user_selected: false,
             profile: Some((Uuid::new_v4().to_string(), 3)),
             ordinary_keys: Default::default(),

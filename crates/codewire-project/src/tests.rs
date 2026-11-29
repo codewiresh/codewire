@@ -85,7 +85,7 @@ fn an_unknown_key_is_named_at_its_own_position() {
             "{COMMENTED_HEADER}secrets:\n  project: dev\n  projcet: dev\n"
         )),
         (
-            "secrets.projcet: unknown field `projcet`, expected one of organization, user, project at line 8, column 3"
+            "secrets.projcet: unknown field `projcet`, expected one of organization, user, project, environment at line 8, column 3"
                 .to_owned(),
             8,
             3

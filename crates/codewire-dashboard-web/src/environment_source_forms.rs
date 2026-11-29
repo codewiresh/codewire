@@ -161,6 +161,7 @@ fn selection(
         .transpose()?;
     Ok(source_selection(SourceChoice {
         secret_project,
+        secret_project_environment: None,
         organization_secrets: checkbox(
             fields,
             &format!("{prefix}include_org_secrets"),

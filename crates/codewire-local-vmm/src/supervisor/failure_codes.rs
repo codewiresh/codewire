@@ -109,6 +109,7 @@ pub(super) fn lifecycle_failure_cause(error: &SupervisorError) -> &'static str {
         SupervisorError::WorkloadSecretDeliveryUnavailable => {
             "workload_secret_delivery_unavailable"
         }
+        SupervisorError::SecretsEnvironmentMissing => "secrets_environment_missing",
         SupervisorError::EnvironmentAccessUnavailable => "access_unavailable",
         SupervisorError::PlatformPlaceholders(refusal) => refusal.code(),
         SupervisorError::UnclearedDisk(refusal) => refusal.code(),

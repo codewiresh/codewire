@@ -6469,6 +6469,10 @@ impl LocalSupervisorService for SupervisorRpc {
         let environment = self.supervisor.environment(&name).map_err(Status::from)?;
         require_expected_environment(&environment, expected_environment_id)?;
         reject_environment_workload_secrets(&environment).map_err(Status::from)?;
+        self.supervisor
+            .require_local_secret_project_environment(&environment)
+            .await
+            .map_err(Status::from)?;
         let hibernated_stopped = environment.state == StoredEnvironmentState::Stopped
             && hibernate::is_hibernated(&self.supervisor.config.engine_root(), environment.id);
         if !matches!(
@@ -9967,6 +9971,17 @@ impl From<SupervisorError> for Status {
             | SupervisorError::UnownedWorkspaceStaging(_) => {
                 Status::failed_precondition(error.to_string())
             }
+            SupervisorError::SecretsEnvironmentMissing => {
+                let mut status = Status::failed_precondition(error.to_string());
+                status.metadata_mut().insert(
+                    codewire_local_credentials::STORE_REFUSAL_KEY,
+                    tonic::metadata::MetadataValue::from_static(
+                        codewire_local_credentials::StoreRefusal::SecretsEnvironmentMissing
+                            .reason(),
+                    ),
+                );
+                status
+            }
             SupervisorError::CredentialAuthorityUnavailable
             | SupervisorError::Retiring
             | SupervisorError::Store(SupervisorStoreError::Stopping) => {
@@ -10097,6 +10112,10 @@ pub enum SupervisorError {
     CredentialAuthorityUnavailable,
     #[error("native local workload-secret delivery is unavailable")]
     WorkloadSecretDeliveryUnavailable,
+    #[error(
+        "the secrets environment selected by this Sandbox no longer exists; update its secrets selection before starting"
+    )]
+    SecretsEnvironmentMissing,
     #[error("local environment access binding is unavailable")]
     EnvironmentAccessUnavailable,
     #[error("{0}")]

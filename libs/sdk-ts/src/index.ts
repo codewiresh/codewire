@@ -195,6 +195,8 @@ export type {
   WorkloadSecretPreviewInput,
   ResolvedWorkloadSecretMetadata,
   SecretProject,
+  SecretProjectEnvironment,
+  SelectedByEnvironment,
   CreateSecretProjectRequest,
   SetSecretRequest,
   SetUserSecretRequest,

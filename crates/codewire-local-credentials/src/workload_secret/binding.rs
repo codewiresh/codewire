@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     InternalWorkloadSecret, SecretScope, load_secret_by_id, load_secret_by_key, require_project,
-    set_secret, to_i64, validate_secret_key, validate_secret_value,
+    require_project_environment, set_secret, to_i64, validate_secret_key, validate_secret_value,
 };
 use crate::material::MaterialStore;
 use crate::{
@@ -73,6 +73,31 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         self.with_secret_material(|material| {
             require_project(material.connection(), &project_id)?;
             write.apply(material, SecretScope::Project(&project_id))
+        })
+    }
+
+    /// [`Self::write_user_workload_secret`] for a project environment's secret.
+    pub fn write_project_environment_workload_secret(
+        &self,
+        project_id: Uuid,
+        environment_id: Uuid,
+        key: &str,
+        value: Option<ProtectedValue>,
+        binding: BindingWrite,
+        host_bound: bool,
+    ) -> Result<WorkloadSecretMetadata, LocalCredentialError> {
+        let write = SecretWrite::checked(key, value, binding, host_bound)?;
+        self.with_secret_material(|material| {
+            let connection = material.connection();
+            require_project(connection, &project_id)?;
+            require_project_environment(connection, &project_id, &environment_id)?;
+            write.apply(
+                material,
+                SecretScope::ProjectEnvironment {
+                    project_id: &project_id,
+                    environment_id: &environment_id,
+                },
+            )
         })
     }
 }

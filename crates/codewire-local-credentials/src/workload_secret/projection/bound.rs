@@ -10,7 +10,8 @@
 
 use codewire_access::{
     ApplicationSecretKey, EnvironmentId, FirstBindSecret, PlaceholderPrefix, SecretKind,
-    SecretPlaceholder, SecretSlot, local_project_path, local_user_path,
+    SecretPlaceholder, SecretSlot, local_project_environment_path, local_project_path,
+    local_user_path,
 };
 use codewire_protected_store::ProtectedStore;
 use codewire_workload_secrets::ProjectionContext;
@@ -71,6 +72,11 @@ impl<'a, S: ProtectedStore> BoundValues<'a, S> {
             WinnerSet::Project(project) => {
                 SecretSlot::new(SecretKind::Project, &project.to_string(), key)
             }
+            WinnerSet::ProjectEnvironment { environment_id, .. } => SecretSlot::new(
+                SecretKind::ProjectEnvironment,
+                &environment_id.to_string(),
+                key,
+            ),
         }
         .map_err(|_| refused())?;
         let placeholder = SecretPlaceholder::derive(
@@ -142,5 +148,8 @@ pub(super) fn set_path(
     Ok(match set {
         WinnerSet::User => local_user_path(&authority_id(connection)?),
         WinnerSet::Project(project) => local_project_path(&project.to_string()),
+        WinnerSet::ProjectEnvironment { environment_id, .. } => {
+            local_project_environment_path(&environment_id.to_string())
+        }
     })
 }

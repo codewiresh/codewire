@@ -39,6 +39,7 @@ export type ProjectStoragePlacement = "local" | "platform";
 
 export interface ProjectSecretBindings {
   project?: string;
+  environment?: string;
   organization?: boolean;
   /** Presence selects personal values from one explicit storage origin. */
   user?: ProjectStoragePlacement;
@@ -422,12 +423,14 @@ export interface SecretMetadata {
 export type WorkloadSecretSource =
   | "organization"
   | "project"
+  | "project_environment"
   | "user"
   | "explicit_environment";
 
 export interface WorkloadSecretPreviewInput {
   organization?: boolean;
   secret_project_id?: string;
+  secret_project_environment_id?: string;
   user?: boolean;
   explicit_environment_keys?: string[];
 }
@@ -444,6 +447,23 @@ export interface SecretProject {
   name: string;
   org_id: string;
   secret_count?: number;
+  environment_count?: number;
+}
+
+export interface SelectedByEnvironment {
+  id: string;
+  name: string;
+}
+
+export interface SecretProjectEnvironment {
+  id: string;
+  secret_project_id: string;
+  org_id: string;
+  name: string;
+  secret_count: number;
+  selected_by: SelectedByEnvironment[];
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CreateSecretProjectRequest {

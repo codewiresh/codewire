@@ -161,6 +161,7 @@ fn local_bound_secret_projects_its_placeholder_in_a_composed_projection() {
     let (_temp, authority, store, project_id) = bound_fixture();
     let selected = LocalLaunchSecretSelection {
         project_id: Some(project_id),
+        project_environment_id: None,
         user: true,
         overridden_keys: BTreeSet::from(["OVERRIDDEN".into()]),
         reserved_keys: BTreeSet::new(),

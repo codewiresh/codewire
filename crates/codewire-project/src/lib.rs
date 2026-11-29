@@ -56,7 +56,7 @@ pub use repository::{
     canonical_repository_known_hosts, github_known_hosts_additions, github_repository_path,
     github_ssh_source, parse_repository_ssh_host,
 };
-pub use selection::{StoragePlacement, StorageReference};
+pub use selection::{ProjectSecretSelector, StoragePlacement, StorageReference};
 pub use vm_only::{
     MAX_VM_ONLY_DEPTH, MAX_VM_ONLY_MATCH_STEPS, MAX_VM_ONLY_MATCHES, MAX_VM_ONLY_PATH_BYTES,
     MAX_VM_ONLY_PATTERNS, MAX_VM_ONLY_WALK_DIRECTORIES, MAX_VM_ONLY_WALK_ENTRIES, VmOnlyCursor,
@@ -304,6 +304,13 @@ impl ProjectSpec {
                 field: "secrets.project",
             });
         }
+        if !self.secrets.environment.is_empty()
+            && self.secrets.environment_reference()?.placement == Some(StoragePlacement::Local)
+        {
+            return Err(ProjectError::PlatformUnsupported {
+                field: "secrets.environment",
+            });
+        }
         if let Some(credentials) = &self.credentials
             && credentials.reference()?.placement == Some(StoragePlacement::Local)
         {
@@ -397,6 +404,8 @@ impl ResourceSpec {
 pub struct SecretBindings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub organization: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,12 +414,20 @@ pub struct SecretBindings {
 
 impl SecretBindings {
     pub fn is_empty(&self) -> bool {
-        self.project.is_empty() && !self.organization && self.user.is_none()
+        self.project.is_empty()
+            && self.environment.is_empty()
+            && !self.organization
+            && self.user.is_none()
     }
 
     /// Parse origin without choosing an account, owner or fallback store.
     pub fn project_reference(&self) -> Result<StorageReference<'_>, ProjectError> {
         StorageReference::project(&self.project)
+    }
+
+    /// Parse the optional project environment selection (#6314).
+    pub fn environment_reference(&self) -> Result<StorageReference<'_>, ProjectError> {
+        StorageReference::project_environment(&self.environment)
     }
 }
 
@@ -700,6 +717,8 @@ struct RawSecretsBlock {
     user: Option<StoragePlacement>,
     #[serde(default)]
     project: String,
+    #[serde(default)]
+    environment: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

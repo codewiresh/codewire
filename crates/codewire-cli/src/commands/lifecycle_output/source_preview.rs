@@ -200,6 +200,7 @@ mod tests {
     ) -> SecretBindings {
         SecretBindings {
             project: project.to_owned(),
+            environment: String::new(),
             organization,
             user,
         }

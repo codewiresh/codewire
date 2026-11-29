@@ -502,6 +502,7 @@ fn selection(profile: bool) -> PlatformProjectionSelection {
         organization: "synthetic-org".into(),
         organization_selected: true,
         project_id: None,
+        project_environment_id: None,
         user_selected: false,
         profile: profile.then(|| ("synthetic-profile".into(), 3)),
         ordinary_keys: ["APP_MODE".into()].into(),

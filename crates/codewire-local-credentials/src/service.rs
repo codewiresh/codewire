@@ -96,7 +96,9 @@ use ssh_enrollment::{
     status_for_ssh_material_error, validate_ssh_expiry,
 };
 use status::{status_for_access_error, status_for_error};
-use workload_secrets::{secret_project_to_proto, workload_secret_to_proto};
+use workload_secrets::{
+    secret_project_environment_to_proto, secret_project_to_proto, workload_secret_to_proto,
+};
 
 struct AuthorityRpc<S: ProtectedStore> {
     authority: Arc<LocalCredentialAuthority<S>>,
@@ -1326,6 +1328,78 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         Ok(Response::new(v1::DeleteLocalSecretProjectResponse {}))
     }
 
+    async fn create_secret_project_environment(
+        &self,
+        request: Request<v1::CreateLocalSecretProjectEnvironmentRequest>,
+    ) -> Result<Response<v1::LocalSecretProjectEnvironment>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let authority = Arc::clone(&self.authority);
+        let environment = run_blocking(move || {
+            authority.create_secret_project_environment(project_id, &request.name)
+        })
+        .await?;
+        Ok(Response::new(secret_project_environment_to_proto(
+            environment,
+        )))
+    }
+
+    async fn list_secret_project_environments(
+        &self,
+        request: Request<v1::ListLocalSecretProjectEnvironmentsRequest>,
+    ) -> Result<Response<v1::ListLocalSecretProjectEnvironmentsResponse>, Status> {
+        let project_id = local_secret_project_id(&request.into_inner().project_id)?;
+        let authority = Arc::clone(&self.authority);
+        let environments =
+            run_blocking(move || authority.list_secret_project_environments(project_id)).await?;
+        Ok(Response::new(
+            v1::ListLocalSecretProjectEnvironmentsResponse {
+                environments: environments
+                    .into_iter()
+                    .map(secret_project_environment_to_proto)
+                    .collect(),
+            },
+        ))
+    }
+
+    async fn rename_secret_project_environment(
+        &self,
+        request: Request<v1::RenameLocalSecretProjectEnvironmentRequest>,
+    ) -> Result<Response<v1::LocalSecretProjectEnvironment>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        let authority = Arc::clone(&self.authority);
+        let environment = run_blocking(move || {
+            authority.rename_secret_project_environment(
+                project_id,
+                environment_id,
+                &request.new_name,
+            )
+        })
+        .await?;
+        Ok(Response::new(secret_project_environment_to_proto(
+            environment,
+        )))
+    }
+
+    async fn delete_secret_project_environment(
+        &self,
+        request: Request<v1::LocalSecretProjectEnvironmentSelector>,
+    ) -> Result<Response<v1::DeleteLocalSecretProjectEnvironmentResponse>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        let authority = Arc::clone(&self.authority);
+        run_blocking(move || {
+            authority.delete_secret_project_environment(project_id, environment_id)
+        })
+        .await?;
+        Ok(Response::new(
+            v1::DeleteLocalSecretProjectEnvironmentResponse {},
+        ))
+    }
+
     async fn list_user_workload_secrets(
         &self,
         _request: Request<v1::ListUserWorkloadSecretsRequest>,
@@ -1416,6 +1490,81 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         let authority = Arc::clone(&self.authority);
         let secret = run_blocking(move || {
             authority.rename_project_workload_secret(project_id, &request.key, &request.new_key)
+        })
+        .await?;
+        Ok(Response::new(workload_secret_to_proto(secret)?))
+    }
+
+    async fn list_project_environment_workload_secrets(
+        &self,
+        request: Request<v1::ListProjectEnvironmentWorkloadSecretsRequest>,
+    ) -> Result<Response<v1::ListWorkloadSecretsResponse>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        let authority = Arc::clone(&self.authority);
+        let secrets = run_blocking(move || {
+            authority.list_project_environment_workload_secrets(project_id, environment_id)
+        })
+        .await?;
+        Ok(Response::new(v1::ListWorkloadSecretsResponse {
+            secrets: secrets
+                .into_iter()
+                .map(workload_secret_to_proto)
+                .collect::<Result<_, _>>()?,
+        }))
+    }
+
+    async fn set_project_environment_workload_secret(
+        &self,
+        request: Request<v1::SetProjectEnvironmentWorkloadSecretRequest>,
+    ) -> Result<Response<v1::WorkloadSecretMetadata>, Status> {
+        let mut request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        workload_secrets::set_project_environment(
+            Arc::clone(&self.authority),
+            project_id,
+            environment_id,
+            &mut request,
+        )
+        .await
+    }
+
+    async fn delete_project_environment_workload_secret(
+        &self,
+        request: Request<v1::DeleteProjectEnvironmentWorkloadSecretRequest>,
+    ) -> Result<Response<v1::DeleteWorkloadSecretResponse>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        let authority = Arc::clone(&self.authority);
+        run_blocking(move || {
+            authority.delete_project_environment_workload_secret(
+                project_id,
+                environment_id,
+                &request.key,
+            )
+        })
+        .await?;
+        Ok(Response::new(v1::DeleteWorkloadSecretResponse {}))
+    }
+
+    async fn rename_project_environment_workload_secret(
+        &self,
+        request: Request<v1::RenameProjectEnvironmentWorkloadSecretRequest>,
+    ) -> Result<Response<v1::WorkloadSecretMetadata>, Status> {
+        let request = request.into_inner();
+        let project_id = local_secret_project_id(&request.project_id)?;
+        let environment_id = local_secret_project_id(&request.environment_id)?;
+        let authority = Arc::clone(&self.authority);
+        let secret = run_blocking(move || {
+            authority.rename_project_environment_workload_secret(
+                project_id,
+                environment_id,
+                &request.key,
+                &request.new_key,
+            )
         })
         .await?;
         Ok(Response::new(workload_secret_to_proto(secret)?))

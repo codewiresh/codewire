@@ -764,6 +764,79 @@ async function runTests() {
       requireTestKey(context);
       return {};
     },
+    listSecretProjectEnvironments: (request, context) => {
+      requireTestKey(context);
+      assert(request.secretProjectId === "sp_1", "list environments names the project");
+      return {
+        environments: [{
+          id: "spe_1",
+          secretProjectId: "sp_1",
+          orgId: request.orgId,
+          name: "prod",
+          secretCount: 1n,
+          selectedBy: [{ id: "env_1", name: "api-1" }],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }],
+      };
+    },
+    createSecretProjectEnvironment: (request, context) => {
+      requireTestKey(context);
+      assert(request.secretProjectId === "sp_1" && request.name === "prod", "create environment sends name");
+      return {
+        environment: {
+          id: "spe_1",
+          secretProjectId: "sp_1",
+          orgId: request.orgId,
+          name: request.name,
+          secretCount: 0n,
+          selectedBy: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      };
+    },
+    renameSecretProjectEnvironment: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1" && request.newName === "production", "rename environment sends new_name");
+      return {
+        environment: {
+          id: "spe_1",
+          secretProjectId: "sp_1",
+          orgId: request.orgId,
+          name: request.newName,
+          secretCount: 1n,
+          selectedBy: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      };
+    },
+    deleteSecretProjectEnvironment: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1" && request.force === true, "delete environment sends force");
+      return {};
+    },
+    listProjectEnvironmentSecrets: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1", "list environment secrets names the environment");
+      return { secrets: [{ key: "ENV_DB_URL" }] };
+    },
+    setProjectEnvironmentSecret: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1" && request.key === "ENV_DB_URL", "set environment secret sends key");
+      return {};
+    },
+    deleteProjectEnvironmentSecret: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1" && request.key === "ENV_DB_URL", "delete environment secret sends key");
+      return {};
+    },
+    renameProjectEnvironmentSecret: (request, context) => {
+      requireTestKey(context);
+      assert(request.environmentId === "spe_1" && request.key === "ENV_DB_URL" && request.newKey === "PROD_DB_URL", "rename environment secret sends keys");
+      return {};
+    },
     previewWorkloadSecretResolution: (request, context) => {
       requireTestKey(context);
       assert(
@@ -1668,6 +1741,24 @@ async function runTests() {
 
     await cw.secretProjects.deleteSecret("sp_1", "PROJECT_KEY");
 
+    const createdProjEnv = await cw.secretProjects.createEnvironment("sp_1", "prod");
+    assert(createdProjEnv.id === "spe_1" && createdProjEnv.name === "prod", "createEnvironment converts response");
+    const listedProjEnvs = await cw.secretProjects.listEnvironments("sp_1");
+    assert(
+      listedProjEnvs.length === 1 &&
+        listedProjEnvs[0].secret_count === 1 &&
+        listedProjEnvs[0].selected_by[0]?.name === "api-1",
+      "listEnvironments converts counts and selected_by",
+    );
+    const renamedProjEnv = await cw.secretProjects.renameEnvironment("sp_1", "spe_1", "production");
+    assert(renamedProjEnv.name === "production", "renameEnvironment returns renamed environment");
+    await cw.secretProjects.setEnvironmentSecret("sp_1", "spe_1", { key: "ENV_DB_URL", value: "postgres://prod" });
+    const envSecrets = await cw.secretProjects.listEnvironmentSecrets("sp_1", "spe_1");
+    assert(envSecrets.length === 1 && envSecrets[0].key === "ENV_DB_URL", "listEnvironmentSecrets returns metadata");
+    await cw.secretProjects.renameEnvironmentSecret("sp_1", "spe_1", "ENV_DB_URL", "PROD_DB_URL");
+    await cw.secretProjects.deleteEnvironmentSecret("sp_1", "spe_1", "ENV_DB_URL");
+    await cw.secretProjects.deleteEnvironment("sp_1", "spe_1", { force: true });
+
     // Test: User Secrets
     console.log("Test: User Secrets");
     const userSecrets = await cw.secrets.listUser();
@@ -1842,7 +1933,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 220;
+  const expectedAssertions = 232;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(

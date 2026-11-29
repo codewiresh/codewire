@@ -346,12 +346,51 @@ func fromProtoSecretProject(project *codewirev1.SecretProject) (SecretProject, e
 	if project.GetSecretCount() != 0 {
 		secretCount = int64Pointer(project.GetSecretCount())
 	}
+	var environmentCount *int64
+	if project.GetEnvironmentCount() != 0 {
+		environmentCount = int64Pointer(project.GetEnvironmentCount())
+	}
 	return SecretProject{
-		CreatedAt:   valueOrEmpty(createdAt),
-		Id:          project.GetId(),
-		Name:        project.GetName(),
-		OrgId:       project.GetOrgId(),
-		SecretCount: secretCount,
+		CreatedAt:        valueOrEmpty(createdAt),
+		Id:               project.GetId(),
+		Name:             project.GetName(),
+		OrgId:            project.GetOrgId(),
+		SecretCount:      secretCount,
+		EnvironmentCount: environmentCount,
+	}, nil
+}
+
+func fromProtoSecretProjectEnvironment(env *codewirev1.SecretProjectEnvironment) (SecretProjectEnvironment, error) {
+	if err := ensureSecretProjectConverterCoverage(); err != nil {
+		return SecretProjectEnvironment{}, err
+	}
+	if env == nil {
+		return SecretProjectEnvironment{}, nil
+	}
+	createdAt, err := formatSDKTimestamp("secret project environment created_at", env.GetCreatedAt())
+	if err != nil {
+		return SecretProjectEnvironment{}, err
+	}
+	updatedAt, err := formatSDKTimestamp("secret project environment updated_at", env.GetUpdatedAt())
+	if err != nil {
+		return SecretProjectEnvironment{}, err
+	}
+	selectedBy := make([]SelectedByEnvironment, 0, len(env.GetSelectedBy()))
+	for _, item := range env.GetSelectedBy() {
+		selectedBy = append(selectedBy, SelectedByEnvironment{
+			Id:   item.GetId(),
+			Name: item.GetName(),
+		})
+	}
+	return SecretProjectEnvironment{
+		Id:              env.GetId(),
+		SecretProjectId: env.GetSecretProjectId(),
+		OrgId:           env.GetOrgId(),
+		Name:            env.GetName(),
+		SecretCount:     env.GetSecretCount(),
+		SelectedBy:      selectedBy,
+		CreatedAt:       valueOrEmpty(createdAt),
+		UpdatedAt:       valueOrEmpty(updatedAt),
 	}, nil
 }
 
@@ -507,7 +546,7 @@ func fromProtoProjectSpec(value *codewirev1.ProjectSpec) (*ProjectSpec, error) {
 			}
 		}
 		result.Secrets = &ProjectSecretBindings{
-			Project: secrets.GetProject(), Organization: secrets.GetOrganization(), User: user,
+			Project: secrets.GetProject(), Environment: secrets.GetEnvironment(), Organization: secrets.GetOrganization(), User: user,
 		}
 	}
 	if credentials := value.GetCredentials(); credentials != nil {
@@ -565,7 +604,7 @@ func toProtoProjectSpec(value *ProjectSpec) (*codewirev1.ProjectSpec, error) {
 			return nil, err
 		}
 		result.Secrets = &codewirev1.ProjectSecretBindings{
-			Project: value.Secrets.Project, Organization: value.Secrets.Organization, User: user,
+			Project: value.Secrets.Project, Environment: value.Secrets.Environment, Organization: value.Secrets.Organization, User: user,
 		}
 	}
 	if value.Credentials != nil {
@@ -612,7 +651,7 @@ func fromProtoEnvironmentSourceSelection(value *codewirev1.EnvironmentSourceSele
 	}
 	result := &EnvironmentSourceSelection{}
 	if secrets := value.GetSecrets(); secrets != nil {
-		result.Secrets = &ProjectSecretBindings{Project: secrets.GetProject(), Organization: secrets.GetOrganization()}
+		result.Secrets = &ProjectSecretBindings{Project: secrets.GetProject(), Environment: secrets.GetEnvironment(), Organization: secrets.GetOrganization()}
 		if secrets.User != nil {
 			result.Secrets.User = projectStoragePlacement(secrets.GetUser())
 			if result.Secrets.User == nil {
@@ -647,7 +686,7 @@ func toProtoEnvironmentSourceSelection(value EnvironmentSourceSelection) (*codew
 			return nil, err
 		}
 		result.Secrets = &codewirev1.ProjectSecretBindings{
-			Project: value.Secrets.Project, Organization: value.Secrets.Organization, User: user,
+			Project: value.Secrets.Project, Environment: value.Secrets.Environment, Organization: value.Secrets.Organization, User: user,
 		}
 	}
 	if value.Credentials != nil {
@@ -1282,7 +1321,11 @@ func ensureSecretBindingConverterCoverage() error {
 
 func ensureSecretProjectConverterCoverage() error {
 	secretProjectCoverageOnce.Do(func() {
-		secretProjectCoverageErr = ensureDescriptorCoverage("secret project", codewirev1.File_codewire_v1_secret_proto.Messages().ByName("SecretProject"), map[protoreflect.FieldNumber]protoreflect.Name{1: "id", 2: "org_id", 3: "name", 4: "secret_count", 5: "created_at"})
+		messages := codewirev1.File_codewire_v1_secret_proto.Messages()
+		secretProjectCoverageErr = ensureDescriptorCoverage("secret project", messages.ByName("SecretProject"), map[protoreflect.FieldNumber]protoreflect.Name{1: "id", 2: "org_id", 3: "name", 4: "secret_count", 5: "created_at", 6: "environment_count"})
+		if secretProjectCoverageErr == nil {
+			secretProjectCoverageErr = ensureDescriptorCoverage("secret project environment", messages.ByName("SecretProjectEnvironment"), map[protoreflect.FieldNumber]protoreflect.Name{1: "id", 2: "secret_project_id", 3: "org_id", 4: "name", 5: "secret_count", 6: "selected_by", 7: "created_at", 8: "updated_at"})
+		}
 	})
 	return secretProjectCoverageErr
 }
@@ -1295,7 +1338,7 @@ func ensureProjectSpecConverterCoverage() error {
 		"ProjectAgents":            {1: "install", 2: "tools"},
 		"ProjectSkillSelection":    {1: "source", 2: "reference", 3: "agents"},
 		"ProjectResources":         {1: "cpu_millicores", 2: "memory_mib", 3: "disk_gib"},
-		"ProjectSecretBindings":    {1: "project", 4: "organization", 6: "user"},
+		"ProjectSecretBindings":    {1: "project", 4: "organization", 6: "user", 7: "environment"},
 		"ProjectCredentialBinding": {1: "profile"},
 		"ProjectNetworkBinding":    {1: "policy"},
 		"ProjectSpec": {

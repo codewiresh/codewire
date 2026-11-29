@@ -435,13 +435,40 @@ async fn resolve_selection_in(
             Some(id) => (Some(id), None),
             None => (None, Some(reference.selector)),
         };
-        let id: String = sqlx::query_scalar(
+        let project_id: String = sqlx::query_scalar(
             "SELECT id FROM secret_projects WHERE org_id=$1 \
              AND (($2::text IS NOT NULL AND id=$2) OR ($3::text IS NOT NULL AND name=$3)) FOR SHARE",
         )
         .bind(organization).bind(id).bind(name)
         .fetch_optional(&mut **tx).await.map_err(database_error)?.ok_or_else(not_found)?;
-        selected.secrets.project = canonical_id(&id);
+        selected.secrets.project = canonical_id(&project_id);
+
+        if !selected.secrets.environment.is_empty() {
+            let env_ref = selected
+                .secrets
+                .environment_reference()
+                .map_err(|_| invalid())?;
+            let (env_id, env_name) = match env_ref.selector.strip_prefix("id:") {
+                Some(id) => (Some(id), None),
+                None => (None, Some(env_ref.selector)),
+            };
+            let resolved_env_id: String = sqlx::query_scalar(
+                "SELECT id FROM secret_project_environments \
+                 WHERE org_id=$1 AND secret_project_id=$2 \
+                   AND (($3::text IS NOT NULL AND id=$3) \
+                        OR ($4::text IS NOT NULL AND lower(name)=lower($4))) \
+                 FOR SHARE",
+            )
+            .bind(organization)
+            .bind(&project_id)
+            .bind(env_id)
+            .bind(env_name)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database_error)?
+            .ok_or_else(not_found)?;
+            selected.secrets.environment = canonical_id(&resolved_env_id);
+        }
     }
     let Some(credentials) = &selected.credentials else {
         if selected.profile_revision.is_some() {
@@ -655,6 +682,9 @@ fn require_canonical(selection: &EnvironmentSourceSelection) -> AppResult<()> {
     spec.ensure_platform_compatible().map_err(|_| invalid())?;
     if (!selection.secrets.project.is_empty()
         && !selection.secrets.project.starts_with("platform:id:"))
+        || (!selection.secrets.environment.is_empty()
+            && (selection.secrets.project.is_empty()
+                || !selection.secrets.environment.starts_with("platform:id:")))
         || selection
             .credentials
             .as_ref()
@@ -764,6 +794,7 @@ mod tests {
         let selected = EnvironmentSourceSelection {
             secrets: SecretBindings {
                 project: PROFILE.into(),
+                environment: String::new(),
                 organization: true,
                 user: Some(StoragePlacement::Platform),
             },

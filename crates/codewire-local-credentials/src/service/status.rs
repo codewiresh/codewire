@@ -70,6 +70,10 @@ pub(super) fn status_for_error(error: LocalCredentialError) -> Status {
         | LocalCredentialError::WorkloadSecretNotFound => {
             Status::not_found("local credential record was not found")
         }
+        LocalCredentialError::SecretProjectEnvironmentNotFound => {
+            StoreRefusal::SecretsEnvironmentMissing
+                .attach(Status::not_found("local secret project environment was not found"))
+        }
         LocalCredentialError::EnvironmentBindingNotFound => {
             Status::not_found("local environment access binding was not found")
         }

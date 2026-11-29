@@ -49,6 +49,7 @@ const (
 // ProjectSecretBindings selects workload-secret scopes without carrying values.
 type ProjectSecretBindings struct {
 	Project      string                   `json:"project,omitempty"`
+	Environment  string                   `json:"environment,omitempty"`
 	Organization bool                     `json:"organization,omitempty"`
 	User         *ProjectStoragePlacement `json:"user,omitempty"`
 }
@@ -500,16 +501,18 @@ type WorkloadSecretSource string
 const (
 	WorkloadSecretSourceOrganization        WorkloadSecretSource = "organization"
 	WorkloadSecretSourceProject             WorkloadSecretSource = "project"
+	WorkloadSecretSourceProjectEnvironment  WorkloadSecretSource = "project_environment"
 	WorkloadSecretSourceUser                WorkloadSecretSource = "user"
 	WorkloadSecretSourceExplicitEnvironment WorkloadSecretSource = "explicit_environment"
 )
 
 // WorkloadSecretPreviewInput selects the metadata sources to preview.
 type WorkloadSecretPreviewInput struct {
-	Organization            bool     `json:"organization,omitempty"`
-	SecretProjectID         string   `json:"secret_project_id,omitempty"`
-	User                    bool     `json:"user,omitempty"`
-	ExplicitEnvironmentKeys []string `json:"explicit_environment_keys,omitempty"`
+	Organization               bool     `json:"organization,omitempty"`
+	SecretProjectID            string   `json:"secret_project_id,omitempty"`
+	SecretProjectEnvironmentID string   `json:"secret_project_environment_id,omitempty"`
+	User                       bool     `json:"user,omitempty"`
+	ExplicitEnvironmentKeys    []string `json:"explicit_environment_keys,omitempty"`
 }
 
 // ResolvedWorkloadSecretMetadata describes one winning key without its value.
@@ -548,12 +551,31 @@ type SetUserSecretInputBody struct {
 
 // SecretProject is the SDK-owned public representation of a secret project.
 type SecretProject struct {
-	Schema      *string `json:"$schema,omitempty"`
-	CreatedAt   string  `json:"created_at"`
-	Id          string  `json:"id"`
-	Name        string  `json:"name"`
-	OrgId       string  `json:"org_id"`
-	SecretCount *int64  `json:"secret_count,omitempty"`
+	Schema           *string `json:"$schema,omitempty"`
+	CreatedAt        string  `json:"created_at"`
+	Id               string  `json:"id"`
+	Name             string  `json:"name"`
+	OrgId            string  `json:"org_id"`
+	SecretCount      *int64  `json:"secret_count,omitempty"`
+	EnvironmentCount *int64  `json:"environment_count,omitempty"`
+}
+
+// SelectedByEnvironment identifies a running Sandbox that selects a project environment.
+type SelectedByEnvironment struct {
+	Id   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// SecretProjectEnvironment is a named environment inside a secret project.
+type SecretProjectEnvironment struct {
+	Id              string                  `json:"id"`
+	SecretProjectId string                  `json:"secret_project_id"`
+	OrgId           string                  `json:"org_id"`
+	Name            string                  `json:"name"`
+	SecretCount     int64                   `json:"secret_count"`
+	SelectedBy      []SelectedByEnvironment `json:"selected_by,omitempty"`
+	CreatedAt       string                  `json:"created_at"`
+	UpdatedAt       string                  `json:"updated_at"`
 }
 
 // CreateSecretProjectInputBody configures secret-project creation.

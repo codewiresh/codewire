@@ -95,6 +95,7 @@ pub fn from_proto(
         },
         secrets: project::SecretBindings {
             project: secrets.project,
+            environment: secrets.environment,
             organization: secrets.organization,
             user,
         },
@@ -114,6 +115,7 @@ pub fn to_proto(value: project::ProjectSpec) -> proto::ProjectSpec {
     });
     let secrets = (!value.secrets.is_empty()).then(|| proto::ProjectSecretBindings {
         project: value.secrets.project,
+        environment: value.secrets.environment,
         organization: value.secrets.organization,
         user: value.secrets.user.map(|placement| match placement {
             project::StoragePlacement::Local => proto::ProjectStoragePlacement::Local.into(),

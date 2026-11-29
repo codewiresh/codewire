@@ -385,6 +385,7 @@ mod tests {
         let mut project: ProjectSpec = serde_json::from_str(&record.project_spec_json).unwrap();
         project.secrets = codewire_project::SecretBindings {
             project: "platform:id:11111111-1111-4111-8111-111111111111".to_owned(),
+            environment: String::new(),
             user: Some(codewire_project::StoragePlacement::Local),
             organization: true,
         };

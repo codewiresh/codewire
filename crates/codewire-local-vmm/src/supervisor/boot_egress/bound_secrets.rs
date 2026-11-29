@@ -45,7 +45,56 @@ impl Supervisor {
         .await
         .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
         .map(Some)
-        .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)
+        .map_err(|status| {
+            if codewire_local_credentials::store_refusal_reason(&status)
+                == Some(
+                    codewire_local_credentials::StoreRefusal::SecretsEnvironmentMissing.reason(),
+                )
+            {
+                SupervisorError::SecretsEnvironmentMissing
+            } else {
+                SupervisorError::CredentialAuthorityUnavailable
+            }
+        })
+    }
+
+    /// Refuse starting or restarting a local VM whose selected local project
+    /// environment was deleted (#6314).
+    pub(in crate::supervisor) async fn require_local_secret_project_environment(
+        &self,
+        environment: &super::super::EnvironmentRecord,
+    ) -> Result<(), SupervisorError> {
+        let Some(projection) = super::super::sources::local_launch_projection(environment)? else {
+            return Ok(());
+        };
+        let (Some(project_id), Some(environment_id)) = (
+            projection.selection.project_id,
+            projection.selection.project_environment_id,
+        ) else {
+            return Ok(());
+        };
+        let mut client = self.access_control_client().await?;
+        if !AuthorityFeature::SecretProjectEnvironments.served_by(client.info().protocol_version) {
+            return Err(SupervisorError::CredentialAuthorityUnavailable);
+        }
+        let environments = tokio::time::timeout(
+            RECORD_CALL_BOUND,
+            client.list_secret_project_environments(project_id),
+        )
+        .await
+        .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
+        .map_err(|status| {
+            if status.code() == tonic::Code::NotFound {
+                SupervisorError::SecretsEnvironmentMissing
+            } else {
+                SupervisorError::CredentialAuthorityUnavailable
+            }
+        })?;
+        if environments.iter().any(|env| env.id == environment_id) {
+            Ok(())
+        } else {
+            Err(SupervisorError::SecretsEnvironmentMissing)
+        }
     }
 
     /// What a platform boot of `broker`'s selection records of its platform

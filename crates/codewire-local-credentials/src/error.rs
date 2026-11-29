@@ -114,6 +114,8 @@ pub enum LocalCredentialError {
     StaleEnvironmentBinding,
     #[error("local secret project was not found")]
     SecretProjectNotFound,
+    #[error("local secret project environment was not found")]
+    SecretProjectEnvironmentNotFound,
     #[error("local workload secret was not found")]
     WorkloadSecretNotFound,
     #[error("local workload secret request is invalid")]

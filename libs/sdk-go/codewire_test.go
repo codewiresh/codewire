@@ -313,11 +313,19 @@ type secretServiceHandler struct {
 	listProjects        func(context.Context, *connect.Request[codewirev1.ListSecretProjectsRequest]) (*connect.Response[codewirev1.ListSecretProjectsResponse], error)
 	createProject       func(context.Context, *connect.Request[codewirev1.CreateSecretProjectRequest]) (*connect.Response[codewirev1.CreateSecretProjectResponse], error)
 	deleteProject       func(context.Context, *connect.Request[codewirev1.DeleteSecretProjectRequest]) (*connect.Response[codewirev1.DeleteSecretProjectResponse], error)
-	listProjectSecrets  func(context.Context, *connect.Request[codewirev1.ListProjectSecretsRequest]) (*connect.Response[codewirev1.ListProjectSecretsResponse], error)
-	setProjectSecret    func(context.Context, *connect.Request[codewirev1.SetProjectSecretRequest]) (*connect.Response[codewirev1.SetProjectSecretResponse], error)
-	deleteProjectSecret func(context.Context, *connect.Request[codewirev1.DeleteProjectSecretRequest]) (*connect.Response[codewirev1.DeleteProjectSecretResponse], error)
-	renameProjectSecret func(context.Context, *connect.Request[codewirev1.RenameProjectSecretRequest]) (*connect.Response[codewirev1.RenameProjectSecretResponse], error)
-	previewSecrets      func(context.Context, *connect.Request[codewirev1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[codewirev1.PreviewWorkloadSecretResolutionResponse], error)
+	listProjectSecrets       func(context.Context, *connect.Request[codewirev1.ListProjectSecretsRequest]) (*connect.Response[codewirev1.ListProjectSecretsResponse], error)
+	setProjectSecret         func(context.Context, *connect.Request[codewirev1.SetProjectSecretRequest]) (*connect.Response[codewirev1.SetProjectSecretResponse], error)
+	deleteProjectSecret      func(context.Context, *connect.Request[codewirev1.DeleteProjectSecretRequest]) (*connect.Response[codewirev1.DeleteProjectSecretResponse], error)
+	renameProjectSecret      func(context.Context, *connect.Request[codewirev1.RenameProjectSecretRequest]) (*connect.Response[codewirev1.RenameProjectSecretResponse], error)
+	listProjectEnvs          func(context.Context, *connect.Request[codewirev1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[codewirev1.ListSecretProjectEnvironmentsResponse], error)
+	createProjectEnv         func(context.Context, *connect.Request[codewirev1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.CreateSecretProjectEnvironmentResponse], error)
+	renameProjectEnv         func(context.Context, *connect.Request[codewirev1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.RenameSecretProjectEnvironmentResponse], error)
+	deleteProjectEnv         func(context.Context, *connect.Request[codewirev1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.DeleteSecretProjectEnvironmentResponse], error)
+	listProjectEnvSecrets    func(context.Context, *connect.Request[codewirev1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[codewirev1.ListProjectEnvironmentSecretsResponse], error)
+	setProjectEnvSecret      func(context.Context, *connect.Request[codewirev1.SetProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.SetProjectEnvironmentSecretResponse], error)
+	deleteProjectEnvSecret   func(context.Context, *connect.Request[codewirev1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.DeleteProjectEnvironmentSecretResponse], error)
+	renameProjectEnvSecret   func(context.Context, *connect.Request[codewirev1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.RenameProjectEnvironmentSecretResponse], error)
+	previewSecrets           func(context.Context, *connect.Request[codewirev1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[codewirev1.PreviewWorkloadSecretResolutionResponse], error)
 }
 
 func (h secretServiceHandler) ListSecrets(ctx context.Context, req *connect.Request[codewirev1.ListSecretsRequest]) (*connect.Response[codewirev1.ListSecretsResponse], error) {
@@ -409,6 +417,54 @@ func (h secretServiceHandler) RenameProjectSecret(ctx context.Context, req *conn
 		return h.renameProjectSecret(ctx, req)
 	}
 	return h.UnimplementedSecretServiceHandler.RenameProjectSecret(ctx, req)
+}
+func (h secretServiceHandler) ListSecretProjectEnvironments(ctx context.Context, req *connect.Request[codewirev1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[codewirev1.ListSecretProjectEnvironmentsResponse], error) {
+	if h.listProjectEnvs != nil {
+		return h.listProjectEnvs(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.ListSecretProjectEnvironments(ctx, req)
+}
+func (h secretServiceHandler) CreateSecretProjectEnvironment(ctx context.Context, req *connect.Request[codewirev1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.CreateSecretProjectEnvironmentResponse], error) {
+	if h.createProjectEnv != nil {
+		return h.createProjectEnv(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.CreateSecretProjectEnvironment(ctx, req)
+}
+func (h secretServiceHandler) RenameSecretProjectEnvironment(ctx context.Context, req *connect.Request[codewirev1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.RenameSecretProjectEnvironmentResponse], error) {
+	if h.renameProjectEnv != nil {
+		return h.renameProjectEnv(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.RenameSecretProjectEnvironment(ctx, req)
+}
+func (h secretServiceHandler) DeleteSecretProjectEnvironment(ctx context.Context, req *connect.Request[codewirev1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.DeleteSecretProjectEnvironmentResponse], error) {
+	if h.deleteProjectEnv != nil {
+		return h.deleteProjectEnv(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.DeleteSecretProjectEnvironment(ctx, req)
+}
+func (h secretServiceHandler) ListProjectEnvironmentSecrets(ctx context.Context, req *connect.Request[codewirev1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[codewirev1.ListProjectEnvironmentSecretsResponse], error) {
+	if h.listProjectEnvSecrets != nil {
+		return h.listProjectEnvSecrets(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.ListProjectEnvironmentSecrets(ctx, req)
+}
+func (h secretServiceHandler) SetProjectEnvironmentSecret(ctx context.Context, req *connect.Request[codewirev1.SetProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.SetProjectEnvironmentSecretResponse], error) {
+	if h.setProjectEnvSecret != nil {
+		return h.setProjectEnvSecret(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.SetProjectEnvironmentSecret(ctx, req)
+}
+func (h secretServiceHandler) DeleteProjectEnvironmentSecret(ctx context.Context, req *connect.Request[codewirev1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.DeleteProjectEnvironmentSecretResponse], error) {
+	if h.deleteProjectEnvSecret != nil {
+		return h.deleteProjectEnvSecret(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.DeleteProjectEnvironmentSecret(ctx, req)
+}
+func (h secretServiceHandler) RenameProjectEnvironmentSecret(ctx context.Context, req *connect.Request[codewirev1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.RenameProjectEnvironmentSecretResponse], error) {
+	if h.renameProjectEnvSecret != nil {
+		return h.renameProjectEnvSecret(ctx, req)
+	}
+	return h.UnimplementedSecretServiceHandler.RenameProjectEnvironmentSecret(ctx, req)
 }
 func (h secretServiceHandler) PreviewWorkloadSecretResolution(ctx context.Context, req *connect.Request[codewirev1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[codewirev1.PreviewWorkloadSecretResolutionResponse], error) {
 	if h.previewSecrets != nil {
@@ -1549,6 +1605,118 @@ func TestSecretRenames(t *testing.T) {
 	}
 	if err := client.SecretProjects.RenameProjectSecret(ctx, "project_1", "OLD", "NEW"); err != nil {
 		t.Fatalf("rename project secret: %v", err)
+	}
+}
+
+func TestSecretProjectEnvironments(t *testing.T) {
+	ts := timestamppb.New(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	envProto := &codewirev1.SecretProjectEnvironment{
+		Id: "env_1", SecretProjectId: "proj_1", OrgId: "org_test", Name: "prod", SecretCount: 2,
+		SelectedBy: []*codewirev1.SelectedByEnvironment{{Id: "sb_1", Name: "api-1"}},
+		CreatedAt:  ts, UpdatedAt: ts,
+	}
+	client, _ := testSecretServer(t, secretServiceHandler{
+		listProjectEnvs: func(_ context.Context, req *connect.Request[codewirev1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[codewirev1.ListSecretProjectEnvironmentsResponse], error) {
+			if req.Msg.GetSecretProjectId() != "proj_1" {
+				t.Errorf("unexpected list project envs request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.ListSecretProjectEnvironmentsResponse{Environments: []*codewirev1.SecretProjectEnvironment{envProto}}), nil
+		},
+		createProjectEnv: func(_ context.Context, req *connect.Request[codewirev1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.CreateSecretProjectEnvironmentResponse], error) {
+			if req.Msg.GetSecretProjectId() != "proj_1" || req.Msg.GetName() != "prod" {
+				t.Errorf("unexpected create project env request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.CreateSecretProjectEnvironmentResponse{Environment: envProto}), nil
+		},
+		renameProjectEnv: func(_ context.Context, req *connect.Request[codewirev1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.RenameSecretProjectEnvironmentResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" || req.Msg.GetNewName() != "production" {
+				t.Errorf("unexpected rename project env request: %#v", req.Msg)
+			}
+			renamed := &codewirev1.SecretProjectEnvironment{
+				Id: "env_1", SecretProjectId: "proj_1", OrgId: "org_test", Name: "production", SecretCount: 2,
+				CreatedAt: ts, UpdatedAt: ts,
+			}
+			return connect.NewResponse(&codewirev1.RenameSecretProjectEnvironmentResponse{Environment: renamed}), nil
+		},
+		deleteProjectEnv: func(_ context.Context, req *connect.Request[codewirev1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[codewirev1.DeleteSecretProjectEnvironmentResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" || !req.Msg.GetForce() {
+				t.Errorf("unexpected delete project env request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.DeleteSecretProjectEnvironmentResponse{}), nil
+		},
+		listProjectEnvSecrets: func(_ context.Context, req *connect.Request[codewirev1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[codewirev1.ListProjectEnvironmentSecretsResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" {
+				t.Errorf("unexpected list project env secrets request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.ListProjectEnvironmentSecretsResponse{Secrets: []*codewirev1.SecretMetadata{{Key: "DB_URL"}}}), nil
+		},
+		setProjectEnvSecret: func(_ context.Context, req *connect.Request[codewirev1.SetProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.SetProjectEnvironmentSecretResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" || req.Msg.GetKey() != "DB_URL" {
+				t.Errorf("unexpected set project env secret request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.SetProjectEnvironmentSecretResponse{}), nil
+		},
+		deleteProjectEnvSecret: func(_ context.Context, req *connect.Request[codewirev1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.DeleteProjectEnvironmentSecretResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" || req.Msg.GetKey() != "DB_URL" {
+				t.Errorf("unexpected delete project env secret request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.DeleteProjectEnvironmentSecretResponse{}), nil
+		},
+		renameProjectEnvSecret: func(_ context.Context, req *connect.Request[codewirev1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[codewirev1.RenameProjectEnvironmentSecretResponse], error) {
+			if req.Msg.GetEnvironmentId() != "env_1" || req.Msg.GetKey() != "OLD" || req.Msg.GetNewKey() != "NEW" {
+				t.Errorf("unexpected rename project env secret request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.RenameProjectEnvironmentSecretResponse{}), nil
+		},
+		previewSecrets: func(_ context.Context, req *connect.Request[codewirev1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[codewirev1.PreviewWorkloadSecretResolutionResponse], error) {
+			if req.Msg.GetSecretProjectEnvironmentId() != "env_1" {
+				t.Errorf("unexpected preview request: %#v", req.Msg)
+			}
+			return connect.NewResponse(&codewirev1.PreviewWorkloadSecretResolutionResponse{
+				Secrets: []*codewirev1.ResolvedWorkloadSecretMetadata{{
+					Key:               "DB_URL",
+					Source:            codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_PROJECT_ENVIRONMENT,
+					OverriddenSources: []codewirev1.WorkloadSecretSource{codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_PROJECT},
+				}},
+			}), nil
+		},
+	})
+
+	ctx := context.Background()
+	created, err := client.SecretProjects.CreateEnvironment(ctx, "proj_1", "prod")
+	if err != nil || created.Name != "prod" || len(created.SelectedBy) != 1 || created.SelectedBy[0].Name != "api-1" {
+		t.Fatalf("create environment: %#v, %v", created, err)
+	}
+	listed, err := client.SecretProjects.ListEnvironments(ctx, "proj_1")
+	if err != nil || len(listed) != 1 || listed[0].SecretCount != 2 {
+		t.Fatalf("list environments: %#v, %v", listed, err)
+	}
+	renamed, err := client.SecretProjects.RenameEnvironment(ctx, "proj_1", "env_1", "production")
+	if err != nil || renamed.Name != "production" {
+		t.Fatalf("rename environment: %#v, %v", renamed, err)
+	}
+	if err := client.SecretProjects.SetEnvironmentSecret(ctx, "proj_1", "env_1", "DB_URL", "postgres://prod"); err != nil {
+		t.Fatalf("set env secret: %v", err)
+	}
+	envSecrets, err := client.SecretProjects.ListEnvironmentSecrets(ctx, "proj_1", "env_1")
+	if err != nil || len(envSecrets) != 1 || envSecrets[0].Key != "DB_URL" {
+		t.Fatalf("list env secrets: %#v, %v", envSecrets, err)
+	}
+	if err := client.SecretProjects.RenameEnvironmentSecret(ctx, "proj_1", "env_1", "OLD", "NEW"); err != nil {
+		t.Fatalf("rename env secret: %v", err)
+	}
+	if err := client.SecretProjects.DeleteEnvironmentSecret(ctx, "proj_1", "env_1", "DB_URL"); err != nil {
+		t.Fatalf("delete env secret: %v", err)
+	}
+	preview, err := client.Secrets.Preview(ctx, codewire.WorkloadSecretPreviewInput{
+		SecretProjectID:            "proj_1",
+		SecretProjectEnvironmentID: "env_1",
+	})
+	if err != nil || len(preview) != 1 || preview[0].Source != codewire.WorkloadSecretSourceProjectEnvironment {
+		t.Fatalf("preview env secrets: %#v, %v", preview, err)
+	}
+	if err := client.SecretProjects.DeleteEnvironment(ctx, "proj_1", "env_1", true); err != nil {
+		t.Fatalf("delete environment: %v", err)
 	}
 }
 

@@ -97,6 +97,7 @@ fn context() -> ProjectionContext {
 fn selection(project_id: Uuid) -> LocalLaunchSecretSelection {
     LocalLaunchSecretSelection {
         project_id: Some(project_id),
+        project_environment_id: None,
         user: true,
         overridden_keys: BTreeSet::from(["OVERRIDDEN".into()]),
         reserved_keys: BTreeSet::new(),

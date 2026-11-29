@@ -192,6 +192,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.v1.RotateApiKeyCredentialRequest" => v1::RotateApiKeyCredentialRequest,
         "codewire.v1.RunStart" => v1::RunStart,
         "codewire.v1.SetMeshKeyValueRequest" => v1::SetMeshKeyValueRequest,
+        "codewire.v1.SetProjectEnvironmentSecretRequest" => v1::SetProjectEnvironmentSecretRequest,
         "codewire.v1.SetProjectSecretRequest" => v1::SetProjectSecretRequest,
         "codewire.v1.SetSecretRequest" => v1::SetSecretRequest,
         "codewire.v1.SetUserSecretRequest" => v1::SetUserSecretRequest,

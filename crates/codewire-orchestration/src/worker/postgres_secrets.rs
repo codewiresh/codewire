@@ -529,12 +529,19 @@ impl PostgresSecretStore {
                 .map_err(|_| store_error("transaction-commit-failed"))?;
             return Ok(());
         };
-        sqlx::query("DELETE FROM tenant_secrets WHERE path = $1 AND dek_id = $2")
-            .bind(secret_path)
-            .bind(&row.dek_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| store_error("path-delete-failed"))?;
+        // Delete the exact path and any descendant paths (such as project
+        // environment paths `/projects/<org>/<proj>/environments/<env>` when
+        // deleting a project or tearing down an organization).
+        sqlx::query(
+            "DELETE FROM tenant_secrets \
+             WHERE (path = $1 OR left(path, char_length($1) + 1) = $1 || '/') \
+               AND dek_id = $2",
+        )
+        .bind(secret_path)
+        .bind(&row.dek_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| store_error("path-delete-failed"))?;
         let remaining: i64 =
             sqlx::query_scalar("SELECT count(*) FROM tenant_secrets WHERE dek_id = $1")
                 .bind(&row.dek_id)

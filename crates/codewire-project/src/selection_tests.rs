@@ -94,3 +94,32 @@ fn bare_names_stay_unresolved_and_are_not_normalized_to_local_or_personal() {
         None
     );
 }
+
+#[test]
+fn secrets_environment_requires_project_and_respects_platform_compatibility() {
+    let document = parse_project_yaml("secrets: {project: myapp, environment: prod}\n").unwrap();
+    assert_eq!(document.spec.secrets.project, "myapp");
+    assert_eq!(document.spec.secrets.environment, "prod");
+    let json: serde_json::Value =
+        serde_json::from_slice(&document.canonical_json().unwrap()).unwrap();
+    assert_eq!(json["secrets"]["project"], "myapp");
+    assert_eq!(json["secrets"]["environment"], "prod");
+
+    let without_env = parse_project_yaml("secrets: {project: myapp}\n").unwrap();
+    let json_without: serde_json::Value =
+        serde_json::from_slice(&without_env.canonical_json().unwrap()).unwrap();
+    assert!(json_without["secrets"].get("environment").is_none());
+
+    assert!(parse_project_yaml("secrets: {environment: prod}\n").is_err());
+    assert!(parse_project_yaml("secrets: {project: myapp, environment: -bad}\n").is_err());
+
+    let local_env =
+        parse_project_yaml("secrets: {project: platform:myapp, environment: local:prod}\n")
+            .unwrap();
+    assert!(matches!(
+        local_env.ensure_platform_compatible(),
+        Err(ProjectError::PlatformUnsupported {
+            field: "secrets.environment"
+        })
+    ));
+}

@@ -13,6 +13,7 @@ pub struct PlatformProjectionSelection {
     pub organization: String,
     pub organization_selected: bool,
     pub project_id: Option<String>,
+    pub project_environment_id: Option<String>,
     pub user_selected: bool,
     pub profile: Option<(String, u64)>,
     pub ordinary_keys: BTreeSet<String>,
@@ -203,7 +204,7 @@ impl PlatformProjectionSelection {
         &self,
     ) -> Vec<(codewire_workload_secrets::WorkloadSecretSource, String)> {
         use codewire_workload_secrets::WorkloadSecretSource;
-        let mut sources = Vec::with_capacity(3);
+        let mut sources = Vec::with_capacity(4);
         if self.organization_selected {
             sources.push((
                 WorkloadSecretSource::Organization,
@@ -215,6 +216,15 @@ impl PlatformProjectionSelection {
                 WorkloadSecretSource::Project,
                 format!("/projects/{}/{project}", self.organization),
             ));
+            if let Some(environment) = &self.project_environment_id {
+                sources.push((
+                    WorkloadSecretSource::ProjectEnvironment,
+                    format!(
+                        "/projects/{}/{project}/environments/{environment}",
+                        self.organization
+                    ),
+                ));
+            }
         }
         if self.user_selected {
             sources.push((
@@ -270,7 +280,13 @@ impl PlatformProjectionSelection {
     pub fn sha256(&self) -> Result<[u8; 32], PlatformProjectionSelectionError> {
         self.validate()?;
         let mut hash = Sha256::new();
-        hash.update(b"codewire/platform-environment-projection-selection/v1\0");
+        // Keep the exact v1 digest for selections without a project
+        // environment so live Sandboxes bound before #6314 keep matching.
+        if self.project_environment_id.is_some() {
+            hash.update(b"codewire/platform-environment-projection-selection/v2\0");
+        } else {
+            hash.update(b"codewire/platform-environment-projection-selection/v1\0");
+        }
         field(&mut hash, self.creator.as_bytes());
         field(&mut hash, self.organization.as_bytes());
         hash.update([u8::from(self.organization_selected)]);
@@ -280,6 +296,10 @@ impl PlatformProjectionSelection {
                 hash.update([1]);
                 field(&mut hash, id.as_bytes());
             }
+        }
+        if let Some(environment_id) = &self.project_environment_id {
+            hash.update([1]);
+            field(&mut hash, environment_id.as_bytes());
         }
         hash.update([u8::from(self.user_selected)]);
         match &self.profile {
@@ -305,6 +325,10 @@ impl PlatformProjectionSelection {
         codewire_access::OwnerId::parse(&self.organization)
             .map_err(|_| PlatformProjectionSelectionError)?;
         if self.project_id.as_ref().is_some_and(|id| !canonical_id(id))
+            || self
+                .project_environment_id
+                .as_ref()
+                .is_some_and(|id| self.project_id.is_none() || !canonical_id(id))
             || self.profile.as_ref().is_some_and(|(id, revision)| {
                 !canonical_id(id) || *revision == 0 || *revision > i64::MAX as u64
             })
@@ -340,6 +364,7 @@ mod tests {
             organization: "organization".into(),
             organization_selected: true,
             project_id: Some("a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417".into()),
+            project_environment_id: None,
             user_selected: true,
             profile: Some(("4646bcca-54bb-4881-9109-2f9c43da021a".into(), 7)),
             ordinary_keys: ["Z", "A"].map(str::to_owned).into(),
@@ -649,5 +674,35 @@ mod tests {
             }
             assert!(invalid.sha256().is_err(), "field {index}");
         }
+    }
+
+    #[test]
+    fn project_environment_changes_selection_digest_and_requires_project_id() {
+        let base = selection();
+        let base_digest = base.sha256().unwrap();
+        let env_id = "b94ef1b4-bbbc-45dd-aa7f-143b8d1f8418";
+        let with_env = PlatformProjectionSelection {
+            project_environment_id: Some(env_id.into()),
+            ..base.clone()
+        };
+        let env_digest = with_env.sha256().unwrap();
+        assert_ne!(base_digest, env_digest);
+        let identities = with_env.source_identities();
+        assert_eq!(identities.len(), 4);
+        assert_eq!(
+            identities[2],
+            (
+                codewire_workload_secrets::WorkloadSecretSource::ProjectEnvironment,
+                format!(
+                    "/projects/organization/a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417/environments/{env_id}"
+                )
+            )
+        );
+        let orphan_env = PlatformProjectionSelection {
+            project_id: None,
+            project_environment_id: Some(env_id.into()),
+            ..base
+        };
+        assert!(orphan_env.sha256().is_err());
     }
 }

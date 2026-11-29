@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .secret_pb2 import CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectSecretRequest, DeleteProjectSecretResponse, DeleteSecretProjectRequest, DeleteSecretProjectResponse, DeleteSecretRequest, DeleteSecretResponse, DeleteUserSecretRequest, DeleteUserSecretResponse, ListProjectSecretsRequest, ListProjectSecretsResponse, ListSecretProjectsRequest, ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse, ListUserSecretsRequest, ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest, PreviewWorkloadSecretResolutionResponse, RenameProjectSecretRequest, RenameProjectSecretResponse, RenameSecretRequest, RenameSecretResponse, RenameUserSecretRequest, RenameUserSecretResponse, SetProjectSecretRequest, SetProjectSecretResponse, SetSecretRequest, SetSecretResponse, SetUserSecretRequest, SetUserSecretResponse
+from .secret_pb2 import CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse, CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectEnvironmentSecretRequest, DeleteProjectEnvironmentSecretResponse, DeleteProjectSecretRequest, DeleteProjectSecretResponse, DeleteSecretProjectEnvironmentRequest, DeleteSecretProjectEnvironmentResponse, DeleteSecretProjectRequest, DeleteSecretProjectResponse, DeleteSecretRequest, DeleteSecretResponse, DeleteUserSecretRequest, DeleteUserSecretResponse, ListProjectEnvironmentSecretsRequest, ListProjectEnvironmentSecretsResponse, ListProjectSecretsRequest, ListProjectSecretsResponse, ListSecretProjectEnvironmentsRequest, ListSecretProjectEnvironmentsResponse, ListSecretProjectsRequest, ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse, ListUserSecretsRequest, ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest, PreviewWorkloadSecretResolutionResponse, RenameProjectEnvironmentSecretRequest, RenameProjectEnvironmentSecretResponse, RenameProjectSecretRequest, RenameProjectSecretResponse, RenameSecretProjectEnvironmentRequest, RenameSecretProjectEnvironmentResponse, RenameSecretRequest, RenameSecretResponse, RenameUserSecretRequest, RenameUserSecretResponse, SetProjectEnvironmentSecretRequest, SetProjectEnvironmentSecretResponse, SetProjectSecretRequest, SetProjectSecretResponse, SetSecretRequest, SetSecretResponse, SetUserSecretRequest, SetUserSecretResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -78,6 +78,30 @@ class SecretService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def rename_project_secret(self, request: RenameProjectSecretRequest, ctx: RequestContext[RenameProjectSecretRequest, RenameProjectSecretResponse]) -> RenameProjectSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_secret_project_environments(self, request: ListSecretProjectEnvironmentsRequest, ctx: RequestContext[ListSecretProjectEnvironmentsRequest, ListSecretProjectEnvironmentsResponse]) -> ListSecretProjectEnvironmentsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def create_secret_project_environment(self, request: CreateSecretProjectEnvironmentRequest, ctx: RequestContext[CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse]) -> CreateSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def rename_secret_project_environment(self, request: RenameSecretProjectEnvironmentRequest, ctx: RequestContext[RenameSecretProjectEnvironmentRequest, RenameSecretProjectEnvironmentResponse]) -> RenameSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def delete_secret_project_environment(self, request: DeleteSecretProjectEnvironmentRequest, ctx: RequestContext[DeleteSecretProjectEnvironmentRequest, DeleteSecretProjectEnvironmentResponse]) -> DeleteSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_project_environment_secrets(self, request: ListProjectEnvironmentSecretsRequest, ctx: RequestContext[ListProjectEnvironmentSecretsRequest, ListProjectEnvironmentSecretsResponse]) -> ListProjectEnvironmentSecretsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_project_environment_secret(self, request: SetProjectEnvironmentSecretRequest, ctx: RequestContext[SetProjectEnvironmentSecretRequest, SetProjectEnvironmentSecretResponse]) -> SetProjectEnvironmentSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def delete_project_environment_secret(self, request: DeleteProjectEnvironmentSecretRequest, ctx: RequestContext[DeleteProjectEnvironmentSecretRequest, DeleteProjectEnvironmentSecretResponse]) -> DeleteProjectEnvironmentSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def rename_project_environment_secret(self, request: RenameProjectEnvironmentSecretRequest, ctx: RequestContext[RenameProjectEnvironmentSecretRequest, RenameProjectEnvironmentSecretResponse]) -> RenameProjectEnvironmentSecretResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def preview_workload_secret_resolution(self, request: PreviewWorkloadSecretResolutionRequest, ctx: RequestContext[PreviewWorkloadSecretResolutionRequest, PreviewWorkloadSecretResolutionResponse]) -> PreviewWorkloadSecretResolutionResponse:
@@ -246,6 +270,86 @@ class SecretServiceASGIApplication(ConnectASGIApplication[SecretService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.rename_project_secret,
+                ),
+                "/codewire.v1.SecretService/ListSecretProjectEnvironments": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListSecretProjectEnvironments",
+                        service_name="codewire.v1.SecretService",
+                        input=ListSecretProjectEnvironmentsRequest,
+                        output=ListSecretProjectEnvironmentsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_secret_project_environments,
+                ),
+                "/codewire.v1.SecretService/CreateSecretProjectEnvironment": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CreateSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=CreateSecretProjectEnvironmentRequest,
+                        output=CreateSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.create_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/RenameSecretProjectEnvironment": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RenameSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=RenameSecretProjectEnvironmentRequest,
+                        output=RenameSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.rename_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/DeleteSecretProjectEnvironment": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DeleteSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=DeleteSecretProjectEnvironmentRequest,
+                        output=DeleteSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.delete_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/ListProjectEnvironmentSecrets": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListProjectEnvironmentSecrets",
+                        service_name="codewire.v1.SecretService",
+                        input=ListProjectEnvironmentSecretsRequest,
+                        output=ListProjectEnvironmentSecretsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_project_environment_secrets,
+                ),
+                "/codewire.v1.SecretService/SetProjectEnvironmentSecret": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=SetProjectEnvironmentSecretRequest,
+                        output=SetProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_project_environment_secret,
+                ),
+                "/codewire.v1.SecretService/DeleteProjectEnvironmentSecret": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DeleteProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=DeleteProjectEnvironmentSecretRequest,
+                        output=DeleteProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.delete_project_environment_secret,
+                ),
+                "/codewire.v1.SecretService/RenameProjectEnvironmentSecret": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RenameProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=RenameProjectEnvironmentSecretRequest,
+                        output=RenameProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.rename_project_environment_secret,
                 ),
                 "/codewire.v1.SecretService/PreviewWorkloadSecretResolution": Endpoint.unary(
                     method=MethodInfo(
@@ -603,6 +707,170 @@ class SecretServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def list_secret_project_environments(
+        self,
+        request: ListSecretProjectEnvironmentsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListSecretProjectEnvironmentsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListSecretProjectEnvironments",
+                service_name="codewire.v1.SecretService",
+                input=ListSecretProjectEnvironmentsRequest,
+                output=ListSecretProjectEnvironmentsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def create_secret_project_environment(
+        self,
+        request: CreateSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CreateSecretProjectEnvironmentResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CreateSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=CreateSecretProjectEnvironmentRequest,
+                output=CreateSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def rename_secret_project_environment(
+        self,
+        request: RenameSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameSecretProjectEnvironmentResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=RenameSecretProjectEnvironmentRequest,
+                output=RenameSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def delete_secret_project_environment(
+        self,
+        request: DeleteSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteSecretProjectEnvironmentResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=DeleteSecretProjectEnvironmentRequest,
+                output=DeleteSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def list_project_environment_secrets(
+        self,
+        request: ListProjectEnvironmentSecretsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListProjectEnvironmentSecretsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListProjectEnvironmentSecrets",
+                service_name="codewire.v1.SecretService",
+                input=ListProjectEnvironmentSecretsRequest,
+                output=ListProjectEnvironmentSecretsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def set_project_environment_secret(
+        self,
+        request: SetProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetProjectEnvironmentSecretResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=SetProjectEnvironmentSecretRequest,
+                output=SetProjectEnvironmentSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def delete_project_environment_secret(
+        self,
+        request: DeleteProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteProjectEnvironmentSecretResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=DeleteProjectEnvironmentSecretRequest,
+                output=DeleteProjectEnvironmentSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def rename_project_environment_secret(
+        self,
+        request: RenameProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameProjectEnvironmentSecretResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=RenameProjectEnvironmentSecretRequest,
+                output=RenameProjectEnvironmentSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def preview_workload_secret_resolution(
         self,
         request: PreviewWorkloadSecretResolutionRequest,
@@ -669,6 +937,30 @@ class SecretServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def rename_project_secret(self, request: RenameProjectSecretRequest, ctx: RequestContext[RenameProjectSecretRequest, RenameProjectSecretResponse]) -> RenameProjectSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_secret_project_environments(self, request: ListSecretProjectEnvironmentsRequest, ctx: RequestContext[ListSecretProjectEnvironmentsRequest, ListSecretProjectEnvironmentsResponse]) -> ListSecretProjectEnvironmentsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def create_secret_project_environment(self, request: CreateSecretProjectEnvironmentRequest, ctx: RequestContext[CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse]) -> CreateSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def rename_secret_project_environment(self, request: RenameSecretProjectEnvironmentRequest, ctx: RequestContext[RenameSecretProjectEnvironmentRequest, RenameSecretProjectEnvironmentResponse]) -> RenameSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def delete_secret_project_environment(self, request: DeleteSecretProjectEnvironmentRequest, ctx: RequestContext[DeleteSecretProjectEnvironmentRequest, DeleteSecretProjectEnvironmentResponse]) -> DeleteSecretProjectEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_project_environment_secrets(self, request: ListProjectEnvironmentSecretsRequest, ctx: RequestContext[ListProjectEnvironmentSecretsRequest, ListProjectEnvironmentSecretsResponse]) -> ListProjectEnvironmentSecretsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def set_project_environment_secret(self, request: SetProjectEnvironmentSecretRequest, ctx: RequestContext[SetProjectEnvironmentSecretRequest, SetProjectEnvironmentSecretResponse]) -> SetProjectEnvironmentSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def delete_project_environment_secret(self, request: DeleteProjectEnvironmentSecretRequest, ctx: RequestContext[DeleteProjectEnvironmentSecretRequest, DeleteProjectEnvironmentSecretResponse]) -> DeleteProjectEnvironmentSecretResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def rename_project_environment_secret(self, request: RenameProjectEnvironmentSecretRequest, ctx: RequestContext[RenameProjectEnvironmentSecretRequest, RenameProjectEnvironmentSecretResponse]) -> RenameProjectEnvironmentSecretResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def preview_workload_secret_resolution(self, request: PreviewWorkloadSecretResolutionRequest, ctx: RequestContext[PreviewWorkloadSecretResolutionRequest, PreviewWorkloadSecretResolutionResponse]) -> PreviewWorkloadSecretResolutionResponse:
@@ -835,6 +1127,86 @@ class SecretServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.rename_project_secret,
+                ),
+                "/codewire.v1.SecretService/ListSecretProjectEnvironments": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListSecretProjectEnvironments",
+                        service_name="codewire.v1.SecretService",
+                        input=ListSecretProjectEnvironmentsRequest,
+                        output=ListSecretProjectEnvironmentsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_secret_project_environments,
+                ),
+                "/codewire.v1.SecretService/CreateSecretProjectEnvironment": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CreateSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=CreateSecretProjectEnvironmentRequest,
+                        output=CreateSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.create_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/RenameSecretProjectEnvironment": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RenameSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=RenameSecretProjectEnvironmentRequest,
+                        output=RenameSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.rename_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/DeleteSecretProjectEnvironment": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DeleteSecretProjectEnvironment",
+                        service_name="codewire.v1.SecretService",
+                        input=DeleteSecretProjectEnvironmentRequest,
+                        output=DeleteSecretProjectEnvironmentResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.delete_secret_project_environment,
+                ),
+                "/codewire.v1.SecretService/ListProjectEnvironmentSecrets": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListProjectEnvironmentSecrets",
+                        service_name="codewire.v1.SecretService",
+                        input=ListProjectEnvironmentSecretsRequest,
+                        output=ListProjectEnvironmentSecretsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_project_environment_secrets,
+                ),
+                "/codewire.v1.SecretService/SetProjectEnvironmentSecret": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=SetProjectEnvironmentSecretRequest,
+                        output=SetProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_project_environment_secret,
+                ),
+                "/codewire.v1.SecretService/DeleteProjectEnvironmentSecret": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DeleteProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=DeleteProjectEnvironmentSecretRequest,
+                        output=DeleteProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.delete_project_environment_secret,
+                ),
+                "/codewire.v1.SecretService/RenameProjectEnvironmentSecret": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RenameProjectEnvironmentSecret",
+                        service_name="codewire.v1.SecretService",
+                        input=RenameProjectEnvironmentSecretRequest,
+                        output=RenameProjectEnvironmentSecretResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.rename_project_environment_secret,
                 ),
                 "/codewire.v1.SecretService/PreviewWorkloadSecretResolution": EndpointSync.unary(
                     method=MethodInfo(
@@ -1172,6 +1544,162 @@ class SecretServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.SecretService",
                 input=RenameProjectSecretRequest,
                 output=RenameProjectSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def list_secret_project_environments(
+        self,
+        request: ListSecretProjectEnvironmentsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListSecretProjectEnvironmentsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListSecretProjectEnvironments",
+                service_name="codewire.v1.SecretService",
+                input=ListSecretProjectEnvironmentsRequest,
+                output=ListSecretProjectEnvironmentsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def create_secret_project_environment(
+        self,
+        request: CreateSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CreateSecretProjectEnvironmentResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CreateSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=CreateSecretProjectEnvironmentRequest,
+                output=CreateSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def rename_secret_project_environment(
+        self,
+        request: RenameSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameSecretProjectEnvironmentResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=RenameSecretProjectEnvironmentRequest,
+                output=RenameSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def delete_secret_project_environment(
+        self,
+        request: DeleteSecretProjectEnvironmentRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteSecretProjectEnvironmentResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteSecretProjectEnvironment",
+                service_name="codewire.v1.SecretService",
+                input=DeleteSecretProjectEnvironmentRequest,
+                output=DeleteSecretProjectEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def list_project_environment_secrets(
+        self,
+        request: ListProjectEnvironmentSecretsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListProjectEnvironmentSecretsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListProjectEnvironmentSecrets",
+                service_name="codewire.v1.SecretService",
+                input=ListProjectEnvironmentSecretsRequest,
+                output=ListProjectEnvironmentSecretsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def set_project_environment_secret(
+        self,
+        request: SetProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetProjectEnvironmentSecretResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=SetProjectEnvironmentSecretRequest,
+                output=SetProjectEnvironmentSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def delete_project_environment_secret(
+        self,
+        request: DeleteProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteProjectEnvironmentSecretResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=DeleteProjectEnvironmentSecretRequest,
+                output=DeleteProjectEnvironmentSecretResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def rename_project_environment_secret(
+        self,
+        request: RenameProjectEnvironmentSecretRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameProjectEnvironmentSecretResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameProjectEnvironmentSecret",
+                service_name="codewire.v1.SecretService",
+                input=RenameProjectEnvironmentSecretRequest,
+                output=RenameProjectEnvironmentSecretResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

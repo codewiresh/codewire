@@ -327,6 +327,7 @@ fn selection(
         organization: open.org_id,
         organization_selected: open.organization_secrets,
         project_id: open.project_id,
+        project_environment_id: open.project_environment_id,
         user_selected: open.user_secrets,
         profile: open
             .profile

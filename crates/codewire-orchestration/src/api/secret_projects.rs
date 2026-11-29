@@ -16,6 +16,15 @@ use super::secrets::{
 };
 use crate::worker::secrets::BindingWrite;
 
+mod environments;
+pub(crate) use environments::{
+    SecretProjectEnvironment, create_project_environment_core, delete_project_environment_core,
+    delete_project_environment_secret_core, get_project_environment,
+    list_project_environment_secrets_core, list_project_environments_core,
+    rename_project_environment_core, rename_project_environment_secret_core,
+    secret_project_environment_path, set_project_environment_secret_core,
+};
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -24,6 +33,7 @@ pub struct SecretProject {
     pub org_id: String,
     pub name: String,
     pub secret_count: i64,
+    pub environment_count: i64,
     pub created_at: String,
 }
 
@@ -35,11 +45,13 @@ pub(super) fn secret_project_path(org_id: &str, project_id: &str) -> String {
 
 fn row_to_project(r: &sqlx::postgres::PgRow) -> Result<SecretProject, AppError> {
     let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
+    let environment_count: i64 = r.try_get("environment_count").unwrap_or(0);
     Ok(SecretProject {
         id: r.try_get("id").map_err(AppError::from)?,
         org_id: r.try_get("org_id").map_err(AppError::from)?,
         name: r.try_get("name").map_err(AppError::from)?,
         secret_count: 0,
+        environment_count,
         created_at: format_time(created_at),
     })
 }
@@ -68,7 +80,7 @@ pub(super) async fn get_project(
 }
 
 /// Owner/admin gate after membership (the 403 detail varies by route).
-async fn require_manage(
+pub(super) async fn require_manage(
     state: &ApiState,
     user: &AuthUser,
     org_id: &str,
@@ -141,7 +153,10 @@ pub(crate) async fn list_secret_projects_core(
     org_role(state, user, org_id).await?;
 
     let rows = sqlx::query(
-        "SELECT id, org_id, name, created_at FROM secret_projects WHERE org_id = $1 ORDER BY name",
+        "SELECT p.id, p.org_id, p.name, p.created_at, \
+                (SELECT count(*) FROM secret_project_environments e \
+                 WHERE e.secret_project_id = p.id) AS environment_count \
+         FROM secret_projects p WHERE p.org_id = $1 ORDER BY p.name",
     )
     .bind(org_id)
     .fetch_all(&state.pool)

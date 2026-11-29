@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/secret.proto.
  */
 export const file_codewire_v1_secret: GenFile = /*@__PURE__*/
-  fileDesc("Chhjb2Rld2lyZS92MS9zZWNyZXQucHJvdG8SC2NvZGV3aXJlLnYxIuMBCg5TZWNyZXRNZXRhZGF0YRILCgNrZXkYASABKAkSMwoKY3JlYXRlZF9hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBIAIgBARIzCgp1cGRhdGVkX2F0GAMgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEgBiAEBEjAKB2JpbmRpbmcYBCABKAsyGi5jb2Rld2lyZS52MS5TZWNyZXRCaW5kaW5nSAKIAQFCDQoLX2NyZWF0ZWRfYXRCDQoLX3VwZGF0ZWRfYXRCCgoIX2JpbmRpbmcimgIKDVNlY3JldEJpbmRpbmcSDQoFaG9zdHMYASADKAkSNwoGaGVhZGVyGAIgASgLMiUuY29kZXdpcmUudjEuU2VjcmV0SGVhZGVyUHJlc2VudGF0aW9uSAASNQoFYmFzaWMYAyABKAsyJC5jb2Rld2lyZS52MS5TZWNyZXRCYXNpY1ByZXNlbnRhdGlvbkgAEj4KCmJhc2ljX3VzZXIYBCABKAsyKC5jb2Rld2lyZS52MS5TZWNyZXRCYXNpY1VzZXJQcmVzZW50YXRpb25IABIOCgZwcmVmaXgYBSABKAkSDgoGcHJlc2V0GAYgASgJEhoKEmJpbmRpbmdfZ2VuZXJhdGlvbhgHIAEoBEIOCgxwcmVzZW50YXRpb24iSwoYU2VjcmV0SGVhZGVyUHJlc2VudGF0aW9uEg8KB2hlYWRlcnMYASADKAkSEwoGc2NoZW1lGAIgASgJSACIAQFCCQoHX3NjaGVtZSIrChdTZWNyZXRCYXNpY1ByZXNlbnRhdGlvbhIQCgh1c2VybmFtZRgBIAEoCSIdChtTZWNyZXRCYXNpY1VzZXJQcmVzZW50YXRpb24iSwoSTGlzdFNlY3JldHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCSJcChNMaXN0U2VjcmV0c1Jlc3BvbnNlEiwKB3NlY3JldHMYASADKAsyGy5jb2Rld2lyZS52MS5TZWNyZXRNZXRhZGF0YRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkikAEKEFNldFNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEgsKA2tleRgCIAEoCRISCgV2YWx1ZRgDIAEoCUIDgAEBEjAKB2JpbmRpbmcYBCABKAsyGi5jb2Rld2lyZS52MS5TZWNyZXRCaW5kaW5nSACIAQESDQoFcGxhaW4YBSABKAhCCgoIX2JpbmRpbmciEwoRU2V0U2VjcmV0UmVzcG9uc2UiMgoTRGVsZXRlU2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSCwoDa2V5GAIgASgJIhYKFERlbGV0ZVNlY3JldFJlc3BvbnNlIkMKE1JlbmFtZVNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEgsKA2tleRgCIAEoCRIPCgduZXdfa2V5GAMgASgJIhYKFFJlbmFtZVNlY3JldFJlc3BvbnNlIj8KFkxpc3RVc2VyU2VjcmV0c1JlcXVlc3QSEQoJcGFnZV9zaXplGAEgASgFEhIKCnBhZ2VfdG9rZW4YAiABKAkiYAoXTGlzdFVzZXJTZWNyZXRzUmVzcG9uc2USLAoHc2VjcmV0cxgBIAMoCzIbLmNvZGV3aXJlLnYxLlNlY3JldE1ldGFkYXRhEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSKEAQoUU2V0VXNlclNlY3JldFJlcXVlc3QSCwoDa2V5GAEgASgJEhIKBXZhbHVlGAIgASgJQgOAAQESMAoHYmluZGluZxgDIAEoCzIaLmNvZGV3aXJlLnYxLlNlY3JldEJpbmRpbmdIAIgBARINCgVwbGFpbhgEIAEoCEIKCghfYmluZGluZyIXChVTZXRVc2VyU2VjcmV0UmVzcG9uc2UiJgoXRGVsZXRlVXNlclNlY3JldFJlcXVlc3QSCwoDa2V5GAEgASgJIhoKGERlbGV0ZVVzZXJTZWNyZXRSZXNwb25zZSI3ChdSZW5hbWVVc2VyU2VjcmV0UmVxdWVzdBILCgNrZXkYASABKAkSDwoHbmV3X2tleRgCIAEoCSIaChhSZW5hbWVVc2VyU2VjcmV0UmVzcG9uc2UifwoNU2VjcmV0UHJvamVjdBIKCgJpZBgBIAEoCRIOCgZvcmdfaWQYAiABKAkSDAoEbmFtZRgDIAEoCRIUCgxzZWNyZXRfY291bnQYBCABKAMSLgoKY3JlYXRlZF9hdBgFIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAiUgoZTGlzdFNlY3JldFByb2plY3RzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEQoJcGFnZV9zaXplGAIgASgFEhIKCnBhZ2VfdG9rZW4YAyABKAkiagoaTGlzdFNlY3JldFByb2plY3RzUmVzcG9uc2USMwoPc2VjcmV0X3Byb2plY3RzGAEgAygLMhouY29kZXdpcmUudjEuU2VjcmV0UHJvamVjdBIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkiOgoaQ3JlYXRlU2VjcmV0UHJvamVjdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEgwKBG5hbWUYAiABKAkiUQobQ3JlYXRlU2VjcmV0UHJvamVjdFJlc3BvbnNlEjIKDnNlY3JldF9wcm9qZWN0GAEgASgLMhouY29kZXdpcmUudjEuU2VjcmV0UHJvamVjdCJHChpEZWxldGVTZWNyZXRQcm9qZWN0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSGQoRc2VjcmV0X3Byb2plY3RfaWQYAiABKAkiHQobRGVsZXRlU2VjcmV0UHJvamVjdFJlc3BvbnNlIm0KGUxpc3RQcm9qZWN0U2VjcmV0c1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhEKCXBhZ2Vfc2l6ZRgDIAEoBRISCgpwYWdlX3Rva2VuGAQgASgJImMKGkxpc3RQcm9qZWN0U2VjcmV0c1Jlc3BvbnNlEiwKB3NlY3JldHMYASADKAsyGy5jb2Rld2lyZS52MS5TZWNyZXRNZXRhZGF0YRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkisgEKF1NldFByb2plY3RTZWNyZXRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIZChFzZWNyZXRfcHJvamVjdF9pZBgCIAEoCRILCgNrZXkYAyABKAkSEgoFdmFsdWUYBCABKAlCA4ABARIwCgdiaW5kaW5nGAUgASgLMhouY29kZXdpcmUudjEuU2VjcmV0QmluZGluZ0gAiAEBEg0KBXBsYWluGAYgASgIQgoKCF9iaW5kaW5nIhoKGFNldFByb2plY3RTZWNyZXRSZXNwb25zZSJUChpEZWxldGVQcm9qZWN0U2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSGQoRc2VjcmV0X3Byb2plY3RfaWQYAiABKAkSCwoDa2V5GAMgASgJIh0KG0RlbGV0ZVByb2plY3RTZWNyZXRSZXNwb25zZSJlChpSZW5hbWVQcm9qZWN0U2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSGQoRc2VjcmV0X3Byb2plY3RfaWQYAiABKAkSCwoDa2V5GAMgASgJEg8KB25ld19rZXkYBCABKAkiHQobUmVuYW1lUHJvamVjdFNlY3JldFJlc3BvbnNlIpoBCiZQcmV2aWV3V29ya2xvYWRTZWNyZXRSZXNvbHV0aW9uUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFAoMb3JnYW5pemF0aW9uGAIgASgIEhkKEXNlY3JldF9wcm9qZWN0X2lkGAMgASgJEgwKBHVzZXIYBCABKAgSIQoZZXhwbGljaXRfZW52aXJvbm1lbnRfa2V5cxgFIAMoCSKfAQoeUmVzb2x2ZWRXb3JrbG9hZFNlY3JldE1ldGFkYXRhEgsKA2tleRgBIAEoCRIxCgZzb3VyY2UYAiABKA4yIS5jb2Rld2lyZS52MS5Xb3JrbG9hZFNlY3JldFNvdXJjZRI9ChJvdmVycmlkZGVuX3NvdXJjZXMYAyADKA4yIS5jb2Rld2lyZS52MS5Xb3JrbG9hZFNlY3JldFNvdXJjZSJnCidQcmV2aWV3V29ya2xvYWRTZWNyZXRSZXNvbHV0aW9uUmVzcG9uc2USPAoHc2VjcmV0cxgBIAMoCzIrLmNvZGV3aXJlLnYxLlJlc29sdmVkV29ya2xvYWRTZWNyZXRNZXRhZGF0YSrdAQoUV29ya2xvYWRTZWNyZXRTb3VyY2USJgoiV09SS0xPQURfU0VDUkVUX1NPVVJDRV9VTlNQRUNJRklFRBAAEicKI1dPUktMT0FEX1NFQ1JFVF9TT1VSQ0VfT1JHQU5JWkFUSU9OEAESIgoeV09SS0xPQURfU0VDUkVUX1NPVVJDRV9QUk9KRUNUEAISHwobV09SS0xPQURfU0VDUkVUX1NPVVJDRV9VU0VSEAMSLworV09SS0xPQURfU0VDUkVUX1NPVVJDRV9FWFBMSUNJVF9FTlZJUk9OTUVOVBAEMs4MCg1TZWNyZXRTZXJ2aWNlElUKC0xpc3RTZWNyZXRzEh8uY29kZXdpcmUudjEuTGlzdFNlY3JldHNSZXF1ZXN0GiAuY29kZXdpcmUudjEuTGlzdFNlY3JldHNSZXNwb25zZSIDkAIBEkoKCVNldFNlY3JldBIdLmNvZGV3aXJlLnYxLlNldFNlY3JldFJlcXVlc3QaHi5jb2Rld2lyZS52MS5TZXRTZWNyZXRSZXNwb25zZRJTCgxEZWxldGVTZWNyZXQSIC5jb2Rld2lyZS52MS5EZWxldGVTZWNyZXRSZXF1ZXN0GiEuY29kZXdpcmUudjEuRGVsZXRlU2VjcmV0UmVzcG9uc2USUwoMUmVuYW1lU2VjcmV0EiAuY29kZXdpcmUudjEuUmVuYW1lU2VjcmV0UmVxdWVzdBohLmNvZGV3aXJlLnYxLlJlbmFtZVNlY3JldFJlc3BvbnNlEmEKD0xpc3RVc2VyU2VjcmV0cxIjLmNvZGV3aXJlLnYxLkxpc3RVc2VyU2VjcmV0c1JlcXVlc3QaJC5jb2Rld2lyZS52MS5MaXN0VXNlclNlY3JldHNSZXNwb25zZSIDkAIBElYKDVNldFVzZXJTZWNyZXQSIS5jb2Rld2lyZS52MS5TZXRVc2VyU2VjcmV0UmVxdWVzdBoiLmNvZGV3aXJlLnYxLlNldFVzZXJTZWNyZXRSZXNwb25zZRJfChBEZWxldGVVc2VyU2VjcmV0EiQuY29kZXdpcmUudjEuRGVsZXRlVXNlclNlY3JldFJlcXVlc3QaJS5jb2Rld2lyZS52MS5EZWxldGVVc2VyU2VjcmV0UmVzcG9uc2USXwoQUmVuYW1lVXNlclNlY3JldBIkLmNvZGV3aXJlLnYxLlJlbmFtZVVzZXJTZWNyZXRSZXF1ZXN0GiUuY29kZXdpcmUudjEuUmVuYW1lVXNlclNlY3JldFJlc3BvbnNlEmoKEkxpc3RTZWNyZXRQcm9qZWN0cxImLmNvZGV3aXJlLnYxLkxpc3RTZWNyZXRQcm9qZWN0c1JlcXVlc3QaJy5jb2Rld2lyZS52MS5MaXN0U2VjcmV0UHJvamVjdHNSZXNwb25zZSIDkAIBEmgKE0NyZWF0ZVNlY3JldFByb2plY3QSJy5jb2Rld2lyZS52MS5DcmVhdGVTZWNyZXRQcm9qZWN0UmVxdWVzdBooLmNvZGV3aXJlLnYxLkNyZWF0ZVNlY3JldFByb2plY3RSZXNwb25zZRJoChNEZWxldGVTZWNyZXRQcm9qZWN0EicuY29kZXdpcmUudjEuRGVsZXRlU2VjcmV0UHJvamVjdFJlcXVlc3QaKC5jb2Rld2lyZS52MS5EZWxldGVTZWNyZXRQcm9qZWN0UmVzcG9uc2USagoSTGlzdFByb2plY3RTZWNyZXRzEiYuY29kZXdpcmUudjEuTGlzdFByb2plY3RTZWNyZXRzUmVxdWVzdBonLmNvZGV3aXJlLnYxLkxpc3RQcm9qZWN0U2VjcmV0c1Jlc3BvbnNlIgOQAgESXwoQU2V0UHJvamVjdFNlY3JldBIkLmNvZGV3aXJlLnYxLlNldFByb2plY3RTZWNyZXRSZXF1ZXN0GiUuY29kZXdpcmUudjEuU2V0UHJvamVjdFNlY3JldFJlc3BvbnNlEmgKE0RlbGV0ZVByb2plY3RTZWNyZXQSJy5jb2Rld2lyZS52MS5EZWxldGVQcm9qZWN0U2VjcmV0UmVxdWVzdBooLmNvZGV3aXJlLnYxLkRlbGV0ZVByb2plY3RTZWNyZXRSZXNwb25zZRJoChNSZW5hbWVQcm9qZWN0U2VjcmV0EicuY29kZXdpcmUudjEuUmVuYW1lUHJvamVjdFNlY3JldFJlcXVlc3QaKC5jb2Rld2lyZS52MS5SZW5hbWVQcm9qZWN0U2VjcmV0UmVzcG9uc2USkQEKH1ByZXZpZXdXb3JrbG9hZFNlY3JldFJlc29sdXRpb24SMy5jb2Rld2lyZS52MS5QcmV2aWV3V29ya2xvYWRTZWNyZXRSZXNvbHV0aW9uUmVxdWVzdBo0LmNvZGV3aXJlLnYxLlByZXZpZXdXb3JrbG9hZFNlY3JldFJlc29sdXRpb25SZXNwb25zZSIDkAIBQq4BCg9jb20uY29kZXdpcmUudjFCC1NlY3JldFByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("Chhjb2Rld2lyZS92MS9zZWNyZXQucHJvdG8SC2NvZGV3aXJlLnYxIuMBCg5TZWNyZXRNZXRhZGF0YRILCgNrZXkYASABKAkSMwoKY3JlYXRlZF9hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBIAIgBARIzCgp1cGRhdGVkX2F0GAMgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEgBiAEBEjAKB2JpbmRpbmcYBCABKAsyGi5jb2Rld2lyZS52MS5TZWNyZXRCaW5kaW5nSAKIAQFCDQoLX2NyZWF0ZWRfYXRCDQoLX3VwZGF0ZWRfYXRCCgoIX2JpbmRpbmcimgIKDVNlY3JldEJpbmRpbmcSDQoFaG9zdHMYASADKAkSNwoGaGVhZGVyGAIgASgLMiUuY29kZXdpcmUudjEuU2VjcmV0SGVhZGVyUHJlc2VudGF0aW9uSAASNQoFYmFzaWMYAyABKAsyJC5jb2Rld2lyZS52MS5TZWNyZXRCYXNpY1ByZXNlbnRhdGlvbkgAEj4KCmJhc2ljX3VzZXIYBCABKAsyKC5jb2Rld2lyZS52MS5TZWNyZXRCYXNpY1VzZXJQcmVzZW50YXRpb25IABIOCgZwcmVmaXgYBSABKAkSDgoGcHJlc2V0GAYgASgJEhoKEmJpbmRpbmdfZ2VuZXJhdGlvbhgHIAEoBEIOCgxwcmVzZW50YXRpb24iSwoYU2VjcmV0SGVhZGVyUHJlc2VudGF0aW9uEg8KB2hlYWRlcnMYASADKAkSEwoGc2NoZW1lGAIgASgJSACIAQFCCQoHX3NjaGVtZSIrChdTZWNyZXRCYXNpY1ByZXNlbnRhdGlvbhIQCgh1c2VybmFtZRgBIAEoCSIdChtTZWNyZXRCYXNpY1VzZXJQcmVzZW50YXRpb24iSwoSTGlzdFNlY3JldHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCSJcChNMaXN0U2VjcmV0c1Jlc3BvbnNlEiwKB3NlY3JldHMYASADKAsyGy5jb2Rld2lyZS52MS5TZWNyZXRNZXRhZGF0YRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkikAEKEFNldFNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEgsKA2tleRgCIAEoCRISCgV2YWx1ZRgDIAEoCUIDgAEBEjAKB2JpbmRpbmcYBCABKAsyGi5jb2Rld2lyZS52MS5TZWNyZXRCaW5kaW5nSACIAQESDQoFcGxhaW4YBSABKAhCCgoIX2JpbmRpbmciEwoRU2V0U2VjcmV0UmVzcG9uc2UiMgoTRGVsZXRlU2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSCwoDa2V5GAIgASgJIhYKFERlbGV0ZVNlY3JldFJlc3BvbnNlIkMKE1JlbmFtZVNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEgsKA2tleRgCIAEoCRIPCgduZXdfa2V5GAMgASgJIhYKFFJlbmFtZVNlY3JldFJlc3BvbnNlIj8KFkxpc3RVc2VyU2VjcmV0c1JlcXVlc3QSEQoJcGFnZV9zaXplGAEgASgFEhIKCnBhZ2VfdG9rZW4YAiABKAkiYAoXTGlzdFVzZXJTZWNyZXRzUmVzcG9uc2USLAoHc2VjcmV0cxgBIAMoCzIbLmNvZGV3aXJlLnYxLlNlY3JldE1ldGFkYXRhEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSKEAQoUU2V0VXNlclNlY3JldFJlcXVlc3QSCwoDa2V5GAEgASgJEhIKBXZhbHVlGAIgASgJQgOAAQESMAoHYmluZGluZxgDIAEoCzIaLmNvZGV3aXJlLnYxLlNlY3JldEJpbmRpbmdIAIgBARINCgVwbGFpbhgEIAEoCEIKCghfYmluZGluZyIXChVTZXRVc2VyU2VjcmV0UmVzcG9uc2UiJgoXRGVsZXRlVXNlclNlY3JldFJlcXVlc3QSCwoDa2V5GAEgASgJIhoKGERlbGV0ZVVzZXJTZWNyZXRSZXNwb25zZSI3ChdSZW5hbWVVc2VyU2VjcmV0UmVxdWVzdBILCgNrZXkYASABKAkSDwoHbmV3X2tleRgCIAEoCSIaChhSZW5hbWVVc2VyU2VjcmV0UmVzcG9uc2UimgEKDVNlY3JldFByb2plY3QSCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEgwKBG5hbWUYAyABKAkSFAoMc2VjcmV0X2NvdW50GAQgASgDEi4KCmNyZWF0ZWRfYXQYBSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEhkKEWVudmlyb25tZW50X2NvdW50GAYgASgDIlIKGUxpc3RTZWNyZXRQcm9qZWN0c1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJImoKGkxpc3RTZWNyZXRQcm9qZWN0c1Jlc3BvbnNlEjMKD3NlY3JldF9wcm9qZWN0cxgBIAMoCzIaLmNvZGV3aXJlLnYxLlNlY3JldFByb2plY3QSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJIjoKGkNyZWF0ZVNlY3JldFByb2plY3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIMCgRuYW1lGAIgASgJIlEKG0NyZWF0ZVNlY3JldFByb2plY3RSZXNwb25zZRIyCg5zZWNyZXRfcHJvamVjdBgBIAEoCzIaLmNvZGV3aXJlLnYxLlNlY3JldFByb2plY3QiRwoaRGVsZXRlU2VjcmV0UHJvamVjdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJIh0KG0RlbGV0ZVNlY3JldFByb2plY3RSZXNwb25zZSJtChlMaXN0UHJvamVjdFNlY3JldHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIZChFzZWNyZXRfcHJvamVjdF9pZBgCIAEoCRIRCglwYWdlX3NpemUYAyABKAUSEgoKcGFnZV90b2tlbhgEIAEoCSJjChpMaXN0UHJvamVjdFNlY3JldHNSZXNwb25zZRIsCgdzZWNyZXRzGAEgAygLMhsuY29kZXdpcmUudjEuU2VjcmV0TWV0YWRhdGESFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJIrIBChdTZXRQcm9qZWN0U2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSGQoRc2VjcmV0X3Byb2plY3RfaWQYAiABKAkSCwoDa2V5GAMgASgJEhIKBXZhbHVlGAQgASgJQgOAAQESMAoHYmluZGluZxgFIAEoCzIaLmNvZGV3aXJlLnYxLlNlY3JldEJpbmRpbmdIAIgBARINCgVwbGFpbhgGIAEoCEIKCghfYmluZGluZyIaChhTZXRQcm9qZWN0U2VjcmV0UmVzcG9uc2UiVAoaRGVsZXRlUHJvamVjdFNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEgsKA2tleRgDIAEoCSIdChtEZWxldGVQcm9qZWN0U2VjcmV0UmVzcG9uc2UiZQoaUmVuYW1lUHJvamVjdFNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEgsKA2tleRgDIAEoCRIPCgduZXdfa2V5GAQgASgJIh0KG1JlbmFtZVByb2plY3RTZWNyZXRSZXNwb25zZSIxChVTZWxlY3RlZEJ5RW52aXJvbm1lbnQSCgoCaWQYASABKAkSDAoEbmFtZRgCIAEoCSKOAgoYU2VjcmV0UHJvamVjdEVudmlyb25tZW50EgoKAmlkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEg4KBm9yZ19pZBgDIAEoCRIMCgRuYW1lGAQgASgJEhQKDHNlY3JldF9jb3VudBgFIAEoAxI3CgtzZWxlY3RlZF9ieRgGIAMoCzIiLmNvZGV3aXJlLnYxLlNlbGVjdGVkQnlFbnZpcm9ubWVudBIuCgpjcmVhdGVkX2F0GAcgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgp1cGRhdGVkX2F0GAggASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCJ4CiRMaXN0U2VjcmV0UHJvamVjdEVudmlyb25tZW50c1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhEKCXBhZ2Vfc2l6ZRgDIAEoBRISCgpwYWdlX3Rva2VuGAQgASgJIn0KJUxpc3RTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnRzUmVzcG9uc2USOwoMZW52aXJvbm1lbnRzGAEgAygLMiUuY29kZXdpcmUudjEuU2VjcmV0UHJvamVjdEVudmlyb25tZW50EhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSJgCiVDcmVhdGVTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIZChFzZWNyZXRfcHJvamVjdF9pZBgCIAEoCRIMCgRuYW1lGAMgASgJImQKJkNyZWF0ZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlc3BvbnNlEjoKC2Vudmlyb25tZW50GAEgASgLMiUuY29kZXdpcmUudjEuU2VjcmV0UHJvamVjdEVudmlyb25tZW50InwKJVJlbmFtZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhYKDmVudmlyb25tZW50X2lkGAMgASgJEhAKCG5ld19uYW1lGAQgASgJImQKJlJlbmFtZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlc3BvbnNlEjoKC2Vudmlyb25tZW50GAEgASgLMiUuY29kZXdpcmUudjEuU2VjcmV0UHJvamVjdEVudmlyb25tZW50InkKJURlbGV0ZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhYKDmVudmlyb25tZW50X2lkGAMgASgJEg0KBWZvcmNlGAQgASgIIigKJkRlbGV0ZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlc3BvbnNlIpABCiRMaXN0UHJvamVjdEVudmlyb25tZW50U2VjcmV0c1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhYKDmVudmlyb25tZW50X2lkGAMgASgJEhEKCXBhZ2Vfc2l6ZRgEIAEoBRISCgpwYWdlX3Rva2VuGAUgASgJIm4KJUxpc3RQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRzUmVzcG9uc2USLAoHc2VjcmV0cxgBIAMoCzIbLmNvZGV3aXJlLnYxLlNlY3JldE1ldGFkYXRhEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSLVAQoiU2V0UHJvamVjdEVudmlyb25tZW50U2VjcmV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSGQoRc2VjcmV0X3Byb2plY3RfaWQYAiABKAkSFgoOZW52aXJvbm1lbnRfaWQYAyABKAkSCwoDa2V5GAQgASgJEhIKBXZhbHVlGAUgASgJQgOAAQESMAoHYmluZGluZxgGIAEoCzIaLmNvZGV3aXJlLnYxLlNlY3JldEJpbmRpbmdIAIgBARINCgVwbGFpbhgHIAEoCEIKCghfYmluZGluZyIlCiNTZXRQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRSZXNwb25zZSJ3CiVEZWxldGVQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIZChFzZWNyZXRfcHJvamVjdF9pZBgCIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgDIAEoCRILCgNrZXkYBCABKAkiKAomRGVsZXRlUHJvamVjdEVudmlyb25tZW50U2VjcmV0UmVzcG9uc2UiiAEKJVJlbmFtZVByb2plY3RFbnZpcm9ubWVudFNlY3JldFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhkKEXNlY3JldF9wcm9qZWN0X2lkGAIgASgJEhYKDmVudmlyb25tZW50X2lkGAMgASgJEgsKA2tleRgEIAEoCRIPCgduZXdfa2V5GAUgASgJIigKJlJlbmFtZVByb2plY3RFbnZpcm9ubWVudFNlY3JldFJlc3BvbnNlIsEBCiZQcmV2aWV3V29ya2xvYWRTZWNyZXRSZXNvbHV0aW9uUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFAoMb3JnYW5pemF0aW9uGAIgASgIEhkKEXNlY3JldF9wcm9qZWN0X2lkGAMgASgJEgwKBHVzZXIYBCABKAgSIQoZZXhwbGljaXRfZW52aXJvbm1lbnRfa2V5cxgFIAMoCRIlCh1zZWNyZXRfcHJvamVjdF9lbnZpcm9ubWVudF9pZBgGIAEoCSKfAQoeUmVzb2x2ZWRXb3JrbG9hZFNlY3JldE1ldGFkYXRhEgsKA2tleRgBIAEoCRIxCgZzb3VyY2UYAiABKA4yIS5jb2Rld2lyZS52MS5Xb3JrbG9hZFNlY3JldFNvdXJjZRI9ChJvdmVycmlkZGVuX3NvdXJjZXMYAyADKA4yIS5jb2Rld2lyZS52MS5Xb3JrbG9hZFNlY3JldFNvdXJjZSJnCidQcmV2aWV3V29ya2xvYWRTZWNyZXRSZXNvbHV0aW9uUmVzcG9uc2USPAoHc2VjcmV0cxgBIAMoCzIrLmNvZGV3aXJlLnYxLlJlc29sdmVkV29ya2xvYWRTZWNyZXRNZXRhZGF0YSqNAgoUV29ya2xvYWRTZWNyZXRTb3VyY2USJgoiV09SS0xPQURfU0VDUkVUX1NPVVJDRV9VTlNQRUNJRklFRBAAEicKI1dPUktMT0FEX1NFQ1JFVF9TT1VSQ0VfT1JHQU5JWkFUSU9OEAESIgoeV09SS0xPQURfU0VDUkVUX1NPVVJDRV9QUk9KRUNUEAISHwobV09SS0xPQURfU0VDUkVUX1NPVVJDRV9VU0VSEAMSLworV09SS0xPQURfU0VDUkVUX1NPVVJDRV9FWFBMSUNJVF9FTlZJUk9OTUVOVBAEEi4KKldPUktMT0FEX1NFQ1JFVF9TT1VSQ0VfUFJPSkVDVF9FTlZJUk9OTUVOVBAFMqkVCg1TZWNyZXRTZXJ2aWNlElUKC0xpc3RTZWNyZXRzEh8uY29kZXdpcmUudjEuTGlzdFNlY3JldHNSZXF1ZXN0GiAuY29kZXdpcmUudjEuTGlzdFNlY3JldHNSZXNwb25zZSIDkAIBEkoKCVNldFNlY3JldBIdLmNvZGV3aXJlLnYxLlNldFNlY3JldFJlcXVlc3QaHi5jb2Rld2lyZS52MS5TZXRTZWNyZXRSZXNwb25zZRJTCgxEZWxldGVTZWNyZXQSIC5jb2Rld2lyZS52MS5EZWxldGVTZWNyZXRSZXF1ZXN0GiEuY29kZXdpcmUudjEuRGVsZXRlU2VjcmV0UmVzcG9uc2USUwoMUmVuYW1lU2VjcmV0EiAuY29kZXdpcmUudjEuUmVuYW1lU2VjcmV0UmVxdWVzdBohLmNvZGV3aXJlLnYxLlJlbmFtZVNlY3JldFJlc3BvbnNlEmEKD0xpc3RVc2VyU2VjcmV0cxIjLmNvZGV3aXJlLnYxLkxpc3RVc2VyU2VjcmV0c1JlcXVlc3QaJC5jb2Rld2lyZS52MS5MaXN0VXNlclNlY3JldHNSZXNwb25zZSIDkAIBElYKDVNldFVzZXJTZWNyZXQSIS5jb2Rld2lyZS52MS5TZXRVc2VyU2VjcmV0UmVxdWVzdBoiLmNvZGV3aXJlLnYxLlNldFVzZXJTZWNyZXRSZXNwb25zZRJfChBEZWxldGVVc2VyU2VjcmV0EiQuY29kZXdpcmUudjEuRGVsZXRlVXNlclNlY3JldFJlcXVlc3QaJS5jb2Rld2lyZS52MS5EZWxldGVVc2VyU2VjcmV0UmVzcG9uc2USXwoQUmVuYW1lVXNlclNlY3JldBIkLmNvZGV3aXJlLnYxLlJlbmFtZVVzZXJTZWNyZXRSZXF1ZXN0GiUuY29kZXdpcmUudjEuUmVuYW1lVXNlclNlY3JldFJlc3BvbnNlEmoKEkxpc3RTZWNyZXRQcm9qZWN0cxImLmNvZGV3aXJlLnYxLkxpc3RTZWNyZXRQcm9qZWN0c1JlcXVlc3QaJy5jb2Rld2lyZS52MS5MaXN0U2VjcmV0UHJvamVjdHNSZXNwb25zZSIDkAIBEmgKE0NyZWF0ZVNlY3JldFByb2plY3QSJy5jb2Rld2lyZS52MS5DcmVhdGVTZWNyZXRQcm9qZWN0UmVxdWVzdBooLmNvZGV3aXJlLnYxLkNyZWF0ZVNlY3JldFByb2plY3RSZXNwb25zZRJoChNEZWxldGVTZWNyZXRQcm9qZWN0EicuY29kZXdpcmUudjEuRGVsZXRlU2VjcmV0UHJvamVjdFJlcXVlc3QaKC5jb2Rld2lyZS52MS5EZWxldGVTZWNyZXRQcm9qZWN0UmVzcG9uc2USagoSTGlzdFByb2plY3RTZWNyZXRzEiYuY29kZXdpcmUudjEuTGlzdFByb2plY3RTZWNyZXRzUmVxdWVzdBonLmNvZGV3aXJlLnYxLkxpc3RQcm9qZWN0U2VjcmV0c1Jlc3BvbnNlIgOQAgESXwoQU2V0UHJvamVjdFNlY3JldBIkLmNvZGV3aXJlLnYxLlNldFByb2plY3RTZWNyZXRSZXF1ZXN0GiUuY29kZXdpcmUudjEuU2V0UHJvamVjdFNlY3JldFJlc3BvbnNlEmgKE0RlbGV0ZVByb2plY3RTZWNyZXQSJy5jb2Rld2lyZS52MS5EZWxldGVQcm9qZWN0U2VjcmV0UmVxdWVzdBooLmNvZGV3aXJlLnYxLkRlbGV0ZVByb2plY3RTZWNyZXRSZXNwb25zZRJoChNSZW5hbWVQcm9qZWN0U2VjcmV0EicuY29kZXdpcmUudjEuUmVuYW1lUHJvamVjdFNlY3JldFJlcXVlc3QaKC5jb2Rld2lyZS52MS5SZW5hbWVQcm9qZWN0U2VjcmV0UmVzcG9uc2USiwEKHUxpc3RTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnRzEjEuY29kZXdpcmUudjEuTGlzdFNlY3JldFByb2plY3RFbnZpcm9ubWVudHNSZXF1ZXN0GjIuY29kZXdpcmUudjEuTGlzdFNlY3JldFByb2plY3RFbnZpcm9ubWVudHNSZXNwb25zZSIDkAIBEokBCh5DcmVhdGVTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnQSMi5jb2Rld2lyZS52MS5DcmVhdGVTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnRSZXF1ZXN0GjMuY29kZXdpcmUudjEuQ3JlYXRlU2VjcmV0UHJvamVjdEVudmlyb25tZW50UmVzcG9uc2USiQEKHlJlbmFtZVNlY3JldFByb2plY3RFbnZpcm9ubWVudBIyLmNvZGV3aXJlLnYxLlJlbmFtZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlcXVlc3QaMy5jb2Rld2lyZS52MS5SZW5hbWVTZWNyZXRQcm9qZWN0RW52aXJvbm1lbnRSZXNwb25zZRKJAQoeRGVsZXRlU2VjcmV0UHJvamVjdEVudmlyb25tZW50EjIuY29kZXdpcmUudjEuRGVsZXRlU2VjcmV0UHJvamVjdEVudmlyb25tZW50UmVxdWVzdBozLmNvZGV3aXJlLnYxLkRlbGV0ZVNlY3JldFByb2plY3RFbnZpcm9ubWVudFJlc3BvbnNlEosBCh1MaXN0UHJvamVjdEVudmlyb25tZW50U2VjcmV0cxIxLmNvZGV3aXJlLnYxLkxpc3RQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRzUmVxdWVzdBoyLmNvZGV3aXJlLnYxLkxpc3RQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRzUmVzcG9uc2UiA5ACARKAAQobU2V0UHJvamVjdEVudmlyb25tZW50U2VjcmV0Ei8uY29kZXdpcmUudjEuU2V0UHJvamVjdEVudmlyb25tZW50U2VjcmV0UmVxdWVzdBowLmNvZGV3aXJlLnYxLlNldFByb2plY3RFbnZpcm9ubWVudFNlY3JldFJlc3BvbnNlEokBCh5EZWxldGVQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXQSMi5jb2Rld2lyZS52MS5EZWxldGVQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRSZXF1ZXN0GjMuY29kZXdpcmUudjEuRGVsZXRlUHJvamVjdEVudmlyb25tZW50U2VjcmV0UmVzcG9uc2USiQEKHlJlbmFtZVByb2plY3RFbnZpcm9ubWVudFNlY3JldBIyLmNvZGV3aXJlLnYxLlJlbmFtZVByb2plY3RFbnZpcm9ubWVudFNlY3JldFJlcXVlc3QaMy5jb2Rld2lyZS52MS5SZW5hbWVQcm9qZWN0RW52aXJvbm1lbnRTZWNyZXRSZXNwb25zZRKRAQofUHJldmlld1dvcmtsb2FkU2VjcmV0UmVzb2x1dGlvbhIzLmNvZGV3aXJlLnYxLlByZXZpZXdXb3JrbG9hZFNlY3JldFJlc29sdXRpb25SZXF1ZXN0GjQuY29kZXdpcmUudjEuUHJldmlld1dvcmtsb2FkU2VjcmV0UmVzb2x1dGlvblJlc3BvbnNlIgOQAgFCrgEKD2NvbS5jb2Rld2lyZS52MUILU2VjcmV0UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
  * SecretMetadata exposes only a key, backend-provided timestamps and, for a
@@ -556,6 +556,11 @@ export type SecretProject = Message<"codewire.v1.SecretProject"> & {
    * @generated from field: google.protobuf.Timestamp created_at = 5;
    */
   createdAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: int64 environment_count = 6;
+   */
+  environmentCount: bigint;
 };
 
 /**
@@ -891,6 +896,496 @@ export const RenameProjectSecretResponseSchema: GenMessage<RenameProjectSecretRe
   messageDesc(file_codewire_v1_secret, 35);
 
 /**
+ * @generated from message codewire.v1.SelectedByEnvironment
+ */
+export type SelectedByEnvironment = Message<"codewire.v1.SelectedByEnvironment"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: string name = 2;
+   */
+  name: string;
+};
+
+/**
+ * Describes the message codewire.v1.SelectedByEnvironment.
+ * Use `create(SelectedByEnvironmentSchema)` to create a new message.
+ */
+export const SelectedByEnvironmentSchema: GenMessage<SelectedByEnvironment> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 36);
+
+/**
+ * @generated from message codewire.v1.SecretProjectEnvironment
+ */
+export type SecretProjectEnvironment = Message<"codewire.v1.SecretProjectEnvironment"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string org_id = 3;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string name = 4;
+   */
+  name: string;
+
+  /**
+   * @generated from field: int64 secret_count = 5;
+   */
+  secretCount: bigint;
+
+  /**
+   * @generated from field: repeated codewire.v1.SelectedByEnvironment selected_by = 6;
+   */
+  selectedBy: SelectedByEnvironment[];
+
+  /**
+   * @generated from field: google.protobuf.Timestamp created_at = 7;
+   */
+  createdAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp updated_at = 8;
+   */
+  updatedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.SecretProjectEnvironment.
+ * Use `create(SecretProjectEnvironmentSchema)` to create a new message.
+ */
+export const SecretProjectEnvironmentSchema: GenMessage<SecretProjectEnvironment> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 37);
+
+/**
+ * @generated from message codewire.v1.ListSecretProjectEnvironmentsRequest
+ */
+export type ListSecretProjectEnvironmentsRequest = Message<"codewire.v1.ListSecretProjectEnvironmentsRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: int32 page_size = 3;
+   */
+  pageSize: number;
+
+  /**
+   * @generated from field: string page_token = 4;
+   */
+  pageToken: string;
+};
+
+/**
+ * Describes the message codewire.v1.ListSecretProjectEnvironmentsRequest.
+ * Use `create(ListSecretProjectEnvironmentsRequestSchema)` to create a new message.
+ */
+export const ListSecretProjectEnvironmentsRequestSchema: GenMessage<ListSecretProjectEnvironmentsRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 38);
+
+/**
+ * @generated from message codewire.v1.ListSecretProjectEnvironmentsResponse
+ */
+export type ListSecretProjectEnvironmentsResponse = Message<"codewire.v1.ListSecretProjectEnvironmentsResponse"> & {
+  /**
+   * @generated from field: repeated codewire.v1.SecretProjectEnvironment environments = 1;
+   */
+  environments: SecretProjectEnvironment[];
+
+  /**
+   * @generated from field: string next_page_token = 2;
+   */
+  nextPageToken: string;
+};
+
+/**
+ * Describes the message codewire.v1.ListSecretProjectEnvironmentsResponse.
+ * Use `create(ListSecretProjectEnvironmentsResponseSchema)` to create a new message.
+ */
+export const ListSecretProjectEnvironmentsResponseSchema: GenMessage<ListSecretProjectEnvironmentsResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 39);
+
+/**
+ * @generated from message codewire.v1.CreateSecretProjectEnvironmentRequest
+ */
+export type CreateSecretProjectEnvironmentRequest = Message<"codewire.v1.CreateSecretProjectEnvironmentRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string name = 3;
+   */
+  name: string;
+};
+
+/**
+ * Describes the message codewire.v1.CreateSecretProjectEnvironmentRequest.
+ * Use `create(CreateSecretProjectEnvironmentRequestSchema)` to create a new message.
+ */
+export const CreateSecretProjectEnvironmentRequestSchema: GenMessage<CreateSecretProjectEnvironmentRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 40);
+
+/**
+ * @generated from message codewire.v1.CreateSecretProjectEnvironmentResponse
+ */
+export type CreateSecretProjectEnvironmentResponse = Message<"codewire.v1.CreateSecretProjectEnvironmentResponse"> & {
+  /**
+   * @generated from field: codewire.v1.SecretProjectEnvironment environment = 1;
+   */
+  environment?: SecretProjectEnvironment | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.CreateSecretProjectEnvironmentResponse.
+ * Use `create(CreateSecretProjectEnvironmentResponseSchema)` to create a new message.
+ */
+export const CreateSecretProjectEnvironmentResponseSchema: GenMessage<CreateSecretProjectEnvironmentResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 41);
+
+/**
+ * @generated from message codewire.v1.RenameSecretProjectEnvironmentRequest
+ */
+export type RenameSecretProjectEnvironmentRequest = Message<"codewire.v1.RenameSecretProjectEnvironmentRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string new_name = 4;
+   */
+  newName: string;
+};
+
+/**
+ * Describes the message codewire.v1.RenameSecretProjectEnvironmentRequest.
+ * Use `create(RenameSecretProjectEnvironmentRequestSchema)` to create a new message.
+ */
+export const RenameSecretProjectEnvironmentRequestSchema: GenMessage<RenameSecretProjectEnvironmentRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 42);
+
+/**
+ * @generated from message codewire.v1.RenameSecretProjectEnvironmentResponse
+ */
+export type RenameSecretProjectEnvironmentResponse = Message<"codewire.v1.RenameSecretProjectEnvironmentResponse"> & {
+  /**
+   * @generated from field: codewire.v1.SecretProjectEnvironment environment = 1;
+   */
+  environment?: SecretProjectEnvironment | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.RenameSecretProjectEnvironmentResponse.
+ * Use `create(RenameSecretProjectEnvironmentResponseSchema)` to create a new message.
+ */
+export const RenameSecretProjectEnvironmentResponseSchema: GenMessage<RenameSecretProjectEnvironmentResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 43);
+
+/**
+ * @generated from message codewire.v1.DeleteSecretProjectEnvironmentRequest
+ */
+export type DeleteSecretProjectEnvironmentRequest = Message<"codewire.v1.DeleteSecretProjectEnvironmentRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * Required when one or more running Sandboxes currently select this environment.
+   *
+   * @generated from field: bool force = 4;
+   */
+  force: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.DeleteSecretProjectEnvironmentRequest.
+ * Use `create(DeleteSecretProjectEnvironmentRequestSchema)` to create a new message.
+ */
+export const DeleteSecretProjectEnvironmentRequestSchema: GenMessage<DeleteSecretProjectEnvironmentRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 44);
+
+/**
+ * @generated from message codewire.v1.DeleteSecretProjectEnvironmentResponse
+ */
+export type DeleteSecretProjectEnvironmentResponse = Message<"codewire.v1.DeleteSecretProjectEnvironmentResponse"> & {
+};
+
+/**
+ * Describes the message codewire.v1.DeleteSecretProjectEnvironmentResponse.
+ * Use `create(DeleteSecretProjectEnvironmentResponseSchema)` to create a new message.
+ */
+export const DeleteSecretProjectEnvironmentResponseSchema: GenMessage<DeleteSecretProjectEnvironmentResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 45);
+
+/**
+ * @generated from message codewire.v1.ListProjectEnvironmentSecretsRequest
+ */
+export type ListProjectEnvironmentSecretsRequest = Message<"codewire.v1.ListProjectEnvironmentSecretsRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: int32 page_size = 4;
+   */
+  pageSize: number;
+
+  /**
+   * @generated from field: string page_token = 5;
+   */
+  pageToken: string;
+};
+
+/**
+ * Describes the message codewire.v1.ListProjectEnvironmentSecretsRequest.
+ * Use `create(ListProjectEnvironmentSecretsRequestSchema)` to create a new message.
+ */
+export const ListProjectEnvironmentSecretsRequestSchema: GenMessage<ListProjectEnvironmentSecretsRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 46);
+
+/**
+ * @generated from message codewire.v1.ListProjectEnvironmentSecretsResponse
+ */
+export type ListProjectEnvironmentSecretsResponse = Message<"codewire.v1.ListProjectEnvironmentSecretsResponse"> & {
+  /**
+   * @generated from field: repeated codewire.v1.SecretMetadata secrets = 1;
+   */
+  secrets: SecretMetadata[];
+
+  /**
+   * @generated from field: string next_page_token = 2;
+   */
+  nextPageToken: string;
+};
+
+/**
+ * Describes the message codewire.v1.ListProjectEnvironmentSecretsResponse.
+ * Use `create(ListProjectEnvironmentSecretsResponseSchema)` to create a new message.
+ */
+export const ListProjectEnvironmentSecretsResponseSchema: GenMessage<ListProjectEnvironmentSecretsResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 47);
+
+/**
+ * @generated from message codewire.v1.SetProjectEnvironmentSecretRequest
+ */
+export type SetProjectEnvironmentSecretRequest = Message<"codewire.v1.SetProjectEnvironmentSecretRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string key = 4;
+   */
+  key: string;
+
+  /**
+   * Empty only for a change to a bound secret that needs no value:
+   * removing some of its hosts, or changing its prefix.
+   *
+   * @generated from field: string value = 5;
+   */
+  value: string;
+
+  /**
+   * Binds the secret, or changes its binding. Absent with plain false keeps
+   * the binding it has, so a new value never unbinds a secret.
+   *
+   * @generated from field: optional codewire.v1.SecretBinding binding = 6;
+   */
+  binding?: SecretBinding | undefined;
+
+  /**
+   * Removes every host: the secret becomes plain. Needs the value.
+   *
+   * @generated from field: bool plain = 7;
+   */
+  plain: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.SetProjectEnvironmentSecretRequest.
+ * Use `create(SetProjectEnvironmentSecretRequestSchema)` to create a new message.
+ */
+export const SetProjectEnvironmentSecretRequestSchema: GenMessage<SetProjectEnvironmentSecretRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 48);
+
+/**
+ * @generated from message codewire.v1.SetProjectEnvironmentSecretResponse
+ */
+export type SetProjectEnvironmentSecretResponse = Message<"codewire.v1.SetProjectEnvironmentSecretResponse"> & {
+};
+
+/**
+ * Describes the message codewire.v1.SetProjectEnvironmentSecretResponse.
+ * Use `create(SetProjectEnvironmentSecretResponseSchema)` to create a new message.
+ */
+export const SetProjectEnvironmentSecretResponseSchema: GenMessage<SetProjectEnvironmentSecretResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 49);
+
+/**
+ * @generated from message codewire.v1.DeleteProjectEnvironmentSecretRequest
+ */
+export type DeleteProjectEnvironmentSecretRequest = Message<"codewire.v1.DeleteProjectEnvironmentSecretRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string key = 4;
+   */
+  key: string;
+};
+
+/**
+ * Describes the message codewire.v1.DeleteProjectEnvironmentSecretRequest.
+ * Use `create(DeleteProjectEnvironmentSecretRequestSchema)` to create a new message.
+ */
+export const DeleteProjectEnvironmentSecretRequestSchema: GenMessage<DeleteProjectEnvironmentSecretRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 50);
+
+/**
+ * @generated from message codewire.v1.DeleteProjectEnvironmentSecretResponse
+ */
+export type DeleteProjectEnvironmentSecretResponse = Message<"codewire.v1.DeleteProjectEnvironmentSecretResponse"> & {
+};
+
+/**
+ * Describes the message codewire.v1.DeleteProjectEnvironmentSecretResponse.
+ * Use `create(DeleteProjectEnvironmentSecretResponseSchema)` to create a new message.
+ */
+export const DeleteProjectEnvironmentSecretResponseSchema: GenMessage<DeleteProjectEnvironmentSecretResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 51);
+
+/**
+ * @generated from message codewire.v1.RenameProjectEnvironmentSecretRequest
+ */
+export type RenameProjectEnvironmentSecretRequest = Message<"codewire.v1.RenameProjectEnvironmentSecretRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string secret_project_id = 2;
+   */
+  secretProjectId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string key = 4;
+   */
+  key: string;
+
+  /**
+   * @generated from field: string new_key = 5;
+   */
+  newKey: string;
+};
+
+/**
+ * Describes the message codewire.v1.RenameProjectEnvironmentSecretRequest.
+ * Use `create(RenameProjectEnvironmentSecretRequestSchema)` to create a new message.
+ */
+export const RenameProjectEnvironmentSecretRequestSchema: GenMessage<RenameProjectEnvironmentSecretRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 52);
+
+/**
+ * @generated from message codewire.v1.RenameProjectEnvironmentSecretResponse
+ */
+export type RenameProjectEnvironmentSecretResponse = Message<"codewire.v1.RenameProjectEnvironmentSecretResponse"> & {
+};
+
+/**
+ * Describes the message codewire.v1.RenameProjectEnvironmentSecretResponse.
+ * Use `create(RenameProjectEnvironmentSecretResponseSchema)` to create a new message.
+ */
+export const RenameProjectEnvironmentSecretResponseSchema: GenMessage<RenameProjectEnvironmentSecretResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_secret, 53);
+
+/**
  * @generated from message codewire.v1.PreviewWorkloadSecretResolutionRequest
  */
 export type PreviewWorkloadSecretResolutionRequest = Message<"codewire.v1.PreviewWorkloadSecretResolutionRequest"> & {
@@ -918,6 +1413,11 @@ export type PreviewWorkloadSecretResolutionRequest = Message<"codewire.v1.Previe
    * @generated from field: repeated string explicit_environment_keys = 5;
    */
   explicitEnvironmentKeys: string[];
+
+  /**
+   * @generated from field: string secret_project_environment_id = 6;
+   */
+  secretProjectEnvironmentId: string;
 };
 
 /**
@@ -925,7 +1425,7 @@ export type PreviewWorkloadSecretResolutionRequest = Message<"codewire.v1.Previe
  * Use `create(PreviewWorkloadSecretResolutionRequestSchema)` to create a new message.
  */
 export const PreviewWorkloadSecretResolutionRequestSchema: GenMessage<PreviewWorkloadSecretResolutionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_secret, 36);
+  messageDesc(file_codewire_v1_secret, 54);
 
 /**
  * @generated from message codewire.v1.ResolvedWorkloadSecretMetadata
@@ -952,7 +1452,7 @@ export type ResolvedWorkloadSecretMetadata = Message<"codewire.v1.ResolvedWorklo
  * Use `create(ResolvedWorkloadSecretMetadataSchema)` to create a new message.
  */
 export const ResolvedWorkloadSecretMetadataSchema: GenMessage<ResolvedWorkloadSecretMetadata> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_secret, 37);
+  messageDesc(file_codewire_v1_secret, 55);
 
 /**
  * @generated from message codewire.v1.PreviewWorkloadSecretResolutionResponse
@@ -969,7 +1469,7 @@ export type PreviewWorkloadSecretResolutionResponse = Message<"codewire.v1.Previ
  * Use `create(PreviewWorkloadSecretResolutionResponseSchema)` to create a new message.
  */
 export const PreviewWorkloadSecretResolutionResponseSchema: GenMessage<PreviewWorkloadSecretResolutionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_secret, 38);
+  messageDesc(file_codewire_v1_secret, 56);
 
 /**
  * @generated from enum codewire.v1.WorkloadSecretSource
@@ -999,6 +1499,11 @@ export enum WorkloadSecretSource {
    * @generated from enum value: WORKLOAD_SECRET_SOURCE_EXPLICIT_ENVIRONMENT = 4;
    */
   EXPLICIT_ENVIRONMENT = 4,
+
+  /**
+   * @generated from enum value: WORKLOAD_SECRET_SOURCE_PROJECT_ENVIRONMENT = 5;
+   */
+  PROJECT_ENVIRONMENT = 5,
 }
 
 /**
@@ -1134,6 +1639,70 @@ export const SecretService: GenService<{
     methodKind: "unary";
     input: typeof RenameProjectSecretRequestSchema;
     output: typeof RenameProjectSecretResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.ListSecretProjectEnvironments
+   */
+  listSecretProjectEnvironments: {
+    methodKind: "unary";
+    input: typeof ListSecretProjectEnvironmentsRequestSchema;
+    output: typeof ListSecretProjectEnvironmentsResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.CreateSecretProjectEnvironment
+   */
+  createSecretProjectEnvironment: {
+    methodKind: "unary";
+    input: typeof CreateSecretProjectEnvironmentRequestSchema;
+    output: typeof CreateSecretProjectEnvironmentResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.RenameSecretProjectEnvironment
+   */
+  renameSecretProjectEnvironment: {
+    methodKind: "unary";
+    input: typeof RenameSecretProjectEnvironmentRequestSchema;
+    output: typeof RenameSecretProjectEnvironmentResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.DeleteSecretProjectEnvironment
+   */
+  deleteSecretProjectEnvironment: {
+    methodKind: "unary";
+    input: typeof DeleteSecretProjectEnvironmentRequestSchema;
+    output: typeof DeleteSecretProjectEnvironmentResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.ListProjectEnvironmentSecrets
+   */
+  listProjectEnvironmentSecrets: {
+    methodKind: "unary";
+    input: typeof ListProjectEnvironmentSecretsRequestSchema;
+    output: typeof ListProjectEnvironmentSecretsResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.SetProjectEnvironmentSecret
+   */
+  setProjectEnvironmentSecret: {
+    methodKind: "unary";
+    input: typeof SetProjectEnvironmentSecretRequestSchema;
+    output: typeof SetProjectEnvironmentSecretResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.DeleteProjectEnvironmentSecret
+   */
+  deleteProjectEnvironmentSecret: {
+    methodKind: "unary";
+    input: typeof DeleteProjectEnvironmentSecretRequestSchema;
+    output: typeof DeleteProjectEnvironmentSecretResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SecretService.RenameProjectEnvironmentSecret
+   */
+  renameProjectEnvironmentSecret: {
+    methodKind: "unary";
+    input: typeof RenameProjectEnvironmentSecretRequestSchema;
+    output: typeof RenameProjectEnvironmentSecretResponseSchema;
   },
   /**
    * Resolves only key/source metadata for one canonical environment intent.

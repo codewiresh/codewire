@@ -77,15 +77,22 @@ impl ProjectionMetadata {
             }
             _ => return Err(Error::Denied),
         };
+        let (project_id, project_environment_id) = match self.project_reference.as_deref() {
+            None => (None, None),
+            Some(reference) => match reference.split_once('/') {
+                None => (Some(exact_id(reference)?), None),
+                Some((project_ref, env_ref)) if !env_ref.contains('/') => {
+                    (Some(exact_id(project_ref)?), Some(exact_id(env_ref)?))
+                }
+                Some(_) => return Err(Error::Denied),
+            },
+        };
         let selection = PlatformProjectionSelection {
             creator: scope.creator.clone(),
             organization: scope.organization.clone(),
             organization_selected: self.organization_selected,
-            project_id: self
-                .project_reference
-                .as_deref()
-                .map(exact_id)
-                .transpose()?,
+            project_id,
+            project_environment_id,
             user_selected: self.user_placement.is_some(),
             profile,
             ordinary_keys: self.ordinary_keys.iter().cloned().collect(),
@@ -209,7 +216,11 @@ fn source_for_path(path: &str) -> Result<WorkloadSecretSource, Error> {
     if path.starts_with("/org-secrets/") {
         Ok(WorkloadSecretSource::Organization)
     } else if path.starts_with("/projects/") {
-        Ok(WorkloadSecretSource::Project)
+        if path.contains("/environments/") {
+            Ok(WorkloadSecretSource::ProjectEnvironment)
+        } else {
+            Ok(WorkloadSecretSource::Project)
+        }
     } else if path.starts_with("/users/") {
         Ok(WorkloadSecretSource::User)
     } else {
@@ -237,6 +248,14 @@ pub(crate) fn scope_lock_key(context: &DekContext) -> i64 {
     i64::from_be_bytes(hash.finalize()[..8].try_into().expect("SHA256 width"))
 }
 
+pub(crate) fn project_lock_arg(selection: &PlatformProjectionSelection) -> Option<String> {
+    match (&selection.project_id, &selection.project_environment_id) {
+        (Some(project_id), Some(env_id)) => Some(format!("{project_id}/{env_id}")),
+        (Some(project_id), None) => Some(project_id.clone()),
+        (None, _) => None,
+    }
+}
+
 async fn capture<'a>(
     pool: &'a PgPool,
     scope: &Scope,
@@ -244,13 +263,14 @@ async fn capture<'a>(
     selection: &PlatformProjectionSelection,
 ) -> Result<(Transaction<'a, Postgres>, Capture), Error> {
     let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    let lock_project = project_lock_arg(selection);
     let locked: bool = sqlx::query_scalar(
         "SELECT public.codewire_platform_lock_projection_authority($1,$2,$3,$4)",
     )
     .bind(&scope.environment_id)
     .bind(&scope.creator)
     .bind(&scope.organization)
-    .bind(&selection.project_id)
+    .bind(lock_project.as_deref())
     .fetch_one(&mut *tx)
     .await
     .map_err(|_| Error::Unavailable)?;

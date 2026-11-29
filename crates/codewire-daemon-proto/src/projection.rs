@@ -39,7 +39,7 @@ fn decode(
     values: &[v1::EnvironmentProjectionInventory],
     contributor: ProjectionContributor,
 ) -> Result<Vec<ProjectionSourceInventory>, InvalidProjectionInventory> {
-    if values.is_empty() || values.len() > 3 {
+    if values.is_empty() || values.len() > 4 {
         return Err(InvalidProjectionInventory);
     }
     let mut previous = None;
@@ -53,6 +53,9 @@ fn decode(
                     WorkloadSecretSource::Organization
                 }
                 Ok(v1::EnvironmentProjectionSource::Project) => WorkloadSecretSource::Project,
+                Ok(v1::EnvironmentProjectionSource::ProjectEnvironment) => {
+                    WorkloadSecretSource::ProjectEnvironment
+                }
                 Ok(v1::EnvironmentProjectionSource::User) => WorkloadSecretSource::User,
                 _ => return Err(InvalidProjectionInventory),
             };
@@ -85,7 +88,7 @@ fn encode(
     values: &[ProjectionSourceInventory],
     contributor: ProjectionContributor,
 ) -> Result<Vec<v1::EnvironmentProjectionInventory>, InvalidProjectionInventory> {
-    if values.is_empty() || values.len() > 3 {
+    if values.is_empty() || values.len() > 4 {
         return Err(InvalidProjectionInventory);
     }
     let mut encoded = Vec::with_capacity(values.len());
@@ -99,6 +102,9 @@ fn encode(
         let source = match value.source {
             WorkloadSecretSource::Organization => v1::EnvironmentProjectionSource::Organization,
             WorkloadSecretSource::Project => v1::EnvironmentProjectionSource::Project,
+            WorkloadSecretSource::ProjectEnvironment => {
+                v1::EnvironmentProjectionSource::ProjectEnvironment
+            }
             WorkloadSecretSource::User => v1::EnvironmentProjectionSource::User,
             WorkloadSecretSource::ExplicitEnvironment => return Err(InvalidProjectionInventory),
         };

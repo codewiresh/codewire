@@ -134,6 +134,7 @@ export class Secrets {
         orgId: resolveOrgId(this.orgId),
         organization: input.organization ?? false,
         secretProjectId: input.secret_project_id ?? "",
+        secretProjectEnvironmentId: input.secret_project_environment_id ?? "",
         user: input.user ?? false,
         explicitEnvironmentKeys: [...(input.explicit_environment_keys ?? [])],
       });

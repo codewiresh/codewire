@@ -39,6 +39,7 @@ pub fn create_request(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceChoice<'a> {
     pub secret_project: Option<&'a str>,
+    pub secret_project_environment: Option<&'a str>,
     pub organization_secrets: bool,
     pub personal_secrets: bool,
     /// A credential profile and the revision the form showed.
@@ -52,6 +53,10 @@ pub fn source_selection(choice: SourceChoice<'_>) -> proto::EnvironmentSourceSel
         secrets: Some(proto::ProjectSecretBindings {
             project: choice
                 .secret_project
+                .map(|id| format!("platform:id:{id}"))
+                .unwrap_or_default(),
+            environment: choice
+                .secret_project_environment
                 .map(|id| format!("platform:id:{id}"))
                 .unwrap_or_default(),
             organization: choice.organization_secrets,

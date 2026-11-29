@@ -50,6 +50,7 @@ class EnvironmentProjectionSource(int, metaclass=_enum_type_wrapper.EnumTypeWrap
     ENVIRONMENT_PROJECTION_SOURCE_ORGANIZATION: _ClassVar[EnvironmentProjectionSource]
     ENVIRONMENT_PROJECTION_SOURCE_PROJECT: _ClassVar[EnvironmentProjectionSource]
     ENVIRONMENT_PROJECTION_SOURCE_USER: _ClassVar[EnvironmentProjectionSource]
+    ENVIRONMENT_PROJECTION_SOURCE_PROJECT_ENVIRONMENT: _ClassVar[EnvironmentProjectionSource]
 CREDENTIAL_BRIDGE_FAILURE_REASON_UNSPECIFIED: CredentialBridgeFailureReason
 CREDENTIAL_BRIDGE_FAILURE_REASON_DENIED: CredentialBridgeFailureReason
 CREDENTIAL_BRIDGE_FAILURE_REASON_UNAVAILABLE: CredentialBridgeFailureReason
@@ -82,6 +83,7 @@ ENVIRONMENT_PROJECTION_SOURCE_UNSPECIFIED: EnvironmentProjectionSource
 ENVIRONMENT_PROJECTION_SOURCE_ORGANIZATION: EnvironmentProjectionSource
 ENVIRONMENT_PROJECTION_SOURCE_PROJECT: EnvironmentProjectionSource
 ENVIRONMENT_PROJECTION_SOURCE_USER: EnvironmentProjectionSource
+ENVIRONMENT_PROJECTION_SOURCE_PROJECT_ENVIRONMENT: EnvironmentProjectionSource
 
 class CredentialBridgeOpen(_message.Message):
     __slots__ = ("protocol_version", "environment_id", "environment_generation", "capabilities", "placeholders", "managed_credential_clients", "projection_selection_sha256")

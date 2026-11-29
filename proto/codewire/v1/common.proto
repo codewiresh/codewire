@@ -71,6 +71,8 @@ message ProjectSecretBindings {
   bool organization = 4;
   // Absence selects no personal values. Presence must specify an origin.
   optional ProjectStoragePlacement user = 6;
+  // Optional environment under `project` (#6314). Empty selects project keys only.
+  string environment = 7;
 }
 
 // Selects a named provider-identity profile, optionally origin-qualified.

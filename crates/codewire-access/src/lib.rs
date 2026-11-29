@@ -99,7 +99,8 @@ pub use refusal::{
     Unforwarded, UpstreamFailure,
 };
 pub use secret_slot::{
-    InvalidSecretSlot, SecretKind, SecretSlot, local_project_path, local_user_path,
+    InvalidSecretSlot, SecretKind, SecretSlot, local_project_environment_path, local_project_path,
+    local_user_path,
 };
 
 use thiserror::Error;

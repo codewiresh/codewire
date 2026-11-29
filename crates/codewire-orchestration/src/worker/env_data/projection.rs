@@ -195,6 +195,11 @@ impl ProjectionCapture {
             } else {
                 Some(exact_platform_id(&project.secrets.project)?)
             },
+            project_environment_id: if project.secrets.environment.is_empty() {
+                None
+            } else {
+                Some(exact_platform_id(&project.secrets.environment)?)
+            },
             user_selected: project.secrets.user.is_some(),
             profile,
             ordinary_keys: project.environment.keys().cloned().collect(),

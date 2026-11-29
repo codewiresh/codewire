@@ -740,11 +740,24 @@ pub(crate) fn validate_source_metadata(
 ) -> Result<Option<(AccessProfileId, u64, AccessProfileReference)>, SupervisorMetadataError> {
     let mut uses_platform =
         project.secrets.organization || project.secrets.user == Some(StoragePlacement::Platform);
-    if !project.secrets.project.is_empty() {
-        uses_platform |= exact_reference(
+    let project_placement = if project.secrets.project.is_empty() {
+        None
+    } else {
+        let placement = exact_reference(
             StorageReference::project(&project.secrets.project)
                 .map_err(|_| SupervisorMetadataError::InvalidRequest)?,
-        )? == StoragePlacement::Platform;
+        )?;
+        uses_platform |= placement == StoragePlacement::Platform;
+        Some(placement)
+    };
+    if !project.secrets.environment.is_empty() {
+        let env_placement = exact_reference(
+            StorageReference::project_environment(&project.secrets.environment)
+                .map_err(|_| SupervisorMetadataError::InvalidRequest)?,
+        )?;
+        if project_placement != Some(env_placement) {
+            return Err(SupervisorMetadataError::InvalidRequest);
+        }
     }
     let mut platform_profile = false;
     let binding = match &project.credentials {

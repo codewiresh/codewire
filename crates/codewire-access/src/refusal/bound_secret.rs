@@ -140,6 +140,7 @@ fn outside_binding_hint(key: &str, kind: SecretKind, host: &str, sent: &OutsideB
 fn scope_flag(kind: SecretKind) -> &'static str {
     match kind {
         SecretKind::Project => "--project=PROJECT",
+        SecretKind::ProjectEnvironment => "--project=PROJECT --env=ENV",
         SecretKind::Organization => "--organization",
         SecretKind::User | SecretKind::Local => "--user",
     }

@@ -13,8 +13,9 @@ use uuid::Uuid;
 use super::run_blocking;
 use crate::control::v1;
 use crate::{
-    BindingWrite, LocalCredentialAuthority, LocalSecretProject, ResolvedWorkloadSecretMetadata,
-    WorkloadSecretMetadata, WorkloadSecretSelection, WorkloadSecretSource,
+    BindingWrite, LocalCredentialAuthority, LocalSecretProject, LocalSecretProjectEnvironment,
+    ResolvedWorkloadSecretMetadata, WorkloadSecretMetadata, WorkloadSecretSelection,
+    WorkloadSecretSource,
 };
 
 /// A write's value and binding, taken out of its request so the request's
@@ -82,13 +83,49 @@ pub(super) async fn set_project<S: ProtectedStore + 'static>(
     Ok(Response::new(workload_secret_to_proto(secret)?))
 }
 
+pub(super) async fn set_project_environment<S: ProtectedStore + 'static>(
+    authority: Arc<LocalCredentialAuthority<S>>,
+    project_id: Uuid,
+    environment_id: Uuid,
+    request: &mut v1::SetProjectEnvironmentWorkloadSecretRequest,
+) -> Result<Response<v1::WorkloadSecretMetadata>, Status> {
+    let key = mem::take(&mut request.key);
+    let (value, binding) = write_parts(&mut request.value, request.binding.take(), request.plain)?;
+    let secret = run_blocking(move || {
+        authority.write_project_environment_workload_secret(
+            project_id,
+            environment_id,
+            &key,
+            value,
+            binding,
+            HOST_BOUND_SECRETS,
+        )
+    })
+    .await?;
+    Ok(Response::new(workload_secret_to_proto(secret)?))
+}
+
 pub(super) fn secret_project_to_proto(project: LocalSecretProject) -> v1::LocalSecretProject {
     v1::LocalSecretProject {
         id: project.id.to_string(),
         name: project.name,
         secret_count: project.secret_count,
+        environment_count: project.environment_count,
         created_at_unix_ms: project.created_at_unix_ms,
         updated_at_unix_ms: project.updated_at_unix_ms,
+    }
+}
+
+pub(super) fn secret_project_environment_to_proto(
+    environment: LocalSecretProjectEnvironment,
+) -> v1::LocalSecretProjectEnvironment {
+    v1::LocalSecretProjectEnvironment {
+        id: environment.id.to_string(),
+        project_id: environment.project_id.to_string(),
+        name: environment.name,
+        secret_count: environment.secret_count,
+        created_at_unix_ms: environment.created_at_unix_ms,
+        updated_at_unix_ms: environment.updated_at_unix_ms,
     }
 }
 
@@ -115,6 +152,7 @@ fn workload_secret_source_to_proto(source: WorkloadSecretSource) -> v1::Workload
     match source {
         WorkloadSecretSource::Organization => v1::WorkloadSecretSource::Organization,
         WorkloadSecretSource::Project => v1::WorkloadSecretSource::Project,
+        WorkloadSecretSource::ProjectEnvironment => v1::WorkloadSecretSource::ProjectEnvironment,
         WorkloadSecretSource::User => v1::WorkloadSecretSource::User,
         WorkloadSecretSource::ExplicitEnvironment => v1::WorkloadSecretSource::ExplicitEnvironment,
     }
@@ -189,6 +227,7 @@ fn workload_secret_selection_from_proto(
     Ok(WorkloadSecretSelection {
         organization: selection.organization,
         project: selection.project,
+        project_environment: selection.project_environment,
         user: selection.user,
         explicit_environment_keys,
     })

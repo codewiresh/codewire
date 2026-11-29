@@ -177,7 +177,7 @@ fn secret_source_selection(project: bool, organization: bool, user: bool) -> App
 /// is inserted.
 pub(crate) fn ensure_no_secret_delivery(spec: &codewire_project::ProjectSpec) -> AppResult<()> {
     secret_source_selection(
-        !spec.secrets.project.is_empty(),
+        !spec.secrets.project.is_empty() || !spec.secrets.environment.is_empty(),
         spec.secrets.organization,
         spec.secrets.user.is_some(),
     )

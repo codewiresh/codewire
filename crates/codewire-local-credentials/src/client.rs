@@ -656,6 +656,7 @@ impl LocalCredentialClient {
                 selection: Some(v1::WorkloadSecretSelection {
                     organization: selection.organization,
                     project: selection.project,
+                    project_environment: selection.project_environment,
                     user: selection.user,
                     explicit_environment_keys: selection
                         .explicit_environment_keys
@@ -834,6 +835,7 @@ impl LocalCredentialControlClient {
                 selection: Some(v1::WorkloadSecretSelection {
                     organization: selection.organization,
                     project: selection.project,
+                    project_environment: selection.project_environment,
                     user: selection.user,
                     explicit_environment_keys: selection
                         .explicit_environment_keys

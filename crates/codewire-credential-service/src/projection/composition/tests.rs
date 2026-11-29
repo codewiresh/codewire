@@ -34,6 +34,7 @@ fn selection() -> PlatformProjectionSelection {
         organization: "organization".into(),
         organization_selected: false,
         project_id: None,
+        project_environment_id: None,
         user_selected: false,
         profile: None,
         ordinary_keys: BTreeSet::new(),

@@ -11,19 +11,29 @@ use buffa::MessageField;
 use buffa_types::Timestamp;
 use chrono::DateTime;
 use codewire_proto::codewire::v1::{
-    CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectSecretRequest,
-    DeleteProjectSecretResponse, DeleteSecretProjectRequest, DeleteSecretProjectResponse,
-    DeleteSecretRequest, DeleteSecretResponse, DeleteUserSecretRequest, DeleteUserSecretResponse,
-    ListProjectSecretsRequest, ListProjectSecretsResponse, ListSecretProjectsRequest,
-    ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse, ListUserSecretsRequest,
-    ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest,
-    PreviewWorkloadSecretResolutionResponse, RenameProjectSecretRequest,
-    RenameProjectSecretResponse, RenameSecretRequest, RenameSecretResponse,
+    CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse,
+    CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectEnvironmentSecretRequest,
+    DeleteProjectEnvironmentSecretResponse, DeleteProjectSecretRequest,
+    DeleteProjectSecretResponse, DeleteSecretProjectEnvironmentRequest,
+    DeleteSecretProjectEnvironmentResponse, DeleteSecretProjectRequest,
+    DeleteSecretProjectResponse, DeleteSecretRequest, DeleteSecretResponse,
+    DeleteUserSecretRequest, DeleteUserSecretResponse, ListProjectEnvironmentSecretsRequest,
+    ListProjectEnvironmentSecretsResponse, ListProjectSecretsRequest, ListProjectSecretsResponse,
+    ListSecretProjectEnvironmentsRequest, ListSecretProjectEnvironmentsResponse,
+    ListSecretProjectsRequest, ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse,
+    ListUserSecretsRequest, ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest,
+    PreviewWorkloadSecretResolutionResponse, RenameProjectEnvironmentSecretRequest,
+    RenameProjectEnvironmentSecretResponse, RenameProjectSecretRequest,
+    RenameProjectSecretResponse, RenameSecretProjectEnvironmentRequest,
+    RenameSecretProjectEnvironmentResponse, RenameSecretRequest, RenameSecretResponse,
     RenameUserSecretRequest, RenameUserSecretResponse,
     ResolvedWorkloadSecretMetadata as ProtoResolvedWorkloadSecretMetadata,
-    SecretMetadata as ProtoSecretMetadata, SecretProject as ProtoSecretProject, SecretService,
-    SetProjectSecretRequest, SetProjectSecretResponse, SetSecretRequest, SetSecretResponse,
-    SetUserSecretRequest, SetUserSecretResponse, WorkloadSecretSource as ProtoWorkloadSecretSource,
+    SecretMetadata as ProtoSecretMetadata, SecretProject as ProtoSecretProject,
+    SecretProjectEnvironment as ProtoSecretProjectEnvironment, SecretService,
+    SelectedByEnvironment as ProtoSelectedByEnvironment, SetProjectEnvironmentSecretRequest,
+    SetProjectEnvironmentSecretResponse, SetProjectSecretRequest, SetProjectSecretResponse,
+    SetSecretRequest, SetSecretResponse, SetUserSecretRequest, SetUserSecretResponse,
+    WorkloadSecretSource as ProtoWorkloadSecretSource,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
@@ -35,9 +45,13 @@ use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 
 use crate::api::ApiState;
 use crate::api::secret_projects::{
-    SecretProject, create_secret_project_core, delete_project_secret_core,
-    delete_secret_project_core, list_project_secrets_core, list_secret_projects_core,
-    rename_project_secret_core, set_project_secret_core,
+    SecretProject, SecretProjectEnvironment, create_project_environment_core,
+    create_secret_project_core, delete_project_environment_core,
+    delete_project_environment_secret_core, delete_project_secret_core, delete_secret_project_core,
+    list_project_environment_secrets_core, list_project_environments_core,
+    list_project_secrets_core, list_secret_projects_core, rename_project_environment_core,
+    rename_project_environment_secret_core, rename_project_secret_core,
+    set_project_environment_secret_core, set_project_secret_core,
 };
 use crate::api::secrets::{
     SecretMetadata, delete_secret_core, delete_user_secret_core, list_secrets_core,
@@ -356,6 +370,202 @@ impl SecretService for SecretConnectService {
         connectrpc::Response::ok(RenameProjectSecretResponse::default())
     }
 
+    async fn list_secret_project_environments(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListSecretProjectEnvironmentsRequest>,
+    ) -> ServiceResult<ListSecretProjectEnvironmentsResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        validate_pagination(request.page_token).map_err(|error| rpc_app_error(&error, &ctx))?;
+        let environments = list_project_environments_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?
+        .into_iter()
+        .map(proto_secret_project_environment)
+        .collect::<AppResult<Vec<_>>>()
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListSecretProjectEnvironmentsResponse {
+            environments,
+            next_page_token: String::new(),
+            ..Default::default()
+        })
+    }
+
+    async fn create_secret_project_environment(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, CreateSecretProjectEnvironmentRequest>,
+    ) -> ServiceResult<CreateSecretProjectEnvironmentResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let environment = create_project_environment_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(CreateSecretProjectEnvironmentResponse {
+            environment: Some(
+                proto_secret_project_environment(environment)
+                    .map_err(|error| rpc_app_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+
+    async fn rename_secret_project_environment(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RenameSecretProjectEnvironmentRequest>,
+    ) -> ServiceResult<RenameSecretProjectEnvironmentResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let environment = rename_project_environment_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+            request.new_name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RenameSecretProjectEnvironmentResponse {
+            environment: Some(
+                proto_secret_project_environment(environment)
+                    .map_err(|error| rpc_app_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+
+    async fn delete_secret_project_environment(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, DeleteSecretProjectEnvironmentRequest>,
+    ) -> ServiceResult<DeleteSecretProjectEnvironmentResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        delete_project_environment_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+            request.force,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(DeleteSecretProjectEnvironmentResponse::default())
+    }
+
+    async fn list_project_environment_secrets(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListProjectEnvironmentSecretsRequest>,
+    ) -> ServiceResult<ListProjectEnvironmentSecretsResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        validate_pagination(request.page_token).map_err(|error| rpc_app_error(&error, &ctx))?;
+        let response = list_project_environment_secrets_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListProjectEnvironmentSecretsResponse {
+            secrets: response
+                .secrets
+                .into_iter()
+                .map(proto_secret_metadata)
+                .collect(),
+            next_page_token: String::new(),
+            ..Default::default()
+        })
+    }
+
+    async fn set_project_environment_secret(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetProjectEnvironmentSecretRequest>,
+    ) -> ServiceResult<SetProjectEnvironmentSecretResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let binding = binding_write(request.binding.as_option(), request.plain)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        set_project_environment_secret_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+            request.key,
+            request.value,
+            binding,
+        )
+        .await
+        .map_err(|error| {
+            let error = secret_write_validation(error, request.key, request.value);
+            rpc_app_error(&error, &ctx)
+        })?;
+        connectrpc::Response::ok(SetProjectEnvironmentSecretResponse::default())
+    }
+
+    async fn delete_project_environment_secret(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, DeleteProjectEnvironmentSecretRequest>,
+    ) -> ServiceResult<DeleteProjectEnvironmentSecretResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        delete_project_environment_secret_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+            request.key,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(DeleteProjectEnvironmentSecretResponse::default())
+    }
+
+    async fn rename_project_environment_secret(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RenameProjectEnvironmentSecretRequest>,
+    ) -> ServiceResult<RenameProjectEnvironmentSecretResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        rename_project_environment_secret_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.secret_project_id,
+            request.environment_id,
+            request.key,
+            request.new_key,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RenameProjectEnvironmentSecretResponse::default())
+    }
+
     async fn preview_workload_secret_resolution(
         &self,
         ctx: RequestContext,
@@ -374,6 +584,8 @@ impl SecretService for SecretConnectService {
             request.org_id,
             request.organization,
             (!request.secret_project_id.is_empty()).then_some(request.secret_project_id),
+            (!request.secret_project_environment_id.is_empty())
+                .then_some(request.secret_project_environment_id),
             request.user,
             &explicit_environment_keys,
         )
@@ -408,6 +620,7 @@ fn proto_workload_secret_source(source: WorkloadSecretSource) -> ProtoWorkloadSe
     match source {
         WorkloadSecretSource::Organization => ProtoWorkloadSecretSource::Organization,
         WorkloadSecretSource::Project => ProtoWorkloadSecretSource::Project,
+        WorkloadSecretSource::ProjectEnvironment => ProtoWorkloadSecretSource::ProjectEnvironment,
         WorkloadSecretSource::User => ProtoWorkloadSecretSource::User,
         WorkloadSecretSource::ExplicitEnvironment => ProtoWorkloadSecretSource::ExplicitEnvironment,
     }
@@ -498,7 +711,32 @@ pub(crate) fn proto_secret_project(project: SecretProject) -> AppResult<ProtoSec
         org_id: project.org_id,
         name: project.name,
         secret_count: project.secret_count,
+        environment_count: project.environment_count,
         created_at: Some(required_proto_timestamp(&project.created_at)?).into(),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn proto_secret_project_environment(
+    environment: SecretProjectEnvironment,
+) -> AppResult<ProtoSecretProjectEnvironment> {
+    Ok(ProtoSecretProjectEnvironment {
+        id: environment.id,
+        secret_project_id: environment.secret_project_id,
+        org_id: environment.org_id,
+        name: environment.name,
+        secret_count: environment.secret_count,
+        selected_by: environment
+            .selected_by
+            .into_iter()
+            .map(|env| ProtoSelectedByEnvironment {
+                id: env.id,
+                name: env.name,
+                ..Default::default()
+            })
+            .collect(),
+        created_at: Some(required_proto_timestamp(&environment.created_at)?).into(),
+        updated_at: Some(required_proto_timestamp(&environment.updated_at)?).into(),
         ..Default::default()
     })
 }

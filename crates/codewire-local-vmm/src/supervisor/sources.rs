@@ -112,6 +112,28 @@ pub(super) fn local_launch_projection(
             None
         }
     };
+    let project_environment_id = if project.secrets.environment.is_empty() {
+        None
+    } else {
+        let reference = StorageReference::project_environment(&project.secrets.environment)
+            .map_err(|_| SupervisorError::InvalidState)?;
+        if exact_reference(reference)? == StoragePlacement::Local {
+            if project_id.is_none() {
+                return Err(SupervisorError::InvalidState);
+            }
+            Some(
+                Uuid::parse_str(
+                    reference
+                        .selector
+                        .strip_prefix("id:")
+                        .ok_or(SupervisorError::InvalidState)?,
+                )
+                .map_err(|_| SupervisorError::InvalidState)?,
+            )
+        } else {
+            None
+        }
+    };
     let user = project.secrets.user == Some(StoragePlacement::Local);
     if project_id.is_none() && !user && (has_platform || project.credentials.is_none()) {
         // A platform authority supplies the admitted empty projection for a
@@ -134,6 +156,7 @@ pub(super) fn local_launch_projection(
         codewire_local_credentials::LocalEnvironmentProjectionBinding {
             selection: codewire_local_credentials::LocalLaunchSecretSelection {
                 project_id,
+                project_environment_id,
                 user,
                 overridden_keys: project.environment.keys().cloned().collect(),
                 // The fixed native agent home owns skills/session state even
@@ -383,5 +406,59 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<PlatformSourceAuthority>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn project_environment_selection_extracts_exact_ids_and_rejects_placement_mismatch() {
+        let project_uuid = "11111111-1111-4111-8111-111111111111";
+        let env_uuid = "22222222-2222-4222-8222-222222222222";
+        let mut project = ProjectSpec::default();
+        project.secrets.project = format!("local:id:{project_uuid}");
+        project.secrets.environment = format!("local:id:{env_uuid}");
+        let environment = environment_for(&project);
+        let binding = local_launch_projection(&environment).unwrap().unwrap();
+        assert_eq!(
+            binding.selection.project_id,
+            Some(Uuid::parse_str(project_uuid).unwrap())
+        );
+        assert_eq!(
+            binding.selection.project_environment_id,
+            Some(Uuid::parse_str(env_uuid).unwrap())
+        );
+
+        let authority = v1::PlatformSourceAuthority {
+            anthropic_form: String::new(),
+            server_url: "https://synthetic.invalid".into(),
+            organization_id: "test-org".into(),
+            user_id: "test-owner".into(),
+            profile_slots: Vec::new(),
+        };
+        // Local project + platform env is refused.
+        let mut mismatch = project.clone();
+        mismatch.secrets.environment = format!("platform:id:{env_uuid}");
+        assert!(validate_source_metadata(&mismatch, "", 0, "", Some(&authority)).is_err());
+        assert!(validate_source_metadata(&mismatch, "", 0, "", None).is_err());
+
+        // Platform project + platform env validates and extracts into broker_binding.
+        let mut platform_spec = ProjectSpec::default();
+        platform_spec.secrets.project = format!("platform:id:{project_uuid}");
+        platform_spec.secrets.environment = format!("platform:id:{env_uuid}");
+        validate_source_metadata(&platform_spec, "", 0, "", Some(&authority)).unwrap();
+        let mut platform_env = environment_for(&platform_spec);
+        platform_env.platform_source_authority = Some(PlatformSourceAuthority {
+            anthropic_form: Default::default(),
+            server_url: "https://synthetic.invalid".into(),
+            organization_id: "test-org".into(),
+            user_id: "test-owner".into(),
+            profile_slots: BTreeSet::new(),
+        });
+        let broker = platform::broker_binding(&platform_env, Path::new("/tmp/config"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(broker.selection.project_id.as_deref(), Some(project_uuid));
+        assert_eq!(
+            broker.selection.project_environment_id.as_deref(),
+            Some(env_uuid)
+        );
     }
 }

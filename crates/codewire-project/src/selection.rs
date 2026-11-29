@@ -35,6 +35,19 @@ impl<'a> StorageReference<'a> {
         Ok(reference)
     }
 
+    pub fn project_environment(value: &'a str) -> Result<Self, ProjectError> {
+        let reference = Self::split(value, "secrets.environment")?;
+        if !valid_exact_id(reference.selector)
+            && codewire_workload_secrets::validate_secret_project_environment_name(
+                reference.selector,
+            )
+            .is_err()
+        {
+            return Err(invalid("secrets.environment"));
+        }
+        Ok(reference)
+    }
+
     pub fn profile(value: &'a str) -> Result<Self, ProjectError> {
         let reference = Self::split(value, "credentials.profile")?;
         if valid_exact_id(reference.selector) {
@@ -100,6 +113,71 @@ fn invalid(field: &'static str) -> ProjectError {
     }
 }
 
+/// Parsed `--secrets` selector: `PROJECT` or `PROJECT/ENV`, optionally
+/// qualified with `local:` or `platform:` (#6314).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectSecretSelector<'a> {
+    pub placement: Option<StoragePlacement>,
+    pub project: &'a str,
+    pub environment: Option<&'a str>,
+}
+
+impl<'a> ProjectSecretSelector<'a> {
+    pub fn project_reference(&self) -> String {
+        match self.placement {
+            Some(StoragePlacement::Local) => format!("local:{}", self.project),
+            Some(StoragePlacement::Platform) => format!("platform:{}", self.project),
+            None => self.project.to_owned(),
+        }
+    }
+
+    pub fn parse(value: &'a str) -> Result<Self, ProjectError> {
+        let split = StorageReference::split(value, "secrets.project")?;
+        if let Some((project, environment)) = split.selector.split_once('/') {
+            if environment.contains('/') || project.is_empty() || environment.is_empty() {
+                return Err(invalid("secrets.project"));
+            }
+            let project_ref = StorageReference::project(project)?;
+            if project_ref.placement.is_some() {
+                return Err(invalid("secrets.project"));
+            }
+            let environment_ref = StorageReference::project_environment(environment)?;
+            if environment_ref.placement.is_some() {
+                return Err(invalid("secrets.environment"));
+            }
+            Ok(Self {
+                placement: split.placement,
+                project,
+                environment: Some(environment),
+            })
+        } else {
+            let project_ref = StorageReference::project(value)?;
+            Ok(Self {
+                placement: project_ref.placement,
+                project: project_ref.selector,
+                environment: None,
+            })
+        }
+    }
+
+    pub fn qualified_project(&self) -> String {
+        match self.placement {
+            Some(StoragePlacement::Local) => format!("local:{}", self.project),
+            Some(StoragePlacement::Platform) => format!("platform:{}", self.project),
+            None => self.project.to_owned(),
+        }
+    }
+
+    pub fn qualified_environment(&self) -> Option<String> {
+        let environment = self.environment?;
+        Some(match self.placement {
+            Some(StoragePlacement::Local) => format!("local:{environment}"),
+            Some(StoragePlacement::Platform) => format!("platform:{environment}"),
+            None => environment.to_owned(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +236,53 @@ mod tests {
                 let error = result.unwrap_err().to_string();
                 assert!(!error.contains("credential-canary"));
             }
+        }
+    }
+
+    #[test]
+    fn project_secret_selector_parses_optional_environment_and_rejects_bad_shapes() {
+        let plain = ProjectSecretSelector::parse("myapp").unwrap();
+        assert_eq!(plain.placement, None);
+        assert_eq!(plain.project, "myapp");
+        assert_eq!(plain.environment, None);
+        assert_eq!(plain.qualified_project(), "myapp");
+        assert_eq!(plain.qualified_environment(), None);
+
+        let env = ProjectSecretSelector::parse("myapp/prod").unwrap();
+        assert_eq!(env.placement, None);
+        assert_eq!(env.project, "myapp");
+        assert_eq!(env.environment, Some("prod"));
+
+        let qualified = ProjectSecretSelector::parse("platform:myapp/prod").unwrap();
+        assert_eq!(qualified.placement, Some(StoragePlacement::Platform));
+        assert_eq!(qualified.project, "myapp");
+        assert_eq!(qualified.environment, Some("prod"));
+        assert_eq!(qualified.qualified_project(), "platform:myapp");
+        assert_eq!(
+            qualified.qualified_environment().as_deref(),
+            Some("platform:prod")
+        );
+
+        let by_id = ProjectSecretSelector::parse(
+            "local:id:6bf8d155-e84c-4fc5-b479-b17022fe41dd/id:7bf8d155-e84c-4fc5-b479-b17022fe41de",
+        )
+        .unwrap();
+        assert_eq!(by_id.placement, Some(StoragePlacement::Local));
+        assert_eq!(by_id.project, "id:6bf8d155-e84c-4fc5-b479-b17022fe41dd");
+        assert_eq!(
+            by_id.environment,
+            Some("id:7bf8d155-e84c-4fc5-b479-b17022fe41de")
+        );
+
+        for invalid in [
+            "myapp/",
+            "/prod",
+            "myapp/prod/extra",
+            "myapp/-bad",
+            "myapp/local:prod",
+            "platform:local:myapp/prod",
+        ] {
+            assert!(ProjectSecretSelector::parse(invalid).is_err(), "{invalid}");
         }
     }
 }

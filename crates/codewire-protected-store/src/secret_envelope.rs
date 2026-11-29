@@ -200,6 +200,18 @@ impl DekContext {
             {
                 (TenantSecretScope::Organization, *org_id)
             }
+            [
+                "projects",
+                org_id,
+                project_id,
+                "environments",
+                environment_id,
+            ] if valid_scope_id(org_id)
+                && valid_scope_id(project_id)
+                && valid_scope_id(environment_id) =>
+            {
+                (TenantSecretScope::Organization, *org_id)
+            }
             ["users", user_id] if valid_scope_id(user_id) => (TenantSecretScope::User, *user_id),
             _ => return Err(invalid()),
         };
@@ -1271,6 +1283,9 @@ mod tests {
         let project = context("/projects/org_1/project_1");
         assert_eq!(project.scope, TenantSecretScope::Organization);
         assert_eq!(project.scope_id, "org_1");
+        let project_env = context("/projects/org_1/project_1/environments/env_1");
+        assert_eq!(project_env.scope, TenantSecretScope::Organization);
+        assert_eq!(project_env.scope_id, "org_1");
         assert_eq!(context("/users/user_1").scope, TenantSecretScope::User);
         for invalid in [
             "/",

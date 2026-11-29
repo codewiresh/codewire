@@ -60,7 +60,8 @@ use profile_rows::{
 };
 use refresh_journal::delete_credential_refresh_journal;
 use workload_secret::{
-    WORKLOAD_SECRETS_SCHEMA, has_secret_binding_columns, upgrade_secret_bindings_schema,
+    has_project_environments_schema, has_secret_binding_columns,
+    upgrade_project_environments_schema, upgrade_secret_bindings_schema, workload_secrets_schema,
 };
 
 pub use boot_secrets::{
@@ -127,8 +128,9 @@ pub use transport::{
     authority_exit_code, check_socket_path,
 };
 pub use workload_secret::{
-    BindingWrite, LocalLaunchSecretSelection, LocalSecretProject, ResolvedWorkloadSecretMetadata,
-    WorkloadSecretMetadata, WorkloadSecretSelection, WorkloadSecretSource,
+    BindingWrite, LocalLaunchSecretSelection, LocalSecretProject, LocalSecretProjectEnvironment,
+    ResolvedWorkloadSecretMetadata, WorkloadSecretMetadata, WorkloadSecretSelection,
+    WorkloadSecretSource,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,8 +178,10 @@ pub const AUTHORITY_ALLOWED_ENVIRONMENT_VARIABLES: [&str; 2] =
     ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
 
 const DATABASE_APPLICATION_ID: i64 = 0x4357_4352; // "CWCR"
+/// Adds secret project environments and their scoped workload secrets (#6314).
+const DATABASE_SCHEMA_VERSION: i64 = 9;
 /// Adds a workload secret's binding (#4003).
-const DATABASE_SCHEMA_VERSION: i64 = 8;
+const SECRET_BINDINGS_DATABASE_SCHEMA_VERSION: i64 = 8;
 /// Makes a credential's name unique per provider.
 const CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION: i64 = 7;
 /// Adds the store's default profile.
@@ -2306,7 +2310,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), LocalCredentialError
                updated_at_unix_ms INTEGER NOT NULL CHECK(updated_at_unix_ms >= created_at_unix_ms),
                UNIQUE(owner_id, name)
              ) STRICT;
-             {WORKLOAD_SECRETS_SCHEMA}"
+             {workload_secrets_schema}",
+            workload_secrets_schema = workload_secrets_schema(),
         ))
         .map_err(database_error)?;
     connection
@@ -2364,6 +2369,7 @@ fn validate_schema(connection: &Connection) -> Result<(), LocalCredentialError> 
     }
     if !credential_names_unique_per_provider(connection)?
         || !has_secret_binding_columns(connection)?
+        || !has_project_environments_schema(connection)?
     {
         return Err(LocalCredentialError::InvalidDatabase);
     }
@@ -2385,6 +2391,7 @@ fn validate_openable_schema(connection: &Connection) -> Result<(), LocalCredenti
                 | GITHUB_SINGLETON_DATABASE_SCHEMA_VERSION
                 | DEFAULT_PROFILE_DATABASE_SCHEMA_VERSION
                 | CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION
+                | SECRET_BINDINGS_DATABASE_SCHEMA_VERSION
                 | DATABASE_SCHEMA_VERSION
         )
     {
@@ -2441,6 +2448,7 @@ fn upgrade_schema(connection: &Connection) -> Result<(), LocalCredentialError> {
             upgrade_default_profile_schema(connection)?;
             upgrade_credential_names_schema(connection)?;
             upgrade_secret_bindings_schema(connection)?;
+            upgrade_project_environments_schema(connection)?;
             validate_schema(connection)
         }
         SSH_DATABASE_SCHEMA_VERSION => {
@@ -2449,6 +2457,7 @@ fn upgrade_schema(connection: &Connection) -> Result<(), LocalCredentialError> {
             upgrade_default_profile_schema(connection)?;
             upgrade_credential_names_schema(connection)?;
             upgrade_secret_bindings_schema(connection)?;
+            upgrade_project_environments_schema(connection)?;
             validate_schema(connection)
         }
         GITHUB_SINGLETON_DATABASE_SCHEMA_VERSION => {
@@ -2456,17 +2465,25 @@ fn upgrade_schema(connection: &Connection) -> Result<(), LocalCredentialError> {
             upgrade_default_profile_schema(connection)?;
             upgrade_credential_names_schema(connection)?;
             upgrade_secret_bindings_schema(connection)?;
+            upgrade_project_environments_schema(connection)?;
             validate_schema(connection)
         }
         DEFAULT_PROFILE_DATABASE_SCHEMA_VERSION => {
             validate_schema_tables(connection)?;
             upgrade_credential_names_schema(connection)?;
             upgrade_secret_bindings_schema(connection)?;
+            upgrade_project_environments_schema(connection)?;
             validate_schema(connection)
         }
         CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION => {
             validate_schema_tables(connection)?;
             upgrade_secret_bindings_schema(connection)?;
+            upgrade_project_environments_schema(connection)?;
+            validate_schema(connection)
+        }
+        SECRET_BINDINGS_DATABASE_SCHEMA_VERSION => {
+            validate_schema_tables(connection)?;
+            upgrade_project_environments_schema(connection)?;
             validate_schema(connection)
         }
         _ => Err(LocalCredentialError::UnsupportedSchema),

@@ -35,9 +35,10 @@ pub struct ProjectionCompositionPlan {
 }
 
 impl ProjectionCompositionPlan {
-    /// Inventories are ordered Organization, Project, User, with at most one
-    /// exact source per rank. Both contributors remain required even when all
-    /// of one contributor's keys lose precedence or its selected source is empty.
+    /// Inventories are ordered Organization, Project, ProjectEnvironment, User,
+    /// with at most one exact source per rank. Both contributors remain
+    /// required even when all of one contributor's keys lose precedence or its
+    /// selected source is empty.
     pub fn new(
         context: &ProjectionContext,
         request_id: [u8; 16],
@@ -51,7 +52,7 @@ impl ProjectionCompositionPlan {
         validate_projection_recipient(recipient)?;
         if request_id == [0; 16]
             || inventories.is_empty()
-            || inventories.len() > 3
+            || inventories.len() > 4
             || ordinary_keys.len() > MAX_WORKLOAD_SECRETS
             || reserved_keys.len() > MAX_WORKLOAD_SECRETS
             || !ordinary_keys.is_disjoint(reserved_keys)
@@ -141,6 +142,7 @@ impl ProjectionCompositionPlan {
                 WorkloadSecretSource::Organization => 0,
                 WorkloadSecretSource::Project => 1,
                 WorkloadSecretSource::User => 2,
+                WorkloadSecretSource::ProjectEnvironment => 3,
                 WorkloadSecretSource::ExplicitEnvironment => {
                     return Err(ProjectionError::InvalidValues);
                 }

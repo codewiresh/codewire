@@ -322,12 +322,13 @@ impl OwnerLocalSource {
         let user = OwnerId::parse(self.oauth.user_id()).map_err(|_| Error::Denied)?;
         let organization =
             OwnerId::parse(&self.selection.platform.organization).map_err(|_| Error::Denied)?;
+        let lock_project = crate::projection::project_lock_arg(&self.selection.platform);
         let source_locked: bool = sqlx::query_scalar(
             "SELECT public.codewire_platform_lock_owner_source_authority($1::text,$2::text,$3::text)",
         )
         .bind(user.as_str())
         .bind(organization.as_str())
-        .bind(self.selection.platform.project_id.as_deref())
+        .bind(lock_project.as_deref())
         .fetch_one(&mut **tx)
         .await
         .map_err(|_| Error::Unavailable)?;

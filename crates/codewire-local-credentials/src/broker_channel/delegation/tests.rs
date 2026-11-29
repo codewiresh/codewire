@@ -316,6 +316,7 @@ async fn fixture_with_projection(mode: ConnectorMode, local_projection: bool) ->
             organization: "organization".into(),
             organization_selected: false,
             project_id: Some(Uuid::new_v4().to_string()),
+            project_environment_id: None,
             user_selected: false,
             profile: None,
             ordinary_keys: Default::default(),

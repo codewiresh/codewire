@@ -57,6 +57,7 @@ pub const MAX_WORKLOAD_SECRET_VALUE_BYTES: usize = 64 * 1024;
 pub enum WorkloadSecretSource {
     Organization,
     Project,
+    ProjectEnvironment,
     User,
     ExplicitEnvironment,
 }
@@ -143,6 +144,22 @@ pub fn validate_secret_project_name(name: &str) -> Result<(), InvalidSecretProje
         return Err(InvalidSecretProjectName);
     }
     Ok(())
+}
+
+/// A secret project environment name outside the one grammar both stores keep
+/// (#6314; docs/dev/SECRETS-AND-CREDENTIALS.md, "Project environments").
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error(
+    "an environment name starts with a letter or digit and has only letters, digits, -, _ and ., up to 64"
+)]
+pub struct InvalidSecretProjectEnvironmentName;
+
+/// Validates a secret project environment name: the same grammar as a secret
+/// project name (#6314).
+pub fn validate_secret_project_environment_name(
+    name: &str,
+) -> Result<(), InvalidSecretProjectEnvironmentName> {
+    validate_secret_project_name(name).map_err(|_| InvalidSecretProjectEnvironmentName)
 }
 
 /// Validates one workload-secret value without rendering or retaining it.
@@ -287,6 +304,59 @@ mod tests {
         assert!(
             resolve_workload_secret_metadata([(WorkloadSecretSource::Organization, "unsafe/key",)])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn project_environment_overrides_project_and_yields_to_user() {
+        let inputs = [
+            (WorkloadSecretSource::Organization, "SHARED"),
+            (WorkloadSecretSource::Project, "SHARED"),
+            (WorkloadSecretSource::Project, "INHERITED"),
+            (WorkloadSecretSource::ProjectEnvironment, "SHARED"),
+            (WorkloadSecretSource::ProjectEnvironment, "ENV_ONLY"),
+            (WorkloadSecretSource::User, "USER_WINS"),
+            (WorkloadSecretSource::ExplicitEnvironment, "EXPLICIT"),
+        ];
+        let resolved = resolve_workload_secret_metadata(inputs).unwrap();
+        let by_key: BTreeMap<_, _> = resolved
+            .into_iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        assert_eq!(
+            by_key["SHARED"].source,
+            WorkloadSecretSource::ProjectEnvironment
+        );
+        assert_eq!(
+            by_key["SHARED"].overridden_sources,
+            vec![
+                WorkloadSecretSource::Organization,
+                WorkloadSecretSource::Project
+            ]
+        );
+        assert_eq!(by_key["INHERITED"].source, WorkloadSecretSource::Project);
+        assert_eq!(
+            by_key["ENV_ONLY"].source,
+            WorkloadSecretSource::ProjectEnvironment
+        );
+        assert!(
+            resolve_workload_secret_metadata([
+                (WorkloadSecretSource::ProjectEnvironment, "SHARED"),
+                (WorkloadSecretSource::Project, "SHARED"),
+            ])
+            .is_err()
+        );
+        assert!(
+            resolve_workload_secret_metadata([
+                (WorkloadSecretSource::User, "SHARED"),
+                (WorkloadSecretSource::ProjectEnvironment, "SHARED"),
+            ])
+            .is_err()
+        );
+        assert_eq!(validate_secret_project_environment_name("prod"), Ok(()));
+        assert_eq!(
+            validate_secret_project_environment_name("-bad"),
+            Err(InvalidSecretProjectEnvironmentName)
         );
     }
 }

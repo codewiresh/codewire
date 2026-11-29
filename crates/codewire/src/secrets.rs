@@ -2,17 +2,24 @@
 //! their projects, and the workload-secret preview.
 
 use codewire_proto::codewire::v1::{
-    CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectSecretRequest,
-    DeleteProjectSecretResponse, DeleteSecretProjectRequest, DeleteSecretProjectResponse,
-    DeleteSecretRequest, DeleteSecretResponse, DeleteUserSecretRequest, DeleteUserSecretResponse,
-    ListProjectSecretsRequest, ListProjectSecretsResponse, ListSecretProjectsRequest,
-    ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse, ListUserSecretsRequest,
-    ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest,
-    PreviewWorkloadSecretResolutionResponse, RenameProjectSecretRequest,
-    RenameProjectSecretResponse, RenameSecretRequest, RenameSecretResponse,
-    RenameUserSecretRequest, RenameUserSecretResponse, SetProjectSecretRequest,
-    SetProjectSecretResponse, SetSecretRequest, SetSecretResponse, SetUserSecretRequest,
-    SetUserSecretResponse,
+    CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse,
+    CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectEnvironmentSecretRequest,
+    DeleteProjectEnvironmentSecretResponse, DeleteProjectSecretRequest,
+    DeleteProjectSecretResponse, DeleteSecretProjectEnvironmentRequest,
+    DeleteSecretProjectEnvironmentResponse, DeleteSecretProjectRequest,
+    DeleteSecretProjectResponse, DeleteSecretRequest, DeleteSecretResponse,
+    DeleteUserSecretRequest, DeleteUserSecretResponse, ListProjectEnvironmentSecretsRequest,
+    ListProjectEnvironmentSecretsResponse, ListProjectSecretsRequest, ListProjectSecretsResponse,
+    ListSecretProjectEnvironmentsRequest, ListSecretProjectEnvironmentsResponse,
+    ListSecretProjectsRequest, ListSecretProjectsResponse, ListSecretsRequest, ListSecretsResponse,
+    ListUserSecretsRequest, ListUserSecretsResponse, PreviewWorkloadSecretResolutionRequest,
+    PreviewWorkloadSecretResolutionResponse, RenameProjectEnvironmentSecretRequest,
+    RenameProjectEnvironmentSecretResponse, RenameProjectSecretRequest,
+    RenameProjectSecretResponse, RenameSecretProjectEnvironmentRequest,
+    RenameSecretProjectEnvironmentResponse, RenameSecretRequest, RenameSecretResponse,
+    RenameUserSecretRequest, RenameUserSecretResponse, SetProjectEnvironmentSecretRequest,
+    SetProjectEnvironmentSecretResponse, SetProjectSecretRequest, SetProjectSecretResponse,
+    SetSecretRequest, SetSecretResponse, SetUserSecretRequest, SetUserSecretResponse,
 };
 
 use crate::{ClientError, CodewireClient};
@@ -178,6 +185,94 @@ impl CodewireClient {
     ) -> Result<RenameProjectSecretResponse, ClientError> {
         self.secrets
             .rename_project_secret_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_secret_project_environments(
+        &self,
+        request: ListSecretProjectEnvironmentsRequest,
+    ) -> Result<ListSecretProjectEnvironmentsResponse, ClientError> {
+        self.secrets
+            .list_secret_project_environments_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn create_secret_project_environment(
+        &self,
+        request: CreateSecretProjectEnvironmentRequest,
+    ) -> Result<CreateSecretProjectEnvironmentResponse, ClientError> {
+        self.secrets
+            .create_secret_project_environment_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn rename_secret_project_environment(
+        &self,
+        request: RenameSecretProjectEnvironmentRequest,
+    ) -> Result<RenameSecretProjectEnvironmentResponse, ClientError> {
+        self.secrets
+            .rename_secret_project_environment_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn delete_secret_project_environment(
+        &self,
+        request: DeleteSecretProjectEnvironmentRequest,
+    ) -> Result<DeleteSecretProjectEnvironmentResponse, ClientError> {
+        self.secrets
+            .delete_secret_project_environment_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_project_environment_secrets(
+        &self,
+        request: ListProjectEnvironmentSecretsRequest,
+    ) -> Result<ListProjectEnvironmentSecretsResponse, ClientError> {
+        self.secrets
+            .list_project_environment_secrets_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn set_project_environment_secret(
+        &self,
+        request: SetProjectEnvironmentSecretRequest,
+    ) -> Result<SetProjectEnvironmentSecretResponse, ClientError> {
+        self.secrets
+            .set_project_environment_secret_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn delete_project_environment_secret(
+        &self,
+        request: DeleteProjectEnvironmentSecretRequest,
+    ) -> Result<DeleteProjectEnvironmentSecretResponse, ClientError> {
+        self.secrets
+            .delete_project_environment_secret_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn rename_project_environment_secret(
+        &self,
+        request: RenameProjectEnvironmentSecretRequest,
+    ) -> Result<RenameProjectEnvironmentSecretResponse, ClientError> {
+        self.secrets
+            .rename_project_environment_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

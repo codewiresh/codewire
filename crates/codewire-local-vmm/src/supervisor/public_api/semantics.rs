@@ -123,6 +123,7 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(1, "project", LOCAL),
             field(4, "organization", LOCAL),
             field(6, "user", LOCAL),
+            field(7, "environment", LOCAL),
         ],
     },
     MessageSemantics {

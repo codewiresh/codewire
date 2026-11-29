@@ -255,6 +255,7 @@ fn request_for(
     let sources = &form.sources;
     let selection = source_selection(ChosenSources {
         secret_project: sources.secret_project_id.as_deref(),
+        secret_project_environment: None,
         organization_secrets: sources.organization_secrets,
         personal_secrets: sources.personal_secrets,
         credential_profile: sources

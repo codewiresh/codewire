@@ -90,18 +90,25 @@ from codewire.v1.preset_pb2 import (
 )
 from codewire.v1.secret_connect import SecretServiceWSGIApplication
 from codewire.v1.secret_pb2 import (
+    CreateSecretProjectEnvironmentResponse,
     CreateSecretProjectResponse,
+    DeleteProjectEnvironmentSecretResponse,
     DeleteProjectSecretResponse,
+    DeleteSecretProjectEnvironmentResponse,
     DeleteSecretProjectResponse,
     DeleteSecretResponse,
     DeleteUserSecretResponse,
+    ListProjectEnvironmentSecretsResponse,
     ListProjectSecretsResponse,
+    ListSecretProjectEnvironmentsResponse,
     ListSecretProjectsResponse,
     ListSecretsResponse,
     ListUserSecretsResponse,
     PreviewWorkloadSecretResolutionRequest,
     PreviewWorkloadSecretResolutionResponse,
+    RenameProjectEnvironmentSecretResponse,
     RenameProjectSecretResponse,
+    RenameSecretProjectEnvironmentResponse,
     RenameSecretResponse,
     RenameUserSecretResponse,
     ResolvedWorkloadSecretMetadata,
@@ -109,6 +116,9 @@ from codewire.v1.secret_pb2 import (
     SecretBinding,
     SecretMetadata,
     SecretProject,
+    SecretProjectEnvironment,
+    SelectedByEnvironment,
+    SetProjectEnvironmentSecretResponse,
     SetProjectSecretResponse,
     SetSecretResponse,
     SetUserSecretResponse,
@@ -629,6 +639,50 @@ class ControlPlaneFixture:
         self._require_auth(ctx)
         return RenameProjectSecretResponse()
 
+    def _project_env(self, name="prod"):
+        return SecretProjectEnvironment(
+            id="spe_1",
+            secret_project_id="proj_1",
+            org_id="org_test",
+            name=name,
+            secret_count=1,
+            selected_by=[SelectedByEnvironment(id="env_1", name="api-1")],
+        )
+
+    def list_secret_project_environments(self, request, ctx):
+        self._require_auth(ctx)
+        return ListSecretProjectEnvironmentsResponse(environments=[self._project_env()])
+
+    def create_secret_project_environment(self, request, ctx):
+        self._require_auth(ctx)
+        return CreateSecretProjectEnvironmentResponse(environment=self._project_env(request.name))
+
+    def rename_secret_project_environment(self, request, ctx):
+        self._require_auth(ctx)
+        return RenameSecretProjectEnvironmentResponse(environment=self._project_env(request.new_name))
+
+    def delete_secret_project_environment(self, request, ctx):
+        self._require_auth(ctx)
+        ControlPlaneFixture.secret_sets.append(request)
+        return DeleteSecretProjectEnvironmentResponse()
+
+    def list_project_environment_secrets(self, request, ctx):
+        self._require_auth(ctx)
+        return ListProjectEnvironmentSecretsResponse(secrets=[SecretMetadata(key="ENV_DB_URL")])
+
+    def set_project_environment_secret(self, request, ctx):
+        self._require_auth(ctx)
+        ControlPlaneFixture.secret_sets.append(request)
+        return SetProjectEnvironmentSecretResponse()
+
+    def delete_project_environment_secret(self, request, ctx):
+        self._require_auth(ctx)
+        return DeleteProjectEnvironmentSecretResponse()
+
+    def rename_project_environment_secret(self, request, ctx):
+        self._require_auth(ctx)
+        return RenameProjectEnvironmentSecretResponse()
+
     def preview_workload_secret_resolution(self, request, ctx):
         self._require_auth(ctx)
         type(self).last_preview_request = request
@@ -1095,6 +1149,24 @@ class SDKTestCase(unittest.TestCase):
         self.assertEqual(request.secret_project_id, "proj_1")
         self.assertEqual(request.binding.WhichOneof("presentation"), "basic_user")
         self.assertEqual(request.binding.preset, "payments")
+
+    def test_secret_project_environments(self):
+        env = self.cw.secret_projects.create_environment("proj_1", "prod")
+        self.assertEqual(env["name"], "prod")
+        envs = self.cw.secret_projects.list_environments("proj_1")
+        self.assertEqual(len(envs), 1)
+        self.assertEqual(envs[0]["selected_by"], [{"id": "env_1", "name": "api-1"}])
+        renamed = self.cw.secret_projects.rename_environment("proj_1", "spe_1", "production")
+        self.assertEqual(renamed["name"], "production")
+        ControlPlaneFixture.secret_sets.clear()
+        self.cw.secret_projects.set_environment_secret("proj_1", "spe_1", "ENV_DB_URL", "postgres://prod")
+        self.assertEqual(ControlPlaneFixture.secret_sets[-1].environment_id, "spe_1")
+        env_secrets = self.cw.secret_projects.list_environment_secrets("proj_1", "spe_1")
+        self.assertEqual(env_secrets[0]["key"], "ENV_DB_URL")
+        self.cw.secret_projects.rename_environment_secret("proj_1", "spe_1", "ENV_DB_URL", "PROD_DB_URL")
+        self.cw.secret_projects.delete_environment_secret("proj_1", "spe_1", "ENV_DB_URL")
+        self.cw.secret_projects.delete_environment("proj_1", "spe_1", force=True)
+        self.assertTrue(ControlPlaneFixture.secret_sets[-1].force)
 
     def test_error_handling(self):
         bad_cw = Codewire(

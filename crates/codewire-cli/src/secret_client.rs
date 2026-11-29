@@ -459,6 +459,9 @@ fn workload_secret_source(
     match source {
         Some(rpc::WorkloadSecretSource::Organization) => Ok(WorkloadSecretSource::Organization),
         Some(rpc::WorkloadSecretSource::Project) => Ok(WorkloadSecretSource::Project),
+        Some(rpc::WorkloadSecretSource::ProjectEnvironment) => {
+            Ok(WorkloadSecretSource::ProjectEnvironment)
+        }
         Some(rpc::WorkloadSecretSource::User) => Ok(WorkloadSecretSource::User),
         Some(rpc::WorkloadSecretSource::ExplicitEnvironment) => {
             Ok(WorkloadSecretSource::ExplicitEnvironment)

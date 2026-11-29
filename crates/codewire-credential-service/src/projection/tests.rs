@@ -33,6 +33,7 @@ fn projection_paths_have_fixed_precedence_and_immutable_owners() {
         organization: "organization".into(),
         organization_selected: true,
         project_id: Some("a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417".into()),
+        project_environment_id: None,
         user_selected: true,
         profile: None,
         ordinary_keys: BTreeSet::new(),
@@ -104,6 +105,7 @@ fn winning_metadata_uses_shared_precedence_and_combined_configuration_bound() {
         organization: "organization".into(),
         organization_selected: true,
         project_id: None,
+        project_environment_id: None,
         user_selected: true,
         profile: None,
         ordinary_keys: ["CONFIGURED".into()].into(),
@@ -121,4 +123,95 @@ fn winning_metadata_uses_shared_precedence_and_combined_configuration_bound() {
     assert!(selected_winners(&inventories, &selection).is_ok()); // 256 union names.
     selection.ordinary_keys.insert("ONE_MORE_CONFIGURED".into());
     assert!(selected_winners(&inventories, &selection).is_err());
+}
+
+#[test]
+fn project_environment_selection_parses_compound_ref_and_orders_precedence() {
+    let proj_id = "a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417";
+    let env_id = "b94ef1b4-bbbc-45dd-aa7f-143b8d1f8418";
+    let mut scope = crate::tests::scope();
+    scope.profile_id = None;
+    scope.profile_revision = None;
+    let metadata = ProjectionMetadata {
+        organization_selected: true,
+        user_placement: Some("platform".into()),
+        project_reference: Some(format!("platform:id:{proj_id}/platform:id:{env_id}")),
+        credential_reference: None,
+        ordinary_keys: vec![],
+        selection_valid: true,
+    };
+    let selection = metadata.selection(&scope, BTreeSet::new()).unwrap();
+    assert_eq!(selection.project_id.as_deref(), Some(proj_id));
+    assert_eq!(selection.project_environment_id.as_deref(), Some(env_id));
+    assert_eq!(
+        project_lock_arg(&selection).as_deref(),
+        Some(format!("{proj_id}/{env_id}").as_str())
+    );
+    assert_eq!(
+        paths(&selection),
+        [
+            format!("/org-secrets/{}", scope.organization),
+            format!("/projects/{}/{proj_id}", scope.organization),
+            format!(
+                "/projects/{}/{proj_id}/environments/{env_id}",
+                scope.organization
+            ),
+            format!("/users/{}", scope.creator),
+        ]
+    );
+    let org_ctx =
+        DekContext::from_secret_path(&format!("/org-secrets/{}", scope.organization)).unwrap();
+    let env_ctx = DekContext::from_secret_path(&format!(
+        "/projects/{}/{proj_id}/environments/{env_id}",
+        scope.organization
+    ))
+    .unwrap();
+    assert_eq!(scope_lock_key(&env_ctx), scope_lock_key(&org_ctx));
+
+    let row = |key: &str| KeyRow {
+        key: key.into(),
+        scope: "project_environment".into(),
+        scope_id: env_id.into(),
+    };
+    let inventories = vec![
+        (
+            format!("/org-secrets/{}", scope.organization),
+            vec![row("A"), row("B"), row("C")],
+        ),
+        (
+            format!("/projects/{}/{proj_id}", scope.organization),
+            vec![row("B"), row("C")],
+        ),
+        (
+            format!(
+                "/projects/{}/{proj_id}/environments/{env_id}",
+                scope.organization
+            ),
+            vec![row("C")],
+        ),
+        (format!("/users/{}", scope.creator), vec![row("D")]),
+    ];
+    let winners = selected_winners(&inventories, &selection).unwrap();
+    assert_eq!(
+        winners.get("A").map(String::as_str),
+        Some(format!("/org-secrets/{}", scope.organization).as_str())
+    );
+    assert_eq!(
+        winners.get("B").map(String::as_str),
+        Some(format!("/projects/{}/{proj_id}", scope.organization).as_str())
+    );
+    assert_eq!(
+        winners.get("C").map(String::as_str),
+        Some(
+            format!(
+                "/projects/{}/{proj_id}/environments/{env_id}",
+                scope.organization
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        winners.get("D").map(String::as_str),
+        Some(format!("/users/{}", scope.creator).as_str())
+    );
 }

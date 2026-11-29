@@ -1904,6 +1904,7 @@ fn test_selectors() -> (
     (
         codewire_project::SecretBindings {
             project: "local:id:11111111-1111-4111-8111-111111111111".to_owned(),
+            environment: String::new(),
             user: Some(codewire_project::StoragePlacement::Local),
             organization: false,
         },

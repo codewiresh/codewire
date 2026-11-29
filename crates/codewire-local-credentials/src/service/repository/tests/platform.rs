@@ -135,6 +135,7 @@ fn fixture(
                 organization_selected: false,
                 user_selected: false,
                 project_id: None,
+                project_environment_id: None,
                 profile: Some((fixture.request.profile_id.to_string(), 9)),
                 ordinary_keys: Default::default(),
                 reserved_keys: ["CODEX_HOME".into()].into(),

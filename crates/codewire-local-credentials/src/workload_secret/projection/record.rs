@@ -169,6 +169,13 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         let scope = match &set {
             WinnerSet::User => SecretScope::User,
             WinnerSet::Project(project) => SecretScope::Project(project),
+            WinnerSet::ProjectEnvironment {
+                project_id,
+                environment_id,
+            } => SecretScope::ProjectEnvironment {
+                project_id,
+                environment_id,
+            },
         };
         let Some(secret) = snapshot(&connection, |connection| {
             load_secret_by_key(connection, scope, &recorded.key)
@@ -214,6 +221,15 @@ fn selected_set(
 ) -> Result<WinnerSet, LocalCredentialError> {
     if selection.user && path == local_user_path(&authority_id(connection)?) {
         return Ok(WinnerSet::User);
+    }
+    if let (Some(project_id), Some(environment_id)) =
+        (selection.project_id, selection.project_environment_id)
+        && path == codewire_access::local_project_environment_path(&environment_id.to_string())
+    {
+        return Ok(WinnerSet::ProjectEnvironment {
+            project_id,
+            environment_id,
+        });
     }
     match selection.project_id {
         Some(project) if path == codewire_access::local_project_path(&project.to_string()) => {

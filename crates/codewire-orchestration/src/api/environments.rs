@@ -1496,6 +1496,8 @@ mod admission;
 mod idle_hibernate;
 mod idle_suspend;
 mod start;
+#[cfg(test)]
+pub(crate) use start::require_selected_secret_project_environment;
 mod suspend;
 
 pub(crate) use idle_hibernate::{

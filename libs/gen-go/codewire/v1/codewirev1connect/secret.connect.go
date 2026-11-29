@@ -77,6 +77,30 @@ const (
 	// SecretServiceRenameProjectSecretProcedure is the fully-qualified name of the SecretService's
 	// RenameProjectSecret RPC.
 	SecretServiceRenameProjectSecretProcedure = "/codewire.v1.SecretService/RenameProjectSecret"
+	// SecretServiceListSecretProjectEnvironmentsProcedure is the fully-qualified name of the
+	// SecretService's ListSecretProjectEnvironments RPC.
+	SecretServiceListSecretProjectEnvironmentsProcedure = "/codewire.v1.SecretService/ListSecretProjectEnvironments"
+	// SecretServiceCreateSecretProjectEnvironmentProcedure is the fully-qualified name of the
+	// SecretService's CreateSecretProjectEnvironment RPC.
+	SecretServiceCreateSecretProjectEnvironmentProcedure = "/codewire.v1.SecretService/CreateSecretProjectEnvironment"
+	// SecretServiceRenameSecretProjectEnvironmentProcedure is the fully-qualified name of the
+	// SecretService's RenameSecretProjectEnvironment RPC.
+	SecretServiceRenameSecretProjectEnvironmentProcedure = "/codewire.v1.SecretService/RenameSecretProjectEnvironment"
+	// SecretServiceDeleteSecretProjectEnvironmentProcedure is the fully-qualified name of the
+	// SecretService's DeleteSecretProjectEnvironment RPC.
+	SecretServiceDeleteSecretProjectEnvironmentProcedure = "/codewire.v1.SecretService/DeleteSecretProjectEnvironment"
+	// SecretServiceListProjectEnvironmentSecretsProcedure is the fully-qualified name of the
+	// SecretService's ListProjectEnvironmentSecrets RPC.
+	SecretServiceListProjectEnvironmentSecretsProcedure = "/codewire.v1.SecretService/ListProjectEnvironmentSecrets"
+	// SecretServiceSetProjectEnvironmentSecretProcedure is the fully-qualified name of the
+	// SecretService's SetProjectEnvironmentSecret RPC.
+	SecretServiceSetProjectEnvironmentSecretProcedure = "/codewire.v1.SecretService/SetProjectEnvironmentSecret"
+	// SecretServiceDeleteProjectEnvironmentSecretProcedure is the fully-qualified name of the
+	// SecretService's DeleteProjectEnvironmentSecret RPC.
+	SecretServiceDeleteProjectEnvironmentSecretProcedure = "/codewire.v1.SecretService/DeleteProjectEnvironmentSecret"
+	// SecretServiceRenameProjectEnvironmentSecretProcedure is the fully-qualified name of the
+	// SecretService's RenameProjectEnvironmentSecret RPC.
+	SecretServiceRenameProjectEnvironmentSecretProcedure = "/codewire.v1.SecretService/RenameProjectEnvironmentSecret"
 	// SecretServicePreviewWorkloadSecretResolutionProcedure is the fully-qualified name of the
 	// SecretService's PreviewWorkloadSecretResolution RPC.
 	SecretServicePreviewWorkloadSecretResolutionProcedure = "/codewire.v1.SecretService/PreviewWorkloadSecretResolution"
@@ -99,6 +123,14 @@ type SecretServiceClient interface {
 	SetProjectSecret(context.Context, *connect.Request[v1.SetProjectSecretRequest]) (*connect.Response[v1.SetProjectSecretResponse], error)
 	DeleteProjectSecret(context.Context, *connect.Request[v1.DeleteProjectSecretRequest]) (*connect.Response[v1.DeleteProjectSecretResponse], error)
 	RenameProjectSecret(context.Context, *connect.Request[v1.RenameProjectSecretRequest]) (*connect.Response[v1.RenameProjectSecretResponse], error)
+	ListSecretProjectEnvironments(context.Context, *connect.Request[v1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[v1.ListSecretProjectEnvironmentsResponse], error)
+	CreateSecretProjectEnvironment(context.Context, *connect.Request[v1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[v1.CreateSecretProjectEnvironmentResponse], error)
+	RenameSecretProjectEnvironment(context.Context, *connect.Request[v1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[v1.RenameSecretProjectEnvironmentResponse], error)
+	DeleteSecretProjectEnvironment(context.Context, *connect.Request[v1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[v1.DeleteSecretProjectEnvironmentResponse], error)
+	ListProjectEnvironmentSecrets(context.Context, *connect.Request[v1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[v1.ListProjectEnvironmentSecretsResponse], error)
+	SetProjectEnvironmentSecret(context.Context, *connect.Request[v1.SetProjectEnvironmentSecretRequest]) (*connect.Response[v1.SetProjectEnvironmentSecretResponse], error)
+	DeleteProjectEnvironmentSecret(context.Context, *connect.Request[v1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[v1.DeleteProjectEnvironmentSecretResponse], error)
+	RenameProjectEnvironmentSecret(context.Context, *connect.Request[v1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[v1.RenameProjectEnvironmentSecretResponse], error)
 	// Resolves only key/source metadata for one canonical environment intent.
 	// The implementation must not read or return secret values.
 	PreviewWorkloadSecretResolution(context.Context, *connect.Request[v1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[v1.PreviewWorkloadSecretResolutionResponse], error)
@@ -209,6 +241,56 @@ func NewSecretServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(secretServiceMethods.ByName("RenameProjectSecret")),
 			connect.WithClientOptions(opts...),
 		),
+		listSecretProjectEnvironments: connect.NewClient[v1.ListSecretProjectEnvironmentsRequest, v1.ListSecretProjectEnvironmentsResponse](
+			httpClient,
+			baseURL+SecretServiceListSecretProjectEnvironmentsProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("ListSecretProjectEnvironments")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		createSecretProjectEnvironment: connect.NewClient[v1.CreateSecretProjectEnvironmentRequest, v1.CreateSecretProjectEnvironmentResponse](
+			httpClient,
+			baseURL+SecretServiceCreateSecretProjectEnvironmentProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("CreateSecretProjectEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		renameSecretProjectEnvironment: connect.NewClient[v1.RenameSecretProjectEnvironmentRequest, v1.RenameSecretProjectEnvironmentResponse](
+			httpClient,
+			baseURL+SecretServiceRenameSecretProjectEnvironmentProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("RenameSecretProjectEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteSecretProjectEnvironment: connect.NewClient[v1.DeleteSecretProjectEnvironmentRequest, v1.DeleteSecretProjectEnvironmentResponse](
+			httpClient,
+			baseURL+SecretServiceDeleteSecretProjectEnvironmentProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("DeleteSecretProjectEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		listProjectEnvironmentSecrets: connect.NewClient[v1.ListProjectEnvironmentSecretsRequest, v1.ListProjectEnvironmentSecretsResponse](
+			httpClient,
+			baseURL+SecretServiceListProjectEnvironmentSecretsProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("ListProjectEnvironmentSecrets")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		setProjectEnvironmentSecret: connect.NewClient[v1.SetProjectEnvironmentSecretRequest, v1.SetProjectEnvironmentSecretResponse](
+			httpClient,
+			baseURL+SecretServiceSetProjectEnvironmentSecretProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("SetProjectEnvironmentSecret")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteProjectEnvironmentSecret: connect.NewClient[v1.DeleteProjectEnvironmentSecretRequest, v1.DeleteProjectEnvironmentSecretResponse](
+			httpClient,
+			baseURL+SecretServiceDeleteProjectEnvironmentSecretProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("DeleteProjectEnvironmentSecret")),
+			connect.WithClientOptions(opts...),
+		),
+		renameProjectEnvironmentSecret: connect.NewClient[v1.RenameProjectEnvironmentSecretRequest, v1.RenameProjectEnvironmentSecretResponse](
+			httpClient,
+			baseURL+SecretServiceRenameProjectEnvironmentSecretProcedure,
+			connect.WithSchema(secretServiceMethods.ByName("RenameProjectEnvironmentSecret")),
+			connect.WithClientOptions(opts...),
+		),
 		previewWorkloadSecretResolution: connect.NewClient[v1.PreviewWorkloadSecretResolutionRequest, v1.PreviewWorkloadSecretResolutionResponse](
 			httpClient,
 			baseURL+SecretServicePreviewWorkloadSecretResolutionProcedure,
@@ -236,6 +318,14 @@ type secretServiceClient struct {
 	setProjectSecret                *connect.Client[v1.SetProjectSecretRequest, v1.SetProjectSecretResponse]
 	deleteProjectSecret             *connect.Client[v1.DeleteProjectSecretRequest, v1.DeleteProjectSecretResponse]
 	renameProjectSecret             *connect.Client[v1.RenameProjectSecretRequest, v1.RenameProjectSecretResponse]
+	listSecretProjectEnvironments   *connect.Client[v1.ListSecretProjectEnvironmentsRequest, v1.ListSecretProjectEnvironmentsResponse]
+	createSecretProjectEnvironment  *connect.Client[v1.CreateSecretProjectEnvironmentRequest, v1.CreateSecretProjectEnvironmentResponse]
+	renameSecretProjectEnvironment  *connect.Client[v1.RenameSecretProjectEnvironmentRequest, v1.RenameSecretProjectEnvironmentResponse]
+	deleteSecretProjectEnvironment  *connect.Client[v1.DeleteSecretProjectEnvironmentRequest, v1.DeleteSecretProjectEnvironmentResponse]
+	listProjectEnvironmentSecrets   *connect.Client[v1.ListProjectEnvironmentSecretsRequest, v1.ListProjectEnvironmentSecretsResponse]
+	setProjectEnvironmentSecret     *connect.Client[v1.SetProjectEnvironmentSecretRequest, v1.SetProjectEnvironmentSecretResponse]
+	deleteProjectEnvironmentSecret  *connect.Client[v1.DeleteProjectEnvironmentSecretRequest, v1.DeleteProjectEnvironmentSecretResponse]
+	renameProjectEnvironmentSecret  *connect.Client[v1.RenameProjectEnvironmentSecretRequest, v1.RenameProjectEnvironmentSecretResponse]
 	previewWorkloadSecretResolution *connect.Client[v1.PreviewWorkloadSecretResolutionRequest, v1.PreviewWorkloadSecretResolutionResponse]
 }
 
@@ -314,6 +404,46 @@ func (c *secretServiceClient) RenameProjectSecret(ctx context.Context, req *conn
 	return c.renameProjectSecret.CallUnary(ctx, req)
 }
 
+// ListSecretProjectEnvironments calls codewire.v1.SecretService.ListSecretProjectEnvironments.
+func (c *secretServiceClient) ListSecretProjectEnvironments(ctx context.Context, req *connect.Request[v1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[v1.ListSecretProjectEnvironmentsResponse], error) {
+	return c.listSecretProjectEnvironments.CallUnary(ctx, req)
+}
+
+// CreateSecretProjectEnvironment calls codewire.v1.SecretService.CreateSecretProjectEnvironment.
+func (c *secretServiceClient) CreateSecretProjectEnvironment(ctx context.Context, req *connect.Request[v1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[v1.CreateSecretProjectEnvironmentResponse], error) {
+	return c.createSecretProjectEnvironment.CallUnary(ctx, req)
+}
+
+// RenameSecretProjectEnvironment calls codewire.v1.SecretService.RenameSecretProjectEnvironment.
+func (c *secretServiceClient) RenameSecretProjectEnvironment(ctx context.Context, req *connect.Request[v1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[v1.RenameSecretProjectEnvironmentResponse], error) {
+	return c.renameSecretProjectEnvironment.CallUnary(ctx, req)
+}
+
+// DeleteSecretProjectEnvironment calls codewire.v1.SecretService.DeleteSecretProjectEnvironment.
+func (c *secretServiceClient) DeleteSecretProjectEnvironment(ctx context.Context, req *connect.Request[v1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[v1.DeleteSecretProjectEnvironmentResponse], error) {
+	return c.deleteSecretProjectEnvironment.CallUnary(ctx, req)
+}
+
+// ListProjectEnvironmentSecrets calls codewire.v1.SecretService.ListProjectEnvironmentSecrets.
+func (c *secretServiceClient) ListProjectEnvironmentSecrets(ctx context.Context, req *connect.Request[v1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[v1.ListProjectEnvironmentSecretsResponse], error) {
+	return c.listProjectEnvironmentSecrets.CallUnary(ctx, req)
+}
+
+// SetProjectEnvironmentSecret calls codewire.v1.SecretService.SetProjectEnvironmentSecret.
+func (c *secretServiceClient) SetProjectEnvironmentSecret(ctx context.Context, req *connect.Request[v1.SetProjectEnvironmentSecretRequest]) (*connect.Response[v1.SetProjectEnvironmentSecretResponse], error) {
+	return c.setProjectEnvironmentSecret.CallUnary(ctx, req)
+}
+
+// DeleteProjectEnvironmentSecret calls codewire.v1.SecretService.DeleteProjectEnvironmentSecret.
+func (c *secretServiceClient) DeleteProjectEnvironmentSecret(ctx context.Context, req *connect.Request[v1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[v1.DeleteProjectEnvironmentSecretResponse], error) {
+	return c.deleteProjectEnvironmentSecret.CallUnary(ctx, req)
+}
+
+// RenameProjectEnvironmentSecret calls codewire.v1.SecretService.RenameProjectEnvironmentSecret.
+func (c *secretServiceClient) RenameProjectEnvironmentSecret(ctx context.Context, req *connect.Request[v1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[v1.RenameProjectEnvironmentSecretResponse], error) {
+	return c.renameProjectEnvironmentSecret.CallUnary(ctx, req)
+}
+
 // PreviewWorkloadSecretResolution calls codewire.v1.SecretService.PreviewWorkloadSecretResolution.
 func (c *secretServiceClient) PreviewWorkloadSecretResolution(ctx context.Context, req *connect.Request[v1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[v1.PreviewWorkloadSecretResolutionResponse], error) {
 	return c.previewWorkloadSecretResolution.CallUnary(ctx, req)
@@ -336,6 +466,14 @@ type SecretServiceHandler interface {
 	SetProjectSecret(context.Context, *connect.Request[v1.SetProjectSecretRequest]) (*connect.Response[v1.SetProjectSecretResponse], error)
 	DeleteProjectSecret(context.Context, *connect.Request[v1.DeleteProjectSecretRequest]) (*connect.Response[v1.DeleteProjectSecretResponse], error)
 	RenameProjectSecret(context.Context, *connect.Request[v1.RenameProjectSecretRequest]) (*connect.Response[v1.RenameProjectSecretResponse], error)
+	ListSecretProjectEnvironments(context.Context, *connect.Request[v1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[v1.ListSecretProjectEnvironmentsResponse], error)
+	CreateSecretProjectEnvironment(context.Context, *connect.Request[v1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[v1.CreateSecretProjectEnvironmentResponse], error)
+	RenameSecretProjectEnvironment(context.Context, *connect.Request[v1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[v1.RenameSecretProjectEnvironmentResponse], error)
+	DeleteSecretProjectEnvironment(context.Context, *connect.Request[v1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[v1.DeleteSecretProjectEnvironmentResponse], error)
+	ListProjectEnvironmentSecrets(context.Context, *connect.Request[v1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[v1.ListProjectEnvironmentSecretsResponse], error)
+	SetProjectEnvironmentSecret(context.Context, *connect.Request[v1.SetProjectEnvironmentSecretRequest]) (*connect.Response[v1.SetProjectEnvironmentSecretResponse], error)
+	DeleteProjectEnvironmentSecret(context.Context, *connect.Request[v1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[v1.DeleteProjectEnvironmentSecretResponse], error)
+	RenameProjectEnvironmentSecret(context.Context, *connect.Request[v1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[v1.RenameProjectEnvironmentSecretResponse], error)
 	// Resolves only key/source metadata for one canonical environment intent.
 	// The implementation must not read or return secret values.
 	PreviewWorkloadSecretResolution(context.Context, *connect.Request[v1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[v1.PreviewWorkloadSecretResolutionResponse], error)
@@ -442,6 +580,56 @@ func NewSecretServiceHandler(svc SecretServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(secretServiceMethods.ByName("RenameProjectSecret")),
 		connect.WithHandlerOptions(opts...),
 	)
+	secretServiceListSecretProjectEnvironmentsHandler := connect.NewUnaryHandler(
+		SecretServiceListSecretProjectEnvironmentsProcedure,
+		svc.ListSecretProjectEnvironments,
+		connect.WithSchema(secretServiceMethods.ByName("ListSecretProjectEnvironments")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceCreateSecretProjectEnvironmentHandler := connect.NewUnaryHandler(
+		SecretServiceCreateSecretProjectEnvironmentProcedure,
+		svc.CreateSecretProjectEnvironment,
+		connect.WithSchema(secretServiceMethods.ByName("CreateSecretProjectEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceRenameSecretProjectEnvironmentHandler := connect.NewUnaryHandler(
+		SecretServiceRenameSecretProjectEnvironmentProcedure,
+		svc.RenameSecretProjectEnvironment,
+		connect.WithSchema(secretServiceMethods.ByName("RenameSecretProjectEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceDeleteSecretProjectEnvironmentHandler := connect.NewUnaryHandler(
+		SecretServiceDeleteSecretProjectEnvironmentProcedure,
+		svc.DeleteSecretProjectEnvironment,
+		connect.WithSchema(secretServiceMethods.ByName("DeleteSecretProjectEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceListProjectEnvironmentSecretsHandler := connect.NewUnaryHandler(
+		SecretServiceListProjectEnvironmentSecretsProcedure,
+		svc.ListProjectEnvironmentSecrets,
+		connect.WithSchema(secretServiceMethods.ByName("ListProjectEnvironmentSecrets")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceSetProjectEnvironmentSecretHandler := connect.NewUnaryHandler(
+		SecretServiceSetProjectEnvironmentSecretProcedure,
+		svc.SetProjectEnvironmentSecret,
+		connect.WithSchema(secretServiceMethods.ByName("SetProjectEnvironmentSecret")),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceDeleteProjectEnvironmentSecretHandler := connect.NewUnaryHandler(
+		SecretServiceDeleteProjectEnvironmentSecretProcedure,
+		svc.DeleteProjectEnvironmentSecret,
+		connect.WithSchema(secretServiceMethods.ByName("DeleteProjectEnvironmentSecret")),
+		connect.WithHandlerOptions(opts...),
+	)
+	secretServiceRenameProjectEnvironmentSecretHandler := connect.NewUnaryHandler(
+		SecretServiceRenameProjectEnvironmentSecretProcedure,
+		svc.RenameProjectEnvironmentSecret,
+		connect.WithSchema(secretServiceMethods.ByName("RenameProjectEnvironmentSecret")),
+		connect.WithHandlerOptions(opts...),
+	)
 	secretServicePreviewWorkloadSecretResolutionHandler := connect.NewUnaryHandler(
 		SecretServicePreviewWorkloadSecretResolutionProcedure,
 		svc.PreviewWorkloadSecretResolution,
@@ -481,6 +669,22 @@ func NewSecretServiceHandler(svc SecretServiceHandler, opts ...connect.HandlerOp
 			secretServiceDeleteProjectSecretHandler.ServeHTTP(w, r)
 		case SecretServiceRenameProjectSecretProcedure:
 			secretServiceRenameProjectSecretHandler.ServeHTTP(w, r)
+		case SecretServiceListSecretProjectEnvironmentsProcedure:
+			secretServiceListSecretProjectEnvironmentsHandler.ServeHTTP(w, r)
+		case SecretServiceCreateSecretProjectEnvironmentProcedure:
+			secretServiceCreateSecretProjectEnvironmentHandler.ServeHTTP(w, r)
+		case SecretServiceRenameSecretProjectEnvironmentProcedure:
+			secretServiceRenameSecretProjectEnvironmentHandler.ServeHTTP(w, r)
+		case SecretServiceDeleteSecretProjectEnvironmentProcedure:
+			secretServiceDeleteSecretProjectEnvironmentHandler.ServeHTTP(w, r)
+		case SecretServiceListProjectEnvironmentSecretsProcedure:
+			secretServiceListProjectEnvironmentSecretsHandler.ServeHTTP(w, r)
+		case SecretServiceSetProjectEnvironmentSecretProcedure:
+			secretServiceSetProjectEnvironmentSecretHandler.ServeHTTP(w, r)
+		case SecretServiceDeleteProjectEnvironmentSecretProcedure:
+			secretServiceDeleteProjectEnvironmentSecretHandler.ServeHTTP(w, r)
+		case SecretServiceRenameProjectEnvironmentSecretProcedure:
+			secretServiceRenameProjectEnvironmentSecretHandler.ServeHTTP(w, r)
 		case SecretServicePreviewWorkloadSecretResolutionProcedure:
 			secretServicePreviewWorkloadSecretResolutionHandler.ServeHTTP(w, r)
 		default:
@@ -550,6 +754,38 @@ func (UnimplementedSecretServiceHandler) DeleteProjectSecret(context.Context, *c
 
 func (UnimplementedSecretServiceHandler) RenameProjectSecret(context.Context, *connect.Request[v1.RenameProjectSecretRequest]) (*connect.Response[v1.RenameProjectSecretResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.RenameProjectSecret is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) ListSecretProjectEnvironments(context.Context, *connect.Request[v1.ListSecretProjectEnvironmentsRequest]) (*connect.Response[v1.ListSecretProjectEnvironmentsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.ListSecretProjectEnvironments is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) CreateSecretProjectEnvironment(context.Context, *connect.Request[v1.CreateSecretProjectEnvironmentRequest]) (*connect.Response[v1.CreateSecretProjectEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.CreateSecretProjectEnvironment is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) RenameSecretProjectEnvironment(context.Context, *connect.Request[v1.RenameSecretProjectEnvironmentRequest]) (*connect.Response[v1.RenameSecretProjectEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.RenameSecretProjectEnvironment is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) DeleteSecretProjectEnvironment(context.Context, *connect.Request[v1.DeleteSecretProjectEnvironmentRequest]) (*connect.Response[v1.DeleteSecretProjectEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.DeleteSecretProjectEnvironment is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) ListProjectEnvironmentSecrets(context.Context, *connect.Request[v1.ListProjectEnvironmentSecretsRequest]) (*connect.Response[v1.ListProjectEnvironmentSecretsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.ListProjectEnvironmentSecrets is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) SetProjectEnvironmentSecret(context.Context, *connect.Request[v1.SetProjectEnvironmentSecretRequest]) (*connect.Response[v1.SetProjectEnvironmentSecretResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.SetProjectEnvironmentSecret is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) DeleteProjectEnvironmentSecret(context.Context, *connect.Request[v1.DeleteProjectEnvironmentSecretRequest]) (*connect.Response[v1.DeleteProjectEnvironmentSecretResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.DeleteProjectEnvironmentSecret is not implemented"))
+}
+
+func (UnimplementedSecretServiceHandler) RenameProjectEnvironmentSecret(context.Context, *connect.Request[v1.RenameProjectEnvironmentSecretRequest]) (*connect.Response[v1.RenameProjectEnvironmentSecretResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SecretService.RenameProjectEnvironmentSecret is not implemented"))
 }
 
 func (UnimplementedSecretServiceHandler) PreviewWorkloadSecretResolution(context.Context, *connect.Request[v1.PreviewWorkloadSecretResolutionRequest]) (*connect.Response[v1.PreviewWorkloadSecretResolutionResponse], error) {

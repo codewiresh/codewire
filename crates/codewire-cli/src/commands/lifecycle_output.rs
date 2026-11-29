@@ -694,6 +694,7 @@ mod tests {
         let id = "a6249c2e-2fa4-473b-b41a-8d0f08f39e51";
         let mut secrets = SecretBindings {
             project: format!("platform:id:{id}"),
+            environment: String::new(),
             organization: false,
             user: None,
         };

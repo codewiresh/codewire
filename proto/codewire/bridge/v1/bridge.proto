@@ -404,6 +404,7 @@ enum EnvironmentProjectionSource {
   ENVIRONMENT_PROJECTION_SOURCE_ORGANIZATION = 1;
   ENVIRONMENT_PROJECTION_SOURCE_PROJECT = 2;
   ENVIRONMENT_PROJECTION_SOURCE_USER = 3;
+  ENVIRONMENT_PROJECTION_SOURCE_PROJECT_ENVIRONMENT = 4;
 }
 
 // Complete, bounded names for one exact already-selected source. The owning

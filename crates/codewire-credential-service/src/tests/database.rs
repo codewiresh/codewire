@@ -29,6 +29,7 @@ fn selection_under(
         organization: scope.organization.clone(),
         organization_selected: false,
         project_id: None,
+        project_environment_id: None,
         user_selected: false,
         profile: Some((profile.id.to_string(), profile.revision)),
         ordinary_keys: Default::default(),

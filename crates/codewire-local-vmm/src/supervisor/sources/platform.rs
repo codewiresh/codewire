@@ -24,6 +24,15 @@ pub(in crate::supervisor) fn requires_platform_authority(
                 .map_err(|_| SupervisorError::InvalidRequest)?,
         )?)
     };
+    if !project.secrets.environment.is_empty() {
+        let env_placement = exact_reference(
+            StorageReference::project_environment(&project.secrets.environment)
+                .map_err(|_| SupervisorError::InvalidRequest)?,
+        )?;
+        if project_placement != Some(env_placement) {
+            return Err(SupervisorError::InvalidRequest);
+        }
+    }
     Ok(
         profile_placement(project)? == Some(StoragePlacement::Platform)
             || project_placement == Some(StoragePlacement::Platform)
@@ -194,6 +203,26 @@ pub(in crate::supervisor) fn broker_binding(
             None
         }
     };
+    let project_environment_id = if project.secrets.environment.is_empty() {
+        None
+    } else {
+        let reference = StorageReference::project_environment(&project.secrets.environment)
+            .map_err(|_| SupervisorError::InvalidState)?;
+        if exact_reference(reference)? == StoragePlacement::Platform {
+            if project_id.is_none() {
+                return Err(SupervisorError::InvalidState);
+            }
+            Some(
+                reference
+                    .selector
+                    .strip_prefix("id:")
+                    .ok_or(SupervisorError::InvalidState)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    };
     let profile = if profile_placement(&project)? == Some(StoragePlacement::Platform) {
         environment
             .access_binding
@@ -210,6 +239,7 @@ pub(in crate::supervisor) fn broker_binding(
             organization: authority.organization_id.clone(),
             organization_selected: project.secrets.organization,
             project_id,
+            project_environment_id,
             user_selected: project.secrets.user == Some(StoragePlacement::Platform),
             profile,
             ordinary_keys: project.environment.keys().cloned().collect(),
@@ -272,6 +302,7 @@ pub(in crate::supervisor) fn repository_binding(
             organization: authority.organization_id.clone(),
             organization_selected: false,
             project_id: None,
+            project_environment_id: None,
             user_selected: false,
             profile: Some((profile_id.to_string(), revision)),
             ordinary_keys: project.environment.keys().cloned().collect(),

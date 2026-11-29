@@ -23,8 +23,8 @@ pub(crate) use record::BoundSecretLease;
 pub use record::BoundSecretLeaseRefusal;
 
 use super::{
-    InternalWorkloadSecret, SecretScope, load_secret_by_id, require_project, snapshot,
-    validate_secret_key, validate_secret_value,
+    InternalWorkloadSecret, SecretScope, load_secret_by_id, require_project,
+    require_project_environment, snapshot, validate_secret_key, validate_secret_value,
 };
 use crate::material::MaterialStore;
 use crate::{
@@ -36,6 +36,7 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalLaunchSecretSelection {
     pub project_id: Option<Uuid>,
+    pub project_environment_id: Option<Uuid>,
     pub user: bool,
     /// Keys won by a higher-precedence selected source or ordinary environment
     /// configuration. Suppression happens before any protected-store access.
@@ -49,6 +50,9 @@ pub struct LocalLaunchSecretSelection {
 impl LocalLaunchSecretSelection {
     pub(crate) fn validate(&self) -> Result<(), LocalCredentialError> {
         if self.project_id.is_some_and(|id| id.is_nil())
+            || self
+                .project_environment_id
+                .is_some_and(|id| id.is_nil() || self.project_id.is_none())
             || self.overridden_keys.len() > MAX_WORKLOAD_SECRETS
             || self.reserved_keys.len() > MAX_WORKLOAD_SECRETS
         {
@@ -102,7 +106,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
     ) -> Result<Vec<u8>, LocalCredentialError> {
         selection.validate()?;
         validate_launch(context, recipient)?;
-        if inventories.len() > 3 {
+        if inventories.len() > 4 {
             return Err(LocalCredentialError::InvalidWorkloadSecret);
         }
         let connection = self.material_connection()?;
@@ -261,6 +265,10 @@ enum WinnerSet {
     /// The owner's personal secrets: kind `local`.
     User,
     Project(Uuid),
+    ProjectEnvironment {
+        project_id: Uuid,
+        environment_id: Uuid,
+    },
 }
 
 struct Winner {
@@ -272,7 +280,7 @@ fn capture_local_sources(
     connection: &Connection,
     selection: &LocalLaunchSecretSelection,
 ) -> Result<LocalSourceCapture, LocalCredentialError> {
-    let mut scopes = Vec::with_capacity(2);
+    let mut scopes = Vec::with_capacity(3);
     if let Some(id) = &selection.project_id {
         require_project(connection, id)?;
         scopes.push((
@@ -281,6 +289,21 @@ fn capture_local_sources(
             WorkloadSecretSource::Project,
             format!("local:project:{id}"),
         ));
+        if let Some(environment_id) = &selection.project_environment_id {
+            require_project_environment(connection, id, environment_id)?;
+            scopes.push((
+                SecretScope::ProjectEnvironment {
+                    project_id: id,
+                    environment_id,
+                },
+                WinnerSet::ProjectEnvironment {
+                    project_id: *id,
+                    environment_id: *environment_id,
+                },
+                WorkloadSecretSource::ProjectEnvironment,
+                format!("local:project-environment:{environment_id}"),
+            ));
+        }
     }
     if selection.user {
         scopes.push((

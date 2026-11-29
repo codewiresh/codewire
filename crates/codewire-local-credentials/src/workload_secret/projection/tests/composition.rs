@@ -14,6 +14,9 @@ fn platform_inventory(source: WorkloadSecretSource, keys: &[&str]) -> Projection
             WorkloadSecretSource::Project => {
                 "/projects/synthetic-organization/11111111-1111-4111-8111-111111111111"
             }
+            WorkloadSecretSource::ProjectEnvironment => {
+                "/projects/synthetic-organization/11111111-1111-4111-8111-111111111111/environments/22222222-2222-4222-8222-222222222222"
+            }
             WorkloadSecretSource::User => "/users/synthetic-owner",
             WorkloadSecretSource::ExplicitEnvironment => panic!("not a protected source"),
         }

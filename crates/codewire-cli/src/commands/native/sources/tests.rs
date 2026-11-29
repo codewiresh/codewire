@@ -48,6 +48,7 @@ fn spec() -> ProjectSpec {
         }),
         secrets: SecretBindings {
             project: format!("local:id:{PROJECT_ID}"),
+            environment: String::new(),
             user: Some(StoragePlacement::Local),
             organization: false,
         },
@@ -541,6 +542,7 @@ fn source_inspection_prints_plain_values() {
     let selected = SourceView {
         secrets: SecretBindings {
             project: "platform:id:app".to_owned(),
+            environment: String::new(),
             organization: true,
             user: Some(codewire_project::StoragePlacement::Local),
         },
@@ -731,6 +733,7 @@ async fn resolve_platform_metadata(slots: &[&str]) {
     let mut selected = ProjectSpec {
         secrets: SecretBindings {
             project: "platform:development".into(),
+            environment: String::new(),
             user: Some(StoragePlacement::Platform),
             organization: true,
         },

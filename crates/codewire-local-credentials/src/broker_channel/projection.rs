@@ -37,6 +37,10 @@ impl LocalEnvironmentProjectionBinding {
     pub(crate) fn into_proto(self) -> v1::LocalEnvironmentProjectionBinding {
         v1::LocalEnvironmentProjectionBinding {
             project_id: self.selection.project_id.map(|id| id.to_string()),
+            project_environment_id: self
+                .selection
+                .project_environment_id
+                .map(|id| id.to_string()),
             user: self.selection.user,
             overridden_keys: self.selection.overridden_keys.into_iter().collect(),
             reserved_keys: self.selection.reserved_keys.into_iter().collect(),
@@ -57,11 +61,21 @@ impl LocalEnvironmentProjectionBinding {
                     .ok_or_else(projection_denied)
             })
             .transpose()?;
+        let project_environment_id = value
+            .project_environment_id
+            .map(|id| {
+                Uuid::parse_str(&id)
+                    .ok()
+                    .filter(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+                    .ok_or_else(projection_denied)
+            })
+            .transpose()?;
         // Reject duplicate keys instead of silently normalizing a wire request.
         let overridden_count = value.overridden_keys.len();
         let reserved_count = value.reserved_keys.len();
         let selection = LocalLaunchSecretSelection {
             project_id,
+            project_environment_id,
             user: value.user,
             overridden_keys: value.overridden_keys.into_iter().collect(),
             reserved_keys: value.reserved_keys.into_iter().collect(),

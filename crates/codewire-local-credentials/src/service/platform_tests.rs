@@ -45,6 +45,7 @@ fn binding(directory: PathBuf) -> crate::PlatformCredentialBinding {
             organization: "synthetic-org".into(),
             organization_selected: true,
             project_id: Some(Uuid::new_v4().to_string()),
+            project_environment_id: None,
             user_selected: true,
             profile: Some((Uuid::new_v4().to_string(), 3)),
             ordinary_keys: BTreeSet::from(["APP_MODE".into()]),
@@ -161,6 +162,7 @@ async fn platform_generation_reuses_only_the_exact_owner_binding() {
     mixed.projection = Some(crate::LocalEnvironmentProjectionBinding {
         selection: crate::LocalLaunchSecretSelection {
             project_id: None,
+            project_environment_id: None,
             user: true,
             overridden_keys: BTreeSet::new(),
             reserved_keys: BTreeSet::new(),

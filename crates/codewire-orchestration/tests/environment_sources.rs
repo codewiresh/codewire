@@ -130,7 +130,7 @@ async fn pending_create_publishes_canonical_sources_profile_and_creator_acl_atom
             .bind(ENV).execute(&h.db).await?;
         let body = CreateEnvironmentBody {
             project_spec: ProjectSpec {
-                secrets: SecretBindings { project: "platform:development".into(), organization: true, user: Some(StoragePlacement::Platform) },
+                secrets: SecretBindings { project: "platform:development".into(), environment: String::new(), organization: true, user: Some(StoragePlacement::Platform) },
                 credentials: Some(CredentialBinding { profile: "platform:user/create-sources".into() }),
                 ..Default::default()
             },
@@ -267,7 +267,7 @@ async fn source_replacement_cas_is_exact_stopped_noop_and_running_restart_are_di
         let project_id = project(&h).await?;
         let profiles = PlatformAccessProfileStore::new(h.db.clone(), builtin_provider_catalog());
         let mut request = update(EnvironmentSourceSelection {
-            secrets: SecretBindings { project: "development".into(), organization: true, user: None },
+            secrets: SecretBindings { project: "development".into(), environment: String::new(), organization: true, user: None },
             ..Default::default()
         });
         let mut tx = profiles.begin_transaction().await?;

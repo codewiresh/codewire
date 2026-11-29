@@ -20,6 +20,7 @@ pub(crate) async fn start_environment_core(
     .await?;
     let env = fetch_env_summary(&state.pool, org_id, env_id).await?;
     require_bring_up_access(state, user, org_id, &env).await?;
+    require_selected_secret_project_environment(&state.pool, org_id, &env.id).await?;
 
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
@@ -128,4 +129,75 @@ pub(crate) async fn start_environment_core(
         }
     })
     .await
+}
+
+/// Refuse starting a Sandbox whose selected project environment was deleted (#6314).
+pub(crate) async fn require_selected_secret_project_environment(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    env_id: &str,
+) -> AppResult<()> {
+    let selected: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT project_spec->'secrets'->>'project', project_spec->'secrets'->>'environment' \
+         FROM environments WHERE id = $1 AND org_id = $2",
+    )
+    .bind(env_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, env_id, "start environment secret project environment check failed");
+        coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to inspect environment secrets selection",
+        )
+    })?;
+    let Some((project_ref, Some(env_ref))) = selected else {
+        return Ok(());
+    };
+    let Some(secret_env_id) = env_ref.strip_prefix("platform:id:") else {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "secrets_environment_missing",
+            "the secrets environment selected by this Sandbox no longer exists; update its secrets selection before starting",
+        ));
+    };
+    let Some(secret_project_id) = project_ref
+        .as_deref()
+        .and_then(|value| value.strip_prefix("platform:id:"))
+    else {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "secrets_environment_missing",
+            "the secrets environment selected by this Sandbox no longer exists; update its secrets selection before starting",
+        ));
+    };
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM secret_project_environments \
+            WHERE id = $1 AND org_id = $2 AND secret_project_id = $3 \
+         )",
+    )
+    .bind(secret_env_id)
+    .bind(org_id)
+    .bind(secret_project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, env_id, "start environment secret project environment lookup failed");
+        coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to verify selected secrets environment",
+        )
+    })?;
+    if !exists {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "secrets_environment_missing",
+            "the secrets environment selected by this Sandbox no longer exists; update its secrets selection before starting",
+        ));
+    }
+    Ok(())
 }

@@ -175,8 +175,15 @@ pub(super) fn validate_project_spec(spec: &ProjectSpec) -> Result<(), ProjectErr
     }
 
     ensure_short_value("secrets.project", &spec.secrets.project)?;
+    ensure_short_value("secrets.environment", &spec.secrets.environment)?;
     if !spec.secrets.project.is_empty() {
         spec.secrets.project_reference()?;
+    }
+    if !spec.secrets.environment.is_empty() {
+        if spec.secrets.project.is_empty() {
+            return invalid("secrets.environment", "requires secrets.project");
+        }
+        spec.secrets.environment_reference()?;
     }
     if let Some(credentials) = &spec.credentials {
         credentials.reference()?;
@@ -472,6 +479,7 @@ fn normalize_secrets(secrets: Option<RawSecretsBlock>) -> Result<SecretBindings,
     };
     Ok(SecretBindings {
         project: short_value("secrets.project", &secrets.project)?,
+        environment: short_value("secrets.environment", &secrets.environment)?,
         organization: secrets.organization,
         user: secrets.user,
     })

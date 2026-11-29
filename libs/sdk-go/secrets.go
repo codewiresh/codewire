@@ -120,11 +120,12 @@ func (s *SecretService) Preview(ctx context.Context, input WorkloadSecretPreview
 		return nil, err
 	}
 	response, err := s.client.secrets.PreviewWorkloadSecretResolution(ctx, connect.NewRequest(&codewirev1.PreviewWorkloadSecretResolutionRequest{
-		OrgId:                   orgID,
-		Organization:            input.Organization,
-		SecretProjectId:         input.SecretProjectID,
-		User:                    input.User,
-		ExplicitEnvironmentKeys: append([]string(nil), input.ExplicitEnvironmentKeys...),
+		OrgId:                      orgID,
+		Organization:               input.Organization,
+		SecretProjectId:            input.SecretProjectID,
+		SecretProjectEnvironmentId: input.SecretProjectEnvironmentID,
+		User:                       input.User,
+		ExplicitEnvironmentKeys:    append([]string(nil), input.ExplicitEnvironmentKeys...),
 	}))
 	if err != nil {
 		return nil, connectSDKError(err)
@@ -158,6 +159,8 @@ func workloadSecretSource(source codewirev1.WorkloadSecretSource) (WorkloadSecre
 		return WorkloadSecretSourceOrganization, nil
 	case codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_PROJECT:
 		return WorkloadSecretSourceProject, nil
+	case codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_PROJECT_ENVIRONMENT:
+		return WorkloadSecretSourceProjectEnvironment, nil
 	case codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_USER:
 		return WorkloadSecretSourceUser, nil
 	case codewirev1.WorkloadSecretSource_WORKLOAD_SECRET_SOURCE_EXPLICIT_ENVIRONMENT:

@@ -21,6 +21,9 @@ const HEX_ID_LENGTH: usize = 32;
 pub enum SecretKind {
     /// A project: its UUID, lowercase and hyphenated, not nil.
     Project,
+    /// An environment under a project (#6314): its UUID, lowercase and
+    /// hyphenated, not nil.
+    ProjectEnvironment,
     /// An organization's own secrets: its ID as stored, 32 lowercase hex.
     Organization,
     /// A user's personal secrets on the platform: their ID as stored, 32
@@ -35,6 +38,7 @@ impl SecretKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Project => "project",
+            Self::ProjectEnvironment => "project-environment",
             Self::Organization => "organization",
             Self::User => "user",
             Self::Local => "local",
@@ -44,6 +48,7 @@ impl SecretKind {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "project" => Some(Self::Project),
+            "project-environment" => Some(Self::ProjectEnvironment),
             "organization" => Some(Self::Organization),
             "user" => Some(Self::User),
             "local" => Some(Self::Local),
@@ -54,7 +59,7 @@ impl SecretKind {
     /// Whether `collection` is this kind's one spelling of a set's ID.
     fn spells(self, collection: &str) -> bool {
         match self {
-            Self::Project => is_canonical_uuid(collection),
+            Self::Project | Self::ProjectEnvironment => is_canonical_uuid(collection),
             Self::Organization | Self::User | Self::Local => is_hex_id(collection),
         }
     }
@@ -118,6 +123,9 @@ impl SecretSlot {
         let (kind, collection) = match segments.as_slice() {
             ["org-secrets", organization] => (SecretKind::Organization, *organization),
             ["projects", _, project] => (SecretKind::Project, *project),
+            ["projects", _, project, "environments", environment] if is_canonical_uuid(project) => {
+                (SecretKind::ProjectEnvironment, *environment)
+            }
             ["users", user] => (SecretKind::User, *user),
             _ => return Err(InvalidSecretSlot),
         };
@@ -125,12 +133,15 @@ impl SecretSlot {
     }
 
     /// The slot of `key` in a local VM's set, as its boot records it
-    /// ([`local_user_path`], [`local_project_path`]): the owner's personal
-    /// secrets under the local authority's ID, or a local project's by its
-    /// UUID. Refused for any other path.
+    /// ([`local_user_path`], [`local_project_path`],
+    /// [`local_project_environment_path`]): the owner's personal secrets under
+    /// the local authority's ID, a local project's by its UUID, or a local
+    /// project environment's by its UUID. Refused for any other path.
     pub fn for_local_path(path: &str, key: &str) -> Result<Self, InvalidSecretSlot> {
         let (kind, collection) = if let Some(authority) = path.strip_prefix(LOCAL_USER_PATH) {
             (SecretKind::Local, authority)
+        } else if let Some(environment) = path.strip_prefix(LOCAL_PROJECT_ENVIRONMENT_PATH) {
+            (SecretKind::ProjectEnvironment, environment)
         } else if let Some(project) = path.strip_prefix(LOCAL_PROJECT_PATH) {
             (SecretKind::Project, project)
         } else {
@@ -177,6 +188,9 @@ impl fmt::Display for SecretSlot {
 const LOCAL_USER_PATH: &str = "local:user:";
 /// A local project's set as a boot records it: this, then its UUID.
 const LOCAL_PROJECT_PATH: &str = "local:project:";
+/// A local project environment's set as a boot records it (#6314): this, then
+/// its UUID.
+const LOCAL_PROJECT_ENVIRONMENT_PATH: &str = "local:project-environment:";
 
 /// The recorded path of a local VM owner's personal secrets, under the local
 /// authority's ID (#4003). A reset authority has another ID, so a record
@@ -188,6 +202,11 @@ pub fn local_user_path(authority_id: &str) -> String {
 /// The recorded path of a local project's secrets, by its UUID.
 pub fn local_project_path(project: &str) -> String {
     format!("{LOCAL_PROJECT_PATH}{project}")
+}
+
+/// The recorded path of a local project environment's secrets, by its UUID (#6314).
+pub fn local_project_environment_path(environment: &str) -> String {
+    format!("{LOCAL_PROJECT_ENVIRONMENT_PATH}{environment}")
 }
 
 /// The workload-secret key grammar both stores keep
@@ -225,9 +244,11 @@ mod tests {
     use crate::CapabilitySlot;
 
     const PROJECT: &str = "0f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f5a6b";
+    const PROJECT_ENV: &str = "1f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f5a6c";
     const HEX: &str = "0f8a4c1e3b2d4e5f8a9b1c2d3e4f5a6b";
-    const KINDS: [SecretKind; 4] = [
+    const KINDS: [SecretKind; 5] = [
         SecretKind::Project,
+        SecretKind::ProjectEnvironment,
         SecretKind::Organization,
         SecretKind::User,
         SecretKind::Local,
@@ -236,6 +257,7 @@ mod tests {
     fn collection(kind: SecretKind) -> &'static str {
         match kind {
             SecretKind::Project => PROJECT,
+            SecretKind::ProjectEnvironment => PROJECT_ENV,
             _ => HEX,
         }
     }
@@ -267,7 +289,18 @@ mod tests {
             project,
             SecretSlot::new(SecretKind::Project, PROJECT, "KEY").unwrap()
         );
-        for path in [local_user_path(HEX), local_project_path(PROJECT)] {
+        let project_env =
+            SecretSlot::for_local_path(&local_project_environment_path(PROJECT_ENV), "KEY")
+                .unwrap();
+        assert_eq!(
+            project_env,
+            SecretSlot::new(SecretKind::ProjectEnvironment, PROJECT_ENV, "KEY").unwrap()
+        );
+        for path in [
+            local_user_path(HEX),
+            local_project_path(PROJECT),
+            local_project_environment_path(PROJECT_ENV),
+        ] {
             assert!(
                 SecretSlot::for_platform_path(&path, "KEY").is_err(),
                 "{path}"
@@ -280,6 +313,13 @@ mod tests {
             SecretSlot::for_record_path(&platform, "KEY").unwrap(),
             project
         );
+        let platform_env = format!("/projects/{HEX}/{PROJECT}/environments/{PROJECT_ENV}");
+        assert!(SecretSlot::for_local_path(&platform_env, "KEY").is_err());
+        assert_eq!(
+            SecretSlot::for_record_path(&platform_env, "KEY").unwrap(),
+            project_env
+        );
+        assert_ne!(project.to_string(), project_env.to_string());
         for refused in [
             local_user_path(PROJECT),
             local_project_path(HEX),

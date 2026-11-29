@@ -93,6 +93,7 @@ fn fixture(mixed: bool) -> Fixture {
             organization: "organization".into(),
             organization_selected: mixed,
             project_id: mixed.then(|| Uuid::new_v4().to_string()),
+            project_environment_id: None,
             user_selected: false,
             profile: Some((Uuid::new_v4().to_string(), 1)),
             ordinary_keys: local.selection.overridden_keys.clone(),

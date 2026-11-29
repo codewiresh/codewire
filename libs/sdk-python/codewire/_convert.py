@@ -92,7 +92,7 @@ _PROJECT_DESCRIPTOR_FIELDS = {
     "ProjectAgents": {1: "install", 2: "tools"},
     "ProjectSkillSelection": {1: "source", 2: "reference", 3: "agents"},
     "ProjectResources": {1: "cpu_millicores", 2: "memory_mib", 3: "disk_gib"},
-    "ProjectSecretBindings": {1: "project", 4: "organization", 6: "user"},
+    "ProjectSecretBindings": {1: "project", 4: "organization", 6: "user", 7: "environment"},
     "ProjectCredentialBinding": {1: "profile"},
     "ProjectNetworkBinding": {1: "policy"},
     "ProjectSpec": {
@@ -388,7 +388,9 @@ def environment_source_selection_to_dict(message: Message) -> dict[str, Any]:
         raise RuntimeError("source selection requires its exact profile revision")
     if message.HasField("profile_revision"):
         positive_uint64(message.profile_revision, "profile revision")
-    return proto_to_dict(message)
+    value = proto_to_dict(message)
+    _strip_empty_secret_environment(value)
+    return value
 
 
 def project_spec_to_dict(message: Message) -> dict[str, Any]:
@@ -398,7 +400,14 @@ def project_spec_to_dict(message: Message) -> dict[str, Any]:
     for skill in value["skills"]:
         source = skill["source"]
         skill["source"] = source.removeprefix("project_skill_source_")
+    _strip_empty_secret_environment(value)
     return value
+
+
+def _strip_empty_secret_environment(value: dict[str, Any]) -> None:
+    secrets = value.get("secrets")
+    if isinstance(secrets, dict) and secrets.get("environment") == "":
+        del secrets["environment"]
 
 
 def preset_to_dict(message: Message) -> dict[str, Any]:

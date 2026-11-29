@@ -52,6 +52,7 @@ fn binding(directory: &Path, server: &str) -> PlatformCredentialBinding {
             organization: "pinned-org".into(),
             organization_selected: true,
             project_id: Some("f1911149-cfb5-4bcb-bd9c-a33cdeec8da1".into()),
+            project_environment_id: None,
             user_selected: true,
             profile: None,
             ordinary_keys: BTreeSet::from(["ORDINARY".into()]),

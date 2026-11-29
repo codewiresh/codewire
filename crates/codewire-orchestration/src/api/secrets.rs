@@ -126,17 +126,27 @@ pub(super) fn write_provider_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn preview_workload_secret_resolution_core(
     state: &ApiState,
     user: &AuthUser,
     org_id: &str,
     organization: bool,
     secret_project_id: Option<&str>,
+    secret_project_environment_id: Option<&str>,
     include_user: bool,
     explicit_environment_keys: &[String],
 ) -> AppResult<Vec<ResolvedWorkloadSecretMetadata>> {
     org_role(state, user, org_id).await?;
     validate_preview_explicit_environment_keys(explicit_environment_keys)?;
+
+    let project_id = secret_project_id.filter(|value| !value.is_empty());
+    let env_id = secret_project_environment_id.filter(|value| !value.is_empty());
+    if env_id.is_some() && project_id.is_none() {
+        return Err(AppError::BadRequest(
+            "secret_project_environment_id requires secret_project_id".into(),
+        ));
+    }
 
     let mut source_keys = Vec::<(WorkloadSecretSource, String)>::new();
     if organization {
@@ -148,7 +158,7 @@ pub(crate) async fn preview_workload_secret_resolution_core(
         )
         .await?;
     }
-    if let Some(project_id) = secret_project_id.filter(|value| !value.is_empty()) {
+    if let Some(project_id) = project_id {
         let project = super::secret_projects::get_project(state, project_id, org_id).await?;
         append_preview_source_keys(
             state,
@@ -157,6 +167,22 @@ pub(crate) async fn preview_workload_secret_resolution_core(
             &mut source_keys,
         )
         .await?;
+        if let Some(env_id) = env_id {
+            let env =
+                super::secret_projects::get_project_environment(state, org_id, &project.id, env_id)
+                    .await?;
+            append_preview_source_keys(
+                state,
+                &super::secret_projects::secret_project_environment_path(
+                    org_id,
+                    &project.id,
+                    &env.id,
+                ),
+                WorkloadSecretSource::ProjectEnvironment,
+                &mut source_keys,
+            )
+            .await?;
+        }
     }
     if include_user {
         append_preview_source_keys(

@@ -1777,6 +1777,7 @@ mod tests {
         EnvironmentSourceSelection {
             secrets: codewire_project::SecretBindings {
                 project: "platform:id:11111111-1111-4111-8111-111111111111".into(),
+                environment: String::new(),
                 organization: true,
                 user: Some(codewire_project::StoragePlacement::Platform),
             },

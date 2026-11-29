@@ -216,7 +216,7 @@ class EnvironmentSourcesTestCase(unittest.TestCase):
         result = self.update(expected=expected, expected_operation_generation=MAXIMUM)
         request = self.fixture.calls[-1][1]
         self.assertEqual(request.expected_operation_generation, MAXIMUM)
-        self.assertEqual(_convert.proto_to_dict(request.expected), SELECTION)
+        self.assertEqual(_convert.environment_source_selection_to_dict(request.expected), SELECTION)
         self.assertTrue(request.HasField("replacement"))
         self.assertEqual(_convert.proto_to_dict(request.replacement), {})
         self.assertFalse(request.allow_restart)
