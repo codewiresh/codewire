@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use codewire_access::ManagedCredentialClients;
+use codewire_access::WorkspaceBindingClients;
 use codewire_proto::codewire::internal::v1::__buffa::oneof::egress_assignment::Binding;
 use codewire_proto::codewire::internal::v1::{
     AdmitRequest, AdmitResponse, BoundAssignment, EgressAssignment, EgressPolicyRevision,
@@ -205,8 +205,9 @@ fn binding_intercepts(
     if !interception {
         return Ok(Vec::new());
     }
-    let clients = ManagedCredentialClients::decode(encoded)
-        .map_err(|error| unavailable("read the binding's credential clients", error))?;
+    let clients = WorkspaceBindingClients::decode(encoded)
+        .map_err(|error| unavailable("read the binding's credential clients", error))?
+        .intercepted;
     interception_bindings(true, clients)
         .and_then(|intercepts| with_bound_hosts(intercepts, bound_hosts))
         .map_err(|error| unavailable("select the binding's interception hosts", error))

@@ -72,12 +72,20 @@ pub(crate) fn binding_managed_clients(
     scope: &Scope,
     workspace: &Pod,
 ) -> Result<ManagedCredentialClients, Error> {
-    let recorded = ManagedCredentialClients::decode(&scope.managed_credential_clients)
-        .map_err(|_| Error::Denied)?;
     match scope.credential_scope.as_str() {
-        BINDING_SCOPE_POD => Ok(recorded),
-        BINDING_SCOPE_ENVIRONMENT if rendered_managed_clients(workspace)? == recorded => {
-            Ok(recorded)
+        BINDING_SCOPE_POD => {
+            codewire_access::WorkspaceBindingClients::decode(&scope.managed_credential_clients)
+                .map(|clients| clients.active)
+                .map_err(|_| Error::Denied)
+        }
+        BINDING_SCOPE_ENVIRONMENT => {
+            let recorded = ManagedCredentialClients::decode(&scope.managed_credential_clients)
+                .map_err(|_| Error::Denied)?;
+            if rendered_managed_clients(workspace)? == recorded {
+                Ok(recorded)
+            } else {
+                Err(Error::Denied)
+            }
         }
         _ => Err(Error::Denied),
     }

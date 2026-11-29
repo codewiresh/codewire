@@ -303,7 +303,12 @@ impl PlatformRuntimeSession {
 /// the live managed clients and projection selection digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochProjectionConfig {
+    /// Currently selected clients projected to `cw-daemon` for new processes.
     pub managed_credential_clients: codewire_access::ManagedCredentialClients,
+    /// Monotonic union of clients ever projected for this live Pod, used by
+    /// `sign_interception_leaves` so stale in-memory `cwp1_` placeholders stay
+    /// intercepted after a live unset (#6339).
+    pub intercepted_credential_clients: codewire_access::ManagedCredentialClients,
     pub projection_selection_sha256: [u8; 32],
 }
 

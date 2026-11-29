@@ -927,6 +927,17 @@ async fn a_bound_pod_gets_its_binding_and_a_pod_scoped_credential() {
     assert_eq!(fixture.store.queries(), 2);
 }
 
+#[tokio::test]
+async fn live_unset_pod_binding_emits_pure_active_clients_to_daemon() {
+    let mut live = binding(WorkspaceCredentialScope::Pod);
+    live.managed_credential_clients = "v1:none;intercepted=v1:anthropic".into();
+    let store = FakeStore::returning(vec![Ok(Some(live))]);
+    let fixture = fixture(FakeCluster::valid(), store);
+    let response = fixture.bind(20).await.unwrap();
+    // cw-daemon receives only the pure active token, never `;intercepted=...`.
+    assert_eq!(response.managed_credential_clients, "v1:none");
+}
+
 /// A fork from a hosted snapshot (#3046 H2) is a new environment that binds
 /// its own Pod, so its daemon serves only the credential issued for that
 /// binding. The source's credential never travels with the disk (the daemon

@@ -344,7 +344,7 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
     async fn epoch_projection_config(
         &self,
     ) -> Result<Option<codewire_credential_broker::platform::EpochProjectionConfig>, Error> {
-        let managed_credential_clients = codewire_access::ManagedCredentialClients::decode(
+        let clients = codewire_access::WorkspaceBindingClients::decode(
             &self.initial.scope.managed_credential_clients,
         )
         .map_err(|_| Error::Denied)?;
@@ -352,7 +352,8 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
             self.initial.selection.sha256().map_err(|_| Error::Denied)?;
         Ok(Some(
             codewire_credential_broker::platform::EpochProjectionConfig {
-                managed_credential_clients,
+                managed_credential_clients: clients.active,
+                intercepted_credential_clients: clients.intercepted,
                 projection_selection_sha256,
             },
         ))

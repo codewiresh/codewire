@@ -555,8 +555,9 @@ impl WorkspaceBindingState {
         bound_secrets: &[codewire_access::FirstBindSecret],
     ) -> Result<(), BindError> {
         let clients =
-            codewire_access::ManagedCredentialClients::decode(&binding.managed_credential_clients)
-                .map_err(|_| BindError::Unavailable)?;
+            codewire_access::WorkspaceBindingClients::decode(&binding.managed_credential_clients)
+                .map_err(|_| BindError::Unavailable)?
+                .intercepted;
         let intercepts = crate::egress::assignment::interception_bindings(true, clients)
             .map_err(|_| BindError::Unavailable)?;
         let needed = crate::egress::front_door_hosts::needed(&intercepts);
@@ -1041,13 +1042,22 @@ fn respond(
         &binding.pod_uid,
     )
     .map_err(|_| BindError::Unavailable)?;
+    let managed_credential_clients = if binding.managed_credential_clients.is_empty() {
+        String::new()
+    } else {
+        codewire_access::WorkspaceBindingClients::decode(&binding.managed_credential_clients)
+            .map_err(|_| BindError::Unavailable)?
+            .active
+            .encode()
+            .to_owned()
+    };
     Ok(BindWorkspaceResponse {
         environment_id: binding.environment_id,
         pod_uid: binding.pod_uid,
         operation_generation: binding.operation_generation,
         daemon_credential,
         projection_selection_sha256: binding.projection_selection_sha256.unwrap_or_default(),
-        managed_credential_clients: binding.managed_credential_clients,
+        managed_credential_clients,
         access: Some(access).into(),
         working_directory: binding.working_directory,
         defaults: binding.defaults.map(workspace_defaults).into(),

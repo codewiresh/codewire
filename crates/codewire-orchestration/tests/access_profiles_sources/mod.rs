@@ -339,7 +339,10 @@ async fn personal_profile_edit_hot_syncs_live_pod_workspace_binding() -> Result<
             "expected updated 64-hex projection digest, got {digest}"
         );
 
-        // Removing the Anthropic entry hot-syncs back cleanly.
+        // Removing the Anthropic entry clears active projection clients while
+        // keeping previously projected hosts intercepted for this Pod's
+        // lifetime (#6339), so stale in-memory `cwp1_` placeholders fail closed
+        // with 403 `no_credential_selected` instead of leaking upstream.
         let reverted = h
             .rpc
             .ok(
@@ -362,13 +365,41 @@ async fn personal_profile_edit_hot_syncs_live_pod_workspace_binding() -> Result<
         .bind(POD_UID)
         .fetch_one(&h.db)
         .await?;
-        let decoded_after = codewire_access::ManagedCredentialClients::decode(&clients_after)
-            .context("decode reverted managed_credential_clients")?;
+        let decoded_after = codewire_access::WorkspaceBindingClients::decode(&clients_after)
+            .context("decode reverted WorkspaceBindingClients")?;
         ensure!(
-            decoded_after.contains(codewire_access::ManagedCredentialClient::Codex)
-                && !decoded_after.contains(codewire_access::ManagedCredentialClient::Anthropic)
-                && !decoded_after.anthropic_sign_in(),
-            "expected anthropic cleared after hot-sync, got {clients_after:?}"
+            decoded_after
+                .active
+                .contains(codewire_access::ManagedCredentialClient::Codex)
+                && !decoded_after
+                    .active
+                    .contains(codewire_access::ManagedCredentialClient::Anthropic)
+                && !decoded_after.active.anthropic_sign_in(),
+            "expected anthropic cleared from active clients after hot-sync, got {clients_after:?}"
+        );
+        ensure!(
+            decoded_after
+                .intercepted
+                .contains(codewire_access::ManagedCredentialClient::Codex)
+                && decoded_after
+                    .intercepted
+                    .contains(codewire_access::ManagedCredentialClient::Anthropic)
+                && decoded_after.intercepted.anthropic_sign_in(),
+            "expected anthropic sign-in hosts retained in intercepted clients after live unset, got {clients_after:?}"
+        );
+        let intercepts_after =
+            codewire_orchestration::egress::assignment::interception_bindings(
+                true,
+                decoded_after.intercepted,
+            )?;
+        ensure!(
+            intercepts_after
+                .iter()
+                .any(|item| item.binding.hostname() == "api.anthropic.com")
+                && intercepts_after
+                    .iter()
+                    .any(|item| item.binding.hostname() == "platform.claude.com"),
+            "expected api.anthropic.com and platform.claude.com to remain intercepted after unset"
         );
         ensure!(digest_after.as_deref() != Some(digest.as_str()));
         Ok(())

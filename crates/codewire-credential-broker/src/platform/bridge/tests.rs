@@ -62,6 +62,7 @@ struct Authority {
     captured: Notify,
     /// Each read of the epoch's bound-secret grants (#4003).
     bound_reads: AtomicUsize,
+    projection_config: Mutex<Option<super::super::EpochProjectionConfig>>,
 }
 
 #[async_trait]
@@ -72,6 +73,12 @@ impl PlatformRuntimeAuthority for Authority {
             self.captured.notify_one();
         }
         Ok(session)
+    }
+
+    async fn epoch_projection_config(
+        &self,
+    ) -> Result<Option<super::super::EpochProjectionConfig>, PlatformRuntimeError> {
+        Ok(*self.projection_config.lock().unwrap())
     }
 
     async fn bound_secrets(
@@ -270,6 +277,7 @@ impl Fixture {
             calls: AtomicUsize::new(0),
             captured: Notify::new(),
             bound_reads: AtomicUsize::new(0),
+            projection_config: Mutex::new(None),
         });
         let authenticator = Arc::new(Authenticator {
             authority,

@@ -407,7 +407,7 @@ fn validate_expected(expected: &PlatformCwRuntimeIncarnation) -> AppResult<()> {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
         && expected.managed_credential_clients.len() <= 128
-        && codewire_access::ManagedCredentialClients::decode(&expected.managed_credential_clients)
+        && codewire_access::WorkspaceBindingClients::decode(&expected.managed_credential_clients)
             .is_ok();
     if !valid {
         return Err(AppError::BadRequest(

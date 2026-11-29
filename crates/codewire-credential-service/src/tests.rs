@@ -1175,6 +1175,22 @@ fn managed_clients_come_from_the_recorded_binding() {
         Err(PlatformRuntimeError::Denied)
     );
 
+    // A live-unset Pod-scoped binding with paired active/intercepted clients
+    // returns only active clients for projection and is rejected on pre-binding
+    // (`environment`) scope (#6339).
+    let mut unset_pod = with(none, "pod");
+    unset_pod.managed_credential_clients = "v1:none;intercepted=v1:anthropic".into();
+    assert_eq!(
+        binding_managed_clients(&unset_pod, &workspace_with_clients(None)),
+        Ok(none)
+    );
+    let mut unset_env = with(none, "environment");
+    unset_env.managed_credential_clients = "v1:none;intercepted=v1:anthropic".into();
+    assert_eq!(
+        binding_managed_clients(&unset_env, &workspace_with_clients(None)),
+        Err(PlatformRuntimeError::Denied)
+    );
+
     // A malformed recorded selection or an unknown scope is denied.
     for credential_scope in ["pod", "environment"] {
         let mut selected = with(github, credential_scope);

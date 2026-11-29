@@ -504,8 +504,8 @@ async fn sync_live_workspace_binding(
     previous_revision: u64,
     new_revision: u64,
 ) -> AppResult<()> {
-    let live_pods: Vec<String> = sqlx::query_scalar(
-        "SELECT pod_uid FROM sandbox_workspace_bindings \
+    let live_pods: Vec<(String, String)> = sqlx::query_as(
+        "SELECT pod_uid, managed_credential_clients FROM sandbox_workspace_bindings \
          WHERE environment_id = $1 AND released_at IS NULL AND credential_scope = 'pod' \
          ORDER BY pod_uid FOR UPDATE",
     )
@@ -530,23 +530,46 @@ async fn sync_live_workspace_binding(
         crate::worker::workspace_binding::pod_scope_capture(&env),
     ) {
         LiveBindingSyncPlan::Update(captured) => {
-            let result = sqlx::query(
-                "UPDATE sandbox_workspace_bindings \
-                    SET managed_credential_clients = $2, \
-                        projection_selection_sha256 = $3 \
-                  WHERE environment_id = $1 \
-                    AND released_at IS NULL \
-                    AND credential_scope = 'pod' \
-                    AND operation_generation = $4",
-            )
-            .bind(environment_id.as_str())
-            .bind(&captured.managed_credential_clients)
-            .bind(&captured.projection_selection_sha256)
-            .bind(captured.operation_generation)
-            .execute(&mut **tx)
-            .await
-            .map_err(database_error)?;
-            result.rows_affected() > 0
+            let Ok(next_active) = codewire_access::ManagedCredentialClients::decode(
+                &captured.managed_credential_clients,
+            ) else {
+                return Err(unavailable());
+            };
+            let mut updated_any = false;
+            for (pod_uid, current_encoded) in &live_pods {
+                let Ok(current) = codewire_access::WorkspaceBindingClients::decode(current_encoded)
+                else {
+                    updated_any = false;
+                    break;
+                };
+                // Keep lifetime-intercepted clients monotonic across live
+                // unsets so stale in-memory `cwp1_` placeholders stay
+                // intercepted and fail closed with 403 `no_credential_selected`
+                // (#6339).
+                let next_encoded = current.advance(next_active).encode();
+                let result = sqlx::query(
+                    "UPDATE sandbox_workspace_bindings \
+                        SET managed_credential_clients = $3, \
+                            projection_selection_sha256 = $4 \
+                      WHERE pod_uid = $1 \
+                        AND environment_id = $2 \
+                        AND released_at IS NULL \
+                        AND credential_scope = 'pod' \
+                        AND operation_generation = $5",
+                )
+                .bind(pod_uid)
+                .bind(environment_id.as_str())
+                .bind(&next_encoded)
+                .bind(&captured.projection_selection_sha256)
+                .bind(captured.operation_generation)
+                .execute(&mut **tx)
+                .await
+                .map_err(database_error)?;
+                if result.rows_affected() > 0 {
+                    updated_any = true;
+                }
+            }
+            updated_any
         }
         LiveBindingSyncPlan::RevertToPreviousRevision => false,
     };

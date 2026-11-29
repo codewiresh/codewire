@@ -92,7 +92,7 @@ pub use projection::{
     MANAGED_HTTP_PORT, MANAGED_NO_PROXY, MANAGED_OPENAI_API_PREFIX, ManagedAgent,
     ManagedCredentialClient, ManagedCredentialClientPlacement, ManagedCredentialClientProjection,
     ManagedCredentialClients, NO_PROXY_NAMES, ProjectionError, SSH_NATIVE_AUTH_SOCK,
-    SSH_PLATFORM_AUTH_SOCK, github_known_hosts_additions,
+    SSH_PLATFORM_AUTH_SOCK, WorkspaceBindingClients, github_known_hosts_additions,
 };
 pub use refusal::{
     BoundSecretRefusal, OutsideBinding, REFUSAL_HEADER, Refusal, RefusalCode, RefusalProvider,

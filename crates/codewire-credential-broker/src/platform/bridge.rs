@@ -1066,21 +1066,14 @@ where
             .evaluate_grants(&session.context)
             .await
             .map_err(|_| unavailable())?;
-        let claude_sign_in = authority
+        let projection_config = authority
             .epoch_projection_config()
             .await
-            .map_err(runtime_status)?
-            .is_some_and(|config| config.managed_credential_clients.anthropic_sign_in());
+            .map_err(runtime_status)?;
         // A bound secret's hosts, as its Pod's first bind recorded them and
         // only for a secret its selection holds (#4003).
         let bound = authority.bound_secrets().await.map_err(runtime_status)?;
-        let mut hosts: BTreeSet<&str> =
-            crate::network::RouteHost::interceptable(&grants, claude_sign_in);
-        hosts.extend(
-            bound
-                .iter()
-                .flat_map(|secret| secret.hosts.iter().map(String::as_str)),
-        );
+        let hosts = interception_leaf_hosts(&grants, projection_config, &bound);
         interception
             .sign(interception::LeavesFor {
                 pod_uid,
@@ -1372,6 +1365,39 @@ fn admission_outcome<T>(result: &Result<T, Status>) -> &'static str {
 fn denied() -> Status {
     PlatformBridgeAuthenticationError::Denied.status()
 }
+fn interception_leaf_hosts<'a>(
+    grants: &codewire_access::AvailableGrants,
+    projection_config: Option<super::EpochProjectionConfig>,
+    bound: &'a [codewire_access::FirstBindSecret],
+) -> BTreeSet<&'a str> {
+    let claude_sign_in = projection_config.is_some_and(|config| {
+        config.managed_credential_clients.anthropic_sign_in()
+            || config.intercepted_credential_clients.anthropic_sign_in()
+    });
+    let mut hosts: BTreeSet<&'a str> = BTreeSet::new();
+    for host in crate::network::RouteHost::interceptable(grants, claude_sign_in) {
+        hosts.insert(host);
+    }
+    if let Some(config) = projection_config {
+        // Keep signing leaves for hosts previously projected in this live Pod
+        // even after a live unset drops their grant, so stale in-memory `cwp1_`
+        // placeholders stay intercepted and fail closed with 403
+        // `no_credential_selected` (#6339).
+        for host in codewire_access::front_door_hosts(config.intercepted_credential_clients)
+            .into_iter()
+            .filter_map(codewire_access::FrontDoorHost::leaf_name)
+        {
+            hosts.insert(host);
+        }
+    }
+    for secret in bound {
+        for host in &secret.hosts {
+            hosts.insert(host.as_str());
+        }
+    }
+    hosts
+}
+
 fn unavailable() -> Status {
     PlatformBridgeAuthenticationError::Unavailable.status()
 }

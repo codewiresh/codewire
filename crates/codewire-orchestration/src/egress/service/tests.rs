@@ -1080,6 +1080,28 @@ async fn interception_reaches_only_a_bound_sandbox_and_only_when_switched_on() {
     }
 }
 
+#[test]
+fn binding_intercepts_keeps_previously_projected_hosts_after_live_unset() {
+    let hosts_of = |encoded: &str| -> Vec<String> {
+        binding_intercepts(true, encoded, &[])
+            .unwrap()
+            .into_iter()
+            .map(|intercept| intercept.binding.hostname().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        hosts_of("v1:none;intercepted=v1:anthropic"),
+        vec!["api.anthropic.com"]
+    );
+    let combined = hosts_of("v1:codex;intercepted=v1:codex,anthropic");
+    assert!(combined.iter().any(|host| host == "api.anthropic.com"));
+    assert!(combined.iter().any(|host| host == "chatgpt.com"));
+    assert!(combined.iter().any(|host| host == "auth.openai.com"));
+    // Non-superset / malformed encodings still fail closed.
+    assert!(binding_intercepts(true, "v1:anthropic;intercepted=v1:none", &[]).is_err());
+    assert!(binding_intercepts(true, "v1:anthropic;intercepted=v1:anthropic", &[]).is_err());
+}
+
 #[tokio::test]
 async fn the_reports_refuse_a_guest_on_another_node() {
     let cluster = Cluster::healthy().with(|cluster| {

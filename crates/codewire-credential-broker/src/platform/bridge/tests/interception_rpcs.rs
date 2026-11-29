@@ -218,3 +218,71 @@ async fn a_leaf_request_speaks_for_the_workspace_pod_never_the_relay() {
     assert_eq!(speaks_for, Some(workspace.uid));
     assert_ne!(speaks_for, Some(relay.uid));
 }
+
+#[tokio::test]
+async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_active_clients() {
+    let fixture = Fixture::new().await;
+    let anthropic =
+        codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic"]).unwrap();
+    let none = codewire_access::ManagedCredentialClients::default();
+    let config = crate::platform::EpochProjectionConfig {
+        managed_credential_clients: none,
+        intercepted_credential_clients: anthropic,
+        projection_selection_sha256: [0xab; 32],
+    };
+    *fixture
+        .authenticator
+        .authority
+        .projection_config
+        .lock()
+        .unwrap() = Some(config);
+
+    // Bridge header to cw-daemon carries only pure active `managed_credential_clients`.
+    let (_input, response) = fixture
+        .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
+        .await;
+    let response = response.expect("intercepted epoch opens");
+    assert_eq!(
+        response
+            .metadata()
+            .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("v1:none")
+    );
+
+    // Leaf signing still includes `api.anthropic.com` even with zero active grants.
+    let empty_grants = codewire_access::AvailableGrants::default();
+    let hosts = crate::platform::bridge::interception_leaf_hosts(&empty_grants, Some(config), &[]);
+    assert_eq!(hosts, BTreeSet::from(["api.anthropic.com"]));
+
+    // Claude sign-in and Codex hosts likewise stay signed after a live unset.
+    let sign_in = anthropic.with_anthropic_sign_in().unwrap();
+    let sign_in_hosts = crate::platform::bridge::interception_leaf_hosts(
+        &empty_grants,
+        Some(crate::platform::EpochProjectionConfig {
+            managed_credential_clients: none,
+            intercepted_credential_clients: sign_in,
+            projection_selection_sha256: [0xab; 32],
+        }),
+        &[],
+    );
+    assert_eq!(
+        sign_in_hosts,
+        BTreeSet::from(["api.anthropic.com", "platform.claude.com"])
+    );
+
+    let codex = codewire_access::ManagedCredentialClients::from_profile_slots(["codex"]).unwrap();
+    let codex_hosts = crate::platform::bridge::interception_leaf_hosts(
+        &empty_grants,
+        Some(crate::platform::EpochProjectionConfig {
+            managed_credential_clients: none,
+            intercepted_credential_clients: codex,
+            projection_selection_sha256: [0xab; 32],
+        }),
+        &[],
+    );
+    assert_eq!(
+        codex_hosts,
+        BTreeSet::from(["auth.openai.com", "chatgpt.com", "*.chatgpt.com"])
+    );
+}

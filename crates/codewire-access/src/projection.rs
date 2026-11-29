@@ -270,7 +270,9 @@ const ANTHROPIC_SIGN_IN_BIT: u16 = 64;
 /// Every bit a selection may set.
 const ALL_CLIENT_BITS: u16 = 0x01ff;
 
+mod binding_clients;
 mod v3_tables;
+pub use binding_clients::WorkspaceBindingClients;
 use v3_tables::{
     V3_ANTIGRAVITY_ANTHROPIC_SIGN_IN_ENCODINGS, V3_ANTIGRAVITY_ANTHROPIC_SUBSCRIPTION_ENCODINGS,
     V3_ANTIGRAVITY_ENCODINGS, V3_GEMINI_ANTHROPIC_SIGN_IN_ENCODINGS,
