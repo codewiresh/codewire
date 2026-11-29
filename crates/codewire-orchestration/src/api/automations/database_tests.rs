@@ -10,6 +10,9 @@ use super::*;
 use crate::api::admin::set_organization_automations_core;
 use crate::test_database_support::TestDatabase;
 
+#[path = "runner_database_tests.rs"]
+mod runner;
+
 fn session(user_id: &str) -> AuthUser {
     AuthUser {
         user_id: user_id.to_owned(),

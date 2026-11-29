@@ -970,6 +970,16 @@ pub(crate) async fn set_organization_automations_core(
     .execute(&mut *transaction)
     .await
     .map_err(failure("update the organization"))?;
+    // Re-enabling an organization must resume future occurrences without
+    // replaying schedules missed during the disabled interval (#6750).
+    if automations {
+        crate::api::automations::scheduler::advance_stale_schedules_in(
+            &mut transaction,
+            organization_id,
+            chrono::Utc::now(),
+        )
+        .await?;
+    }
     sqlx::query(
         r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
            VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.automations_set', $1, $2, 'warn')"#,

@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 mod leadership;
 mod release_notice;
-pub(crate) use leadership::{LeaderPass, Leadership};
+pub(crate) use leadership::LeaderPass;
+pub use leadership::Leadership;
 
 use super::WorkerContext;
 use crate::lifecycle::{PgLifecycleStore, Service, StopReason};
@@ -48,16 +49,17 @@ const INCOMPLETE_EXTERNAL_CLEANUP_STATES: [&str; 3] = ["destroying", "destroyed"
 const RECOVERY_JOURNAL_KINDS: [&str; 4] =
     ["transition", "checkpoint", "error", "reconcile_request"];
 
-/// Launches the requested loops. `leadership` is shared with the
-/// leader-election task spawned here.
+/// Launches the requested loops. Returns the shared [`Leadership`] handle so
+/// callers that own [`crate::api::ApiState`] (such as the `automations` loop)
+/// can attach leader-gated loops after `ApiState` is constructed.
 pub fn start_loops(
     ctx: Arc<WorkerContext>,
     database_url: String,
     loops: &[String],
     draining: CancellationToken,
-) {
+) -> Option<Arc<Leadership>> {
     if loops.is_empty() {
-        return;
+        return None;
     }
     let leadership = Arc::new(Leadership::default());
     let leader_notify = Arc::new(Notify::new());
@@ -149,6 +151,8 @@ pub fn start_loops(
                     crate::audit::audit_log_loop(ctx, leadership).await;
                 });
             }
+            // #6750: driven in main.rs with ApiState under the returned Leadership.
+            "automations" => {}
             // Not leader-gated: every orchestration Pod adds the image set it
             // renders, so a rolling deploy's new Pods warm their release
             // before the old leader steps down.
@@ -164,6 +168,7 @@ pub fn start_loops(
         }
     }
     tracing::info!(count = loops.len(), "worker loops started");
+    Some(leadership)
 }
 
 /// Mirrors `runLeaderLoop`/`holdLock`: a dedicated connection holds

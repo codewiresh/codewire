@@ -45,6 +45,7 @@ const DEFAULT_WORKER_LOOPS: &[&str] = &[
     "credential-relay",
     "abandoned-leases",
     "audit-log",
+    "automations",
 ];
 const CONNECT_SYNTHETIC_USER_IDS_ENV: &str = "CONNECT_SYNTHETIC_USER_IDS";
 
@@ -816,9 +817,11 @@ async fn main() -> anyhow::Result<()> {
     // Leader-gated background loops: the orchestration replicas elect a
     // leader to run the default Rust-owned loops. WORKER_LOOPS remains an
     // explicit override for focused local diagnostics.
-    if !loops.is_empty() {
-        worker::loops::start_loops(ctx.clone(), cfg.database_url.clone(), &loops, drain.begun());
-    }
+    let leadership = if !loops.is_empty() {
+        worker::loops::start_loops(ctx.clone(), cfg.database_url.clone(), &loops, drain.begun())
+    } else {
+        None
+    };
     // #3572: a replica that runs the warm-pool loop, starting while a release
     // rotates its pools, reports ready and starts its Temporal worker only once
     // its own revision's pools have a ready member (bounded), so a release
@@ -923,6 +926,19 @@ async fn main() -> anyhow::Result<()> {
         cw_runtime_staging,
         revocation,
     };
+
+    if loops.iter().any(|name| name == "automations")
+        && let Some(leadership) = leadership
+    {
+        let automations_state = api_state.clone();
+        tokio::spawn(async move {
+            codewire_orchestration::api::automations::scheduler::automations_loop(
+                automations_state,
+                leadership,
+            )
+            .await;
+        });
+    }
 
     let connect_auth = codewire_server_core::connect::ConnectAuthLayer::authenticated(auth.clone())
         .allow_public(PUBLIC_CONNECT_METHODS)
@@ -1324,6 +1340,7 @@ mod tests {
                 "credential-relay",
                 "abandoned-leases",
                 "audit-log",
+                "automations",
             ]
         );
     }

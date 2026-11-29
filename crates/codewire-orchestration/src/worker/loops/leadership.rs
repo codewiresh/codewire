@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 #[derive(Default)]
-pub(crate) struct Leadership {
+pub struct Leadership {
     state: Mutex<State>,
     idle: Notify,
 }
