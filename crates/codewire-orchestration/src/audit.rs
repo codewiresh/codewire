@@ -16,7 +16,10 @@ pub use event::{
     Actor, Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal,
     RefusalOverflow, RefusalSource, Role, Size, Surface, What,
 };
-pub use store::{AuditError, Event, OpenSession, close_session, open_session, record};
+pub use store::{
+    AuditError, Event, OpenSession, close_session, close_session_by_key, open_session,
+    open_session_with_key, record,
+};
 
 #[cfg(test)]
 mod bound_database_tests;

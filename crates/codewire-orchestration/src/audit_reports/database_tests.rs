@@ -384,3 +384,302 @@ database_case!(db_a_pod_with_no_binding_writes_nothing, db, {
     ensure!(pending(db).await?.is_empty());
     ensure!(events(db).await? == 0);
 });
+
+#[derive(sqlx::FromRow, Debug)]
+struct PendingAccess {
+    org_id: String,
+    environment_id: String,
+    action: String,
+    pending: String,
+    count: i64,
+    actor_type: String,
+    actor_id: Option<String>,
+    actor_label: Option<String>,
+    actor_role: Option<String>,
+    client_ip: Option<String>,
+    closed: bool,
+}
+
+async fn pending_access(db: &TestDatabase) -> Result<Vec<PendingAccess>> {
+    Ok(sqlx::query_as(
+        "SELECT org_id, environment_id, action, pending, count, actor_type, actor_id, \
+         actor_label, actor_role, host(client_ip) AS client_ip, last_at IS NOT NULL AS closed \
+         FROM sandbox_audit_pending WHERE kind = 'access' ORDER BY first_at, action",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+async fn seed_coordinator_access_env(
+    db: &TestDatabase,
+) -> Result<(String, String, String, String)> {
+    let env_id = Uuid::new_v4().to_string();
+    let admin_id = format!("{ORG}-admin");
+    let member_id = format!("{ORG}-member");
+    let key_id = format!("{ORG}-key-1");
+    let foreign_key_id = format!("{OTHER_ORG}-key-1");
+
+    for (uid, email) in [
+        (OWNER, format!("{OWNER}@example.test")),
+        (&admin_id, "admin@example.test".into()),
+        (&member_id, "member@example.test".into()),
+    ] {
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
+            .bind(uid)
+            .bind(&email)
+            .execute(&db.pool)
+            .await?;
+    }
+    for (uid, role) in [
+        (OWNER, "owner"),
+        (&admin_id, "admin"),
+        (&member_id, "member"),
+    ] {
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (org_id, user_id) DO NOTHING",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(ORG)
+        .bind(uid)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO environments \
+         (id, org_id, created_by, preset_id, type, name, state, desired_state, project_spec) \
+         VALUES ($1, $2, $3, $4, 'sandbox', 'coord-walk', 'running', 'started', \
+         '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+    )
+    .bind(&env_id)
+    .bind(ORG)
+    .bind(OWNER)
+    .bind(format!("{ORG}-preset"))
+    .execute(&db.pool)
+    .await?;
+    // Member has an `operator` grant on the Sandbox; SPEC requires it to
+    // record as a normal `member` role, never `staff`.
+    sqlx::query(
+        "INSERT INTO environment_access (environment_id, user_id, permission, granted_by) \
+         VALUES ($1, $2, 'operator', $3)",
+    )
+    .bind(&env_id)
+    .bind(&member_id)
+    .bind(OWNER)
+    .execute(&db.pool)
+    .await?;
+    for (kid, org, uid, name) in [
+        (&key_id, ORG, OWNER, "CI deploy key"),
+        (&foreign_key_id, OTHER_ORG, OWNER, "Other org key"),
+    ] {
+        sqlx::query(
+            "INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix) \
+             VALUES ($1, $2, $3, $4, $5, 'cw_test')",
+        )
+        .bind(kid)
+        .bind(uid)
+        .bind(org)
+        .bind(name)
+        .bind(format!("hash-{kid}"))
+        .execute(&db.pool)
+        .await?;
+    }
+    Ok((env_id, admin_id, member_id, key_id))
+}
+
+database_case!(
+    db_coordinator_terminal_ssh_and_api_key_access_open_and_close,
+    db,
+    {
+        let (env_id, admin_id, member_id, key_id) = seed_coordinator_access_env(db).await?;
+        let t0 = Utc::now();
+        let term_key = Uuid::new_v4().to_string();
+        let ssh_key = Uuid::new_v4().to_string();
+        let api_session_key = Uuid::new_v4().to_string();
+
+        // Admin opens a terminal session from 192.0.2.44.
+        let opened = ReportedAccessOpened {
+            environment_id: env_id.clone(),
+            surface: Surface::Terminal,
+            actor: ReportedAccessActor::User {
+                user_id: admin_id.clone(),
+                role: Role::Admin,
+            },
+            client_ip: Some("192.0.2.44".parse().unwrap()),
+            opened_at: t0,
+            session_key: Some(term_key.clone()),
+        };
+        ensure!(
+            file_coordinator_access_opened(&db.pool, Some(42), &opened).await?
+                == FiledAccess::Recorded
+        );
+        // Member with `operator` grant opens SSH from 203.0.113.7.
+        let ssh = ReportedAccessOpened {
+            environment_id: env_id.clone(),
+            surface: Surface::Ssh,
+            actor: ReportedAccessActor::User {
+                user_id: member_id.clone(),
+                role: Role::Member,
+            },
+            client_ip: Some("203.0.113.7".parse().unwrap()),
+            opened_at: t0 + TimeDelta::seconds(1),
+            session_key: Some(ssh_key.clone()),
+        };
+        ensure!(
+            file_coordinator_access_opened(&db.pool, Some(42), &ssh).await?
+                == FiledAccess::Recorded
+        );
+        // API key opens a terminal session.
+        let api_term = ReportedAccessOpened {
+            environment_id: env_id.clone(),
+            surface: Surface::Terminal,
+            actor: ReportedAccessActor::ApiKey {
+                key_id: key_id.clone(),
+            },
+            client_ip: Some("198.51.100.9".parse().unwrap()),
+            opened_at: t0 + TimeDelta::seconds(2),
+            session_key: Some(api_session_key.clone()),
+        };
+        ensure!(
+            file_coordinator_access_opened(&db.pool, Some(42), &api_term).await?
+                == FiledAccess::Recorded
+        );
+
+        let rows = pending_access(db).await?;
+        ensure!(rows.len() == 3, "{rows:?}");
+        ensure!(rows[0].org_id == ORG && rows[0].environment_id == env_id);
+        ensure!(rows[0].action == "terminal" && rows[0].pending == "session");
+        ensure!(rows[0].actor_type == "user");
+        ensure!(rows[0].actor_id.as_deref() == Some(admin_id.as_str()));
+        ensure!(rows[0].actor_label.as_deref() == Some("admin@example.test"));
+        ensure!(rows[0].actor_role.as_deref() == Some("admin"));
+        ensure!(rows[0].client_ip.as_deref() == Some("192.0.2.44"));
+        ensure!(!rows[0].closed);
+
+        ensure!(rows[1].action == "ssh" && rows[1].actor_role.as_deref() == Some("member"));
+        ensure!(rows[1].client_ip.as_deref() == Some("203.0.113.7"));
+
+        ensure!(rows[2].actor_type == "api_key");
+        ensure!(rows[2].actor_id.as_deref() == Some(key_id.as_str()));
+        ensure!(rows[2].actor_label.as_deref() == Some("CI deploy key"));
+        ensure!(rows[2].client_ip.as_deref() == Some("198.51.100.9"));
+
+        // Close the admin terminal session.
+        let closed = file_coordinator_access_closed(
+            &db.pool,
+            &ReportedAccessClosed {
+                environment_id: env_id.clone(),
+                session_key: term_key,
+                closed_at: t0 + TimeDelta::seconds(30),
+            },
+        )
+        .await?;
+        ensure!(closed);
+        let after = pending_access(db).await?;
+        ensure!(after[0].closed && !after[1].closed && !after[2].closed);
+    }
+);
+
+database_case!(
+    db_coordinator_exec_access_folds_per_actor_ip_and_hour,
+    db,
+    {
+        let (env_id, _, member_id, _) = seed_coordinator_access_env(db).await?;
+        let t0 = Utc::now();
+        for offset in 0..3 {
+            let exec = ReportedAccessOpened {
+                environment_id: env_id.clone(),
+                surface: Surface::Exec,
+                actor: ReportedAccessActor::User {
+                    user_id: member_id.clone(),
+                    role: Role::Member,
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: t0 + TimeDelta::seconds(offset),
+                session_key: None,
+            };
+            ensure!(
+                file_coordinator_access_opened(&db.pool, Some(42), &exec).await?
+                    == FiledAccess::Recorded
+            );
+        }
+        let rows = pending_access(db).await?;
+        ensure!(rows.len() == 1, "{rows:?}");
+        ensure!(rows[0].action == "exec" && rows[0].pending == "fold");
+        ensure!(rows[0].count == 3, "{rows:?}");
+        ensure!(rows[0].client_ip.as_deref() == Some("203.0.113.7"));
+    }
+);
+
+database_case!(
+    db_coordinator_access_for_unknown_env_or_foreign_actor_is_dropped,
+    db,
+    {
+        let (env_id, _, member_id, _) = seed_coordinator_access_env(db).await?;
+        let foreign_user = format!("{OTHER_ORG}-user");
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, 'outsider@example.test')")
+            .bind(&foreign_user)
+            .execute(&db.pool)
+            .await?;
+        let now = Utc::now();
+        let cases = [
+            // Unknown environment
+            ReportedAccessOpened {
+                environment_id: Uuid::new_v4().to_string(),
+                surface: Surface::Terminal,
+                actor: ReportedAccessActor::User {
+                    user_id: member_id.clone(),
+                    role: Role::Member,
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: now,
+                session_key: Some(Uuid::new_v4().to_string()),
+            },
+            // User not a member of the environment's org
+            ReportedAccessOpened {
+                environment_id: env_id.clone(),
+                surface: Surface::Terminal,
+                actor: ReportedAccessActor::User {
+                    user_id: foreign_user.clone(),
+                    role: Role::Member,
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: now,
+                session_key: Some(Uuid::new_v4().to_string()),
+            },
+            // Non-admin user claiming staff access
+            ReportedAccessOpened {
+                environment_id: env_id.clone(),
+                surface: Surface::Terminal,
+                actor: ReportedAccessActor::User {
+                    user_id: foreign_user,
+                    role: Role::Staff,
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: now,
+                session_key: Some(Uuid::new_v4().to_string()),
+            },
+            // API key belonging to another organization
+            ReportedAccessOpened {
+                environment_id: env_id,
+                surface: Surface::Exec,
+                actor: ReportedAccessActor::ApiKey {
+                    key_id: format!("{OTHER_ORG}-key-1"),
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: now,
+                session_key: None,
+            },
+        ];
+        for case in &cases {
+            ensure!(
+                file_coordinator_access_opened(&db.pool, Some(42), case).await?
+                    == FiledAccess::Unmatched,
+                "{case:?}"
+            );
+        }
+        ensure!(pending_access(db).await?.is_empty());
+        ensure!(events(db).await? == 0);
+    }
+);

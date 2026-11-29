@@ -7,12 +7,13 @@ use std::sync::Arc;
 use axum::body::to_bytes;
 use axum::http::{HeaderMap, StatusCode};
 use codewire_proto::codewire::internal::v1::{
-    CoordinateDerpMap as DerpMap, CoordinateHello as Hello, CoordinateNode,
-    CoordinatePeerRemove as PeerRemove, CoordinatePeerUpdate as PeerUpdate, CoordinatePing as Ping,
-    CoordinateRequest, CoordinateResponse, CoordinatorService, coordinate_request,
+    CoordinateClientSurface, CoordinateDerpMap as DerpMap, CoordinateHello as Hello,
+    CoordinateNode, CoordinatePeerRemove as PeerRemove, CoordinatePeerUpdate as PeerUpdate,
+    CoordinatePing as Ping, CoordinateRequest, CoordinateResponse, CoordinatorService,
+    coordinate_request,
 };
 use codewire_server_core::auth::{
-    AuthState, AuthUser, Authentication, authenticate_headers_with_context,
+    AuthState, AuthUser, Authentication, CredentialContext, authenticate_headers_with_context,
 };
 use codewire_server_core::connect::app_error_to_wire;
 use codewire_server_core::error::AppError;
@@ -26,7 +27,8 @@ use crate::node_bindings::{Principal, Refusal};
 use crate::peer::{DbPeerVerifier, PEER_RECHECK_INTERVAL, PeerProof, PeerVerifier, ProofError};
 use crate::session::{
     ClientAccess, ClientRecheck, FencedClient, PeerChecks, Revocations, SessionContext,
-    SessionInput, SessionOutput, SessionPeer, SessionSink, SessionSource, run_peer_session,
+    SessionInput, SessionOutput, SessionPeer, SessionSink, SessionSource,
+    run_peer_session_with_audit,
 };
 use crate::{
     CoordinatorState, PeerEvent, PeerKind, Transport, authorize_client, bearer_token,
@@ -75,6 +77,7 @@ fn router_with_authorizer(
         },
         authorizer,
         checks,
+        access_audit: state.access_audit,
     }));
     codewire_server_core::connect::connect_router_with_protocol_policy(
         connect,
@@ -94,6 +97,9 @@ struct AuthorizedPeer {
     client_access: Option<Box<dyn ClientAccess>>,
     /// A client's admission, ended when its credential is lost.
     fenced: Option<FencedClient>,
+    /// The audit record to report once this admitted client session starts
+    /// (#6189).
+    access_audit: Option<crate::access_audit::ClientAccessOpened>,
 }
 
 /// The message a client reads when a re-check refuses its access.
@@ -214,6 +220,7 @@ impl ProductionAuthorizer {
                 proof: Some(proof),
                 client_access: None,
                 fenced: None,
+                access_audit: None,
             });
         }
         // A peer token never authenticates a client session.
@@ -234,7 +241,7 @@ impl ProductionAuthorizer {
         let authentication = authenticate_headers_with_context(&self.auth, headers)
             .await
             .map_err(|error| app_error_to_wire(&error, request_id))?;
-        let environment_id = match authorize_client(
+        let authorized = match authorize_client(
             &self.state,
             &authentication,
             hello.org_id.trim(),
@@ -242,9 +249,10 @@ impl ProductionAuthorizer {
         )
         .await
         {
-            Ok(environment_id) => environment_id,
+            Ok(authorized) => authorized,
             Err(response) => return Err(response_to_connect_error(response).await),
         };
+        let environment_id = authorized.environment_id;
         let fenced = self
             .fence_client(headers, &authentication, hello.org_id.trim())
             .await?;
@@ -261,8 +269,34 @@ impl ProductionAuthorizer {
         {
             tracing::warn!(%environment_id, "coordinator could not ask for a suspended sandbox's wake");
         }
+        let peer_id = Uuid::new_v4();
+        let surface = crate::access_audit::surface_from_hello(
+            hello
+                .surface
+                .as_known()
+                .unwrap_or(CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED),
+        );
+        let actor = match &authentication.credential {
+            CredentialContext::ApiKey { key_id, .. } => {
+                crate::access_audit::ClientAccessActor::ApiKey {
+                    key_id: key_id.clone(),
+                }
+            }
+            _ => crate::access_audit::ClientAccessActor::User {
+                user_id: authentication.user.user_id.clone(),
+                role: crate::access_audit::role_from_org_role(&authorized.org_role),
+            },
+        };
+        let access_audit = Some(crate::access_audit::ClientAccessOpened {
+            environment_id,
+            surface,
+            actor,
+            client_ip: codewire_server_core::client_address::forwarded_client_ip(headers),
+            opened_at: chrono::Utc::now(),
+            session_key: peer_id,
+        });
         Ok(AuthorizedPeer {
-            peer_id: Uuid::new_v4(),
+            peer_id,
             principal: Principal::User(authentication.user.user_id.clone()),
             sidecar_id: Some(environment_id),
             kind: PeerKind::Client,
@@ -274,6 +308,7 @@ impl ProductionAuthorizer {
                 environment_id: hello.environment_id.trim().to_owned(),
             })),
             fenced: Some(fenced),
+            access_audit,
         })
     }
 
@@ -365,6 +400,7 @@ struct CoordinateService {
     context: SessionContext,
     authorizer: Arc<dyn CoordinateAuthorizer>,
     checks: PeerChecks,
+    access_audit: Option<Arc<dyn crate::access_audit::AccessReports>>,
 }
 
 #[allow(refining_impl_trait)]
@@ -390,7 +426,8 @@ impl CoordinatorService for CoordinateService {
         let peer = self.authorizer.authorize(&ctx, hello).await?;
 
         let (tx, rx) = mpsc::channel(16);
-        let session = run_peer_session(
+        let access_audit = self.access_audit.clone().zip(peer.access_audit);
+        let session = run_peer_session_with_audit(
             ConnectSource {
                 requests,
                 peer_id: peer.peer_id,
@@ -411,6 +448,7 @@ impl CoordinatorService for CoordinateService {
             Some(self.checks.clone()),
             peer.client_access,
             peer.fenced,
+            access_audit,
         );
         // Outside this request's span on purpose: the session outlives its
         // admission, and inside the span every statement it ever runs would
@@ -651,6 +689,7 @@ mod tests {
                         }),
                         client_access: None,
                         fenced: None,
+                        access_audit: None,
                     })
                 } else {
                     Ok(AuthorizedPeer {
@@ -661,6 +700,7 @@ mod tests {
                         proof: None,
                         client_access: None,
                         fenced: None,
+                        access_audit: None,
                     })
                 }
             })

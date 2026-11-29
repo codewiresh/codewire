@@ -10,11 +10,22 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class CoordinateClientSurface(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    COORDINATE_CLIENT_SURFACE_UNSPECIFIED: _ClassVar[CoordinateClientSurface]
+    COORDINATE_CLIENT_SURFACE_TERMINAL: _ClassVar[CoordinateClientSurface]
+    COORDINATE_CLIENT_SURFACE_SSH: _ClassVar[CoordinateClientSurface]
+    COORDINATE_CLIENT_SURFACE_EXEC: _ClassVar[CoordinateClientSurface]
+
 class MeshCoordinateRole(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     MESH_COORDINATE_ROLE_UNSPECIFIED: _ClassVar[MeshCoordinateRole]
     MESH_COORDINATE_ROLE_PEER: _ClassVar[MeshCoordinateRole]
     MESH_COORDINATE_ROLE_DIAL: _ClassVar[MeshCoordinateRole]
+COORDINATE_CLIENT_SURFACE_UNSPECIFIED: CoordinateClientSurface
+COORDINATE_CLIENT_SURFACE_TERMINAL: CoordinateClientSurface
+COORDINATE_CLIENT_SURFACE_SSH: CoordinateClientSurface
+COORDINATE_CLIENT_SURFACE_EXEC: CoordinateClientSurface
 MESH_COORDINATE_ROLE_UNSPECIFIED: MeshCoordinateRole
 MESH_COORDINATE_ROLE_PEER: MeshCoordinateRole
 MESH_COORDINATE_ROLE_DIAL: MeshCoordinateRole
@@ -65,12 +76,14 @@ class CoordinateProof(_message.Message):
     def __init__(self, peer_token: _Optional[str] = ...) -> None: ...
 
 class CoordinateHello(_message.Message):
-    __slots__ = ("org_id", "environment_id")
+    __slots__ = ("org_id", "environment_id", "surface")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    SURFACE_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     environment_id: str
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ...) -> None: ...
+    surface: CoordinateClientSurface
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., surface: _Optional[_Union[CoordinateClientSurface, str]] = ...) -> None: ...
 
 class MeshCoordinatorServiceCoordinateRequest(_message.Message):
     __slots__ = ("node", "hello", "ping", "subscribe")

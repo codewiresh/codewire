@@ -1214,13 +1214,13 @@ is not admission. Subsequent admission replies are protocol errors.
 
 The optional `codewire-server-core/kubernetes-identity` verifier has fixed
 purposes: credential relay, credential workspace, workspace binding, egress,
-egress node and credential service. Their audiences are distinct. A caller
+egress node, credential service and coordinator. Their audiences are distinct. A caller
 cannot choose an arbitrary audience or substitute a token issued for another
 purpose. They are `codewire.internal.credential-relay.v1`,
 `codewire.internal.credential-workspace.v1`,
 `codewire.internal.workspace-binding.v1`, `codewire.internal.egress.v1`,
-`codewire.internal.egress-node.v1` and
-`codewire.internal.credential-service.v1`. These are Kubernetes projected Pod
+`codewire.internal.egress-node.v1`, `codewire.internal.credential-service.v1`
+and `codewire.internal.coordinator.v1`. These are Kubernetes projected Pod
 tokens, not another Codewire user bearer flavor.
 
 Credential use reports (#6189): the credential service presents its
@@ -1229,6 +1229,14 @@ internal listener. Only the `codewire-credential-service` ServiceAccount may
 present that audience, and orchestration also requires the Pod to be in its
 own namespace. The report names a workspace Pod; orchestration files its uses
 under that Pod's own binding, never an environment the report names.
+
+Coordinator access reports (#6189): the coordinator presents its coordinator
+token to orchestration's `SandboxAuditService` on the internal listener. Only
+the `codewire-coordinator` ServiceAccount may present that audience, and
+orchestration also requires the Pod to be in its own namespace. Orchestration
+accepts only access reports from it and files a report only when the
+environment exists and the reported user or API key belongs to its
+organization.
 
 Egress (#4000): a broker-mode workspace Pod presents its egress token, for
 the sandbox ServiceAccount, to cw-egress on its node, which forwards it to

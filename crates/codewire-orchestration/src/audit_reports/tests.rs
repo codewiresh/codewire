@@ -11,7 +11,8 @@ use axum::http::{Request, Response, StatusCode, header::AUTHORIZATION};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use codewire_daemon_proto::{
-    CREDENTIAL_SERVICE_SERVICE_ACCOUNT, EGRESS_NODE_SERVICE_ACCOUNT, SANDBOX_SERVICE_ACCOUNT,
+    COORDINATOR_SERVICE_ACCOUNT, CREDENTIAL_SERVICE_SERVICE_ACCOUNT, EGRESS_NODE_SERVICE_ACCOUNT,
+    SANDBOX_SERVICE_ACCOUNT,
 };
 use http_body_util::BodyExt as _;
 use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewStatus, UserInfo};
@@ -102,8 +103,10 @@ fn app(client: kube::Client) -> axum::Router {
         attestation: driver,
         server_namespace: SERVER.into(),
         pool: unreachable_pool(),
+        lease_owner: LeaseOwner::none(),
         unbound: AtomicU64::new(0),
         foreign: AtomicU64::new(0),
+        unmatched_access: AtomicU64::new(0),
     })))
 }
 
@@ -292,5 +295,223 @@ fn a_credential_use_event_carries_only_its_allowed_fields() {
         assert_eq!(names, allowed);
         assert_eq!(fields["action"], "used");
         assert_eq!(fields["name"], "Team OpenAI");
+    }
+}
+
+async fn call_path(
+    app: axum::Router,
+    path: &str,
+    bearer: Option<String>,
+    body: Value,
+) -> StatusCode {
+    let mut request = Request::post(path).header("content-type", "application/json");
+    if let Some(bearer) = bearer {
+        request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    let request = request
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), app.oneshot(request))
+        .await
+        .expect("the call answers")
+        .unwrap()
+        .status()
+}
+
+fn coordinator_opened_report(surface: &str) -> Value {
+    let now = now_ms();
+    json!({
+        "environmentId": POD,
+        "surface": surface,
+        "user": {
+            "userId": "user-1",
+            "role": "COORDINATOR_ACCESS_ROLE_ADMIN",
+        },
+        "clientIp": "203.0.113.7",
+        "openedUnixMs": now.to_string(),
+        "sessionKey": "11111111-1111-4111-8111-111111111111",
+    })
+}
+
+fn coordinator_closed_report() -> Value {
+    let now = now_ms();
+    json!({
+        "environmentId": POD,
+        "sessionKey": "11111111-1111-4111-8111-111111111111",
+        "closedUnixMs": now.to_string(),
+    })
+}
+
+#[tokio::test]
+async fn only_the_coordinator_in_this_namespace_reports_coordinator_access() {
+    let opened_path = "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessOpened";
+    let closed_path = "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessClosed";
+    // The coordinator cannot report credential uses.
+    assert_eq!(
+        call(
+            app(cluster(SERVER, COORDINATOR_SERVICE_ACCOUNT)),
+            Some(token()),
+            report(),
+        )
+        .await,
+        PERMISSION_DENIED
+    );
+    // No other service account, nor coordinator in another namespace, may
+    // report coordinator access.
+    for (namespace, account) in [
+        (SERVER, CREDENTIAL_SERVICE_SERVICE_ACCOUNT),
+        (SERVER, EGRESS_NODE_SERVICE_ACCOUNT),
+        (SERVER, SANDBOX_SERVICE_ACCOUNT),
+        (
+            SERVER,
+            codewire_daemon_proto::CREDENTIAL_RELAY_SERVICE_ACCOUNT,
+        ),
+        ("elsewhere", COORDINATOR_SERVICE_ACCOUNT),
+    ] {
+        assert_eq!(
+            call_path(
+                app(cluster(namespace, account)),
+                opened_path,
+                Some(token()),
+                coordinator_opened_report("COORDINATOR_ACCESS_SURFACE_TERMINAL"),
+            )
+            .await,
+            PERMISSION_DENIED,
+            "opened: {account} in {namespace}"
+        );
+        assert_eq!(
+            call_path(
+                app(cluster(namespace, account)),
+                closed_path,
+                Some(token()),
+                coordinator_closed_report(),
+            )
+            .await,
+            PERMISSION_DENIED,
+            "closed: {account} in {namespace}"
+        );
+    }
+    let coordinator = || app(cluster(SERVER, COORDINATOR_SERVICE_ACCOUNT));
+    assert_eq!(
+        call_path(
+            coordinator(),
+            opened_path,
+            None,
+            coordinator_opened_report("COORDINATOR_ACCESS_SURFACE_TERMINAL"),
+        )
+        .await,
+        UNAUTHENTICATED
+    );
+    assert_eq!(
+        call_path(
+            coordinator(),
+            opened_path,
+            Some(token()),
+            json!({"environmentId": "not-a-uuid"}),
+        )
+        .await,
+        INVALID_ARGUMENT
+    );
+    for surface in [
+        "COORDINATOR_ACCESS_SURFACE_TERMINAL",
+        "COORDINATOR_ACCESS_SURFACE_SSH",
+        "COORDINATOR_ACCESS_SURFACE_EXEC",
+    ] {
+        assert_eq!(
+            call_path(
+                coordinator(),
+                opened_path,
+                Some(token()),
+                coordinator_opened_report(surface),
+            )
+            .await,
+            UNAVAILABLE,
+            "valid {surface} report reaches the database"
+        );
+    }
+    assert_eq!(
+        call_path(
+            coordinator(),
+            closed_path,
+            Some(token()),
+            coordinator_closed_report(),
+        )
+        .await,
+        UNAVAILABLE
+    );
+}
+
+#[test]
+fn coordinator_access_reports_parse_valid_shapes_and_reject_malformed() {
+    use codewire_proto::codewire::internal::v1::CoordinatorAccessUser;
+    let now = Utc::now();
+    let ms = u64::try_from(now.timestamp_millis()).unwrap();
+    let base = ReportCoordinatorAccessOpenedRequest {
+        environment_id: POD.into(),
+        surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_TERMINAL.into(),
+        actor: Some(report_coordinator_access_opened_request::Actor::User(
+            Box::new(CoordinatorAccessUser {
+                user_id: "user-1".into(),
+                role: CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_ADMIN.into(),
+                ..Default::default()
+            }),
+        )),
+        client_ip: "203.0.113.7".into(),
+        opened_unix_ms: ms,
+        session_key: "11111111-1111-4111-8111-111111111111".into(),
+        ..Default::default()
+    };
+    let parsed = parse_coordinator_access_opened(&base, now).expect("valid terminal");
+    assert_eq!(parsed.surface, Surface::Terminal);
+    assert_eq!(parsed.client_ip, Some("203.0.113.7".parse().unwrap()));
+    assert_eq!(
+        parsed.session_key.as_deref(),
+        Some("11111111-1111-4111-8111-111111111111")
+    );
+    // Exec needs no session_key and ignores an empty client_ip.
+    let exec = ReportCoordinatorAccessOpenedRequest {
+        surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_EXEC.into(),
+        actor: Some(report_coordinator_access_opened_request::Actor::ApiKeyId(
+            "key-1".into(),
+        )),
+        client_ip: String::new(),
+        session_key: String::new(),
+        ..base.clone()
+    };
+    let parsed_exec = parse_coordinator_access_opened(&exec, now).expect("valid exec");
+    assert_eq!(parsed_exec.surface, Surface::Exec);
+    assert_eq!(parsed_exec.client_ip, None);
+    assert_eq!(parsed_exec.session_key, None);
+
+    for malformed in [
+        ReportCoordinatorAccessOpenedRequest {
+            environment_id: "not-a-uuid".into(),
+            ..base.clone()
+        },
+        ReportCoordinatorAccessOpenedRequest {
+            surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_UNSPECIFIED.into(),
+            ..base.clone()
+        },
+        ReportCoordinatorAccessOpenedRequest {
+            actor: None,
+            ..base.clone()
+        },
+        ReportCoordinatorAccessOpenedRequest {
+            client_ip: "not-an-ip".into(),
+            ..base.clone()
+        },
+        ReportCoordinatorAccessOpenedRequest {
+            session_key: String::new(),
+            ..base.clone()
+        },
+        ReportCoordinatorAccessOpenedRequest {
+            opened_unix_ms: ms - 3 * 3_600_000,
+            ..base.clone()
+        },
+    ] {
+        assert!(
+            parse_coordinator_access_opened(&malformed, now).is_none(),
+            "{malformed:?}"
+        );
     }
 }

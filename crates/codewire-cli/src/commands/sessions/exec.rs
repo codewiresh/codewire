@@ -60,7 +60,7 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             client,
             ..
         } => {
-            let connected = codewire_client::tailnet_session::EnvironmentTailnet::connect(
+            let connected = codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
                 &client,
                 &org_id,
                 &environment_id,

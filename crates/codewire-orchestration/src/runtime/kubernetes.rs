@@ -68,6 +68,8 @@ pub struct KubernetesDriver {
     /// TokenReview of the credential service reporting credential uses
     /// (#6189).
     credential_service_reviewer: KubernetesPodIdentityVerifier,
+    /// TokenReview of the coordinator reporting tailnet client access (#6189).
+    coordinator_reviewer: KubernetesPodIdentityVerifier,
 }
 
 impl KubernetesDriver {
@@ -96,6 +98,10 @@ impl KubernetesDriver {
             credential_service_reviewer: KubernetesPodIdentityVerifier::new(
                 Some(client.clone()),
                 PodIdentityPurpose::CredentialService,
+            ),
+            coordinator_reviewer: KubernetesPodIdentityVerifier::new(
+                Some(client.clone()),
+                PodIdentityPurpose::Coordinator,
             ),
             client,
             pool_memory: Mutex::default(),
@@ -382,6 +388,16 @@ impl RuntimeAttestation for KubernetesDriver {
         namespace: &str,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
         self.credential_service_reviewer
+            .authenticate_in(headers, namespace)
+            .await
+    }
+
+    async fn review_coordinator(
+        &self,
+        headers: &axum::http::HeaderMap,
+        namespace: &str,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError> {
+        self.coordinator_reviewer
             .authenticate_in(headers, namespace)
             .await
     }

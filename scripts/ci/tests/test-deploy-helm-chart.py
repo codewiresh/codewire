@@ -45,6 +45,7 @@ GENERATED_SUFFIX = re.compile(r"-[a-z0-9]{10}$")
 # The Rust services, alike in every environment.
 _SERVICES = {
     ("Deployment", "codewire-coordinator"),
+    ("ServiceAccount", "codewire-coordinator"),
     ("Service", "codewire-coordinator"),
     ("Deployment", "codewire-idp"),
     ("Service", "codewire-idp"),

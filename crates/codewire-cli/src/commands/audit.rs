@@ -200,7 +200,19 @@ pub(crate) fn parse_when(value: &str) -> anyhow::Result<Range> {
     anyhow::bail!("the value {value:?} is not a duration such as 24h or 90d, nor a time")
 }
 
+/// The refusal when `cw audit` targets a local VM (SPEC.md "Sandbox audit log").
+pub(crate) fn local_vm_audit_refusal(name: &str) -> anyhow::Error {
+    let name = super::environment::progress::terminal_text(name);
+    crate::error_report::with_next_step(
+        anyhow::anyhow!("the environment {name} is a local VM, and local VMs have no audit log"),
+        format!("cw --local policy log {name}"),
+    )
+}
+
 pub(crate) async fn handle(globals: &Globals, args: AuditArgs) -> anyhow::Result<()> {
+    if globals.placement == Some(crate::EnvironmentPlacement::Local) {
+        return Err(local_vm_audit_refusal(&args.env));
+    }
     anyhow::ensure!(
         (1..=1_000).contains(&args.limit),
         "--limit is from 1 to 1000"
@@ -218,12 +230,7 @@ pub(crate) async fn handle(globals: &Globals, args: AuditArgs) -> anyhow::Result
     let environment_id = match target {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         super::environment::UnifiedEnvironmentTarget::NativeLocal(name) => {
-            return Err(crate::error_report::with_next_step(
-                anyhow::anyhow!(
-                    "the environment {name} is a local VM, and local VMs have no audit log"
-                ),
-                format!("cw --local policy log {name}"),
-            ));
+            return Err(local_vm_audit_refusal(&name));
         }
         super::environment::UnifiedEnvironmentTarget::Platform(id) => id,
     };

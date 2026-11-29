@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n(codewire/internal/v1/sandbox_audit.proto\x12\x14\x63odewire.internal.v1\"o\n\x1bReportCredentialUsesRequest\x12\x17\n\x07pod_uid\x18\x01 \x01(\tR\x06podUid\x12\x37\n\x04uses\x18\x02 \x03(\x0b\x32#.codewire.internal.v1.CredentialUseR\x04uses\"\xe5\x01\n\rCredentialUse\x12#\n\rcredential_id\x18\x01 \x01(\tR\x0c\x63redentialId\x12\x1a\n\x08provider\x18\x02 \x01(\tR\x08provider\x12\x12\n\x04host\x18\x03 \x01(\tR\x04host\x12#\n\rhost_withheld\x18\x04 \x01(\x08R\x0chostWithheld\x12\"\n\rfirst_unix_ms\x18\x05 \x01(\x04R\x0b\x66irstUnixMs\x12 \n\x0clast_unix_ms\x18\x06 \x01(\x04R\nlastUnixMs\x12\x14\n\x05\x63ount\x18\x07 \x01(\x04R\x05\x63ount\"\x1e\n\x1cReportCredentialUsesResponse2\x94\x01\n\x13SandboxAuditService\x12}\n\x14ReportCredentialUses\x12\x31.codewire.internal.v1.ReportCredentialUsesRequest\x1a\x32.codewire.internal.v1.ReportCredentialUsesResponseB\xeb\x01\n\x18\x63om.codewire.internal.v1B\x11SandboxAuditProtoP\x01ZJgithub.com/codewiresh/codewire/libs/gen-go/codewire/internal/v1;internalv1\xa2\x02\x03\x43IX\xaa\x02\x14\x43odewire.Internal.V1\xca\x02\x14\x43odewire\\Internal\\V1\xe2\x02 Codewire\\Internal\\V1\\GPBMetadata\xea\x02\x16\x43odewire::Internal::V1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n(codewire/internal/v1/sandbox_audit.proto\x12\x14\x63odewire.internal.v1\"o\n\x1bReportCredentialUsesRequest\x12\x17\n\x07pod_uid\x18\x01 \x01(\tR\x06podUid\x12\x37\n\x04uses\x18\x02 \x03(\x0b\x32#.codewire.internal.v1.CredentialUseR\x04uses\"\xe5\x01\n\rCredentialUse\x12#\n\rcredential_id\x18\x01 \x01(\tR\x0c\x63redentialId\x12\x1a\n\x08provider\x18\x02 \x01(\tR\x08provider\x12\x12\n\x04host\x18\x03 \x01(\tR\x04host\x12#\n\rhost_withheld\x18\x04 \x01(\x08R\x0chostWithheld\x12\"\n\rfirst_unix_ms\x18\x05 \x01(\x04R\x0b\x66irstUnixMs\x12 \n\x0clast_unix_ms\x18\x06 \x01(\x04R\nlastUnixMs\x12\x14\n\x05\x63ount\x18\x07 \x01(\x04R\x05\x63ount\"\x1e\n\x1cReportCredentialUsesResponse\"q\n\x15\x43oordinatorAccessUser\x12\x17\n\x07user_id\x18\x01 \x01(\tR\x06userId\x12?\n\x04role\x18\x02 \x01(\x0e\x32+.codewire.internal.v1.CoordinatorAccessRoleR\x04role\"\xe7\x02\n$ReportCoordinatorAccessOpenedRequest\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12H\n\x07surface\x18\x02 \x01(\x0e\x32..codewire.internal.v1.CoordinatorAccessSurfaceR\x07surface\x12\x41\n\x04user\x18\x03 \x01(\x0b\x32+.codewire.internal.v1.CoordinatorAccessUserH\x00R\x04user\x12\x1e\n\napi_key_id\x18\x04 \x01(\tH\x00R\x08\x61piKeyId\x12\x1b\n\tclient_ip\x18\x05 \x01(\tR\x08\x63lientIp\x12$\n\x0eopened_unix_ms\x18\x06 \x01(\x04R\x0copenedUnixMs\x12\x1f\n\x0bsession_key\x18\x07 \x01(\tR\nsessionKeyB\x07\n\x05\x61\x63tor\"\'\n%ReportCoordinatorAccessOpenedResponse\"\x94\x01\n$ReportCoordinatorAccessClosedRequest\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1f\n\x0bsession_key\x18\x02 \x01(\tR\nsessionKey\x12$\n\x0e\x63losed_unix_ms\x18\x03 \x01(\x04R\x0c\x63losedUnixMs\"\'\n%ReportCoordinatorAccessClosedResponse*\xb8\x01\n\x18\x43oordinatorAccessSurface\x12*\n&COORDINATOR_ACCESS_SURFACE_UNSPECIFIED\x10\x00\x12\'\n#COORDINATOR_ACCESS_SURFACE_TERMINAL\x10\x01\x12\"\n\x1e\x43OORDINATOR_ACCESS_SURFACE_SSH\x10\x02\x12#\n\x1f\x43OORDINATOR_ACCESS_SURFACE_EXEC\x10\x03*\xcd\x01\n\x15\x43oordinatorAccessRole\x12\'\n#COORDINATOR_ACCESS_ROLE_UNSPECIFIED\x10\x00\x12!\n\x1d\x43OORDINATOR_ACCESS_ROLE_OWNER\x10\x01\x12!\n\x1d\x43OORDINATOR_ACCESS_ROLE_ADMIN\x10\x02\x12\"\n\x1e\x43OORDINATOR_ACCESS_ROLE_MEMBER\x10\x03\x12!\n\x1d\x43OORDINATOR_ACCESS_ROLE_STAFF\x10\x04\x32\xca\x03\n\x13SandboxAuditService\x12}\n\x14ReportCredentialUses\x12\x31.codewire.internal.v1.ReportCredentialUsesRequest\x1a\x32.codewire.internal.v1.ReportCredentialUsesResponse\x12\x98\x01\n\x1dReportCoordinatorAccessOpened\x12:.codewire.internal.v1.ReportCoordinatorAccessOpenedRequest\x1a;.codewire.internal.v1.ReportCoordinatorAccessOpenedResponse\x12\x98\x01\n\x1dReportCoordinatorAccessClosed\x12:.codewire.internal.v1.ReportCoordinatorAccessClosedRequest\x1a;.codewire.internal.v1.ReportCoordinatorAccessClosedResponseB\xeb\x01\n\x18\x63om.codewire.internal.v1B\x11SandboxAuditProtoP\x01ZJgithub.com/codewiresh/codewire/libs/gen-go/codewire/internal/v1;internalv1\xa2\x02\x03\x43IX\xaa\x02\x14\x43odewire.Internal.V1\xca\x02\x14\x43odewire\\Internal\\V1\xe2\x02 Codewire\\Internal\\V1\\GPBMetadata\xea\x02\x16\x43odewire::Internal::V1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,12 +32,26 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'codewire.internal.v1.sandbo
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'\n\030com.codewire.internal.v1B\021SandboxAuditProtoP\001ZJgithub.com/codewiresh/codewire/libs/gen-go/codewire/internal/v1;internalv1\242\002\003CIX\252\002\024Codewire.Internal.V1\312\002\024Codewire\\Internal\\V1\342\002 Codewire\\Internal\\V1\\GPBMetadata\352\002\026Codewire::Internal::V1'
+  _globals['_COORDINATORACCESSSURFACE']._serialized_start=1154
+  _globals['_COORDINATORACCESSSURFACE']._serialized_end=1338
+  _globals['_COORDINATORACCESSROLE']._serialized_start=1341
+  _globals['_COORDINATORACCESSROLE']._serialized_end=1546
   _globals['_REPORTCREDENTIALUSESREQUEST']._serialized_start=66
   _globals['_REPORTCREDENTIALUSESREQUEST']._serialized_end=177
   _globals['_CREDENTIALUSE']._serialized_start=180
   _globals['_CREDENTIALUSE']._serialized_end=409
   _globals['_REPORTCREDENTIALUSESRESPONSE']._serialized_start=411
   _globals['_REPORTCREDENTIALUSESRESPONSE']._serialized_end=441
-  _globals['_SANDBOXAUDITSERVICE']._serialized_start=444
-  _globals['_SANDBOXAUDITSERVICE']._serialized_end=592
+  _globals['_COORDINATORACCESSUSER']._serialized_start=443
+  _globals['_COORDINATORACCESSUSER']._serialized_end=556
+  _globals['_REPORTCOORDINATORACCESSOPENEDREQUEST']._serialized_start=559
+  _globals['_REPORTCOORDINATORACCESSOPENEDREQUEST']._serialized_end=918
+  _globals['_REPORTCOORDINATORACCESSOPENEDRESPONSE']._serialized_start=920
+  _globals['_REPORTCOORDINATORACCESSOPENEDRESPONSE']._serialized_end=959
+  _globals['_REPORTCOORDINATORACCESSCLOSEDREQUEST']._serialized_start=962
+  _globals['_REPORTCOORDINATORACCESSCLOSEDREQUEST']._serialized_end=1110
+  _globals['_REPORTCOORDINATORACCESSCLOSEDRESPONSE']._serialized_start=1112
+  _globals['_REPORTCOORDINATORACCESSCLOSEDRESPONSE']._serialized_end=1151
+  _globals['_SANDBOXAUDITSERVICE']._serialized_start=1549
+  _globals['_SANDBOXAUDITSERVICE']._serialized_end=2007
 # @@protoc_insertion_point(module_scope)

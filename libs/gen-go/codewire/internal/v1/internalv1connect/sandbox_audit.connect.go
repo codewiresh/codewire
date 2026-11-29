@@ -36,6 +36,12 @@ const (
 	// SandboxAuditServiceReportCredentialUsesProcedure is the fully-qualified name of the
 	// SandboxAuditService's ReportCredentialUses RPC.
 	SandboxAuditServiceReportCredentialUsesProcedure = "/codewire.internal.v1.SandboxAuditService/ReportCredentialUses"
+	// SandboxAuditServiceReportCoordinatorAccessOpenedProcedure is the fully-qualified name of the
+	// SandboxAuditService's ReportCoordinatorAccessOpened RPC.
+	SandboxAuditServiceReportCoordinatorAccessOpenedProcedure = "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessOpened"
+	// SandboxAuditServiceReportCoordinatorAccessClosedProcedure is the fully-qualified name of the
+	// SandboxAuditService's ReportCoordinatorAccessClosed RPC.
+	SandboxAuditServiceReportCoordinatorAccessClosedProcedure = "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessClosed"
 )
 
 // SandboxAuditServiceClient is a client for the codewire.internal.v1.SandboxAuditService service.
@@ -49,6 +55,18 @@ type SandboxAuditServiceClient interface {
 	// counted. An older orchestration answers UNIMPLEMENTED, which the caller
 	// drops quietly.
 	ReportCredentialUses(context.Context, *connect.Request[v1.ReportCredentialUsesRequest]) (*connect.Response[v1.ReportCredentialUsesResponse], error)
+	// A client session admitted to a Sandbox's tailnet by the coordinator. Only
+	// the coordinator may call it, with a token for the
+	// codewire.internal.coordinator.v1 audience. Orchestration verifies that the
+	// environment exists and that the reported user or API key belongs to its
+	// organization, and drops and counts any other report. Exec surfaces fold
+	// per actor, client IP and hour; terminal and SSH stay open under
+	// session_key until ReportCoordinatorAccessClosed arrives.
+	ReportCoordinatorAccessOpened(context.Context, *connect.Request[v1.ReportCoordinatorAccessOpenedRequest]) (*connect.Response[v1.ReportCoordinatorAccessOpenedResponse], error)
+	// Closes a terminal or SSH session previously opened by
+	// ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
+	// token for the codewire.internal.coordinator.v1 audience.
+	ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error)
 }
 
 // NewSandboxAuditServiceClient constructs a client for the codewire.internal.v1.SandboxAuditService
@@ -68,17 +86,43 @@ func NewSandboxAuditServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCredentialUses")),
 			connect.WithClientOptions(opts...),
 		),
+		reportCoordinatorAccessOpened: connect.NewClient[v1.ReportCoordinatorAccessOpenedRequest, v1.ReportCoordinatorAccessOpenedResponse](
+			httpClient,
+			baseURL+SandboxAuditServiceReportCoordinatorAccessOpenedProcedure,
+			connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessOpened")),
+			connect.WithClientOptions(opts...),
+		),
+		reportCoordinatorAccessClosed: connect.NewClient[v1.ReportCoordinatorAccessClosedRequest, v1.ReportCoordinatorAccessClosedResponse](
+			httpClient,
+			baseURL+SandboxAuditServiceReportCoordinatorAccessClosedProcedure,
+			connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessClosed")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // sandboxAuditServiceClient implements SandboxAuditServiceClient.
 type sandboxAuditServiceClient struct {
-	reportCredentialUses *connect.Client[v1.ReportCredentialUsesRequest, v1.ReportCredentialUsesResponse]
+	reportCredentialUses          *connect.Client[v1.ReportCredentialUsesRequest, v1.ReportCredentialUsesResponse]
+	reportCoordinatorAccessOpened *connect.Client[v1.ReportCoordinatorAccessOpenedRequest, v1.ReportCoordinatorAccessOpenedResponse]
+	reportCoordinatorAccessClosed *connect.Client[v1.ReportCoordinatorAccessClosedRequest, v1.ReportCoordinatorAccessClosedResponse]
 }
 
 // ReportCredentialUses calls codewire.internal.v1.SandboxAuditService.ReportCredentialUses.
 func (c *sandboxAuditServiceClient) ReportCredentialUses(ctx context.Context, req *connect.Request[v1.ReportCredentialUsesRequest]) (*connect.Response[v1.ReportCredentialUsesResponse], error) {
 	return c.reportCredentialUses.CallUnary(ctx, req)
+}
+
+// ReportCoordinatorAccessOpened calls
+// codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessOpened.
+func (c *sandboxAuditServiceClient) ReportCoordinatorAccessOpened(ctx context.Context, req *connect.Request[v1.ReportCoordinatorAccessOpenedRequest]) (*connect.Response[v1.ReportCoordinatorAccessOpenedResponse], error) {
+	return c.reportCoordinatorAccessOpened.CallUnary(ctx, req)
+}
+
+// ReportCoordinatorAccessClosed calls
+// codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessClosed.
+func (c *sandboxAuditServiceClient) ReportCoordinatorAccessClosed(ctx context.Context, req *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error) {
+	return c.reportCoordinatorAccessClosed.CallUnary(ctx, req)
 }
 
 // SandboxAuditServiceHandler is an implementation of the codewire.internal.v1.SandboxAuditService
@@ -93,6 +137,18 @@ type SandboxAuditServiceHandler interface {
 	// counted. An older orchestration answers UNIMPLEMENTED, which the caller
 	// drops quietly.
 	ReportCredentialUses(context.Context, *connect.Request[v1.ReportCredentialUsesRequest]) (*connect.Response[v1.ReportCredentialUsesResponse], error)
+	// A client session admitted to a Sandbox's tailnet by the coordinator. Only
+	// the coordinator may call it, with a token for the
+	// codewire.internal.coordinator.v1 audience. Orchestration verifies that the
+	// environment exists and that the reported user or API key belongs to its
+	// organization, and drops and counts any other report. Exec surfaces fold
+	// per actor, client IP and hour; terminal and SSH stay open under
+	// session_key until ReportCoordinatorAccessClosed arrives.
+	ReportCoordinatorAccessOpened(context.Context, *connect.Request[v1.ReportCoordinatorAccessOpenedRequest]) (*connect.Response[v1.ReportCoordinatorAccessOpenedResponse], error)
+	// Closes a terminal or SSH session previously opened by
+	// ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
+	// token for the codewire.internal.coordinator.v1 audience.
+	ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error)
 }
 
 // NewSandboxAuditServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -108,10 +164,26 @@ func NewSandboxAuditServiceHandler(svc SandboxAuditServiceHandler, opts ...conne
 		connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCredentialUses")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sandboxAuditServiceReportCoordinatorAccessOpenedHandler := connect.NewUnaryHandler(
+		SandboxAuditServiceReportCoordinatorAccessOpenedProcedure,
+		svc.ReportCoordinatorAccessOpened,
+		connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessOpened")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sandboxAuditServiceReportCoordinatorAccessClosedHandler := connect.NewUnaryHandler(
+		SandboxAuditServiceReportCoordinatorAccessClosedProcedure,
+		svc.ReportCoordinatorAccessClosed,
+		connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessClosed")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.SandboxAuditService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SandboxAuditServiceReportCredentialUsesProcedure:
 			sandboxAuditServiceReportCredentialUsesHandler.ServeHTTP(w, r)
+		case SandboxAuditServiceReportCoordinatorAccessOpenedProcedure:
+			sandboxAuditServiceReportCoordinatorAccessOpenedHandler.ServeHTTP(w, r)
+		case SandboxAuditServiceReportCoordinatorAccessClosedProcedure:
+			sandboxAuditServiceReportCoordinatorAccessClosedHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -123,4 +195,12 @@ type UnimplementedSandboxAuditServiceHandler struct{}
 
 func (UnimplementedSandboxAuditServiceHandler) ReportCredentialUses(context.Context, *connect.Request[v1.ReportCredentialUsesRequest]) (*connect.Response[v1.ReportCredentialUsesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.SandboxAuditService.ReportCredentialUses is not implemented"))
+}
+
+func (UnimplementedSandboxAuditServiceHandler) ReportCoordinatorAccessOpened(context.Context, *connect.Request[v1.ReportCoordinatorAccessOpenedRequest]) (*connect.Response[v1.ReportCoordinatorAccessOpenedResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessOpened is not implemented"))
+}
+
+func (UnimplementedSandboxAuditServiceHandler) ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessClosed is not implemented"))
 }

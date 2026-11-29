@@ -632,6 +632,7 @@ async fn derp_admission_knows_a_live_session_key_until_it_ends() {
         coordination: None,
         derp_map: crate::test_derp_map(),
         revocation: codewire_server_core::revocation::Fence::new(),
+        access_audit: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -706,6 +707,7 @@ async fn peer_relay_admission_sees_a_live_daemons_disco_key_as_its_own() {
         coordination: None,
         derp_map: crate::test_derp_map(),
         revocation: codewire_server_core::revocation::Fence::new(),
+        access_audit: None,
     };
     let check = |disco: &[u8], environment: Uuid| {
         let router = crate::derp_verify_router(state.clone());
@@ -1468,4 +1470,156 @@ async fn restored_sidecar_replaces_and_drops_old_tailnet_node_key() {
     drop(new_tx);
     ends(new_task).await;
     client_task.abort();
+}
+
+/// Tailnet client access is recorded once the client announces its first
+/// admitted node, never on a DERP-map probe that disconnects before sending a
+/// node, and never duplicated on subsequent node updates (#6189).
+#[tokio::test]
+async fn client_session_reports_access_on_first_admitted_node_and_skips_derp_probe() {
+    use std::sync::Mutex;
+
+    use codewire_proto::codewire::internal::v1::{CoordinatorAccessRole, CoordinatorAccessSurface};
+
+    use crate::access_audit::{
+        AccessReports, ClientAccessActor, ClientAccessClosed, ClientAccessOpened, ReportFailure,
+    };
+
+    #[derive(Default)]
+    struct SpyReports {
+        opened: Mutex<Vec<ClientAccessOpened>>,
+        closed: Mutex<Vec<ClientAccessClosed>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AccessReports for SpyReports {
+        async fn report_opened(&self, opened: &ClientAccessOpened) -> Result<(), ReportFailure> {
+            self.opened.lock().unwrap().push(opened.clone());
+            Ok(())
+        }
+        async fn report_closed(&self, closed: &ClientAccessClosed) -> Result<(), ReportFailure> {
+            self.closed.lock().unwrap().push(closed.clone());
+            Ok(())
+        }
+    }
+
+    let spy = Arc::new(SpyReports::default());
+    let peers = Arc::new(PeerRegistry::default());
+    let env_id = Uuid::new_v4();
+
+    // 1. DERP-map probe: connects, receives DerpMap, disconnects without sending a Node.
+    let probe_id = Uuid::new_v4();
+    let (probe_tx, probe_rx) = mpsc::unbounded_channel();
+    let (probe_out_tx, mut probe_out_rx) = mpsc::unbounded_channel();
+    let probe_task = tokio::spawn(run_peer_session_with_audit(
+        ChannelSource { rx: probe_rx },
+        ChannelSink { tx: probe_out_tx },
+        SessionContext {
+            peers: peers.clone(),
+            coordination: None,
+            derp_map: crate::test_derp_map(),
+            revocations: crate::test_revocations(),
+        },
+        SessionPeer {
+            peer_id: probe_id,
+            principal: Principal::User("u-1".into()),
+            sidecar_id: Some(env_id),
+            kind: PeerKind::Client,
+            transport: Transport::Connect,
+            proof: None,
+        },
+        None,
+        None,
+        None,
+        Some((
+            spy.clone(),
+            ClientAccessOpened {
+                environment_id: env_id,
+                surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_TERMINAL,
+                actor: ClientAccessActor::User {
+                    user_id: "u-1".into(),
+                    role: CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_MEMBER,
+                },
+                client_ip: Some("203.0.113.7".parse().unwrap()),
+                opened_at: chrono::Utc::now(),
+                session_key: probe_id,
+            },
+        )),
+    ));
+    assert!(matches!(
+        next_output(&mut probe_out_rx).await,
+        SessionOutput::DerpMap(_)
+    ));
+    drop(probe_tx);
+    ends(probe_task).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(spy.opened.lock().unwrap().is_empty());
+    assert!(spy.closed.lock().unwrap().is_empty());
+
+    // 2. Real client session: sends two Node updates, then disconnects.
+    let client_id = Uuid::new_v4();
+    let (client_tx, client_rx) = mpsc::unbounded_channel();
+    let (client_out_tx, mut client_out_rx) = mpsc::unbounded_channel();
+    let client_task = tokio::spawn(run_peer_session_with_audit(
+        ChannelSource { rx: client_rx },
+        ChannelSink { tx: client_out_tx },
+        SessionContext {
+            peers,
+            coordination: None,
+            derp_map: crate::test_derp_map(),
+            revocations: crate::test_revocations(),
+        },
+        SessionPeer {
+            peer_id: client_id,
+            principal: Principal::User("u-1".into()),
+            sidecar_id: Some(env_id),
+            kind: PeerKind::Client,
+            transport: Transport::Connect,
+            proof: None,
+        },
+        None,
+        None,
+        None,
+        Some((
+            spy.clone(),
+            ClientAccessOpened {
+                environment_id: env_id,
+                surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_TERMINAL,
+                actor: ClientAccessActor::User {
+                    user_id: "u-1".into(),
+                    role: CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_ADMIN,
+                },
+                client_ip: Some("192.0.2.44".parse().unwrap()),
+                opened_at: chrono::Utc::now(),
+                session_key: client_id,
+            },
+        )),
+    ));
+    assert!(matches!(
+        next_output(&mut client_out_rx).await,
+        SessionOutput::DerpMap(_)
+    ));
+    let node = sample_node(client_id, 1);
+    client_tx.send(SessionInput::Node(node.clone())).unwrap();
+    client_tx.send(SessionInput::Node(node)).unwrap();
+    for _ in 0..50 {
+        if !spy.opened.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(spy.opened.lock().unwrap().len(), 1);
+    assert!(spy.closed.lock().unwrap().is_empty());
+
+    drop(client_tx);
+    ends(client_task).await;
+    for _ in 0..50 {
+        if !spy.closed.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(spy.opened.lock().unwrap().len(), 1);
+    assert_eq!(spy.closed.lock().unwrap().len(), 1);
+    assert_eq!(spy.closed.lock().unwrap()[0].session_key, client_id);
 }

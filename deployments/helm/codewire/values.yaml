@@ -188,6 +188,14 @@ coordinator:
       valueFrom:
         fieldRef:
           fieldPath: status.podIP
+    # Sandbox audit log access reporting to orchestration's internal
+    # listener (8088, TLS-only, #6189).
+    - name: COORDINATOR_AUDIT_ORCHESTRATION_URL
+      value: https://codewire-orchestration.$(POD_NAMESPACE).svc.cluster.local:8088
+    - name: COORDINATOR_AUDIT_ORCHESTRATION_ROOTS
+      value: /run/codewire-orchestration-internal-roots/ca.crt
+    - name: COORDINATOR_AUDIT_TOKEN_FILE
+      value: /var/run/secrets/codewire/coordinator/token
   resources:
     requests:
       cpu: 50m

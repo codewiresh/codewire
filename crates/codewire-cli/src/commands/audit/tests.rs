@@ -339,3 +339,76 @@ fn json_holds_the_answer_with_each_events_own_fields_beside_its_common_ones() {
         })
     );
 }
+
+#[test]
+fn cloud_and_local_placement_flags_are_accepted_before_or_after_audit() {
+    use crate::{Cli, Command, EnvironmentPlacement};
+
+    for (argv, expected) in [
+        (vec!["cw", "audit", "walk-docs"], None),
+        (
+            vec!["cw", "--cloud", "audit", "walk-docs"],
+            Some(EnvironmentPlacement::Platform),
+        ),
+        (
+            vec!["cw", "audit", "--cloud", "walk-docs"],
+            Some(EnvironmentPlacement::Platform),
+        ),
+        (
+            vec!["cw", "audit", "walk-docs", "--cloud"],
+            Some(EnvironmentPlacement::Platform),
+        ),
+        (
+            vec!["cw", "--local", "audit", "walk-log"],
+            Some(EnvironmentPlacement::Local),
+        ),
+        (
+            vec!["cw", "audit", "--local", "walk-log"],
+            Some(EnvironmentPlacement::Local),
+        ),
+    ] {
+        let matches = crate::cli_command()
+            .try_get_matches_from(argv.clone())
+            .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+        let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
+        let placement = cli.placement().unwrap();
+        assert_eq!(placement, expected, "{argv:?}");
+        assert!(matches!(cli.command, Command::Audit(_)), "{argv:?}");
+        crate::validate_placement_scope(
+            &cli.command,
+            matches.subcommand_name().unwrap(),
+            placement,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn local_placement_refuses_cw_audit_with_policy_log_next_step() {
+    let globals = Globals {
+        server: None,
+        member: None,
+        placement: Some(crate::EnvironmentPlacement::Local),
+        org: None,
+    };
+    let args = AuditArgs {
+        env: "walk-log".into(),
+        kinds: Vec::new(),
+        since: None,
+        until: None,
+        limit: 100,
+        cursor: None,
+        output: OutputFormat::Text,
+    };
+    let error = handle(&globals, args).await.unwrap_err();
+    let rendered = crate::error_report::render(
+        &error,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    );
+    assert_eq!(
+        rendered,
+        "✗ The environment walk-log is a local VM, and local VMs have no audit log\n\
+         → cw --local policy log walk-log\n"
+    );
+}

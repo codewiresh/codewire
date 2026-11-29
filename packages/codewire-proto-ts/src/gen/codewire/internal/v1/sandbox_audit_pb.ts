@@ -2,15 +2,15 @@
 // @generated from file codewire/internal/v1/sandbox_audit.proto (package codewire.internal.v1, syntax proto3)
 /* eslint-disable */
 
-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
+import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
 
 /**
  * Describes the file codewire/internal/v1/sandbox_audit.proto.
  */
 export const file_codewire_internal_v1_sandbox_audit: GenFile = /*@__PURE__*/
-  fileDesc("Cihjb2Rld2lyZS9pbnRlcm5hbC92MS9zYW5kYm94X2F1ZGl0LnByb3RvEhRjb2Rld2lyZS5pbnRlcm5hbC52MSJhChtSZXBvcnRDcmVkZW50aWFsVXNlc1JlcXVlc3QSDwoHcG9kX3VpZBgBIAEoCRIxCgR1c2VzGAIgAygLMiMuY29kZXdpcmUuaW50ZXJuYWwudjEuQ3JlZGVudGlhbFVzZSKZAQoNQ3JlZGVudGlhbFVzZRIVCg1jcmVkZW50aWFsX2lkGAEgASgJEhAKCHByb3ZpZGVyGAIgASgJEgwKBGhvc3QYAyABKAkSFQoNaG9zdF93aXRoaGVsZBgEIAEoCBIVCg1maXJzdF91bml4X21zGAUgASgEEhQKDGxhc3RfdW5peF9tcxgGIAEoBBINCgVjb3VudBgHIAEoBCIeChxSZXBvcnRDcmVkZW50aWFsVXNlc1Jlc3BvbnNlMpQBChNTYW5kYm94QXVkaXRTZXJ2aWNlEn0KFFJlcG9ydENyZWRlbnRpYWxVc2VzEjEuY29kZXdpcmUuaW50ZXJuYWwudjEuUmVwb3J0Q3JlZGVudGlhbFVzZXNSZXF1ZXN0GjIuY29kZXdpcmUuaW50ZXJuYWwudjEuUmVwb3J0Q3JlZGVudGlhbFVzZXNSZXNwb25zZULrAQoYY29tLmNvZGV3aXJlLmludGVybmFsLnYxQhFTYW5kYm94QXVkaXRQcm90b1ABWkpnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvaW50ZXJuYWwvdjE7aW50ZXJuYWx2MaICA0NJWKoCFENvZGV3aXJlLkludGVybmFsLlYxygIUQ29kZXdpcmVcSW50ZXJuYWxcVjHiAiBDb2Rld2lyZVxJbnRlcm5hbFxWMVxHUEJNZXRhZGF0YeoCFkNvZGV3aXJlOjpJbnRlcm5hbDo6VjFiBnByb3RvMw");
+  fileDesc("Cihjb2Rld2lyZS9pbnRlcm5hbC92MS9zYW5kYm94X2F1ZGl0LnByb3RvEhRjb2Rld2lyZS5pbnRlcm5hbC52MSJhChtSZXBvcnRDcmVkZW50aWFsVXNlc1JlcXVlc3QSDwoHcG9kX3VpZBgBIAEoCRIxCgR1c2VzGAIgAygLMiMuY29kZXdpcmUuaW50ZXJuYWwudjEuQ3JlZGVudGlhbFVzZSKZAQoNQ3JlZGVudGlhbFVzZRIVCg1jcmVkZW50aWFsX2lkGAEgASgJEhAKCHByb3ZpZGVyGAIgASgJEgwKBGhvc3QYAyABKAkSFQoNaG9zdF93aXRoaGVsZBgEIAEoCBIVCg1maXJzdF91bml4X21zGAUgASgEEhQKDGxhc3RfdW5peF9tcxgGIAEoBBINCgVjb3VudBgHIAEoBCIeChxSZXBvcnRDcmVkZW50aWFsVXNlc1Jlc3BvbnNlImMKFUNvb3JkaW5hdG9yQWNjZXNzVXNlchIPCgd1c2VyX2lkGAEgASgJEjkKBHJvbGUYAiABKA4yKy5jb2Rld2lyZS5pbnRlcm5hbC52MS5Db29yZGluYXRvckFjY2Vzc1JvbGUimwIKJFJlcG9ydENvb3JkaW5hdG9yQWNjZXNzT3BlbmVkUmVxdWVzdBIWCg5lbnZpcm9ubWVudF9pZBgBIAEoCRI/CgdzdXJmYWNlGAIgASgOMi4uY29kZXdpcmUuaW50ZXJuYWwudjEuQ29vcmRpbmF0b3JBY2Nlc3NTdXJmYWNlEjsKBHVzZXIYAyABKAsyKy5jb2Rld2lyZS5pbnRlcm5hbC52MS5Db29yZGluYXRvckFjY2Vzc1VzZXJIABIUCgphcGlfa2V5X2lkGAQgASgJSAASEQoJY2xpZW50X2lwGAUgASgJEhYKDm9wZW5lZF91bml4X21zGAYgASgEEhMKC3Nlc3Npb25fa2V5GAcgASgJQgcKBWFjdG9yIicKJVJlcG9ydENvb3JkaW5hdG9yQWNjZXNzT3BlbmVkUmVzcG9uc2UiawokUmVwb3J0Q29vcmRpbmF0b3JBY2Nlc3NDbG9zZWRSZXF1ZXN0EhYKDmVudmlyb25tZW50X2lkGAEgASgJEhMKC3Nlc3Npb25fa2V5GAIgASgJEhYKDmNsb3NlZF91bml4X21zGAMgASgEIicKJVJlcG9ydENvb3JkaW5hdG9yQWNjZXNzQ2xvc2VkUmVzcG9uc2UquAEKGENvb3JkaW5hdG9yQWNjZXNzU3VyZmFjZRIqCiZDT09SRElOQVRPUl9BQ0NFU1NfU1VSRkFDRV9VTlNQRUNJRklFRBAAEicKI0NPT1JESU5BVE9SX0FDQ0VTU19TVVJGQUNFX1RFUk1JTkFMEAESIgoeQ09PUkRJTkFUT1JfQUNDRVNTX1NVUkZBQ0VfU1NIEAISIwofQ09PUkRJTkFUT1JfQUNDRVNTX1NVUkZBQ0VfRVhFQxADKs0BChVDb29yZGluYXRvckFjY2Vzc1JvbGUSJwojQ09PUkRJTkFUT1JfQUNDRVNTX1JPTEVfVU5TUEVDSUZJRUQQABIhCh1DT09SRElOQVRPUl9BQ0NFU1NfUk9MRV9PV05FUhABEiEKHUNPT1JESU5BVE9SX0FDQ0VTU19ST0xFX0FETUlOEAISIgoeQ09PUkRJTkFUT1JfQUNDRVNTX1JPTEVfTUVNQkVSEAMSIQodQ09PUkRJTkFUT1JfQUNDRVNTX1JPTEVfU1RBRkYQBDLKAwoTU2FuZGJveEF1ZGl0U2VydmljZRJ9ChRSZXBvcnRDcmVkZW50aWFsVXNlcxIxLmNvZGV3aXJlLmludGVybmFsLnYxLlJlcG9ydENyZWRlbnRpYWxVc2VzUmVxdWVzdBoyLmNvZGV3aXJlLmludGVybmFsLnYxLlJlcG9ydENyZWRlbnRpYWxVc2VzUmVzcG9uc2USmAEKHVJlcG9ydENvb3JkaW5hdG9yQWNjZXNzT3BlbmVkEjouY29kZXdpcmUuaW50ZXJuYWwudjEuUmVwb3J0Q29vcmRpbmF0b3JBY2Nlc3NPcGVuZWRSZXF1ZXN0GjsuY29kZXdpcmUuaW50ZXJuYWwudjEuUmVwb3J0Q29vcmRpbmF0b3JBY2Nlc3NPcGVuZWRSZXNwb25zZRKYAQodUmVwb3J0Q29vcmRpbmF0b3JBY2Nlc3NDbG9zZWQSOi5jb2Rld2lyZS5pbnRlcm5hbC52MS5SZXBvcnRDb29yZGluYXRvckFjY2Vzc0Nsb3NlZFJlcXVlc3QaOy5jb2Rld2lyZS5pbnRlcm5hbC52MS5SZXBvcnRDb29yZGluYXRvckFjY2Vzc0Nsb3NlZFJlc3BvbnNlQusBChhjb20uY29kZXdpcmUuaW50ZXJuYWwudjFCEVNhbmRib3hBdWRpdFByb3RvUAFaSmdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS9pbnRlcm5hbC92MTtpbnRlcm5hbHYxogIDQ0lYqgIUQ29kZXdpcmUuSW50ZXJuYWwuVjHKAhRDb2Rld2lyZVxJbnRlcm5hbFxWMeICIENvZGV3aXJlXEludGVybmFsXFYxXEdQQk1ldGFkYXRh6gIWQ29kZXdpcmU6OkludGVybmFsOjpWMWIGcHJvdG8z");
 
 /**
  * @generated from message codewire.internal.v1.ReportCredentialUsesRequest
@@ -117,6 +117,218 @@ export const ReportCredentialUsesResponseSchema: GenMessage<ReportCredentialUses
   messageDesc(file_codewire_internal_v1_sandbox_audit, 2);
 
 /**
+ * A user admitted by the coordinator, with the role it resolved.
+ *
+ * @generated from message codewire.internal.v1.CoordinatorAccessUser
+ */
+export type CoordinatorAccessUser = Message<"codewire.internal.v1.CoordinatorAccessUser"> & {
+  /**
+   * @generated from field: string user_id = 1;
+   */
+  userId: string;
+
+  /**
+   * @generated from field: codewire.internal.v1.CoordinatorAccessRole role = 2;
+   */
+  role: CoordinatorAccessRole;
+};
+
+/**
+ * Describes the message codewire.internal.v1.CoordinatorAccessUser.
+ * Use `create(CoordinatorAccessUserSchema)` to create a new message.
+ */
+export const CoordinatorAccessUserSchema: GenMessage<CoordinatorAccessUser> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_sandbox_audit, 3);
+
+/**
+ * @generated from message codewire.internal.v1.ReportCoordinatorAccessOpenedRequest
+ */
+export type ReportCoordinatorAccessOpenedRequest = Message<"codewire.internal.v1.ReportCoordinatorAccessOpenedRequest"> & {
+  /**
+   * The Sandbox UUID the coordinator checked access to.
+   *
+   * @generated from field: string environment_id = 1;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: codewire.internal.v1.CoordinatorAccessSurface surface = 2;
+   */
+  surface: CoordinatorAccessSurface;
+
+  /**
+   * @generated from oneof codewire.internal.v1.ReportCoordinatorAccessOpenedRequest.actor
+   */
+  actor: {
+    /**
+     * @generated from field: codewire.internal.v1.CoordinatorAccessUser user = 3;
+     */
+    value: CoordinatorAccessUser;
+    case: "user";
+  } | {
+    /**
+     * @generated from field: string api_key_id = 4;
+     */
+    value: string;
+    case: "apiKeyId";
+  } | { case: undefined; value?: undefined };
+
+  /**
+   * The public address the coordinator saw through its trusted proxies, never
+   * the client's tailnet address. Empty when no trusted proxy address arrived.
+   *
+   * @generated from field: string client_ip = 5;
+   */
+  clientIp: string;
+
+  /**
+   * When the coordinator admitted the client, as Unix milliseconds.
+   *
+   * @generated from field: uint64 opened_unix_ms = 6;
+   */
+  openedUnixMs: bigint;
+
+  /**
+   * Coordinator-chosen UUID for a non-folding session (terminal or SSH), used
+   * later by ReportCoordinatorAccessClosed. Ignored for exec.
+   *
+   * @generated from field: string session_key = 7;
+   */
+  sessionKey: string;
+};
+
+/**
+ * Describes the message codewire.internal.v1.ReportCoordinatorAccessOpenedRequest.
+ * Use `create(ReportCoordinatorAccessOpenedRequestSchema)` to create a new message.
+ */
+export const ReportCoordinatorAccessOpenedRequestSchema: GenMessage<ReportCoordinatorAccessOpenedRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_sandbox_audit, 4);
+
+/**
+ * @generated from message codewire.internal.v1.ReportCoordinatorAccessOpenedResponse
+ */
+export type ReportCoordinatorAccessOpenedResponse = Message<"codewire.internal.v1.ReportCoordinatorAccessOpenedResponse"> & {
+};
+
+/**
+ * Describes the message codewire.internal.v1.ReportCoordinatorAccessOpenedResponse.
+ * Use `create(ReportCoordinatorAccessOpenedResponseSchema)` to create a new message.
+ */
+export const ReportCoordinatorAccessOpenedResponseSchema: GenMessage<ReportCoordinatorAccessOpenedResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_sandbox_audit, 5);
+
+/**
+ * @generated from message codewire.internal.v1.ReportCoordinatorAccessClosedRequest
+ */
+export type ReportCoordinatorAccessClosedRequest = Message<"codewire.internal.v1.ReportCoordinatorAccessClosedRequest"> & {
+  /**
+   * @generated from field: string environment_id = 1;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string session_key = 2;
+   */
+  sessionKey: string;
+
+  /**
+   * @generated from field: uint64 closed_unix_ms = 3;
+   */
+  closedUnixMs: bigint;
+};
+
+/**
+ * Describes the message codewire.internal.v1.ReportCoordinatorAccessClosedRequest.
+ * Use `create(ReportCoordinatorAccessClosedRequestSchema)` to create a new message.
+ */
+export const ReportCoordinatorAccessClosedRequestSchema: GenMessage<ReportCoordinatorAccessClosedRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_sandbox_audit, 6);
+
+/**
+ * @generated from message codewire.internal.v1.ReportCoordinatorAccessClosedResponse
+ */
+export type ReportCoordinatorAccessClosedResponse = Message<"codewire.internal.v1.ReportCoordinatorAccessClosedResponse"> & {
+};
+
+/**
+ * Describes the message codewire.internal.v1.ReportCoordinatorAccessClosedResponse.
+ * Use `create(ReportCoordinatorAccessClosedResponseSchema)` to create a new message.
+ */
+export const ReportCoordinatorAccessClosedResponseSchema: GenMessage<ReportCoordinatorAccessClosedResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_sandbox_audit, 7);
+
+/**
+ * The surface a coordinator-admitted client opened on a Sandbox.
+ *
+ * @generated from enum codewire.internal.v1.CoordinatorAccessSurface
+ */
+export enum CoordinatorAccessSurface {
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_SURFACE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_SURFACE_TERMINAL = 1;
+   */
+  TERMINAL = 1,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_SURFACE_SSH = 2;
+   */
+  SSH = 2,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_SURFACE_EXEC = 3;
+   */
+  EXEC = 3,
+}
+
+/**
+ * Describes the enum codewire.internal.v1.CoordinatorAccessSurface.
+ */
+export const CoordinatorAccessSurfaceSchema: GenEnum<CoordinatorAccessSurface> = /*@__PURE__*/
+  enumDesc(file_codewire_internal_v1_sandbox_audit, 0);
+
+/**
+ * The role the coordinator resolved when admitting a user.
+ *
+ * @generated from enum codewire.internal.v1.CoordinatorAccessRole
+ */
+export enum CoordinatorAccessRole {
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_ROLE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_ROLE_OWNER = 1;
+   */
+  OWNER = 1,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_ROLE_ADMIN = 2;
+   */
+  ADMIN = 2,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_ROLE_MEMBER = 3;
+   */
+  MEMBER = 3,
+
+  /**
+   * @generated from enum value: COORDINATOR_ACCESS_ROLE_STAFF = 4;
+   */
+  STAFF = 4,
+}
+
+/**
+ * Describes the enum codewire.internal.v1.CoordinatorAccessRole.
+ */
+export const CoordinatorAccessRoleSchema: GenEnum<CoordinatorAccessRole> = /*@__PURE__*/
+  enumDesc(file_codewire_internal_v1_sandbox_audit, 1);
+
+/**
  * SandboxAuditService takes what other platform services saw happen to a
  * hosted Sandbox, for its audit log (SPEC.md "Sandbox audit log", "The other
  * sources"). It is served on orchestration's internal-connect listener only.
@@ -143,6 +355,34 @@ export const SandboxAuditService: GenService<{
     methodKind: "unary";
     input: typeof ReportCredentialUsesRequestSchema;
     output: typeof ReportCredentialUsesResponseSchema;
+  },
+  /**
+   * A client session admitted to a Sandbox's tailnet by the coordinator. Only
+   * the coordinator may call it, with a token for the
+   * codewire.internal.coordinator.v1 audience. Orchestration verifies that the
+   * environment exists and that the reported user or API key belongs to its
+   * organization, and drops and counts any other report. Exec surfaces fold
+   * per actor, client IP and hour; terminal and SSH stay open under
+   * session_key until ReportCoordinatorAccessClosed arrives.
+   *
+   * @generated from rpc codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessOpened
+   */
+  reportCoordinatorAccessOpened: {
+    methodKind: "unary";
+    input: typeof ReportCoordinatorAccessOpenedRequestSchema;
+    output: typeof ReportCoordinatorAccessOpenedResponseSchema;
+  },
+  /**
+   * Closes a terminal or SSH session previously opened by
+   * ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
+   * token for the codewire.internal.coordinator.v1 audience.
+   *
+   * @generated from rpc codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessClosed
+   */
+  reportCoordinatorAccessClosed: {
+    methodKind: "unary";
+    input: typeof ReportCoordinatorAccessClosedRequestSchema;
+    output: typeof ReportCoordinatorAccessClosedResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_codewire_internal_v1_sandbox_audit, 0);

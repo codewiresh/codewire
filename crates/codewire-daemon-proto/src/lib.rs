@@ -100,6 +100,13 @@ pub const EGRESS_NODE_SERVICE_ACCOUNT: &str = "codewire-egress";
 pub const CREDENTIAL_SERVICE_TOKEN_AUDIENCE: &str = "codewire.internal.credential-service.v1";
 /// The only service account that may present a credential-service token.
 pub const CREDENTIAL_SERVICE_SERVICE_ACCOUNT: &str = "codewire-credential-service";
+/// Exact projected-token purpose for the coordinator calling orchestration's
+/// `SandboxAuditService` to report client access (#6189). Orchestration
+/// accepts it only for [`COORDINATOR_SERVICE_ACCOUNT`] in its own (server)
+/// namespace.
+pub const COORDINATOR_TOKEN_AUDIENCE: &str = "codewire.internal.coordinator.v1";
+/// The only service account that may present a coordinator token.
+pub const COORDINATOR_SERVICE_ACCOUNT: &str = "codewire-coordinator";
 /// The most credential-use folds one binding holds between two reports, and
 /// so the most one `ReportCredentialUses` call carries (#6189). The broker
 /// bounds its folds by it and orchestration refuses a larger report whole, so

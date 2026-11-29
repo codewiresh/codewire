@@ -9,48 +9,67 @@
 //! each credential from its own records of what that binding's owner holds.
 //! It drops and counts the uses of a Pod it has no binding for, and of a
 //! credential the owner does not hold under the reported provider.
+//!
+//! `ReportCoordinatorAccessOpened` and `ReportCoordinatorAccessClosed` accept
+//! only the coordinator, by TokenReview of its own token for its own audience
+//! in this server's namespace. Orchestration checks that the reported
+//! environment exists and that the reported user or API key belongs to its
+//! organization, and drops and counts any other report.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use codewire_access::{CredentialId, ProviderId};
 use codewire_egress_policy::record::Destination;
+use codewire_proto::codewire::internal::v1::__buffa::oneof::report_coordinator_access_opened_request;
 use codewire_proto::codewire::internal::v1::{
-    CredentialUse, ReportCredentialUsesRequest, ReportCredentialUsesResponse, SandboxAuditService,
+    CoordinatorAccessRole, CoordinatorAccessSurface, CredentialUse,
+    ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse,
+    ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse,
+    ReportCredentialUsesRequest, ReportCredentialUsesResponse, SandboxAuditService,
 };
 use codewire_server_core::pod_identity::PodIdentityError;
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::audit::{self, Actor, Credentials, Event, What};
+use crate::audit::{self, Actor, Credentials, Event, Role, Surface, What};
+use crate::lease_owner::LeaseOwner;
 use crate::runtime::RuntimeAttestation;
 
 /// The most folds one report may carry: the credential service's bound for
 /// one binding between two reports, from the one shared value.
 pub const MAX_USES_PER_REPORT: usize = codewire_daemon_proto::CREDENTIAL_USES_PER_REPORT;
-/// How far a use may be from now. The credential service reports every few
-/// seconds and drops what it can't send, so an older or later use is a
-/// wrong clock, not a late report.
+/// How far a use or access timestamp may be from now. Services report
+/// immediately or every few seconds and drop what they can't send, so an
+/// older or later timestamp is a wrong clock, not a late report.
 const MAX_AGE: TimeDelta = TimeDelta::hours(2);
 const MAX_AHEAD: TimeDelta = TimeDelta::minutes(10);
 
 pub struct AuditReportState {
     pub attestation: Arc<dyn RuntimeAttestation>,
-    /// This server's namespace, which the credential service shares.
+    /// This server's namespace, which the credential service and coordinator
+    /// share.
     pub server_namespace: String,
     pub pool: PgPool,
+    /// This orchestration process's incarnation, which holds coordinator-opened
+    /// sessions in `sandbox_audit_pending` until they close.
+    pub lease_owner: LeaseOwner,
     /// Uses dropped because their Pod had no binding.
     pub unbound: AtomicU64,
     /// Uses dropped because their credential is not one the binding's owner
     /// holds, or not under the reported provider.
     pub foreign: AtomicU64,
+    /// Coordinator access reports dropped because the environment does not
+    /// exist or the reported actor does not belong to its organization.
+    pub unmatched_access: AtomicU64,
 }
 
 /// The internal app with `SandboxAuditService` mounted when the runtime can
-/// review the credential service's token; without one nothing is served.
+/// review callers' projected tokens; without one nothing is served.
 pub fn mount(
     app: codewire_server_core::http::AppBuilder,
     api: &crate::api::ApiState,
@@ -60,8 +79,10 @@ pub fn mount(
             attestation: runtime,
             server_namespace: api.sandbox_cfg.pod_namespace.clone(),
             pool: api.pool.clone(),
+            lease_owner: api.lease_owner.clone(),
             unbound: AtomicU64::new(0),
             foreign: AtomicU64::new(0),
+            unmatched_access: AtomicU64::new(0),
         }))),
         None => app,
     }
@@ -103,6 +124,10 @@ fn invalid_report() -> ConnectError {
     ConnectError::invalid_argument("the credential use report is not well formed")
 }
 
+fn invalid_access_report() -> ConnectError {
+    ConnectError::invalid_argument("the coordinator access report is not well formed")
+}
+
 impl AuditReportState {
     /// Only the credential service, in this server's namespace.
     async fn credential_service(&self, ctx: &RequestContext) -> Result<(), ConnectError> {
@@ -119,6 +144,25 @@ impl AuditReportState {
                 }
                 PodIdentityError::Unauthenticated => {
                     ConnectError::unauthenticated("credential service credential required")
+                }
+            })
+    }
+
+    /// Only the coordinator, in this server's namespace.
+    async fn coordinator(&self, ctx: &RequestContext) -> Result<(), ConnectError> {
+        self.attestation
+            .review_coordinator(ctx.headers(), &self.server_namespace)
+            .await
+            .map(drop)
+            .map_err(|error| match error {
+                PodIdentityError::PermissionDenied => {
+                    ConnectError::permission_denied("coordinator access reports are not admitted")
+                }
+                PodIdentityError::Unavailable => {
+                    ConnectError::unavailable("the caller could not be reviewed")
+                }
+                PodIdentityError::Unauthenticated => {
+                    ConnectError::unauthenticated("coordinator credential required")
                 }
             })
     }
@@ -162,11 +206,54 @@ impl SandboxAuditService for AuditReportService {
         }
         connectrpc::Response::ok(ReportCredentialUsesResponse::default())
     }
+
+    async fn report_coordinator_access_opened(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReportCoordinatorAccessOpenedRequest>,
+    ) -> ServiceResult<ReportCoordinatorAccessOpenedResponse> {
+        self.state.coordinator(&ctx).await?;
+        let request = request.to_owned_message();
+        let opened = parse_coordinator_access_opened(&request, Utc::now())
+            .ok_or_else(invalid_access_report)?;
+        let filed =
+            file_coordinator_access_opened(&self.state.pool, self.state.lease_owner.key(), &opened)
+                .await
+                .map_err(access_store_unavailable)?;
+        if filed == FiledAccess::Unmatched {
+            let total = self.state.unmatched_access.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                total,
+                "coordinator access report for unknown environment or non-member actor dropped"
+            );
+        }
+        connectrpc::Response::ok(ReportCoordinatorAccessOpenedResponse::default())
+    }
+
+    async fn report_coordinator_access_closed(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReportCoordinatorAccessClosedRequest>,
+    ) -> ServiceResult<ReportCoordinatorAccessClosedResponse> {
+        self.state.coordinator(&ctx).await?;
+        let request = request.to_owned_message();
+        let closed = parse_coordinator_access_closed(&request, Utc::now())
+            .ok_or_else(invalid_access_report)?;
+        file_coordinator_access_closed(&self.state.pool, &closed)
+            .await
+            .map_err(access_store_unavailable)?;
+        connectrpc::Response::ok(ReportCoordinatorAccessClosedResponse::default())
+    }
 }
 
 fn store_unavailable(error: impl std::fmt::Display) -> ConnectError {
     tracing::warn!(%error, "audit reports: storing credential uses failed");
     ConnectError::unavailable("credential uses could not be stored")
+}
+
+fn access_store_unavailable(error: impl std::fmt::Display) -> ConnectError {
+    tracing::warn!(%error, "audit reports: storing coordinator access failed");
+    ConnectError::unavailable("coordinator access could not be stored")
 }
 
 /// A Pod UID as Kubernetes writes it and the binding stores it.
@@ -320,6 +407,235 @@ pub(crate) enum FileError {
     Binding(#[from] sqlx::Error),
     #[error(transparent)]
     Audit(#[from] audit::AuditError),
+}
+
+/// Who the coordinator admitted to a Sandbox's tailnet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReportedAccessActor {
+    User { user_id: String, role: Role },
+    ApiKey { key_id: String },
+}
+
+/// A parsed `ReportCoordinatorAccessOpened` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportedAccessOpened {
+    pub(crate) environment_id: String,
+    pub(crate) surface: Surface,
+    pub(crate) actor: ReportedAccessActor,
+    pub(crate) client_ip: Option<IpAddr>,
+    pub(crate) opened_at: DateTime<Utc>,
+    pub(crate) session_key: Option<String>,
+}
+
+/// A parsed `ReportCoordinatorAccessClosed` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportedAccessClosed {
+    pub(crate) environment_id: String,
+    pub(crate) session_key: String,
+    pub(crate) closed_at: DateTime<Utc>,
+}
+
+/// What filing a coordinator access report did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FiledAccess {
+    Recorded,
+    Unmatched,
+}
+
+fn valid_actor_id(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn parse_recent_unix_ms(unix_ms: u64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let time = DateTime::from_timestamp_millis(i64::try_from(unix_ms).ok()?)?;
+    (time >= now - MAX_AGE && time <= now + MAX_AHEAD).then_some(time)
+}
+
+pub(crate) fn parse_coordinator_access_opened(
+    request: &ReportCoordinatorAccessOpenedRequest,
+    now: DateTime<Utc>,
+) -> Option<ReportedAccessOpened> {
+    let environment_id = canonical_pod_uid(&request.environment_id)?;
+    let surface = match request.surface.as_known()? {
+        CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_TERMINAL => Surface::Terminal,
+        CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_SSH => Surface::Ssh,
+        CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_EXEC => Surface::Exec,
+        CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_UNSPECIFIED => return None,
+    };
+    let actor = match request.actor.as_ref()? {
+        report_coordinator_access_opened_request::Actor::User(user) => {
+            let user_id = valid_actor_id(&user.user_id)?;
+            let role = match user.role.as_known()? {
+                CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_OWNER => Role::Owner,
+                CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_ADMIN => Role::Admin,
+                CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_MEMBER => Role::Member,
+                CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_STAFF => Role::Staff,
+                CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_UNSPECIFIED => return None,
+            };
+            ReportedAccessActor::User { user_id, role }
+        }
+        report_coordinator_access_opened_request::Actor::ApiKeyId(key_id) => {
+            ReportedAccessActor::ApiKey {
+                key_id: valid_actor_id(key_id)?,
+            }
+        }
+    };
+    let client_ip = if request.client_ip.is_empty() {
+        None
+    } else {
+        Some(request.client_ip.parse::<IpAddr>().ok()?)
+    };
+    let opened_at = parse_recent_unix_ms(request.opened_unix_ms, now)?;
+    let session_key = if surface.folds() {
+        None
+    } else {
+        Some(canonical_pod_uid(&request.session_key)?)
+    };
+    Some(ReportedAccessOpened {
+        environment_id,
+        surface,
+        actor,
+        client_ip,
+        opened_at,
+        session_key,
+    })
+}
+
+pub(crate) fn parse_coordinator_access_closed(
+    request: &ReportCoordinatorAccessClosedRequest,
+    now: DateTime<Utc>,
+) -> Option<ReportedAccessClosed> {
+    Some(ReportedAccessClosed {
+        environment_id: canonical_pod_uid(&request.environment_id)?,
+        session_key: canonical_pod_uid(&request.session_key)?,
+        closed_at: parse_recent_unix_ms(request.closed_unix_ms, now)?,
+    })
+}
+
+fn coordinator_session_key(session_key: &str) -> String {
+    format!("coordinator:{session_key}")
+}
+
+/// Records a coordinator-admitted client access after checking that the
+/// environment exists and the reported user or API key belongs to its
+/// organization (SPEC.md "Sandbox audit log", "The other sources").
+pub(crate) async fn file_coordinator_access_opened(
+    pool: &PgPool,
+    incarnation: Option<i64>,
+    opened: &ReportedAccessOpened,
+) -> Result<FiledAccess, FileError> {
+    let Some(org_id): Option<String> =
+        sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+            .bind(&opened.environment_id)
+            .fetch_optional(pool)
+            .await?
+    else {
+        return Ok(FiledAccess::Unmatched);
+    };
+    let actor = match &opened.actor {
+        ReportedAccessActor::ApiKey { key_id } => {
+            let Some(name): Option<String> =
+                sqlx::query_scalar("SELECT name FROM api_keys WHERE id = $1 AND org_id = $2")
+                    .bind(key_id)
+                    .bind(&org_id)
+                    .fetch_optional(pool)
+                    .await?
+            else {
+                return Ok(FiledAccess::Unmatched);
+            };
+            Actor::ApiKey {
+                id: key_id.clone(),
+                name,
+            }
+        }
+        ReportedAccessActor::User {
+            user_id,
+            role: Role::Staff,
+        } => {
+            let Some(email): Option<String> =
+                sqlx::query_scalar("SELECT email FROM users WHERE id = $1 AND is_admin = true")
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await?
+            else {
+                return Ok(FiledAccess::Unmatched);
+            };
+            Actor::User {
+                id: user_id.clone(),
+                email,
+                role: Role::Staff,
+            }
+        }
+        ReportedAccessActor::User { user_id, .. } => {
+            let Some((email, db_role)): Option<(String, String)> = sqlx::query_as(
+                "SELECT u.email, m.role \
+                 FROM org_members m \
+                 JOIN users u ON u.id = m.user_id \
+                 WHERE m.org_id = $1 AND m.user_id = $2",
+            )
+            .bind(&org_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?
+            else {
+                return Ok(FiledAccess::Unmatched);
+            };
+            Actor::User {
+                id: user_id.clone(),
+                email,
+                role: Role::from_org_role(&db_role).unwrap_or(Role::Member),
+            }
+        }
+    };
+    let mut event = Event::once(
+        &org_id,
+        &opened.environment_id,
+        actor,
+        opened.opened_at,
+        What::Access(opened.surface),
+    );
+    if let Some(ip) = opened.client_ip {
+        event = event.from_address(ip);
+    }
+    if opened.surface.folds() {
+        let mut connection = pool.acquire().await?;
+        audit::record(&mut connection, &event).await?;
+    } else if let (Some(incarnation), Some(session_key)) =
+        (incarnation, opened.session_key.as_deref())
+    {
+        audit::open_session_with_key(
+            pool,
+            incarnation,
+            coordinator_session_key(session_key),
+            &event,
+        )
+        .await?;
+    } else {
+        let mut connection = pool.acquire().await?;
+        audit::record(&mut connection, &event).await?;
+    }
+    Ok(FiledAccess::Recorded)
+}
+
+/// Closes a coordinator-opened session in `sandbox_audit_pending`.
+pub(crate) async fn file_coordinator_access_closed(
+    pool: &PgPool,
+    closed: &ReportedAccessClosed,
+) -> Result<bool, FileError> {
+    Ok(audit::close_session_by_key(
+        pool,
+        &closed.environment_id,
+        &coordinator_session_key(&closed.session_key),
+        closed.closed_at,
+    )
+    .await?)
 }
 
 #[cfg(test)]

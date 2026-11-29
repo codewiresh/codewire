@@ -390,12 +390,44 @@ impl Drop for EnvironmentTailnet {
 const REFUSED_CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 impl EnvironmentTailnet {
-    /// Join `environment_id`'s tailnet and open an SSH connection to its
-    /// daemon, refusing a host key other than the one the platform recorded.
+    /// Join `environment_id`'s tailnet for a terminal session (`cw shell`,
+    /// `cw run`, `cw attach`) and open an SSH connection to its daemon,
+    /// refusing a host key other than the one the platform recorded.
     pub async fn connect(
         client: &CodewireClient,
         org_id: &str,
         environment_id: &str,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_surface(
+            client,
+            org_id,
+            environment_id,
+            codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_TERMINAL,
+        )
+        .await
+    }
+
+    /// Join `environment_id`'s tailnet for a one-shot `cw exec` command,
+    /// recorded under the `exec` surface in the Sandbox's audit log (#6189).
+    pub async fn connect_exec(
+        client: &CodewireClient,
+        org_id: &str,
+        environment_id: &str,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_surface(
+            client,
+            org_id,
+            environment_id,
+            codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_EXEC,
+        )
+        .await
+    }
+
+    async fn connect_with_surface(
+        client: &CodewireClient,
+        org_id: &str,
+        environment_id: &str,
+        surface: codewire_proto::codewire::internal::v1::CoordinateClientSurface,
     ) -> anyhow::Result<Self> {
         let recorded = client
             .get_environment_host_key(GetEnvironmentHostKeyRequest {
@@ -405,7 +437,7 @@ impl EnvironmentTailnet {
             })
             .await
             .context("read the environment's recorded SSH host key")?;
-        let dialed = dial_tailnet_ssh(client, org_id, environment_id).await?;
+        let dialed = dial_tailnet_ssh(client, org_id, environment_id, surface).await?;
         let coordinator = dialed.coordinator_task;
         let ssh = match EnvironmentSsh::connect(dialed.stream, &recorded.public_key_openssh).await {
             Ok(ssh) => Arc::new(ssh),

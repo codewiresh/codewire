@@ -720,6 +720,21 @@ pub trait RuntimeAttestation: Send + Sync {
         Err(codewire_server_core::pod_identity::PodIdentityError::Unavailable)
     }
 
+    /// Authenticate the coordinator reporting tailnet client access to
+    /// `SandboxAuditService` (#6189): the coordinator audience, its service
+    /// account, and a Pod in `namespace`. A runtime with no TokenReview
+    /// answers unavailable.
+    async fn review_coordinator(
+        &self,
+        _headers: &axum::http::HeaderMap,
+        _namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        Err(codewire_server_core::pod_identity::PodIdentityError::Unavailable)
+    }
+
     /// Authenticate a guest's egress token that cw-egress forwarded: the
     /// egress audience and the sandbox service account, in `namespace`.
     async fn review_egress_guest(

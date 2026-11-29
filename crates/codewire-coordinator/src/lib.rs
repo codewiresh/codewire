@@ -24,6 +24,7 @@ use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+pub mod access_audit;
 mod connect;
 mod disco_bindings;
 mod node_bindings;
@@ -31,6 +32,7 @@ mod node_keys;
 mod peer;
 mod session;
 
+pub use access_audit::{AccessAuditConfigError, AccessReports, OrchestrationAccessAudit};
 pub use node_keys::router as derp_verify_router;
 
 const COORDINATOR_BUCKET: &str = "coordinator-nodes";
@@ -48,6 +50,9 @@ pub struct CoordinatorState {
     derp_map: DerpMap,
     /// Ends client sessions whose credential is lost (#3586).
     revocation: codewire_server_core::revocation::Fence,
+    /// Reports admitted client tailnet sessions to orchestration's
+    /// `SandboxAuditService` (#6189).
+    access_audit: Option<Arc<dyn access_audit::AccessReports>>,
 }
 
 impl CoordinatorState {
@@ -62,7 +67,14 @@ impl CoordinatorState {
             coordination: None,
             derp_map,
             revocation: codewire_server_core::revocation::Fence::new(),
+            access_audit: None,
         }
+    }
+
+    /// Attach the Sandbox audit log access reporter (#6189).
+    pub fn with_access_audit(mut self, reporter: Arc<dyn access_audit::AccessReports>) -> Self {
+        self.access_audit = Some(reporter);
+        self
     }
 
     /// Runs this process's read of the credential revocation log, which ends
@@ -287,13 +299,19 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .or_else(|| raw.strip_prefix("bearer "))
 }
 
+/// The environment and organization role resolved when admitting a client.
+pub(crate) struct AuthorizedClient {
+    pub(crate) environment_id: Uuid,
+    pub(crate) org_role: String,
+}
+
 #[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
 async fn authorize_client(
     state: &CoordinatorState,
     authentication: &Authentication,
     org_id: &str,
     env_id: &str,
-) -> Result<Uuid, Response> {
+) -> Result<AuthorizedClient, Response> {
     client_environment_access(state, &authentication.user, org_id, env_id).await
 }
 
@@ -307,7 +325,7 @@ pub(crate) async fn client_environment_access(
     user: &AuthUser,
     org_id: &str,
     env_id: &str,
-) -> Result<Uuid, Response> {
+) -> Result<AuthorizedClient, Response> {
     let role = match get_user_org_role(&state.pool, org_id, user).await {
         Ok(role) => role,
         Err(sqlx::Error::RowNotFound) => {
@@ -379,8 +397,12 @@ pub(crate) async fn client_environment_access(
         }
     }
 
-    Uuid::parse_str(env_id)
-        .map_err(|_| text_error(StatusCode::BAD_REQUEST, "invalid environment id"))
+    let environment_id = Uuid::parse_str(env_id)
+        .map_err(|_| text_error(StatusCode::BAD_REQUEST, "invalid environment id"))?;
+    Ok(AuthorizedClient {
+        environment_id,
+        org_role: role,
+    })
 }
 
 async fn get_user_org_role(

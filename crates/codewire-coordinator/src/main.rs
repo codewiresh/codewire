@@ -1,9 +1,13 @@
 //! `codewire-coordinator` -- Rust tailnet coordinator entry point.
 
-use codewire_coordinator::{CoordinatorState, DerpMap, derp_verify_router, router};
+use std::sync::Arc;
+use std::time::Duration;
+
+use codewire_coordinator::{
+    CoordinatorState, DerpMap, OrchestrationAccessAudit, derp_verify_router, router,
+};
 use codewire_server_core::auth::AuthState;
 use codewire_server_core::{AppBuilder, ServiceConfig};
-use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -23,6 +27,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     let mut state = CoordinatorState::new(pool.clone(), cfg.session_secret.clone(), derp_map);
+    if let Some(audit) = OrchestrationAccessAudit::from_env()? {
+        state = state.with_access_audit(Arc::new(audit));
+    }
     state.spawn_revocation_listener();
     if let Some(client) = nats {
         state = state.with_nats_client(client, cfg.nats_kv_replicas).await?;

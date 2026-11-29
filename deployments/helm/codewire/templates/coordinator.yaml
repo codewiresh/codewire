@@ -20,6 +20,10 @@ spec:
         {{- include "codewire.selectorLabels" "coordinator" | nindent 8 }}
     spec:
       {{- include "codewire.servicePod" (dict "root" $ "service" .) | nindent 6 }}
+      serviceAccountName: codewire-coordinator
+      # No default API token: only the projected coordinator token below is
+      # mounted, scoped to orchestration's SandboxAuditService (#6189).
+      automountServiceAccountToken: false
       # Coordinate WebSockets are long-lived; give clients time to reconnect
       # elsewhere before the pod goes away.
       terminationGracePeriodSeconds: 60
@@ -49,6 +53,13 @@ spec:
             # reaches it; infra's CiliumNetworkPolicy admits only DERP.
             - containerPort: 8097
               name: derp-verify
+          volumeMounts:
+            - name: coordinator-token
+              mountPath: /var/run/secrets/codewire/coordinator
+              readOnly: true
+            - name: orchestration-roots
+              mountPath: /run/codewire-orchestration-internal-roots
+              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -61,6 +72,26 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 5
+      volumes:
+        - name: coordinator-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: codewire.internal.coordinator.v1
+                  expirationSeconds: 600
+                  path: token
+        - name: orchestration-roots
+          configMap:
+            name: codewire-orchestration-internal-roots
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codewire-coordinator
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "codewire.labels" "coordinator" | nindent 4 }}
 ---
 apiVersion: v1
 kind: Service

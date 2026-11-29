@@ -41,6 +41,9 @@ pub(crate) fn validate_placement_scope(
             | Command::Use(_)
             | Command::Credentials(_)
             | Command::Policy(_)
+            // --cloud selects the cloud Sandbox directly; --local returns
+            // the local-VM refusal.
+            | Command::Audit(_)
             | Command::Snapshot(_)
             | Command::Checkpoint(_)
             | Command::Secrets(_)

@@ -16,10 +16,11 @@ use axum::http::header::AUTHORIZATION;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use codewire_daemon_proto::{
-    CREDENTIAL_RELAY_SERVICE_ACCOUNT, CREDENTIAL_RELAY_TOKEN_AUDIENCE,
-    CREDENTIAL_SERVICE_SERVICE_ACCOUNT, CREDENTIAL_SERVICE_TOKEN_AUDIENCE,
-    CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE, EGRESS_NODE_SERVICE_ACCOUNT, EGRESS_NODE_TOKEN_AUDIENCE,
-    EGRESS_TOKEN_AUDIENCE, SANDBOX_SERVICE_ACCOUNT, WORKSPACE_BINDING_TOKEN_AUDIENCE,
+    COORDINATOR_SERVICE_ACCOUNT, COORDINATOR_TOKEN_AUDIENCE, CREDENTIAL_RELAY_SERVICE_ACCOUNT,
+    CREDENTIAL_RELAY_TOKEN_AUDIENCE, CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
+    CREDENTIAL_SERVICE_TOKEN_AUDIENCE, CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE,
+    EGRESS_NODE_SERVICE_ACCOUNT, EGRESS_NODE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE,
+    SANDBOX_SERVICE_ACCOUNT, WORKSPACE_BINDING_TOKEN_AUDIENCE,
 };
 use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenReviewStatus};
 use kube::api::PostParams;
@@ -51,6 +52,10 @@ pub enum PodIdentityPurpose {
     /// `SandboxAuditService` (#6189). The caller must also check the
     /// namespace: the review pins only the account name.
     CredentialService,
+    /// The coordinator reporting client access to orchestration's
+    /// `SandboxAuditService` (#6189). The caller must also check the
+    /// namespace: the review pins only the account name.
+    Coordinator,
 }
 
 impl PodIdentityPurpose {
@@ -62,6 +67,7 @@ impl PodIdentityPurpose {
             Self::Egress => EGRESS_TOKEN_AUDIENCE,
             Self::EgressNode => EGRESS_NODE_TOKEN_AUDIENCE,
             Self::CredentialService => CREDENTIAL_SERVICE_TOKEN_AUDIENCE,
+            Self::Coordinator => COORDINATOR_TOKEN_AUDIENCE,
         }
     }
 
@@ -77,6 +83,7 @@ impl PodIdentityPurpose {
             Self::CredentialRelay => CREDENTIAL_RELAY_SERVICE_ACCOUNT,
             Self::EgressNode => EGRESS_NODE_SERVICE_ACCOUNT,
             Self::CredentialService => CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
+            Self::Coordinator => COORDINATOR_SERVICE_ACCOUNT,
         }
     }
 }

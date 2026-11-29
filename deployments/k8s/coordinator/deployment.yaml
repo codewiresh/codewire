@@ -25,6 +25,10 @@ spec:
     spec:
       imagePullSecrets:
         - name: harbor-registry
+      serviceAccountName: codewire-coordinator
+      # No default API token: only the projected coordinator token below is
+      # mounted, scoped to orchestration's SandboxAuditService (#6189).
+      automountServiceAccountToken: false
       # Coordinate WebSockets are long-lived; give clients time to reconnect
       # elsewhere before the pod goes away.
       terminationGracePeriodSeconds: 60
@@ -97,6 +101,21 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # Sandbox audit log access reporting to orchestration's internal
+            # listener (8088, TLS-only, #6189).
+            - name: COORDINATOR_AUDIT_ORCHESTRATION_URL
+              value: https://codewire-orchestration.$(POD_NAMESPACE).svc.cluster.local:8088
+            - name: COORDINATOR_AUDIT_ORCHESTRATION_ROOTS
+              value: /run/codewire-orchestration-internal-roots/ca.crt
+            - name: COORDINATOR_AUDIT_TOKEN_FILE
+              value: /var/run/secrets/codewire/coordinator/token
+          volumeMounts:
+            - name: coordinator-token
+              mountPath: /var/run/secrets/codewire/coordinator
+              readOnly: true
+            - name: orchestration-roots
+              mountPath: /run/codewire-orchestration-internal-roots
+              readOnly: true
           resources:
             requests:
               cpu: 50m
@@ -116,3 +135,24 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 5
+      volumes:
+        - name: coordinator-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: codewire.internal.coordinator.v1
+                  expirationSeconds: 600
+                  path: token
+        - name: orchestration-roots
+          configMap:
+            name: codewire-orchestration-internal-roots
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codewire-coordinator
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: coordinator

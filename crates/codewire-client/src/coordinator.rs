@@ -12,12 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codewire_proto::codewire::internal::v1::{
-    CoordinateHello, CoordinatePing, CoordinateProof, CoordinateRequest, CoordinateResponse,
-    CoordinateResponseView, CoordinatorServiceClient, MeshCoordinateHello, MeshCoordinateRole,
-    MeshCoordinateSubscribe, MeshCoordinatorServiceClient, MeshCoordinatorServiceCoordinateRequest,
-    MeshCoordinatorServiceCoordinateResponse, MeshCoordinatorServiceCoordinateResponseView,
-    coordinate_response, mesh_coordinator_service_coordinate_request,
-    mesh_coordinator_service_coordinate_response,
+    CoordinateClientSurface, CoordinateHello, CoordinatePing, CoordinateProof, CoordinateRequest,
+    CoordinateResponse, CoordinateResponseView, CoordinatorServiceClient, MeshCoordinateHello,
+    MeshCoordinateRole, MeshCoordinateSubscribe, MeshCoordinatorServiceClient,
+    MeshCoordinatorServiceCoordinateRequest, MeshCoordinatorServiceCoordinateResponse,
+    MeshCoordinatorServiceCoordinateResponseView, coordinate_response,
+    mesh_coordinator_service_coordinate_request, mesh_coordinator_service_coordinate_response,
 };
 use codewire_tailnet::node::Node;
 use connectrpc::Protocol;
@@ -255,6 +255,7 @@ impl crate::CodewireClient {
 pub struct PrimaryCoordinateIdentity {
     org_id: Option<String>,
     environment_id: Uuid,
+    surface: CoordinateClientSurface,
 }
 
 impl PrimaryCoordinateIdentity {
@@ -264,7 +265,15 @@ impl PrimaryCoordinateIdentity {
         Self {
             org_id: Some(org_id.into()),
             environment_id,
+            surface: CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED,
         }
+    }
+
+    /// Name which user-facing surface this client opens over the tailnet, so
+    /// the coordinator records it in the Sandbox's audit log (#6189).
+    pub fn with_surface(mut self, surface: CoordinateClientSurface) -> Self {
+        self.surface = surface;
+        self
     }
 
     /// Identify an environment sidecar. Its bearer token carries and is
@@ -273,6 +282,7 @@ impl PrimaryCoordinateIdentity {
         Self {
             org_id: None,
             environment_id,
+            surface: CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED,
         }
     }
 
@@ -280,6 +290,7 @@ impl PrimaryCoordinateIdentity {
         CoordinateHello {
             org_id: self.org_id.unwrap_or_default(),
             environment_id: self.environment_id.to_string(),
+            surface: self.surface.into(),
             ..Default::default()
         }
     }
@@ -1750,6 +1761,18 @@ mod tests {
         let client = PrimaryCoordinateIdentity::client("org-1", environment_id).into_hello();
         assert_eq!(client.org_id, "org-1");
         assert_eq!(client.environment_id, environment_id.to_string());
+        assert_eq!(
+            client.surface.as_known(),
+            Some(CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED)
+        );
+
+        let exec = PrimaryCoordinateIdentity::client("org-1", environment_id)
+            .with_surface(CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_EXEC)
+            .into_hello();
+        assert_eq!(
+            exec.surface.as_known(),
+            Some(CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_EXEC)
+        );
 
         let sidecar = PrimaryCoordinateIdentity::sidecar(environment_id).into_hello();
         assert!(sidecar.org_id.is_empty());

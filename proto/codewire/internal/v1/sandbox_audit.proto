@@ -18,6 +18,20 @@ service SandboxAuditService {
   // counted. An older orchestration answers UNIMPLEMENTED, which the caller
   // drops quietly.
   rpc ReportCredentialUses(ReportCredentialUsesRequest) returns (ReportCredentialUsesResponse);
+
+  // A client session admitted to a Sandbox's tailnet by the coordinator. Only
+  // the coordinator may call it, with a token for the
+  // codewire.internal.coordinator.v1 audience. Orchestration verifies that the
+  // environment exists and that the reported user or API key belongs to its
+  // organization, and drops and counts any other report. Exec surfaces fold
+  // per actor, client IP and hour; terminal and SSH stay open under
+  // session_key until ReportCoordinatorAccessClosed arrives.
+  rpc ReportCoordinatorAccessOpened(ReportCoordinatorAccessOpenedRequest) returns (ReportCoordinatorAccessOpenedResponse);
+
+  // Closes a terminal or SSH session previously opened by
+  // ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
+  // token for the codewire.internal.coordinator.v1 audience.
+  rpc ReportCoordinatorAccessClosed(ReportCoordinatorAccessClosedRequest) returns (ReportCoordinatorAccessClosedResponse);
 }
 
 message ReportCredentialUsesRequest {
@@ -49,3 +63,54 @@ message CredentialUse {
 }
 
 message ReportCredentialUsesResponse {}
+
+// The surface a coordinator-admitted client opened on a Sandbox.
+enum CoordinatorAccessSurface {
+  COORDINATOR_ACCESS_SURFACE_UNSPECIFIED = 0;
+  COORDINATOR_ACCESS_SURFACE_TERMINAL = 1;
+  COORDINATOR_ACCESS_SURFACE_SSH = 2;
+  COORDINATOR_ACCESS_SURFACE_EXEC = 3;
+}
+
+// The role the coordinator resolved when admitting a user.
+enum CoordinatorAccessRole {
+  COORDINATOR_ACCESS_ROLE_UNSPECIFIED = 0;
+  COORDINATOR_ACCESS_ROLE_OWNER = 1;
+  COORDINATOR_ACCESS_ROLE_ADMIN = 2;
+  COORDINATOR_ACCESS_ROLE_MEMBER = 3;
+  COORDINATOR_ACCESS_ROLE_STAFF = 4;
+}
+
+// A user admitted by the coordinator, with the role it resolved.
+message CoordinatorAccessUser {
+  string user_id = 1;
+  CoordinatorAccessRole role = 2;
+}
+
+message ReportCoordinatorAccessOpenedRequest {
+  // The Sandbox UUID the coordinator checked access to.
+  string environment_id = 1;
+  CoordinatorAccessSurface surface = 2;
+  oneof actor {
+    CoordinatorAccessUser user = 3;
+    string api_key_id = 4;
+  }
+  // The public address the coordinator saw through its trusted proxies, never
+  // the client's tailnet address. Empty when no trusted proxy address arrived.
+  string client_ip = 5;
+  // When the coordinator admitted the client, as Unix milliseconds.
+  uint64 opened_unix_ms = 6;
+  // Coordinator-chosen UUID for a non-folding session (terminal or SSH), used
+  // later by ReportCoordinatorAccessClosed. Ignored for exec.
+  string session_key = 7;
+}
+
+message ReportCoordinatorAccessOpenedResponse {}
+
+message ReportCoordinatorAccessClosedRequest {
+  string environment_id = 1;
+  string session_key = 2;
+  uint64 closed_unix_ms = 3;
+}
+
+message ReportCoordinatorAccessClosedResponse {}

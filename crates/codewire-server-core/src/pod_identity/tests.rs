@@ -9,13 +9,14 @@ use tokio::sync::Notify;
 
 use super::*;
 
-const PURPOSES: [PodIdentityPurpose; 6] = [
+const PURPOSES: [PodIdentityPurpose; 7] = [
     PodIdentityPurpose::CredentialRelay,
     PodIdentityPurpose::CredentialWorkspace,
     PodIdentityPurpose::WorkspaceBinding,
     PodIdentityPurpose::Egress,
     PodIdentityPurpose::EgressNode,
     PodIdentityPurpose::CredentialService,
+    PodIdentityPurpose::Coordinator,
 ];
 const CANARY: &str = "synthetic-sensitive-pod-token-canary";
 
@@ -317,6 +318,44 @@ async fn only_the_credential_service_account_reports_credential_uses() {
     relay_audience.audiences = Some(vec![CREDENTIAL_RELAY_TOKEN_AUDIENCE.into()]);
     assert_eq!(
         verify(relay_audience)
+            .authenticate_in(&headers(&future_token()), "runtime")
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+}
+
+#[tokio::test]
+async fn only_the_coordinator_account_reports_coordinator_access() {
+    let purpose = PodIdentityPurpose::Coordinator;
+    assert_eq!(purpose.service_account(), "codewire-coordinator");
+    let verify =
+        |status| KubernetesPodIdentityVerifier::for_test(FakeReviewer::status(status), purpose);
+    assert!(
+        verify(status(purpose))
+            .authenticate_in(&headers(&future_token()), "runtime")
+            .await
+            .is_ok()
+    );
+    for account in [
+        CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
+        CREDENTIAL_RELAY_SERVICE_ACCOUNT,
+        EGRESS_NODE_SERVICE_ACCOUNT,
+        SANDBOX_SERVICE_ACCOUNT,
+    ] {
+        let mut other = status(purpose);
+        other.user.as_mut().unwrap().username =
+            Some(format!("system:serviceaccount:runtime:{account}"));
+        assert_eq!(
+            verify(other)
+                .authenticate_in(&headers(&future_token()), "runtime")
+                .await,
+            Err(PodIdentityError::PermissionDenied)
+        );
+    }
+    let mut other_audience = status(purpose);
+    other_audience.audiences = Some(vec![CREDENTIAL_SERVICE_TOKEN_AUDIENCE.into()]);
+    assert_eq!(
+        verify(other_audience)
             .authenticate_in(&headers(&future_token()), "runtime")
             .await,
         Err(PodIdentityError::Unauthenticated)

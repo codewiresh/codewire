@@ -47,9 +47,21 @@ message CoordinateProof {
   string peer_token = 1 [debug_redact = true];
 }
 
+// Which user-facing surface a client opens over a Sandbox's tailnet, carried
+// on CoordinateHello so the coordinator reports it for the Sandbox's audit log
+// (SPEC.md "Sandbox audit log"). An older client leaves it unspecified, which
+// the coordinator records as a terminal session.
+enum CoordinateClientSurface {
+  COORDINATE_CLIENT_SURFACE_UNSPECIFIED = 0;
+  COORDINATE_CLIENT_SURFACE_TERMINAL = 1;
+  COORDINATE_CLIENT_SURFACE_SSH = 2;
+  COORDINATE_CLIENT_SURFACE_EXEC = 3;
+}
+
 message CoordinateHello {
   string org_id = 1;
   string environment_id = 2;
+  CoordinateClientSurface surface = 3;
 }
 
 // MeshCoordinatorServiceCoordinateRequest is a message from a Mesh

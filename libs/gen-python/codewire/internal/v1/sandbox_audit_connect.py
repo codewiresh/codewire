@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .sandbox_audit_pb2 import ReportCredentialUsesRequest, ReportCredentialUsesResponse
+from .sandbox_audit_pb2 import ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse, ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse, ReportCredentialUsesRequest, ReportCredentialUsesResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -36,6 +36,12 @@ _GZIP_COMPRESSION = GzipCompression()
 
 class SandboxAuditService(Protocol):
     async def report_credential_uses(self, request: ReportCredentialUsesRequest, ctx: RequestContext[ReportCredentialUsesRequest, ReportCredentialUsesResponse]) -> ReportCredentialUsesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def report_coordinator_access_opened(self, request: ReportCoordinatorAccessOpenedRequest, ctx: RequestContext[ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse]) -> ReportCoordinatorAccessOpenedResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def report_coordinator_access_closed(self, request: ReportCoordinatorAccessClosedRequest, ctx: RequestContext[ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse]) -> ReportCoordinatorAccessClosedResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -61,6 +67,26 @@ class SandboxAuditServiceASGIApplication(ConnectASGIApplication[SandboxAuditServ
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.report_credential_uses,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessOpened": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ReportCoordinatorAccessOpened",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=ReportCoordinatorAccessOpenedRequest,
+                        output=ReportCoordinatorAccessOpenedResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.report_coordinator_access_opened,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessClosed": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ReportCoordinatorAccessClosed",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=ReportCoordinatorAccessClosedRequest,
+                        output=ReportCoordinatorAccessClosedResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.report_coordinator_access_closed,
                 ),
             },
             interceptors=interceptors,
@@ -120,8 +146,54 @@ class SandboxAuditServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def report_coordinator_access_opened(
+        self,
+        request: ReportCoordinatorAccessOpenedRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportCoordinatorAccessOpenedResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportCoordinatorAccessOpened",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=ReportCoordinatorAccessOpenedRequest,
+                output=ReportCoordinatorAccessOpenedResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def report_coordinator_access_closed(
+        self,
+        request: ReportCoordinatorAccessClosedRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportCoordinatorAccessClosedResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportCoordinatorAccessClosed",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=ReportCoordinatorAccessClosedRequest,
+                output=ReportCoordinatorAccessClosedResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class SandboxAuditServiceSync(Protocol):
     def report_credential_uses(self, request: ReportCredentialUsesRequest, ctx: RequestContext[ReportCredentialUsesRequest, ReportCredentialUsesResponse]) -> ReportCredentialUsesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def report_coordinator_access_opened(self, request: ReportCoordinatorAccessOpenedRequest, ctx: RequestContext[ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse]) -> ReportCoordinatorAccessOpenedResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def report_coordinator_access_closed(self, request: ReportCoordinatorAccessClosedRequest, ctx: RequestContext[ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse]) -> ReportCoordinatorAccessClosedResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -145,6 +217,26 @@ class SandboxAuditServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.report_credential_uses,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessOpened": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ReportCoordinatorAccessOpened",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=ReportCoordinatorAccessOpenedRequest,
+                        output=ReportCoordinatorAccessOpenedResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.report_coordinator_access_opened,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessClosed": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ReportCoordinatorAccessClosed",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=ReportCoordinatorAccessClosedRequest,
+                        output=ReportCoordinatorAccessClosedResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.report_coordinator_access_closed,
                 ),
             },
             interceptors=interceptors,
@@ -198,6 +290,44 @@ class SandboxAuditServiceClientSync(ConnectClientSync):
                 service_name="codewire.internal.v1.SandboxAuditService",
                 input=ReportCredentialUsesRequest,
                 output=ReportCredentialUsesResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def report_coordinator_access_opened(
+        self,
+        request: ReportCoordinatorAccessOpenedRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportCoordinatorAccessOpenedResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportCoordinatorAccessOpened",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=ReportCoordinatorAccessOpenedRequest,
+                output=ReportCoordinatorAccessOpenedResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def report_coordinator_access_closed(
+        self,
+        request: ReportCoordinatorAccessClosedRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportCoordinatorAccessClosedResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportCoordinatorAccessClosed",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=ReportCoordinatorAccessClosedRequest,
+                output=ReportCoordinatorAccessClosedResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

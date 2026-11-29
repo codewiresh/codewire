@@ -117,7 +117,13 @@ async fn connect_tailnet_ssh(
     org_id: &str,
     environment_id: &str,
 ) -> anyhow::Result<TailnetConnection> {
-    let dialed = dial_tailnet_ssh(client, org_id, environment_id).await?;
+    let dialed = dial_tailnet_ssh(
+        client,
+        org_id,
+        environment_id,
+        codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_SSH,
+    )
+    .await?;
     Ok(TailnetConnection {
         stream: Some(dialed.stream),
         _conn: dialed.conn,
@@ -143,6 +149,7 @@ pub(crate) async fn dial_tailnet_ssh(
     client: &CodewireClient,
     org_id: &str,
     environment_id: &str,
+    surface: codewire_proto::codewire::internal::v1::CoordinateClientSurface,
 ) -> anyhow::Result<DialedTailnetSsh> {
     let peer_timeout = duration_from_env("CW_TAILNET_PEER_TIMEOUT", DEFAULT_PEER_TIMEOUT, false);
     let dial_timeout = duration_from_env("CW_TAILNET_DIAL_TIMEOUT", DEFAULT_DIAL_TIMEOUT, false);
@@ -154,8 +161,15 @@ pub(crate) async fn dial_tailnet_ssh(
     );
 
     let started = Instant::now();
-    let session =
-        connect_tailnet_session(client, org_id, environment_id, peer_timeout, force_derp).await?;
+    let session = connect_tailnet_session(
+        client,
+        org_id,
+        environment_id,
+        surface,
+        peer_timeout,
+        force_derp,
+    )
+    .await?;
     debug_phase("session", started);
     let path_started = Instant::now();
     wait_for_preferred_path(
@@ -299,12 +313,14 @@ async fn connect_tailnet_session(
     client: &CodewireClient,
     org_id: &str,
     environment_id: &str,
+    surface: codewire_proto::codewire::internal::v1::CoordinateClientSurface,
     peer_timeout: Duration,
     force_derp: bool,
 ) -> anyhow::Result<TailnetSession> {
     let environment_uuid = Uuid::parse_str(environment_id)
         .with_context(|| format!("parse environment ID {environment_id:?}"))?;
-    let identity = PrimaryCoordinateIdentity::client(org_id, environment_uuid);
+    let identity =
+        PrimaryCoordinateIdentity::client(org_id, environment_uuid).with_surface(surface);
 
     let phase = Instant::now();
     let derp_map = fetch_initial_derp_map(client, identity.clone(), peer_timeout)
@@ -736,6 +752,7 @@ pub async fn diagnose_environment_tailnet(
         client,
         org_id,
         environment_id,
+        codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_SSH,
         options.peer_timeout,
         options.force_derp,
     )

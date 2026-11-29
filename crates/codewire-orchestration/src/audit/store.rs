@@ -235,7 +235,6 @@ async fn add_to_fold(
 /// An open session's row, to close when the session ends.
 #[derive(Debug)]
 pub struct OpenSession {
-    org_id: String,
     environment_id: String,
     key: String,
 }
@@ -248,6 +247,18 @@ pub async fn open_session(
     incarnation: i64,
     event: &Event,
 ) -> Result<Option<OpenSession>, AuditError> {
+    open_session_with_key(pool, incarnation, uuid::Uuid::new_v4().to_string(), event).await
+}
+
+/// Records an open session under a caller-supplied `key` (such as a
+/// coordinator-reported tailnet session, closed later by
+/// [`close_session_by_key`]). Duplicate opens under the same key are ignored.
+pub async fn open_session_with_key(
+    pool: &PgPool,
+    incarnation: i64,
+    key: impl Into<String>,
+    event: &Event,
+) -> Result<Option<OpenSession>, AuditError> {
     let mut connection = pool.acquire().await?;
     let columns = event.what.columns(&actor_key(event))?;
     if columns.kind != Kind::Access {
@@ -258,14 +269,15 @@ pub async fn open_session(
         notify(&mut connection, &event.org_id, &event.environment_id).await?;
         return Ok(None);
     }
-    let key = uuid::Uuid::new_v4().to_string();
+    let key = key.into();
     let actor = actor_columns(&event.actor);
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO sandbox_audit_pending (org_id, environment_id, kind, action, subject, \
          pending, pending_key, holder_incarnation, first_at, actor_type, actor_id, \
          actor_label, actor_role, client_ip, detail) \
          VALUES ($1, $2, 'access', $3, $4, 'session', $5, $6, $7, $8, $9, $10, $11, \
-         $12::inet, $13)",
+         $12::inet, $13) \
+         ON CONFLICT (environment_id, kind, pending_key) DO NOTHING",
     )
     .bind(&event.org_id)
     .bind(&event.environment_id)
@@ -282,9 +294,10 @@ pub async fn open_session(
     .bind(&columns.detail)
     .execute(&mut *connection)
     .await?;
-    notify(&mut connection, &event.org_id, &event.environment_id).await?;
+    if inserted.rows_affected() > 0 {
+        notify(&mut connection, &event.org_id, &event.environment_id).await?;
+    }
     Ok(Some(OpenSession {
-        org_id: event.org_id.clone(),
         environment_id: event.environment_id.clone(),
         key,
     }))
@@ -296,18 +309,37 @@ pub async fn close_session(
     session: &OpenSession,
     at: DateTime<Utc>,
 ) -> Result<(), AuditError> {
+    let _ = close_session_by_key(pool, &session.environment_id, &session.key, at).await?;
+    Ok(())
+}
+
+/// Closes an open session identified by `environment_id` and `key` at `at`,
+/// returning whether an open session matched. The next flush moves it into
+/// the events.
+pub async fn close_session_by_key(
+    pool: &PgPool,
+    environment_id: &str,
+    key: &str,
+    at: DateTime<Utc>,
+) -> Result<bool, AuditError> {
     let mut connection = pool.acquire().await?;
-    sqlx::query(
+    let org_id: Option<String> = sqlx::query_scalar(
         "UPDATE sandbox_audit_pending SET last_at = GREATEST($3, first_at) \
          WHERE environment_id = $1 AND kind = 'access' AND pending_key = $2 \
-           AND pending = 'session' AND last_at IS NULL",
+           AND pending = 'session' AND last_at IS NULL \
+         RETURNING org_id",
     )
-    .bind(&session.environment_id)
-    .bind(&session.key)
+    .bind(environment_id)
+    .bind(key)
     .bind(at)
-    .execute(&mut *connection)
+    .fetch_optional(&mut *connection)
     .await?;
-    notify(&mut connection, &session.org_id, &session.environment_id).await
+    if let Some(org_id) = org_id {
+        notify(&mut connection, &org_id, environment_id).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Makes the partitions around now, by the database's clock.

@@ -166,9 +166,10 @@ struct Proven {
 }
 
 /// Run one authorized coordinator peer until its transport closes.
+#[cfg(test)]
 pub(crate) async fn run_peer_session<Source, Sink>(
-    mut source: Source,
-    mut sink: Sink,
+    source: Source,
+    sink: Sink,
     context: SessionContext,
     peer: SessionPeer,
     checks: Option<PeerChecks>,
@@ -178,7 +179,41 @@ pub(crate) async fn run_peer_session<Source, Sink>(
     Source: SessionSource,
     Sink: SessionSink,
 {
-    let Some(mut session) = PeerSession::start(context, peer, checks, client_access, fenced).await
+    run_peer_session_with_audit(
+        source,
+        sink,
+        context,
+        peer,
+        checks,
+        client_access,
+        fenced,
+        None,
+    )
+    .await;
+}
+
+/// Run one authorized coordinator peer until its transport closes, reporting
+/// client access to the Sandbox audit log once its first node is admitted
+/// (#6189).
+#[expect(clippy::too_many_arguments, reason = "internal session wiring")]
+pub(crate) async fn run_peer_session_with_audit<Source, Sink>(
+    mut source: Source,
+    mut sink: Sink,
+    context: SessionContext,
+    peer: SessionPeer,
+    checks: Option<PeerChecks>,
+    client_access: Option<Box<dyn ClientAccess>>,
+    fenced: Option<FencedClient>,
+    access_audit: Option<(
+        Arc<dyn crate::access_audit::AccessReports>,
+        crate::access_audit::ClientAccessOpened,
+    )>,
+) where
+    Source: SessionSource,
+    Sink: SessionSink,
+{
+    let Some(mut session) =
+        PeerSession::start(context, peer, checks, client_access, fenced, access_audit).await
     else {
         return;
     };
@@ -237,6 +272,14 @@ struct PeerSession {
     address: Option<IpAddr>,
     /// Which client holds each address an environment's session forwards.
     address_holders: AddressHolders,
+    /// Pending client access audit report, emitted once the client's first
+    /// node is admitted (skipping DERP-map probes that never announce a node).
+    pending_audit: Option<(
+        Arc<dyn crate::access_audit::AccessReports>,
+        crate::access_audit::ClientAccessOpened,
+    )>,
+    /// Held while the admitted client session lives; dropping reports close.
+    audit_guard: Option<crate::access_audit::AccessCloseGuard>,
 }
 
 impl PeerSession {
@@ -248,6 +291,10 @@ impl PeerSession {
         checks: Option<PeerChecks>,
         client_access: Option<Box<dyn ClientAccess>>,
         fenced: Option<FencedClient>,
+        pending_audit: Option<(
+            Arc<dyn crate::access_audit::AccessReports>,
+            crate::access_audit::ClientAccessOpened,
+        )>,
     ) -> Option<Self> {
         let SessionContext {
             peers,
@@ -358,6 +405,8 @@ impl PeerSession {
             remote_clients: RemoteClients::default(),
             address: None,
             address_holders: AddressHolders::default(),
+            pending_audit,
+            audit_guard: None,
         })
     }
 
@@ -632,6 +681,10 @@ impl PeerSession {
                     ClientNodeMessage { node, admission },
                 )
                 .await;
+                if let Some((reporter, mut opened)) = self.pending_audit.take() {
+                    opened.opened_at = chrono::Utc::now();
+                    self.audit_guard = Some(crate::access_audit::track_session(reporter, opened));
+                }
             }
             Some(SessionInput::Proof(token)) => return self.prove(&token).await,
             Some(SessionInput::Ping) => self.pinged = true,
