@@ -119,6 +119,7 @@ mod tests {
     mod two_factor_replacements;
     mod user_cli_sign_in;
     mod workspace_binding;
+    mod workspace_binding_live_hotsync;
     use std::time::Duration;
 
     use sha2::{Digest, Sha384};
@@ -127,7 +128,7 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0071.
+    // (which equals the 41-migration history it replaced), 0002 to 0072.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
         "013d0904da978adbdca6974ed8372d1c5512540c0c4ca4324d060457ced3034a";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
@@ -293,6 +294,8 @@ mod tests {
     const APPLIED_FIRST_BIND_BOUND_SECRETS_CHECKSUM: &str = "9ef6aa847a02c3c3cb1a11433348aa38d5a81362df7918af72912fdf763a8f45c0152032dbcac88df17c22a69224f9ed";
     // SHA-384 of 0071_organization_automations.sql (#6750).
     const APPLIED_ORGANIZATION_AUTOMATIONS_CHECKSUM: &str = "18391863e78c444368a772b9c34e7a29129a4cca9163fc70751ac8a9bfecaf8fec1db0933031202e1d87083e3b21fc1f";
+    // SHA-384 of 0072_workspace_binding_live_hotsync.sql (#6736).
+    const APPLIED_WORKSPACE_BINDING_LIVE_HOTSYNC_CHECKSUM: &str = "de4c9b8d4d9cd87ee419141aa42878557c0d85a6ef4d67f88b83057a844132f1e3c095ffa5a8ebd67c29f52d249be147";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1445,6 +1448,7 @@ mod tests {
             (69, APPLIED_SANDBOX_POD_FRONT_DOOR_HOSTS_CHECKSUM),
             (70, APPLIED_FIRST_BIND_BOUND_SECRETS_CHECKSUM),
             (71, APPLIED_ORGANIZATION_AUTOMATIONS_CHECKSUM),
+            (72, APPLIED_WORKSPACE_BINDING_LIVE_HOTSYNC_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1475,12 +1479,12 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 71
+                first.len() == 72
                     && first.iter().map(|migration| migration.0).eq([
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                         22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
+                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72
                     ])
                     && first.iter().all(|migration| migration.2)
             );

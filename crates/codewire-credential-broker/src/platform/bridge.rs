@@ -1066,10 +1066,16 @@ where
             .evaluate_grants(&session.context)
             .await
             .map_err(|_| unavailable())?;
+        let claude_sign_in = authority
+            .epoch_projection_config()
+            .await
+            .map_err(runtime_status)?
+            .is_some_and(|config| config.managed_credential_clients.anthropic_sign_in());
         // A bound secret's hosts, as its Pod's first bind recorded them and
         // only for a secret its selection holds (#4003).
         let bound = authority.bound_secrets().await.map_err(runtime_status)?;
-        let mut hosts: BTreeSet<&str> = crate::network::RouteHost::interceptable(&grants);
+        let mut hosts: BTreeSet<&str> =
+            crate::network::RouteHost::interceptable(&grants, claude_sign_in);
         hosts.extend(
             bound
                 .iter()

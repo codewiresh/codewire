@@ -791,16 +791,25 @@ impl RouteHost {
     /// front-door host the grants' routes reach, and for a suffix entry its
     /// one-label wildcard. Only the Codex slot's route reaches `chatgpt.com`,
     /// so only it gets `*.chatgpt.com` (#6195). GitHub's two hosts are named
-    /// exactly when the grants bind them ([`binds_github`]).
+    /// exactly when the grants bind them ([`binds_github`]). Claude's token
+    /// host (`platform.claude.com`) is named when the bound clients carry a
+    /// Claude sign-in (`claude_sign_in`, #6197).
     #[cfg(feature = "platform")]
-    pub(crate) fn interceptable(grants: &AvailableGrants) -> BTreeSet<&'static str> {
-        Self::interceptable_when(grants, binds_github(grants))
+    pub(crate) fn interceptable(
+        grants: &AvailableGrants,
+        claude_sign_in: bool,
+    ) -> BTreeSet<&'static str> {
+        Self::interceptable_when(grants, binds_github(grants), claude_sign_in)
     }
 
     /// [`Self::interceptable`], with GitHub's two hosts served exactly when
-    /// `github_bound`.
+    /// `github_bound` and Claude's token host served when `claude_sign_in`.
     #[cfg(feature = "platform")]
-    fn interceptable_when(grants: &AvailableGrants, github_bound: bool) -> BTreeSet<&'static str> {
+    fn interceptable_when(
+        grants: &AvailableGrants,
+        github_bound: bool,
+        claude_sign_in: bool,
+    ) -> BTreeSet<&'static str> {
         grants
             .grants
             .iter()
@@ -816,6 +825,11 @@ impl RouteHost {
                     .filter(move |served| served.host == host)
                     .filter_map(|served| served.leaf_name())
                     .chain((github_bound && GITHUB_HOSTS.contains(&host)).then_some(host))
+                    .chain(
+                        (claude_sign_in
+                            && matches!(route_host, Self::AnthropicApi | Self::ClaudeToken))
+                        .then_some(CLAUDE_TOKEN_HOST),
+                    )
                     .chain((host == GEMINI_API_HOST).then_some(host))
                     .chain(ANTIGRAVITY_HOSTS.contains(&host).then_some(host))
             })
@@ -1340,13 +1354,13 @@ mod tests {
     #[cfg(feature = "platform")]
     #[test]
     fn leaves_name_only_front_door_hosts_the_sessions_grants_reach() {
-        assert!(RouteHost::interceptable(&grants(&[])).is_empty());
+        assert!(RouteHost::interceptable(&grants(&[]), false).is_empty());
         assert_eq!(
-            RouteHost::interceptable(&grants(&[("anthropic", "anthropic-api")])),
+            RouteHost::interceptable(&grants(&[("anthropic", "anthropic-api")]), false),
             BTreeSet::from(["api.anthropic.com"])
         );
         assert_eq!(
-            RouteHost::interceptable(&grants(&[("codex", "openai-api")])),
+            RouteHost::interceptable(&grants(&[("codex", "openai-api")]), false),
             BTreeSet::from([
                 "*.chatgpt.com",
                 "api.openai.com",
@@ -1355,7 +1369,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            RouteHost::interceptable(&grants(&[("openai", "openai-api")])),
+            RouteHost::interceptable(&grants(&[("openai", "openai-api")]), false),
             BTreeSet::from(["api.openai.com"])
         );
         // GitHub's hosts are a route's, but the front door serves them only
@@ -1366,14 +1380,14 @@ mod tests {
             ("ssh", "ssh-agent"),
         ]);
         assert!(binds_github(&github));
-        assert!(RouteHost::interceptable_when(&github, false).is_empty());
+        assert!(RouteHost::interceptable_when(&github, false, false).is_empty());
         assert_eq!(
-            RouteHost::interceptable(&github),
+            RouteHost::interceptable(&github, false),
             BTreeSet::from(["api.github.com", "github.com"])
         );
         let antigravity = grants(&[("antigravity", "antigravity-api")]);
         assert_eq!(
-            RouteHost::interceptable(&antigravity),
+            RouteHost::interceptable(&antigravity, false),
             BTreeSet::from([
                 ANTIGRAVITY_DAILY_HOST,
                 ANTIGRAVITY_PROD_HOST,
@@ -1383,6 +1397,54 @@ mod tests {
         assert_eq!(
             RouteHost::intercepted("antigravity", "antigravity-api", ANTIGRAVITY_USERINFO_HOST),
             Some(RouteHost::AntigravityUserinfo)
+        );
+    }
+
+    /// Claude's token host (`platform.claude.com`) receives a signed leaf when
+    /// `ANTHROPIC_SIGN_IN_BIT` is bound on the environment's managed clients
+    /// and the session grants the Anthropic slot, and is omitted otherwise
+    /// (#6197).
+    #[cfg(feature = "platform")]
+    #[test]
+    fn leaves_name_claude_token_host_only_when_claude_sign_in_is_bound() {
+        let api_key_clients =
+            codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic"]).unwrap();
+        let sign_in_clients = api_key_clients.with_anthropic_sign_in().unwrap();
+        assert!(!api_key_clients.anthropic_sign_in());
+        assert!(sign_in_clients.anthropic_sign_in());
+
+        let anthropic = grants(&[("anthropic", "anthropic-api")]);
+        assert_eq!(
+            RouteHost::interceptable(&anthropic, api_key_clients.anthropic_sign_in()),
+            BTreeSet::from(["api.anthropic.com"])
+        );
+        assert_eq!(
+            RouteHost::interceptable(&anthropic, sign_in_clients.anthropic_sign_in()),
+            BTreeSet::from(["api.anthropic.com", CLAUDE_TOKEN_HOST])
+        );
+        assert_eq!(
+            RouteHost::interceptable(
+                &grants(&[("anthropic", "claude-oauth-token")]),
+                sign_in_clients.anthropic_sign_in(),
+            ),
+            BTreeSet::from([CLAUDE_TOKEN_HOST])
+        );
+        assert!(
+            RouteHost::interceptable(
+                &grants(&[("anthropic", "claude-oauth-token")]),
+                api_key_clients.anthropic_sign_in(),
+            )
+            .is_empty()
+        );
+        // Without an Anthropic grant, the sign-in bit never issues a leaf for
+        // Claude's token host.
+        let codex = grants(&[("codex", "openai-api")]);
+        assert!(
+            !RouteHost::interceptable(&codex, sign_in_clients.anthropic_sign_in())
+                .contains(CLAUDE_TOKEN_HOST)
+        );
+        assert!(
+            RouteHost::interceptable(&grants(&[]), sign_in_clients.anthropic_sign_in()).is_empty()
         );
     }
 
@@ -1398,21 +1460,21 @@ mod tests {
             ("github", "github-https"),
         ]);
         assert_eq!(
-            RouteHost::interceptable_when(&both, true),
+            RouteHost::interceptable_when(&both, true, false),
             BTreeSet::from(["api.anthropic.com", "api.github.com", "github.com"])
         );
         assert_eq!(
-            RouteHost::interceptable_when(&both, false),
+            RouteHost::interceptable_when(&both, false, false),
             BTreeSet::from(["api.anthropic.com"])
         );
         assert_eq!(
-            RouteHost::interceptable_when(&grants(&[("github", "github-https")]), true),
+            RouteHost::interceptable_when(&grants(&[("github", "github-https")]), true, false),
             BTreeSet::from(["github.com"])
         );
         // Bound or not, a grant that reaches no GitHub host gets none.
         let codex = grants(&[("codex", "openai-api")]);
-        let bound = RouteHost::interceptable_when(&codex, true);
-        assert_eq!(bound, RouteHost::interceptable_when(&codex, false));
+        let bound = RouteHost::interceptable_when(&codex, true, false);
+        assert_eq!(bound, RouteHost::interceptable_when(&codex, false, false));
         assert!(GITHUB_HOSTS.iter().all(|host| !bound.contains(host)));
         assert!(!binds_github(&grants(&[("anthropic", "anthropic-api")])));
         assert!(!binds_github(&grants(&[])));

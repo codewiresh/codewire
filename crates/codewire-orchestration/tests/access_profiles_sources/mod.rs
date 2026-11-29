@@ -243,3 +243,136 @@ async fn source_binding_membership_and_exact_cas_are_one_transaction() -> Result
     }.await;
     h.finish(result).await
 }
+
+/// Editing a personal access profile while a bound Sandbox is running with an
+/// active Pod-scoped `sandbox_workspace_bindings` row must atomically advance
+/// `platform_environment_access_bindings.profile_revision` and update
+/// `sandbox_workspace_bindings.{managed_credential_clients,projection_selection_sha256}`
+/// under the real `codewire_workspace_binding_immutable` trigger (#6736).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn personal_profile_edit_hot_syncs_live_pod_workspace_binding() -> Result<()> {
+    const CLAUDE_CREDENTIAL: &str = "synthetic-alice-claude-sign-in";
+    const POD_UID: &str = "7a1e2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c";
+    const CLAIM_UID: &str = "7a1e2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5d";
+    const SANDBOX_UID: &str = "7a1e2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5e";
+
+    let h = Harness::create().await?;
+    let result = async {
+        sqlx::query(
+            "INSERT INTO platform_credentials(id,user_id,provider,authentication_kind,display_name,status,revocation_generation,material_generation) \
+             VALUES ($1,$2,'anthropic','claude_sign_in','Claude Sign-In','active',1,1)",
+        )
+        .bind(CLAUDE_CREDENTIAL)
+        .bind(ALICE)
+        .execute(&h.db)
+        .await?;
+
+        stopped(&h).await?;
+        let profile = h.rpc.create("hot-sync", CREDENTIAL).await?;
+        let first = source_binding(&profile);
+        let request = source_replacement(Default::default(), first);
+        admit_sources(&h.db, &source_actor(ALICE), ENV, &request).await?;
+
+        // Simulate the Sandbox running with an active Pod-scoped workspace binding.
+        sqlx::query("UPDATE environments SET state='running', desired_state='started' WHERE id=$1")
+            .bind(ENV)
+            .execute(&h.db)
+            .await?;
+        let initial_digest = "0".repeat(64);
+        sqlx::query(
+            "INSERT INTO sandbox_workspace_bindings(\
+                pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,\
+                operation_generation, projection_selection_sha256, managed_credential_clients,\
+                credential_scope, interception\
+             ) VALUES ($1, $2, 'codewire-sandboxes', 'sandbox-hot-sync', $3, $4, 7, $5, $6, 'pod', true)",
+        )
+        .bind(POD_UID)
+        .bind(ENV)
+        .bind(CLAIM_UID)
+        .bind(SANDBOX_UID)
+        .bind(&initial_digest)
+        .bind("v1:codex")
+        .execute(&h.db)
+        .await?;
+
+        // Edit the bound personal profile to add Claude sign-in while the Sandbox is live.
+        let updated = h
+            .rpc
+            .ok(
+                "UpdateAccessProfile",
+                Auth::Alice,
+                json!({
+                    "accessProfileId": id(&profile)?,
+                    "expectedRevision": "1",
+                    "entries": [
+                        { "capabilitySlot": "codex", "credentialId": CREDENTIAL },
+                        { "capabilitySlot": "anthropic", "credentialId": CLAUDE_CREDENTIAL }
+                    ]
+                }),
+            )
+            .await?;
+        ensure!(updated["accessProfile"]["revision"] == "2");
+
+        let (revision, clients, digest): (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT b.profile_revision, w.managed_credential_clients, w.projection_selection_sha256 \
+             FROM platform_environment_access_bindings b \
+             JOIN sandbox_workspace_bindings w ON w.environment_id = b.environment_id \
+             WHERE b.environment_id = $1 AND w.pod_uid = $2 AND w.released_at IS NULL",
+        )
+        .bind(ENV)
+        .bind(POD_UID)
+        .fetch_one(&h.db)
+        .await?;
+        ensure!(revision == 2, "expected profile revision 2, got {revision}");
+        let decoded = codewire_access::ManagedCredentialClients::decode(&clients)
+            .context("decode hot-synced managed_credential_clients")?;
+        ensure!(
+            decoded.contains(codewire_access::ManagedCredentialClient::Codex)
+                && decoded.contains(codewire_access::ManagedCredentialClient::Anthropic)
+                && decoded.anthropic_sign_in(),
+            "expected codex + anthropic sign-in clients, got {clients:?}"
+        );
+        let digest = digest.context("expected non-null projection_selection_sha256")?;
+        ensure!(
+            digest != initial_digest && digest.len() == 64,
+            "expected updated 64-hex projection digest, got {digest}"
+        );
+
+        // Removing the Anthropic entry hot-syncs back cleanly.
+        let reverted = h
+            .rpc
+            .ok(
+                "UpdateAccessProfile",
+                Auth::Alice,
+                json!({
+                    "accessProfileId": id(&profile)?,
+                    "expectedRevision": "2",
+                    "entries": [
+                        { "capabilitySlot": "codex", "credentialId": CREDENTIAL }
+                    ]
+                }),
+            )
+            .await?;
+        ensure!(reverted["accessProfile"]["revision"] == "3");
+        let (clients_after, digest_after): (String, Option<String>) = sqlx::query_as(
+            "SELECT managed_credential_clients, projection_selection_sha256 \
+             FROM sandbox_workspace_bindings WHERE pod_uid = $1",
+        )
+        .bind(POD_UID)
+        .fetch_one(&h.db)
+        .await?;
+        let decoded_after = codewire_access::ManagedCredentialClients::decode(&clients_after)
+            .context("decode reverted managed_credential_clients")?;
+        ensure!(
+            decoded_after.contains(codewire_access::ManagedCredentialClient::Codex)
+                && !decoded_after.contains(codewire_access::ManagedCredentialClient::Anthropic)
+                && !decoded_after.anthropic_sign_in(),
+            "expected anthropic cleared after hot-sync, got {clients_after:?}"
+        );
+        ensure!(digest_after.as_deref() != Some(digest.as_str()));
+        Ok(())
+    }
+    .await;
+    h.finish(result).await
+}
