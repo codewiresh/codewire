@@ -8,20 +8,20 @@ The format is in [README.md](README.md).
 
 ## Where it stands
 
-Partly observed on Dev (`8c68d9ecd4`, 2026-11-29): lifecycle, policy,
-refused events, `cw audit` (text, `--kind`, `--output json`, deleted-Sandbox
-ID lookup), `cw --cloud policy log`, `cw --cloud info` (`Refused:` line),
-and the dashboard `/audit/` route's unauthenticated redirect passed. Gaps
-observed on Dev: `cw --cloud audit` is currently rejected even though
-`cw audit` suggests `--cloud`; tailnet-routed `cw shell`/`cw exec`/`cw run`
-recorded no `access` events; Dev's `codewire-credential-service` does not
-yet have credential-audit reporting configured; the in-Sandbox `cw` binary
-does not yet carry `audit`; and authenticated dashboard UI, multi-role
-access (M/D/O/X), and local-VM refusal were not exercised in this walk.
+Partly observed on Dev (`d7c330824f`, 2026-11-29, re-walking `8c68d9ecd4`):
+lifecycle, policy, refused, and tailnet-routed `access` (`cw exec`, `cw run`,
+`cw shell`) events, `cw audit` / `cw --cloud audit` / `cw audit --cloud`
+(text, `--kind`, `--output json`, deleted-Sandbox ID lookup), `cw --local
+audit` / `cw audit --local` local-VM refusal, `cw --cloud policy log`,
+`cw --cloud info` (`Refused:` line), and the dashboard `/audit/` route's
+unauthenticated redirect passed. Remaining gaps on Dev:
+`codewire-credential-service` does not yet have credential-audit reporting
+configured; authenticated dashboard UI, live SSE, and multi-role access
+(M/D/O/X) were not exercised in this walk.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `audit-log` | partly observed (`8c68d9ecd4`, 2026-11-29) | not yet observed |
+| `audit-log` | partly observed (`d7c330824f`, 2026-11-29) | not yet observed |
 
 ## `audit-log`: a Sandbox's members see what happened to it
 
@@ -183,9 +183,9 @@ access (M/D/O/X), and local-VM refusal were not exercised in this walk.
     - `cw --cloud info walk-audit-6189` printed `Refused: 13 requests in the last 7 days, the last 44s ago; \`cw --cloud policy log walk-audit-6189\` lists them`.
     - After `cw --cloud rm 38940540-297c-4eb2-8f3e-772252e07fdd --yes`, `cw audit 38940540-297c-4eb2-8f3e-772252e07fdd` (text and JSON) returned all 14 events with `Deleted` first.
     - Dashboard Audit log route `GET /{slug}/{environment_id}/audit/` is live on Dev and redirects unauthenticated requests (`HTTP/2 303`, `cache-control: no-store`) to `/login?return_to=...`.
-  - **Gaps and steps not yet observed:**
-    - `cw --cloud audit` exits 1 with `The --cloud flag does not apply to \`cw audit\``, even though `cw audit <name>` on a development build without `CODEWIRE_NATIVE_STATE_ROOT` suggests adding `--cloud`; running `cw audit` with a scratch `CODEWIRE_NATIVE_STATE_ROOT` or by exact ID worked.
-    - `access` events: `cw shell`, `cw exec`, and `cw run` connected over tailnet/relay rather than orchestration's HTTP/ConnectRPC proxies and produced 0 `access` events (`codewire-coordinator` tailnet admission is not yet wired to the audit log).
-    - `credentials` events: Dev's `codewire-credential-service` does not yet set `CREDENTIAL_AUDIT_ORCHESTRATION_URL` / `_ROOTS` / `_TOKEN_FILE`, so managed-agent credential uses through the broker emitted 0 `credentials` events on a second scratch Sandbox (`ed54a9c3-0ffd-415b-8029-97ffd43a67b7`).
-    - Inside the Sandbox, the runtime `cw` binary did not yet include the `audit` subcommand (`unrecognized subcommand 'audit'`).
-    - Authenticated dashboard Audit log rendering, live SSE updates, filter chips, multi-role access (member/admin/owner/other-org, member refusal after delete), and local-VM refusal (`cw audit walk-log`) were not exercised in this walk.
+  - **Re-walk on Dev (`d7c330824f`, `#6775`, `codewire/deploy` `7f3b91fc`, 2026-11-29)** using `cw` fetched from `d7c330824f` main CI (`scripts/dev/fetch-main-build cw --commit d7c330824f`) as an organization owner against a temporary scratch Sandbox (`walk6775-20261129`, ID `82606202-4935-45b4-8212-cbef44ef6df7`, deleted by exact ID afterwards):
+    - **Placement flags fixed (`#6775`):** `cw audit <ID> --kind refused`, `cw --cloud audit <ID> --kind refused`, and `cw audit --cloud <ID> --kind refused` all succeeded (`exit 0`). Both `cw --local audit walk-log` and `cw audit --local walk-log` exited `1` with `The environment walk-log is a local VM, and local VMs have no audit log` and `-> cw --local policy log walk-log`.
+    - **Tailnet-routed `access` events passed (`#6775`):** running two `cw --cloud exec` commands, one `cw --cloud run` session, and one interactive PTY `cw --cloud shell` session recorded all three in `cw --cloud audit <ID> --kind access` (text and `--output json`) with the caller's public IP (never an internal cluster address): one folded `exec` event (`count: 2`, `first`/`last` timestamps) and two `terminal` events (`cw run` and `cw shell`, each with open and close timestamps). After `cw --cloud rm 82606202-4935-45b4-8212-cbef44ef6df7 --yes`, `cw --cloud audit <ID>` retained `Deleted` plus all `access`, `policy`, and `lifecycle` events.
+  - **Remaining gaps and steps not yet observed:**
+    - `credentials` events: Dev's `codewire-credential-service` does not yet set `CREDENTIAL_AUDIT_ORCHESTRATION_URL` / `_ROOTS` / `_TOKEN_FILE`, so managed-agent credential uses through the broker emitted 0 `credentials` events on the earlier `8c68d9ecd4` walk (`ed54a9c3-0ffd-415b-8029-97ffd43a67b7`).
+    - Authenticated dashboard Audit log rendering, live SSE updates, filter chips, multi-role access (member/admin/owner/other-org, member refusal after delete), and in-Sandbox `cw audit` refusal were not exercised in this walk.
