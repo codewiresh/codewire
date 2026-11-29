@@ -1,0 +1,198 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "codewire/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+// AutomationService manages organization-gated scheduled Sandbox automations
+// and their run history (#6750). Every RPC derives the organization from
+// `org_id`, verifies current membership and `automations_enabled`, and isolates
+// records across organizations. Only the automation owner may edit an
+// automation or start a manual run with that execution identity.
+service AutomationService {
+  rpc ListAutomations(ListAutomationsRequest) returns (ListAutomationsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc GetAutomation(GetAutomationRequest) returns (GetAutomationResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc CreateAutomation(CreateAutomationRequest) returns (CreateAutomationResponse);
+
+  rpc UpdateAutomation(UpdateAutomationRequest) returns (UpdateAutomationResponse);
+
+  rpc DeleteAutomation(DeleteAutomationRequest) returns (DeleteAutomationResponse);
+
+  rpc RunAutomation(RunAutomationRequest) returns (RunAutomationResponse);
+
+  rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc GetAutomationRun(GetAutomationRunRequest) returns (GetAutomationRunResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+enum AutomationActionKind {
+  AUTOMATION_ACTION_KIND_UNSPECIFIED = 0;
+  AUTOMATION_ACTION_KIND_COMMAND = 1;
+  AUTOMATION_ACTION_KIND_AGENT_PROMPT = 2;
+}
+
+enum AutomationCadence {
+  AUTOMATION_CADENCE_UNSPECIFIED = 0;
+  AUTOMATION_CADENCE_DAILY = 1;
+  AUTOMATION_CADENCE_WEEKLY = 2;
+}
+
+enum AutomationRunTrigger {
+  AUTOMATION_RUN_TRIGGER_UNSPECIFIED = 0;
+  AUTOMATION_RUN_TRIGGER_MANUAL = 1;
+  AUTOMATION_RUN_TRIGGER_SCHEDULED = 2;
+}
+
+enum AutomationRunStatus {
+  AUTOMATION_RUN_STATUS_UNSPECIFIED = 0;
+  AUTOMATION_RUN_STATUS_PENDING = 1;
+  AUTOMATION_RUN_STATUS_STARTING = 2;
+  AUTOMATION_RUN_STATUS_RUNNING = 3;
+  AUTOMATION_RUN_STATUS_SUCCEEDED = 4;
+  AUTOMATION_RUN_STATUS_FAILED = 5;
+}
+
+message Automation {
+  string id = 1;
+  string org_id = 2;
+  // Immutable user ID of the automation owner, or empty if the user was deleted.
+  string owner_user_id = 3;
+  string name = 4;
+  AutomationActionKind action_kind = 5;
+  string action_agent = 6;
+  string action_input = 7;
+  optional string preset_id = 8;
+  ProjectSpec project_spec = 9;
+  AutomationCadence cadence = 10;
+  // Day of week for weekly schedules (0 = Sunday .. 6 = Saturday).
+  optional int32 weekday = 11;
+  // Local wall-clock time in 24-hour HH:MM format.
+  string local_time = 12;
+  // IANA time zone name (for example, "UTC" or "Europe/Amsterdam").
+  string timezone = 13;
+  bool paused = 14;
+  google.protobuf.Timestamp next_run_at = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+  AutomationRun latest_run = 18;
+}
+
+message AutomationRun {
+  string id = 1;
+  string org_id = 2;
+  string automation_id = 3;
+  string owner_user_id = 4;
+  AutomationRunTrigger trigger = 5;
+  optional string occurrence_key = 6;
+  AutomationRunStatus status = 7;
+  optional string environment_id = 8;
+  string output = 9;
+  optional string error_code = 10;
+  optional string error_message = 11;
+  google.protobuf.Timestamp started_at = 12;
+  google.protobuf.Timestamp finished_at = 13;
+  google.protobuf.Timestamp created_at = 14;
+}
+
+message ListAutomationsRequest {
+  string org_id = 1;
+}
+
+message ListAutomationsResponse {
+  repeated Automation automations = 1;
+}
+
+message GetAutomationRequest {
+  string org_id = 1;
+  string automation_id = 2;
+}
+
+message GetAutomationResponse {
+  Automation automation = 1;
+}
+
+message CreateAutomationRequest {
+  string org_id = 1;
+  string name = 2;
+  AutomationActionKind action_kind = 3;
+  string action_agent = 4;
+  string action_input = 5;
+  optional string preset_id = 6;
+  ProjectSpec project_spec = 7;
+  AutomationCadence cadence = 8;
+  optional int32 weekday = 9;
+  string local_time = 10;
+  string timezone = 11;
+}
+
+message CreateAutomationResponse {
+  Automation automation = 1;
+}
+
+message UpdateAutomationRequest {
+  string org_id = 1;
+  string automation_id = 2;
+  optional string name = 3;
+  optional AutomationActionKind action_kind = 4;
+  optional string action_agent = 5;
+  optional string action_input = 6;
+  optional string preset_id = 7;
+  bool clear_preset = 8;
+  bool apply_preset = 9;
+  ProjectSpec project_spec = 10;
+  optional AutomationCadence cadence = 11;
+  optional int32 weekday = 12;
+  optional string local_time = 13;
+  optional string timezone = 14;
+  optional bool paused = 15;
+}
+
+message UpdateAutomationResponse {
+  Automation automation = 1;
+}
+
+message DeleteAutomationRequest {
+  string org_id = 1;
+  string automation_id = 2;
+}
+
+message DeleteAutomationResponse {}
+
+message RunAutomationRequest {
+  string org_id = 1;
+  string automation_id = 2;
+}
+
+message RunAutomationResponse {
+  AutomationRun run = 1;
+}
+
+message ListAutomationRunsRequest {
+  string org_id = 1;
+  string automation_id = 2;
+}
+
+message ListAutomationRunsResponse {
+  repeated AutomationRun runs = 1;
+}
+
+message GetAutomationRunRequest {
+  string org_id = 1;
+  string automation_id = 2;
+  string run_id = 3;
+}
+
+message GetAutomationRunResponse {
+  AutomationRun run = 1;
+}

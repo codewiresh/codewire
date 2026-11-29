@@ -942,6 +942,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_name: String,
     pub(crate) selected_organization_slug: String,
     pub(crate) selected_organization_url: String,
+    /// Active organization opted in to Automations (#6750).
+    pub(crate) selected_organization_automations: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -994,6 +996,7 @@ impl DashboardView {
         self.selected_organization_name = organization.name.clone();
         self.selected_organization_slug = organization.slug.clone();
         self.selected_organization_url = organization.environments_url.clone();
+        self.selected_organization_automations = organization.automations;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1040,6 +1043,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) only_owner: bool,
     /// Organization opted in to Agent chat tabs in the Sandbox view.
     pub(crate) agent_chat: bool,
+    /// Organization opted in to Automations (#6750).
+    pub(crate) automations: bool,
 }
 
 impl OrganizationRow {
@@ -1071,6 +1076,7 @@ mod organization_row_tests {
             joined: String::new(),
             only_owner: false,
             agent_chat: false,
+            automations: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1085,6 +1091,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) slug: String,
     pub(crate) can_admin: bool,
     pub(crate) agent_chat: bool,
+    pub(crate) automations: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1102,6 +1109,7 @@ impl OrganizationContext {
             slug: row.slug.clone(),
             can_admin: row.can_admin,
             agent_chat: row.agent_chat,
+            automations: row.automations,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),

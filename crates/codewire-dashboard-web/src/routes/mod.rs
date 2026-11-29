@@ -9,6 +9,7 @@ mod admin;
 mod admin_credit;
 mod agent_sessions;
 mod authentication;
+pub(crate) mod automations;
 mod billing;
 #[cfg(test)]
 mod cache_policy_tests;
@@ -699,6 +700,37 @@ fn organization_resource_routes() -> Router<AppState> {
         .route("/{slug}/hosts/", get(hosts::page))
         .route("/{slug}/snapshots", get(slash_redirect))
         .route("/{slug}/snapshots/", get(snapshots::page))
+        .route("/{slug}/automations", get(slash_redirect))
+        .route("/{slug}/automations/", get(automations::list_page))
+        .route(
+            "/{slug}/automations/_actions/create",
+            post(automations::create).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route("/{slug}/automations/{automation_id}", get(slash_redirect))
+        .route(
+            "/{slug}/automations/{automation_id}/",
+            get(automations::detail_page),
+        )
+        .route(
+            "/{slug}/automations/{automation_id}/_actions/update",
+            post(automations::update).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/{slug}/automations/{automation_id}/_actions/delete",
+            post(automations::delete).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/automations/{automation_id}/_actions/run",
+            post(automations::run_now).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/automations/{automation_id}/runs/{run_id}",
+            get(slash_redirect),
+        )
+        .route(
+            "/{slug}/automations/{automation_id}/runs/{run_id}/",
+            get(automations::run_detail_page),
+        )
 }
 
 fn sandbox_list_routes() -> Router<AppState> {

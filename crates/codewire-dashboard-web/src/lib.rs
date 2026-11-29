@@ -16,6 +16,7 @@ mod analytics;
 mod assets;
 mod audit_connect;
 mod auth;
+mod automations_connect;
 mod billing_banner;
 mod billing_connect;
 mod config;

@@ -1666,6 +1666,8 @@ async fn configured_finalizer_is_dependency_ordered_idempotent_and_value_blind()
     let suffix = Uuid::new_v4().simple().to_string();
     let preset_id = format!("preset_orgdel_{suffix}");
     let environment_id = format!("env_orgdel_{suffix}");
+    let automation_id = format!("auto_orgdel_{suffix}");
+    let automation_run_id = format!("autorun_orgdel_{suffix}");
     let project_id = format!("project_orgdel_{suffix}");
 
     sqlx::query(
@@ -1689,6 +1691,33 @@ async fn configured_finalizer_is_dependency_ordered_idempotent_and_value_blind()
     .bind(&fixture.org_id)
     .bind(&fixture.owner.user_id)
     .bind(&preset_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO automations
+               (id, org_id, owner_user_id, name, action_kind, action_input,
+                preset_id, cadence, local_time, timezone, paused)
+           VALUES ($1, $2, $3, 'Deletion fixture', 'command', 'echo ok',
+                   $4, 'daily', '09:00', 'UTC', true)"#,
+    )
+    .bind(&automation_id)
+    .bind(&fixture.org_id)
+    .bind(&fixture.owner.user_id)
+    .bind(&preset_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO automation_runs
+               (id, org_id, automation_id, owner_user_id, trigger_kind, status, environment_id)
+           VALUES ($1, $2, $3, $4, 'manual', 'succeeded', $5)"#,
+    )
+    .bind(&automation_run_id)
+    .bind(&fixture.org_id)
+    .bind(&automation_id)
+    .bind(&fixture.owner.user_id)
+    .bind(&environment_id)
     .execute(&pool)
     .await
     .unwrap();
@@ -1821,6 +1850,8 @@ async fn configured_finalizer_is_dependency_ordered_idempotent_and_value_blind()
 
     for table in [
         "organizations",
+        "automations",
+        "automation_runs",
         "repo_configs",
         "environments",
         "environment_presets",
@@ -1921,6 +1952,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
         vec![
             "admin_invoice_credits:cascade",
             "api_keys:no_action",
+            // Organization automations and their run history go with their
+            // organization (0073, #6750).
+            "automation_runs:cascade",
+            "automations:cascade",
             "billing_card_grants:set_null",
             "billing_credit_balances:cascade",
             // The ledger outlives its organization (0031, #4823).
@@ -1961,11 +1996,21 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
     );
     assert_eq!(
         referencing_tables(&pool, "environment_presets").await,
-        vec!["environments:no_action", "sandbox_template_config:cascade"]
+        vec![
+            // Deleting a preset clears an automation's preset link without
+            // blocking organization or preset deletion (0073, #6750).
+            "automations:set_null",
+            "environments:no_action",
+            "sandbox_template_config:cascade",
+        ]
     );
     assert_eq!(
         referencing_tables(&pool, "environments").await,
         vec![
+            // Deleting an environment clears an automation run's link while
+            // keeping the run record until its automation or org is deleted
+            // (0073, #6750).
+            "automation_runs:set_null",
             "confidential_activation_slots:cascade",
             "confidential_storage_keys:cascade",
             "environment_access:cascade",

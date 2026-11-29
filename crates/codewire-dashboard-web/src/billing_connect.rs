@@ -1270,6 +1270,7 @@ mod tests {
             selected_organization_name: String::new(),
             selected_organization_slug: String::new(),
             selected_organization_url: String::new(),
+            selected_organization_automations: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,
@@ -1453,6 +1454,7 @@ mod tests {
             joined: String::new(),
             only_owner: false,
             agent_chat: false,
+            automations: false,
         })
     }
 

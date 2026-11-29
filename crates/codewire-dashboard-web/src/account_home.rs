@@ -364,6 +364,7 @@ mod tests {
             joined: String::new(),
             only_owner: false,
             agent_chat: false,
+            automations: false,
         }
     }
 

@@ -130,6 +130,7 @@ fn organization_rows(
             joined: String::new(),
             only_owner: false,
             agent_chat: organization.agent_chat,
+            automations: organization.automations,
             slug: organization.slug,
             role,
             can_admin: matches!(role, "Owner" | "Admin")

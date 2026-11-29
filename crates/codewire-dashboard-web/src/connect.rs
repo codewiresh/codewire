@@ -67,6 +67,7 @@ pub(crate) async fn organizations(
                 joined: joined_date(membership.joined_at.into_option().map(|at| at.seconds)),
                 only_owner: membership.only_owner,
                 agent_chat: organization.agent_chat,
+                automations: organization.automations,
             })
         })
         .collect())

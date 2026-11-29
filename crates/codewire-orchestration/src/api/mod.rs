@@ -8,6 +8,7 @@ pub(crate) mod account;
 pub mod admin;
 pub mod api_keys;
 pub mod assignments;
+pub mod automations;
 #[cfg(test)]
 mod browser_router_tests;
 pub mod create;

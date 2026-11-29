@@ -1060,6 +1060,10 @@ async fn main() -> anyhow::Result<()> {
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::automations::router(api_state.clone()),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
             codewire_orchestration::connect::secrets::router(api_state.clone()),
             connect_auth.clone(),
         )

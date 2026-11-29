@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>{{ page.automation.name }} · Automations · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "automations" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
+        <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
+          <p><a class="cw-text-action" href="/{{ organization.slug }}/automations/">← Automations</a></p>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">{{ page.automation.name }}</h1>
+              <div class="cw-row-actions">
+                {% if page.is_owner %}
+                <form method="post" action="/{{ organization.slug }}/automations/{{ page.automation.id }}/_actions/run">
+                  <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                  <button class="cw-button" type="submit">Run now</button>
+                </form>
+                <button class="cw-button cw-button--outline" type="button" data-dialog-open="edit-automation" aria-haspopup="dialog" aria-controls="edit-automation">Edit</button>
+                {% endif %}
+                {% if page.can_delete %}
+                <form method="post" action="/{{ organization.slug }}/automations/{{ page.automation.id }}/_actions/delete">
+                  <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                  <button class="cw-button cw-danger-button" type="submit">Delete</button>
+                </form>
+                {% endif %}
+              </div>
+            </div>
+          </header>
+
+          {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
+          {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+          {% if !page.is_owner %}
+          <p class="cw-alert cw-alert--info" role="status">Only the automation owner can edit this automation or start a manual run with that identity.</p>
+          {% endif %}
+
+          <section class="cw-card" aria-labelledby="automation-schedule-title">
+            <header class="cw-card-header">
+              <h2 class="cw-card-title" id="automation-schedule-title">Schedule</h2>
+              <span class="cw-badge cw-badge--{{ page.automation.status_tone() }}">{{ page.automation.status_label() }}</span>
+            </header>
+            <dl class="cw-card-content">
+              <div><dt>Repeats</dt><dd>{{ page.automation.schedule_summary }}</dd></div>
+              <div><dt>Time zone</dt><dd>{{ page.automation.timezone }}</dd></div>
+              <div><dt>Next run</dt><dd>{{ page.automation.next_run_display }}</dd></div>
+            </dl>
+          </section>
+
+          <section class="cw-card" aria-labelledby="automation-config-title">
+            <header class="cw-card-header"><h2 class="cw-card-title" id="automation-config-title">Run configuration</h2></header>
+            <dl class="cw-card-content">
+              <div><dt>Action</dt><dd><strong>{{ page.automation.action_label }}{% if !page.automation.action_agent.is_empty() %} · {{ page.automation.action_agent }}{% endif %}</strong><pre>{{ page.automation.action_input }}</pre></dd></div>
+              <div><dt>Sandbox setup</dt><dd>{{ page.automation.sandbox_summary }}</dd></div>
+            </dl>
+          </section>
+
+          <section aria-labelledby="automation-history-title">
+            <h2 id="automation-history-title" class="cw-section-title">Run history</h2>
+            {% if page.runs.is_empty() %}
+            <section class="cw-card cw-empty">
+              <h3 class="cw-empty-title">No runs yet</h3>
+              <p class="cw-empty-copy">{% if page.is_owner %}Choose Run now to try this automation before its next scheduled run.{% else %}No runs have been recorded for this automation yet.{% endif %}</p>
+            </section>
+            {% else %}
+            <div class="cw-table-shell">
+              <table class="cw-table cw-table--row-links" aria-labelledby="automation-history-title">
+                <thead>
+                  <tr>
+                    <th scope="col">Started</th>
+                    <th scope="col">Trigger</th>
+                    <th scope="col">Duration</th>
+                    <th scope="col">Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for run in page.runs %}
+                  <tr>
+                    <th scope="row"><a class="cw-row-link" href="/{{ organization.slug }}/automations/{{ page.automation.id }}/runs/{{ run.id }}/">{{ run.started_display }}</a></th>
+                    <td>{{ run.trigger_label }}</td>
+                    <td>{{ run.duration_display }}</td>
+                    <td><span class="cw-badge cw-badge--{{ run.status_tone }}">{{ run.status_label }}</span></td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            {% endif %}
+          </section>
+
+          {% if page.is_owner %}
+          <dialog class="cw-dialog" data-dialog id="edit-automation" aria-labelledby="edit-automation-title">
+            <header class="cw-dialog-header"><h2 id="edit-automation-title">Edit automation</h2></header>
+            <form class="cw-dialog-body cw-form" id="edit-automation-form" method="post" action="/{{ organization.slug }}/automations/{{ page.automation.id }}/_actions/update">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <div class="cw-field">
+                <label class="cw-label" for="edit-automation-name">Name</label>
+                <input class="cw-input" id="edit-automation-name" name="name" value="{{ page.automation.name }}" maxlength="100" required>
+              </div>
+              <div class="cw-field-row">
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-action-kind">Action</label>
+                  <select class="cw-select" id="edit-automation-action-kind" name="action_kind">
+                    <option value="command"{% if page.automation.is_command() %} selected{% endif %}>Command</option>
+                    <option value="agent_prompt"{% if !page.automation.is_command() %} selected{% endif %}>Agent prompt</option>
+                  </select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-action-agent">Agent (for Agent prompt)</label>
+                  <select class="cw-select" id="edit-automation-action-agent" name="action_agent">
+                    <option value="Codex"{% if page.automation.action_agent == "Codex" %} selected{% endif %}>Codex</option>
+                    <option value="Claude Code"{% if page.automation.action_agent == "Claude Code" %} selected{% endif %}>Claude Code</option>
+                    <option value="Antigravity"{% if page.automation.action_agent == "Antigravity" %} selected{% endif %}>Antigravity</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="edit-automation-action-input">Command or prompt</label>
+                <textarea class="cw-textarea" id="edit-automation-action-input" name="action_input" rows="4" required>{{ page.automation.action_input }}</textarea>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="edit-automation-preset">Sandbox preset</label>
+                <select class="cw-select" id="edit-automation-preset" name="preset_id">
+                  <option value=""{% if page.automation.preset_id.is_empty() %} selected{% endif %}>Default Sandbox</option>
+                  {% for preset in page.presets %}
+                  <option value="{{ preset.id }}"{% if page.automation.preset_id == preset.id %} selected{% endif %}>{{ preset.name }}{% if preset.official %} (Official){% endif %}</option>
+                  {% endfor %}
+                </select>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="apply_preset" value="on"> Apply current preset settings</label>
+              </div>
+              <div class="cw-field-row">
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-cadence">Repeat</label>
+                  <select class="cw-select" id="edit-automation-cadence" name="cadence">
+                    <option value="daily"{% if !page.automation.is_weekly() %} selected{% endif %}>Every day</option>
+                    <option value="weekly"{% if page.automation.is_weekly() %} selected{% endif %}>Every week</option>
+                  </select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-weekday">Day (weekly)</label>
+                  <select class="cw-select" id="edit-automation-weekday" name="weekday">
+                    <option value="1"{% if page.automation.weekday_value() == 1 %} selected{% endif %}>Monday</option>
+                    <option value="2"{% if page.automation.weekday_value() == 2 %} selected{% endif %}>Tuesday</option>
+                    <option value="3"{% if page.automation.weekday_value() == 3 %} selected{% endif %}>Wednesday</option>
+                    <option value="4"{% if page.automation.weekday_value() == 4 %} selected{% endif %}>Thursday</option>
+                    <option value="5"{% if page.automation.weekday_value() == 5 %} selected{% endif %}>Friday</option>
+                    <option value="6"{% if page.automation.weekday_value() == 6 %} selected{% endif %}>Saturday</option>
+                    <option value="0"{% if page.automation.weekday_value() == 0 %} selected{% endif %}>Sunday</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cw-field-row">
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-local-time">Time (24-hour)</label>
+                  <input class="cw-input" id="edit-automation-local-time" name="local_time" type="time" value="{{ page.automation.local_time }}" required>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="edit-automation-timezone">Time zone</label>
+                  <select class="cw-select" id="edit-automation-timezone" name="timezone">
+                    {% for zone in page.timezones %}
+                    <option value="{{ zone }}"{% if page.automation.timezone == *zone %} selected{% endif %}>{{ zone }}</option>
+                    {% endfor %}
+                  </select>
+                </div>
+              </div>
+              <div class="cw-field">
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="paused" value="on"{% if page.automation.paused %} checked{% endif %}> Pause scheduled runs</label>
+              </div>
+            </form>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button" type="submit" form="edit-automation-form">Save changes</button>
+            </footer>
+          </dialog>
+          {% endif %}
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>

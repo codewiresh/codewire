@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>Run {{ page.run.id }} · {{ page.automation.name }} · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "automations" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
+        <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
+          <p><a class="cw-text-action" href="/{{ organization.slug }}/automations/{{ page.automation.id }}/">← {{ page.automation.name }}</a></p>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Run details</h1>
+              <span class="cw-badge cw-badge--{{ page.run.status_tone }}" role="status">{{ page.run.status_label }}</span>
+            </div>
+          </header>
+
+          <section class="cw-card" aria-labelledby="run-summary-title">
+            <header class="cw-card-header"><h2 class="cw-card-title" id="run-summary-title">Summary</h2></header>
+            <dl class="cw-card-content">
+              <div><dt>Run ID</dt><dd><code>{{ page.run.id }}</code></dd></div>
+              <div><dt>Started</dt><dd>{{ page.run.started_display }}</dd></div>
+              <div><dt>Trigger</dt><dd>{{ page.run.trigger_label }}</dd></div>
+              <div><dt>Duration</dt><dd>{{ page.run.duration_display }}</dd></div>
+              {% if !page.run.environment_id.is_empty() %}
+              <div><dt>Sandbox</dt><dd><a href="/{{ organization.slug }}/{{ page.run.environment_id }}/">{{ page.run.environment_id }}</a></dd></div>
+              {% endif %}
+            </dl>
+          </section>
+
+          {% if !page.run.error_message.is_empty() %}
+          <section class="cw-alert cw-alert--error" role="alert">
+            <p>{{ page.run.error_message }}</p>
+          </section>
+          {% endif %}
+
+          <section class="cw-card" aria-labelledby="run-output-title">
+            <header class="cw-card-header"><h2 class="cw-card-title" id="run-output-title">Output</h2></header>
+            <div class="cw-card-content">
+              <pre>{% if page.run.output.is_empty() %}No output recorded yet.{% else %}{{ page.run.output }}{% endif %}</pre>
+            </div>
+          </section>
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>

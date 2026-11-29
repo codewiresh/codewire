@@ -13,6 +13,7 @@ pub mod account;
 pub mod admin;
 pub mod api_keys;
 pub mod audit;
+pub mod automations;
 pub mod credentials;
 pub mod environment;
 pub mod environment_agent;
