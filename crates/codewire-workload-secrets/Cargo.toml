@@ -9,7 +9,7 @@ description = "Bounded workload-secret metadata resolution and validation"
 
 [dependencies]
 crypto_box = { version = "0.9", features = ["seal"] }
-curve25519-dalek = "4"
+curve25519-dalek = "5.1"
 rand = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

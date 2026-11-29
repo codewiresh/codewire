@@ -832,6 +832,8 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py webpki-roots-floor
   python3 scripts/checks/repo_checks.py kube-tls-backend --self-test
   python3 scripts/checks/repo_checks.py kube-tls-backend
+  python3 scripts/checks/repo_checks.py curve25519-dalek-backend --self-test
+  python3 scripts/checks/repo_checks.py curve25519-dalek-backend
   python3 scripts/checks/repo_checks.py cargo-lock-integrity --self-test
   python3 scripts/checks/repo_checks.py cargo-lock-integrity
   python3 scripts/checks/repo_checks.py sqlx-sqlite-unused --self-test

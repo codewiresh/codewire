@@ -76,6 +76,14 @@
       "reason": "Informational unmaintained notice, not a vulnerability. This compile-time macro has no runtime attack surface and no fixed release is required.",
       "owner": "noel",
       "expires": "2027-02-08"
+    },
+    {
+      "kind": "osv",
+      "advisory_id": "RUSTSEC-2026-0620",
+      "package": "curve25519-dalek",
+      "reason": "Not reachable: RUSTSEC-2026-0620 affects only the avx512 (avx512ifma + avx512vl) Edwards/Ristretto backend in curve25519-dalek 1.1.0-5.0.0 (fixed in 5.1.0). Codewire upgraded every curve25519-dalek 5.x to 5.1.0 directly; only transitive dependencies (boringtun 0.7.1, crypto_box 0.9.1, nkeys 0.4.5 via async-nats) still require curve25519-dalek 4.1.3, which has no patched 4.x release. In curve25519-dalek 4.1.3 the AVX-512 backend only compiles on a nightly Rust compiler and is dead code on our pinned stable rust-toolchain.toml (1.100.0). Narrowed by scripts/checks/repo_policy/curve25519_dalek_backend.py (repo_checks.py curve25519-dalek-backend), which enforces 5.x >= 5.1.0 across all tracked lockfiles, a stable toolchain, no avx512/unstable_avx512 backend flags, and expiry (#6793).",
+      "owner": "noel",
+      "expires": "2027-01-31"
     }
   ],
   "lockfiles": [
