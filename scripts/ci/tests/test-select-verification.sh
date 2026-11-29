@@ -882,6 +882,10 @@ run_paths_case dev_delivery_trigger push refs/heads/main false \
   'deploy policy security security_js' \
   scripts/ci/deploy/rerun-dev-publish.py \
   scripts/ci/tests/test-rerun-dev-publish.py
+run_paths_case dev_delivery_failure_recovery pull_request refs/pull/6173/head false \
+  'deploy policy security security_js' \
+  scripts/ci/deploy/dev-delivery-failure.py \
+  scripts/ci/tests/test-dev-delivery-failure.py
 # The Codewire chart, its equivalence with the Kustomize trees and that
 # check's fixture run in Deploy (#2908).
 run_paths_case helm_chart_equivalence pull_request refs/pull/2908/head false \
@@ -3647,6 +3651,7 @@ if [ "${POLICY_PLANNER_TESTS_SEPARATE:-0}" != 1 ]; then
 fi
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-rerun-dev-publish.py"
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-wait-for-dev-delivery-turn.py"
+defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-dev-delivery-failure.py"
 # A pull request's run stops at its first failed job (infra#1632).
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-fail-fast-watch.py"
 # At most six pull request runs at once, oldest first (infra#2471).

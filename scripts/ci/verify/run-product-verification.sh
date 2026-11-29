@@ -2104,6 +2104,7 @@ run_deploy() {
   python3 -B scripts/ci/tests/test-rerun-dev-publish.py
   python3 -B scripts/ci/tests/test-wait-for-dev-delivery-turn.py
   python3 -B scripts/ci/tests/test-pod-runtime-build-in-flight.py
+  python3 -B scripts/ci/tests/test-dev-delivery-failure.py
   install_kustomize
   python3 scripts/checks/repo_checks.py orchestration-authz --self-test
 

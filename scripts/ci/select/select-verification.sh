@@ -2671,7 +2671,9 @@ if [ "$event_selected" = false ]; then
       scripts/ci/deploy/wait-for-dev-delivery-turn.py|\
       scripts/ci/tests/test-wait-for-dev-delivery-turn.py|\
       scripts/ci/deploy/pod-runtime-build-in-flight.py|\
-      scripts/ci/tests/test-pod-runtime-build-in-flight.py)
+      scripts/ci/tests/test-pod-runtime-build-in-flight.py|\
+      scripts/ci/deploy/dev-delivery-failure.py|\
+      scripts/ci/tests/test-dev-delivery-failure.py)
         select_token deploy
         select_token policy
         recognized=true

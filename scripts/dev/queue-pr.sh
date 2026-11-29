@@ -205,5 +205,5 @@ if ! fj pr -R origin view "$pr" labels 2>/dev/null | tr -s ', \t' '\n' | grep -q
   printf 'queue-pr.sh: #%s does not carry the merge-queue label after adding it; run this again\n' "$pr" >&2
   exit 1
 fi
-printf 'queue-pr.sh: #%s is queued as "%s (#%s)"; the merge queue lands it once Required verification is green and codewire-review-bot approved its head\n' \
+printf 'queue-pr.sh: #%s is queued as "%s (#%s)"; the merge queue lands it once Required verification is green (and, for boundary paths in .forgejo/merge-queue-boundary, codewire-review-bot approved its head)\n' \
   "$pr" "$subject" "$pr"
