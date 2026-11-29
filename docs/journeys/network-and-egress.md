@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-11-28. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-11-29. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -43,8 +43,8 @@ separately.
 | `learn-mode` | #4015 | after launch | after launch | after launch | after launch |
 | `agent-vm-interception` | #3999 (#4809, #4884, #4812, #4887) | partly observed 2026-11-18, source 582326b40 (an API key; the smoke), and the first command after a start, 2026-11-25, source 569a5c7a53 (#6123) | partly observed: the first command after a start, 2026-11-25, source 3e020c3405 (#6123) | n/a | n/a |
 | `agent-vm-platform-profile` | #4909 | not yet observed | no command yet | n/a | n/a |
-| `agent-claude` | #3999, #4001 | no command yet | partly observed 2026-11-19, v0.4.24 | no command yet | no command yet |
-| `agent-codex` | #3999, #4001 | no command yet | partly observed 2026-11-19, source 8f3a2d502 | no command yet | no command yet |
+| `agent-claude` | #3999, #4001 | no command yet | partly observed 2026-11-19, v0.4.24 | partly observed 2026-11-29, Dev source `8c68d9ecd4` (Claude Code 2.1.332: expired sign-in refreshed server-side 23→24, placeholder login file, `claude -p` answered `WALKOK`; finding: `platform.claude.com` omitted from issued interception leaves; `/status` and `/usage` not walked; #6197) | no command yet |
+| `agent-codex` | #3999, #4001 | no command yet | partly observed 2026-11-19, source 8f3a2d502 | partly observed 2026-11-29, Dev source `8c68d9ecd4` (`codex-cli 0.160.0`: placeholder `auth.json`, `codex exec` `ok`, own refresh at `auth.openai.com/oauth/token` after backdated `last_refresh` answered locally with same placeholder and `provider_requests=0`, non-marker refresh and `/authorize` refused `403 invalid_request`; `/status`, routed origin and revoked refresh not walked; #6197) | no command yet |
 | `agent-codex-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-claude-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-github` | #3999 | no command yet | partly observed 2026-11-19, v0.4.24 (read only) | n/a | n/a |
@@ -53,7 +53,7 @@ separately.
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
-| `agent-hosted` | #4001 | n/a | n/a | no command yet | no command yet |
+| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `8c68d9ecd4` (#6197: server-side Claude sign-in refresh 23→24 with `claude -p`, Codex `auth.openai.com` managed refresh and 403 refusals, synthetic Anthropic swap, `cw update` reselect and mid-run revoke with `curl` and `claude -p`; findings: live personal profile edit returns 503 via `codewire_workspace_binding_immutable`, and `platform.claude.com` is omitted from issued leaves) | no command yet |
 | `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), and 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
@@ -1387,9 +1387,28 @@ is #4798.
     CA, and `/usage` showed the plan's weekly usage. Claude Code was 2.1.328,
     updated by itself from the image's 2.1.308.
 
-  Not yet observed: the search for the real token, a session across a token
-  refresh, a revocation while the agent runs, a restored checkpoint and a
-  second person's terminal.
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `8c68d9ecd4`, `cw` v0.4.26,
+    with an expired real Claude sign-in (`claude-login`, last refreshed
+    2026-11-23) in a temporary scratch profile and Sandbox (cleaned up by exact
+    id afterwards; #6197):
+    - the credential service refreshed the sign-in server-side
+      (`reserved`→`started`→`staged`→`committed`, `material_generation` 23→24,
+      `revocation_generation` 24→25) and delivered `~/.claude/.credentials.json`
+      with a 48-character `cwp1_` access token, 6 scopes, `max` subscription,
+      and managed refresh marker, with `ANTHROPIC_AUTH_TOKEN` and
+      `ANTHROPIC_BASE_URL` unset;
+    - `claude -p` (Claude Code `2.1.332`) answered `WALKOK` (`exit=0`) with no
+      restart and no sign-in prompt;
+    - **finding:** probing `POST https://platform.claude.com/v1/oauth/token`
+      dropped the TLS handshake (`http=000`, `openssl s_client` failed) because
+      `front_door_hosts()` bound `platform.claude.com` for `v2:55` while
+      `RouteHost::interceptable_when()` omitted `CLAUDE_TOKEN_HOST` from the
+      issued interception leaves.
+
+  Not yet observed: the search for the real token on a sign-in, `/status` and
+  `/usage` on Dev, a local session across a token refresh, a revocation of a
+  real sign-in while the agent runs, a restored checkpoint and a second
+  person's terminal.
 
 ## `agent-codex`: Codex with stock settings and no token inside
 
@@ -1449,7 +1468,8 @@ Issues: #3999 (local VMs; changes 8 and 11), #4001 (hosted Sandboxes).
   - Codex's own refresh is answered with the placeholder access token, the
     placeholder ID token and the managed marker, and nothing reaches
     OpenAI: the next model call answers, and `auth.json` holds the same
-    placeholders with a new `last_refresh`. Not yet observed (#6197);
+    placeholders with a new `last_refresh` (observed on Dev, 2026-11-29,
+    #6197);
   - with the credential revoked, Codex's own refresh is answered
     `invalid_grant` and Codex asks to sign in again. Not yet observed
     (#6197);
@@ -1457,7 +1477,8 @@ Issues: #3999 (local VMs; changes 8 and 11), #4001 (hosted Sandboxes).
     Codewire's and follows the network policy: forwarded untouched where a
     rule allows the host, refused otherwise, and always refused on a hosted
     Sandbox (#5555). A request to any other path of the host is refused
-    and never sent. Not yet observed (#6197);
+    and never sent (hosted refusals observed on Dev, 2026-11-29, #6197;
+    local VM not yet observed);
   - after `cw credentials revoke`, the next call fails and none succeeds after
     it.
 - **Terminal UI:** `cw run codex --in ENV` (Codex's own terminal UI), local
@@ -1510,10 +1531,36 @@ Issues: #3999 (local VMs; changes 8 and 11), #4001 (hosted Sandboxes).
     `chatgpt.com` failed its TLS handshake, because Codewire did not set
     `CODEX_CA_CERTIFICATE` (#5447).
 
-  Not yet observed: the routed origins, a token refresh, a revocation while
-  Codex runs, a stop and start, a restored checkpoint, the search for the
-  real tokens, and hosted Sandboxes. Offline evidence of the formats and
-  paths is on #3999 (2026-11-15).
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `8c68d9ecd4`, `cw` v0.4.26,
+    with a real ChatGPT sign-in (`codex-signin`) in a temporary scratch profile
+    and Sandbox (cleaned up by exact id afterwards; #6197):
+    - `OPENAI_BASE_URL` was unset, `~/.codex/config.toml` held no
+      `[model_providers]`, and `~/.codex/auth.json` held `mode=chatgpt`, a
+      48-character `cwp1_` `access_token`, and
+      `codewire-managed-no-refresh-token`;
+    - `auth.openai.com` was intercepted under `CN = Codewire hosted egress CA`
+      (and was ordinary egress under Let's Encrypt before Codex was selected);
+    - `codex exec` (`codex-cli 0.160.0`) answered `ok` (`exit=0`);
+    - backdating `last_refresh` in `~/.codex/auth.json` to
+      `2026-11-01T00:00:00Z` (>8 days old) triggered Codex's own refresh at
+      `POST https://auth.openai.com/oauth/token`, which the front door answered
+      locally in `0.912 ms` (`status=200`, `cache=hit`, `provider_requests=0`),
+      updating `last_refresh` to `2026-11-29T11:00:14.414479377Z` while keeping
+      the same `cwp1_` placeholder and managed marker, and `codex exec` exited
+      `0`;
+    - direct probes on `auth.openai.com`: managed marker `POST /oauth/token`
+      answered `200` with the same placeholder and placeholder `id_token`
+      (`provider_requests=0`), a non-marker `POST /oauth/token` answered
+      `403 {"error":"invalid_request"}` (`cache=bypass`,
+      `provider_requests=0`), and `GET /authorize` answered
+      `403 {"error":"invalid_request"}` (`cache=bypass`,
+      `provider_requests=0`).
+
+  Not yet observed: the routed origins, a broker-side Codex token refresh,
+  Codex's own refresh with a revoked credential, `/status` on Dev, a
+  revocation while Codex runs, a stop and start, a restored checkpoint, and
+  the search for the real tokens. Offline evidence of the formats and paths is
+  on #3999 (2026-11-15).
 
 ## `agent-codex-websocket`: Codex's socket across a refresh and a revocation
 
@@ -2485,7 +2532,7 @@ arguments hold no real token, and the hosted sign-in exception is not used
     beside `chatgpt.com`; Codex's own refresh there is answered as in
     `agent-codex`, and a request there without the managed marker is
     refused 403 `invalid_request` with nothing sent. Without the Codex slot
-    it is ordinary egress. Not yet observed (#6197).
+    it is ordinary egress (observed on Dev, 2026-11-29, #6197).
 - **Gotchas:**
   - Hosted interception is always on, and its off switch is never used
     (#6201), so no state here flips it.
@@ -2496,7 +2543,67 @@ arguments hold no real token, and the hosted sign-in exception is not used
     completes the handshake and then refuses it (#6195). No real routed
     origin has been observed yet; the first `agent-codex` run records its
     depth (#4947).
-- **Observed:** not yet observed.
+- **Observed:** partly, on Dev, 2026-11-29, Dev source `8c68d9ecd4` (`services`
+  `sha256:93ab20ee…`, `cw-egress` `sha256:102313b8…`), `cw` v0.4.26, using one
+  temporary scratch Sandbox (`walk6197-20261129t105503z-f347be`), scratch
+  non-default personal profiles, and two synthetic canary-marked Anthropic API
+  keys (all scratch objects deleted by exact id afterwards; full request ids
+  and timing lines on #6197):
+  - **Swap, `cw update` reselect, and mid-run revoke (`curl` and Claude Code
+    `2.1.332`):**
+    - initial key A placeholder (`cwp1_`, 48 chars, no canary, `ANTHROPIC_API_KEY`
+      and `ANTHROPIC_BASE_URL` unset) swapped to Anthropic (`401
+      authentication_error`, `provider_requests=1`, `cache=miss`), and
+      `claude -p` showed Anthropic's 401 ("Not logged in · Please run /login");
+    - after moving the Sandbox onto a second scratch profile selecting key B via
+      `cw --cloud update … --profile platform:id:… --yes` (managed restart),
+      A's kept placeholder was refused `403 selected_credential_only`
+      (`provider_requests=0`) via both `curl` and `claude -p`, while a new
+      process got a distinct 48-char `cwp1_` placeholder swapped to key B
+      (`401 authentication_error`, `provider_requests=1`, `cache=hit`);
+    - revoking key B mid-run immediately answered `403 credential_revoked`
+      (`cache=bypass`, `provider_requests=0`) via both `curl` and `claude -p`.
+  - **Real server-side Claude sign-in refresh:** binding expired real sign-in
+    `claude-login` (last refreshed 2026-11-23) triggered a serialized broker
+    refresh (`reserved`→`started`→`staged`→`committed`, `material_generation`
+    23→24, `revocation_generation` 24→25) and delivered a 48-char `cwp1_`
+    placeholder login into `~/.claude/.credentials.json`; `claude -p` answered
+    `WALKOK` (`exit=0`) with no restart and no sign-in prompt.
+  - **Codex's own refresh at `auth.openai.com` (#6197):** without the Codex
+    slot, `auth.openai.com` was ordinary egress (Let's Encrypt); with
+    `codex-signin` selected, `interception leaves issued` signed
+    `auth.openai.com` beside `chatgpt.com` and `*.chatgpt.com` (`CN = Codewire
+    hosted egress CA`). Backdating `last_refresh` in `~/.codex/auth.json` to
+    `2026-11-01T00:00:00Z` made `codex exec` (`codex-cli 0.160.0`) refresh
+    against `POST https://auth.openai.com/oauth/token`, answered locally in
+    `0.912 ms` (`status=200`, `cache=hit`, `provider_requests=0`) with the same
+    `cwp1_` placeholder and a fresh `last_refresh`, and `codex exec` answered
+    `ok`. Direct probes confirmed managed marker `POST /oauth/token` answered
+    `200` (`provider_requests=0`), while non-marker `POST /oauth/token` and
+    `GET /authorize` each answered `403 {"error":"invalid_request"}`
+    (`cache=bypass`, `provider_requests=0`).
+  - **Findings on Dev `8c68d9ecd4`:**
+    1. **Live personal profile edit (`#6745` `f883f3a943`) fails 503 while a
+       bound Sandbox is running:** `cw credentials --cloud --profile id:… set
+       anthropic id:…` returned `Access profile service unavailable` (`HTTP 503`)
+       because PostgreSQL trigger `public.codewire_workspace_binding_immutable()`
+       rejected `sync_live_workspace_binding`'s `UPDATE
+       sandbox_workspace_bindings SET managed_credential_clients = $2,
+       projection_selection_sha256 = $3 …` with `SQLSTATE 23514` (`"workspace
+       binding is immutable except its release"`), rolling back the profile edit.
+    2. **`platform.claude.com` omitted from hosted interception leaves:** with
+       `claude-login` selected (`managed_credential_clients = v2:55`,
+       `ANTHROPIC_SIGN_IN_BIT` set), `front_door_hosts()` bound
+       `platform.claude.com` in `cw-egress`, but
+       `RouteHost::interceptable_when()` (`crates/codewire-credential-broker/src/network.rs`)
+       omitted `CLAUDE_TOKEN_HOST` from the signed leaf hosts, so direct TLS
+       connections to `platform.claude.com:443` (Claude Code's own managed
+       refresh endpoint) dropped the handshake (`http=000`).
+  - **Not yet observed:** live personal profile hot-sync after the trigger fix,
+    Claude's own managed refresh at `platform.claude.com` after the leaf fix,
+    `/usage` and plan display on Dev, GitHub push, OpenAI API key, routed
+    Codex origins, multi-user isolation, `cw-egress` rollout mid-session, and
+    the remaining fault states above.
 
 ## `hosted-enforcement`: a hosted Sandbox proves its egress is enforced
 

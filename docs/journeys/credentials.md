@@ -9,7 +9,7 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-28. Every step not listed as observed is **not yet
+Updated 2026-11-29. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
@@ -26,7 +26,7 @@ observed**.
 | `cred-sign-in-screen` | partly observed, #4885 at aea6abdb8, 2026-11-16 (steps 1 and 2 for Claude and Codex at a pty; GitHub, `cw login`, piped, `TERM=dumb` and SSH not yet observed) | not yet observed | not yet observed |
 | `profile-revisions` | not yet observed | not yet observed | not yet observed |
 | `profile-default` | not yet observed | not yet observed | not yet observed |
-| `profile-edit-live` | not yet observed | not yet observed | not yet observed |
+| `profile-edit-live` | not yet observed | not yet observed | failed on Dev, 2026-11-29, Dev source `8c68d9ecd4`: editing a personal profile bound to a running Pod-scoped Sandbox returned 503 because Postgres trigger `codewire_workspace_binding_immutable` rejected `sync_live_workspace_binding`'s `UPDATE`; reselect via `cw --cloud update --profile` and mid-run revoke passed (#6197) |
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
@@ -1345,9 +1345,10 @@ appears after the page has loaded.
 
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
-Live hot-sync of personal profile and secret edits shipped in #6736 (not yet
-observed on Dev); slot-only in-place placeholder reuse and edit-impact counts
-remain tracked in #6339.
+Live hot-sync of personal profile and secret edits shipped in #6736 / #6745
+(`f883f3a943`), but failed its first Dev walk on `8c68d9ecd4` (see Observed
+below); slot-only in-place placeholder reuse and edit-impact counts remain
+tracked in #6339.
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the
@@ -1420,7 +1421,34 @@ remain tracked in #6339.
 - **Gotchas:** an Anthropic API key replaced by a Claude sign-in changes the
   form, so it reaches each process only at its next launch. Walk that
   separately.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `8c68d9ecd4` (includes
+    `#6745` `f883f3a943`), `cw` v0.4.26, with a temporary scratch Sandbox,
+    scratch non-default personal profiles, and two synthetic canary-marked
+    Anthropic API keys (all scratch objects deleted by exact id afterwards;
+    recorded on #6197):
+    - **Failure on live personal profile edit (`set anthropic` while bound to
+      a running Sandbox):** `cw credentials --cloud --profile id:… set
+      anthropic id:…` failed with `Access profile service unavailable`
+      (`AccessProfileService.UpdateAccessProfile`, HTTP 503). Dev's PostgreSQL
+      log recorded `SQLSTATE 23514` (`"workspace binding is immutable except
+      its release"`, `public.codewire_workspace_binding_immutable()`) rejecting
+      `sync_live_workspace_binding`'s `UPDATE sandbox_workspace_bindings SET
+      managed_credential_clients = $2, projection_selection_sha256 = $3 …`,
+      rolling back the entire profile edit transaction.
+    - **Reselect via `cw --cloud update` and mid-run revoke still held:**
+      moving the scratch Sandbox onto a second scratch profile selecting key B
+      via `cw --cloud update … --profile platform:id:… --yes` (managed
+      restart) caused A's kept placeholder to be refused `403
+      selected_credential_only` (`provider_requests=0`) and a new process's
+      distinct 48-character `cwp1_` placeholder to swap to key B (Anthropic's
+      `401`, `provider_requests=1`), via both `curl` and Claude Code
+      `2.1.332`. Revoking key B mid-run then answered `403 credential_revoked`
+      (`cache=bypass`, `provider_requests=0`) via both `curl` and Claude Code.
+    - Not yet observed: live hot-sync succeeding after fixing the
+      `sandbox_workspace_bindings` immutability trigger, plain secret edits,
+      `unset`, stopped-Sandbox advance, direct-delivery confirmation,
+      organization profiles, and local VMs.
 
 ## 18. `cred-creator-departed`: a Sandbox whose creator left, was removed or was disabled
 
