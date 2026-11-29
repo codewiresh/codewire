@@ -11,7 +11,7 @@ discovery. The work is #4661; the configuration is in
 
 ## Where it stands
 
-Updated 2026-11-25. Dev serves the issuer at `https://identity.codewire-dev.sh`,
+Updated 2026-11-29. Dev serves the issuer at `https://identity.codewire-dev.sh`,
 from its own signing key in OpenBao (#4662), and runs groups, audiences,
 minting and the token files (#4663, #4664). Dev signs with its key version 2. Production serves
 nothing yet (#4667), and no release has these. The contract is
@@ -31,7 +31,7 @@ nothing yet (#4667), and no release has these. The contract is
 | `identity-rotation` | #4662 | not yet observed | not yet observed |
 | `identity-audit` | #4663, #4664 | observed (2026-11-24) | not yet observed |
 | `identity-files` | #4664 | observed, except the dashboard's files view (2026-11-25) | not yet observed |
-| `identity-local-vm` | #6755 | not yet observed | not yet observed |
+| `identity-local-vm` | #6755 | partly observed on Linux local VM against Dev (`e48b1efaf2` / Dev `d7c330824f`, 2026-11-29: offline exit 2, signed-in ES256 mint, `--file` projection, unregistered audience refusal, org kill switch/resume; macOS, half-life file deletion on stop, OpenBao role, and DB row not walked) | not yet observed |
 
 ## Before the walk
 
@@ -440,7 +440,49 @@ nothing yet (#4667), and no release has these. The contract is
   `placement: "local"`, `sandbox_id: "local:<vm_uuid>"`, `owner_user_id`, and
   TTL `<= 300`), verifier accept/refuse responses, `stat` lines, and one
   `identity_mints` row per signature with `environment_id = "local:<vm_uuid>"`.
-- **Observed:** not yet observed.
+- **Observed:** partly, on Linux local VM against Dev (`e48b1efaf2` `#6773`
+  signed `cw` + `pod-runtime` pair against Dev source `d7c330824f`,
+  `codewire/deploy` `7f3b91fc`, 2026-11-29), using isolated scratch local VM
+  state roots and temporary scratch audiences (all local VMs, scratch state
+  directories, and scratch audiences cleaned up afterwards; #6755):
+  - **Offline / signed-out refusal (step 1):** in a local VM started with an
+    empty `CW_CONFIG_DIR` (no host login), `stat -c '%a'
+    /codewire/run/identity.sock` printed `600`, `stat -f -c %T /codewire/run`
+    printed `tmpfs`, `/codewire/run/identity` did not exist (no `*.jwt` files),
+    and `cw identity token --resource https://walk6755.example` exited `2` with
+    `✗ Mint sandbox identity token: local OIDC identity requires an active
+    organization login; run 'cw login' on the host.`
+  - **Signed-in local VM token minting (step 2):** with the host signed in to
+    Dev org `d4d1e543b21249ad9fdf7453b8796932` via `cw login` and scratch
+    audience `https://walk6755.example` (`--lifetime 5m`) registered,
+    `/codewire/run/identity.sock` was mode `600` on `tmpfs`, and `cw identity
+    token --resource https://walk6755.example` exited `0` with a compact ES256
+    JWS (`alg: "ES256"`, `kid: "sandbox-identity-2"`, `typ: "JWT"`) whose
+    decoded claims carried
+    `iss: "https://identity.codewire-dev.sh/orgs/d4d1e543b21249ad9fdf7453b8796932"`,
+    `aud: "https://walk6755.example"`, `exp - iat = 300`,
+    `groups: ["d4d1e543b21249ad9fdf7453b8796932:all"]`, and
+    `codewire.sh: {"org_id": "d4d1e543b21249ad9fdf7453b8796932", "owner_user_id": "a5ac340680054d1e98aacfe2343891fa", "placement": "local", "sandbox_id": "local:8f167d40-dbea-4b9d-924e-f8de6d3d4e7f"}`.
+  - **Unregistered audience refusal:** `cw identity token --resource
+    https://unregistered.walk6755.example` exited `1` with
+    `✗ The token was refused: the resource is not an https URI your
+    organization registered (invalid_target)`.
+  - **`--file` projected token (step 3):** registering
+    `https://walk6755-file.example --lifetime 5m --file walkvault` projected
+    `/codewire/run/identity/walkvault.jwt` (directory `700`, file `600`,
+    `tmpfs`) holding a compact ES256 JWS with `aud:
+    "https://walk6755-file.example"`, `exp - iat = 300`, and the same
+    `placement: "local"` / `sandbox_id: "local:…"` / `owner_user_id` claims.
+  - **Org kill switch (step 4):** running `cw identity stop --org` refused a
+    fresh (uncached) mint for registered audience `https://walk6755-kill.example`
+    with exit `1` and `✗ The token was refused: identity tokens are stopped for
+    this Sandbox or its organization (identity_stopped)` (an already-cached
+    token remained served until renewal as documented); `cw identity resume
+    --org` immediately restored minting (`exit 0`).
+  - **Not yet observed:** macOS local VM, half-life auto-renewal and projected
+    file deletion on `cw identity stop --org`, OpenBao JWT verifier role
+    accepting/refusing on `codewire.sh.placement`, and direct inspection of
+    `identity_mints` rows.
 
 ## The other steps
 
