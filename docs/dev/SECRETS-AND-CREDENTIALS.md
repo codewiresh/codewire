@@ -204,8 +204,12 @@ cw secrets --local --user set APP_TOKEN
 cw secrets --cloud --organization set SENTRY_DSN
 ```
 
-A project is one named collection, not a repository or an additional stage.
-Project key operations require `--project`. Personal and organization key
+A project is one named collection, not a repository. A project's keys work alone
+by default; users may optionally add named environments under a project
+([Project environments](#project-environments-6314)), each holding its own keys
+that override the project's keys of the same name when selected.
+Project key operations require `--project` (and optional `--env` to target one
+environment of that project). Personal and organization key
 operations explicitly select `--user` or `--organization`; local organization
 storage is unsupported. No saved project default, YAML-derived write target or
 retargeting through `cw use` is permitted. Validate placement/scope/authority
@@ -234,6 +238,92 @@ sandbox's environment; being one-use is what makes the copy left there
 worthless. Codewire has no credential kind for it and doesn't broker it.
 After the join, the node is open to every process through the loopback proxy,
 so the sandbox tag's ACL is the trust boundary.
+
+#### Project environments (#6314)
+
+A secrets project works on its own with no environments by default; existing
+projects keep no environments and unchanged behaviour. Users may opt in by
+creating any number of named **environments** under a project, in both
+`--cloud` and `--local` stores. The journey is
+[`docs/journeys/secret-project-environments.md`](../journeys/secret-project-environments.md).
+
+- **Name grammar and uniqueness.** An environment name follows the project-name
+  grammar: an ASCII letter or digit first, then ASCII letters, digits, `-`, `_`
+  and `.`, at most 64 characters. Names are unique within a project
+  case-insensitively in both stores.
+- **Commands (`--cloud` and `--local` parity).**
+  ```sh
+  cw secrets --cloud projects env create --project=myapp prod
+  cw secrets --cloud projects env list   --project=myapp
+  cw secrets --cloud projects env rename --project=myapp stg staging
+  cw secrets --cloud projects env delete --project=myapp prod [--yes]
+  cw secrets --cloud --project=myapp --env=prod set DATABASE_URL
+  cw secrets --cloud --project=myapp --env=prod list
+  cw secrets --cloud --project=myapp --env=prod delete DATABASE_URL
+  cw secrets --cloud --project=myapp --env=prod rename OLD NEW
+  ```
+  Without `--env`, `set`, `delete` and `rename` act on the project's own keys.
+  `--project=NAME list` is unchanged when a project has no environments; when a
+  project has environments, it shows one column per environment (`✓` project
+  key, `own` environment key, `·` inherits project key, `-` absent) beside
+  `DELIVERY`. `--project=NAME --env=ENV list` lists the effective keys a
+  Sandbox selecting `NAME/ENV` receives, with a `SOURCE` column naming the
+  project or the environment.
+- **Authorization.** Creating, renaming and deleting project environments, and
+  mutating their keys, require the same authority as project secrets: an
+  organization owner or admin on the platform, or the store owner locally. Any
+  organization member may list environments and key metadata.
+- **Inheritance and precedence.** Resolution order from lowest to highest is:
+  organization, project, project environment, personal, then explicit declared
+  environment variables. A key stored in a project environment overrides the
+  project's key of the same name for a Sandbox that selects that environment.
+  The combined union across all selected sources and explicit variables stays
+  bounded at `MAX_WORKLOAD_SECRETS` (256).
+- **Storage, slots and host-bound secrets.** Platform environment keys live in
+  `tenant_secrets` at `/projects/<org_id>/<project_id>/environments/<env_id>`
+  under the organization's DEK and scope lock; local environment keys live in
+  `workload_secrets` with `scope_kind = 'project_environment'` and recorded
+  path `local:project-environment:<env_id>`. A host-bound key in a project
+  environment uses its own `SecretSlot` kind `project-environment`
+  (`secret/project-environment/<env-uuid>/<key>`), independent of the project's
+  key of the same name. Renaming an environment changes only its display name,
+  preserving its UUID, bindings, slots, placeholders and running Sandbox
+  bindings; `codewire.yaml` files that name the old environment must be
+  updated.
+- **Selection.** `--secrets myapp` (or `secrets.project: myapp` alone) selects
+  only the project's own keys. `--secrets myapp/prod` (or `secrets.project:
+  myapp` with `secrets.environment: prod` in `codewire.yaml`) selects both the
+  project and `prod`'s overrides. `secrets.environment` without
+  `secrets.project` is refused. Resolved selections store exact IDs
+  (`platform:id:<uuid>` or `local:id:<uuid>`). `PlatformProjectionSelection`
+  keeps its exact v1 SHA-256 digest when no project environment is selected, and
+  binds `project_environment_id` under a distinct v2 digest domain when one is
+  selected. Local VMs on platform sources carry `project_environment_id` in
+  `CredentialDelegationOpen`. `cw info` shows
+  `Secrets  myapp · prod · N keys (M from prod)` when an environment is
+  selected, and `--output json` includes `secrets.environment: {"id", "name"}`
+  or `null`.
+- **Deletion.** Deleting a project environment removes its own keys. Deleting
+  an environment currently selected by one or more running Sandboxes is refused
+  without `--yes` (API `force: true`). Running Sandboxes keep the values they
+  already hold until they restart; starting or restarting a Sandbox whose
+  selected project environment was deleted is refused with
+  `secrets_environment_missing`. Deleting a project removes its environments
+  and all of their keys.
+- **Refusals.** Bad name (`An environment name starts with a letter or digit
+  and has only letters, digits, -, _ and ., up to 64`), taken name (`NAME
+  already has an environment named ENV`), unknown environment (`NAME has no
+  environment named X`, suggesting the closest name when one is near), `--env`
+  without `--project` (`--env names an environment of a project; add
+  --project=NAME`), and insufficient role.
+- **Dashboard.** A project with no environments shows **+ New environment**
+  beside **Add Secret** and heads its key list **Project keys**. Once a project
+  has environments, tabs appear under its name (`Project keys`, one per
+  environment, `+ New environment`, collapsing to a `Showing` select at
+  390 px): `Project keys` shows per-environment chips (`own` or `uses project`);
+  an environment's tab shows its own keys (`overrides project`), then inherited
+  project keys with **Override in `<env>`**, plus Rename and Delete with the
+  own-key and running-Sandbox warning.
 
 ### Provider credentials and profiles
 
@@ -1751,6 +1841,7 @@ environment:
 
 secrets:
   project: platform:development
+  environment: prod          # optional (#6314)
 
 credentials:
   profile: platform:work
@@ -1769,8 +1860,10 @@ cw update --local app-local --clear-secrets --clear-profile
 
 Optional `--user-secrets=local|platform` and `--org-secrets` select personal
 and current platform-organization sources. `--secrets` selects one named secret
-project; it never contains a secret value. `--profile` selects provider identities.
-The YAML retains the explicit nested `secrets.project` and `credentials.profile`
+project (or `PROJECT/ENV` to include one environment of that project, #6314);
+it never contains a secret value. `--profile` selects provider identities.
+The YAML retains the explicit nested `secrets.project` (with optional
+`secrets.environment`) and `credentials.profile`
 shape. Clearing all selected app sources and clearing the credential profile
 remain separate actions.
 
@@ -1780,8 +1873,9 @@ prove uniqueness. Persist resolved backend/account/organization/owner/ID, not
 only a display name. Optional `secrets.user` explicitly chooses `local` or
 `platform`; organization selection is the current platform organization.
 
-Preserve precedence: organization, project, personal, then ordinary declared
-environment configuration. Inspect winning and overridden names without values.
+Preserve precedence: organization, project, project environment, personal, then
+ordinary declared environment configuration. Inspect winning and overridden
+names without values.
 Reject collisions with managed provider-routing configuration instead of
 silently breaking the protected route. YAML never holds secret values, key-file
 paths or protected-store references. The retired `access.profile` key has no
@@ -2972,10 +3066,11 @@ environment's application-secret key (below). The inputs:
 
 - the environment;
 - the slot, `secret/<kind>/<collection id>/<key>`. The kind is the kind of
-  set that stores the key: `project`, `organization`, `user`, or `local`
+  set that stores the key: `project`, `project-environment` (#6314),
+  `organization`, `user`, or `local`
   for a local VM's personal secrets. The collection ID is that set's stable
   opaque ID, never a name, in one spelling per kind:
-  - a project's UUID, lowercase and hyphenated;
+  - a project's or project environment's UUID, lowercase and hyphenated;
   - an organization's or a user's ID as stored, 32 lowercase hex digits;
   - for `local`, the ID the local authority already keeps, 32 lowercase hex
     digits. A reset of the authority gives a new ID and new placeholders,
