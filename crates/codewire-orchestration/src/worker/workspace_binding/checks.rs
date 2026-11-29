@@ -414,6 +414,17 @@ pub(crate) fn pool_member_isolated(
             let root_image = match name {
                 "dind" => Some(crate::sandbox::template::dind_image(opts)),
                 name if ROOT_CONTAINERS.contains(&name) => Some(support_image),
+                crate::sandbox::template::DAEMON_INIT_CONTAINER
+                    if field == "initContainers"
+                        && set("privileged") != Some(&Value::Bool(true))
+                        && matches!(
+                            profile.profile.as_str(),
+                            crate::sandbox::template::RUNTIME_PROFILE_RUNC
+                                | crate::sandbox::template::RUNTIME_PROFILE_NONE
+                        ) =>
+                {
+                    Some(support_image)
+                }
                 crate::sandbox::template::HOSTED_EGRESS_TUN_CONTAINER
                     if hosted_egress && field == "initContainers" && tun_init_pinned(container) =>
                 {

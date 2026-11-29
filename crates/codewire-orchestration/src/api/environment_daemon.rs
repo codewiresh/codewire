@@ -294,16 +294,34 @@ pub async fn list_environment_daemon_sessions_core(
 /// by setup in-cluster (#3684) so `cw create` needn't ask again after setup.
 /// The caller owns durable environment activity authority, as for
 /// [`list_environment_daemon_sessions_for_worker`].
-pub(crate) async fn environment_daemon_status_for_worker(
+/// As `GetEnvironmentDaemonStatus` for a worker, dialing `pod_ip` directly
+/// when the caller just bound and proved that exact Pod (#6790), avoiding a
+/// ClusterIP propagation wait on a freshly created Service.
+pub(crate) async fn environment_daemon_status_for_worker_at_pod_ip(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
     namespace: &str,
     environment_id: &str,
+    pod_ip: Option<&str>,
 ) -> AppResult<EnvironmentDaemonStatus> {
-    let (channel, token) =
-        daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
-            .await?;
+    let endpoint = match pod_ip
+        .map(str::trim)
+        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+    {
+        Some(std::net::IpAddr::V4(ip)) => format!("http://{ip}:{WORKSPACE_DAEMON_PORT}"),
+        Some(std::net::IpAddr::V6(ip)) => format!("http://[{ip}]:{WORKSPACE_DAEMON_PORT}"),
+        None => cluster_daemon_endpoint(namespace, environment_id),
+    };
+    let (channel, token) = daemon_channel_for_endpoint(
+        pool,
+        runtime,
+        session_secret,
+        environment_id,
+        endpoint,
+        DaemonRequestBudget::Control,
+    )
+    .await?;
     query_daemon(channel, token, "").await
 }
 

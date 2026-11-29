@@ -776,6 +776,18 @@ async fn main() -> anyhow::Result<()> {
     let front_doors = egress_settings
         .interception
         .then(Arc::<codewire_orchestration::front_door::FrontDoorEpochs>::default);
+    // One process-wide hub each: a binding this process records wakes its own
+    // parked `BindWorkspace` at once, and a host key it records wakes its own
+    // access probe; the LISTEN loop carries both from other replicas (#6790).
+    let workspace_binding_notifications =
+        Arc::new(codewire_orchestration::workspace_binding::BindingNotifications::default());
+    let host_key_notifications =
+        Arc::new(codewire_orchestration::workspace_binding::HostKeyNotifications::default());
+    codewire_orchestration::workspace_binding::spawn_binding_and_host_key_notification_listener(
+        pool.clone(),
+        workspace_binding_notifications.clone(),
+        host_key_notifications.clone(),
+    );
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool.clone(),
         cloudflare: CloudflareClient::from_env(),
@@ -792,6 +804,8 @@ async fn main() -> anyhow::Result<()> {
         idle_stop,
         unverified_signup_purge: worker::unverified_purge::UnverifiedSignupPurge::from_env()?,
         front_doors: front_doors.clone(),
+        binding_notifications: Some(workspace_binding_notifications.clone()),
+        host_key_notifications: Some(host_key_notifications.clone()),
     });
     // Before its egress service decides any lockdown, this process applies
     // every bound broker Sandbox's policy again as it now renders it, so a
@@ -899,10 +913,9 @@ async fn main() -> anyhow::Result<()> {
         secrets: secrets.clone(),
         auth: auth.clone(),
         // Ambient kube client for the exec proxy; unavailable mirrors
-        // Go's nil sandbox client (the route then 503s).
-        runtime: kube
-            .clone()
-            .map(|kube| KubernetesDriver::shared(kube, (&ctx.sandbox_cfg).into())),
+        // Go's nil sandbox client (the route then 503s). Share the worker's
+        // driver so warm-pool and node transport-zone caches are shared.
+        runtime: ctx.runtime.clone(),
         kube,
         environment_daemon_endpoints,
         // Shared session secret for daemon tokens and preview authorization.
@@ -925,6 +938,7 @@ async fn main() -> anyhow::Result<()> {
         lease_owner: lease_owner.clone(),
         cw_runtime_staging,
         revocation,
+        inline_worker: Some(ctx.clone()),
     };
 
     if loops.iter().any(|name| name == "automations")
@@ -957,12 +971,6 @@ async fn main() -> anyhow::Result<()> {
     // so it serves only WorkspaceBindingService under its own connection,
     // request and database limits. No health, metrics, REST or mesh
     // route shares port 8087, and this service is mounted nowhere else.
-    let workspace_binding_notifications =
-        Arc::new(codewire_orchestration::workspace_binding::BindingNotifications::default());
-    codewire_orchestration::workspace_binding::spawn_binding_notification_listener(
-        pool.clone(),
-        workspace_binding_notifications.clone(),
-    );
     // Its daemons get the public coordinator and relay endpoints; the relay
     // allocator and its client certificate stay here.
     let workspace_binding_state = Arc::new(
@@ -987,6 +995,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(relay_allocator(|name| std::env::var(name).ok())?),
         )
         .with_disco_admission(disco_admission()?)
+        .with_host_key_notifications(host_key_notifications)
         .with_egress(egress_settings)
         .with_reserved_hosts(secrets.reserved_hosts().clone())
         .with_server_url(&api_state.frontend_url)

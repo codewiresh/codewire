@@ -22,7 +22,7 @@ pub async fn handle_post_start_configuration(
         env,
         authority,
         phase_authority: phase_authority.clone(),
-        activity_ctx,
+        activity_ctx: Some(activity_ctx),
         active_phase: phase,
         recovery_lock: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
         launch_group_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

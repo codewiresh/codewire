@@ -294,13 +294,20 @@ impl EnvironmentActivities {
         );
         async move {
             let (workflow_run_id, scheduled_at_unix_nanos) = claim_authority_metadata(&ctx)?;
+            // A create a request finished or handed back (#6790) keeps its
+            // generation, so its bound Pod stays current; any other holder is
+            // replaced with a new generation, as a create always was.
             let generation = run_claim_activity(
                 ctx.clone(),
-                ActivityAuthority::claim(
+                ActivityAuthority::claim_after_holder(
                     &self.wctx.pool,
                     &input.environment_id,
                     &workflow_run_id,
                     scheduled_at_unix_nanos,
+                    |holder| async move {
+                        Ok(crate::worker::activity_authority::is_inline_create_done(&holder)
+                            .then_some(temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus::Completed))
+                    },
                 ),
             )
             .await?;

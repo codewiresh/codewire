@@ -92,29 +92,152 @@ impl SandboxClient {
         expected_claim_name: &str,
         expected_claim_uid: &str,
     ) -> anyhow::Result<BindableRuntime> {
-        let snapshot = self
-            .read_claim_runtime_identity(opts, expected_claim_name, expected_claim_uid)
-            .await?;
-        let converged =
-            runtime_identity_converged(&snapshot.claim, &snapshot.sandbox, &snapshot.pod, opts);
-        let bind_ready =
-            runtime_bind_ready(&snapshot.claim, &snapshot.sandbox, &snapshot.pod, opts);
-        let warm_pool_ref = snapshot
-            .claim
+        let claim = self
+            .claims
+            .get(expected_claim_name)
+            .await
+            .map_err(|_| anyhow::anyhow!("runtime identity Claim is unavailable"))?;
+        self.read_bindable_runtime_from_claim(claim, opts, expected_claim_name, expected_claim_uid)
+            .await
+    }
+
+    /// Read Sandbox and Pod in parallel for an already-fetched `SandboxClaim`.
+    /// When the Pod name equals the Sandbox name (the standard agent-sandbox
+    /// convention), both GETs complete in one round trip.
+    pub async fn read_bindable_runtime_from_claim(
+        &self,
+        claim: DynamicObject,
+        opts: &ClaimOpts,
+        expected_claim_name: &str,
+        expected_claim_uid: &str,
+    ) -> anyhow::Result<BindableRuntime> {
+        require_runtime_claim(
+            &claim,
+            &self.namespace,
+            opts,
+            expected_claim_name,
+            expected_claim_uid,
+        )?;
+        let sandbox_name = claim
+            .data
+            .pointer("/status/sandbox/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("runtime identity Sandbox is not bound"))?
+            .to_owned();
+        let sandboxes = self.sandboxes();
+        let pods = self.pods();
+        let (sandbox_res, optimistic_pod_res) =
+            tokio::join!(sandboxes.get(&sandbox_name), pods.get_opt(&sandbox_name));
+        let sandbox =
+            sandbox_res.map_err(|_| anyhow::anyhow!("runtime identity Sandbox is unavailable"))?;
+        anyhow::ensure!(
+            sandbox.types.as_ref().is_some_and(
+                |types| types.api_version == SANDBOX_API_VERSION && types.kind == "Sandbox"
+            ),
+            "runtime identity Sandbox type does not match"
+        );
+        let sandbox_uid =
+            runtime_object_uid(&sandbox.metadata, &self.namespace, &sandbox_name)?.to_owned();
+        require_runtime_controller(
+            &sandbox.metadata,
+            super::super::EXTENSIONS_API_VERSION,
+            "SandboxClaim",
+            expected_claim_name,
+            expected_claim_uid,
+        )?;
+        let pod_name = sandbox
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("agents.x-k8s.io/pod-name"))
+            .map(String::as_str)
+            .unwrap_or(&sandbox_name)
+            .to_owned();
+        let pod = if pod_name == sandbox_name {
+            optimistic_pod_res
+                .map_err(|_| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+                .ok_or_else(|| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+        } else {
+            pods.get(&pod_name)
+                .await
+                .map_err(|_| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+        };
+        let pod_uid = runtime_object_uid(&pod.metadata, &self.namespace, &pod_name)?.to_owned();
+        require_runtime_controller(
+            &pod.metadata,
+            SANDBOX_API_VERSION,
+            "Sandbox",
+            &sandbox_name,
+            &sandbox_uid,
+        )?;
+        let converged = runtime_identity_converged(&claim, &sandbox, &pod, opts);
+        let bind_ready = runtime_bind_ready(&claim, &sandbox, &pod, opts);
+        let warm_pool_ref = claim
             .data
             .pointer("/spec/warmPoolRef/name")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let observation = RuntimeIdentityObservation {
+            sandbox_uid,
+            pod: WorkspacePodIdentity {
+                name: pod_name,
+                uid: pod_uid,
+            },
+        };
         Ok(BindableRuntime {
-            claim: snapshot.claim,
-            sandbox: snapshot.sandbox,
-            pod: snapshot.pod,
-            observation: snapshot.observation,
+            claim,
+            sandbox,
+            pod,
+            observation,
             converged,
             bind_ready,
             warm_pool_ref,
         })
+    }
+
+    /// Watches `claim_name` starting at `resource_version` until
+    /// `agent-sandbox-controller` populates `status.sandbox.name`, returning
+    /// the updated Claim immediately without sleeping on `EARLY_BIND_FAST_POLL`.
+    pub async fn wait_for_claim_adoption(
+        &self,
+        claim_name: &str,
+        resource_version: Option<&str>,
+        fallback: Duration,
+    ) -> Option<DynamicObject> {
+        use futures::StreamExt;
+        use kube::api::{WatchEvent, WatchParams};
+
+        let watched = async {
+            let rv = resource_version.unwrap_or("");
+            let params = WatchParams::default()
+                .fields(&format!("metadata.name={claim_name}"))
+                .timeout(fallback.as_secs().clamp(1, 290) as u32)
+                .disable_bookmarks();
+            let Ok(events) = self.claims.watch(&params, rv).await else {
+                return std::future::pending::<Option<DynamicObject>>().await;
+            };
+            let mut events = std::pin::pin!(events);
+            while let Some(event) = events.next().await {
+                match event {
+                    Ok(WatchEvent::Added(obj) | WatchEvent::Modified(obj)) => {
+                        let bound = obj
+                            .data
+                            .pointer("/status/sandbox/name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| !name.is_empty());
+                        if bound {
+                            return Some(obj);
+                        }
+                    }
+                    Ok(WatchEvent::Deleted(_)) => return None,
+                    _ => {}
+                }
+            }
+            None
+        };
+        tokio::time::timeout(fallback, watched).await.ok().flatten()
     }
 
     /// Returns once the observed workspace Pod changed (another revision or
@@ -176,6 +299,49 @@ impl SandboxClient {
             .get_opt(name)
             .await
             .map_err(|_| anyhow::anyhow!("workspace Pod is unavailable"))
+    }
+
+    /// Resolve the workspace PVC owned by an already-read Sandbox (used when
+    /// pre-attesting idle warm-pool members before any SandboxClaim exists).
+    pub async fn resolve_sandbox_workspace_pvc(
+        &self,
+        sandbox: &DynamicObject,
+        recorded_uid: Option<&str>,
+    ) -> anyhow::Result<WorkspacePvc> {
+        let sandbox_name = sandbox
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("workspace PVC Sandbox has no name"))?;
+        let sandbox_uid = runtime_object_uid(&sandbox.metadata, &self.namespace, sandbox_name)?;
+        let has_workspace = sandbox
+            .data
+            .pointer("/spec/volumeClaimTemplates")
+            .and_then(Value::as_array)
+            .is_some_and(|templates| {
+                templates.iter().any(|template| {
+                    template.pointer("/metadata/name").and_then(Value::as_str)
+                        == Some(WORKSPACE_VOLUME)
+                })
+            });
+        if !has_workspace {
+            return Ok(WorkspacePvc::VolumeLess);
+        }
+        let pvc_name = format!("{WORKSPACE_VOLUME}-{sandbox_name}");
+        let pvc = self
+            .persistent_volume_claims()
+            .get_opt(&pvc_name)
+            .await
+            .map_err(|_| anyhow::anyhow!("workspace PVC is unavailable"))?
+            .ok_or_else(|| anyhow::anyhow!("workspace PVC is missing"))?;
+        workspace_pvc_identity(
+            &pvc,
+            &self.namespace,
+            &pvc_name,
+            sandbox_name,
+            sandbox_uid,
+            recorded_uid,
+        )
     }
 
     /// Resolve the workspace PVC with or without a Pod. When `recorded_uid` is

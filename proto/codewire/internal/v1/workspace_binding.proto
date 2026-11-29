@@ -69,6 +69,13 @@ service WorkspaceBindingService {
 message BindWorkspaceRequest {
   // 0-20. The server clamps. Pod identity never travels in the message.
   uint32 wait_seconds = 1;
+  // Optional pre-generated Ed25519 SSH host public key ("ssh-ed25519 <base64>",
+  // no comment). When present and valid, the server records it in the same
+  // round trip once the binding is confirmed and sets host_key_recorded=true.
+  string public_key_openssh = 2;
+  // A guest-carried daemon's passed start-time egress self-check (#5602),
+  // carried alongside public_key_openssh when the check already finished.
+  optional GuestCarriedSelfCheck guest_carried_self_check = 3;
 }
 
 message BindWorkspaceResponse {
@@ -103,6 +110,10 @@ message BindWorkspaceResponse {
   // that act on it come later in #4001. Absent from a server that doesn't
   // send it, which means off.
   bool interception = 11;
+  // True when the server recorded BindWorkspaceRequest.public_key_openssh for
+  // this Pod in the same round trip, so the daemon need not follow up with
+  // RecordHostKey.
+  bool host_key_recorded = 12;
 }
 
 // WorkspaceDefaults is the configuration the bound daemon writes into the

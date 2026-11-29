@@ -793,6 +793,14 @@ async fn check_bindable_runtime(
     // The reads below depend only on the §5.1 chain, so they run together
     // (#3629); their results are judged in the order of the sections.
     let pool_born = is_warm_pool_name(&observation.pool);
+    // #6790: a pool member's first bind may take the workspace PVC the warm
+    // pool cache resolved for this exact Sandbox UID while it sat idle; the
+    // PVC's UID and controller cannot change without replacing the Sandbox.
+    // Every other check below still reads live objects.
+    let cached_pvc = observation
+        .pre_attested_pvc
+        .as_ref()
+        .filter(|_| pool_born && backend.workspace_pvc_uid.is_none());
     let volume = backend.volume(backend.workspace_pvc_uid.clone());
     let (member, ever_bound, bound_by_any, pvc) = tokio::join!(
         runtime.observe_member(&claim.placement, &pod_identity.name),
@@ -810,7 +818,12 @@ async fn check_bindable_runtime(
                 Ok(true)
             }
         },
-        runtime.workspace_volume(&claim.placement, &volume),
+        async {
+            match cached_pvc {
+                Some(pvc) => Ok(pvc.clone()),
+                None => runtime.workspace_volume(&claim.placement, &volume).await,
+            }
+        },
     );
 
     // §5.2: re-read the Pod.
@@ -925,6 +938,7 @@ async fn pod_has_binding(pool: &PgPool, pod_uid: &str) -> anyhow::Result<bool> {
 /// spec for its first bind; without it such a bind is refused.
 /// `read` is the chain the caller read immediately before, if any
 /// ([`check_bindable_runtime`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_workspace_binding(
     runtime: &dyn RuntimeDriver,
@@ -935,6 +949,24 @@ pub(crate) async fn record_workspace_binding(
     states: &[&str],
     chain: &VerifiedChain,
     read: Option<&RuntimeObservation>,
+) -> anyhow::Result<(WriteOutcome, StartPath)> {
+    record_workspace_binding_with_notify(
+        runtime, cfg, env, backend, authority, states, chain, read, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_workspace_binding_with_notify(
+    runtime: &dyn RuntimeDriver,
+    cfg: Option<&SandboxWorkerCfg>,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    chain: &VerifiedChain,
+    read: Option<&RuntimeObservation>,
+    notifications: Option<&crate::workspace_binding::BindingNotifications>,
 ) -> anyhow::Result<(WriteOutcome, StartPath)> {
     anyhow::ensure!(
         env.id == authority.environment_id()
@@ -1024,6 +1056,11 @@ pub(crate) async fn record_workspace_binding(
     })
     .await?;
     guard.commit().await?;
+    if outcome == WriteOutcome::Recorded
+        && let Some(notifications) = notifications
+    {
+        notifications.notify(&checked.record.pod_uid);
+    }
     debug_assert_eq!(checked.pod, *chain.member());
     wake::wake_bound_standard_pod(outcome, env, states, &checked.pod_ip);
     Ok((outcome, checked.path))
@@ -1066,12 +1103,15 @@ pub(crate) async fn bind_workspace_runtime(
     states: &[&str],
     chain: &VerifiedChain,
 ) -> anyhow::Result<Option<RecordedBind>> {
-    bind_workspace_runtime_read(runtime, cfg, env, backend, authority, states, chain, None).await
+    bind_workspace_runtime_read_with_notify(
+        runtime, cfg, env, backend, authority, states, chain, None, None,
+    )
+    .await
 }
 
 /// [`bind_workspace_runtime`] with the §5.1 chain its caller just read.
 #[allow(clippy::too_many_arguments)]
-async fn bind_workspace_runtime_read(
+pub(super) async fn bind_workspace_runtime_read_with_notify(
     runtime: &dyn RuntimeDriver,
     cfg: Option<&SandboxWorkerCfg>,
     env: &EnvironmentRow,
@@ -1080,10 +1120,21 @@ async fn bind_workspace_runtime_read(
     states: &[&str],
     chain: &VerifiedChain,
     read: Option<&RuntimeObservation>,
+    notifications: Option<&crate::workspace_binding::BindingNotifications>,
 ) -> anyhow::Result<Option<RecordedBind>> {
     let started = Instant::now();
-    let result =
-        record_workspace_binding(runtime, cfg, env, backend, authority, states, chain, read).await;
+    let result = record_workspace_binding_with_notify(
+        runtime,
+        cfg,
+        env,
+        backend,
+        authority,
+        states,
+        chain,
+        read,
+        notifications,
+    )
+    .await;
     let elapsed = started.elapsed();
     let metadata = Some(serde_json::json!({
         "duration_ms": i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
@@ -1156,110 +1207,6 @@ async fn bind_workspace_runtime_read(
             )
             .await?;
             Err(error)
-        }
-    }
-}
-
-use wake::{EARLY_BIND_FAST_POLL, EARLY_BIND_FAST_WINDOW, EARLY_BIND_POLL, early_bind_poll};
-
-/// Design §10 (amended): while the caller waits for the gateway or for Claim
-/// Ready, record an identity-free Pod's binding as soon as the exact chain is
-/// bind-ready ([`RuntimeObservation::bind_ready`]), so its daemon listens and the
-/// gateway connects while DinD's Docker daemon is still starting. It records
-/// through the enforced [`bind_workspace_runtime`], with every §5 check and
-/// the locked re-check of the captured values.
-///
-/// Returns the recorded binding with the inputs it checked when this call
-/// recorded it, or `None` when the Pod was already bound or is a legacy Pod,
-/// which keeps the post-ready order unchanged. A refusal that can clear (labels not yet
-/// converged, a replaced Pod, an unreadable chain) is retried; any other
-/// refusal fails exactly as the post-ready bind does. The caller drops this
-/// future once its own wait ends.
-#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %authority.environment_id()))]
-pub(crate) async fn bind_before_ready(
-    runtime: &dyn RuntimeDriver,
-    cfg: Option<&SandboxWorkerCfg>,
-    authority: &ActivityAuthority,
-    states: &[&str],
-) -> anyhow::Result<Option<EarlyBind>> {
-    let pool = authority.pool();
-    let started = tokio::time::Instant::now();
-    loop {
-        // The chain, when this pass read it and did not bind.
-        let mut observed = None;
-        let env = load_environment(pool, authority.environment_id()).await?;
-        let backend = super::env_data::load_backend_row(pool, authority.environment_id())
-            .await
-            .ok()
-            .filter(|backend| !backend.namespace.is_empty() && !backend.claim_uid.is_empty());
-        if let Some(backend) = backend {
-            let claim = claim_of(&env, &backend, authority.operation_generation());
-            let read = runtime.observe(&claim).await;
-            if let Ok(observation) = &read
-                && observation.bind_ready
-            {
-                if credential_scope(&observation.member) != Some(WorkspaceCredentialScope::Pod) {
-                    return Ok(None);
-                }
-                // The recorder's §5.1 check uses this read instead of reading
-                // the same chain again (#3629).
-                match bind_workspace_runtime_read(
-                    runtime,
-                    cfg,
-                    &env,
-                    &backend,
-                    authority,
-                    states,
-                    &observation.chain,
-                    Some(observation),
-                )
-                .await
-                {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(recorded)) => {
-                        let observation = read.expect("the bind-ready read succeeded");
-                        return Ok(Some(EarlyBind {
-                            recorded,
-                            environment: env,
-                            backend,
-                            pod_ip: observation.member.ip,
-                            chain: observation.chain,
-                        }));
-                    }
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<BindRefused>(),
-                            Some(
-                                BindRefused::NotConverged
-                                    | BindRefused::PodChanged
-                                    | BindRefused::ChainUnverified
-                            )
-                        ) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            observed = read.ok().map(|observation| (claim.placement, observation));
-        }
-        let waited = started.elapsed();
-        match observed {
-            Some((placement, observation)) if waited >= EARLY_BIND_FAST_WINDOW => {
-                runtime
-                    .wait_member_change(
-                        &placement,
-                        &observation,
-                        EARLY_BIND_FAST_POLL,
-                        EARLY_BIND_POLL,
-                    )
-                    .await;
-            }
-            // A warm member's adoption ends with a Claim change, so the chain
-            // is re-read as that lands, at most one fast poll later (#3629).
-            Some((placement, observation)) => {
-                runtime
-                    .wait_claim_change(&placement, &observation, EARLY_BIND_FAST_POLL)
-                    .await;
-            }
-            None => tokio::time::sleep(early_bind_poll(waited)).await,
         }
     }
 }
@@ -1900,12 +1847,18 @@ pub(crate) use bootstrap::workspace_bootstrap_current;
 #[cfg(test)]
 pub(crate) use bootstrap::{BootstrapCheck, binding_bootstrap_check, binding_bootstrap_current};
 pub(crate) mod checks;
+pub(crate) mod fast_bind;
+#[cfg(test)]
+pub(crate) use fast_bind::bind_before_ready;
+pub(crate) use fast_bind::{FastBindContext, bind_before_ready_with};
 mod pool_born;
 mod wake;
 pub(crate) use checks::{
     credential_scope, environment_scope_capture, images_match, member_still_observed,
     volume_matches,
 };
+#[cfg(test)]
+use wake::{EARLY_BIND_FAST_POLL, EARLY_BIND_FAST_WINDOW, EARLY_BIND_POLL, early_bind_poll};
 
 #[cfg(test)]
 mod checks_reference;

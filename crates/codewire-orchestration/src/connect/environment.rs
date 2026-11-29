@@ -153,7 +153,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let mut body = create_body(request).map_err(|error| environment_rpc_error(&error, &ctx))?;
         body.confirmed_with = confirmed_with(credential);
-        let environment = create_environment_core(&self.state, &user, &org_id, body)
+        let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let created =

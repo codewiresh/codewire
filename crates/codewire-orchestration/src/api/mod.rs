@@ -138,6 +138,10 @@ pub struct ApiState {
     pub lease_owner: crate::lease_owner::LeaseOwner,
     /// Where cw runtime uploads are staged, validated before serving (#5508).
     pub cw_runtime_staging: cw_runtime::staging::Staging,
+    /// The worker context a create uses to claim a cached warm-pool member
+    /// in the request itself (#6790); `None` sends every create through
+    /// Temporal.
+    pub inline_worker: Option<Arc<crate::worker::WorkerContext>>,
     /// This process's revocation fence, which ends a stream when the
     /// authority that admitted it is lost (#3586).
     pub revocation: codewire_server_core::revocation::Fence,

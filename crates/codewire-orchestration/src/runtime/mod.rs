@@ -125,6 +125,26 @@ pub struct ClaimRef {
     pub uid: String,
 }
 
+/// Result of creating or reusing a claim with optional watch-start metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimCreated {
+    pub claim: ClaimRef,
+    pub resource_version: Option<String>,
+    /// True when this call created the claim fresh (HTTP 201), so its identity
+    /// labels already match without a follow-up GET.
+    pub freshly_created: bool,
+}
+
+/// Live address of a just-bound Pod passed from `bind_before_ready` to
+/// `prove_workspace_access_fast` so the SSH probe dials directly without
+/// repeating Claim → Sandbox → Pod GETs (#6790).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundPodHint {
+    pub pod_name: String,
+    pub pod_uid: String,
+    pub pod_ip: String,
+}
+
 /// What to remove when an environment is destroyed, and what must be proven
 /// gone before that counts as done.
 pub struct RuntimeTeardown<'a> {
@@ -291,6 +311,32 @@ pub trait RuntimePools: Send + Sync {
         intent: &RenderingIntent,
     ) -> anyhow::Result<PoolState>;
 
+    /// Optimistically reserves one cached, pre-attested warm-pool slot for the
+    /// inline warm-create fast path (#6790). Returns the matched warm-pool
+    /// name when a fresh cached member is available, or `None` so the caller
+    /// falls back to Temporal.
+    fn try_reserve_inline_warm_slot(
+        &self,
+        _placement: &Placement,
+        _pool: &WantedPool,
+        _intent: &RenderingIntent,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Evicts a pre-attested member from the warm-pool cache once bound and
+    /// triggers an asynchronous refresh for replacement members.
+    fn consume_pre_attested_member(
+        &self,
+        _placement: &Placement,
+        _pool_name: &str,
+        _sandbox_name: &str,
+    ) {
+    }
+
+    /// Schedules an asynchronous refresh of `pool`'s pre-attested cache entry.
+    fn trigger_warm_pool_cache_refresh(&self, _placement: &Placement, _pool: &WantedPool) {}
+
     /// Whether the observed runtime was born of `pool` exactly as wanted: the
     /// claim names the pool, the runtime is the pool's rendering, and the
     /// incarnation booted from its revision. `Ok` only after a full
@@ -341,6 +387,22 @@ pub trait RuntimeClaims: Send + Sync {
         claim: &ClaimOpts,
         pick: &Pick,
     ) -> anyhow::Result<ClaimRef>;
+
+    /// Like [`Self::claim`], returning the claim's initial resourceVersion and
+    /// whether this call freshly created it (#6790).
+    async fn claim_with_details(
+        &self,
+        placement: &Placement,
+        claim: &ClaimOpts,
+        pick: &Pick,
+    ) -> anyhow::Result<ClaimCreated> {
+        let claim = self.claim(placement, claim, pick).await?;
+        Ok(ClaimCreated {
+            claim,
+            resource_version: None,
+            freshly_created: false,
+        })
+    }
 
     /// Admit the environment's access to a member it adopted from a shared
     /// pool, before the member's new identity has converged. `runtime_uid` is
@@ -615,6 +677,20 @@ pub trait RuntimeObservations: Send + Sync {
         observation: &RuntimeObservation,
         fallback: Duration,
     );
+
+    /// Watches `claim` from `resource_version` until the controller populates
+    /// `status.sandbox.name`, then reads the adopted Sandbox and Pod in one
+    /// parallel round trip (#6790). Defaults to sleeping `fallback` and
+    /// returning `Ok(None)` for drivers without watch support.
+    async fn observe_after_adoption(
+        &self,
+        _claim: &ClaimRef,
+        _resource_version: Option<&str>,
+        fallback: Duration,
+    ) -> anyhow::Result<Option<RuntimeObservation>> {
+        tokio::time::sleep(fallback).await;
+        Ok(None)
+    }
 
     /// Wait until the claim's chain, still exactly `chain`, has converged.
     async fn wait_runtime_identity(
@@ -1067,6 +1143,24 @@ pub trait RuntimeAccess: Send + Sync {
         timeout: Duration,
         host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<String>;
+
+    /// Like [`Self::prove_access`], woken immediately by
+    /// `host_key_notifications` and dialing `bound_pod_hint` directly when
+    /// available (#6790).
+    async fn prove_access_fast(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+        _host_key_notifications: Option<
+            std::sync::Arc<crate::workspace_binding::HostKeyNotifications>,
+        >,
+        _bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<BoundPodHint>>>,
+    ) -> anyhow::Result<String> {
+        self.prove_access(placement, environment_id, timeout, host_keys)
+            .await
+    }
 
     /// One attempt at what a client does first: connect, check the host key
     /// against the store, log in and exchange SFTP.

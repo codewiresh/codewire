@@ -14,7 +14,7 @@
 //! re-claim remove it with the gateway stack.
 
 use super::{ActivityAuthority, EnvironmentRow, WorkerContext, await_external_mutation};
-use crate::runtime::Placement;
+use crate::runtime::{Placement, RenderingIntent, RuntimeDriver};
 use crate::start_metrics::StartPath;
 use crate::worker::activity_authority::{AuthorityLost, is_authority_lost};
 use crate::worker::workspace_binding::{RecordedBind, live_binding_sandbox};
@@ -54,19 +54,49 @@ pub(super) async fn bridge_warm_member(
     let Some(runtime) = ctx.runtime.as_deref() else {
         return Ok(());
     };
+    let intent = match super::load_environment_rendering_intent(
+        ctx,
+        env,
+        authority.operation_generation(),
+    )
+    .await
+    {
+        Ok(intent) => intent,
+        Err(error) if is_authority_lost(&error) => return Err(error),
+        Err(error) => {
+            tracing::warn!(
+                env = %env.id,
+                error = %format!("{error:#}"),
+                "warm member bridge: not applied; the environment policies admit the gateway once the relabel converges"
+            );
+            return Ok(());
+        }
+    };
+    bridge_warm_member_with_intent(runtime, &env.id, &intent, authority, states, recorded).await
+}
+
+/// [`bridge_warm_member`] using an already-loaded [`RenderingIntent`].
+pub(super) async fn bridge_warm_member_with_intent(
+    runtime: &dyn RuntimeDriver,
+    env_id: &str,
+    intent: &RenderingIntent,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    recorded: &RecordedBind,
+) -> anyhow::Result<()> {
+    if recorded.path != StartPath::Warm {
+        return Ok(());
+    }
     let result = async {
-        anyhow::ensure!(env.id == authority.environment_id(), AuthorityLost);
-        let intent =
-            super::load_environment_rendering_intent(ctx, env, authority.operation_generation())
-                .await?;
+        anyhow::ensure!(env_id == authority.environment_id(), AuthorityLost);
         let mut guard = authority.begin_external_mutation(states).await?;
         let bridged = await_external_mutation(async {
-            let live = live_binding_sandbox(&mut **guard.transaction(), &env.id).await?;
+            let live = live_binding_sandbox(&mut **guard.transaction(), env_id).await?;
             let Some((namespace, sandbox_uid)) = warm_bridge_target(recorded, live) else {
                 return Ok(false);
             };
             runtime
-                .bridge_adopted_member(&Placement::new(&namespace), &intent, &sandbox_uid)
+                .bridge_adopted_member(&Placement::new(&namespace), intent, &sandbox_uid)
                 .await?;
             Ok(true)
         })
@@ -78,13 +108,13 @@ pub(super) async fn bridge_warm_member(
     match result {
         Ok(true) => Ok(()),
         Ok(false) => {
-            tracing::warn!(env = %env.id, "warm member bridge: the recorded warm binding is not live; nothing bridged");
+            tracing::warn!(env = %env_id, "warm member bridge: the recorded warm binding is not live; nothing bridged");
             Ok(())
         }
         Err(error) if is_authority_lost(&error) => Err(error),
         Err(error) => {
             tracing::warn!(
-                env = %env.id,
+                env = %env_id,
                 error = %format!("{error:#}"),
                 "warm member bridge: not applied; the environment policies admit the gateway once the relabel converges"
             );

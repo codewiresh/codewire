@@ -715,7 +715,6 @@ async fn the_current_workspace_pod_is_the_bound_incarnation() {
 async fn the_probe_resolves_the_pod_through_the_sandbox_without_a_name_fallback() {
     let (sandboxes, requests) = client(vec![
         (StatusCode::OK, claim(7)),
-        (StatusCode::OK, claim(7)),
         (StatusCode::OK, sandbox(7)),
         (StatusCode::OK, pod(7)),
     ]);
@@ -726,19 +725,16 @@ async fn the_probe_resolves_the_pod_through_the_sandbox_without_a_name_fallback(
         (POD, POD_UID)
     );
     assert!(
-        requests.lock().unwrap()[3]
+        requests.lock().unwrap()[2]
             .1
             .ends_with(&format!("/pods/{POD}"))
     );
 
-    let (sandboxes, requests) = client(vec![
-        (StatusCode::OK, unbound_claim()),
-        (StatusCode::OK, unbound_claim()),
-    ]);
+    let (sandboxes, requests) = client(vec![(StatusCode::OK, unbound_claim())]);
     let probe = sandboxes.probe_environment("env-test").await.unwrap();
     assert!(probe.claim_exists && !probe.pod_exists && probe.pod_name.is_empty());
     assert!(
-        client_requests_end(&requests, 2),
+        client_requests_end(&requests, 1),
         "the probe guessed a Pod name"
     );
 }

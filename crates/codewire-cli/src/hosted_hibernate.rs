@@ -288,6 +288,7 @@ impl HostedHibernate {
                 measured: self.config.measured,
                 platform,
                 identity_tokens,
+                recorded_host_key: None,
             },
             client,
         });

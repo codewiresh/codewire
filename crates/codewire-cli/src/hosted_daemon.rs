@@ -115,6 +115,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     // Only the Linux access server distinguishes a measured daemon.
     #[cfg(target_os = "linux")]
     let measured = config.measured().is_some();
+    #[cfg(target_os = "linux")]
+    let bind_host_key = prepare_bind_host_key(&paths, &client);
     // Start the egress check / stream alongside workspace binding so the 2 s
     // silent-UDP self-check overlaps readiness and binding on cold creates and
     // finishes before claim on warm-pool members (#6200, #5602). A failing
@@ -160,6 +162,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     paths
         .install_binding(&bound.binding)
         .context("install hosted daemon binding")?;
+    #[cfg(target_os = "linux")]
+    let recorded_host_key = keep_bind_host_key(&paths, &bound, bind_host_key);
     // The binding was accepted for exactly this Pod.
     let pod_uid = config.pod_uid().to_owned();
     #[cfg(target_os = "linux")]
@@ -209,6 +213,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             binding_config,
             #[cfg(target_os = "linux")]
             timing,
+            #[cfg(target_os = "linux")]
+            recorded_host_key,
             paths,
             bound,
             daemon_config,
@@ -218,6 +224,46 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         })
     })
     .await
+}
+
+/// A host key for the bind to record in its own round trip (#6790), sent
+/// with every bind attempt. Only the private half stays here, in memory
+/// until the bind is accepted; nothing listens with it before then. A daemon
+/// restarted in its Pod already has a key and sends none.
+#[cfg(target_os = "linux")]
+fn prepare_bind_host_key(
+    paths: &codewire_daemon::hosted_state::HostedStatePaths,
+    client: &hosted_binding::BindingClient,
+) -> Option<codewire_workspace_access::daemon_access::PendingHostKey> {
+    use codewire_workspace_access::daemon_access::{HostKeyStore, PendingHostKey};
+    if HostKeyStore::new(&paths.state_directory).has_any_key() {
+        return None;
+    }
+    let key = PendingHostKey::generate();
+    client.set_bind_host_key(key.public_key_line());
+    Some(key)
+}
+
+/// Stores the key the accepted bind recorded as its generation's key, and
+/// returns its public line, so access serves exactly that key and need not
+/// record it again. `None` when the bind recorded nothing.
+#[cfg(target_os = "linux")]
+fn keep_bind_host_key(
+    paths: &codewire_daemon::hosted_state::HostedStatePaths,
+    bound: &hosted_binding::BoundWorkspace,
+    key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+) -> Option<String> {
+    use codewire_workspace_access::daemon_access::HostKeyStore;
+    let key = key.filter(|_| bound.host_key_recorded)?;
+    match HostKeyStore::new(&paths.state_directory)
+        .adopt(bound.binding.operation_generation(), &key)
+    {
+        Ok(()) => Some(key.public_key_line()),
+        Err(error) => {
+            tracing::error!(error = %error, "could not store the host key the bind recorded");
+            None
+        }
+    }
 }
 
 /// The pre-bind egress check state returned by [`bind_with_check`].
@@ -385,6 +431,9 @@ struct BoundServe {
     binding_config: codewire_daemon::WorkspaceBindingConfig,
     #[cfg(target_os = "linux")]
     timing: hosted_binding::BindTiming,
+    /// The host key the bind already recorded, as its public line.
+    #[cfg(target_os = "linux")]
+    recorded_host_key: Option<String>,
     paths: codewire_daemon::hosted_state::HostedStatePaths,
     bound: hosted_binding::BoundWorkspace,
     daemon_config: codewire_daemon::Config,
@@ -417,6 +466,8 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         binding_config,
         #[cfg(target_os = "linux")]
         timing,
+        #[cfg(target_os = "linux")]
+        recorded_host_key,
         paths,
         bound,
         daemon_config,
@@ -476,6 +527,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                 measured,
                 platform,
                 identity_tokens: identity_tokens.clone(),
+                recorded_host_key: recorded_host_key.clone(),
             },
             connector.clone(),
             client.clone(),

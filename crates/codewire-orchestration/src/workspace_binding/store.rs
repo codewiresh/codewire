@@ -24,6 +24,9 @@ use crate::worker::environment_auth::WorkspaceCredentialScope;
 
 /// Notification channel the binding recorder publishes Pod UIDs on.
 pub const WORKSPACE_BINDINGS_CHANNEL: &str = "workspace_bindings";
+/// Notification channel host-key recording publishes environment IDs on so
+/// `prove_workspace_access` wakes immediately instead of polling.
+pub const WORKSPACE_HOST_KEYS_CHANNEL: &str = "workspace_host_keys";
 
 /// The listener's own pool: tenant-driven traffic can never exhaust
 /// orchestration's main pool.
@@ -571,6 +574,14 @@ impl BindingStore for PgBindingStore {
                 None => return Err(BindingStoreUnavailable),
             }
         };
+        if matches!(outcome, HostKeyRecord::Recorded | HostKeyRecord::Unchanged) {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(WORKSPACE_HOST_KEYS_CHANNEL)
+                .bind(environment_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(outcome)
     }
@@ -723,8 +734,19 @@ pub async fn current_host_key(
     pool: &sqlx::PgPool,
     environment_id: &str,
 ) -> Result<Option<(i64, String)>, sqlx::Error> {
+    Ok(current_host_key_with_pod(pool, environment_id)
+        .await?
+        .map(|(generation, _, key)| (generation, key)))
+}
+
+/// The SSH host public key recorded for the environment's currently bound Pod,
+/// together with its operation generation and Pod UID.
+pub async fn current_host_key_with_pod(
+    pool: &sqlx::PgPool,
+    environment_id: &str,
+) -> Result<Option<(i64, String, String)>, sqlx::Error> {
     sqlx::query_as(
-        r#"SELECT k.operation_generation, k.public_key
+        r#"SELECT k.operation_generation, k.pod_uid, k.public_key
              FROM sandbox_environment_backend b
              JOIN sandbox_workspace_bindings w
                ON w.environment_id = b.environment_id
@@ -840,8 +862,11 @@ pub struct BindingNotifications {
     waiters: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
+/// In-process wakeup hub for host-key recording, keyed by environment ID.
+pub type HostKeyNotifications = BindingNotifications;
+
 impl BindingNotifications {
-    pub(super) fn subscribe(self: &Arc<Self>, pod_uid: &str) -> BindingSubscription {
+    pub(crate) fn subscribe(self: &Arc<Self>, pod_uid: &str) -> BindingSubscription {
         let notify = self
             .waiters
             .lock()
@@ -874,14 +899,14 @@ impl BindingNotifications {
     }
 }
 
-pub(super) struct BindingSubscription {
+pub(crate) struct BindingSubscription {
     notifications: Arc<BindingNotifications>,
     pod_uid: String,
     notify: Arc<Notify>,
 }
 
 impl BindingSubscription {
-    pub(super) async fn notified(&self) {
+    pub(crate) async fn notified(&self) {
         self.notify.notified().await;
     }
 }
@@ -909,9 +934,23 @@ pub fn spawn_binding_notification_listener(
     pool: PgPool,
     notifications: Arc<BindingNotifications>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_binding_and_host_key_notification_listener(
+        pool,
+        notifications,
+        Arc::new(HostKeyNotifications::default()),
+    )
+}
+
+/// Runs the process-wide `LISTEN workspace_bindings` + `LISTEN workspace_host_keys`
+/// loop on `pool`, waking binding waiters and access-proof host-key waiters.
+pub fn spawn_binding_and_host_key_notification_listener(
+    pool: PgPool,
+    notifications: Arc<BindingNotifications>,
+    host_keys: Arc<HostKeyNotifications>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(error) = listen(&pool, &notifications).await {
+            if let Err(error) = listen(&pool, &notifications, &host_keys).await {
                 tracing::warn!(error = %error, "workspace binding notification listener failed");
             }
             tokio::time::sleep(LISTENER_RETRY).await;
@@ -919,14 +958,23 @@ pub fn spawn_binding_notification_listener(
     })
 }
 
-async fn listen(pool: &PgPool, notifications: &BindingNotifications) -> anyhow::Result<()> {
+async fn listen(
+    pool: &PgPool,
+    notifications: &BindingNotifications,
+    host_keys: &HostKeyNotifications,
+) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.listen(WORKSPACE_BINDINGS_CHANNEL).await?;
+    listener.listen(WORKSPACE_HOST_KEYS_CHANNEL).await?;
     loop {
         let notification = listener.recv().await?;
         let payload = notification.payload();
         if super::authorize::canonical_uid(payload) {
-            notifications.notify(payload);
+            match notification.channel() {
+                WORKSPACE_BINDINGS_CHANNEL => notifications.notify(payload),
+                WORKSPACE_HOST_KEYS_CHANNEL => host_keys.notify(payload),
+                _ => {}
+            }
         }
     }
 }

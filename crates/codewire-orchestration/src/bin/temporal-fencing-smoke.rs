@@ -1547,6 +1547,8 @@ mod enabled {
                 ..Default::default()
             },
             front_doors: None,
+            binding_notifications: None,
+            host_key_notifications: None,
         });
         codewire_orchestration::temporal::run_temporal_worker(
             context,

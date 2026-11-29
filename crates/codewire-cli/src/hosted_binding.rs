@@ -114,6 +114,9 @@ pub(crate) struct BoundWorkspace {
     /// What to write before serving (#3684). Its `Debug` shows no value.
     #[cfg(unix)]
     pub defaults: Option<codewire_daemon::workspace_defaults::WorkspaceDefaults>,
+    /// The bind recorded the host key this client sent with it (#6790).
+    #[cfg(target_os = "linux")]
+    pub host_key_recorded: bool,
 }
 
 /// The daemon's form of the binding's saved project defaults and Git author.
@@ -155,6 +158,11 @@ pub(crate) struct BindingClient {
     #[cfg(target_os = "linux")]
     guest_carried_self_check:
         std::sync::Mutex<Option<codewire_proto::codewire::internal::v1::GuestCarriedSelfCheck>>,
+    /// The host public key every bind attempt sends, so the bind records it
+    /// in the same round trip (#6790); none when the daemon already has a
+    /// key of its own.
+    #[cfg(target_os = "linux")]
+    bind_host_key: std::sync::Mutex<Option<String>>,
 }
 
 /// The public roots the binding listener's certificate must chain to.
@@ -214,6 +222,8 @@ impl BindingClient {
             identity_in_flight: tokio::sync::Mutex::new(()),
             #[cfg(target_os = "linux")]
             guest_carried_self_check: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            bind_host_key: std::sync::Mutex::new(None),
         })
     }
 
@@ -226,6 +236,50 @@ impl BindingClient {
         call_options(&token).ok_or(AttemptError::IdentityUnavailable)
     }
 
+    /// Sends `public_key_openssh` with every later bind attempt.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_bind_host_key(&self, public_key_openssh: String) {
+        *self
+            .bind_host_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(public_key_openssh);
+    }
+
+    fn bind_request(&self) -> BindWorkspaceRequest {
+        #[cfg(target_os = "linux")]
+        {
+            let public_key_openssh = self
+                .bind_host_key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default();
+            let guest_carried_self_check = if public_key_openssh.is_empty() {
+                Default::default()
+            } else {
+                self.guest_carried_self_check
+                    .lock()
+                    .ok()
+                    .and_then(|check| check.clone())
+                    .map(::buffa::MessageField::some)
+                    .unwrap_or_default()
+            };
+            BindWorkspaceRequest {
+                wait_seconds: self.timing.wait_seconds,
+                public_key_openssh,
+                guest_carried_self_check,
+                ..Default::default()
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            BindWorkspaceRequest {
+                wait_seconds: self.timing.wait_seconds,
+                ..Default::default()
+            }
+        }
+    }
+
     /// One `BindWorkspace` call.
     pub(crate) async fn attempt(
         &self,
@@ -235,13 +289,7 @@ impl BindingClient {
         let options = self.authorized().await?;
         let response: BindWorkspaceResponse = match self
             .client
-            .bind_workspace_with_options(
-                BindWorkspaceRequest {
-                    wait_seconds: self.timing.wait_seconds,
-                    ..Default::default()
-                },
-                options,
-            )
+            .bind_workspace_with_options(self.bind_request(), options)
             .await
         {
             Ok(response) => response.into_owned(),
@@ -281,6 +329,8 @@ impl BindingClient {
             access: access?,
             #[cfg(unix)]
             defaults: response.defaults.as_option().map(workspace_defaults),
+            #[cfg(target_os = "linux")]
+            host_key_recorded: response.host_key_recorded,
         })
     }
 

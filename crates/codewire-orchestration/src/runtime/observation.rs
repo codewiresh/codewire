@@ -196,6 +196,10 @@ pub struct RuntimeObservation {
     pub bind_ready: bool,
     /// The pool the claim selects.
     pub pool: String,
+    /// Pre-attested workspace PVC verified while the warm-pool member sat idle
+    /// in the pool and matched by exact `(sandbox_uid, pod_uid, pool_revision)`
+    /// against this live observation (#6790). `None` when not pre-attested.
+    pub pre_attested_pvc: Option<crate::sandbox::client::WorkspacePvc>,
     /// Opaque revisions only the driver interprets, for waiting on a change.
     pub(in crate::runtime) claim_name: String,
     pub(in crate::runtime) claim_revision: String,

@@ -1439,5 +1439,26 @@ mod session_attach {
             assert!(error.is_retryable_transport_interruption(), "{error:?}");
             let _ = daemon.shutdown.send(true);
         }
+
+        #[test]
+        fn pending_host_key_adopts_into_empty_store_without_overwriting_existing() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HostKeyStore::new(dir.path());
+            assert!(!store.has_any_key());
+
+            let pending = PendingHostKey::generate();
+            let expected_pub = pending.public_key_line();
+            store.adopt(1, &pending).unwrap();
+            assert!(store.has_any_key());
+            let adopted = store.for_generation(1).unwrap();
+            assert_eq!(public_key_line(&adopted), expected_pub);
+
+            // Adopting a second pending key keeps the existing persisted key.
+            let second = PendingHostKey::generate();
+            assert_ne!(second.public_key_line(), expected_pub);
+            store.adopt(1, &second).unwrap();
+            let kept = store.for_generation(1).unwrap();
+            assert_eq!(public_key_line(&kept), expected_pub);
+        }
     }
 }

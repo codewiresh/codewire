@@ -122,6 +122,15 @@ pub struct WorkerContext {
     /// front-door sessions join (#4001). Shared with the API process half.
     /// `None` while hosted interception is off: no epoch takes a session.
     pub front_doors: Option<std::sync::Arc<crate::front_door::FrontDoorEpochs>>,
+    /// In-process binding wakeup hub shared with `WorkspaceBindingState` so
+    /// newly committed bindings wake parked `BindWorkspace` calls without
+    /// waiting on Postgres `LISTEN/NOTIFY` round-trips.
+    pub binding_notifications:
+        Option<std::sync::Arc<crate::workspace_binding::BindingNotifications>>,
+    /// In-process host-key wakeup hub shared with `WorkspaceBindingState` so
+    /// `prove_workspace_access` wakes immediately when a Pod's key lands.
+    pub host_key_notifications:
+        Option<std::sync::Arc<crate::workspace_binding::HostKeyNotifications>>,
 }
 
 impl WorkerContext {

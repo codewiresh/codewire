@@ -74,20 +74,30 @@ pub(in crate::worker) async fn wait_ready(
 
 /// The runtime's access-proof wait for `env_id` (`access_ready` during create),
 /// ended early with [`FrontDoorHostsUnserved`] or [`BoundSecretsRefused`] once
-/// the environment's current Pod has a recorded first-bind refusal.
-pub(in crate::worker) async fn prove_access(
+/// the environment's current Pod has a recorded first-bind refusal, woken
+/// immediately by `host_key_notifications` and dialing `bound_pod_hint`
+/// directly when available (#6790).
+pub(in crate::worker) async fn prove_access_fast(
     ctx: &WorkerContext,
     placement: &Placement,
     env_id: &str,
     timeout: Duration,
     host_keys: &dyn crate::sandbox::host_keys::HostKeyStore,
+    bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
 ) -> anyhow::Result<String> {
     let runtime = ctx.require_runtime()?;
     race_refusal(
         ctx,
         placement,
         env_id,
-        runtime.prove_access(placement, env_id, timeout, host_keys),
+        runtime.prove_access_fast(
+            placement,
+            env_id,
+            timeout,
+            host_keys,
+            ctx.host_key_notifications.clone(),
+            bound_pod_hint,
+        ),
     )
     .await
 }

@@ -253,13 +253,23 @@ fn is_setup_control_flow(error: &anyhow::Error) -> bool {
         || is_setup_recovery_failed(error)
 }
 
-async fn await_setup_or_cancel<T, F>(activity_ctx: &ActivityContext, future: F) -> anyhow::Result<T>
+async fn activity_cancelled(activity_ctx: Option<&ActivityContext>) {
+    match activity_ctx {
+        Some(ctx) => ctx.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn await_setup_or_cancel<T, F>(
+    activity_ctx: Option<&ActivityContext>,
+    future: F,
+) -> anyhow::Result<T>
 where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
     tokio::select! {
         result = future => result,
-        _ = activity_ctx.cancelled() => Err(SetupActivityCancelled.into()),
+        _ = activity_cancelled(activity_ctx) => Err(SetupActivityCancelled.into()),
     }
 }
 
@@ -909,7 +919,7 @@ pub struct WorkerSetupOps<'a> {
     pub env: EnvironmentRow,
     pub authority: &'a ActivityAuthority,
     pub phase_authority: SetupPhaseAuthority,
-    pub activity_ctx: ActivityContext,
+    pub activity_ctx: Option<ActivityContext>,
     pub active_phase: i32,
     pub recovery_lock: std::sync::Arc<tokio::sync::Mutex<bool>>,
     pub launch_group_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -942,7 +952,9 @@ impl WorkerSetupOps<'_> {
     }
 
     fn cancellation_requested(&self) -> bool {
-        self.activity_ctx.is_cancelled()
+        self.activity_ctx
+            .as_ref()
+            .is_some_and(ActivityContext::is_cancelled)
     }
 
     fn mark_launch_group_reaping(&self) {
@@ -1085,7 +1097,7 @@ impl WorkerSetupOps<'_> {
                         wait_for_sidecar(self.ctx, &input.namespace, &input.environment_id),
                     )),
                 );
-                let reached = await_setup_or_cancel(&self.activity_ctx, async {
+                let reached = await_setup_or_cancel(self.activity_ctx.as_ref(), async {
                     attempt.await.map_err(|_| {
                         anyhow::anyhow!(
                             "setup recovery timed out waiting for replacement Pod {pod_name} readiness"
@@ -1172,7 +1184,7 @@ impl WorkerSetupOps<'_> {
             }
         }
 
-        let replacement_probe = match await_setup_or_cancel(&self.activity_ctx, async {
+        let replacement_probe = match await_setup_or_cancel(self.activity_ctx.as_ref(), async {
             tokio::time::timeout(
                 replacement_runtime_timeout(input),
                 self.authority.run_while_authoritative_for_states(
@@ -1529,7 +1541,7 @@ impl WorkerSetupOps<'_> {
                         return Err(error);
                     }
                 }
-                _ = self.activity_ctx.cancelled() => {
+                _ = activity_cancelled(self.activity_ctx.as_ref()) => {
                     self.mark_launch_group_reaping();
                     self.recover_current_exec(
                         &Inputs {
@@ -1699,7 +1711,7 @@ impl SetupOps for WorkerSetupOps<'_> {
             return Ok(None);
         }
         let proof = await_setup_or_cancel(
-            &self.activity_ctx,
+            self.activity_ctx.as_ref(),
             self.authority.run_while_authoritative(wait_for_sidecar(
                 self.ctx,
                 &input.namespace,
@@ -2203,6 +2215,7 @@ async fn daemon_readiness(
         ctx.sandbox_cfg.session_secret.clone(),
         namespace.to_owned(),
         env_id.to_owned(),
+        None,
     )
     .await
 }
@@ -2231,17 +2244,24 @@ pub(super) async fn read_daemon_readiness(
     session_secret: String,
     namespace: String,
     env_id: String,
+    pod_ip: Option<String>,
 ) -> Option<DaemonReadiness> {
     let env_id = env_id.as_str();
     runtime.as_ref()?;
+    let timeout = if pod_ip.is_some() {
+        Duration::from_millis(750)
+    } else {
+        DAEMON_STATUS_TIMEOUT
+    };
     let status = tokio::time::timeout(
-        DAEMON_STATUS_TIMEOUT,
-        crate::api::environment_daemon::environment_daemon_status_for_worker(
+        timeout,
+        crate::api::environment_daemon::environment_daemon_status_for_worker_at_pod_ip(
             &pool,
             runtime.as_deref(),
             &session_secret,
             &namespace,
             env_id,
+            pod_ip.as_deref(),
         ),
     )
     .await;
@@ -2291,9 +2311,16 @@ pub async fn handle_environment_setup(
     setup_identity: SetupActivityIdentity,
     activity_ctx: ActivityContext,
 ) -> anyhow::Result<()> {
-    run_setup(ctx, payload, authority, setup_identity, activity_ctx, None)
-        .await
-        .map(|_| ())
+    run_setup(
+        ctx,
+        payload,
+        authority,
+        setup_identity,
+        Some(activity_ctx),
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// What [`handle_environment_setup_after_create`] did.
@@ -2338,7 +2365,7 @@ pub async fn handle_environment_setup_after_create(
         payload,
         authority,
         setup_identity,
-        activity_ctx,
+        Some(activity_ctx),
         Some(handover),
     )
     .await;
@@ -2347,12 +2374,40 @@ pub async fn handle_environment_setup_after_create(
     outcome
 }
 
+/// Runs the no-setup-work finish path inline after an inline warm create,
+/// deferring back to Temporal whenever the environment has setup work.
+pub(crate) async fn handle_environment_setup_after_create_inline(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    handover: &CreateHandover,
+) -> anyhow::Result<SetupAfterCreate> {
+    let setup_identity = SetupActivityIdentity::new(
+        authority.operation_generation(),
+        "inline-warm-setup".to_owned(),
+        1,
+    )?;
+    let outcome = run_setup(
+        ctx,
+        payload,
+        authority,
+        setup_identity,
+        None,
+        Some(handover),
+    )
+    .await;
+    if matches!(outcome, Ok(SetupAfterCreate::Ran)) {
+        handover.record_pod_start_marks(ctx, authority).await;
+    }
+    outcome
+}
+
 async fn run_setup(
     ctx: &WorkerContext,
     payload: &JobPayload,
     authority: &ActivityAuthority,
     setup_identity: SetupActivityIdentity,
-    activity_ctx: ActivityContext,
+    activity_ctx: Option<ActivityContext>,
     after_create: Option<&CreateHandover>,
 ) -> anyhow::Result<SetupAfterCreate> {
     let env_id = &payload.environment_id;

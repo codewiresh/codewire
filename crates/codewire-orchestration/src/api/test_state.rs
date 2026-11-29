@@ -49,6 +49,7 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         drain: Default::default(),
         cw_runtime_staging: super::cw_runtime::staging::Staging::removed(),
         revocation: codewire_server_core::revocation::Fence::new(),
+        inline_worker: None,
         lease_owner: crate::lease_owner::LeaseOwner::none(),
     }
 }

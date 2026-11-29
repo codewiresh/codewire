@@ -27,13 +27,17 @@ MESH_ATTACHMENT_REPORT_REVOKED: MeshAttachmentReport
 MESH_ATTACHMENT_REPORT_REFUSED: MeshAttachmentReport
 
 class BindWorkspaceRequest(_message.Message):
-    __slots__ = ("wait_seconds",)
+    __slots__ = ("wait_seconds", "public_key_openssh", "guest_carried_self_check")
     WAIT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_KEY_OPENSSH_FIELD_NUMBER: _ClassVar[int]
+    GUEST_CARRIED_SELF_CHECK_FIELD_NUMBER: _ClassVar[int]
     wait_seconds: int
-    def __init__(self, wait_seconds: _Optional[int] = ...) -> None: ...
+    public_key_openssh: str
+    guest_carried_self_check: GuestCarriedSelfCheck
+    def __init__(self, wait_seconds: _Optional[int] = ..., public_key_openssh: _Optional[str] = ..., guest_carried_self_check: _Optional[_Union[GuestCarriedSelfCheck, _Mapping]] = ...) -> None: ...
 
 class BindWorkspaceResponse(_message.Message):
-    __slots__ = ("environment_id", "pod_uid", "operation_generation", "daemon_credential", "projection_selection_sha256", "managed_credential_clients", "access", "working_directory", "defaults", "server_url", "interception")
+    __slots__ = ("environment_id", "pod_uid", "operation_generation", "daemon_credential", "projection_selection_sha256", "managed_credential_clients", "access", "working_directory", "defaults", "server_url", "interception", "host_key_recorded")
     ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
     POD_UID_FIELD_NUMBER: _ClassVar[int]
     OPERATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
@@ -45,6 +49,7 @@ class BindWorkspaceResponse(_message.Message):
     DEFAULTS_FIELD_NUMBER: _ClassVar[int]
     SERVER_URL_FIELD_NUMBER: _ClassVar[int]
     INTERCEPTION_FIELD_NUMBER: _ClassVar[int]
+    HOST_KEY_RECORDED_FIELD_NUMBER: _ClassVar[int]
     environment_id: str
     pod_uid: str
     operation_generation: int
@@ -56,7 +61,8 @@ class BindWorkspaceResponse(_message.Message):
     defaults: WorkspaceDefaults
     server_url: str
     interception: bool
-    def __init__(self, environment_id: _Optional[str] = ..., pod_uid: _Optional[str] = ..., operation_generation: _Optional[int] = ..., daemon_credential: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., access: _Optional[_Union[WorkspaceAccess, _Mapping]] = ..., working_directory: _Optional[str] = ..., defaults: _Optional[_Union[WorkspaceDefaults, _Mapping]] = ..., server_url: _Optional[str] = ..., interception: _Optional[bool] = ...) -> None: ...
+    host_key_recorded: bool
+    def __init__(self, environment_id: _Optional[str] = ..., pod_uid: _Optional[str] = ..., operation_generation: _Optional[int] = ..., daemon_credential: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., access: _Optional[_Union[WorkspaceAccess, _Mapping]] = ..., working_directory: _Optional[str] = ..., defaults: _Optional[_Union[WorkspaceDefaults, _Mapping]] = ..., server_url: _Optional[str] = ..., interception: _Optional[bool] = ..., host_key_recorded: _Optional[bool] = ...) -> None: ...
 
 class WorkspaceDefaults(_message.Message):
     __slots__ = ("environment", "git")

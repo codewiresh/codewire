@@ -48,8 +48,10 @@ pub use disco_admission::{
 };
 pub use service::{WorkspaceBindingState, workspace_binding_router};
 pub use store::{
-    BindingNotifications, BindingStore, HostKeyRecord, PgBindingStore, WORKSPACE_BINDINGS_CHANNEL,
-    current_host_key, exposed_app_ports, spawn_binding_notification_listener,
+    BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord, PgBindingStore,
+    WORKSPACE_BINDINGS_CHANNEL, WORKSPACE_HOST_KEYS_CHANNEL, current_host_key,
+    current_host_key_with_pod, exposed_app_ports, spawn_binding_and_host_key_notification_listener,
+    spawn_binding_notification_listener,
 };
 
 /// Environment variable selecting the listener port; the default is
@@ -115,6 +117,7 @@ pub const ALLOCATE_PEER_RELAY_BODY_BYTES: usize = 256;
 pub const ISSUE_IDENTITY_TOKEN_BODY_BYTES: usize =
     codewire_daemon_proto::IDENTITY_RESOURCE_MAX_BYTES + 64;
 
+const BIND_WORKSPACE_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/BindWorkspace";
 const RECORD_HOST_KEY_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/RecordHostKey";
 const ALLOCATE_PEER_RELAY_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/AllocatePeerRelay";
@@ -125,7 +128,7 @@ const ISSUE_IDENTITY_TOKEN_PATH: &str =
 /// N5): the smallest that fits its largest valid request.
 pub fn max_body_bytes(path: &str) -> usize {
     match path {
-        RECORD_HOST_KEY_PATH => RECORD_HOST_KEY_BODY_BYTES,
+        BIND_WORKSPACE_PATH | RECORD_HOST_KEY_PATH => RECORD_HOST_KEY_BODY_BYTES,
         ALLOCATE_PEER_RELAY_PATH => ALLOCATE_PEER_RELAY_BODY_BYTES,
         ISSUE_IDENTITY_TOKEN_PATH => ISSUE_IDENTITY_TOKEN_BODY_BYTES,
         _ => DEFAULT_BODY_BYTES,

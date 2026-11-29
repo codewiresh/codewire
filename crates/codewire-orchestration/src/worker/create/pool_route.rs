@@ -232,6 +232,11 @@ pub(crate) async fn route(
     route
 }
 
+/// Count one pre-routed inline warm-pool claim (#6790).
+pub(crate) fn record_pool_route() {
+    routes_metric().with_label_values(&["pool"]).inc();
+}
+
 static ROUTES: OnceLock<IntCounterVec> = OnceLock::new();
 static RECLAIMS: OnceLock<IntCounterVec> = OnceLock::new();
 

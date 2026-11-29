@@ -178,6 +178,21 @@ pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
         draining = config.wanted.draining,
         "warm pools: reconciling configured shapes"
     );
+    if !config.wanted.pools.is_empty() {
+        let cache_runtime = runtime.clone();
+        let cache_placement = config.placement.clone();
+        let cache_pools = config.wanted.pools.clone();
+        tokio::spawn(async move {
+            let mut refresh = tokio::time::interval(Duration::from_secs(2));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                refresh.tick().await;
+                for pool in &cache_pools {
+                    cache_runtime.trigger_warm_pool_cache_refresh(&cache_placement, pool);
+                }
+            }
+        });
+    }
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     loop {
         ticker.tick().await;

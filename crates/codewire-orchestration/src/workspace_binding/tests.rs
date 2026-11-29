@@ -887,7 +887,7 @@ impl Fixture {
         wait_seconds: u32,
     ) -> Result<codewire_proto::codewire::internal::v1::BindWorkspaceResponse, BindError> {
         self.state
-            .bind(&valid_bearer(), Some(PEER), wait_seconds)
+            .bind(&valid_bearer(), Some(PEER), wait_seconds, None)
             .await
     }
 
@@ -1515,7 +1515,7 @@ async fn garbage_and_expired_bearers_never_reach_token_review() {
     ] {
         // Each attempt spends a peer token; stay inside the burst.
         assert_eq!(
-            fixture.state.bind(&headers, Some(PEER), 0).await,
+            fixture.state.bind(&headers, Some(PEER), 0, None).await,
             Err(BindError::Unauthenticated)
         );
     }
@@ -1531,7 +1531,10 @@ async fn a_peer_flood_is_refused_before_any_review() {
     );
     for _ in 0..5 {
         assert_eq!(
-            fixture.state.bind(&HeaderMap::new(), Some(PEER), 0).await,
+            fixture
+                .state
+                .bind(&HeaderMap::new(), Some(PEER), 0, None)
+                .await,
             Err(BindError::Unauthenticated)
         );
     }
@@ -1542,14 +1545,14 @@ async fn a_peer_flood_is_refused_before_any_review() {
     assert_eq!(
         fixture
             .state
-            .bind(&valid_bearer(), Some(OTHER_PEER), 0)
+            .bind(&valid_bearer(), Some(OTHER_PEER), 0, None)
             .await,
         Err(BindError::PermissionDenied)
     );
     assert_eq!(fixture.reviews(), 1);
     // No peer address means the listener could not attribute the request.
     assert_eq!(
-        fixture.state.bind(&valid_bearer(), None, 0).await,
+        fixture.state.bind(&valid_bearer(), None, 0, None).await,
         Err(BindError::Unavailable)
     );
 }
@@ -1835,7 +1838,7 @@ async fn dependencies_that_fail_close_as_unavailable() {
         SECRET,
     );
     assert_eq!(
-        no_cluster.bind(&valid_bearer(), Some(PEER), 0).await,
+        no_cluster.bind(&valid_bearer(), Some(PEER), 0, None).await,
         Err(BindError::Unavailable)
     );
 
@@ -1856,7 +1859,8 @@ async fn one_request_in_flight_per_reviewed_pod() {
         |state| state.with_timing(Duration::from_secs(1), Duration::from_millis(50)),
     );
     let state = fixture.state.clone();
-    let waiting = tokio::spawn(async move { state.bind(&valid_bearer(), Some(PEER), 20).await });
+    let waiting =
+        tokio::spawn(async move { state.bind(&valid_bearer(), Some(PEER), 20, None).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         fixture
@@ -1864,7 +1868,8 @@ async fn one_request_in_flight_per_reviewed_pod() {
             .bind(
                 &valid_bearer(),
                 Some(IpAddr::V4(Ipv4Addr::new(10, 244, 0, 11))),
-                0
+                0,
+                None,
             )
             .await,
         Err(BindError::ResourceExhausted)
@@ -1900,7 +1905,7 @@ async fn a_token_that_expires_during_the_wait_gets_no_binding() {
     });
     let headers = bearer(&token_expiring_at(unix_now() + 2));
     assert_eq!(
-        fixture.state.bind(&headers, Some(PEER), 20).await,
+        fixture.state.bind(&headers, Some(PEER), 20, None).await,
         Err(BindError::Unauthenticated)
     );
 }
@@ -2087,7 +2092,7 @@ async fn every_method_refuses_a_token_presented_from_another_workload() {
         ..Default::default()
     };
     assert_eq!(
-        state.bind(&headers, Some(OTHER_PEER), 0).await,
+        state.bind(&headers, Some(OTHER_PEER), 0, None).await,
         Err(BindError::PermissionDenied)
     );
     assert_eq!(
@@ -2560,7 +2565,7 @@ async fn each_method_has_the_smallest_body_limit_that_fits_it() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     for (method, limit) in [
-        ("BindWorkspace", super::DEFAULT_BODY_BYTES),
+        ("BindWorkspace", super::RECORD_HOST_KEY_BODY_BYTES),
         ("RefreshAccess", super::DEFAULT_BODY_BYTES),
         ("RecordHostKey", super::RECORD_HOST_KEY_BODY_BYTES),
         ("AllocatePeerRelay", super::ALLOCATE_PEER_RELAY_BODY_BYTES),
@@ -2931,7 +2936,7 @@ async fn each_gate_refuses_before_the_reads_it_guards() {
     assert_eq!(
         garbage
             .state
-            .bind(&bearer("opaque-codewire-oauth-bearer"), Some(PEER), 0)
+            .bind(&bearer("opaque-codewire-oauth-bearer"), Some(PEER), 0, None)
             .await,
         Err(BindError::Unauthenticated)
     );
@@ -3044,6 +3049,112 @@ async fn each_method_makes_the_reads_it_made_before() {
             .all(|(method, path)| method == "GET" || path.ends_with("/tokenreviews"))),
         "a review is the only write"
     );
+}
+
+/// #6790: a `BindWorkspace` carrying a pre-generated SSH host public key
+/// records it in the same RPC (`host_key_recorded = true`) and wakes
+/// `HostKeyNotifications`, rejects malformed keys before TokenReview, and
+/// leaves `host_key_recorded = false` on write-once conflict or when a
+/// `standard` Pod omits its passed guest self-check.
+#[tokio::test]
+async fn bind_workspace_records_valid_host_key_inline_and_enforces_invariants() {
+    use super::service::BindHostKey;
+    use super::store::HostKeyNotifications;
+
+    let store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let host_key_notifications = Arc::new(HostKeyNotifications::default());
+    let wait_notify = host_key_notifications.subscribe(ENVIRONMENT_ID);
+    let f = fixture_with(FakeCluster::placed(), store.clone(), |state| {
+        state.with_host_key_notifications(host_key_notifications.clone())
+    });
+
+    // Malformed key is refused with InvalidArgument before any K8s call.
+    let invalid = f
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: "not-a-host-key",
+                self_check: None,
+            }),
+        )
+        .await;
+    assert_eq!(invalid, Err(BindError::InvalidArgument));
+    assert_eq!(f.cluster.served(), [0, 0, 0, 0, 0]);
+
+    // Valid key records inline, returns host_key_recorded = true, and notifies.
+    let response = f
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect("bind with valid inline host key succeeds");
+    assert!(response.host_key_recorded);
+    tokio::time::timeout(Duration::from_millis(100), wait_notify.notified())
+        .await
+        .expect("HostKeyNotifications woke on inline bind host key");
+
+    // A conflicting key on rebind is not overwritten (write-once invariant).
+    let conflict = f
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: OTHER_HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect("rebind with conflicting inline key still answers bind");
+    assert!(!conflict.host_key_recorded);
+    assert_eq!(
+        store
+            .host_keys
+            .lock()
+            .unwrap()
+            .get(&(ENVIRONMENT_ID.into(), ENVIRONMENT_GENERATION))
+            .map(|(k, _)| k.as_str()),
+        Some(HOST_KEY),
+    );
+
+    // A `standard` Pod without a passed guest self-check must not record inline.
+    let mut standard_pod = workspace_pod();
+    standard_pod.spec.as_mut().unwrap().runtime_class_name = Some("standard".into());
+    let standard_store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let standard = fixture(
+        FakeCluster::new(
+            valid_review(),
+            vec![Some(standard_pod)],
+            vec![Some(sandbox())],
+        ),
+        standard_store.clone(),
+    );
+    let unverified = standard
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect("standard bind without self-check succeeds but defers host key");
+    assert!(!unverified.host_key_recorded);
+    assert!(standard_store.host_keys.lock().unwrap().is_empty());
 }
 
 #[path = "authorize_tests.rs"]

@@ -1354,92 +1354,104 @@ pub(crate) async fn create_environment_core(
     let owned_state = state.clone();
     let owned_user = user.clone();
     let owned_org_id = org_id.to_owned();
-    run_organization_runtime_mutation(pool, org_id, async move {
-        let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
-        let pool = &state.pool;
-        let result: AppResult<Environment> = async {
-            let preset =
-                resolve_create_defaults(pool, user, org_id, &mut body, isolation_tier).await?;
-            if !had_image {
-                if !body.project_spec.image.is_empty() {
-                    runtime = admit_runtime_create(state, user, org_id, &mut body, isolation_tier)
-                        .await?;
+    run_organization_runtime_mutation(
+        pool,
+        org_id,
+        Box::pin(async move {
+            let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
+            let pool = &state.pool;
+            let result: AppResult<Environment> = async {
+                let preset =
+                    resolve_create_defaults(pool, user, org_id, &mut body, isolation_tier).await?;
+                if !had_image {
+                    if !body.project_spec.image.is_empty() {
+                        runtime =
+                            admit_runtime_create(state, user, org_id, &mut body, isolation_tier)
+                                .await?;
+                    }
+                    timeouts::validate(&body, &runtime.profile)?;
                 }
-                timeouts::validate(&body, &runtime.profile)?;
-            }
-            body.project_spec.validate().map_err(invalid_project_spec)?;
-            ensure_current_platform_runtime_support(&body)?;
-            validate_environment_repository_mounts(&body.project_spec.repositories)?;
-            validate_workspace_root_repository(
-                &body.project_spec.repositories,
-                isolation_tier,
-                &state.sandbox_cfg.runtime_profile,
-            )?;
-
-            let cpu = body.project_spec.resources.cpu_millicores.unwrap();
-            let memory_mib = body.project_spec.resources.memory_mib.unwrap();
-            let disk_gib = body.project_spec.resources.disk_gib.unwrap();
-            let ttl = match body.ttl_seconds {
-                Some(t) => Some(t),
-                None => preset.default_ttl_seconds,
-            };
-
-            validate_environment_resources(Some(cpu), Some(memory_mib), Some(disk_gib), ttl)?;
-            validate_confidential_storage_size(isolation_tier, disk_gib)?;
-            validate_source_snapshot_request(
-                &body,
-                isolation_tier,
-                &state.sandbox_cfg.volume_snapshot_class,
-            )?;
-            let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
-            let memory_mib = resource_i32(memory_mib, "memory_mib")?;
-            let disk_gib = resource_i32(disk_gib, "disk_gib")?;
-            // Limits only; usage is counted under the organization row lock
-            // in insert_environment's transaction.
-            let quota = admission_quota(pool, org_id).await?;
-
-            let env = insert_environment(
-                pool,
-                InsertEnvironmentParams {
-                    credit_enforcement: state.credit_enforcement,
-                    org_id,
-                    user,
-                    preset_id: &preset.id,
-                    env_type: "sandbox",
-                    name: body.name.clone(),
-                    cpu_millicores: cpu,
-                    memory_mb: memory_mib,
-                    disk_gb: disk_gib,
+                body.project_spec.validate().map_err(invalid_project_spec)?;
+                ensure_current_platform_runtime_support(&body)?;
+                validate_environment_repository_mounts(&body.project_spec.repositories)?;
+                validate_workspace_root_repository(
+                    &body.project_spec.repositories,
                     isolation_tier,
-                    ttl_seconds: ttl,
-                    body: &body,
-                    runtime,
-                    quota,
-                },
-            )
-            .await?;
-            tracing::Span::current().record("environment_id", env.id.as_str());
+                    &state.sandbox_cfg.runtime_profile,
+                )?;
 
-            if trigger_environment(state, &env.id, "create").await.is_err() {
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start environment lifecycle",
-                ));
-            }
+                let cpu = body.project_spec.resources.cpu_millicores.unwrap();
+                let memory_mib = body.project_spec.resources.memory_mib.unwrap();
+                let disk_gib = body.project_spec.resources.disk_gib.unwrap();
+                let ttl = match body.ttl_seconds {
+                    Some(t) => Some(t),
+                    None => preset.default_ttl_seconds,
+                };
 
-            Ok(env)
-        }
-        .await;
-        match result {
-            Ok(environment) => Ok(environment),
-            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
-                Err(OrganizationRuntimeMutationError::ambiguous(error))
+                validate_environment_resources(Some(cpu), Some(memory_mib), Some(disk_gib), ttl)?;
+                validate_confidential_storage_size(isolation_tier, disk_gib)?;
+                validate_source_snapshot_request(
+                    &body,
+                    isolation_tier,
+                    &state.sandbox_cfg.volume_snapshot_class,
+                )?;
+                let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
+                let memory_mib = resource_i32(memory_mib, "memory_mib")?;
+                let disk_gib = resource_i32(disk_gib, "disk_gib")?;
+                // Limits only; usage is counted under the organization row lock
+                // in insert_environment's transaction.
+                let quota = admission_quota(pool, org_id).await?;
+
+                let env = insert_environment(
+                    pool,
+                    InsertEnvironmentParams {
+                        credit_enforcement: state.credit_enforcement,
+                        org_id,
+                        user,
+                        preset_id: &preset.id,
+                        env_type: "sandbox",
+                        name: body.name.clone(),
+                        cpu_millicores: cpu,
+                        memory_mb: memory_mib,
+                        disk_gb: disk_gib,
+                        isolation_tier,
+                        ttl_seconds: ttl,
+                        body: &body,
+                        runtime,
+                        quota,
+                    },
+                )
+                .await?;
+                tracing::Span::current().record("environment_id", env.id.as_str());
+
+                // #6790: a create a cached warm member can take is claimed and
+                // made ready here; anything else, or anything left, goes to the
+                // environment's workflow.
+                let inline =
+                    crate::worker::create::inline_warm::try_inline_warm_create(state, &env).await;
+                if inline != crate::worker::create::inline_warm::InlineWarmOutcome::Completed
+                    && trigger_environment(state, &env.id, "create").await.is_err()
+                {
+                    dispatch_ambiguous.store(true, Ordering::Release);
+                    return Err(coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to start environment lifecycle",
+                    ));
+                }
+
+                Ok(env)
             }
-            Err(error) => Err(error.into()),
-        }
-    })
+            .await;
+            match result {
+                Ok(environment) => Ok(environment),
+                Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
+                    Err(OrganizationRuntimeMutationError::ambiguous(error))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }),
+    )
     .await
 }
 

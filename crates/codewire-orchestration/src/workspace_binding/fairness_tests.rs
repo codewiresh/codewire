@@ -305,20 +305,20 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
     // A long-polls for a binding that is not recorded yet.
     let waiting = {
         let state = state.clone();
-        tokio::spawn(async move { state.bind(&bearer(&POD_A), Some(POD_IP_A), 20).await })
+        tokio::spawn(async move { state.bind(&bearer(&POD_A), Some(POD_IP_A), 20, None).await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     // While waiting, A floods: its second request is refused by its own
     // per-Pod slot, then its peer bucket runs dry, before any review.
     for _ in 0..4 {
         assert_eq!(
-            state.bind(&bearer(&POD_A), Some(POD_IP_A), 0).await,
+            state.bind(&bearer(&POD_A), Some(POD_IP_A), 0, None).await,
             Err(BindError::ResourceExhausted)
         );
     }
     let reviewed = reviews.load(Ordering::SeqCst);
     assert_eq!(
-        state.bind(&bearer(&POD_A), Some(POD_IP_A), 0).await,
+        state.bind(&bearer(&POD_A), Some(POD_IP_A), 0, None).await,
         Err(BindError::ResourceExhausted)
     );
     assert_eq!(
@@ -330,7 +330,7 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
     // B, on the same node, binds promptly and is unaffected.
     let started = tokio::time::Instant::now();
     let response = state
-        .bind(&bearer(&POD_B), Some(POD_IP_B), 20)
+        .bind(&bearer(&POD_B), Some(POD_IP_B), 20, None)
         .await
         .unwrap();
     assert_eq!(response.pod_uid, POD_B.uid);
@@ -343,7 +343,7 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         state
-            .bind(&bearer(&POD_A), Some(POD_IP_A), 20)
+            .bind(&bearer(&POD_A), Some(POD_IP_A), 20, None)
             .await
             .unwrap()
             .pod_uid,
@@ -363,7 +363,7 @@ async fn behind_a_masquerading_node_ip_no_pod_is_served() {
     let state = state(store.clone(), reviews.clone());
     for pod in [&POD_A, &POD_B] {
         assert_eq!(
-            state.bind(&bearer(pod), Some(NODE_IP), 20).await,
+            state.bind(&bearer(pod), Some(NODE_IP), 20, None).await,
             Err(BindError::PermissionDenied)
         );
     }
@@ -373,7 +373,7 @@ async fn behind_a_masquerading_node_ip_no_pod_is_served() {
     for pod in [&POD_A, &POD_B] {
         assert_eq!(
             state
-                .bind(&bearer(pod), Some(pod.ip), 0)
+                .bind(&bearer(pod), Some(pod.ip), 0, None)
                 .await
                 .unwrap()
                 .pod_uid,

@@ -316,9 +316,12 @@ fn file_row(audience: &str, file_name: &str) -> IdentityFileRow {
 }
 
 async fn grant_files(state: &WorkspaceBindingState) -> Result<Vec<(String, String)>, BindError> {
-    let response = tokio::time::timeout(CALL_TIMEOUT, state.bind(&valid_bearer(), Some(PEER), 0))
-        .await
-        .expect("the bind answers within its bound")?;
+    let response = tokio::time::timeout(
+        CALL_TIMEOUT,
+        state.bind(&valid_bearer(), Some(PEER), 0, None),
+    )
+    .await
+    .expect("the bind answers within its bound")?;
     let access = response.access.as_option().expect("an access grant");
     let files = access
         .identity_files

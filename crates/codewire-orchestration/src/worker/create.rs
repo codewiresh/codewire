@@ -17,8 +17,9 @@ use super::start_timing::{
     record_create_milestone, since_accepted, start_profile, with_since_accepted,
 };
 use super::workspace_binding::{
-    EarlyBind, bind_before_ready, bind_workspace_runtime, claim_of, definitive_refusal,
-    live_environment_binding, sandbox_bound_by_any, workspace_bootstrap_current,
+    EarlyBind, FastBindContext, bind_before_ready_with, bind_workspace_runtime, claim_of,
+    definitive_refusal, live_environment_binding, sandbox_bound_by_any,
+    workspace_bootstrap_current,
 };
 use super::{JobPayload, WorkerContext};
 use crate::lifecycle::{PgLifecycleStore, Service};
@@ -45,6 +46,7 @@ use crate::sandbox::{
 use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, StartStage};
 
 pub(super) mod front_door_hosts;
+pub(crate) mod inline_warm;
 mod pool_route;
 mod readiness;
 pub(crate) use readiness::ReadinessWaitFailed;
@@ -1209,7 +1211,7 @@ pub async fn handle_environment_create_without_setup_publish(
     payload: &JobPayload,
     authority: &ActivityAuthority,
 ) -> anyhow::Result<Option<CreateHandover>> {
-    let handover = run_environment_create(ctx, payload, authority).await?;
+    let handover = run_environment_create(ctx, payload, authority, Routes::Any, None).await?;
     if let Some(handover) = &handover {
         handover.record_pod_start_marks(ctx, authority).await;
     }
@@ -1225,7 +1227,38 @@ pub async fn handle_environment_create_before_setup(
     payload: &JobPayload,
     authority: &ActivityAuthority,
 ) -> anyhow::Result<Option<CreateHandover>> {
-    run_environment_create(ctx, payload, authority).await
+    run_environment_create(ctx, payload, authority, Routes::Any, None).await
+}
+
+/// Pre-validated environment, template, rendering intent, and matched warm-pool
+/// name passed from `try_inline_warm_create` so the inline warm path skips
+/// redundant Postgres reloads before `POST SandboxClaim` (#6790).
+pub(crate) struct InlineWarmSeed {
+    pub env: EnvironmentRow,
+    pub image_ref: String,
+    pub template_base: String,
+    pub intent: RenderingIntent,
+    pub pool_name: String,
+}
+
+/// [`handle_environment_create_before_setup`] in the create request itself
+/// (#6790): it claims only from a warm pool and ends with `None` before any
+/// cold claim, which the environment's workflow then makes.
+pub(crate) async fn handle_environment_create_before_setup_inline(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    seed: InlineWarmSeed,
+) -> anyhow::Result<Option<CreateHandover>> {
+    run_environment_create(ctx, payload, authority, Routes::WarmOnly, Some(seed)).await
+}
+
+/// Where a create may claim from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Routes {
+    Any,
+    /// A warm pool only; a cold route hands the create back to Temporal.
+    WarmOnly,
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %payload.environment_id))]
@@ -1233,6 +1266,8 @@ async fn run_environment_create(
     ctx: &WorkerContext,
     payload: &JobPayload,
     authority: &ActivityAuthority,
+    routes: Routes,
+    mut inline_seed: Option<InlineWarmSeed>,
 ) -> anyhow::Result<Option<CreateHandover>> {
     let env_id = &payload.environment_id;
     tracing::info!(environment_id = env_id, "environment.create received");
@@ -1254,42 +1289,83 @@ async fn run_environment_create(
     // Program #2238 C3: after a pool-born Claim failed its first bind and
     // was re-claimed, this attempt claims cold.
     let mut reclaimed_cold = false;
+    // #6790: on an inline warm create, the brand-new environment has no Claim
+    // immediately after EnsureNamespace, so skip one guaranteed-404 probe.
+    let mut skip_next_probe = false;
 
     loop {
-        authority.ensure().await?;
-        let env = load_environment(&ctx.pool, env_id).await?;
-        if create_command_cancelled(&env.state, &env.desired_state) {
-            tracing::info!(
-                env = env_id,
-                state = env.state,
-                desired = env.desired_state,
-                "create cancelled: desired state changed"
-            );
-            return Ok(None);
-        }
-
-        let profile = start_profile(cfg, &env);
-        // No backend row yet is fine — first iteration.
-        let backend = load_backend_row(&ctx.pool, env_id).await.ok();
-
-        let mut probe = RuntimeProbe::default();
-        if let Some(b) = &backend
-            && !b.namespace.is_empty()
+        let mut active_inline_seed = inline_seed.take();
+        let (env, backend, probe) = if let Some(seed) = active_inline_seed.as_ref()
+            && seed.env.state == "pending"
+            && !create_command_cancelled(&seed.env.state, &seed.env.desired_state)
         {
+            // Inline warm create just claimed generation 1 on a freshly
+            // inserted pending environment: ensure namespace and proceed
+            // straight to CreateClaim without redundant Postgres reloads.
             if let Some(runtime) = &ctx.runtime {
-                match runtime.probe(&Placement::new(&b.namespace), env_id).await {
-                    Ok(p) => probe = p,
-                    Err(e) => {
-                        tracing::warn!(env = env_id, error = %e, "probe failed, assuming empty");
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    env = env_id,
-                    "probe failed, assuming empty (no sandbox backend)"
-                );
+                authority
+                    .run_external_mutation(
+                        CREATE_MUTATION_STATES,
+                        runtime.ensure_placement(&Placement::new(&cfg.sandbox_namespace)),
+                    )
+                    .await?;
             }
-        }
+            upsert_backend_namespace(authority, &cfg.sandbox_namespace).await?;
+            emit_create_log(authority, "ensure_namespace", "completed", "", None).await?;
+            let backend = BackendRow {
+                namespace: cfg.sandbox_namespace.clone(),
+                claim_name: String::new(),
+                claim_uid: String::new(),
+                pod_ip: String::new(),
+                pod_name: String::new(),
+                setup_phase: 0,
+                setup_complete: false,
+                setup_error: String::new(),
+                pod_uid: None,
+                workspace_pvc_uid: None,
+            };
+            (seed.env.clone(), Some(backend), RuntimeProbe::default())
+        } else {
+            active_inline_seed = None;
+            authority.ensure().await?;
+            let env = load_environment(&ctx.pool, env_id).await?;
+            if create_command_cancelled(&env.state, &env.desired_state) {
+                tracing::info!(
+                    env = env_id,
+                    state = env.state,
+                    desired = env.desired_state,
+                    "create cancelled: desired state changed"
+                );
+                return Ok(None);
+            }
+            // No backend row yet is fine — first iteration.
+            let backend = load_backend_row(&ctx.pool, env_id).await.ok();
+            let mut probe = RuntimeProbe::default();
+            let skip_probe = std::mem::take(&mut skip_next_probe)
+                && backend
+                    .as_ref()
+                    .is_none_or(|b| b.claim_name.is_empty() && b.claim_uid.is_empty());
+            if !skip_probe
+                && let Some(b) = &backend
+                && !b.namespace.is_empty()
+            {
+                if let Some(runtime) = &ctx.runtime {
+                    match runtime.probe(&Placement::new(&b.namespace), env_id).await {
+                        Ok(p) => probe = p,
+                        Err(e) => {
+                            tracing::warn!(env = env_id, error = %e, "probe failed, assuming empty");
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        env = env_id,
+                        "probe failed, assuming empty (no sandbox backend)"
+                    );
+                }
+            }
+            (env, backend, probe)
+        };
+        let profile = start_profile(cfg, &env);
 
         let setup_complete = backend.as_ref().is_some_and(|b| b.setup_complete);
         let start_path = StartPath::for_state(
@@ -1540,6 +1616,9 @@ async fn run_environment_create(
                 }
                 upsert_backend_namespace(authority, &cfg.sandbox_namespace).await?;
                 emit_create_log(authority, "ensure_namespace", "completed", "", None).await?;
+                if routes == Routes::WarmOnly {
+                    skip_next_probe = true;
+                }
             }
 
             // `create_claim` measures creating the environment-scoped
@@ -1638,35 +1717,46 @@ async fn run_environment_create(
                         }
                     }
                 }
-                let preset_id = env.preset_id.clone().unwrap_or_default();
-                let (image_ref, template_base) =
-                    match load_sandbox_template_config(&ctx.pool, &preset_id).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            emit_create_log(
-                                authority,
-                                "create_claim",
-                                "failed",
-                                &format!("{e:#}"),
-                                None,
-                            )
-                            .await?;
-                            record_error(
-                                &svc,
-                                authority,
-                                env_id,
-                                &format!("template config: {e:#}"),
-                            )
-                            .await?;
-                            return Err(e);
-                        }
+                let (image_ref, template_base, mut intent, seeded_pool) =
+                    if let Some(seed) = active_inline_seed.take() {
+                        (
+                            seed.image_ref,
+                            seed.template_base,
+                            seed.intent,
+                            Some(seed.pool_name),
+                        )
+                    } else {
+                        let preset_id = env.preset_id.clone().unwrap_or_default();
+                        let (image_ref, template_base) =
+                            match load_sandbox_template_config(&ctx.pool, &preset_id).await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    emit_create_log(
+                                        authority,
+                                        "create_claim",
+                                        "failed",
+                                        &format!("{e:#}"),
+                                        None,
+                                    )
+                                    .await?;
+                                    record_error(
+                                        &svc,
+                                        authority,
+                                        env_id,
+                                        &format!("template config: {e:#}"),
+                                    )
+                                    .await?;
+                                    return Err(e);
+                                }
+                            };
+                        let intent = environment_rendering_intent(
+                            &image_ref,
+                            &template_base,
+                            &env,
+                            authority.operation_generation(),
+                        )?;
+                        (image_ref, template_base, intent, None)
                     };
-                let mut intent = environment_rendering_intent(
-                    &image_ref,
-                    &template_base,
-                    &env,
-                    authority.operation_generation(),
-                )?;
                 intent.identity.confidential_storage_manifest_uri =
                     confidential_storage_manifest_uri.unwrap_or_default();
                 ctx.require_runtime()?.check_rendering(&intent)?;
@@ -1740,23 +1830,35 @@ async fn run_environment_create(
                 // Program #2238 C3: claim from a shared warm pool only when
                 // every routing condition holds; otherwise cold, unchanged.
                 // The shared rendering is never written for one environment.
-                let route = pool_route::route(
-                    cfg,
-                    &env,
-                    &image_ref,
-                    &intent,
-                    runtime,
-                    &placement,
-                    reclaimed_cold,
-                )
-                .await;
-                let (pick, claim_path) = match &route {
-                    pool_route::Route::Pool { name } => {
-                        tracing::info!(env = env_id, pool = %name, "create: claiming from a warm pool");
-                        (Pick::Pool(name.clone()), StartPath::Warm)
+                let (pick, claim_path) = if let Some(pool_name) = seeded_pool
+                    && !reclaimed_cold
+                {
+                    pool_route::record_pool_route();
+                    tracing::info!(env = env_id, pool = %pool_name, "create: claiming from a warm pool");
+                    (Pick::Pool(pool_name), StartPath::Warm)
+                } else {
+                    let route = pool_route::route(
+                        cfg,
+                        &env,
+                        &image_ref,
+                        &intent,
+                        runtime,
+                        &placement,
+                        reclaimed_cold,
+                    )
+                    .await;
+                    match &route {
+                        pool_route::Route::Pool { name } => {
+                            tracing::info!(env = env_id, pool = %name, "create: claiming from a warm pool");
+                            (Pick::Pool(name.clone()), StartPath::Warm)
+                        }
+                        pool_route::Route::Cold(_) => (Pick::Cold, StartPath::Cold),
                     }
-                    pool_route::Route::Cold(_) => (Pick::Cold, StartPath::Cold),
                 };
+                if claim_path == StartPath::Cold && routes == Routes::WarmOnly {
+                    emit_create_log(authority, "create_claim", "deferred", "", None).await?;
+                    return Ok(None);
+                }
                 if claim_path == StartPath::Cold {
                     // Its error names the step: "template" or "shadow pool".
                     // The driver first refuses a claim whose template isn't
@@ -1786,16 +1888,24 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 }
+                let mut claim_revision = None;
                 let claim_result = async {
                     let mut guard = authority
                         .begin_external_mutation(CREATE_MUTATION_STATES)
                         .await?;
                     let current = load_environment_in(guard.transaction(), env_id).await?;
                     validate_template_metadata(&current, &intent)?;
-                    let claim =
-                        await_external_mutation(runtime.claim(&placement, &claim_opts, &pick))
-                            .await?;
-                    await_external_mutation(runtime.reconcile_identity(&claim)).await?;
+                    let created = await_external_mutation(runtime.claim_with_details(
+                        &placement,
+                        &claim_opts,
+                        &pick,
+                    ))
+                    .await?;
+                    let claim = created.claim;
+                    if !created.freshly_created {
+                        await_external_mutation(runtime.reconcile_identity(&claim)).await?;
+                    }
+                    claim_revision = created.resource_version;
                     let (created_claim_name, claim_uid) = (claim.name, claim.uid);
                     #[cfg(feature = "kind-e2e")]
                     super::fencing_evidence::hold_claim_row_lock(
@@ -1821,7 +1931,7 @@ async fn run_environment_create(
                     Ok::<_, anyhow::Error>((created_claim_name, claim_uid))
                 }
                 .await;
-                let (_created_claim_name, _claim_uid) = match claim_result {
+                let (created_claim_name, claim_uid) = match claim_result {
                     Ok(v) => v,
                     Err(e) => {
                         // The Kubernetes create may already have succeeded even when
@@ -1840,7 +1950,48 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 };
-                if let Err(e) = run_template_mutation(
+                // #6790: warm-pool members already carry the template
+                // NetworkPolicy admitting orchestration on ports 7777 and 2222
+                // from birth (#3626). Defer `ensure_access` (and the warm
+                // bridge) until right after `early_bind` commits so its
+                // `environments` row lock never contends with `create_claim`
+                // logging or `write_binding`, then overlap it with
+                // `BindWorkspace` + `prove_access_fast` and await it before
+                // `DaemonRead` and `MarkRunning`. Cold claims stay synchronous.
+                let mut concurrent_access: Option<AbortOnDrop<anyhow::Result<()>>> = None;
+                let mut post_bind_tx: Option<
+                    tokio::sync::oneshot::Sender<crate::worker::workspace_binding::RecordedBind>,
+                > = None;
+                if claim_path == StartPath::Warm
+                    && let Some(runtime_arc) = ctx.runtime.clone()
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    post_bind_tx = Some(tx);
+                    let access_env_id = env.id.clone();
+                    let access_authority = authority.clone();
+                    let access_intent = intent.clone();
+                    let access_placement = placement.clone();
+                    concurrent_access = Some(AbortOnDrop(tokio::spawn(async move {
+                        if let Ok(recorded) = rx.await {
+                            warm_bridge::bridge_warm_member_with_intent(
+                                runtime_arc.as_ref(),
+                                &access_env_id,
+                                &access_intent,
+                                &access_authority,
+                                CREATE_MUTATION_STATES,
+                                &recorded,
+                            )
+                            .await?;
+                        }
+                        run_template_mutation(
+                            &access_authority,
+                            &access_intent,
+                            CREATE_MUTATION_STATES,
+                            runtime_arc.ensure_access(&access_placement, &access_intent),
+                        )
+                        .await
+                    })));
+                } else if let Err(e) = run_template_mutation(
                     authority,
                     &intent,
                     CREATE_MUTATION_STATES,
@@ -1881,6 +2032,7 @@ async fn run_environment_create(
                 // the restart path, less the Pod IP, which the backend row
                 // records once a probe sees it.
                 let gateway_started = std::time::Instant::now();
+                let mut early_bind_path = None;
                 emit_create_log(
                     authority,
                     "access_ready",
@@ -1889,19 +2041,39 @@ async fn run_environment_create(
                     None,
                 )
                 .await?;
-                let gateway_result = wait_with_early_bind_recording(
+                // #6790: the early bind watches the new Claim's adoption from
+                // its creation revision and tells the access probe the bound
+                // Pod's address, so neither waits on a poll.
+                let (bound_pod_tx, bound_pod_rx) = tokio::sync::watch::channel(None);
+                let mut seed_env = env.clone();
+                if seed_env.state == "pending" {
+                    seed_env.state = "creating".to_owned();
+                }
+                let mut seed_backend = backend.clone();
+                seed_backend.claim_name = created_claim_name;
+                seed_backend.claim_uid = claim_uid;
+                let gateway_result = wait_with_fast_early_bind_recording(
                     ctx,
                     &env,
                     authority,
                     CREATE_MUTATION_STATES,
+                    FastBindContext {
+                        initial_claim_rv: claim_revision.clone(),
+                        binding_notifications: ctx.binding_notifications.clone(),
+                        bound_pod_tx: Some(bound_pod_tx),
+                        seed_env: Some(seed_env),
+                        seed_backend: Some(seed_backend),
+                    },
+                    post_bind_tx,
                     authority.run_while_authoritative_for_states(
                         CREATE_MUTATION_STATES,
-                        readiness_wait(front_door_hosts::prove_access(
+                        readiness_wait(front_door_hosts::prove_access_fast(
                             ctx,
                             &placement,
                             env_id,
                             ready_timeout_for_isolation(&env.isolation_tier),
                             &RecordedHostKeys(&ctx.pool),
+                            Some(bound_pod_rx),
                         )),
                     ),
                 )
@@ -1910,6 +2082,7 @@ async fn run_environment_create(
                     // #3627: this wait bound the warm member and then reached
                     // its bound daemon, so the next ready action need not
                     // bind, apply the access stack or probe it again.
+                    early_bind_path = early.as_ref().map(|early| early.recorded.path);
                     fresh_warm_bind = early.and_then(FreshWarmBind::from_early_bind);
                     pod_uid
                 });
@@ -1921,6 +2094,7 @@ async fn run_environment_create(
                 let proven = match gateway_result {
                     Ok(pod_uid) => pod_uid,
                     Err(e) => {
+                        drop(concurrent_access.take());
                         emit_create_log(
                             authority,
                             "access_ready",
@@ -1959,17 +2133,41 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 };
-                // #3684: the daemon's status is read beside the rest of
-                // create, and written before setup's `complete`.
-                daemon_read = Some(DaemonRead::spawn(ctx, &backend.namespace, env_id));
-                proven_pod_uid = Some(proven);
-                // Program #2238: a create's `access_ready` milestone, timed
-                // from the accepted request. A resume that re-creates its
-                // Claim is not a create.
+                // Capture `access_ready` right when `prove_access_fast` proves
+                // the bound daemon's SSH host key, then finish awaiting the
+                // overlapped `bridge_warm_member + ensure_access` task before
+                // recording `access_ready` and moving on to `StoreBackend` and
+                // `MarkRunning` (#6790).
                 let accepted = match create_milestone_path(&env.state, claim_path) {
                     Some(_) => since_accepted(&ctx.pool, env_id).await,
                     None => None,
                 };
+                // #3684: the daemon's status is read beside the rest of
+                // create, and written before setup's `complete`. Dial the
+                // freshly bound Pod IP directly when known so we never wait on
+                // ClusterIP propagation for a brand-new Service (#6790).
+                daemon_read = Some(DaemonRead::spawn_at(
+                    ctx,
+                    &backend.namespace,
+                    env_id,
+                    fresh_warm_bind
+                        .as_ref()
+                        .map(|fresh| fresh.runtime.pod_ip.as_str())
+                        .filter(|ip| !ip.is_empty()),
+                ));
+                if let Some(handle) = concurrent_access.take() {
+                    let access_result = handle
+                        .join()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("concurrent ensure_access task failed: {e}"))
+                        .and_then(|res| res);
+                    if let Err(e) = access_result {
+                        record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
+                            .await?;
+                        return Err(e);
+                    }
+                }
+                proven_pod_uid = Some(proven);
                 emit_create_log(
                     authority,
                     "access_ready",
@@ -1980,13 +2178,16 @@ async fn run_environment_create(
                 .await?;
                 // A pool Claim's Sandbox is warm only when the controller
                 // adopted a member; with none ready it was created cold.
-                let gateway_path = match claim_path {
-                    StartPath::Warm => runtime
+                let gateway_path = match (claim_path, early_bind_path) {
+                    // The bind this wait recorded already told an adopted
+                    // member from a cold one.
+                    (StartPath::Warm, Some(path)) => path,
+                    (StartPath::Warm, None) => runtime
                         .probe(&placement, env_id)
                         .await
                         .map(|probe| StartPath::from_launch_type(Some(probe.launch_type.as_str())))
                         .unwrap_or(StartPath::Cold),
-                    path => path,
+                    (path, _) => path,
                 };
                 observe_create_stage(
                     StartStage::AccessReady,
@@ -2257,16 +2458,31 @@ impl CreateHandover {
 
 /// The daemon status read that runs beside create's tail after its full
 /// access proof (#3684). Dropping it aborts the read.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct DaemonRead(tokio::task::JoinHandle<Option<super::setup::DaemonReadiness>>);
 
 impl DaemonRead {
-    fn spawn(ctx: &WorkerContext, namespace: &str, env_id: &str) -> Self {
+    fn spawn_at(ctx: &WorkerContext, namespace: &str, env_id: &str, pod_ip: Option<&str>) -> Self {
         Self(tokio::spawn(super::setup::read_daemon_readiness(
             ctx.pool.clone(),
             ctx.runtime.clone(),
             ctx.sandbox_cfg.session_secret.clone(),
             namespace.to_owned(),
             env_id.to_owned(),
+            pod_ip.map(str::to_owned),
         )))
     }
 
@@ -2963,10 +3179,36 @@ async fn wait_with_early_bind_recording<T>(
     states: &[&str],
     wait: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<(T, Option<EarlyBind>)> {
+    wait_with_fast_early_bind_recording(
+        ctx,
+        env,
+        authority,
+        states,
+        FastBindContext {
+            binding_notifications: ctx.binding_notifications.clone(),
+            ..FastBindContext::default()
+        },
+        None,
+        wait,
+    )
+    .await
+}
+
+async fn wait_with_fast_early_bind_recording<T>(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    fast: FastBindContext,
+    mut post_bind_tx: Option<
+        tokio::sync::oneshot::Sender<crate::worker::workspace_binding::RecordedBind>,
+    >,
+    wait: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<(T, Option<EarlyBind>)> {
     let Some(runtime) = ctx.runtime.as_deref() else {
         return wait.await.map(|result| (result, None));
     };
-    let bind = bind_before_ready(runtime, Some(&ctx.sandbox_cfg), authority, states);
+    let bind = bind_before_ready_with(runtime, Some(&ctx.sandbox_cfg), authority, states, fast);
     tokio::pin!(wait);
     tokio::pin!(bind);
     let mut binding = true;
@@ -2986,8 +3228,15 @@ async fn wait_with_early_bind_recording<T>(
                             recorded.elapsed,
                         );
                     }
-                    warm_bridge::bridge_warm_member(ctx, env, authority, states, recorded)
-                        .await?;
+                    if let Some(tx) = post_bind_tx.take() {
+                        // The spawned warm post-bind task bridges the member
+                        // and applies `ensure_access` in parallel with
+                        // `prove_access_fast` so neither blocks the other.
+                        let _ = tx.send(recorded.clone());
+                    } else {
+                        warm_bridge::bridge_warm_member(ctx, env, authority, states, recorded)
+                            .await?;
+                    }
                     bound = Some(early);
                 }
             }
@@ -3261,7 +3510,7 @@ async fn record_error(
 }
 
 /// Mirrors `loadSandboxTemplateConfig`.
-async fn load_sandbox_template_config(
+pub(crate) async fn load_sandbox_template_config(
     pool: &PgPool,
     preset_id: &str,
 ) -> anyhow::Result<(String, String)> {

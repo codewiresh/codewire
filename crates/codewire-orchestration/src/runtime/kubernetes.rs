@@ -11,6 +11,7 @@ mod own_mode;
 pub(crate) mod pools;
 pub mod rendering;
 mod suspension;
+pub(crate) mod warm_pool_cache;
 pub(crate) mod warm_pools;
 
 use std::collections::BTreeMap;
@@ -27,15 +28,15 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DynamicObject, LogParams};
 
 use super::{
-    CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress, ExecTarget,
-    FailedLiveResize, Incarnation, Isolation, KeptSnapshot, MemberEvidence, MemberFacts,
-    MemberReplacement, NamedNetworkPolicy, NetworkPolicyFacts, Pick, Placement, PoolBornClaim,
-    PoolPass, PoolState, RenderingIntent, ResizeState, RuntimeAccess, RuntimeAttestation,
-    RuntimeClaims, RuntimeDriver, RuntimeExec, RuntimeFacts, RuntimeLifecycle, RuntimeMember,
-    RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe, RuntimeResize,
-    RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown, ScaledDownRuntime,
-    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
-    WorkspaceVolume,
+    BoundPodHint, CaptureStage, ClaimCreated, ClaimReadiness, ClaimRef, ClearingOpts,
+    ClearingProgress, ExecTarget, FailedLiveResize, Incarnation, Isolation, KeptSnapshot,
+    MemberEvidence, MemberFacts, MemberReplacement, NamedNetworkPolicy, NetworkPolicyFacts, Pick,
+    Placement, PoolBornClaim, PoolPass, PoolState, RenderingIntent, ResizeState, RuntimeAccess,
+    RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeExec, RuntimeFacts, RuntimeLifecycle,
+    RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe,
+    RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown,
+    ScaledDownRuntime, VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
+    WantedPool, WantedPools, WorkspaceVolume,
 };
 use crate::sandbox::client::SandboxClient;
 use crate::sandbox::host_keys::HostKeyStore;
@@ -59,6 +60,8 @@ pub struct KubernetesDriver {
     rendering: Arc<KubernetesRenderConfig>,
     /// What earlier pool passes remembered, by placement.
     pool_memory: Mutex<BTreeMap<String, warm_pools::LoopState>>,
+    /// Pre-attested warm-pool member cache and short-TTL cluster metadata cache.
+    warm_pool_cache: Arc<warm_pool_cache::WarmPoolCache>,
     /// TokenReview at the workspace-binding audience, and nothing else.
     binding_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of cw-egress calling `EgressService` (#4000).
@@ -105,7 +108,52 @@ impl KubernetesDriver {
             ),
             client,
             pool_memory: Mutex::default(),
+            warm_pool_cache: Arc::default(),
         }
+    }
+
+    /// The workspace PVC the cache resolved for this observation's Sandbox,
+    /// when the cached entry names the same Sandbox UID the live chain read
+    /// verified (#6790). Only a pool member's first bind uses it.
+    fn attach_cached_pvc(&self, namespace: &str, observation: &mut RuntimeObservation) {
+        if !observation.bind_ready
+            || !crate::sandbox::warm_pool::is_warm_pool_name(&observation.pool)
+        {
+            return;
+        }
+        let Some(sandbox_name) = observation.runtime.name.as_deref() else {
+            return;
+        };
+        if let Some(cached) =
+            self.warm_pool_cache
+                .member(namespace, &observation.pool, sandbox_name)
+            && cached.sandbox_uid == observation.chain.runtime_uid()
+        {
+            observation.pre_attested_pvc = Some(cached.pvc);
+        }
+    }
+
+    fn spawn_pool_refresh(&self, placement: &Placement, wanted: &WantedPool) {
+        let Ok(desired) = warm_pools::render_pool(&self.rendering, &placement.namespace, wanted)
+        else {
+            return;
+        };
+        if !self
+            .warm_pool_cache
+            .begin_refresh(&placement.namespace, &desired.objects.name)
+        {
+            return;
+        }
+        let cache = self.warm_pool_cache.clone();
+        let client = self.client.clone();
+        let namespace = placement.namespace.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                warm_pool_cache::refresh_pool(&cache, &client, &namespace, &desired.objects).await
+            {
+                tracing::debug!(pool = %desired.objects.name, error = %error, "warm pool cache refresh failed");
+            }
+        });
     }
 
     fn sandbox_client(&self, placement: &Placement) -> SandboxClient {
@@ -167,7 +215,55 @@ impl RuntimePools for KubernetesDriver {
         if own != desired.objects.revision {
             return Ok(PoolState::RenderingDiffers);
         }
-        pools::pool_state(&self.sandbox_client(placement), &desired.objects).await
+        if self.warm_pool_cache.claimable(
+            &placement.namespace,
+            &desired.objects.name,
+            &desired.objects.revision,
+        ) {
+            return Ok(PoolState::Claimable {
+                pool: desired.objects.name,
+            });
+        }
+        let state = pools::pool_state(&self.sandbox_client(placement), &desired.objects).await?;
+        if matches!(state, PoolState::Claimable { .. }) {
+            self.spawn_pool_refresh(placement, pool);
+        }
+        Ok(state)
+    }
+
+    fn try_reserve_inline_warm_slot(
+        &self,
+        placement: &Placement,
+        pool: &WantedPool,
+        intent: &RenderingIntent,
+    ) -> Option<String> {
+        let desired = warm_pools::render_pool(&self.rendering, &placement.namespace, pool).ok()?;
+        let rendering = self.render(intent).ok()?;
+        let own = pool_revision(&render_sandbox_template(&placement.namespace, &rendering)["spec"]);
+        if own != desired.objects.revision {
+            return None;
+        }
+        self.warm_pool_cache
+            .reserve_slot(
+                &placement.namespace,
+                &desired.objects.name,
+                &desired.objects.revision,
+            )
+            .then_some(desired.objects.name)
+    }
+
+    fn consume_pre_attested_member(
+        &self,
+        placement: &Placement,
+        pool_name: &str,
+        sandbox_name: &str,
+    ) {
+        self.warm_pool_cache
+            .consume(&placement.namespace, pool_name, sandbox_name);
+    }
+
+    fn trigger_warm_pool_cache_refresh(&self, placement: &Placement, pool: &WantedPool) {
+        self.spawn_pool_refresh(placement, pool);
     }
 
     async fn pool_birth(
@@ -251,7 +347,16 @@ impl RuntimePools for KubernetesDriver {
 #[async_trait]
 impl RuntimeClaims for KubernetesDriver {
     async fn ensure_placement(&self, placement: &Placement) -> anyhow::Result<()> {
-        self.sandbox_client(placement).ensure_namespace().await
+        if self
+            .warm_pool_cache
+            .namespace_verified(&placement.namespace)
+        {
+            return Ok(());
+        }
+        self.sandbox_client(placement).ensure_namespace().await?;
+        self.warm_pool_cache
+            .record_namespace_verified(&placement.namespace);
+        Ok(())
     }
 
     async fn prepare_cold_claim(
@@ -295,23 +400,36 @@ impl RuntimeClaims for KubernetesDriver {
         claim: &ClaimOpts,
         pick: &Pick,
     ) -> anyhow::Result<ClaimRef> {
+        Ok(self.claim_with_details(placement, claim, pick).await?.claim)
+    }
+
+    async fn claim_with_details(
+        &self,
+        placement: &Placement,
+        claim: &ClaimOpts,
+        pick: &Pick,
+    ) -> anyhow::Result<ClaimCreated> {
         let mut opts = claim.clone();
         if let Pick::Pool(pool) = pick {
             // A pool Claim names only the pool, whose template is its own.
             opts.warm_pool_ref = pool.clone();
             opts.template_ref = pool.clone();
         }
-        let (name, uid) = self
+        let (name, uid, resource_version, freshly_created) = self
             .sandbox_client(placement)
-            .create_sandbox_claim(&placement.namespace, &opts)
+            .create_sandbox_claim_details(&placement.namespace, &opts)
             .await?;
-        Ok(ClaimRef {
-            placement: placement.clone(),
-            environment_id: opts.environment_id,
-            organization_id: opts.org_id,
-            operation_generation: opts.operation_generation,
-            name,
-            uid,
+        Ok(ClaimCreated {
+            claim: ClaimRef {
+                placement: placement.clone(),
+                environment_id: opts.environment_id,
+                organization_id: opts.org_id,
+                operation_generation: opts.operation_generation,
+                name,
+                uid,
+            },
+            resource_version,
+            freshly_created,
         })
     }
 
@@ -472,7 +590,16 @@ impl RuntimeAttestation for KubernetesDriver {
     }
 
     async fn member_transport_zone(&self, member: &MemberFacts) -> anyhow::Result<Option<String>> {
-        attestation::transport_zone(&self.client, member).await
+        if let Some(node_name) = member.node_name.as_deref().filter(|name| !name.is_empty()) {
+            if let Some(cached) = self.warm_pool_cache.transport_zone(node_name) {
+                return Ok(cached);
+            }
+            let zone = attestation::transport_zone(&self.client, member).await?;
+            self.warm_pool_cache
+                .record_transport_zone(node_name, zone.clone());
+            return Ok(zone);
+        }
+        Ok(None)
     }
 
     async fn direct_udp_endpoints(
@@ -491,7 +618,35 @@ impl RuntimeObservations for KubernetesDriver {
             .sandbox_client(&claim.placement)
             .read_bindable_runtime(&suspension::claim_opts(claim), &claim.name, &claim.uid)
             .await?;
-        observation::observation(&claim.uid, runtime)
+        let mut obs = observation::observation(&claim.uid, runtime)?;
+        self.attach_cached_pvc(&claim.placement.namespace, &mut obs);
+        Ok(obs)
+    }
+
+    async fn observe_after_adoption(
+        &self,
+        claim: &ClaimRef,
+        resource_version: Option<&str>,
+        fallback: Duration,
+    ) -> anyhow::Result<Option<RuntimeObservation>> {
+        let client = self.sandbox_client(&claim.placement);
+        let Some(adopted_claim) = client
+            .wait_for_claim_adoption(&claim.name, resource_version, fallback)
+            .await
+        else {
+            return Ok(None);
+        };
+        let runtime = client
+            .read_bindable_runtime_from_claim(
+                adopted_claim,
+                &suspension::claim_opts(claim),
+                &claim.name,
+                &claim.uid,
+            )
+            .await?;
+        let mut obs = observation::observation(&claim.uid, runtime)?;
+        self.attach_cached_pvc(&claim.placement.namespace, &mut obs);
+        Ok(Some(obs))
     }
 
     async fn observe_member(
@@ -1225,6 +1380,26 @@ impl RuntimeAccess for KubernetesDriver {
     ) -> anyhow::Result<String> {
         self.sandbox_client(placement)
             .prove_workspace_access(environment_id, timeout, host_keys)
+            .await
+    }
+
+    async fn prove_access_fast(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+        host_key_notifications: Option<Arc<crate::workspace_binding::HostKeyNotifications>>,
+        bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<BoundPodHint>>>,
+    ) -> anyhow::Result<String> {
+        self.sandbox_client(placement)
+            .prove_workspace_access_fast(
+                environment_id,
+                timeout,
+                host_keys,
+                host_key_notifications,
+                bound_pod_hint,
+            )
             .await
     }
 

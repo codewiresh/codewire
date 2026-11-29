@@ -41,8 +41,9 @@ use super::limits::{PodSlot, RequestLimits};
 use super::metrics;
 use super::self_check;
 use super::store::{
-    BindDefaults, BindingNotifications, BindingStore, BindingStoreUnavailable, HostKeyRecord,
-    LiveBinding, MeshAttachment, MeshAttachmentReport, MeshIssueOutcome,
+    BindDefaults, BindingNotifications, BindingStore, BindingStoreUnavailable,
+    HostKeyNotifications, HostKeyRecord, LiveBinding, MeshAttachment, MeshAttachmentReport,
+    MeshIssueOutcome,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_mesh::{
@@ -145,6 +146,15 @@ pub struct WorkspaceBindingState {
     /// the list the secret store checks a binding against when it is set,
     /// checked again at a Pod's first bind for a name added since.
     reserved: codewire_access::ReservedHosts,
+    /// Wakes this process's access probe once a key is recorded (#6790).
+    host_key_notifications: Option<Arc<HostKeyNotifications>>,
+}
+
+/// A host key a daemon sent with its `BindWorkspace` (#6790), recorded in
+/// the same round trip once the binding is confirmed.
+pub(crate) struct BindHostKey<'a> {
+    pub public_key: &'a str,
+    pub self_check: Option<&'a [self_check::Probe<'a>]>,
 }
 
 /// A caller authenticated as a live workspace Pod, calling from that Pod's
@@ -188,6 +198,19 @@ impl WorkspaceBindingState {
             identity: None,
             hosted_egress: false,
             reserved: codewire_access::ReservedHosts::default(),
+            host_key_notifications: None,
+        }
+    }
+
+    /// The hub this process's access probes wait on for a recorded host key.
+    pub fn with_host_key_notifications(mut self, hub: Arc<HostKeyNotifications>) -> Self {
+        self.host_key_notifications = Some(hub);
+        self
+    }
+
+    fn host_key_recorded(&self, environment_id: &str) {
+        if let Some(hub) = &self.host_key_notifications {
+            hub.notify(environment_id);
         }
     }
 
@@ -378,9 +401,10 @@ impl WorkspaceBindingState {
         if !authorize::peer_is_pod(member, caller.peer) {
             return Err(BindError::PermissionDenied);
         }
+        let placement = Placement::new(&binding.namespace);
         let sandbox = self
             .runtime()?
-            .attested_runtime(&Placement::new(&binding.namespace), &owner.name)
+            .attested_runtime(&placement, &owner.name)
             .await
             .map_err(|_| BindError::Unavailable)?
             .ok_or(BindError::PermissionDenied)?;
@@ -443,7 +467,14 @@ impl WorkspaceBindingState {
         headers: &HeaderMap,
         peer: Option<IpAddr>,
         wait_seconds: u32,
+        host_key: Option<BindHostKey<'_>>,
     ) -> Result<BindWorkspaceResponse, BindError> {
+        if host_key
+            .as_ref()
+            .is_some_and(|key| !access::valid_host_key(key.public_key))
+        {
+            return Err(BindError::InvalidArgument);
+        }
         let caller = self.authenticate(headers, peer).await?;
 
         // §4.5: the recorded binding, waiting when none exists yet.
@@ -530,6 +561,10 @@ impl WorkspaceBindingState {
             )
             .await
             .map_err(|_| BindError::Unavailable)?;
+        let host_key_recorded = match host_key {
+            Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
+            None => false,
+        };
         let mut response = respond(
             &self.session_secret,
             &caller.identity,
@@ -538,7 +573,44 @@ impl WorkspaceBindingState {
             interception,
         )?;
         response.server_url.clone_from(&self.server_url);
+        response.host_key_recorded = host_key_recorded;
         Ok(response)
+    }
+
+    /// Records the key a confirmed bind carried, as `RecordHostKey` would for
+    /// the same Pod (S3, #5602). `false` when it may not be recorded here:
+    /// a standard Pod whose self-check is missing or failed, or another key
+    /// already recorded. The daemon then records through `RecordHostKey`,
+    /// which answers that refusal itself.
+    async fn record_bind_host_key(
+        &self,
+        member: &MemberFacts,
+        binding: &LiveBinding,
+        key: &BindHostKey<'_>,
+    ) -> Result<bool, BindError> {
+        let admitted = self_check::needs_self_check(member)
+            .and_then(|required| self_check::admit(required, key.self_check))
+            .is_ok();
+        if !admitted {
+            return Ok(false);
+        }
+        let recorded = self
+            .store
+            .record_host_key(
+                &binding.environment_id,
+                binding.environment_generation,
+                &binding.pod_uid,
+                key.public_key,
+            )
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        match recorded {
+            HostKeyRecord::Recorded | HostKeyRecord::Unchanged => {
+                self.host_key_recorded(&binding.environment_id);
+                Ok(true)
+            }
+            HostKeyRecord::Conflict => Ok(false),
+        }
     }
 
     /// Whether `pod_uid`'s front door reported every name `binding`'s
@@ -676,6 +748,7 @@ impl WorkspaceBindingState {
             .map_err(|_| BindError::Unavailable)?;
         match recorded {
             HostKeyRecord::Recorded | HostKeyRecord::Unchanged => {
+                self.host_key_recorded(&bound.binding.environment_id);
                 Ok(RecordHostKeyResponse::default())
             }
             HostKeyRecord::Conflict => Err(BindError::FailedPrecondition),
@@ -1142,9 +1215,24 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, BindWorkspaceRequest>,
     ) -> ServiceResult<BindWorkspaceResponse> {
+        let probes = request.guest_carried_self_check.as_option().map(|check| {
+            check
+                .probes
+                .iter()
+                .map(|probe| self_check::Probe {
+                    name: probe.name,
+                    target: probe.target,
+                    refused: probe.refused,
+                })
+                .collect::<Vec<_>>()
+        });
+        let host_key = (!request.public_key_openssh.is_empty()).then(|| BindHostKey {
+            public_key: request.public_key_openssh,
+            self_check: probes.as_deref(),
+        });
         let result = self
             .state
-            .bind(ctx.headers(), peer_of(&ctx), request.wait_seconds)
+            .bind(ctx.headers(), peer_of(&ctx), request.wait_seconds, host_key)
             .await;
         observe("bind_workspace", result)
     }

@@ -35,6 +35,44 @@ const ACCESS_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCESS_DIRECT_ONLY_WINDOW: Duration = Duration::from_secs(5);
 /// How long one access readiness attempt may take, connect to key exchange.
 const ACCESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Between attempts while the bound daemon is opening its SSH listener: the
+/// host key is recorded in the bind's own round trip, so the listener follows
+/// within milliseconds (#6790).
+const ACCESS_REFUSED_RETRY: Duration = Duration::from_millis(5);
+
+/// What wakes an access readiness attempt early, and where the bound Pod is
+/// (#6790). Without either, attempts are paced by [`ACCESS_READY_POLL`] and
+/// read the Pod each time, as before.
+#[derive(Default)]
+struct AccessWakeups {
+    host_keys: Option<crate::workspace_binding::store::BindingSubscription>,
+    bound_pod: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+}
+
+impl AccessWakeups {
+    fn bound_pod(&self) -> Option<crate::runtime::BoundPodHint> {
+        self.bound_pod.as_ref().and_then(|rx| rx.borrow().clone())
+    }
+
+    /// Waits before the next attempt: at most [`ACCESS_READY_POLL`], less
+    /// once the key lands or the bound Pod is known, and only
+    /// [`ACCESS_REFUSED_RETRY`] when the key is recorded and only the
+    /// listener is missing.
+    async fn pause(&mut self, last: &ProbeFailure) {
+        let key_missing = matches!(last, ProbeFailure::Key(_));
+        if !key_missing && self.bound_pod().is_some() {
+            tokio::time::sleep(ACCESS_REFUSED_RETRY).await;
+            return;
+        }
+        let host_keys = async {
+            match (&self.host_keys, key_missing) {
+                (Some(subscription), true) => subscription.notified().await,
+                _ => std::future::pending().await,
+            }
+        };
+        let _ = tokio::time::timeout(ACCESS_READY_POLL, host_keys).await;
+    }
+}
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -103,6 +141,14 @@ async fn direct_stream_within(
         .and_then(|status| status.pod_ip.as_deref())
         .filter(|ip| !ip.is_empty())
         .ok_or_else(|| anyhow::anyhow!("pod {pod_name} has no pod IP"))?;
+    direct_stream_to(pod_ip, port, connect_timeout).await
+}
+
+async fn direct_stream_to(
+    pod_ip: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> anyhow::Result<TcpStream> {
     let ip: IpAddr = pod_ip
         .parse()
         .map_err(|e| anyhow::anyhow!("parse pod IP {pod_ip}: {e}"))?;
@@ -152,19 +198,23 @@ fn access_probe_path(waited: Duration) -> AccessProbePath {
 }
 
 /// Accepts exactly the host key the environment's currently bound Pod
-/// recorded.
-struct PinnedHostKey(russh::keys::PublicKey);
+/// recorded, carrying that Pod's UID so direct-IP hints can be verified
+/// against the host-key record.
+struct PinnedHostKey {
+    pod_uid: Option<String>,
+    key: russh::keys::PublicKey,
+}
 
 impl PinnedHostKey {
     async fn current(env_id: &str, host_keys: &dyn HostKeyStore) -> anyhow::Result<Self> {
-        let (_, key) = host_keys
-            .current_host_key(env_id)
+        let (_, pod_uid, key) = host_keys
+            .current_host_key_with_pod(env_id)
             .await
             .map_err(|e| anyhow::anyhow!("read the recorded host key: {e}"))?
             .ok_or_else(|| anyhow::anyhow!("no host key is recorded for the bound Pod"))?;
-        Ok(Self(russh::keys::PublicKey::from_openssh(&key).map_err(
-            |_| anyhow::anyhow!("the recorded host key is not an OpenSSH key"),
-        )?))
+        let key = russh::keys::PublicKey::from_openssh(&key)
+            .map_err(|_| anyhow::anyhow!("the recorded host key is not an OpenSSH key"))?;
+        Ok(Self { pod_uid, key })
     }
 }
 
@@ -177,9 +227,19 @@ impl russh::client::Handler for PinnedHostKey {
     ) -> Result<bool, Self::Error> {
         Ok(matches!(
             server_public_key,
-            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key.key_data() == self.0.key_data()
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key.key_data() == self.key.key_data()
         ))
     }
+}
+
+/// Parameters shared across workspace SSH access readiness probe attempts.
+#[derive(Clone, Copy)]
+struct AccessProbe<'a> {
+    env_id: &'a str,
+    port: u16,
+    connect_timeout: Duration,
+    host_keys: &'a dyn HostKeyStore,
+    proof: AccessProof,
 }
 
 fn sidecar_ssh_config() -> Arc<russh::client::Config> {
@@ -312,15 +372,36 @@ impl SandboxClient {
         timeout: Duration,
         host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<String> {
+        self.prove_workspace_access_fast(env_id, timeout, host_keys, None, None)
+            .await
+    }
+
+    /// [`Self::prove_workspace_access`], woken as soon as the bound Pod's
+    /// host key is recorded and dialing the bound Pod's address directly
+    /// once its bind names it (#6790).
+    pub async fn prove_workspace_access_fast(
+        &self,
+        env_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+        host_key_notifications: Option<Arc<crate::workspace_binding::HostKeyNotifications>>,
+        bound_pod: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+    ) -> anyhow::Result<String> {
+        // Subscribed before the first key read, so a key recorded in between
+        // leaves a stored wakeup.
+        let wakeups = AccessWakeups {
+            host_keys: host_key_notifications.map(|hub| hub.subscribe(env_id)),
+            bound_pod,
+        };
+        let probe = AccessProbe {
+            env_id,
+            port: WORKSPACE_SSH_PORT,
+            connect_timeout: ACCESS_DIRECT_CONNECT_TIMEOUT,
+            host_keys,
+            proof: AccessProof::LoginAndSftp,
+        };
         tokio::select! {
-            proven = self.wait_for_workspace_access_ready_on(
-                env_id,
-                WORKSPACE_SSH_PORT,
-                timeout,
-                ACCESS_DIRECT_CONNECT_TIMEOUT,
-                host_keys,
-                AccessProof::LoginAndSftp,
-            ) => proven,
+            proven = self.wait_for_workspace_access_ready_with(probe, timeout, wakeups) => proven,
             refusal = Box::pin(self.refused_for_no_capacity(env_id)) => Err(refusal.into()),
             failure = Box::pin(self.refused_for_start_failure(env_id)) => Err(failure.into()),
         }
@@ -338,6 +419,23 @@ impl SandboxClient {
         host_keys: &dyn HostKeyStore,
         proof: AccessProof,
     ) -> anyhow::Result<String> {
+        let probe = AccessProbe {
+            env_id,
+            port,
+            connect_timeout,
+            host_keys,
+            proof,
+        };
+        self.wait_for_workspace_access_ready_with(probe, timeout, AccessWakeups::default())
+            .await
+    }
+
+    async fn wait_for_workspace_access_ready_with(
+        &self,
+        probe: AccessProbe<'_>,
+        timeout: Duration,
+        mut wakeups: AccessWakeups,
+    ) -> anyhow::Result<String> {
         // The last host-key failure, and any transport failure since it. A
         // probe that never reached the daemon says nothing about its key, so
         // it never hides the key failure from the timeout's reason.
@@ -347,9 +445,10 @@ impl SandboxClient {
         let ready = tokio::time::timeout(timeout, async {
             loop {
                 let path = access_probe_path(started.elapsed());
+                let bound_pod = wakeups.bound_pod();
                 let attempt = tokio::time::timeout(
                     ACCESS_HANDSHAKE_TIMEOUT,
-                    self.pinned_key_exchange(env_id, port, connect_timeout, host_keys, path, proof),
+                    self.pinned_key_exchange(probe, path, bound_pod.as_ref()),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -357,15 +456,18 @@ impl SandboxClient {
                         "SSH key exchange timed out"
                     )))
                 });
-                match attempt {
+                let failure = match attempt {
                     Ok(pod_uid) => return pod_uid,
-                    Err(ProbeFailure::Key(error)) => {
+                    Err(failure) => failure,
+                };
+                wakeups.pause(&failure).await;
+                match failure {
+                    ProbeFailure::Key(error) => {
                         key = Some(error);
                         transport = None;
                     }
-                    Err(ProbeFailure::Transport(error)) => transport = Some(error),
+                    ProbeFailure::Transport(error) => transport = Some(error),
                 }
-                tokio::time::sleep(ACCESS_READY_POLL).await;
             }
         })
         .await;
@@ -382,19 +484,30 @@ impl SandboxClient {
 
     async fn pinned_key_exchange(
         &self,
-        env_id: &str,
-        port: u16,
-        connect_timeout: Duration,
-        host_keys: &dyn HostKeyStore,
+        probe: AccessProbe<'_>,
         path: AccessProbePath,
-        proof: AccessProof,
+        bound_pod: Option<&crate::runtime::BoundPodHint>,
     ) -> Result<String, ProbeFailure> {
-        let pinned = PinnedHostKey::current(env_id, host_keys)
+        let pinned = PinnedHostKey::current(probe.env_id, probe.host_keys)
             .await
             .map_err(ProbeFailure::Key)?;
+        // The bind that just recorded this Pod named its address. Only take
+        // the direct-IP hint when its UID matches the Pod that recorded the
+        // pinned host key; otherwise fall through to the live Pod read.
+        if let (Some(bound), AccessProbePath::DirectOnly) = (bound_pod, path)
+            && !bound.pod_uid.is_empty()
+            && pinned.pod_uid.as_deref() == Some(bound.pod_uid.as_str())
+        {
+            let stream = direct_stream_to(&bound.pod_ip, probe.port, probe.connect_timeout)
+                .await
+                .map_err(ProbeFailure::Transport)?;
+            return finish_key_exchange(Box::new(stream), pinned, probe.proof)
+                .await
+                .map(|()| bound.pod_uid.clone());
+        }
         // One Pod for the whole attempt, so the UID returned is the Pod proved.
         let pod = self
-            .current_workspace_pod_object(env_id)
+            .current_workspace_pod_object(probe.env_id)
             .await
             .map_err(|e| ProbeFailure::Transport(anyhow::anyhow!("workspace SSH: {e}")))?;
         let pod_name = pod.metadata.name.clone().ok_or_else(|| {
@@ -403,37 +516,24 @@ impl SandboxClient {
         let pod_uid = pod.metadata.uid.clone().unwrap_or_default();
         let (stream, _pf) = match path {
             AccessProbePath::DirectOnly => {
-                let stream = direct_stream_within(&pod, &pod_name, port, connect_timeout)
-                    .await
-                    .map_err(ProbeFailure::Transport)?;
+                let stream =
+                    direct_stream_within(&pod, &pod_name, probe.port, probe.connect_timeout)
+                        .await
+                        .map_err(ProbeFailure::Transport)?;
                 (Box::new(stream) as Box<dyn AsyncReadWrite>, None)
             }
             AccessProbePath::DirectThenForward => {
-                match direct_stream(&pod, &pod_name, port).await {
+                match direct_stream(&pod, &pod_name, probe.port).await {
                     Ok(stream) => (Box::new(stream) as Box<dyn AsyncReadWrite>, None),
                     Err(direct_error) => self
-                        .forwarded_stream(&pod_name, port, direct_error)
+                        .forwarded_stream(&pod_name, probe.port, direct_error)
                         .await
                         .map_err(ProbeFailure::Transport)?
                         .into_parts(),
                 }
             }
         };
-        let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
-            .await
-            .map_err(|e| {
-                ProbeFailure::Key(anyhow::anyhow!(
-                    "SSH key exchange with the recorded host key: {e}"
-                ))
-            })?;
-        if proof == AccessProof::LoginAndSftp {
-            login_and_sftp(&mut handle, "workspace access")
-                .await
-                .map_err(ProbeFailure::Transport)?;
-        }
-        let _ = handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        finish_key_exchange(stream, pinned, probe.proof).await?;
         Ok(pod_uid)
     }
 
@@ -464,6 +564,32 @@ impl SandboxClient {
             .await;
         Ok(())
     }
+}
+
+/// The pinned key exchange on `stream`, then the login and SFTP exchange
+/// when `proof` asks for them.
+async fn finish_key_exchange(
+    stream: Box<dyn AsyncReadWrite>,
+    pinned: PinnedHostKey,
+    proof: AccessProof,
+) -> Result<(), ProbeFailure> {
+    let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
+        .await
+        .map_err(|e| {
+            ProbeFailure::Key(anyhow::anyhow!(
+                "SSH key exchange with the recorded host key: {e}"
+            ))
+        })?;
+    if proof == AccessProof::LoginAndSftp {
+        login_and_sftp(&mut handle, "workspace access")
+            .await
+            .map_err(ProbeFailure::Transport)?;
+    }
+    // Best effort: the proof is complete whether or not the goodbye lands.
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    Ok(())
 }
 
 /// On a connection whose key exchange presented the recorded key: the
@@ -908,7 +1034,10 @@ mod tests {
         };
 
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
-        let mut pinned = PinnedHostKey(key.public_key().clone());
+        let mut pinned = PinnedHostKey {
+            pod_uid: None,
+            key: key.public_key().clone(),
+        };
         let public_key = key.public_key().clone().into();
         assert!(
             russh::client::Handler::check_server_key(&mut pinned, &public_key)

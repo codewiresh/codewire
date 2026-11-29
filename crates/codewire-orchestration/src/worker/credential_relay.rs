@@ -142,12 +142,26 @@ const LIVE_TARGET: &str = live_targets!(" AND b.environment_id = $3");
 /// stored decision then still gets its epochs, since its daemon binds only
 /// once per start. With interception on, only the bind decides: the relay
 /// can't see the Pod's egress mode.
+#[cfg(test)]
 async fn settle_not_intercepted(pool: &PgPool, namespace: &str) -> anyhow::Result<()> {
+    settle_not_intercepted_older_than(pool, namespace, Duration::ZERO).await
+}
+
+/// As `settle_not_intercepted`, but only settles bindings older than
+/// `min_age` so a brand-new binding's first `BindWorkspace` RPC never races
+/// `interception: NULL -> false` during its own `confirm()` check (#6790).
+async fn settle_not_intercepted_older_than(
+    pool: &PgPool,
+    namespace: &str,
+    min_age: Duration,
+) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE sandbox_workspace_bindings SET interception = false \
-          WHERE namespace = $1 AND released_at IS NULL AND interception IS NULL",
+          WHERE namespace = $1 AND released_at IS NULL AND interception IS NULL \
+            AND bound_at <= now() - make_interval(secs => $2)",
     )
     .bind(namespace)
+    .bind(min_age.as_secs_f64())
     .execute(pool)
     .await?;
     Ok(())
@@ -492,8 +506,14 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
                 continue;
             }
         }
-        if config.front_doors.is_none()
-            && let Err(error) = settle_not_intercepted(&ctx.pool, &config.namespace).await
+        if notification.is_none()
+            && config.front_doors.is_none()
+            && let Err(error) = settle_not_intercepted_older_than(
+                &ctx.pool,
+                &config.namespace,
+                Duration::from_secs(10),
+            )
+            .await
         {
             tracing::warn!(%error, "credential relay: settle undecided bindings failed");
         }

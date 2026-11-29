@@ -2725,6 +2725,18 @@ impl SandboxClient {
         namespace: &str,
         opts: &ClaimOpts,
     ) -> anyhow::Result<(String, String)> {
+        let (name, uid, _, _) = self.create_sandbox_claim_details(namespace, opts).await?;
+        Ok((name, uid))
+    }
+
+    /// Creates or reuses the environment's `SandboxClaim`, also returning its
+    /// initial `resourceVersion` (for immediate adoption watching) and whether
+    /// this call freshly created it (HTTP 201, so labels already match).
+    pub async fn create_sandbox_claim_details(
+        &self,
+        namespace: &str,
+        opts: &ClaimOpts,
+    ) -> anyhow::Result<(String, String, Option<String>, bool)> {
         let name = claim_name(&opts.environment_id);
         let rendered = render_sandbox_claim(namespace, opts);
         let obj: DynamicObject = serde_json::from_value(rendered)?;
@@ -2732,14 +2744,20 @@ impl SandboxClient {
         match self.claims.create(&PostParams::default(), &obj).await {
             Ok(created) => {
                 let uid = created.metadata.uid.unwrap_or_default();
+                let rv = created.metadata.resource_version;
                 tracing::info!(name, namespace, env = %opts.environment_id, "created SandboxClaim");
-                Ok((name, uid))
+                Ok((name, uid, rv, true))
             }
             Err(kube::Error::Api(e)) if e.code == 409 => {
                 tracing::info!(name, namespace, env = %opts.environment_id, "SandboxClaim already exists, reusing");
                 match self.claims.get(&name).await {
-                    Ok(existing) => Ok((name, existing.metadata.uid.unwrap_or_default())),
-                    Err(_) => Ok((name, String::new())),
+                    Ok(existing) => Ok((
+                        name,
+                        existing.metadata.uid.unwrap_or_default(),
+                        existing.metadata.resource_version,
+                        false,
+                    )),
+                    Err(_) => Ok((name, String::new(), None, false)),
                 }
             }
             Err(e) => Err(anyhow::anyhow!("create SandboxClaim {name}: {e}")),
@@ -4395,14 +4413,13 @@ impl SandboxClient {
     /// Mirrors `ClientBackend.ProbeEnvironment`.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
     pub async fn probe_environment(&self, env_id: &str) -> anyhow::Result<ProbeResult> {
-        let (exists, ready, reason) = self
-            .get_sandbox_claim_ready_status(env_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("probe get claim status: {e}"))?;
-        if !exists {
-            return Ok(ProbeResult::default());
-        }
-
+        let claim = claim_name(env_id);
+        let claim_obj = match self.claims.get(&claim).await {
+            Ok(obj) => obj,
+            Err(kube::Error::Api(e)) if e.code == 404 => return Ok(ProbeResult::default()),
+            Err(e) => return Err(anyhow::anyhow!("probe get claim status: {e}")),
+        };
+        let (ready, reason) = claim_ready_status(&claim_obj);
         let mut result = ProbeResult {
             claim_exists: true,
             claim_ready: ready,
@@ -4410,15 +4427,14 @@ impl SandboxClient {
             ..Default::default()
         };
 
-        let claim = claim_name(env_id);
-        let mut claim_created_at = None;
-        let sandbox_name = match self.claims.get(&claim).await {
-            Ok(c) => {
-                claim_created_at = c.metadata.creation_timestamp.as_ref().map(|time| time.0);
-                claim_bound_sandbox_name(&c).unwrap_or_default().to_string()
-            }
-            Err(_) => String::new(),
-        };
+        let claim_created_at = claim_obj
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0);
+        let sandbox_name = claim_bound_sandbox_name(&claim_obj)
+            .unwrap_or_default()
+            .to_string();
         // No Claim-name fallback: a Claim that names no Sandbox has no Pod.
         let mut pod_lookup = sandbox_name.clone();
         if !sandbox_name.is_empty()

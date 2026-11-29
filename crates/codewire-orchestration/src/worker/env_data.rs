@@ -69,7 +69,24 @@ pub async fn load_environment(pool: &PgPool, env_id: &str) -> anyhow::Result<Env
         .fetch_one(pool)
         .await
         .map_err(|e| anyhow::anyhow!("load environment {env_id}: {e}"))?;
-    decode_environment(row)
+    decode_environment(row, None)
+}
+
+/// Loads an environment row evaluating its projection selection at
+/// `generation_override` when the freshly inserted row still has generation 0.
+/// Used only by the inline warm-create candidate check before
+/// `ActivityAuthority::claim` allocates generation 1.
+pub(crate) async fn load_environment_for_candidate_generation(
+    pool: &PgPool,
+    env_id: &str,
+    generation_override: i64,
+) -> anyhow::Result<EnvironmentRow> {
+    let row = sqlx::query(projection::ENVIRONMENT_QUERY)
+        .bind(env_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("load environment {env_id}: {e}"))?;
+    decode_environment(row, Some(generation_override))
 }
 
 /// The caller retains the existing environment authority row lock.
@@ -81,13 +98,20 @@ pub(crate) async fn load_environment_in(
         .bind(env_id)
         .fetch_one(connection)
         .await?;
-    decode_environment(row)
+    decode_environment(row, None)
 }
 
-fn decode_environment(row: sqlx::postgres::PgRow) -> anyhow::Result<EnvironmentRow> {
+fn decode_environment(
+    row: sqlx::postgres::PgRow,
+    generation_override: Option<i64>,
+) -> anyhow::Result<EnvironmentRow> {
     let project_spec = decode_project_spec(row.try_get("project_spec")?)?;
     let org_id: String = row.try_get("org_id")?;
-    let operation_generation: i64 = row.try_get("environment_operation_generation")?;
+    let raw_generation: i64 = row.try_get("environment_operation_generation")?;
+    let operation_generation = match generation_override {
+        Some(override_gen) if raw_generation == 0 => override_gen,
+        _ => raw_generation,
+    };
     let captured = projection::ProjectionCapture {
         creator: row.try_get("created_by")?,
         profile_id: row.try_get("profile_id")?,

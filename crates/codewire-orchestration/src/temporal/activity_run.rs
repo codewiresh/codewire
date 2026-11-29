@@ -208,7 +208,19 @@ pub(super) async fn claim_for_run(
         environment_id,
         &claim.workflow_run_id,
         claim.scheduled_at_unix_nanos,
-        |holder| async move { trigger.run_status(environment_id, &holder).await },
+        |holder| async move {
+            if crate::worker::activity_authority::is_inline_create_done(&holder) {
+                return Ok(Some(WorkflowExecutionStatus::Completed));
+            }
+            // Never query Temporal with a synthetic inline-create run ID (it is
+            // not a Temporal UUID and would error with InvalidArgument); report
+            // no closed run so `claim_taking_over` bumps generation and fences
+            // any orphaned inline create (e.g. after a pod crash).
+            if crate::worker::activity_authority::is_inline_create_active(&holder) {
+                return Ok(None);
+            }
+            trigger.run_status(environment_id, &holder).await
+        },
     )
     .await
 }

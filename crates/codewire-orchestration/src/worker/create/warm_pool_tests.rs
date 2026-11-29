@@ -1299,6 +1299,47 @@ fn a_standard_pool_member_is_admitted_only_with_its_exact_disk() {
     );
 }
 
+/// On diagnostic `runc` / `none` profiles, `codewire-daemon-init` runs as
+/// non-privileged root with the support image so it can copy the daemon binary
+/// into the shared volume. It is still refused when privileged, with another
+/// image, or on VM-isolated profiles (`commodity` / `standard`).
+#[test]
+fn runc_warm_pool_member_permits_only_non_privileged_daemon_init_root() {
+    use crate::worker::workspace_binding::checks::pool_member_isolated;
+
+    let mut cfg = dev_cfg();
+    cfg.runtime_profile = "runc".into();
+    cfg.allow_diagnostic_runtime = true;
+    let wanted = warm_pool_template_opts(&cfg, shapes()[0]).unwrap();
+    let rendered = render_warm_pool(&cfg.sandbox_namespace, &wanted, 1, true).unwrap();
+    let spec = rendered.template["spec"]["podTemplate"]["spec"].clone();
+    assert_eq!(pool_member_isolated(&spec, &wanted), Ok(()));
+
+    let mut privileged = spec.clone();
+    privileged["initContainers"][0]["securityContext"]["privileged"] = serde_json::json!(true);
+    assert_eq!(
+        pool_member_isolated(&privileged, &wanted),
+        Err("/initContainers/0/securityContext".to_owned())
+    );
+
+    let mut wrong_image = spec.clone();
+    wrong_image["initContainers"][0]["image"] =
+        serde_json::json!("registry.example.invalid/other:1");
+    assert_eq!(
+        pool_member_isolated(&wrong_image, &wanted),
+        Err("/initContainers/0/securityContext".to_owned())
+    );
+
+    let mut commodity_spec = spec.clone();
+    let commodity = warm_pool_template_opts(&dev_cfg(), shapes()[0]).unwrap();
+    commodity_spec["runtimeClassName"] =
+        serde_json::json!(commodity.runtime_profile_spec().runtime_class_name);
+    assert_eq!(
+        pool_member_isolated(&commodity_spec, &commodity),
+        Err("/initContainers/0/securityContext".to_owned())
+    );
+}
+
 /// The `standard` pool template (#5602): what the warm-pool template
 /// admission policy's standard arm admits. The scratch Kind proof of that
 /// policy applies this file.

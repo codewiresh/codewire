@@ -167,5 +167,6 @@ pub(crate) fn observation(
         converged: runtime.converged,
         bind_ready: runtime.bind_ready,
         pool: runtime.warm_pool_ref,
+        pre_attested_pvc: None,
     })
 }

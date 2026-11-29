@@ -136,6 +136,8 @@ pub(crate) struct BoundAccess {
     pub platform: Option<codewire_workspace_access::platform::DaemonPlatform>,
     /// The token cache the identity socket shares with the token files.
     pub identity_tokens: crate::hosted_identity::SandboxTokens,
+    /// The host key line the bind already recorded for this Pod (#6790).
+    pub recorded_host_key: Option<String>,
 }
 
 /// Serve workspace access for the accepted binding until `shutdown`.
@@ -266,7 +268,13 @@ pub(crate) async fn serve(
         None => tracing::info!("binding carries no tailnet access; serving SSH only"),
     };
 
-    if record_host_key_then_start(plane.as_ref(), &public_key, start_grant_tasks).await {
+    let recorded = if bound.recorded_host_key.as_deref() == Some(public_key.as_str()) {
+        start_grant_tasks();
+        true
+    } else {
+        record_host_key_then_start(plane.as_ref(), &public_key, start_grant_tasks).await
+    };
+    if recorded {
         paths
             .mark_access_ready()
             .context("mark workspace access ready")?;

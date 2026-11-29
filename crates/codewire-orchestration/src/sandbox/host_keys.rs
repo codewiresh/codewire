@@ -13,6 +13,18 @@ pub trait HostKeyStore: Send + Sync {
         &self,
         environment_id: &str,
     ) -> Result<Option<(i64, String)>, sqlx::Error>;
+
+    /// Like [`Self::current_host_key`], also returning the bound Pod UID that
+    /// recorded the key when the store tracks it.
+    async fn current_host_key_with_pod(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<(i64, Option<String>, String)>, sqlx::Error> {
+        Ok(self
+            .current_host_key(environment_id)
+            .await?
+            .map(|(generation, key)| (generation, None, key)))
+    }
 }
 
 /// The host keys workspace daemons record over `WorkspaceBindingService`.
@@ -25,5 +37,16 @@ impl HostKeyStore for RecordedHostKeys<'_> {
         environment_id: &str,
     ) -> Result<Option<(i64, String)>, sqlx::Error> {
         crate::workspace_binding::current_host_key(self.0, environment_id).await
+    }
+
+    async fn current_host_key_with_pod(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<(i64, Option<String>, String)>, sqlx::Error> {
+        Ok(
+            crate::workspace_binding::current_host_key_with_pod(self.0, environment_id)
+                .await?
+                .map(|(generation, pod_uid, key)| (generation, Some(pod_uid), key)),
+        )
     }
 }

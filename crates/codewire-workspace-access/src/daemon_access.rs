@@ -80,6 +80,35 @@ impl HostKeyStore {
         Ok(key)
     }
 
+    /// Whether any generation's key is stored: a daemon restarted in its
+    /// Pod has one, and keeps it.
+    pub fn has_any_key(&self) -> bool {
+        fs::read_dir(&self.directory).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(HOST_KEY_PREFIX)
+            })
+        })
+    }
+
+    /// Stores `key` as this generation's key unless one is stored already,
+    /// so [`Self::for_generation`] returns it (#6790: the key a bind already
+    /// recorded).
+    pub fn adopt(&self, generation: u64, key: &PendingHostKey) -> io::Result<()> {
+        ensure_private_directory(&self.directory)?;
+        let path = self.path(generation);
+        if path.exists() {
+            return Ok(());
+        }
+        let encoded = key
+            .0
+            .to_openssh(LineEnding::LF)
+            .map_err(|_| io::Error::other("encode host key"))?;
+        write_owner_only(&path, encoded.as_bytes())
+    }
+
     fn path(&self, generation: u64) -> PathBuf {
         self.directory
             .join(format!("{HOST_KEY_PREFIX}{generation}"))
@@ -96,6 +125,26 @@ impl HostKeyStore {
             }
         }
         Ok(())
+    }
+}
+
+/// A host key made before the bind, held in memory until the bind that
+/// recorded its public half is accepted (#6790). Its `Debug` shows nothing.
+pub struct PendingHostKey(PrivateKey);
+
+impl PendingHostKey {
+    pub fn generate() -> Self {
+        Self(generate_ed25519_key())
+    }
+
+    pub fn public_key_line(&self) -> String {
+        public_key_line(&self.0)
+    }
+}
+
+impl std::fmt::Debug for PendingHostKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PendingHostKey")
     }
 }
 

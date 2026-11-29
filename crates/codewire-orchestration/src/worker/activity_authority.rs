@@ -16,6 +16,27 @@ use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus
 
 const AUTHORITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const EXTERNAL_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Claim-row prefix while an inline warm create owns a generation.
+pub(crate) const INLINE_CREATE_ACTIVE_PREFIX: &str = "inline-create-active:";
+/// Claim-row prefix once an inline warm create has finished and handed off
+/// cleanly so Temporal can take over the same generation without bumping it.
+pub(crate) const INLINE_CREATE_DONE_PREFIX: &str = "inline-create-done:";
+
+pub(crate) fn inline_create_active_run_id(environment_id: &str) -> String {
+    format!("{INLINE_CREATE_ACTIVE_PREFIX}{environment_id}")
+}
+
+pub(crate) fn inline_create_done_run_id(environment_id: &str) -> String {
+    format!("{INLINE_CREATE_DONE_PREFIX}{environment_id}")
+}
+
+pub(crate) fn is_inline_create_active(workflow_run_id: &str) -> bool {
+    workflow_run_id.starts_with(INLINE_CREATE_ACTIVE_PREFIX)
+}
+
+pub(crate) fn is_inline_create_done(workflow_run_id: &str) -> bool {
+    workflow_run_id.starts_with(INLINE_CREATE_DONE_PREFIX)
+}
 
 #[derive(Debug)]
 pub struct AuthorityLost;
@@ -204,6 +225,33 @@ impl ActivityAuthority {
     /// The run the generation's claim row named at capture.
     pub fn claim_run(&self) -> Option<&str> {
         self.claim_run.as_deref()
+    }
+
+    /// Marks an inline warm-create generation claim finished so Temporal can
+    /// take over the same generation on any later lifecycle action without
+    /// bumping generation or replacing the Pod.
+    pub async fn mark_inline_create_done(&self) -> anyhow::Result<()> {
+        let Some(active) = self.claim_run.as_deref() else {
+            return Ok(());
+        };
+        if !active.starts_with(INLINE_CREATE_ACTIVE_PREFIX) {
+            return Ok(());
+        }
+        let done = inline_create_done_run_id(&self.environment_id);
+        sqlx::query(
+            "UPDATE environment_operation_generation_claims
+                SET workflow_run_id = $4
+              WHERE environment_id = $1
+                AND generation = $2
+                AND workflow_run_id = $3",
+        )
+        .bind(&self.environment_id)
+        .bind(self.operation_generation)
+        .bind(active)
+        .bind(&done)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Whether `current` still carries this authority's intent, generation
@@ -458,6 +506,66 @@ impl ActivityAuthority {
         .await?;
         tx.commit().await?;
         Ok(generation)
+    }
+
+    /// Claims generation 1 and captures authority in a single transaction for
+    /// a freshly inserted environment on the inline warm-create fast path
+    /// (#6790). Refuses any environment that is no longer at generation 0 or
+    /// `desired_state = 'started'`.
+    pub(crate) async fn claim_inline(
+        pool: &PgPool,
+        environment_id: &str,
+        workflow_run_id: &str,
+        scheduled_at_unix_nanos: i64,
+    ) -> anyhow::Result<Self> {
+        if workflow_run_id.trim().is_empty() || scheduled_at_unix_nanos < 0 {
+            return Err(AuthorityLost.into());
+        }
+        let mut tx = pool.begin().await?;
+        let current: Option<(i64, String)> = sqlx::query_as(
+            "SELECT environment_operation_generation, desired_state
+               FROM environments
+              WHERE id = $1
+                FOR UPDATE",
+        )
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((0, desired_state)) = current else {
+            return Err(AuthorityLost.into());
+        };
+        if desired_state != "started" {
+            return Err(AuthorityLost.into());
+        }
+        let generation = 1_i64;
+        sqlx::query(
+            "UPDATE environments
+                SET environment_operation_generation = $1
+              WHERE id = $2",
+        )
+        .bind(generation)
+        .bind(environment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_operation_generation_claims
+                    (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(environment_id)
+        .bind(workflow_run_id)
+        .bind(generation)
+        .bind(scheduled_at_unix_nanos)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Self {
+            pool: pool.clone(),
+            environment_id: environment_id.to_owned(),
+            desired_state,
+            operation_generation: generation,
+            claim_run: Some(workflow_run_id.to_owned()),
+        })
     }
 
     /// Revalidate intent without taking a long-lived lock. Use this before
