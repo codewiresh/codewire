@@ -110,7 +110,7 @@ const TRY_FRAME_HTML: &str = r##"<!doctype html>
     </header>
     <section class="term-screen" id="term-screen" tabindex="0" role="region" aria-label="Terminal output">
       <pre class="term-log" id="term-log"></pre>
-      <form class="term-prompt-row" id="term-form" autocomplete="off" hidden>
+      <div class="term-prompt-row" id="term-form" hidden>
         <label class="term-prompt" for="term-input">codewire@wasm:/workspace$</label>
         <input
           id="term-input"
@@ -121,7 +121,7 @@ const TRY_FRAME_HTML: &str = r##"<!doctype html>
           autocomplete="off"
           aria-label="Terminal command input"
         >
-      </form>
+      </div>
     </section>
   </main>
 </body>
@@ -308,6 +308,9 @@ body {
   align-items: center;
   gap: 0.5rem;
   margin-top: 0.35rem;
+}
+.term-prompt-row[hidden] {
+  display: none;
 }
 .term-prompt {
   color: var(--ok);
@@ -520,11 +523,44 @@ async function boot() {
   }
 }
 
-formEl.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const value = inputEl.value;
-  inputEl.value = "";
-  await executeCommand(value);
+const commandHistory = [];
+let historyIndex = 0;
+
+inputEl.addEventListener("keydown", async (e) => {
+  if (e.isComposing) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    const value = inputEl.value;
+    inputEl.value = "";
+    if (value.trim()) {
+      commandHistory.push(value);
+      historyIndex = commandHistory.length;
+    }
+    await executeCommand(value);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (historyIndex > 0) {
+      historyIndex -= 1;
+      inputEl.value = commandHistory[historyIndex] || "";
+    }
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (historyIndex < commandHistory.length - 1) {
+      historyIndex += 1;
+      inputEl.value = commandHistory[historyIndex] || "";
+    } else {
+      historyIndex = commandHistory.length;
+      inputEl.value = "";
+    }
+  } else if (e.ctrlKey && (e.key === "l" || e.key === "L")) {
+    e.preventDefault();
+    logEl.textContent = "";
+  } else if (e.ctrlKey && (e.key === "c" || e.key === "C")) {
+    e.preventDefault();
+    writeLine(`codewire@wasm:/workspace$ ${inputEl.value}^C`);
+    inputEl.value = "";
+    historyIndex = commandHistory.length;
+  }
 });
 
 screenEl.addEventListener("click", () => {
