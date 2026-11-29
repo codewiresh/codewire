@@ -39,7 +39,29 @@ pub struct SecretProject {
     pub name: String,
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub secret_count: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub environment_count: i64,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SelectedByEnvironment {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecretProjectEnvironment {
+    pub id: String,
+    pub secret_project_id: String,
+    pub org_id: String,
+    pub name: String,
+    pub secret_count: i64,
+    pub selected_by: Vec<SelectedByEnvironment>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -389,11 +411,217 @@ impl SecretClient {
         Ok(())
     }
 
+    pub async fn list_secret_project_environments(
+        &self,
+        org_id: &str,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<SecretProjectEnvironment>> {
+        let mut environments = Vec::new();
+        let mut page_token = String::new();
+        for _ in 0..SECRET_LIST_MAX_PAGES {
+            let response = self
+                .inner
+                .list_secret_project_environments(rpc::ListSecretProjectEnvironmentsRequest {
+                    org_id: org_id.to_string(),
+                    secret_project_id: project_id.to_string(),
+                    page_size: SECRET_LIST_PAGE_SIZE,
+                    page_token,
+                    ..Default::default()
+                })
+                .await
+                .map_err(display_client_error)?;
+            environments.extend(
+                response
+                    .environments
+                    .into_iter()
+                    .map(legacy_secret_project_environment),
+            );
+            if response.next_page_token.is_empty() {
+                return Ok(environments);
+            }
+            page_token = response.next_page_token;
+        }
+        anyhow::bail!("secret project environment listing exceeded maximum page count")
+    }
+
+    pub async fn create_secret_project_environment(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        name: &str,
+    ) -> anyhow::Result<SecretProjectEnvironment> {
+        let response = self
+            .inner
+            .create_secret_project_environment(rpc::CreateSecretProjectEnvironmentRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        response
+            .environment
+            .into_option()
+            .map(legacy_secret_project_environment)
+            .ok_or_else(|| {
+                anyhow::anyhow!("CreateSecretProjectEnvironment returned no environment")
+            })
+    }
+
+    pub async fn rename_secret_project_environment(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+        new_name: &str,
+    ) -> anyhow::Result<SecretProjectEnvironment> {
+        let response = self
+            .inner
+            .rename_secret_project_environment(rpc::RenameSecretProjectEnvironmentRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                environment_id: environment_id.to_string(),
+                new_name: new_name.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        response
+            .environment
+            .into_option()
+            .map(legacy_secret_project_environment)
+            .ok_or_else(|| {
+                anyhow::anyhow!("RenameSecretProjectEnvironment returned no environment")
+            })
+    }
+
+    pub async fn delete_secret_project_environment(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .delete_secret_project_environment(rpc::DeleteSecretProjectEnvironmentRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                environment_id: environment_id.to_string(),
+                force,
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
+
+    pub async fn list_project_environment_secrets(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+    ) -> anyhow::Result<Vec<SecretMetadata>> {
+        let mut secrets = Vec::new();
+        let mut page_token = String::new();
+        for _ in 0..SECRET_LIST_MAX_PAGES {
+            let response = self
+                .inner
+                .list_project_environment_secrets(rpc::ListProjectEnvironmentSecretsRequest {
+                    org_id: org_id.to_string(),
+                    secret_project_id: project_id.to_string(),
+                    environment_id: environment_id.to_string(),
+                    page_size: SECRET_LIST_PAGE_SIZE,
+                    page_token,
+                    ..Default::default()
+                })
+                .await
+                .map_err(display_client_error)?;
+            secrets.extend(response.secrets.into_iter().map(legacy_secret_metadata));
+            if response.next_page_token.is_empty() {
+                return Ok(secrets);
+            }
+            page_token = response.next_page_token;
+        }
+        anyhow::bail!(
+            "ListProjectEnvironmentSecrets exceeded {SECRET_LIST_MAX_PAGES} pages without finishing"
+        )
+    }
+
+    pub async fn write_project_environment_secret(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+        key: &str,
+        value: &str,
+        binding: &BindingWrite,
+    ) -> anyhow::Result<()> {
+        let (binding, plain) = binding::write_fields(binding);
+        self.inner
+            .set_project_environment_secret(rpc::SetProjectEnvironmentSecretRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                environment_id: environment_id.to_string(),
+                key: key.to_string(),
+                value: value.to_string(),
+                binding: binding.into(),
+                plain,
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
+
+    pub async fn delete_project_environment_secret(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+        key: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .delete_project_environment_secret(rpc::DeleteProjectEnvironmentSecretRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                environment_id: environment_id.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
+
+    pub async fn rename_project_environment_secret(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        environment_id: &str,
+        old_key: &str,
+        new_key: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .rename_project_environment_secret(rpc::RenameProjectEnvironmentSecretRequest {
+                org_id: org_id.to_string(),
+                secret_project_id: project_id.to_string(),
+                environment_id: environment_id.to_string(),
+                key: old_key.to_string(),
+                new_key: new_key.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
+
     pub async fn preview_workload_secret_resolution(
         &self,
         org_id: &str,
         organization: bool,
         secret_project_id: Option<&str>,
+        secret_project_environment_id: Option<&str>,
         user: bool,
         explicit_environment_keys: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<Vec<ResolvedWorkloadSecretMetadata>> {
@@ -403,6 +631,9 @@ impl SecretClient {
                 org_id: org_id.to_string(),
                 organization,
                 secret_project_id: secret_project_id.unwrap_or_default().to_string(),
+                secret_project_environment_id: secret_project_environment_id
+                    .unwrap_or_default()
+                    .to_string(),
                 user,
                 explicit_environment_keys: explicit_environment_keys.into_iter().collect(),
                 ..Default::default()
@@ -498,8 +729,39 @@ fn legacy_secret_project(value: rpc::SecretProject) -> SecretProject {
         org_id: value.org_id,
         name: value.name,
         secret_count: value.secret_count,
+        environment_count: value.environment_count,
         created_at: value
             .created_at
+            .into_option()
+            .map(timestamp_to_rfc3339)
+            .unwrap_or_default(),
+    }
+}
+
+fn legacy_secret_project_environment(
+    value: rpc::SecretProjectEnvironment,
+) -> SecretProjectEnvironment {
+    SecretProjectEnvironment {
+        id: value.id,
+        secret_project_id: value.secret_project_id,
+        org_id: value.org_id,
+        name: value.name,
+        secret_count: value.secret_count,
+        selected_by: value
+            .selected_by
+            .into_iter()
+            .map(|item| SelectedByEnvironment {
+                id: item.id,
+                name: item.name,
+            })
+            .collect(),
+        created_at: value
+            .created_at
+            .into_option()
+            .map(timestamp_to_rfc3339)
+            .unwrap_or_default(),
+        updated_at: value
+            .updated_at
             .into_option()
             .map(timestamp_to_rfc3339)
             .unwrap_or_default(),
@@ -830,6 +1092,7 @@ mod tests {
                     "org_123",
                     true,
                     Some("sp_123"),
+                    None,
                     true,
                     ["EXPLICIT".to_string()],
                 )

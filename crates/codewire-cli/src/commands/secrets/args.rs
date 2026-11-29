@@ -35,6 +35,8 @@ pub(crate) enum SecretsCommand {
 pub(crate) struct SecretsArgs {
     #[arg(long, value_name = "NAME", conflicts_with_all = ["user", "organization"], value_parser = parse_secret_project_reference, help = "Explicit named project for key operations; never inferred from cw use or YAML")]
     pub(crate) project: Option<String>,
+    #[arg(long, value_name = "ENV", help = "Named environment within --project")]
+    pub(crate) env: Option<String>,
     #[arg(long, conflicts_with_all = ["project", "organization"], help = "Operate on user-scoped keys")]
     pub(crate) user: bool,
     #[arg(long, conflicts_with_all = ["project", "user"], help = "Operate on organization-scoped keys (platform only)")]
@@ -63,6 +65,62 @@ pub(crate) enum SecretProjectCommand {
     List(ScopedSecretListArgs),
     #[command(about = "Delete an explicitly named project and all its keys")]
     Delete(SecretProjectDeleteArgs),
+    #[command(about = "Manage named environments within a secret project")]
+    Env {
+        #[command(subcommand)]
+        command: SecretProjectEnvCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SecretProjectEnvCommand {
+    #[command(about = "Create a named environment in a secret project")]
+    Create(SecretProjectEnvCreateArgs),
+    #[command(visible_alias = "ls", about = "List environments in a secret project")]
+    List(SecretProjectEnvListArgs),
+    #[command(about = "Rename an environment in a secret project")]
+    Rename(SecretProjectEnvRenameArgs),
+    #[command(about = "Delete an environment and its own keys from a secret project")]
+    Delete(SecretProjectEnvDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SecretProjectEnvCreateArgs {
+    #[arg(long, value_name = "NAME", value_parser = parse_secret_project_reference, help = "Secret project that owns the environment")]
+    pub(crate) project: String,
+    #[arg(value_name = "ENV", value_parser = environments::parse_secret_project_environment_name)]
+    pub(crate) env: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SecretProjectEnvListArgs {
+    #[arg(long, value_name = "NAME", value_parser = parse_secret_project_reference, help = "Secret project whose environments to list")]
+    pub(crate) project: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SecretProjectEnvRenameArgs {
+    #[arg(long, value_name = "NAME", value_parser = parse_secret_project_reference, help = "Secret project that owns the environment")]
+    pub(crate) project: String,
+    #[arg(value_name = "ENV")]
+    pub(crate) env: String,
+    #[arg(value_name = "NEW", value_parser = environments::parse_secret_project_environment_name)]
+    pub(crate) new_name: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SecretProjectEnvDeleteArgs {
+    #[arg(long, value_name = "NAME", value_parser = parse_secret_project_reference, help = "Secret project that owns the environment")]
+    pub(crate) project: String,
+    #[arg(value_name = "ENV")]
+    pub(crate) env: String,
+    #[arg(
+        long,
+        help = "Confirm deletion (required when a running Sandbox selects this environment)"
+    )]
+    pub(crate) yes: bool,
 }
 
 #[derive(Debug, Args)]

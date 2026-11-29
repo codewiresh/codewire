@@ -9,7 +9,7 @@ use super::*;
 use crate::commands::lifecycle_output::{
     Already, InterruptNotice, ResultBlock, already_line, bounded, credential_ref,
     environment_command, exact_reference_id, location_label, next_shell_command, print_context,
-    print_summary, secret_refs,
+    print_summary,
 };
 use crate::output::{
     Allocation, Capabilities, LifecycleSummary, MeshPlacement, NetworkRef, Outcome, SourceRef,
@@ -111,21 +111,35 @@ pub(super) async fn environment_secrets(
     let Some(spec) = stored_spec(environment) else {
         return SourceRef::None;
     };
-    let name = match exact_reference_id(&spec.secrets.project) {
-        Some((placement, id)) => bounded(secret_project_name(globals, environment, placement, id))
+    let (name, env_name) = match exact_reference_id(&spec.secrets.project) {
+        Some((placement, id)) => {
+            let env_id = exact_reference_id(&spec.secrets.environment).map(|(_, eid)| eid);
+            bounded(secret_project_and_env_names(
+                globals,
+                environment,
+                placement,
+                id,
+                env_id,
+            ))
             .await
-            .flatten(),
-        None => None,
+            .unwrap_or((None, None))
+        }
+        None => (None, None),
     };
-    secret_refs(&spec.secrets, name.as_deref())
+    crate::commands::lifecycle_output::secret_refs_with_env(
+        &spec.secrets,
+        name.as_deref(),
+        env_name.as_deref(),
+    )
 }
 
-async fn secret_project_name(
+async fn secret_project_and_env_names(
     globals: &Globals,
     environment: &v1::Environment,
     placement: StoragePlacement,
     id: &str,
-) -> anyhow::Result<Option<String>> {
+    env_id: Option<&str>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
     match placement {
         StoragePlacement::Local => {
             let mut client = connect_local_credential_authority().await?;
@@ -133,16 +147,30 @@ async fn secret_project_name(
                 .list_secret_projects()
                 .await
                 .context("list local secret project metadata")?;
-            Ok(projects
+            let Some(project) = projects
                 .into_iter()
                 .find(|project| project.id.to_string() == id)
-                .map(|project| project.name))
+            else {
+                return Ok((None, None));
+            };
+            let env_name = if let Some(eid) = env_id {
+                client
+                    .list_secret_project_environments(project.id)
+                    .await
+                    .ok()
+                    .and_then(|envs| {
+                        envs.into_iter()
+                            .find(|e| e.id.to_string() == eid)
+                            .map(|e| e.name)
+                    })
+            } else {
+                None
+            };
+            Ok((Some(project.name), env_name))
         }
         StoragePlacement::Platform => {
-            // Only the platform and organization the selection was made in
-            // can name it.
             let Some(authority) = environment.platform_source_authority.as_ref() else {
-                return Ok(None);
+                return Ok((None, None));
             };
             let env = OsEnv;
             let paths = ResolvePaths::from_env(&env)?;
@@ -155,16 +183,29 @@ async fn secret_project_name(
                 &env,
             )?;
             if config::normalize_server_url(&platform.server_url) != authority.server_url {
-                return Ok(None);
+                return Ok((None, None));
             }
-            let projects = SecretClient::new(&platform)?
+            let secret_client = SecretClient::new(&platform)?;
+            let projects = secret_client
                 .list_secret_projects(&authority.organization_id)
                 .await
                 .context("list platform secret project metadata")?;
-            Ok(projects
+            let Some(project) = projects
                 .into_iter()
                 .find(|project| project.id == id && project.org_id == authority.organization_id)
-                .map(|project| project.name))
+            else {
+                return Ok((None, None));
+            };
+            let env_name = if let Some(eid) = env_id {
+                secret_client
+                    .list_secret_project_environments(&authority.organization_id, &project.id)
+                    .await
+                    .ok()
+                    .and_then(|envs| envs.into_iter().find(|e| e.id == eid).map(|e| e.name))
+            } else {
+                None
+            };
+            Ok((Some(project.name), env_name))
         }
     }
 }

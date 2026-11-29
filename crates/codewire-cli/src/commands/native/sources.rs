@@ -34,6 +34,7 @@ pub(super) struct ResolvedSources {
     /// The selected secret project's name, for display only; the request
     /// carries the canonical reference.
     pub(super) project_name: Option<String>,
+    pub(super) project_environment_name: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,9 +83,10 @@ pub(super) fn apply_create_source_flags(
     spec: &mut ProjectSpec,
     args: &EnvCreateArgs,
 ) -> anyhow::Result<()> {
-    if let Some(project) = &args.secrets {
-        StorageReference::project(project)?;
-        spec.secrets.project = project.clone();
+    if let Some(selector) = &args.secrets {
+        let parsed = codewire_project::ProjectSecretSelector::parse(selector)?;
+        spec.secrets.project = parsed.project_reference();
+        spec.secrets.environment = parsed.environment.unwrap_or_default().to_owned();
     }
     if let Some(user) = args.user_secrets {
         spec.secrets.user = Some(storage_placement(user));
@@ -262,8 +264,8 @@ pub(super) fn validate_update_args(args: &EnvUpdateArgs) -> anyhow::Result<()> {
         !(args.clear_profile && args.profile.is_some()),
         "--clear-profile conflicts with --profile"
     );
-    if let Some(project) = &args.secrets {
-        StorageReference::project(project)?;
+    if let Some(selector) = &args.secrets {
+        codewire_project::ProjectSecretSelector::parse(selector)?;
     }
     if let Some(profile) = &args.profile {
         StorageReference::profile(profile)?;
@@ -276,8 +278,18 @@ pub(super) fn patch_sources(current: &ProjectSpec, args: &EnvUpdateArgs) -> Proj
     if args.clear_secrets {
         replacement.secrets = SecretBindings::default();
     } else {
-        if let Some(project) = &args.secrets {
-            replacement.secrets.project = project.clone();
+        if let Some(selector) = &args.secrets {
+            match codewire_project::ProjectSecretSelector::parse(selector) {
+                Ok(parsed) => {
+                    replacement.secrets.project = parsed.project_reference();
+                    replacement.secrets.environment =
+                        parsed.environment.unwrap_or_default().to_owned();
+                }
+                Err(_) => {
+                    replacement.secrets.project = selector.clone();
+                    replacement.secrets.environment.clear();
+                }
+            }
         }
         if let Some(user) = args.user_secrets {
             replacement.secrets.user = Some(storage_placement(user));
@@ -692,6 +704,42 @@ pub(super) async fn resolve_requested_sources(
         let candidate = select_candidate(candidates, reference, SourceKind::Project)?;
         used_platform |= candidate.placement == StoragePlacement::Platform;
         spec.secrets.project = canonical_reference(&candidate);
+        if !spec.secrets.environment.is_empty() {
+            match candidate.placement {
+                StoragePlacement::Local => {
+                    let local_client = local
+                        .as_deref_mut()
+                        .context("local credential authority is unavailable")?;
+                    let project_uuid = uuid::Uuid::parse_str(&candidate.id)
+                        .context("invalid local secret project ID")?;
+                    let env = crate::commands::secrets::resolve_local_project_environment(
+                        local_client,
+                        project_uuid,
+                        &candidate.name,
+                        &spec.secrets.environment,
+                    )
+                    .await?;
+                    spec.secrets.environment = format!("local:id:{}", env.id);
+                    selected.project_environment_name = Some(env.name);
+                }
+                StoragePlacement::Platform => {
+                    let meta = platform
+                        .as_ref()
+                        .context("platform source authority was not authenticated")?;
+                    let secret_client = SecretClient::new(&meta.config)?;
+                    let env = crate::commands::secrets::resolve_platform_project_environment(
+                        &secret_client,
+                        &meta.authority.organization_id,
+                        &candidate.id,
+                        &candidate.name,
+                        &spec.secrets.environment,
+                    )
+                    .await?;
+                    spec.secrets.environment = format!("platform:id:{}", env.id);
+                    selected.project_environment_name = Some(env.name);
+                }
+            }
+        }
         selected.project_name = Some(candidate.name);
     }
     if let Some(reference) = profile {
@@ -903,6 +951,7 @@ pub(super) fn validate_exact_sources(
     spec.validate()?;
     for reference in [
         (!spec.secrets.project.is_empty()).then_some(spec.secrets.project.as_str()),
+        (!spec.secrets.environment.is_empty()).then_some(spec.secrets.environment.as_str()),
         spec.credentials.as_ref().map(|p| p.profile.as_str()),
     ]
     .into_iter()
@@ -1273,8 +1322,14 @@ pub(super) fn format_source_view(view: Option<&SourceView>, credentials_note: &[
         "Secrets:     {}\n",
         if secrets.project.is_empty() {
             "none".to_owned()
-        } else {
+        } else if secrets.environment.is_empty() {
             terminal_text(&secrets.project)
+        } else {
+            format!(
+                "{} · {}",
+                terminal_text(&secrets.project),
+                terminal_text(&secrets.environment)
+            )
         }
     );
     if let Some(placement) = secrets.user {

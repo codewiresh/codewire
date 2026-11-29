@@ -715,9 +715,10 @@ pub(crate) async fn create_native_environment(
                 .as_ref()
                 .map(|profile| profile.reference.as_str()),
         ),
-        secrets: crate::commands::lifecycle_output::secret_refs(
+        secrets: crate::commands::lifecycle_output::secret_refs_with_env(
             &spec.secrets,
             selected.project_name.as_deref(),
+            selected.project_environment_name.as_deref(),
         ),
         network: lifecycle::network_ref(mesh.as_ref()),
         policy: policy.clone(),

@@ -57,6 +57,12 @@ pub(crate) fn validate_selection(value: &EnvironmentSourceSelection) -> Result<(
     if !secrets.project.is_empty() {
         exact_reference(&secrets.project)?;
     }
+    if !secrets.environment.is_empty() {
+        if secrets.project.is_empty() {
+            return Err(());
+        }
+        exact_reference(&secrets.environment)?;
+    }
     if secrets
         .user
         .is_some_and(|placement| placement.as_known() != Some(ProjectStoragePlacement::Platform))
@@ -84,13 +90,28 @@ pub(crate) fn update_request(
 ) -> Result<UpdateEnvironmentSourcesRequest, ()> {
     let values = source_fields(bytes)?;
     let generation = positive(values.get("expected_operation_generation").ok_or(())?)?;
-    let replacement = selection(&values, "")?;
+    let expected = selection(&values, "expected_")?;
+    let mut replacement = selection(&values, "")?;
+    // When Edit Sandbox sources does not submit an explicit project environment
+    // field and keeps the same bound secret project, preserve the Sandbox's
+    // existing bound project environment rather than silently clearing it.
+    if !values.contains_key("secret_project_environment")
+        && let (Some(expected_secrets), Some(replacement_secrets)) = (
+            expected.secrets.as_option(),
+            replacement.secrets.as_option_mut(),
+        )
+        && !expected_secrets.project.is_empty()
+        && !expected_secrets.environment.is_empty()
+        && replacement_secrets.project == expected_secrets.project
+    {
+        replacement_secrets.environment = expected_secrets.environment.clone();
+    }
     let access = personal_access(&replacement);
     Ok(UpdateEnvironmentSourcesRequest {
         org_id: organization.into(),
         environment_id: environment.into(),
         expected_operation_generation: generation,
-        expected: Some(selection(&values, "expected_")?).into(),
+        expected: Some(expected).into(),
         replacement: Some(replacement).into(),
         allow_restart: checkbox(&values, "allow_restart", "true")?,
         confirm_personal_secrets: access.secrets,
@@ -114,6 +135,7 @@ fn source_fields(bytes: &[u8]) -> Result<BTreeMap<String, String>, ()> {
         if matches!(
             key.as_ref(),
             "secret_project"
+                | "secret_project_environment"
                 | "include_org_secrets"
                 | "include_user_secrets"
                 | "credential_profile"
@@ -122,6 +144,7 @@ fn source_fields(bytes: &[u8]) -> Result<BTreeMap<String, String>, ()> {
                 | "allow_restart"
                 | "expected_operation_generation"
                 | "expected_secret_project"
+                | "expected_secret_project_environment"
                 | "expected_include_org_secrets"
                 | "expected_include_user_secrets"
                 | "expected_credential_profile"
@@ -150,6 +173,15 @@ fn selection(
         .filter(|value| !value.is_empty())
         .map(|value| exact_id(value))
         .transpose()?;
+    let env_key = format!("{prefix}secret_project_environment");
+    let secret_project_environment = fields
+        .get(&env_key)
+        .filter(|value| !value.is_empty())
+        .map(|value| exact_id(value))
+        .transpose()?;
+    if secret_project_environment.is_some() && secret_project.is_none() {
+        return Err(());
+    }
     let credentials_key = format!("{prefix}credential_profile");
     let selected = fields
         .get(&credentials_key)
@@ -161,7 +193,7 @@ fn selection(
         .transpose()?;
     Ok(source_selection(SourceChoice {
         secret_project,
-        secret_project_environment: None,
+        secret_project_environment,
         organization_secrets: checkbox(
             fields,
             &format!("{prefix}include_org_secrets"),
@@ -324,6 +356,71 @@ mod tests {
         .unwrap();
         assert!(request.confirm_personal_secrets);
         assert!(!request.confirm_personal_credentials && !request.allow_restart);
+    }
+
+    #[test]
+    fn update_preserves_bound_project_environment_when_project_unchanged_and_clears_when_changed() {
+        let env_id = "c2c4d70a-e0a4-4562-9756-7f24472c8353";
+        let other_project = "a45a80bb-5e4e-4d58-a5a5-7f01a8a3e109";
+
+        // Same project, no secret_project_environment form field -> preserve expected environment.
+        let keep_bytes = format!(
+            "expected_operation_generation=4&expected_secret_project={ID}&expected_secret_project_environment={env_id}&secret_project={ID}&include_org_secrets=platform"
+        );
+        let keep = update_request(keep_bytes.as_bytes(), "org", "sandbox").unwrap();
+        assert_eq!(
+            keep.expected
+                .as_option()
+                .unwrap()
+                .secrets
+                .as_option()
+                .unwrap()
+                .environment,
+            format!("platform:id:{env_id}")
+        );
+        assert_eq!(
+            keep.replacement
+                .as_option()
+                .unwrap()
+                .secrets
+                .as_option()
+                .unwrap()
+                .environment,
+            format!("platform:id:{env_id}")
+        );
+
+        // Changed project -> clear old project environment.
+        let switch_bytes = format!(
+            "expected_operation_generation=4&expected_secret_project={ID}&expected_secret_project_environment={env_id}&secret_project={other_project}"
+        );
+        let switched = update_request(switch_bytes.as_bytes(), "org", "sandbox").unwrap();
+        assert_eq!(
+            switched
+                .replacement
+                .as_option()
+                .unwrap()
+                .secrets
+                .as_option()
+                .unwrap()
+                .environment,
+            ""
+        );
+
+        // Cleared project -> clear old project environment.
+        let clear_bytes = format!(
+            "expected_operation_generation=4&expected_secret_project={ID}&expected_secret_project_environment={env_id}&secret_project="
+        );
+        let cleared = update_request(clear_bytes.as_bytes(), "org", "sandbox").unwrap();
+        let cleared_secrets = cleared
+            .replacement
+            .as_option()
+            .unwrap()
+            .secrets
+            .as_option()
+            .cloned()
+            .unwrap_or_default();
+        assert!(cleared_secrets.project.is_empty());
+        assert!(cleared_secrets.environment.is_empty());
     }
 
     #[test]

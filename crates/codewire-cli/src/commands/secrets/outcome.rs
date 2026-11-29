@@ -172,6 +172,18 @@ pub(crate) struct SetRow<'a> {
 
 /// The DELIVERY cell: `plain`, or the first host with `+N` for the rest and
 /// what else says more. With `every_host`, every host and the preset.
+pub(super) fn delivery_cell(
+    binding: Option<&SecretBindingView>,
+    every_host: bool,
+    sep: &str,
+) -> String {
+    delivery(binding, every_host, sep)
+}
+
+pub(super) fn updated_cell(secret: &SecretMetadata, now: DateTime<Utc>) -> String {
+    ago(&secret.updated_at, now)
+}
+
 fn delivery(binding: Option<&SecretBindingView>, every_host: bool, sep: &str) -> String {
     let Some(binding) = binding else {
         return "plain".to_owned();

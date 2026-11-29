@@ -324,10 +324,24 @@ async fn resolve_sources(
     saved: &codewire_project::ProjectSpec,
     file: &mut codewire_project::ProjectSpec,
 ) -> anyhow::Result<()> {
-    if !file.secrets.project.is_empty() && file.secrets.project != saved.secrets.project {
+    if !file.secrets.project.is_empty()
+        && (file.secrets.project != saved.secrets.project
+            || file.secrets.environment != saved.secrets.environment)
+    {
         let projects = SecretClient::new(platform)?;
         let project = load_secret_project_by_name(&projects, org_id, &file.secrets.project).await?;
         file.secrets.project = format!("platform:id:{}", project.id);
+        if !file.secrets.environment.is_empty() {
+            let env = crate::commands::secrets::resolve_platform_project_environment(
+                &projects,
+                org_id,
+                &project.id,
+                &project.name,
+                &file.secrets.environment,
+            )
+            .await?;
+            file.secrets.environment = format!("platform:id:{}", env.id);
+        }
     }
     if let Some(credentials) = file.credentials.as_mut()
         && Some(&*credentials) != saved.credentials.as_ref()

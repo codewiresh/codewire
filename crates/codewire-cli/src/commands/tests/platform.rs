@@ -505,6 +505,7 @@ fn test_secret_project(name: &str, secret_count: i64) -> SecretProject {
         org_id: "org_123".to_string(),
         name: name.to_string(),
         secret_count,
+        environment_count: 0,
         created_at: "2026-07-04T00:00:00Z".to_string(),
     }
 }

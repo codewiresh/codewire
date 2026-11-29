@@ -23,10 +23,14 @@ mod args;
 pub(crate) use args::*;
 mod binding;
 pub(crate) use binding::SecretBindingArgs;
+mod environments;
 mod missing;
 mod outcome;
 mod platform;
 mod set;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use environments::resolve_local_project_environment;
+pub(crate) use environments::resolve_platform_project_environment;
 pub(crate) use missing::{
     KeyChange, SecretScope, ambiguous_project, cloud_deleted, cloud_project_created, cloud_renamed,
     no_such_project,
@@ -45,6 +49,11 @@ pub(crate) enum SecretOperation {
         name: String,
         command: ScopedSecretCommand,
     },
+    ProjectEnvironment {
+        project: String,
+        env: String,
+        command: ScopedSecretCommand,
+    },
     Projects(SecretProjectCommand),
     Preview(SecretPreviewArgs),
 }
@@ -61,6 +70,7 @@ pub(crate) struct SecretResolutionView {
 pub(crate) struct SecretPreviewIntent {
     pub(crate) organization: bool,
     pub(crate) project: Option<String>,
+    pub(crate) project_environment: Option<String>,
     pub(crate) user: Option<StoragePlacement>,
     pub(crate) explicit_environment_keys: BTreeSet<String>,
 }
@@ -86,7 +96,7 @@ pub(crate) async fn handle_secrets_command_with(
                 return Err(binding::host_bound_unavailable());
             }
             anyhow::ensure!(
-                args.project.is_none() && !args.user && !args.organization,
+                args.project.is_none() && args.env.is_none() && !args.user && !args.organization,
                 "presets are the same for every scope; scope flags do not apply"
             );
             return print_presets(presets.output);
@@ -301,11 +311,21 @@ fn validate_secret_operation_placement(
     placement: StoragePlacement,
 ) -> anyhow::Result<()> {
     match operation {
-        SecretOperation::Project { name, .. } => {
+        SecretOperation::Project { name, .. }
+        | SecretOperation::ProjectEnvironment { project: name, .. } => {
             project_selector_for_placement(name, placement)?;
         }
         SecretOperation::Projects(SecretProjectCommand::Delete(args)) => {
             project_selector_for_placement(&args.name, placement)?;
+        }
+        SecretOperation::Projects(SecretProjectCommand::Env { command }) => {
+            let project = match command {
+                SecretProjectEnvCommand::Create(args) => &args.project,
+                SecretProjectEnvCommand::List(args) => &args.project,
+                SecretProjectEnvCommand::Rename(args) => &args.project,
+                SecretProjectEnvCommand::Delete(args) => &args.project,
+            };
+            project_selector_for_placement(project, placement)?;
         }
         _ => {}
     }
@@ -325,14 +345,14 @@ fn resolve_secret_operation(args: SecretsArgs) -> anyhow::Result<SecretOperation
     let command = match args.command {
         SecretsCommand::Preview(preview) => {
             anyhow::ensure!(
-                scope_count == 0,
+                scope_count == 0 && args.env.is_none(),
                 "preview reads source selectors from --file; scope flags do not apply"
             );
             return Ok(SecretOperation::Preview(preview));
         }
         SecretsCommand::Projects { command } => {
             anyhow::ensure!(
-                scope_count == 0,
+                scope_count == 0 && args.env.is_none(),
                 "projects commands take their own project name; scope flags do not apply"
             );
             return Ok(SecretOperation::Projects(command));
@@ -345,6 +365,9 @@ fn resolve_secret_operation(args: SecretsArgs) -> anyhow::Result<SecretOperation
         SecretsCommand::Delete(args) => ScopedSecretCommand::Delete(args),
         SecretsCommand::Rename(args) => ScopedSecretCommand::Rename(args),
     };
+    if args.env.is_some() && args.project.is_none() {
+        return Err(environments::env_without_project_error());
+    }
     if let ScopedSecretCommand::Set(args) = &command {
         anyhow::ensure!(args.key.is_some(), "secret key is required; supply KEY");
     }
@@ -353,7 +376,15 @@ fn resolve_secret_operation(args: SecretsArgs) -> anyhow::Result<SecretOperation
         "key operations require exactly one of --project=NAME, --user, or --organization; no project is inferred"
     );
     if let Some(name) = args.project {
-        Ok(SecretOperation::Project { name, command })
+        if let Some(env) = args.env {
+            Ok(SecretOperation::ProjectEnvironment {
+                project: name,
+                env,
+                command,
+            })
+        } else {
+            Ok(SecretOperation::Project { name, command })
+        }
     } else if args.user {
         Ok(SecretOperation::User(command))
     } else {
@@ -365,9 +396,13 @@ fn secret_operation_json(operation: &SecretOperation) -> bool {
     let output = match operation {
         SecretOperation::Preview(args) => args.output,
         SecretOperation::Projects(SecretProjectCommand::List(args)) => args.output,
+        SecretOperation::Projects(SecretProjectCommand::Env {
+            command: SecretProjectEnvCommand::List(args),
+        }) => args.output,
         SecretOperation::User(command)
         | SecretOperation::Organization(command)
-        | SecretOperation::Project { command, .. } => match command {
+        | SecretOperation::Project { command, .. }
+        | SecretOperation::ProjectEnvironment { command, .. } => match command {
             ScopedSecretCommand::List(args) => args.output,
             ScopedSecretCommand::Set(args) => args.output,
             _ => OutputFormat::Text,
@@ -394,6 +429,21 @@ async fn handle_local_secrets_command(command: SecretOperation) -> anyhow::Resul
                 let project = resolve_local_project_by_name(&mut client, selector).await?;
                 for metadata in client.list_project_workload_secrets(project.id).await? {
                     source_keys.push((WorkloadSecretSource::Project, metadata.key));
+                }
+                if let Some(env_selector) = &intent.project_environment {
+                    let env = environments::resolve_local_project_environment(
+                        &mut client,
+                        project.id,
+                        &project.name,
+                        env_selector,
+                    )
+                    .await?;
+                    for metadata in client
+                        .list_project_environment_workload_secrets(project.id, env.id)
+                        .await?
+                    {
+                        source_keys.push((WorkloadSecretSource::ProjectEnvironment, metadata.key));
+                    }
                 }
             }
             if intent.user.is_some() {
@@ -422,6 +472,14 @@ async fn handle_local_secrets_command(command: SecretOperation) -> anyhow::Resul
         SecretOperation::Project { name, command } => {
             local_project_key_command(&mut client, &name, command).await
         }
+        SecretOperation::ProjectEnvironment {
+            project,
+            env,
+            command,
+        } => {
+            environments::handle_local_project_env_key_command(&mut client, &project, &env, command)
+                .await
+        }
         SecretOperation::Projects(command) => local_project_command(&mut client, command).await,
     }
 }
@@ -438,6 +496,8 @@ pub(crate) fn load_secret_preview_intent(path: &Path) -> anyhow::Result<SecretPr
         organization: document.spec.secrets.organization,
         project: (!document.spec.secrets.project.is_empty())
             .then_some(document.spec.secrets.project),
+        project_environment: (!document.spec.secrets.environment.is_empty())
+            .then_some(document.spec.secrets.environment),
         user: document.spec.secrets.user,
         explicit_environment_keys: document.spec.environment.into_keys().collect(),
     })
@@ -606,6 +666,9 @@ async fn local_project_command(
             eprintln!("Local secret project {:?} deleted.", project.name);
             Ok(())
         }
+        SecretProjectCommand::Env { command } => {
+            environments::handle_local_project_env_command(client, command).await
+        }
     }
 }
 
@@ -636,11 +699,43 @@ async fn local_project_key_command(
                 .list_project_workload_secrets(project.id)
                 .await
                 .context("list local project secrets")?;
-            print_local_secret_metadata(
-                &secrets,
-                &format!("No local secrets in project {:?}.", project.name),
-                &args,
-            )
+            let envs = if codewire_local_credentials::AuthorityFeature::SecretProjectEnvironments
+                .served_by(client.info().protocol_version)
+            {
+                client
+                    .list_secret_project_environments(project.id)
+                    .await
+                    .context("list local secret project environments")?
+            } else {
+                Vec::new()
+            };
+            if envs.is_empty() {
+                print_local_secret_metadata(
+                    &secrets,
+                    &format!("No local secrets in project {:?}.", project.name),
+                    &args,
+                )
+            } else {
+                let project_rows: Vec<SecretMetadata> =
+                    secrets.iter().map(local_metadata).collect();
+                let mut env_rows = Vec::with_capacity(envs.len());
+                for env in envs {
+                    let keys: Vec<SecretMetadata> = client
+                        .list_project_environment_workload_secrets(project.id, env.id)
+                        .await
+                        .context("list local project environment secrets")?
+                        .iter()
+                        .map(local_metadata)
+                        .collect();
+                    env_rows.push((env.name, keys));
+                }
+                environments::print_project_key_matrix(
+                    &project.name,
+                    &project_rows,
+                    &env_rows,
+                    &args,
+                )
+            }
         }
         ScopedSecretCommand::Set(args) => {
             set::set_key(
@@ -848,6 +943,7 @@ fn print_local_secret_projects(
             org_id: String::new(),
             name: project.name.clone(),
             secret_count: i64::try_from(project.secret_count).unwrap_or(i64::MAX),
+            environment_count: i64::try_from(project.environment_count).unwrap_or(i64::MAX),
             created_at: format_unix_millis(project.created_at_unix_ms),
         })
         .collect::<Vec<_>>();
@@ -1342,6 +1438,7 @@ environment:
             let mut intent = SecretPreviewIntent {
                 organization: false,
                 project: Some("development".to_owned()),
+                project_environment: None,
                 user: None,
                 explicit_environment_keys: BTreeSet::new(),
             };

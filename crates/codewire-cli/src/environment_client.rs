@@ -1274,6 +1274,8 @@ pub(crate) fn validate_source_selection(
     if exact {
         for reference in [
             (!selection.secrets.project.is_empty()).then_some(selection.secrets.project.as_str()),
+            (!selection.secrets.environment.is_empty())
+                .then_some(selection.secrets.environment.as_str()),
             selection
                 .credentials
                 .as_ref()

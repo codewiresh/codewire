@@ -2,12 +2,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    CreateSecretProjectRequest, DeletePresetRequest, DeleteProjectSecretRequest,
-    DeleteSecretProjectRequest, DeleteSecretRequest, DeleteUserSecretRequest, GetPresetRequest,
-    ListPresetsRequest, ListProjectSecretsRequest, ListSecretProjectsRequest, ListSecretsRequest,
-    ListUserSecretsRequest, Preset, PresetServiceClient, RenameProjectSecretRequest,
-    RenameSecretRequest, RenameUserSecretRequest, SecretMetadata, SecretServiceClient,
-    SetProjectSecretRequest, SetSecretRequest, SetUserSecretRequest, UpdatePresetRequest,
+    CreateSecretProjectEnvironmentRequest, CreateSecretProjectRequest, DeletePresetRequest,
+    DeleteProjectEnvironmentSecretRequest, DeleteProjectSecretRequest,
+    DeleteSecretProjectEnvironmentRequest, DeleteSecretProjectRequest, DeleteSecretRequest,
+    DeleteUserSecretRequest, GetPresetRequest, ListPresetsRequest,
+    ListProjectEnvironmentSecretsRequest, ListProjectSecretsRequest,
+    ListSecretProjectEnvironmentsRequest, ListSecretProjectsRequest, ListSecretsRequest,
+    ListUserSecretsRequest, Preset, PresetServiceClient, RenameProjectEnvironmentSecretRequest,
+    RenameProjectSecretRequest, RenameSecretProjectEnvironmentRequest, RenameSecretRequest,
+    RenameUserSecretRequest, SecretMetadata, SecretServiceClient,
+    SetProjectEnvironmentSecretRequest, SetProjectSecretRequest, SetSecretRequest,
+    SetUserSecretRequest, UpdatePresetRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -22,6 +27,15 @@ pub(crate) enum SecretBucket<'a> {
     Organization,
     User,
     Project(&'a str),
+    ProjectEnvironment(&'a str, &'a str),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SecretProjectEnvironmentInfo {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) secret_count: i64,
+    pub(crate) selected_by_names: Vec<String>,
 }
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {
@@ -63,6 +77,7 @@ pub(crate) async fn secret_projects(
             id: project.id,
             name: project.name,
             secret_count: project.secret_count,
+            environment_count: project.environment_count,
             created: project
                 .created_at
                 .into_option()
@@ -70,6 +85,94 @@ pub(crate) async fn secret_projects(
                 .unwrap_or_else(|| "—".to_owned()),
         })
         .collect())
+}
+
+pub(crate) async fn project_environments(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    project_id: &str,
+) -> Result<Vec<SecretProjectEnvironmentInfo>, ConnectError> {
+    let response = secret_client(state, cookie)
+        .list_secret_project_environments(ListSecretProjectEnvironmentsRequest {
+            org_id: org_id.to_owned(),
+            secret_project_id: project_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response
+        .environments
+        .into_iter()
+        .map(|env| SecretProjectEnvironmentInfo {
+            id: env.id,
+            name: env.name,
+            secret_count: env.secret_count,
+            selected_by_names: env.selected_by.into_iter().map(|s| s.name).collect(),
+        })
+        .collect())
+}
+
+pub(crate) async fn create_project_environment(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    project_id: String,
+    name: String,
+) -> Result<String, ConnectError> {
+    let response = secret_client(state, cookie)
+        .create_secret_project_environment(CreateSecretProjectEnvironmentRequest {
+            org_id,
+            secret_project_id: project_id,
+            name,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response
+        .environment
+        .into_option()
+        .map(|e| e.id)
+        .unwrap_or_default())
+}
+
+pub(crate) async fn rename_project_environment(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    project_id: String,
+    environment_id: String,
+    new_name: String,
+) -> Result<(), ConnectError> {
+    secret_client(state, cookie)
+        .rename_secret_project_environment(RenameSecretProjectEnvironmentRequest {
+            org_id,
+            secret_project_id: project_id,
+            environment_id,
+            new_name,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_project_environment(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    project_id: String,
+    environment_id: String,
+) -> Result<(), ConnectError> {
+    secret_client(state, cookie)
+        .delete_secret_project_environment(DeleteSecretProjectEnvironmentRequest {
+            org_id,
+            secret_project_id: project_id,
+            environment_id,
+            force: true,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn secrets(
@@ -102,6 +205,18 @@ pub(crate) async fn secrets(
                 .list_project_secrets(ListProjectSecretsRequest {
                     org_id: org_id.to_owned(),
                     secret_project_id: project_id.to_owned(),
+                    ..Default::default()
+                })
+                .await?
+                .into_owned()
+                .secrets
+        }
+        SecretBucket::ProjectEnvironment(project_id, env_id) => {
+            client
+                .list_project_environment_secrets(ListProjectEnvironmentSecretsRequest {
+                    org_id: org_id.to_owned(),
+                    secret_project_id: project_id.to_owned(),
+                    environment_id: env_id.to_owned(),
                     ..Default::default()
                 })
                 .await?
@@ -261,6 +376,7 @@ fn secret_row(secret: SecretMetadata) -> SecretRow {
         key: secret.key,
         updated,
         binding,
+        chips: Vec::new(),
     }
 }
 
@@ -354,6 +470,20 @@ pub(crate) async fn set_secret(
                 })
                 .await?;
         }
+        SecretBucket::ProjectEnvironment(project_id, env_id) => {
+            client
+                .set_project_environment_secret(SetProjectEnvironmentSecretRequest {
+                    org_id,
+                    secret_project_id: project_id.to_owned(),
+                    environment_id: env_id.to_owned(),
+                    key,
+                    value,
+                    binding: binding.into(),
+                    plain,
+                    ..Default::default()
+                })
+                .await?;
+        }
     }
     Ok(())
 }
@@ -389,6 +519,17 @@ pub(crate) async fn delete_secret(
                 .delete_project_secret(DeleteProjectSecretRequest {
                     org_id,
                     secret_project_id: project_id.to_owned(),
+                    key,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        SecretBucket::ProjectEnvironment(project_id, env_id) => {
+            client
+                .delete_project_environment_secret(DeleteProjectEnvironmentSecretRequest {
+                    org_id,
+                    secret_project_id: project_id.to_owned(),
+                    environment_id: env_id.to_owned(),
                     key,
                     ..Default::default()
                 })
@@ -432,6 +573,18 @@ pub(crate) async fn rename_secret(
                 .rename_project_secret(RenameProjectSecretRequest {
                     org_id,
                     secret_project_id: project_id.to_owned(),
+                    key,
+                    new_key,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        SecretBucket::ProjectEnvironment(project_id, env_id) => {
+            client
+                .rename_project_environment_secret(RenameProjectEnvironmentSecretRequest {
+                    org_id,
+                    secret_project_id: project_id.to_owned(),
+                    environment_id: env_id.to_owned(),
                     key,
                     new_key,
                     ..Default::default()

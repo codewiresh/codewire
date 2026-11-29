@@ -189,11 +189,27 @@ pub(crate) fn credential_ref(stored: Option<&str>, name: Option<&str>) -> Source
 /// The application-secret sources a selection names: the project (by name
 /// when known), then the organization's and the person's own secrets.
 pub(crate) fn secret_refs(secrets: &SecretBindings, project_name: Option<&str>) -> SourceRef {
+    secret_refs_with_env(secrets, project_name, None)
+}
+
+/// [`secret_refs`] including an optional project environment display name (`myapp · prod`).
+pub(crate) fn secret_refs_with_env(
+    secrets: &SecretBindings,
+    project_name: Option<&str>,
+    env_name: Option<&str>,
+) -> SourceRef {
     let project = secrets.project.trim();
+    let env_ref = secrets.environment.trim();
     let mut references = Vec::new();
     if !project.is_empty() {
+        let combined_name = match (project_name, env_name) {
+            (Some(p), Some(e)) => Some(format!("{p} · {e}")),
+            (Some(p), None) if !env_ref.is_empty() => Some(format!("{p} · {env_ref}")),
+            (Some(p), None) => Some(p.to_owned()),
+            (None, _) => None,
+        };
         references.push(match StorageReference::project(project) {
-            Ok(reference) => named_ref(reference, project, project_name),
+            Ok(reference) => named_ref(reference, project, combined_name.as_deref()),
             Err(_) => SourceRef::Unresolved(project.to_owned()),
         });
     }

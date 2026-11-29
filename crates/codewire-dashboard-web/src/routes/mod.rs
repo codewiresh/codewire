@@ -37,6 +37,7 @@ pub(crate) mod sandbox_audit;
 mod sandbox_resize;
 mod sandbox_rows;
 mod secrets_presets;
+mod secrets_presets_envs;
 mod settings;
 mod setup_progress;
 mod setup_retry;
@@ -660,6 +661,18 @@ fn organization_resource_routes() -> Router<AppState> {
         .route(
             "/{slug}/secrets/{bucket}/_actions/delete",
             post(secrets_presets::delete_secret),
+        )
+        .route(
+            "/{slug}/secrets/{bucket}/_actions/environments/create",
+            post(secrets_presets_envs::create_project_environment),
+        )
+        .route(
+            "/{slug}/secrets/{bucket}/_actions/environments/rename",
+            post(secrets_presets_envs::rename_project_environment),
+        )
+        .route(
+            "/{slug}/secrets/{bucket}/_actions/environments/delete",
+            post(secrets_presets_envs::delete_project_environment),
         )
         .route("/{slug}/presets", get(slash_redirect))
         .route("/{slug}/presets/", get(secrets_presets::presets_page))

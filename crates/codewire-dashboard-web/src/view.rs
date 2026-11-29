@@ -1365,6 +1365,14 @@ impl EnvironmentSourcesSummaryView {
             .unwrap_or_default()
     }
 
+    pub(crate) fn environment_id(&self) -> &str {
+        self.selection
+            .secrets
+            .as_option()
+            .and_then(|secrets| secrets.environment.strip_prefix("platform:id:"))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn profile_id(&self) -> &str {
         self.profile
             .strip_prefix("platform:id:")
@@ -2570,14 +2578,16 @@ pub(crate) struct SecretProjectRow {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) secret_count: i64,
+    pub(crate) environment_count: i64,
     pub(crate) created: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SecretRow {
     pub(crate) key: String,
     pub(crate) updated: String,
     pub(crate) binding: Option<crate::secret_binding::SecretBindingView>,
+    pub(crate) chips: Vec<String>,
 }
 
 impl SecretRow {
@@ -2640,6 +2650,15 @@ impl SecretRow {
             .map(|binding| binding.prefix.as_str())
             .unwrap_or("")
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SecretProjectEnvironmentTab {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) secret_count: i64,
+    pub(crate) active: bool,
+    pub(crate) url: String,
 }
 
 #[derive(Debug, Default)]
@@ -2744,14 +2763,33 @@ pub(crate) struct SecretBucketPageView {
     pub(crate) creation_draft_query: String,
     pub(crate) creation_return_url: String,
     pub(crate) title: String,
-    pub(crate) description: &'static str,
+    pub(crate) description: String,
     pub(crate) bucket: String,
+    pub(crate) is_project: bool,
+    pub(crate) project_name: String,
+    pub(crate) project_url: String,
+    pub(crate) environments: Vec<SecretProjectEnvironmentTab>,
+    pub(crate) active_env: Option<SecretProjectEnvironmentTab>,
+    pub(crate) active_env_id: String,
+    pub(crate) selected_by_summary: String,
+    pub(crate) selected_by_count: usize,
+    pub(crate) key_list_heading: String,
+    pub(crate) key_list_description: String,
     pub(crate) secrets: Vec<SecretRow>,
+    pub(crate) inherited_secrets: Vec<SecretRow>,
     pub(crate) can_manage: bool,
     pub(crate) form: SecretFormView,
     pub(crate) csrf_token: String,
     pub(crate) message: String,
     pub(crate) error: String,
+}
+
+impl SecretBucketPageView {
+    pub(crate) fn creation_draft_id(&self) -> &str {
+        self.creation_draft_query
+            .strip_prefix("?creation_draft=")
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize)]
@@ -2775,6 +2813,8 @@ pub(crate) struct SecretSetSubmission {
     pub(crate) prefix: String,
     #[serde(default)]
     pub(crate) remove_host: String,
+    #[serde(default)]
+    pub(crate) env_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2782,6 +2822,8 @@ pub(crate) struct SecretKeySubmission {
     #[serde(rename = "_csrf")]
     pub(crate) csrf: String,
     pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) env_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2790,6 +2832,30 @@ pub(crate) struct SecretRenameSubmission {
     pub(crate) csrf: String,
     pub(crate) key: String,
     pub(crate) new_key: String,
+    #[serde(default)]
+    pub(crate) env_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SecretProjectEnvCreateSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SecretProjectEnvRenameSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) env_id: String,
+    pub(crate) new_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SecretProjectEnvDeleteSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) env_id: String,
 }
 
 #[derive(Debug, Deserialize)]

@@ -30,20 +30,35 @@ pub(crate) async fn handle_platform_secrets_command(
             )?;
             let orgs = organizations.list_orgs().await.context("list orgs")?;
             let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
-            let secret_project_id = if let Some(project_name) = intent.project.as_deref() {
-                Some(
-                    load_secret_project_by_name(&client, &org_id, project_name)
+            let (secret_project_id, secret_project_environment_id) = if let Some(project_name) =
+                intent.project.as_deref()
+            {
+                let project = load_secret_project_by_name(&client, &org_id, project_name).await?;
+                let env_id = if let Some(env_name) = intent.project_environment.as_deref() {
+                    Some(
+                        environments::resolve_platform_project_environment(
+                            &client,
+                            &org_id,
+                            &project.id,
+                            &project.name,
+                            env_name,
+                        )
                         .await?
                         .id,
-                )
+                    )
+                } else {
+                    None
+                };
+                (Some(project.id), env_id)
             } else {
-                None
+                (None, None)
             };
             let secrets = client
                 .preview_workload_secret_resolution(
                     &org_id,
                     intent.organization,
                     secret_project_id.as_deref(),
+                    secret_project_environment_id.as_deref(),
                     intent.user.is_some(),
                     intent.explicit_environment_keys,
                 )
@@ -55,6 +70,18 @@ pub(crate) async fn handle_platform_secrets_command(
             let orgs = organizations.list_orgs().await.context("list orgs")?;
             let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
             handle_project_secret_command(&client, &org_id, &name, command).await?;
+        }
+        SecretOperation::ProjectEnvironment {
+            project,
+            env,
+            command,
+        } => {
+            let orgs = organizations.list_orgs().await.context("list orgs")?;
+            let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
+            environments::handle_platform_project_env_key_command(
+                &client, &org_id, &project, &env, command,
+            )
+            .await?;
         }
         SecretOperation::Projects(command) => {
             let orgs = organizations.list_orgs().await.context("list orgs")?;
@@ -104,6 +131,10 @@ pub(crate) async fn handle_platform_secrets_command(
                         .context("delete secret project")?;
                     eprintln!("Secret project {project_name:?} deleted.");
                 }
+                SecretProjectCommand::Env { command } => {
+                    environments::handle_platform_project_env_command(&client, &org_id, command)
+                        .await?;
+                }
             }
         }
     }
@@ -143,11 +174,31 @@ async fn handle_project_secret_command(
                 .list_project_secrets(org_id, &project.id)
                 .await
                 .context("list project secrets")?;
-            print_key_list(
-                &secrets,
-                &format!("No secrets in project {project_name:?}."),
-                &args,
-            )?;
+            let envs = if project.environment_count > 0 {
+                client
+                    .list_secret_project_environments(org_id, &project.id)
+                    .await
+                    .context("list secret project environments")?
+            } else {
+                Vec::new()
+            };
+            if envs.is_empty() {
+                print_key_list(
+                    &secrets,
+                    &format!("No secrets in project {project_name:?}."),
+                    &args,
+                )?;
+            } else {
+                let mut env_rows = Vec::with_capacity(envs.len());
+                for env in envs {
+                    let keys = client
+                        .list_project_environment_secrets(org_id, &project.id, &env.id)
+                        .await
+                        .context("list project environment secrets")?;
+                    env_rows.push((env.name, keys));
+                }
+                environments::print_project_key_matrix(&project.name, &secrets, &env_rows, &args)?;
+            }
         }
         ScopedSecretCommand::Set(args) => {
             let mut keys = set::CloudKeys::project(client, org_id, &project.id, project_name);

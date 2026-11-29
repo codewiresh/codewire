@@ -5,7 +5,7 @@
 use super::*;
 use crate::commands::lifecycle_output::{
     Address, InterruptNotice, ResultBlock, bounded, credential_profile_name, credential_ref,
-    exact_reference_id, platform_location_label, secret_refs, unless_interrupted,
+    exact_reference_id, platform_location_label, unless_interrupted,
 };
 use crate::commands::progress::terminal_text;
 use crate::output::{
@@ -20,6 +20,7 @@ pub(crate) mod retry;
 pub(crate) struct SourceNames {
     pub(crate) profile: Option<String>,
     pub(crate) project: Option<String>,
+    pub(crate) project_environment: Option<String>,
 }
 
 /// The environment's name, or its ID when it has none.
@@ -48,7 +49,11 @@ pub(crate) fn cloud_summary(
         names.profile.as_deref(),
     );
     let secrets = selection.map_or(SourceRef::None, |selection| {
-        secret_refs(&selection.secrets, names.project.as_deref())
+        crate::commands::lifecycle_output::secret_refs_with_env(
+            &selection.secrets,
+            names.project.as_deref(),
+            names.project_environment.as_deref(),
+        )
     });
     let network = NetworkRef::cloud(
         environment.network.as_deref(),
@@ -96,18 +101,43 @@ pub(crate) async fn resolve_source_names(
         let profile = selection.credentials.as_ref()?;
         credential_profile_name(client, &profile.profile).await
     };
-    let project = async {
+    let project_and_env = async {
         exact_reference_id(&selection.secrets.project)?;
         bounded(async {
             let secrets = SecretClient::new(platform)?;
-            load_secret_project_by_name(&secrets, org_id, &selection.secrets.project).await
+            let project =
+                load_secret_project_by_name(&secrets, org_id, &selection.secrets.project).await?;
+            if project.org_id != org_id {
+                anyhow::bail!("wrong org");
+            }
+            let env_name = if !selection.secrets.environment.is_empty() {
+                crate::commands::secrets::resolve_platform_project_environment(
+                    &secrets,
+                    org_id,
+                    &project.id,
+                    &project.name,
+                    &selection.secrets.environment,
+                )
+                .await
+                .ok()
+                .map(|env| env.name)
+            } else {
+                None
+            };
+            Ok((project.name, env_name))
         })
         .await
-        .filter(|project| project.org_id == org_id)
-        .map(|project| project.name)
     };
-    let (profile, project) = tokio::join!(profile, project);
-    SourceNames { profile, project }
+    let (profile, project_and_env) = tokio::join!(profile, project_and_env);
+    let (project, project_environment) = match project_and_env {
+        Some((p, e)) => (Some(p), e),
+        None => (None, None),
+    };
+    SourceNames {
+        profile,
+        project,
+        project_environment,
+    }
 }
 
 /// How long `cw stop` waits to see `stopped`: past the 120 s the worker gives
@@ -495,6 +525,7 @@ mod tests {
         let names = SourceNames {
             profile: Some("work".to_owned()),
             project: Some("app-dev".to_owned()),
+            project_environment: None,
         };
         assert_eq!(
             cloud_summary(&environment(), Outcome::Started, &names).render(PLAIN),

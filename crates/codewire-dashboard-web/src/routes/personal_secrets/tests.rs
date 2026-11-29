@@ -397,6 +397,7 @@ fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
             key: "DATABASE_URL".into(),
             updated: "recently".into(),
             binding: None,
+            chips: Vec::new(),
         }],
         form: SecretFormView {
             key: "<unsafe>".into(),
@@ -444,6 +445,7 @@ fn recovery_uses_current_key_identity_not_stale_row_index_or_untrusted_dialog() 
             key: "CURRENT".into(),
             updated: String::new(),
             binding: None,
+            chips: Vec::new(),
         }],
         form: SecretFormView {
             key: "OLD".into(),

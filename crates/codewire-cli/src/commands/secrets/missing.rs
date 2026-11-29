@@ -13,6 +13,7 @@ pub(crate) enum SecretScope<'a> {
     User,
     Organization,
     Project(&'a str),
+    ProjectEnvironment { project: &'a str, env: &'a str },
 }
 
 /// What a key command was asked to change.
@@ -60,6 +61,10 @@ fn scoped(word: &str, scope: SecretScope<'_>, key: &str) -> (String, String) {
         SecretScope::Project(project) => (
             format!("{word} secret {key} in project {project:?}"),
             format!("--project={project}"),
+        ),
+        SecretScope::ProjectEnvironment { project, env } => (
+            format!("{word} secret {key} in {project} · {env}"),
+            format!("--project={project} --env={env}"),
         ),
     }
 }

@@ -211,7 +211,10 @@ impl EnvironmentSubmission {
                     return Err(());
                 }
                 app_ports.entry(index).or_default().access = value;
-            } else if matches!(key.as_str(), "secret_project" | "credential_profile") {
+            } else if matches!(
+                key.as_str(),
+                "secret_project" | "secret_project_environment" | "credential_profile"
+            ) {
                 // Parsed exactly once by the metadata-only source adapter below.
             } else if key.starts_with("agent_secret_") {
                 if !value.trim().is_empty() {

@@ -60,15 +60,21 @@ fn mutation(path: &str) -> bool {
     [
         "/CreateSecretProject",
         "/DeleteSecretProject",
+        "/CreateSecretProjectEnvironment",
+        "/RenameSecretProjectEnvironment",
+        "/DeleteSecretProjectEnvironment",
         "/SetSecret",
         "/SetUserSecret",
         "/SetProjectSecret",
+        "/SetProjectEnvironmentSecret",
         "/DeleteSecret",
         "/DeleteUserSecret",
         "/DeleteProjectSecret",
+        "/DeleteProjectEnvironmentSecret",
         "/RenameSecret",
         "/RenameUserSecret",
         "/RenameProjectSecret",
+        "/RenameProjectEnvironmentSecret",
         "/CreateAccessProfile",
         "/RenameAccessProfile",
         "/CompleteGithubAppAuthorization",
@@ -826,5 +832,65 @@ async fn organization_context_stays_out_of_urls_and_switching_keeps_the_page() {
             .await
             .unwrap()
             .contains("Synthetic organization</span>")
+    );
+}
+
+#[tokio::test]
+async fn invalid_env_id_fails_closed_without_mutating_parent_bucket() {
+    let (upstream, calls) = fixture("success").await;
+    let app = serve(crate::app(config(&upstream.origin))).await;
+    let http = client();
+    let csrf = crate::security::new_csrf_token();
+
+    for (path, body, expected_location) in [
+        (
+            format!("/synthetic/secrets/{PROJECT}/_actions/set"),
+            format!("_csrf={csrf}&env_id=bad%2Fenv&key=API_KEY&value={PRIVATE_MARKER}&mode=add"),
+            format!("/synthetic/secrets/{PROJECT}/?error=invalid"),
+        ),
+        (
+            format!("/synthetic/secrets/{PROJECT}/_actions/delete"),
+            format!("_csrf={csrf}&env_id=bad%2Fenv&key=API_KEY"),
+            format!("/synthetic/secrets/{PROJECT}/?error=invalid"),
+        ),
+        (
+            format!("/synthetic/secrets/{PROJECT}/_actions/rename"),
+            format!("_csrf={csrf}&env_id=bad%2Fenv&key=API_KEY&new_key=API_KEY_2"),
+            format!("/synthetic/secrets/{PROJECT}/?error=invalid"),
+        ),
+        (
+            "/synthetic/secrets/organization/_actions/set".to_owned(),
+            format!(
+                "_csrf={csrf}&env_id=00000000-0000-4000-8000-000000000005&key=API_KEY&value={PRIVATE_MARKER}&mode=add"
+            ),
+            "/synthetic/secrets/organization/?error=invalid".to_owned(),
+        ),
+        (
+            "/synthetic/secrets/organization/_actions/environments/create".to_owned(),
+            format!("_csrf={csrf}&name=prod"),
+            "/synthetic/secrets/?error=not-authorized".to_owned(),
+        ),
+    ] {
+        let response = http
+            .post(format!("{}{path}", app.origin))
+            .headers(authority(&csrf))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            expected_location.as_str(),
+            "{path}"
+        );
+    }
+
+    let seen = calls.lock().unwrap();
+    assert!(
+        seen.iter().all(|(path, _)| !mutation(path)),
+        "expected zero secret mutations on invalid env_id/bucket, saw: {:?}",
+        seen.iter().map(|(path, _)| path).collect::<Vec<_>>()
     );
 }

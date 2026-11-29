@@ -163,8 +163,8 @@ pub(super) fn validate_update_args(args: &EnvUpdateArgs) -> anyhow::Result<()> {
         !(args.clear_profile && args.profile.is_some()),
         "--clear-profile conflicts with --profile"
     );
-    if let Some(project) = &args.secrets {
-        codewire_project::StorageReference::project(project)?;
+    if let Some(selector) = &args.secrets {
+        codewire_project::ProjectSecretSelector::parse(selector)?;
     }
     if let Some(profile) = &args.profile {
         codewire_project::StorageReference::profile(profile)?;
@@ -182,8 +182,18 @@ fn replacement_sources(
     if args.clear_secrets {
         replacement.secrets = Default::default();
     } else {
-        if let Some(project) = &args.secrets {
-            replacement.secrets.project = project.clone();
+        if let Some(selector) = &args.secrets {
+            match codewire_project::ProjectSecretSelector::parse(selector) {
+                Ok(parsed) => {
+                    replacement.secrets.project = parsed.project_reference();
+                    replacement.secrets.environment =
+                        parsed.environment.unwrap_or_default().to_owned();
+                }
+                Err(_) => {
+                    replacement.secrets.project = selector.clone();
+                    replacement.secrets.environment.clear();
+                }
+            }
         }
         if let Some(user) = args.user_secrets {
             replacement.secrets.user = Some(placement(user));
@@ -230,6 +240,18 @@ async fn resolve_platform_sources(
             "platform returned a secret project owned by a different organization"
         );
         selection.secrets.project = format!("platform:id:{}", project.id);
+        if !selection.secrets.environment.is_empty() {
+            let env = crate::commands::secrets::resolve_platform_project_environment(
+                &secret_client,
+                org_id,
+                &project.id,
+                &project.name,
+                &selection.secrets.environment,
+            )
+            .await?;
+            selection.secrets.environment = format!("platform:id:{}", env.id);
+            names.project_environment = Some(env.name);
+        }
         names.project = Some(project.name);
     }
     if resolve_profile && let Some(credentials) = selection.credentials.as_mut() {
@@ -258,6 +280,11 @@ fn preview_rows(
             .map(|binding| binding.profile.as_str()),
         names.profile.as_deref(),
         selection.profile_revision,
+    )
+    .with_project_environment(
+        &selection.secrets,
+        names.project.as_deref(),
+        names.project_environment.as_deref(),
     )
 }
 
@@ -407,6 +434,12 @@ pub(super) async fn update_platform_sources(
         project: resolved.project.or_else(|| {
             (replacement.secrets.project == expected.secrets.project)
                 .then(|| current_names.project.clone())
+                .flatten()
+        }),
+        project_environment: resolved.project_environment.or_else(|| {
+            (replacement.secrets.project == expected.secrets.project
+                && replacement.secrets.environment == expected.secrets.environment)
+                .then(|| current_names.project_environment.clone())
                 .flatten()
         }),
     };

@@ -46,6 +46,16 @@ impl SourceRows {
         }
     }
 
+    pub(crate) fn with_project_environment(
+        mut self,
+        secrets: &SecretBindings,
+        project_name: Option<&str>,
+        env_name: Option<&str>,
+    ) -> Self {
+        self.secrets = super::secret_refs_with_env(secrets, project_name, env_name);
+        self
+    }
+
     /// The same rows, with the cloud server their cloud sources come from.
     pub(crate) fn with_cloud_server(mut self, server: Option<&str>) -> Self {
         self.cloud_server = server.map(terminal_text);

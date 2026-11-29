@@ -41,6 +41,8 @@ pub(super) struct FeedbackQuery {
     message: String,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    env: String,
 }
 
 pub(super) async fn secrets_page(
@@ -101,7 +103,7 @@ pub(super) async fn secret_bucket_page(
         &state,
         cookie,
         &organization,
-        &bucket,
+        (&bucket, &query.env),
         SecretFormView::default(),
         (secrets_message(&query.message), secrets_error(&query.error)),
         &draft,
@@ -268,14 +270,22 @@ pub(super) async fn set_secret(
         Err(response) => return response,
     };
     if !bucket_can_manage(&organization, &bucket) {
+        let target = if valid_secret_bucket(&bucket) {
+            secret_bucket_path(&organization.slug, &bucket)
+        } else {
+            secrets_path(&organization.slug)
+        };
+        return secret_mutation_redirect(target, &draft, "", "not-authorized", &headers);
+    }
+    let Some(scope) = bucket_scope_with_env(&bucket, &submission.env_id) else {
         return secret_mutation_redirect(
             secret_bucket_path(&organization.slug, &bucket),
             &draft,
             "",
-            "not-authorized",
+            "invalid",
             &headers,
         );
-    }
+    };
     let mode = submission.mode.trim().to_owned();
     let key = submission.key.trim().to_owned();
     let is_row_action = matches!(
@@ -315,13 +325,8 @@ pub(super) async fn set_secret(
         && (matches!(mode.as_str(), "protect" | "hosts" | "remove_host" | "plain")
             || (mode == "value" && !submission.value.is_empty()))
     {
-        match secrets_presets_connect::secrets(
-            &state,
-            cookie.clone(),
-            &organization.id,
-            bucket_scope(&bucket),
-        )
-        .await
+        match secrets_presets_connect::secrets(&state, cookie.clone(), &organization.id, scope)
+            .await
         {
             Ok(rows) => rows
                 .into_iter()
@@ -336,7 +341,7 @@ pub(super) async fn set_secret(
                     &state,
                     &headers,
                     (dashboard, organization, cookie),
-                    &bucket,
+                    (&bucket, &submission.env_id),
                     form,
                     &submission.csrf,
                     &draft,
@@ -382,7 +387,7 @@ pub(super) async fn set_secret(
             &state,
             &headers,
             (dashboard, organization, cookie),
-            &bucket,
+            (&bucket, &submission.env_id),
             form,
             &submission.csrf,
             &draft,
@@ -394,7 +399,7 @@ pub(super) async fn set_secret(
         &state,
         cookie.clone(),
         organization.id.clone(),
-        bucket_scope(&bucket),
+        scope,
         secrets_presets_connect::SecretWrite {
             key: form.key.clone(),
             value: submission.value,
@@ -404,8 +409,10 @@ pub(super) async fn set_secret(
     )
     .await;
     match result {
-        Ok(()) => secret_mutation_redirect(
-            secret_bucket_path(&organization.slug, &bucket),
+        Ok(()) => super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
             &draft,
             resolved.success_message,
             "",
@@ -420,7 +427,7 @@ pub(super) async fn set_secret(
                 &state,
                 &headers,
                 (dashboard, organization, cookie),
-                &bucket,
+                (&bucket, &submission.env_id),
                 form,
                 &submission.csrf,
                 &draft,
@@ -451,25 +458,65 @@ pub(super) async fn delete_secret(
         Ok(context) => context,
         Err(response) => return response,
     };
-    if !bucket_can_manage(&organization, &bucket) || !valid_secret_key(&submission.key) {
+    if !bucket_can_manage(&organization, &bucket) {
+        let target = if valid_secret_bucket(&bucket) {
+            secret_bucket_path(&organization.slug, &bucket)
+        } else {
+            secrets_path(&organization.slug)
+        };
+        return secret_mutation_redirect(target, &draft, "", "not-authorized", &headers);
+    }
+    let Some(scope) = bucket_scope_with_env(&bucket, &submission.env_id) else {
         return secret_mutation_redirect(
             secret_bucket_path(&organization.slug, &bucket),
+            &draft,
+            "",
+            "invalid",
+            &headers,
+        );
+    };
+    if !valid_secret_key(&submission.key) {
+        return super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
             &draft,
             "",
             "not-authorized",
             &headers,
         );
     }
-    let path = secret_bucket_path(&organization.slug, &bucket);
     let result = secrets_presets_connect::delete_secret(
         &state,
         cookie,
         organization.id,
-        bucket_scope(&bucket),
+        scope,
         submission.key,
     )
     .await;
-    secret_mutation_result(&headers, path, &draft, result, "secret-deleted")
+    match result {
+        Ok(()) => super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
+            &draft,
+            "secret-deleted",
+            "",
+            &headers,
+        ),
+        Err(error) if error.code == ErrorCode::Unauthenticated => {
+            login_redirect(&continuation, &headers)
+        }
+        Err(error) => super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
+            &draft,
+            "",
+            mutation_error_code(&error),
+            &headers,
+        ),
+    }
 }
 
 pub(super) async fn rename_secret(
@@ -493,11 +540,15 @@ pub(super) async fn rename_secret(
         Ok(context) => context,
         Err(response) => return response,
     };
-    if !bucket_can_manage(&organization, &bucket)
-        || !valid_secret_key(&submission.key)
-        || !valid_secret_key(&submission.new_key)
-        || submission.key == submission.new_key
-    {
+    if !bucket_can_manage(&organization, &bucket) {
+        let target = if valid_secret_bucket(&bucket) {
+            secret_bucket_path(&organization.slug, &bucket)
+        } else {
+            secrets_path(&organization.slug)
+        };
+        return secret_mutation_redirect(target, &draft, "", "invalid", &headers);
+    }
+    let Some(scope) = bucket_scope_with_env(&bucket, &submission.env_id) else {
         return secret_mutation_redirect(
             secret_bucket_path(&organization.slug, &bucket),
             &draft,
@@ -505,18 +556,53 @@ pub(super) async fn rename_secret(
             "invalid",
             &headers,
         );
+    };
+    if !valid_secret_key(&submission.key)
+        || !valid_secret_key(&submission.new_key)
+        || submission.key == submission.new_key
+    {
+        return super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
+            &draft,
+            "",
+            "invalid",
+            &headers,
+        );
     }
-    let path = secret_bucket_path(&organization.slug, &bucket);
     let result = secrets_presets_connect::rename_secret(
         &state,
         cookie,
         organization.id,
-        bucket_scope(&bucket),
+        scope,
         submission.key,
         submission.new_key,
     )
     .await;
-    secret_mutation_result(&headers, path, &draft, result, "secret-renamed")
+    match result {
+        Ok(()) => super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
+            &draft,
+            "secret-renamed",
+            "",
+            &headers,
+        ),
+        Err(error) if error.code == ErrorCode::Unauthenticated => {
+            login_redirect(&continuation, &headers)
+        }
+        Err(error) => super::secrets_presets_envs::secret_env_feedback_redirect(
+            &organization.slug,
+            &bucket,
+            &submission.env_id,
+            &draft,
+            "",
+            mutation_error_code(&error),
+            &headers,
+        ),
+    }
 }
 
 pub(super) async fn presets_page(
@@ -716,23 +802,64 @@ async fn bucket_page(
     state: &AppState,
     cookie: HeaderValue,
     organization: &crate::view::OrganizationContext,
-    bucket: &str,
+    target: (&str, &str),
     form: SecretFormView,
     feedback: (&str, &str),
     draft: &DraftReturn,
 ) -> Result<SecretBucketPageView, ConnectError> {
+    let (bucket, selected_env_id) = target;
     let (message, error) = feedback;
-    let (title, description, can_manage) = match bucket {
-        "organization" => (
-            "Organization Secrets".to_owned(),
-            "Shared application secrets for this organization. Values are never shown in the dashboard.",
-            organization.can_admin,
-        ),
-        "user" => (
-            "Personal Secrets".to_owned(),
-            "Your personal application secrets. Values are never shown in the dashboard.",
-            true,
-        ),
+    let project_url = secret_navigation_path(secret_bucket_path(&organization.slug, bucket), draft);
+    match bucket {
+        "organization" | "user" => {
+            let (title, description, can_manage) = if bucket == "organization" {
+                (
+                    "Organization Secrets".to_owned(),
+                    "Shared application secrets for this organization. Values are never shown in the dashboard.".to_owned(),
+                    organization.can_admin,
+                )
+            } else {
+                (
+                    "Personal Secrets".to_owned(),
+                    "Your personal application secrets. Values are never shown in the dashboard."
+                        .to_owned(),
+                    true,
+                )
+            };
+            let secrets = secrets_presets_connect::secrets(
+                state,
+                cookie,
+                &organization.id,
+                bucket_scope(bucket),
+            )
+            .await?;
+            let key_list_heading = format!("Configured Keys ({})", secrets.len());
+            Ok(SecretBucketPageView {
+                creation_draft_query: draft.query(),
+                creation_return_url: secret_creation_return(&organization.slug, draft),
+                title,
+                description,
+                bucket: bucket.to_owned(),
+                is_project: false,
+                project_name: String::new(),
+                project_url,
+                environments: Vec::new(),
+                active_env: None,
+                active_env_id: String::new(),
+                selected_by_summary: String::new(),
+                selected_by_count: 0,
+                key_list_heading,
+                key_list_description: "Only key names, hosts and timestamps are readable."
+                    .to_owned(),
+                secrets,
+                inherited_secrets: Vec::new(),
+                can_manage,
+                form,
+                csrf_token: String::new(),
+                message: message.to_owned(),
+                error: error.to_owned(),
+            })
+        }
         project_id => {
             let projects =
                 secrets_presets_connect::secret_projects(state, cookie.clone(), &organization.id)
@@ -743,29 +870,41 @@ async fn bucket_page(
             else {
                 return Err(ConnectError::not_found("secret project not found"));
             };
-            (
-                project.name,
-                "A project of application secrets. A protected secret is sent only to its hosts; the Sandbox holds a placeholder.",
-                organization.can_admin,
+            let enriched = super::secrets_presets_envs::load_project_bucket(
+                state,
+                cookie,
+                organization,
+                (project_id, &project.name, project.environment_count),
+                selected_env_id,
+                draft,
             )
-        }
-    };
-    let secrets =
-        secrets_presets_connect::secrets(state, cookie, &organization.id, bucket_scope(bucket))
             .await?;
-    Ok(SecretBucketPageView {
-        creation_draft_query: draft.query(),
-        creation_return_url: secret_creation_return(&organization.slug, draft),
-        title,
-        description,
-        bucket: bucket.to_owned(),
-        secrets,
-        can_manage,
-        form,
-        csrf_token: String::new(),
-        message: message.to_owned(),
-        error: error.to_owned(),
-    })
+            Ok(SecretBucketPageView {
+                creation_draft_query: draft.query(),
+                creation_return_url: secret_creation_return(&organization.slug, draft),
+                title: enriched.title,
+                description: enriched.description,
+                bucket: bucket.to_owned(),
+                is_project: true,
+                project_name: project.name,
+                project_url,
+                environments: enriched.environments,
+                active_env: enriched.active_env,
+                active_env_id: enriched.active_env_id,
+                selected_by_summary: enriched.selected_by_summary,
+                selected_by_count: enriched.selected_by_count,
+                key_list_heading: enriched.key_list_heading,
+                key_list_description: enriched.key_list_description,
+                secrets: enriched.secrets,
+                inherited_secrets: enriched.inherited_secrets,
+                can_manage: organization.can_admin,
+                form,
+                csrf_token: String::new(),
+                message: message.to_owned(),
+                error: error.to_owned(),
+            })
+        }
+    }
 }
 
 async fn render_project_form_error(
@@ -830,23 +969,33 @@ async fn render_secret_form_error(
         crate::view::OrganizationContext,
         HeaderValue,
     ),
-    bucket: &str,
+    target: (&str, &str),
     form: SecretFormView,
     csrf: &str,
     draft: &DraftReturn,
 ) -> Response {
+    let (bucket, env_id) = target;
     let (dashboard, organization, cookie) = context;
-    let mut page =
-        match bucket_page(state, cookie, &organization, bucket, form, ("", ""), draft).await {
-            Ok(page) => page,
-            Err(error) => {
-                return connect_page_error(
-                    error,
-                    &secret_navigation_path(secret_bucket_path(&organization.slug, bucket), draft),
-                    headers,
-                );
-            }
-        };
+    let mut page = match bucket_page(
+        state,
+        cookie,
+        &organization,
+        (bucket, env_id),
+        form,
+        ("", ""),
+        draft,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            return connect_page_error(
+                error,
+                &secret_navigation_path(secret_bucket_path(&organization.slug, bucket), draft),
+                headers,
+            );
+        }
+    };
     page.csrf_token = csrf.to_owned();
     if headers.contains_key(HTMX_REQUEST) {
         render_template(
@@ -940,6 +1089,31 @@ fn bucket_scope(bucket: &str) -> SecretBucket<'_> {
         "organization" => SecretBucket::Organization,
         "user" => SecretBucket::User,
         project_id => SecretBucket::Project(project_id),
+    }
+}
+
+pub(super) fn valid_secret_env_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn bucket_scope_with_env<'a>(bucket: &'a str, env_id: &'a str) -> Option<SecretBucket<'a>> {
+    match bucket {
+        "organization" => env_id.is_empty().then_some(SecretBucket::Organization),
+        "user" => env_id.is_empty().then_some(SecretBucket::User),
+        project_id if valid_secret_env_id(project_id) => {
+            if env_id.is_empty() {
+                Some(SecretBucket::Project(project_id))
+            } else if valid_secret_env_id(env_id) {
+                Some(SecretBucket::ProjectEnvironment(project_id, env_id))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1062,14 +1236,14 @@ fn secret_mutation_result(
 
 // Presentation-only navigation is parsed separately from mutation authority.
 // Bad handles drop navigation, not a valid secret operation or its CSRF fence.
-fn secret_draft(raw: Option<&str>) -> DraftReturn {
+pub(super) fn secret_draft(raw: Option<&str>) -> DraftReturn {
     match DraftReturn::parse(raw) {
         exact @ DraftReturn::Exact(_) => exact,
         _ => DraftReturn::NoRequest,
     }
 }
 
-fn secret_navigation_path(path: String, draft: &DraftReturn) -> String {
+pub(super) fn secret_navigation_path(path: String, draft: &DraftReturn) -> String {
     format!("{path}{}", draft.query())
 }
 
@@ -1099,7 +1273,7 @@ fn secret_feedback_target(path: String, draft: &DraftReturn, message: &str, erro
     }
 }
 
-fn secret_mutation_redirect(
+pub(super) fn secret_mutation_redirect(
     path: String,
     draft: &DraftReturn,
     message: &str,
@@ -1116,7 +1290,7 @@ fn secret_mutation_redirect(
     )
 }
 
-fn mutation_error_code(error: &ConnectError) -> &'static str {
+pub(super) fn mutation_error_code(error: &ConnectError) -> &'static str {
     match error.code {
         ErrorCode::PermissionDenied => "not-authorized",
         ErrorCode::InvalidArgument => "invalid",
@@ -1126,11 +1300,11 @@ fn mutation_error_code(error: &ConnectError) -> &'static str {
     }
 }
 
-fn secrets_path(slug: &str) -> String {
+pub(super) fn secrets_path(slug: &str) -> String {
     format!("/{slug}/secrets/")
 }
 
-fn secret_bucket_path(slug: &str, bucket: &str) -> String {
+pub(super) fn secret_bucket_path(slug: &str, bucket: &str) -> String {
     format!("/{slug}/secrets/{bucket}/")
 }
 
@@ -1142,6 +1316,9 @@ fn secrets_message(value: &str) -> &'static str {
     match value {
         "project-created" => "Secret project created.",
         "project-deleted" => "Secret project and its stored values deleted.",
+        "env-created" => "Environment created.",
+        "env-renamed" => "Environment renamed.",
+        "env-deleted" => "Environment and its own keys deleted.",
         "secret-saved" => "Secret saved. Its value will not be shown.",
         "secret-protected" => {
             "Secret protected. Running Sandboxes get new hosts when they start again."
@@ -1165,6 +1342,10 @@ fn secrets_error(value: &str) -> &'static str {
     match value {
         "not-authorized" => "You do not have permission to change these secrets.",
         "invalid" => "The requested secret change was invalid.",
+        "env-invalid" => {
+            "An environment name starts with a letter or digit and has only letters, digits, -, _ and ., up to 64 characters."
+        }
+        "env-conflict" => "An environment with that name already exists in this project.",
         "not-found" => "The secret or project no longer exists.",
         "conflict" => "A secret with that key already exists.",
         "unavailable" => "The secret operation could not be confirmed. Reload before retrying.",
@@ -1201,6 +1382,39 @@ mod tests {
     use super::*;
     use askama::Template as _;
     use codewire_proto::google::rpc::BadRequest;
+
+    #[test]
+    fn bucket_scope_with_env_fails_closed_on_invalid_or_unexpected_env_id() {
+        let project = "00000000-0000-4000-8000-000000000004";
+        let env = "00000000-0000-4000-8000-000000000005";
+        assert!(matches!(
+            bucket_scope_with_env("organization", ""),
+            Some(SecretBucket::Organization)
+        ));
+        assert!(matches!(
+            bucket_scope_with_env("user", ""),
+            Some(SecretBucket::User)
+        ));
+        assert!(matches!(
+            bucket_scope_with_env(project, ""),
+            Some(SecretBucket::Project(id)) if id == project
+        ));
+        assert!(matches!(
+            bucket_scope_with_env(project, env),
+            Some(SecretBucket::ProjectEnvironment(p, e)) if p == project && e == env
+        ));
+        assert!(bucket_scope_with_env("organization", env).is_none());
+        assert!(bucket_scope_with_env("user", env).is_none());
+        assert!(bucket_scope_with_env("organization", "../bad").is_none());
+        for bad in ["../other", "bad id", "env?foo=bar", "a/b", " "] {
+            assert!(
+                bucket_scope_with_env(project, bad).is_none(),
+                "expected None for bad env_id {bad:?}"
+            );
+        }
+        assert!(bucket_scope_with_env("../bad", "").is_none());
+        assert!(bucket_scope_with_env("../bad", env).is_none());
+    }
 
     #[test]
     fn secret_keys_use_the_canonical_workload_grammar() {
@@ -1341,13 +1555,25 @@ mod tests {
             creation_draft_query: String::new(),
             creation_return_url: String::new(),
             title: "Organization Secrets".into(),
-            description: "Write-only application secrets.",
+            description: "Write-only application secrets.".into(),
             bucket: "organization".into(),
+            is_project: false,
+            project_name: String::new(),
+            project_url: "/example-org/secrets/organization/".into(),
+            environments: Vec::new(),
+            active_env: None,
+            active_env_id: String::new(),
+            selected_by_summary: String::new(),
+            selected_by_count: 0,
+            key_list_heading: "Configured Keys (1)".into(),
+            key_list_description: "Only key names and timestamps are readable.".into(),
             secrets: vec![crate::view::SecretRow {
                 key: "<script>secret-key</script>".into(),
                 updated: "just now".into(),
                 binding: None,
+                chips: Vec::new(),
             }],
+            inherited_secrets: Vec::new(),
             can_manage: true,
             form: SecretFormView::default(),
             csrf_token: "csrf-token".into(),
@@ -1379,6 +1605,7 @@ mod tests {
                 key: "FANCY_TOKEN".into(),
                 updated: "just now".into(),
                 binding: bound_binding,
+                chips: Vec::new(),
             }],
             ..secret_page
         };

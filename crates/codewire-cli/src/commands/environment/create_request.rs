@@ -106,9 +106,10 @@ pub(crate) fn env_create_request_from_source(
         project_spec.resources.disk_gib =
             positive_i32(parse_create_disk(args.disk.as_deref())?).map(|value| value as u64);
     }
-    if let Some(project) = &args.secrets {
-        codewire_project::StorageReference::project(project)?;
-        project_spec.secrets.project = project.clone();
+    if let Some(selector) = &args.secrets {
+        let parsed = codewire_project::ProjectSecretSelector::parse(selector)?;
+        project_spec.secrets.project = parsed.project_reference();
+        project_spec.secrets.environment = parsed.environment.unwrap_or_default().to_owned();
     }
     if let Some(user) = args.user_secrets {
         project_spec.secrets.user = Some(sources::cloud_user_secrets(user)?);

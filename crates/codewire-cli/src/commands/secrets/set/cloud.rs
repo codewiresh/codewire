@@ -21,6 +21,14 @@ enum Scope<'a> {
         id: &'a str,
         name: &'a str,
     },
+    ProjectEnvironment {
+        org_id: &'a str,
+        project_id: &'a str,
+        project_name: &'a str,
+        env_id: &'a str,
+        env_name: &'a str,
+        overrides_project: bool,
+    },
 }
 
 impl<'a> CloudKeys<'a> {
@@ -49,6 +57,28 @@ impl<'a> CloudKeys<'a> {
             scope: Scope::Project { org_id, id, name },
         }
     }
+
+    pub(in crate::commands) fn project_environment(
+        client: &'a SecretClient,
+        org_id: &'a str,
+        project_id: &'a str,
+        project_name: &'a str,
+        env_id: &'a str,
+        env_name: &'a str,
+        overrides_project: bool,
+    ) -> Self {
+        Self {
+            client,
+            scope: Scope::ProjectEnvironment {
+                org_id,
+                project_id,
+                project_name,
+                env_id,
+                env_name,
+                overrides_project,
+            },
+        }
+    }
 }
 
 impl KeyStore for CloudKeys<'_> {
@@ -57,6 +87,11 @@ impl KeyStore for CloudKeys<'_> {
             Scope::User => "cw secrets --cloud --user".to_owned(),
             Scope::Organization { .. } => "cw secrets --cloud --organization".to_owned(),
             Scope::Project { name, .. } => format!("cw secrets --cloud --project={name}"),
+            Scope::ProjectEnvironment {
+                project_name,
+                env_name,
+                ..
+            } => format!("cw secrets --cloud --project={project_name} --env={env_name}"),
         }
     }
 
@@ -65,6 +100,11 @@ impl KeyStore for CloudKeys<'_> {
             Scope::User => String::new(),
             Scope::Organization { .. } => " in your organization".to_owned(),
             Scope::Project { name, .. } => format!(" in project {name}"),
+            Scope::ProjectEnvironment {
+                project_name,
+                env_name,
+                ..
+            } => format!(" in {project_name} · {env_name}"),
         }
     }
 
@@ -72,6 +112,26 @@ impl KeyStore for CloudKeys<'_> {
         match &self.scope {
             Scope::User | Scope::Organization { .. } => format!("Secret {key} set."),
             Scope::Project { name, .. } => format!("Secret {key} set in project {name:?}."),
+            Scope::ProjectEnvironment {
+                project_name,
+                env_name,
+                overrides_project,
+                ..
+            } => {
+                let style =
+                    crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                        .stderr_style();
+                let done = style.status(crate::output::Status::Done);
+                let sep = style.separator();
+                let first = format!("{done} Secret {key} set in {project_name}{sep}{env_name}");
+                if *overrides_project {
+                    format!(
+                        "{first}\n  It overrides {project_name}'s {key} for Sandboxes that select {project_name}/{env_name}."
+                    )
+                } else {
+                    first
+                }
+            }
         }
     }
 
@@ -81,6 +141,16 @@ impl KeyStore for CloudKeys<'_> {
             Scope::Organization { org_id } => self.client.list_org_secrets(org_id).await?,
             Scope::Project { org_id, id, .. } => {
                 self.client.list_project_secrets(org_id, id).await?
+            }
+            Scope::ProjectEnvironment {
+                org_id,
+                project_id,
+                env_id,
+                ..
+            } => {
+                self.client
+                    .list_project_environment_secrets(org_id, project_id, env_id)
+                    .await?
             }
         };
         Ok(secrets.into_iter().find(|secret| secret.key == key))
@@ -122,6 +192,19 @@ impl KeyStore for CloudKeys<'_> {
                     .write_project_secret(org_id, id, key, &value, binding)
                     .await,
                 "set secret",
+            ),
+            Scope::ProjectEnvironment {
+                org_id,
+                project_id,
+                env_id,
+                ..
+            } => (
+                client
+                    .write_project_environment_secret(
+                        org_id, project_id, env_id, key, &value, binding,
+                    )
+                    .await,
+                "set project environment secret",
             ),
         };
         written.map_err(|error| error.context(context))?;
