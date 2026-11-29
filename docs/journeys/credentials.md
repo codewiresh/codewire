@@ -26,7 +26,7 @@ observed**.
 | `cred-sign-in-screen` | partly observed, #4885 at aea6abdb8, 2026-11-16 (steps 1 and 2 for Claude and Codex at a pty; GitHub, `cw login`, piped, `TERM=dumb` and SSH not yet observed) | not yet observed | not yet observed |
 | `profile-revisions` | not yet observed | not yet observed | not yet observed |
 | `profile-default` | not yet observed | not yet observed | not yet observed |
-| `profile-edit-live` | not yet observed | not yet observed | failed on Dev, 2026-11-29, Dev source `8c68d9ecd4`: editing a personal profile bound to a running Pod-scoped Sandbox returned 503 because Postgres trigger `codewire_workspace_binding_immutable` rejected `sync_live_workspace_binding`'s `UPDATE`; reselect via `cw --cloud update --profile` and mid-run revoke passed (#6197) |
+| `profile-edit-live` | not yet observed | not yet observed | failed on Dev, 2026-11-29, Dev source `5f93780a58` (`#6774`): the HTTP 503 trigger failure from `8c68d9ecd4` is fixed (`set anthropic` exits 0 and advances `profile_revision` `1→2` and `2→3` while the Sandbox stays running), but immediately after the live edit (and 8+ min later) every `cw --cloud exec` and `cw --cloud run` into that running Sandbox fails with `environment launch denied or expired` until `cw --cloud stop` + `start` (#6736) |
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
@@ -1346,9 +1346,10 @@ appears after the page has loaded.
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
 Live hot-sync of personal profile and secret edits shipped in #6736 / #6745
-(`f883f3a943`), but failed its first Dev walk on `8c68d9ecd4` (see Observed
-below); slot-only in-place placeholder reuse and edit-impact counts remain
-tracked in #6339.
+(`f883f3a943`) with a follow-up trigger migration in #6774 (`5f93780a58`), but
+still fails on Dev `5f93780a58` for post-edit launches (see Observed below);
+slot-only in-place placeholder reuse and edit-impact counts remain tracked in
+#6339.
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the
@@ -1445,10 +1446,31 @@ tracked in #6339.
       `401`, `provider_requests=1`), via both `curl` and Claude Code
       `2.1.332`. Revoking key B mid-run then answered `403 credential_revoked`
       (`cache=bypass`, `provider_requests=0`) via both `curl` and Claude Code.
-    - Not yet observed: live hot-sync succeeding after fixing the
-      `sandbox_workspace_bindings` immutability trigger, plain secret edits,
-      `unset`, stopped-Sandbox advance, direct-delivery confirmation,
+    - Not yet observed: live hot-sync succeeding without restart, plain secret
+      edits, `unset`, stopped-Sandbox advance, direct-delivery confirmation,
       organization profiles, and local VMs.
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `5f93780a58` (includes `#6774`
+    migration `0072_workspace_binding_live_hotsync.sql`, `codewire/deploy`
+    `9440a6c790`), `cw` v0.4.26, with a temporary scratch Sandbox
+    (`walk6774-20261129`), scratch personal profile (`walk6774-profile`), and
+    two synthetic Anthropic API keys (`walk6774-key-a`, `walk6774-key-b`; all
+    scratch objects deleted by exact id afterwards; recorded on #6736):
+    - **Trigger 503 fixed:** `cw credentials --cloud --profile id:… set
+      anthropic id:…` succeeded (`exit 0`, no HTTP 503) while the bound
+      Sandbox was running; `cw --cloud info --output json` confirmed
+      `state: running`, `operation_generation: 1`, and
+      `source_selection.profile_revision` advanced `1→2` with no restart.
+    - **New failure after live edit (`environment launch denied or expired`):**
+      immediately after the live edit (and still 8+ minutes later with no
+      restart), every `cw --cloud exec` and `cw --cloud run` into that running
+      Sandbox failed with `environment launch denied or expired` (`exit 1`).
+    - **Stop/start recovery and second reproduction:** running `cw --cloud stop`
+      then `cw --cloud start` on the same Sandbox restored `cw --cloud exec`
+      immediately (fresh Pod bound to revision 2, projecting `ANTHROPIC_AUTH_TOKEN`
+      with a 48-character `cwp1_` placeholder). A second live edit
+      (`set anthropic` back to key A, advancing `profile_revision` `2→3`)
+      succeeded (`exit 0`) and immediately reproduced
+      `environment launch denied or expired` on `cw --cloud exec`.
 
 ## 18. `cred-creator-departed`: a Sandbox whose creator left, was removed or was disabled
 

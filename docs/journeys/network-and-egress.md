@@ -43,7 +43,7 @@ separately.
 | `learn-mode` | #4015 | after launch | after launch | after launch | after launch |
 | `agent-vm-interception` | #3999 (#4809, #4884, #4812, #4887) | partly observed 2026-11-18, source 582326b40 (an API key; the smoke), and the first command after a start, 2026-11-25, source 569a5c7a53 (#6123) | partly observed: the first command after a start, 2026-11-25, source 3e020c3405 (#6123) | n/a | n/a |
 | `agent-vm-platform-profile` | #4909 | not yet observed | no command yet | n/a | n/a |
-| `agent-claude` | #3999, #4001 | no command yet | partly observed 2026-11-19, v0.4.24 | partly observed 2026-11-29, Dev source `8c68d9ecd4` (Claude Code 2.1.332: expired sign-in refreshed server-side 23→24, placeholder login file, `claude -p` answered `WALKOK`; finding: `platform.claude.com` omitted from issued interception leaves; `/status` and `/usage` not walked; #6197) | no command yet |
+| `agent-claude` | #3999, #4001 | no command yet | partly observed 2026-11-19, v0.4.24 | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, after `8c68d9ecd4`): Claude Code 2.1.332 with real sign-in `claude-login` — `platform.claude.com:443` serves `Codewire hosted egress CA` leaf with `DNS:platform.claude.com`, `claude -p` answered `WALKOK`, backdated `expiresAt` refreshed via `POST /v1/oauth/token` and answered `REFRESHOK` with stable `cwp1_` placeholder and rotated marker (`expires_in=315360000`), non-marker `POST /v1/oauth/token` and `GET /oauth/authorize` refused `403`; `/status` and `/usage` not walked (#6197) | no command yet |
 | `agent-codex` | #3999, #4001 | no command yet | partly observed 2026-11-19, source 8f3a2d502 | partly observed 2026-11-29, Dev source `8c68d9ecd4` (`codex-cli 0.160.0`: placeholder `auth.json`, `codex exec` `ok`, own refresh at `auth.openai.com/oauth/token` after backdated `last_refresh` answered locally with same placeholder and `provider_requests=0`, non-marker refresh and `/authorize` refused `403 invalid_request`; `/status`, routed origin and revoked refresh not walked; #6197) | no command yet |
 | `agent-codex-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-claude-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
@@ -53,7 +53,7 @@ separately.
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
-| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `8c68d9ecd4` (#6197: server-side Claude sign-in refresh 23→24 with `claude -p`, Codex `auth.openai.com` managed refresh and 403 refusals, synthetic Anthropic swap, `cw update` reselect and mid-run revoke with `curl` and `claude -p`; findings: live personal profile edit returns 503 via `codewire_workspace_binding_immutable`, and `platform.claude.com` is omitted from issued leaves) | no command yet |
+| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736) | no command yet |
 | `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), and 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
@@ -1399,11 +1399,33 @@ is #4798.
       `ANTHROPIC_BASE_URL` unset;
     - `claude -p` (Claude Code `2.1.332`) answered `WALKOK` (`exit=0`) with no
       restart and no sign-in prompt;
-    - **finding:** probing `POST https://platform.claude.com/v1/oauth/token`
-      dropped the TLS handshake (`http=000`, `openssl s_client` failed) because
+    - **finding (fixed in #6774 / `5f93780a58`):** probing
+      `POST https://platform.claude.com/v1/oauth/token` on `8c68d9ecd4` dropped
+      the TLS handshake (`http=000`, `openssl s_client` failed) because
       `front_door_hosts()` bound `platform.claude.com` for `v2:55` while
       `RouteHost::interceptable_when()` omitted `CLAUDE_TOKEN_HOST` from the
       issued interception leaves.
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `5f93780a58` (`#6774`,
+    `codewire/deploy` `9440a6c790`), `cw` v0.4.26, binding existing real Claude
+    sign-in `claude-login` into a temporary scratch personal profile and Sandbox
+    (`walk6774-20261129`, cleaned up by exact id afterwards; #6197):
+    - `openssl s_client -connect platform.claude.com:443 -servername platform.claude.com`
+      succeeded with `issuer=CN = Codewire hosted egress CA` and SAN
+      `DNS:api.anthropic.com, DNS:api.github.com, DNS:github.com, DNS:platform.claude.com`;
+    - `~/.claude/.credentials.json` held a 48-character `cwp1_` access token and
+      66-character `codewire-managed-no-refr…` refresh marker; `claude -p`
+      (Claude Code `2.1.332`) answered `WALKOK` (`exit=0`);
+    - backdating `claudeAiOauth.expiresAt` from `1795978797000` to `1000` and
+      running `claude -p` succeeded (`REFRESHOK`, `exit=0`) with no restart and
+      no sign-in prompt, keeping the exact same `cwp1_` access token hash while
+      updating `expiresAt` to `2111317553594`;
+    - direct probes confirmed managed refresh `POST https://platform.claude.com/v1/oauth/token`
+      (with `grant_type=refresh_token`, the managed marker, and `client_id`)
+      answered `HTTP 200` with the same 48-character `cwp1_` access token, a
+      rotated 66-character managed refresh marker, `expires_in=315360000`, and
+      `token_type=Bearer`; omitting `client_id` returned `HTTP 400
+      {"error":"invalid_request"}`; non-marker `POST /v1/oauth/token` and
+      `GET /oauth/authorize` each returned `HTTP 403 {"error":"invalid_request"}`.
 
   Not yet observed: the search for the real token on a sign-in, `/status` and
   `/usage` on Dev, a local session across a token refresh, a revocation of a
@@ -2599,11 +2621,35 @@ arguments hold no real token, and the hosted sign-in exception is not used
        omitted `CLAUDE_TOKEN_HOST` from the signed leaf hosts, so direct TLS
        connections to `platform.claude.com:443` (Claude Code's own managed
        refresh endpoint) dropped the handshake (`http=000`).
-  - **Not yet observed:** live personal profile hot-sync after the trigger fix,
-    Claude's own managed refresh at `platform.claude.com` after the leaf fix,
-    `/usage` and plan display on Dev, GitHub push, OpenAI API key, routed
-    Codex origins, multi-user isolation, `cw-egress` rollout mid-session, and
-    the remaining fault states above.
+  - **Re-walk on Dev `5f93780a58` (`#6774`, `codewire/deploy` `9440a6c790`,
+    2026-11-29, `cw` v0.4.26; temporary scratch Sandbox `walk6774-20261129`,
+    scratch profile `walk6774-profile`, and two synthetic Anthropic keys all
+    deleted by exact id afterwards):**
+    1. **Claude's own managed refresh at `platform.claude.com:443` passed
+       (#6197):** binding existing real sign-in `claude-login` into the scratch
+       profile produced an interception leaf signed by `Codewire hosted egress
+       CA` with `DNS:platform.claude.com` in SAN; `claude -p` (`2.1.332`)
+       answered `WALKOK`, backdating `claudeAiOauth.expiresAt` to `1000`
+       refreshed cleanly (`REFRESHOK`, `expiresAt=2111317553594`, same `cwp1_`
+       placeholder hash, no sign-in prompt or restart), direct managed
+       `POST /v1/oauth/token` with `client_id` returned `200` (`expires_in=315360000`,
+       rotated marker), and non-marker `POST /v1/oauth/token` and
+       `GET /oauth/authorize` each returned `403 {"error":"invalid_request"}`.
+    2. **Live personal profile hot-sync (#6736) — trigger 503 fixed, new
+       post-edit launch denial observed:** `cw credentials --cloud --profile
+       id:… set anthropic id:…` while `walk6774-20261129` was running now
+       succeeded (`exit 0`, no HTTP 503) and advanced `profile_revision`
+       (`1→2`, Sandbox stayed `running`, `operation_generation=1`), **but**
+       immediately afterwards (and still 8+ minutes later with no restart)
+       every `cw --cloud exec` and `cw --cloud run` into that running Sandbox
+       failed with `environment launch denied or expired`. Stopping and
+       starting the Sandbox (`cw --cloud stop` + `start`) restored `cw --cloud
+       exec` immediately, and a second live edit (`2→3`) reproduced
+       `environment launch denied or expired` again.
+  - **Not yet observed:** live personal profile hot-sync succeeding without
+    restart (#6736), `/usage` and plan display on Dev, GitHub push, OpenAI API
+    key, routed Codex origins, multi-user isolation, `cw-egress` rollout
+    mid-session, and the remaining fault states above.
 
 ## `hosted-enforcement`: a hosted Sandbox proves its egress is enforced
 
