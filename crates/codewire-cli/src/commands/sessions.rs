@@ -1212,6 +1212,7 @@ async fn stop_one(
         .await?;
         return Ok((stopped, true));
     }
+    #[cfg(unix)]
     if matches!(target, EnvironmentSessionTarget::NativeLocal { .. }) && managed_session(session) {
         return Ok((agents::stop_native_managed(target, session).await?, true));
     }
@@ -1281,6 +1282,7 @@ pub(crate) async fn handle_restart_command(
             cleanup_unknown_refusal(&SessionPlace::of(&target), &session_reference(&session))
         );
     }
+    #[cfg(unix)]
     if matches!(target, EnvironmentSessionTarget::NativeLocal { .. }) && managed_session(&session) {
         let restarted = agents::restart_native_managed(&target, &session).await?;
         return print_environment_sessions(std::slice::from_ref(&restarted), args.output);

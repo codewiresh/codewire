@@ -14,6 +14,7 @@ use super::*;
 
 #[cfg(target_os = "macos")]
 mod filevault;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) mod interception;
 
 #[derive(Debug, Args)]
@@ -341,6 +342,7 @@ async fn restore(
 }
 
 use crate::commands::progress::terminal_text;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_local_vmm::control::v1;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_local_vmm::supervisor_client::{
@@ -468,6 +470,7 @@ pub(crate) fn admit_uncleared_boot(
 
 /// Refuses a VM checkpoint this cw cannot restore, such as one taken under an
 /// earlier runtime (#4980), with the command that removes it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn refuse_unrestorable(checkpoint: &v1::Checkpoint, verb: &str) -> anyhow::Result<()> {
     if checkpoint.unrestorable_reason.is_empty() {
         return Ok(());
@@ -486,6 +489,7 @@ pub(super) fn refuse_unrestorable(checkpoint: &v1::Checkpoint, verb: &str) -> an
 /// lock (#5976): macOS releases the saved state's key only while the Mac is
 /// unlocked, and the failed restore leaves the source in error until it is
 /// stopped. A lock before the restore is refused up front by the supervisor.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn locked_restore_failure(source: &str, status: &tonic::Status) -> Option<anyhow::Error> {
     let vm_failed = codewire_local_vmm::supervisor_client::operation_error_code(status)
         == Some("start_vmm_start_failed");
@@ -500,6 +504,7 @@ fn locked_restore_failure(source: &str, status: &tonic::Status) -> Option<anyhow
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn print_warnings(checkpoint: &v1::Checkpoint) {
     for warning in &checkpoint.warnings {
         eprintln!("Note: {}.", terminal_text(warning));
@@ -532,6 +537,7 @@ fn created_at(unix_ms: i64) -> String {
         .unwrap_or_else(|| unix_ms.to_string())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn created_text(checkpoint: &v1::Checkpoint) -> String {
     let timings = checkpoint.timings.unwrap_or_default();
     format!(
@@ -546,6 +552,7 @@ fn created_text(checkpoint: &v1::Checkpoint) -> String {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn list_text(checkpoints: &[v1::Checkpoint]) -> String {
     if checkpoints.is_empty() {
         return "No VM checkpoints. Make one of a running local VM with `cw checkpoint create ENV`."
@@ -614,6 +621,7 @@ fn list_text(checkpoints: &[v1::Checkpoint]) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn inspect_text(checkpoint: &v1::Checkpoint) -> String {
     let timings = checkpoint.timings.unwrap_or_default();
     let mut lines = vec![
@@ -732,6 +740,7 @@ struct TimingsView {
     total_us: u64,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl From<&v1::Checkpoint> for CheckpointView {
     fn from(checkpoint: &v1::Checkpoint) -> Self {
         let timings = checkpoint.timings.unwrap_or_default();

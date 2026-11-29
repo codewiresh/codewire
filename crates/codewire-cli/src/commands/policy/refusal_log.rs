@@ -67,6 +67,7 @@ enum Reason {
 }
 
 impl Reason {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn parse(source: i32, code: &str) -> Option<Self> {
         use codewire_local_vmm::control::v1::EgressRefusalSource as Source;
         match Source::try_from(source).ok()? {
@@ -75,6 +76,18 @@ impl Reason {
                 .find(|reason| reason.code() == code)
                 .map(Self::Network),
             Source::Credentials => RefusalCode::from_code(code).map(Self::Credentials),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn parse(source: i32, code: &str) -> Option<Self> {
+        match source {
+            0 | 1 => RefusalReason::ALL
+                .into_iter()
+                .find(|reason| reason.code() == code)
+                .map(Self::Network),
+            2 => RefusalCode::from_code(code).map(Self::Credentials),
+            _ => None,
         }
     }
 
@@ -132,6 +145,7 @@ struct Row {
 
 impl Row {
     /// `None` for a row this cw can't read, which it leaves out.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn parse(refusal: &codewire_local_vmm::control::v1::EgressRefusal) -> Option<Self> {
         use codewire_local_vmm::control::v1::EgressRefusalProtocol as Wire;
         use codewire_local_vmm::control::v1::egress_refusal::Destination as WireDestination;

@@ -2839,6 +2839,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/select/dispatch-source.sh|scripts/ci/tests/test-dispatch-source.sh|\
       scripts/ci/select/main-push-switch.sh|scripts/ci/select/last-scheduled-run.py|\
       scripts/ci/tests/test-cw-install.py|\
+      scripts/ci/release/cw_windows_package.py|scripts/ci/tests/test-cw-windows-packaging.py|\
       scripts/ci/tests/test-fetch-openbao-releases-r2-credentials.sh|\
       scripts/ci/tests/test-fetch-openbao-release-signing-key.sh|\
       scripts/ci/tests/test-fetch-openbao-macos-signing.sh|scripts/ci/tests/test-sign-macos-cw.sh|\
@@ -2902,7 +2903,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/release/wait-for-production-accepted.sh|scripts/ci/tests/test-wait-for-production-accepted.sh|\
       scripts/ci/release/verify-release-support-pair.sh|scripts/ci/tests/test-verify-release-support-pair.sh|\
       apps/cli/GPG_PUBLIC_KEY.asc|\
-      apps/cli/README.md|apps/cli/install.sh|scripts/dev/test-cw-release-update.py|\
+      apps/cli/README.md|apps/cli/install.sh|apps/cli/install.ps1|scripts/dev/test-cw-release-update.py|\
       apps/cli/nfpm.yaml|install.sh)
         select_token release
         recognized=true

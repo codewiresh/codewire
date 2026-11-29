@@ -5,19 +5,25 @@
 //! changes a version store. Incoming releases require the complete signed
 //! identity; development self-identification also admits matching GNU targets.
 
+#[cfg(unix)]
 use std::fs::{File, Metadata};
+#[cfg(unix)]
 use std::io::{self, Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use crate::sha256::Sha256;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use crate::identity::{Arch, Os, Platform, canonical_json, is_sha256_hex, valid_package_version};
+#[cfg(unix)]
 use crate::identity::{
-    Arch, CwPayloadIdentity, EXECUTABLE_HEADER_BYTES, MAX_EXECUTABLE_BYTES, Os,
-    PAYLOAD_SCHEMA_VERSION, PROTOCOL_VERSION, Platform, RECORD_VERSION, canonical_json,
-    is_sha256_hex, valid_package_version,
+    CwPayloadIdentity, EXECUTABLE_HEADER_BYTES, MAX_EXECUTABLE_BYTES, PAYLOAD_SCHEMA_VERSION,
+    PROTOCOL_VERSION, RECORD_VERSION,
 };
 
 fn validate_marker(marker: &[u8]) -> anyhow::Result<()> {
@@ -31,6 +37,7 @@ fn validate_marker(marker: &[u8]) -> anyhow::Result<()> {
 const MAX_RECORD_JSON: usize = 1024;
 const MAX_TARGET: usize = 64;
 const MAX_RUSTC: usize = 128;
+#[cfg(unix)]
 const SCAN_CHUNK: usize = 1024 * 1024;
 
 /// A decoded build record. The source fields are absent only for a build
@@ -131,6 +138,7 @@ impl BuildRecord {
 /// only; the framed record is decoded and bound to these exact bytes.
 /// Refuses a build without source provenance, a target for another
 /// platform, and bytes that do not hold `record` and its marker exactly once.
+#[cfg(unix)]
 pub fn identify(
     file: &mut File,
     path: &Path,
@@ -200,6 +208,7 @@ pub fn target_platform(target: &str) -> Option<Platform> {
     Some(Platform::new(os, arch))
 }
 
+#[cfg(unix)]
 struct Scan {
     sha256: String,
     size: u64,
@@ -211,6 +220,7 @@ struct Scan {
 /// Admit downloaded bytes without executing them. The expected record is
 /// assembled from the signed identity and trusted caller-owned marker.
 /// `path` is diagnostic only. The caller owns scratch ancestry and bindings.
+#[cfg(unix)]
 pub fn admit_incoming(
     file: &mut File,
     path: &Path,
@@ -267,6 +277,7 @@ pub fn admit_incoming(
 
 /// The release producer's musl contract: no interpreter or needed library.
 /// Read only bounded tables from the same held stream that is then hashed.
+#[cfg(unix)]
 fn admit_static_elf(file: &File, size: u64) -> anyhow::Result<()> {
     let mut header = [0_u8; 64];
     file.read_exact_at(&mut header, 0)
@@ -320,6 +331,7 @@ fn admit_static_elf(file: &File, size: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn scan_file(file: &mut File, path: &Path, record: &[u8], marker: &[u8]) -> anyhow::Result<Scan> {
     BuildRecord::decode(record, marker)?;
     file.seek(SeekFrom::Start(0))
@@ -390,6 +402,7 @@ fn scan_file(file: &mut File, path: &Path, record: &[u8], marker: &[u8]) -> anyh
     })
 }
 
+#[cfg(unix)]
 fn read_some(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
         match file.read(buffer) {
@@ -399,6 +412,7 @@ fn read_some(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[cfg(unix)]
 fn unchanged(before: &Metadata, after: &Metadata) -> bool {
     (
         before.dev(),
@@ -419,6 +433,7 @@ fn unchanged(before: &Metadata, after: &Metadata) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     const PREFIX: usize = 8;
     let Some(last) = haystack.len().checked_sub(needle.len()) else {
@@ -437,7 +452,7 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

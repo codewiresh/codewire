@@ -110,7 +110,9 @@ impl ResolvePaths {
                 if value.is_empty()
                     || value.len() > 4096
                     || value.chars().any(char::is_control)
-                    || value.split('/').any(|part| matches!(part, "." | ".."))
+                    || value
+                        .split(['/', '\\'])
+                        .any(|part| matches!(part, "." | ".."))
                     || !path.is_absolute()
                     || path.parent().is_none()
                 {
@@ -132,10 +134,26 @@ impl ResolvePaths {
 }
 
 fn home_dir(env: &impl Env) -> PathBuf {
-    env.var("HOME")
-        .and_then(non_empty)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/.codewire-home"))
+    if let Some(home) = env.var("HOME").and_then(non_empty) {
+        return PathBuf::from(home);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = env.var("USERPROFILE").and_then(non_empty) {
+            return PathBuf::from(profile);
+        }
+        if let (Some(drive), Some(path)) = (
+            env.var("HOMEDRIVE").and_then(non_empty),
+            env.var("HOMEPATH").and_then(non_empty),
+        ) {
+            return PathBuf::from(format!("{drive}{path}"));
+        }
+        return std::env::temp_dir().join(".codewire-home");
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp/.codewire-home")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

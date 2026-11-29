@@ -11,26 +11,54 @@
 //! credential paths there keep their own `close_range`.
 //!
 //! The crate's clippy.toml disallows every other way to fork, spawn or exec.
-//! cw builds only for Linux and macOS, the targets where it depends on
-//! codewire-local-vmm, so there is no other branch.
+//! On non-Unix targets (Windows), `codewire-local-vmm` is omitted and the
+//! constructors delegate directly to `Command::new`, since Windows does not
+//! inherit Unix file descriptors across fork/exec.
 
 use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::RawFd;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) type RawFd = i32;
 
 /// A child as a `std::process::Command`, inheriting past stdio only `keep`.
 /// A hook the caller adds runs after the sweep.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn command(program: impl AsRef<OsStr>, keep: &[RawFd]) -> std::process::Command {
     codewire_local_vmm::swept_command(program, keep)
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "non-Unix platforms do not inherit Unix descriptors across fork/exec (#6242)"
+)]
+pub(crate) fn command(program: impl AsRef<OsStr>, _keep: &[RawFd]) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
 /// [`command`] as a `tokio::process::Command`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn tokio_command(program: impl AsRef<OsStr>, keep: &[RawFd]) -> tokio::process::Command {
     codewire_local_vmm::swept_tokio_command(program, keep)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "non-Unix platforms do not inherit Unix descriptors across fork/exec (#6242)"
+)]
+pub(crate) fn tokio_command(
+    program: impl AsRef<OsStr>,
+    _keep: &[RawFd],
+) -> tokio::process::Command {
+    tokio::process::Command::new(program)
 }
 
 /// Replace this process with `command`, which must come from [`command`]:
 /// exec runs its hooks, the sweep first, in this process before it execs.
 /// It returns only the error of an exec that failed.
+#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "the crate's one exec, of a command built by `command` (#6242)"

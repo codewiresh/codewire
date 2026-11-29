@@ -90,6 +90,9 @@ pub(crate) fn refused_for_tests(api_key: bool) -> anyhow::Error {
 /// Prints a failed command's error on stderr in the one shape. With
 /// `--output json` it prints the chain alone, as before, with no mark.
 pub fn report_error(error: &anyhow::Error) {
+    if crate::wsl_delegate::exit_code(error).is_some() {
+        return;
+    }
     if json_requested(std::env::args_os().skip(1)) {
         eprintln!("{error:#}");
         if let Some(id) = trace_id(error) {

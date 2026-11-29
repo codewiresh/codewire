@@ -900,6 +900,7 @@ source "$ROOT/scripts/ci/verify/side-by-side.sh"
 run_side_by_side <<'SUITES'
 "$ROOT/scripts/ci/tests/test-verify-cw-release-signing-key.sh"
 python3 -B "$ROOT/scripts/ci/tests/test-cw-install.py" >/dev/null 2>&1 || { echo 'public installer tests failed' >&2; exit 1; }
+python3 -B "$ROOT/scripts/ci/tests/test-cw-windows-packaging.py" >/dev/null 2>&1 || { echo 'Windows packaging and installer tests failed' >&2; exit 1; }
 "$ROOT/scripts/ci/tests/test-publish-cw-release.sh"
 python3 -B "$ROOT/scripts/ci/tests/test-cli-release-workflow.py"
 python3 -B "$ROOT/scripts/ci/tests/test-cw-release-delivery.py" >/dev/null 2>&1 || { echo 'cw release delivery tests failed' >&2; exit 1; }

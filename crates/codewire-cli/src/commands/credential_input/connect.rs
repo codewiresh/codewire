@@ -9,7 +9,24 @@ use std::io::IsTerminal as _;
 
 use anyhow::Context as _;
 use clap::{Args, ValueEnum};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_credential_broker::provider_oauth::{ProviderRevocation, RevocationFailure};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::commands) enum ProviderRevocation {
+    Confirmed,
+    Failed(RevocationFailure),
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::commands) enum RevocationFailure {
+    Refused(u16),
+    Unreadable,
+    #[allow(dead_code)]
+    Unavailable,
+}
 
 use super::CredentialExecution;
 use crate::commands::{OutputFormat, prompt_confirm_default_no};

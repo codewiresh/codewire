@@ -273,16 +273,23 @@ pub(crate) async fn handle_vscode_command(
     );
     // The editor connects through the placement-qualified alias, by ID.
     let (host, shown) = if local {
-        let environment = match alias {
-            Some(alias) => local_ssh_target(alias).await?,
-            None => super::native::native_ssh_target(None).await?,
-        };
-        // Refused here, not as an opaque Remote-SSH failure in the editor.
-        super::native::ensure_native_running(&environment)?;
-        super::native::ensure_native_ssh().await?;
-        (
-            format!("{LOCAL_ALIAS_PREFIX}{}", environment.id),
-            environment.name,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let environment = match alias {
+                Some(alias) => local_ssh_target(alias).await?,
+                None => super::native::native_ssh_target(None).await?,
+            };
+            // Refused here, not as an opaque Remote-SSH failure in the editor.
+            super::native::ensure_native_running(&environment)?;
+            super::native::ensure_native_ssh().await?;
+            (
+                format!("{LOCAL_ALIAS_PREFIX}{}", environment.id),
+                environment.name,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!(
+            "local VMs run inside WSL2 on Windows; use `cw --local vscode` or connect from WSL2"
         )
     } else {
         let env = OsEnv;

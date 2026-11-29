@@ -47,12 +47,24 @@ async fn shell(
         if let Some(alias) = alias {
             alias.check_placement(globals.placement)?;
             if alias.is_local(globals.placement) {
-                let environment = local_ssh_target(alias).await?;
-                return super::super::native::native_pipe_ssh(&environment).await;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let environment = local_ssh_target(alias).await?;
+                    return super::super::native::native_pipe_ssh(&environment).await;
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                anyhow::bail!(
+                    "local VM SSH ProxyCommand runs inside WSL2 on Windows; use `cw --local shell --stdio`"
+                );
             }
         }
         if globals.placement == Some(EnvironmentPlacement::Local) {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             return super::super::native::native_shell_stdio(None).await;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            anyhow::bail!(
+                "local VM SSH ProxyCommand runs inside WSL2 on Windows; use `cw --local shell --stdio`"
+            );
         }
         return handle_shell_stdio(globals, environment.as_deref()).await;
     }

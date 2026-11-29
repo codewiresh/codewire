@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use codewire_access::{CredentialAuthKind, CredentialStatus, Owner};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use codewire_access::Owner;
+use codewire_access::{CredentialAuthKind, CredentialStatus};
 use codewire_client as rpc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_local_credentials::{
     AccessProfileRecord, AccessProfileRevisionRecord, CredentialRecord,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_protected_store::{ProtectedStoreBackend, ProtectedStorePersistence};
 use serde::Serialize;
 
@@ -48,6 +52,7 @@ pub(in crate::commands) struct CredentialView {
     updated_at_unix_ms: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl From<&CredentialRecord> for CredentialView {
     fn from(record: &CredentialRecord) -> Self {
         Self {
@@ -203,6 +208,7 @@ fn cloud_status(credential: &rpc::Credential) -> anyhow::Result<&'static str> {
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn owner_label(value: &Owner) -> String {
     match value {
         Owner::User(id) => format!("user/{id}"),
@@ -230,6 +236,7 @@ pub(in crate::commands) fn status_label(value: CredentialStatus) -> &'static str
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn persistence_label(value: ProtectedStorePersistence) -> &'static str {
     match value {
         ProtectedStorePersistence::OperatingSystem => "operating_system",
@@ -707,6 +714,7 @@ pub(in crate::commands) fn print_credentials(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn print_local_credentials(
     records: &[CredentialRecord],
     store: Option<ProtectedStoreBackend>,
@@ -718,6 +726,7 @@ pub(in crate::commands) fn print_local_credentials(
 
 /// Local records as listed, each naming its store's backend where the
 /// listing knows it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn local_views(
     records: &[CredentialRecord],
     store: Option<ProtectedStoreBackend>,
@@ -749,6 +758,7 @@ pub(in crate::commands) fn print_cloud_credentials(
 }
 
 /// Which local credentials each local profile selects.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn local_uses(profiles: &[AccessProfileRecord]) -> Uses {
     let mut uses = Uses::new();
     for record in profiles {
@@ -894,6 +904,7 @@ pub(in crate::commands) struct AccessProfileView {
 }
 
 impl AccessProfileView {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::commands) fn current(record: &AccessProfileRecord) -> Self {
         Self::local(
             &record.profile,
@@ -903,6 +914,7 @@ impl AccessProfileView {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::commands) fn revision(record: &AccessProfileRevisionRecord) -> Self {
         Self::local(
             &record.profile,
@@ -912,6 +924,7 @@ impl AccessProfileView {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn local(
         profile: &codewire_access::AccessProfile,
         profile_created_at_unix_ms: u64,
@@ -977,6 +990,7 @@ impl AccessProfileView {
 /// name, by credential id.
 pub(in crate::commands) type Names = BTreeMap<String, String>;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn local_names(records: &[CredentialRecord]) -> Names {
     records
         .iter()
@@ -1016,6 +1030,7 @@ pub(in crate::commands) fn print_cloud_profiles(
 }
 
 /// Local profiles with the default first, as the cloud lists them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn print_local_profiles(
     records: &[AccessProfileRecord],
     names: &Names,
@@ -1031,6 +1046,7 @@ pub(in crate::commands) fn print_local_profiles(
 }
 
 /// One profile's revisions: the revision first, then what each held.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) fn print_local_profile_revisions(
     records: &[AccessProfileRevisionRecord],
     names: &Names,

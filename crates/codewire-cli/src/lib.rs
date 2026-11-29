@@ -26,6 +26,7 @@ mod hosted_daemon;
 // Public only for the hosted guest fixture (`codewire-cli-bin`'s
 // `hosted_guest` example), which runs this loop without the daemon.
 pub mod hosted_egress;
+#[cfg(unix)]
 mod hosted_exec;
 #[cfg(target_os = "linux")]
 mod hosted_hibernate;
@@ -36,6 +37,7 @@ pub mod hosted_listener;
 #[cfg(target_os = "linux")]
 mod hosted_suspend;
 mod identity_token;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_runtime_pin;
 mod mesh;
 mod organization_client;
@@ -44,6 +46,10 @@ mod output;
 mod platform_cw_runtime;
 mod presentation;
 mod process;
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    path = "public_fetch_windows.rs"
+)]
 mod public_fetch;
 mod reworded;
 mod secret_client;
@@ -51,10 +57,16 @@ mod secret_client;
 mod snapshot_clear;
 mod tailnet_ssh;
 mod terminal_attach;
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    path = "update_windows.rs"
+)]
 mod update;
+mod wsl_delegate;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use commands::LocalMeshOwner;
+#[cfg(unix)]
 pub use hosted_exec::run_hosted_exec_from;
 #[cfg(target_os = "linux")]
 pub use platform_cw_runtime::redirect_from as redirect_platform_cw_default_from;
@@ -923,7 +935,8 @@ pub use error_report::report_error;
 /// says what continues in the background; 2 when `cw identity token` ran
 /// outside a cloud Sandbox; otherwise 1.
 pub fn failure_exit_code(error: &anyhow::Error) -> i32 {
-    commands::lifecycle_output::interrupted_exit_code(error)
+    wsl_delegate::exit_code(error)
+        .or_else(|| commands::lifecycle_output::interrupted_exit_code(error))
         .or_else(|| identity_token::exit_code(error))
         .unwrap_or(1)
 }
@@ -1030,14 +1043,17 @@ fn validate_member_mutation_flags(cli: &Cli) -> anyhow::Result<()> {
                     "member mutation flags require --member"
                 )
             }
+            #[cfg(unix)]
             Command::Interrupt(args) => anyhow::ensure!(
                 args.request_id.is_none() && args.expected_launch_generation.is_none(),
                 "member mutation flags require --member"
             ),
+            #[cfg(unix)]
             Command::Inbox(args) => anyhow::ensure!(
                 args.expected_launch_generation.is_none(),
                 "member mutation flags require --member"
             ),
+            #[cfg(unix)]
             Command::Msg(args) | Command::Steer(args) => anyhow::ensure!(
                 args.request_id.is_none() && args.expected_launch_generation.is_none(),
                 "member mutation flags require --member"
@@ -1067,6 +1083,10 @@ where
         placement,
         cli.member.is_some(),
     )?;
+    #[cfg(windows)]
+    if wsl_delegate::should_delegate(&cli, placement) {
+        return wsl_delegate::delegate(&args);
+    }
     validate_member_mutation_flags(&cli)?;
     validate_member_command(&cli)?;
     // Validate an explicitly selected Mesh state root before any ordinary
@@ -1259,6 +1279,7 @@ fn print_version() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn run_hosted_daemon() -> anyhow::Result<()> {
     use tracing_subscriber::EnvFilter;
 
@@ -1278,24 +1299,18 @@ async fn run_hosted_daemon() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(not(unix))]
+async fn run_hosted_daemon() -> anyhow::Result<()> {
+    anyhow::bail!("the hosted environment daemon requires Unix")
+}
+
 #[cfg(unix)]
 use hosted_daemon::run_bound_hosted_daemon;
 
-/// Binding mode needs a Unix daemon. This one refuses before any effect, so
-/// it never listens, bound or not (#3626).
-#[cfg(not(unix))]
-async fn run_bound_hosted_daemon(
-    _config: codewire_daemon::WorkspaceBindingConfig,
-) -> anyhow::Result<()> {
-    anyhow::bail!("workspace binding requires a Unix hosted daemon")
-}
-
-/// What a bound daemon wrote before it served; no such thing without Unix.
 #[cfg(unix)]
 type HostedDefaultsOutcome = codewire_daemon::workspace_defaults::DefaultsOutcome;
-#[cfg(not(unix))]
-type HostedDefaultsOutcome = std::convert::Infallible;
 
+#[cfg(unix)]
 async fn serve_hosted_daemon(
     config: codewire_daemon::Config,
     bound: bool,
@@ -1414,6 +1429,7 @@ async fn serve_hosted_daemon(
         .await
 }
 
+#[cfg(unix)]
 async fn hosted_daemon_shutdown_signal() {
     #[cfg(unix)]
     {

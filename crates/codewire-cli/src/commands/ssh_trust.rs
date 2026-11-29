@@ -46,11 +46,18 @@ async fn handle_ssh_known_hosts(globals: &Globals, host: &str) -> anyhow::Result
     let target = KnownHostsTarget::parse(host)?;
     target.alias().check_placement(globals.placement)?;
     let line = if target.is_local(globals.placement) {
-        let environment = local_ssh_target(target.alias()).await?;
-        local_known_hosts_line(
-            &target,
-            &super::native::native_ssh_host_key(&environment).await?,
-        )?
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let environment = local_ssh_target(target.alias()).await?;
+            local_known_hosts_line(
+                &target,
+                &super::native::native_ssh_host_key(&environment).await?,
+            )?
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!(
+            "local VM SSH host keys are managed inside WSL2 on Windows; use `cw --local ssh known-hosts`"
+        )
     } else {
         cloud_known_hosts_line(globals, &target).await?
     };
@@ -213,6 +220,7 @@ pub(crate) fn local_alias_not_found(environment_ref: &str) -> anyhow::Error {
 }
 
 /// The local VM a local alias, or a reference under `--local`, names.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn local_ssh_target(
     alias: SshAlias<'_>,
 ) -> anyhow::Result<codewire_local_vmm::control::v1::Environment> {

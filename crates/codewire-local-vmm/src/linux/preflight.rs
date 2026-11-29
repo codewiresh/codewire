@@ -102,12 +102,34 @@ pub struct HostProblem {
 pub(crate) struct HostFacts {
     pub root: bool,
     pub kvm: DeviceState,
+    pub wsl2: bool,
     /// `None` when the kernel has no Landlock or it is disabled.
     pub landlock_abi: Option<i32>,
     pub missing_e2fsprogs: Vec<&'static str>,
     /// e2fsprogs that a user other than root could change.
     pub untrusted_e2fsprogs: Vec<std::path::PathBuf>,
     pub git: bool,
+}
+
+/// Whether this Linux host is running inside Windows Subsystem for Linux 2.
+pub fn is_wsl2() -> bool {
+    let osrelease = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    let proc_version = fs::read_to_string("/proc/version").ok();
+    let wsl_interop = std::env::var_os("WSL_INTEROP").is_some() || Path::new("/run/WSL").exists();
+    is_wsl2_from(osrelease.as_deref(), proc_version.as_deref(), wsl_interop)
+}
+
+pub(crate) fn is_wsl2_from(
+    osrelease: Option<&str>,
+    proc_version: Option<&str>,
+    wsl_interop: bool,
+) -> bool {
+    let contains = |haystack: Option<&str>, needle: &str| {
+        haystack.is_some_and(|text| text.to_ascii_lowercase().contains(needle))
+    };
+    let wsl2_kernel = contains(osrelease, "wsl2") || contains(proc_version, "wsl2");
+    let microsoft_kernel = contains(osrelease, "microsoft") || contains(proc_version, "microsoft");
+    wsl2_kernel || (microsoft_kernel && wsl_interop)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +169,7 @@ pub fn host_prerequisites() -> Vec<HostProblem> {
     host_problems(&HostFacts {
         root: current_uid() == 0,
         kvm: device("/dev/kvm"),
+        wsl2: is_wsl2(),
         landlock_abi: landlock_abi().ok(),
         missing_e2fsprogs,
         untrusted_e2fsprogs,
@@ -169,17 +192,25 @@ pub(crate) fn host_problems(facts: &HostFacts) -> Vec<HostProblem> {
             "run cw as your own user; local VMs never run as root",
         );
     }
-    match facts.kvm {
-        DeviceState::Usable => {}
-        DeviceState::Missing => required(
+    match (facts.kvm, facts.wsl2) {
+        (DeviceState::Usable, _) => {}
+        (DeviceState::Missing, true) => required(
+            "KVM is not available in WSL2 (/dev/kvm does not exist)".to_owned(),
+            "enable nested virtualization for WSL2: add `[wsl2]` and `nestedVirtualization=true` to `%USERPROFILE%\\.wslconfig` on Windows, run `wsl --shutdown` in PowerShell, then reopen WSL2 (and ensure Intel VT-x or AMD-V is enabled in firmware)",
+        ),
+        (DeviceState::Missing, false) => required(
             "KVM is not available (/dev/kvm does not exist)".to_owned(),
             "enable hardware virtualization (Intel VT-x or AMD-V) in the firmware and load the kvm_intel or kvm_amd module; inside a VM, enable nested virtualization",
         ),
-        DeviceState::Denied => required(
+        (DeviceState::Denied, true) => required(
+            "you cannot open /dev/kvm in WSL2".to_owned(),
+            "add yourself to the kvm group: `sudo usermod -aG kvm \"$USER\"`, then run `wsl --shutdown` in PowerShell and reopen WSL2",
+        ),
+        (DeviceState::Denied, false) => required(
             "you cannot open /dev/kvm".to_owned(),
             "add yourself to its group: sudo usermod -aG kvm \"$USER\", then log out and back in",
         ),
-        DeviceState::Unusable => required(
+        (DeviceState::Unusable, _) => required(
             "/dev/kvm does not work as KVM".to_owned(),
             "check that the kvm module loaded without errors (sudo dmesg | grep -i kvm)",
         ),
@@ -193,7 +224,11 @@ pub(crate) fn host_problems(facts: &HostFacts) -> Vec<HostProblem> {
                 ),
                 None => "Landlock is not enabled in this kernel; local VMs need Landlock ABI 3 (Linux 6.2 or later)".to_owned(),
             },
-            "use a Linux 6.2 or later kernel with Landlock: the Debian 12 and Ubuntu 22.04 GA kernels are too old (use Ubuntu 22.04 HWE or 24.04, Debian 13 or Fedora); on a new enough kernel, add landlock to the lsm= boot parameter",
+            if facts.wsl2 {
+                "update the WSL2 kernel by running `wsl --update` and `wsl --shutdown` in PowerShell on Windows (local VMs need Linux 6.2+ with Landlock ABI 3)"
+            } else {
+                "use a Linux 6.2 or later kernel with Landlock: the Debian 12 and Ubuntu 22.04 GA kernels are too old (use Ubuntu 22.04 HWE or 24.04, Debian 13 or Fedora); on a new enough kernel, add landlock to the lsm= boot parameter"
+            },
         ),
     }
     if !facts.missing_e2fsprogs.is_empty() {
@@ -315,6 +350,7 @@ mod tests {
         HostFacts {
             root: false,
             kvm: DeviceState::Usable,
+            wsl2: false,
             landlock_abi: Some(MINIMUM_LANDLOCK_ABI),
             missing_e2fsprogs: Vec::new(),
             untrusted_e2fsprogs: Vec::new(),
@@ -333,6 +369,7 @@ mod tests {
         let facts = HostFacts {
             root: true,
             kvm: DeviceState::Denied,
+            wsl2: false,
             landlock_abi: Some(1),
             missing_e2fsprogs: vec!["e2fsck", "resize2fs"],
             untrusted_e2fsprogs: vec!["/usr/local/sbin/mke2fs".into()],
@@ -382,6 +419,62 @@ mod tests {
             report.contains("Landlock is not enabled in this kernel"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn wsl2_missing_and_denied_kvm_name_nested_virtualization_and_wslconfig() {
+        let missing = HostFacts {
+            kvm: DeviceState::Missing,
+            wsl2: true,
+            landlock_abi: None,
+            ..ready()
+        };
+        let report = host_problem_report(&host_problems(&missing)).unwrap();
+        assert!(
+            report.contains("KVM is not available in WSL2 (/dev/kvm does not exist)"),
+            "{report}"
+        );
+        assert!(report.contains("nestedVirtualization=true"), "{report}");
+        assert!(report.contains(".wslconfig"), "{report}");
+        assert!(report.contains("wsl --shutdown"), "{report}");
+        assert!(report.contains("wsl --update"), "{report}");
+
+        let denied = HostFacts {
+            kvm: DeviceState::Denied,
+            wsl2: true,
+            ..ready()
+        };
+        let denied_report = host_problem_report(&host_problems(&denied)).unwrap();
+        assert!(
+            denied_report.contains("you cannot open /dev/kvm in WSL2"),
+            "{denied_report}"
+        );
+        assert!(
+            denied_report.contains("sudo usermod -aG kvm \"$USER\""),
+            "{denied_report}"
+        );
+        assert!(denied_report.contains("wsl --shutdown"), "{denied_report}");
+    }
+
+    #[test]
+    fn wsl2_detection_distinguishes_wsl2_from_plain_linux_and_wsl1() {
+        assert!(is_wsl2_from(
+            Some("6.6.36-microsoft-standard-WSL2"),
+            None,
+            false
+        ));
+        assert!(is_wsl2_from(Some("5.15.167-custom-microsoft"), None, true));
+        assert!(is_wsl2_from(
+            None,
+            Some("Linux version 6.6.36-microsoft-standard-WSL2 (gcc)"),
+            false
+        ));
+        assert!(!is_wsl2_from(Some("6.12.10-arch1-1"), None, false));
+        assert!(!is_wsl2_from(
+            Some("4.4.0-19041-Microsoft"),
+            Some("Linux version 4.4.0-19041-Microsoft"),
+            false
+        ));
     }
 
     #[test]

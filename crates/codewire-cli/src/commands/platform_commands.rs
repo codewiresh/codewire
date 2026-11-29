@@ -544,6 +544,38 @@ pub(crate) async fn current_platform_user(
     })
 }
 
+/// Validates that `url` uses an allowed browser/editor URI scheme and contains
+/// no control characters or surrounding whitespace.
+fn validate_browser_url(url: &str) -> anyhow::Result<()> {
+    if url.is_empty()
+        || url != url.trim()
+        || url.chars().any(char::is_control)
+        || url.contains('\0')
+    {
+        anyhow::bail!("refusing to open malformed browser URL");
+    }
+    let allowed = if let Some(rest) = url.strip_prefix("https://") {
+        !rest.is_empty()
+    } else if let Some(rest) = url.strip_prefix("vscode://") {
+        !rest.is_empty()
+    } else if let Some(rest) = url
+        .strip_prefix("http://127.0.0.1")
+        .or_else(|| url.strip_prefix("http://localhost"))
+    {
+        rest.is_empty()
+            || rest.starts_with(':')
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#')
+    } else {
+        false
+    };
+    if !allowed {
+        anyhow::bail!("refusing to open URL with unsupported scheme");
+    }
+    Ok(())
+}
+
 /// Open `url` in the person's browser, fully detached from this command: the
 /// opener and the browser it starts get null stdin, stdout and stderr and
 /// their own process group, and are never waited on. A browser's own messages
@@ -552,18 +584,62 @@ pub(crate) async fn current_platform_user(
 /// Callers print the URL themselves first, so a browser that does not open
 /// changes nothing.
 pub(crate) fn open_browser(url: &str) -> anyhow::Result<()> {
-    browser_command(url).spawn().context("open browser")?;
+    validate_browser_url(url)?;
+    #[cfg(windows)]
+    {
+        open_browser_windows(url)
+    }
+    #[cfg(not(windows))]
+    {
+        browser_command(url).spawn().context("open browser")?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_browser_windows(url: &str) -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let operation: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `operation` and `target` are NUL-terminated UTF-16 buffers that
+    // remain valid for the duration of the synchronous `ShellExecuteW` call;
+    // null pointers for hwnd, parameters, and directory are documented defaults.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result <= 32 {
+        anyhow::bail!("open browser failed (ShellExecuteW code {result})");
+    }
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn browser_command(url: &str) -> ProcessCommand {
     let mut command = if cfg!(target_os = "macos") {
         let mut command = crate::process::command("open", &[]);
         command.arg(url);
-        command
-    } else if cfg!(target_os = "windows") {
-        let mut command = crate::process::command("cmd", &[]);
-        command.args(["/C", "start", "", url]);
         command
     } else {
         let mut command = crate::process::command("xdg-open", &[]);
@@ -2643,7 +2719,16 @@ pub(crate) fn write_completion_file(path: &Path, shell: CompletionShell) -> anyh
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+    }
+    None
 }
 
 pub(crate) fn brew_prefix() -> Option<PathBuf> {
@@ -2726,5 +2811,39 @@ mod tests {
             "{message}"
         );
         assert_eq!(message.matches("permission denied").count(), 1, "{message}");
+    }
+
+    #[test]
+    fn validate_browser_url_allows_only_safe_schemes() {
+        for allowed in [
+            "https://codewire.sh/login?code=1234&state=abc",
+            "http://127.0.0.1:8080/callback?a=1&b=2",
+            "http://localhost/callback",
+            "vscode://vscode-remote/ssh-remote+cw-cloud-app/workspace",
+        ] {
+            assert!(
+                validate_browser_url(allowed).is_ok(),
+                "expected allowed URL: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            r"\\server\share\payload.exe",
+            r"C:\Windows\System32\cmd.exe",
+            "http://example.com/oauth",
+            "http://localhost.example.com/oauth",
+            "http://127.0.0.1.example.com/oauth",
+            "https://codewire.sh/login\0extra",
+            "https://codewire.sh/login\r\n",
+            " https://codewire.sh/login",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_browser_url(rejected).is_err(),
+                "expected rejected URL: {rejected:?}"
+            );
+        }
     }
 }

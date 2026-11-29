@@ -14,8 +14,8 @@ pub(super) struct SessionPlace {
 
 impl SessionPlace {
     pub(super) fn of(target: &EnvironmentSessionTarget) -> Self {
-        let (location, placement) = match target {
-            #[cfg(unix)]
+        #[cfg(unix)]
+        let (location, placement): (&str, &str) = match target {
             EnvironmentSessionTarget::Host { .. } => ("host", ""),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             EnvironmentSessionTarget::NativeLocal { .. } => ("local VM", "--local "),
@@ -23,10 +23,21 @@ impl SessionPlace {
                 return Self::platform(&target.current_target().name, host.as_deref());
             }
         };
-        Self {
-            environment: crate::commands::progress::terminal_text(&target.current_target().name),
-            location: location.to_owned(),
-            placement,
+        #[cfg(unix)]
+        {
+            Self {
+                environment: crate::commands::progress::terminal_text(
+                    &target.current_target().name,
+                ),
+                location: location.to_owned(),
+                placement,
+            }
+        }
+        #[cfg(not(unix))]
+        match target {
+            EnvironmentSessionTarget::Platform { host, .. } => {
+                Self::platform(&target.current_target().name, host.as_deref())
+            }
         }
     }
 

@@ -24,7 +24,9 @@ use codewire_client::hosts::{
     grant_host_request, revoke_host_grant_request,
 };
 use codewire_client::{ClientError, ErrorCode};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_protected_store::ProtectedStoreError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::*;
@@ -270,6 +272,7 @@ pub(crate) fn host_name_from(computer: &str) -> Option<String> {
 }
 
 /// This computer's name, as the operating system reports it.
+#[cfg(unix)]
 fn computer_name() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: the buffer is valid for writes of its full length, which is the
@@ -280,6 +283,13 @@ fn computer_name() -> Option<String> {
     }
     let end = buffer.iter().position(|byte| *byte == 0)?;
     std::str::from_utf8(&buffer[..end]).ok().map(str::to_owned)
+}
+
+#[cfg(not(unix))]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// The platform this computer provides, if it can provide VMs at all.
@@ -436,6 +446,7 @@ fn enrolled(dir: &Path) -> anyhow::Result<Enrollment> {
         .context("this computer is not enrolled as a host; run `cw host enroll` first")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if !dir.exists() {
@@ -448,25 +459,50 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_alive(pid: u32) -> bool {
     // Signal 0 checks existence without sending anything.
     rustix::process::Pid::from_raw(pid as i32)
         .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod agent_status;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agent_status::{AGENT_STATUS_FILE, read_agent_status, write_agent_status};
 
 // ── The key ───────────────────────────────────────────────────────────────
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod key;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use key::KeyStore;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use key::key_entry;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use key::{
     HostKeyStore, delete_key, key_directory, key_store_error, key_store_text, new_key,
     new_key_entry, read_key, store_new_key,
 };
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum KeyStore {
+    #[default]
+    Keyring,
+    File,
+}
 
 // ── Clients ───────────────────────────────────────────────────────────────
 
@@ -578,18 +614,31 @@ pub(crate) async fn handle_host_command(
     command: HostCommand,
 ) -> anyhow::Result<()> {
     match command {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         HostCommand::Enroll(args) => enroll(globals, args).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         HostCommand::Run => agent::run(globals).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         HostCommand::Status(args) => status(globals, args).await,
         HostCommand::Provide(args) => provide(globals, args).await,
         HostCommand::Grant(args) => grant(globals, args, true).await,
         HostCommand::Ungrant(args) => grant(globals, args, false).await,
         HostCommand::Revoke(args) => revoke(globals, args).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         HostCommand::Leave(args) => leave(globals, args).await,
         HostCommand::Service { command } => service::handle(command),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        HostCommand::Enroll(_)
+        | HostCommand::Run
+        | HostCommand::Status(_)
+        | HostCommand::Leave(_) => {
+            this_platform()?;
+            unreachable!("this_platform rejects non-Linux/macOS hosts")
+        }
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn enroll(globals: &Globals, args: HostEnrollArgs) -> anyhow::Result<()> {
     let dir = config_dir()?;
     if let Some(enrollment) = read_enrollment(&dir)? {
@@ -717,6 +766,7 @@ async fn enroll(globals: &Globals, args: HostEnrollArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn status(globals: &Globals, args: HostOutputArgs) -> anyhow::Result<()> {
     let dir = config_dir()?;
     let enrollment = enrolled(&dir)?;
@@ -933,6 +983,7 @@ async fn revoke(globals: &Globals, args: HostRevokeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn leave(globals: &Globals, args: HostLeaveArgs) -> anyhow::Result<()> {
     let dir = config_dir()?;
     let enrollment = enrolled(&dir)?;
@@ -997,9 +1048,13 @@ async fn leave(globals: &Globals, args: HostLeaveArgs) -> anyhow::Result<()> {
 }
 // ── The agent ─────────────────────────────────────────────────────────────
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod agent;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod operations;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod peers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tunnels;
 
 // ── The service ───────────────────────────────────────────────────────────

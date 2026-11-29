@@ -19,6 +19,8 @@ use codewire_protected_store::{ProtectedStoreBackend, ProtectedValue};
 
 use crate::config::OsEnv;
 
+pub(crate) use codewire_credential_broker::GitHubAccountKind;
+
 pub(in crate::commands) mod confirm;
 mod delete;
 mod github_reach;

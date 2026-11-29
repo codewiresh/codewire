@@ -5,6 +5,7 @@ use codewire_client::CodewireClient;
 use codewire_client::cw_runtime as rpc;
 use codewire_cw_release::identity::CwPayloadIdentity;
 
+#[cfg(unix)]
 mod source;
 #[cfg(test)]
 mod tests;
@@ -151,6 +152,7 @@ pub(super) async fn handle(globals: &Globals, command: EnvRuntimeCommand) -> any
             );
             print_operation(&operation, args.output)
         }
+        #[cfg(unix)]
         EnvRuntimeCommand::Update(args) => {
             let source = source::Candidate::open(
                 args.from
@@ -210,6 +212,10 @@ pub(super) async fn handle(globals: &Globals, command: EnvRuntimeCommand) -> any
                 args.output,
             )
             .await
+        }
+        #[cfg(not(unix))]
+        EnvRuntimeCommand::Update(_) => {
+            anyhow::bail!("uploading a local cw runtime release archive requires Linux or macOS")
         }
         EnvRuntimeCommand::Rollback(args) => {
             let info = status(&client, &org_id, &id).await?;

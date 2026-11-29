@@ -487,6 +487,9 @@ impl CredentialStore for FileCredentialStore {
                 .map_err(|_| credential_error("write OAuth credentials"))?;
             file.sync_all()
                 .map_err(|_| credential_error("sync OAuth credentials"))?;
+            // Close the staged file handle before rename; Windows refuses to
+            // rename a file that still has an open handle.
+            drop(file);
             fs::rename(&temporary, &self.path)
                 .map_err(|_| credential_error("replace OAuth credentials"))?;
             sync_credential_dir(parent)?;

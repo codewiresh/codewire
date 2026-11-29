@@ -792,6 +792,9 @@ async fn admit_cloud_name(
     admit_name(provider, name, &held, renaming, cloud_kind_label)
 }
 
+const CREDENTIAL_NAME_RESERVES_PROVIDER_REASON: &str = "CREDENTIAL_NAME_RESERVES_PROVIDER";
+const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/auth";
+
 /// What a cloud write says when the service refuses its name (#4928): a
 /// name that starts with a provider id and `/`, or one taken in `provider`
 /// when this command could not look up who holds it, named by provider only
@@ -803,9 +806,7 @@ fn cloud_name_error(
     context: &'static str,
 ) -> anyhow::Error {
     let reason = service_reason(&error);
-    if reason
-        == Some(codewire_local_credentials::StoreRefusal::CredentialNameReservesProvider.reason())
-    {
+    if reason == Some(CREDENTIAL_NAME_RESERVES_PROVIDER_REASON) {
         return anyhow::anyhow!(super::credentials::output::refusal::reserved_name(name));
     }
     if error.code() == rpc::ErrorCode::AlreadyExists && reason.is_none() {
@@ -944,7 +945,7 @@ async fn start_claude_sign_in(
 }
 
 fn is_valid_antigravity_authorize_url(url: &str) -> bool {
-    url.strip_prefix(codewire_credential_broker::provider_oauth::antigravity::GOOGLE_AUTHORIZE_URL)
+    url.strip_prefix(GOOGLE_AUTHORIZE_URL)
         .is_some_and(|rest| rest.starts_with('?'))
 }
 
@@ -1069,16 +1070,16 @@ pub(super) async fn resolve_in(
 /// is dropped.
 fn github_pending(
     pending: &[rpc::GithubAppPendingPermissions],
-) -> impl Iterator<Item = (&str, u64, codewire_credential_broker::GitHubAccountKind)> {
+) -> impl Iterator<Item = (&str, u64, super::credentials::GitHubAccountKind)> {
     pending.iter().filter_map(|pending| {
         let kind = match pending.account_kind.as_known()? {
             rpc::GithubAppAccountKind::Organization => {
-                codewire_credential_broker::GitHubAccountKind::Organization
+                super::credentials::GitHubAccountKind::Organization
             }
             rpc::GithubAppAccountKind::Enterprise => {
-                codewire_credential_broker::GitHubAccountKind::Enterprise
+                super::credentials::GitHubAccountKind::Enterprise
             }
-            rpc::GithubAppAccountKind::User => codewire_credential_broker::GitHubAccountKind::User,
+            rpc::GithubAppAccountKind::User => super::credentials::GitHubAccountKind::User,
             _ => return None,
         };
         Some((pending.account.as_str(), pending.installation_id, kind))
@@ -1466,10 +1467,7 @@ fn cloud_save_error(save: Save<'_>, error: rpc::ClientError) -> anyhow::Error {
     // provider, by provider only, or one that starts with a provider id.
     let reason = service_reason(&error);
     let name_refused = (error.code() == ErrorCode::AlreadyExists && reason.is_none())
-        || reason
-            == Some(
-                codewire_local_credentials::StoreRefusal::CredentialNameReservesProvider.reason(),
-            );
+        || reason == Some(CREDENTIAL_NAME_RESERVES_PROVIDER_REASON);
     if !name_refused
         && !matches!(
             save.kind,

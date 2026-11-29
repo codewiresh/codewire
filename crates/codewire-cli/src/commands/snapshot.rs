@@ -134,7 +134,17 @@ pub(crate) async fn handle_snapshot_command(
     if globals.placement == Some(EnvironmentPlacement::Platform) {
         return platform::handle_platform_snapshot_command(globals, args.command).await;
     }
-    handle_local_snapshot_command(globals, args.command).await
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        handle_local_snapshot_command(globals, args.command).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = globals;
+        anyhow::bail!(
+            "local snapshots run inside WSL2 on Windows; use `cw --local snapshot ...` or pass `--cloud` for cloud snapshots"
+        )
+    }
 }
 
 fn snapshot_candidates(
@@ -157,6 +167,7 @@ fn snapshot_candidates(
     Ok(&inventory.entries)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn handle_local_snapshot_command(
     globals: &Globals,
     command: SnapshotCommand,
@@ -243,7 +254,9 @@ async fn handle_local_snapshot_command(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::commands::progress::terminal_text;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_local_vmm::control::v1;
 
 fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
@@ -251,6 +264,7 @@ fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn print_warnings(snapshot: &v1::Snapshot) {
     for warning in &snapshot.warnings {
         eprintln!("Note: {}.", terminal_text(warning));
@@ -268,16 +282,19 @@ pub(super) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn created_at(unix_ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_else(|| unix_ms.to_string())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn allocated(snapshot: &v1::Snapshot) -> u64 {
     snapshot.disks.iter().map(|disk| disk.allocated_bytes).sum()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn created_text(snapshot: &v1::Snapshot) -> String {
     let logins = match snapshot.removed_logins {
         0 => String::new(),
@@ -296,6 +313,7 @@ fn created_text(snapshot: &v1::Snapshot) -> String {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn list_text(snapshots: &[v1::Snapshot]) -> String {
     if snapshots.is_empty() {
         return "No snapshots. Make one from a stopped local VM with `cw snapshot create ENV`."
@@ -340,6 +358,7 @@ fn list_text(snapshots: &[v1::Snapshot]) -> String {
         .join("\n")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn inspect_text(snapshot: &v1::Snapshot) -> String {
     let mut lines = vec![
         format!("Snapshot:     {}", terminal_text(&snapshot.name)),
@@ -458,6 +477,7 @@ struct SnapshotDiskView {
     shared_bytes: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl From<&v1::Snapshot> for SnapshotView {
     fn from(snapshot: &v1::Snapshot) -> Self {
         Self {

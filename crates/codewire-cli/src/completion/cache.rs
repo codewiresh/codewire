@@ -30,9 +30,25 @@ const MAX_NAMES: usize = 1000;
 pub(super) fn offerable(names: impl IntoIterator<Item = String>) -> Vec<String> {
     names
         .into_iter()
-        .filter(|name| codewire_local_vmm::valid_environment_name(name))
+        .filter(|name| valid_environment_name(name))
         .take(MAX_NAMES)
         .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn valid_environment_name(name: &str) -> bool {
+    codewire_local_vmm::valid_environment_name(name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn valid_environment_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// A family of names the cache keeps.

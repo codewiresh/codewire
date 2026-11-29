@@ -262,6 +262,7 @@ pub(super) async fn platform_info(
         .await
         .context("get environment")?;
     // Managed conversations are read only while it runs and isn't suspended (#2982).
+    #[cfg(unix)]
     let attention = if idle_suspend::awake(&environment) {
         Some(
             super::super::sessions::agents::managed_attention(
@@ -276,6 +277,8 @@ pub(super) async fn platform_info(
     } else {
         None
     };
+    #[cfg(not(unix))]
+    let attention: Option<()> = None;
     // Only text says what was refused; JSON reads `cw --cloud policy log`.
     let refused = match args.output {
         OutputFormat::Text => {
@@ -301,6 +304,7 @@ pub(super) async fn platform_info(
 /// `cw info` for a cloud environment and, while it runs, its managed
 /// conversations that need attention (#2982). The JSON gains
 /// `agents_attention` only when one does.
+#[cfg(unix)]
 pub(crate) fn print_env_info(
     environment: &Environment,
     output: OutputFormat,
@@ -327,6 +331,29 @@ pub(crate) fn print_env_info(
                 .unwrap_or_default()
             {
                 text.push_str(&format!("{:<14} {row}\n", "Attention:"));
+            }
+            print!("{text}")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn print_env_info(
+    environment: &Environment,
+    output: OutputFormat,
+    _attention: Option<&()>,
+    refused: Option<&str>,
+) -> anyhow::Result<()> {
+    match output {
+        OutputFormat::Json => {
+            let value = serde_json::to_value(environment)?;
+            println!("{}", serde_json::to_string_pretty(&value)?)
+        }
+        OutputFormat::Text => {
+            let mut text = format_env_info_text(environment);
+            if let Some(refused) = refused {
+                text.push_str(refused);
             }
             print!("{text}")
         }

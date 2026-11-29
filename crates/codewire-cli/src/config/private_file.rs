@@ -28,7 +28,7 @@ pub(super) fn read_error(path: &Path, error: anyhow::Error) -> ConfigError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;

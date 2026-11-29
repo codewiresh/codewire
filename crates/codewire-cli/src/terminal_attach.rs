@@ -1,8 +1,14 @@
 use std::io::IsTerminal as _;
+#[cfg(not(windows))]
 use std::process::Stdio;
 
+#[cfg(not(windows))]
 use anyhow::Context as _;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(windows))]
 pub(crate) fn terminal_size() -> anyhow::Result<(u16, u16)> {
     let output = crate::process::command("stty", &[])
         .arg("size")
@@ -19,18 +25,40 @@ pub(crate) fn terminal_size() -> anyhow::Result<(u16, u16)> {
     parse_stty_size(&String::from_utf8(output.stdout)?)
 }
 
+#[cfg(windows)]
+pub(crate) fn terminal_size() -> anyhow::Result<(u16, u16)> {
+    windows::terminal_size()
+}
+
+/// Computes `(columns, rows)` from an inclusive console window rectangle.
+#[cfg(any(windows, test))]
+pub(crate) fn console_rect_size(
+    left: i16,
+    top: i16,
+    right: i16,
+    bottom: i16,
+) -> Option<(u16, u16)> {
+    let cols = i32::from(right) - i32::from(left) + 1;
+    let rows = i32::from(bottom) - i32::from(top) + 1;
+    if cols <= 0 || rows <= 0 {
+        return None;
+    }
+    Some((u16::try_from(cols).ok()?, u16::try_from(rows).ok()?))
+}
+
+#[cfg(any(not(windows), test))]
 fn parse_stty_size(raw: &str) -> anyhow::Result<(u16, u16)> {
     let mut parts = raw.split_whitespace();
     let rows: u16 = parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing terminal rows"))?
         .parse()
-        .context("parse terminal rows")?;
+        .map_err(|error| anyhow::anyhow!("parse terminal rows: {error}"))?;
     let cols: u16 = parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing terminal cols"))?
         .parse()
-        .context("parse terminal cols")?;
+        .map_err(|error| anyhow::anyhow!("parse terminal cols: {error}"))?;
     if parts.next().is_some() {
         anyhow::bail!("unexpected stty size output {raw:?}");
     }
@@ -187,6 +215,15 @@ impl WindowSizeWatch {
             }
             self.signal = None;
         }
+        #[cfg(windows)]
+        if self.enabled {
+            loop {
+                tokio::time::sleep(windows::RESIZE_POLL_INTERVAL).await;
+                if let Some(size) = self.current() {
+                    return Some(size);
+                }
+            }
+        }
         std::future::pending().await
     }
 }
@@ -294,11 +331,13 @@ impl Drop for SessionScreen {
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) struct RawModeGuard {
     state: String,
     restore: fn(&str),
 }
 
+#[cfg(not(windows))]
 impl RawModeGuard {
     pub(crate) fn enable() -> anyhow::Result<Self> {
         if !std::io::stdin().is_terminal() {
@@ -313,12 +352,31 @@ impl RawModeGuard {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         (self.restore)(&self.state);
     }
 }
 
+#[cfg(windows)]
+pub(crate) struct RawModeGuard {
+    _inner: windows::WindowsRawMode,
+}
+
+#[cfg(windows)]
+impl RawModeGuard {
+    pub(crate) fn enable() -> anyhow::Result<Self> {
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!("stdin is not a terminal");
+        }
+        Ok(Self {
+            _inner: windows::WindowsRawMode::enable()?,
+        })
+    }
+}
+
+#[cfg(not(windows))]
 fn restore_terminal(state: &str) {
     let _ = crate::process::command("stty", &[])
         .arg(state.trim())
@@ -328,6 +386,7 @@ fn restore_terminal(state: &str) {
         .status();
 }
 
+#[cfg(not(windows))]
 fn stty_capture(args: &[&str]) -> anyhow::Result<String> {
     let output = crate::process::command("stty", &[])
         .args(args)
@@ -345,6 +404,7 @@ fn stty_capture(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+#[cfg(not(windows))]
 fn stty_status(args: &[&str]) -> anyhow::Result<()> {
     let output = crate::process::command("stty", &[])
         .args(args)
@@ -602,5 +662,13 @@ mod tests {
         assert_eq!(parse_stty_size("24 80\n").unwrap(), (80, 24));
         assert!(parse_stty_size("24").is_err());
         assert!(parse_stty_size("24 80 extra").is_err());
+    }
+
+    #[test]
+    fn windows_console_rect_computes_inclusive_columns_and_rows() {
+        assert_eq!(console_rect_size(0, 0, 119, 29), Some((120, 30)));
+        assert_eq!(console_rect_size(5, 10, 84, 33), Some((80, 24)));
+        assert_eq!(console_rect_size(10, 0, 5, 20), None);
+        assert_eq!(console_rect_size(0, 10, 80, 5), None);
     }
 }

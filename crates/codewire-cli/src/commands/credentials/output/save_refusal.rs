@@ -6,10 +6,46 @@
 use std::path::Path;
 
 use clap::ValueEnum as _;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_credential_broker::provider_oauth::claude::{
     CLAUDE_SIGN_IN_CODE_INVALID, CLAUDE_SIGN_IN_EXPIRED,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use codewire_local_credentials::StoreRefusal;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const CLAUDE_SIGN_IN_CODE_INVALID: &str = "the pasted code is not from this Claude sign-in; paste the whole code#state Claude shows, or start again";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const CLAUDE_SIGN_IN_EXPIRED: &str = "the Claude sign-in expired; start a new one";
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy)]
+enum StoreRefusal {
+    RevisionChanged,
+    GithubAlreadyConnected,
+    KeychainLocked,
+    KeychainMissing,
+    KeyringTimedOut,
+    CredentialNameReservesProvider,
+    CredentialAddInProgress,
+    CredentialAddUnfinished,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl StoreRefusal {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::RevisionChanged => "CREDENTIAL_REVISION_CHANGED",
+            Self::GithubAlreadyConnected => "CREDENTIAL_GITHUB_ALREADY_CONNECTED",
+            Self::KeychainLocked => "LOCAL_KEYCHAIN_LOCKED",
+            Self::KeychainMissing => "LOCAL_KEYCHAIN_MISSING",
+            Self::KeyringTimedOut => "LOCAL_KEYRING_TIMED_OUT",
+            Self::CredentialNameReservesProvider => "CREDENTIAL_NAME_RESERVES_PROVIDER",
+            Self::CredentialAddInProgress => "LOCAL_CREDENTIAL_ADD_IN_PROGRESS",
+            Self::CredentialAddUnfinished => "LOCAL_CREDENTIAL_ADD_UNFINISHED",
+        }
+    }
+}
 
 use crate::commands::credential_input::connect::{
     CredentialConnectProviderArg, connected_noun, provider_id,

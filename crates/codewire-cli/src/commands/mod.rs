@@ -81,7 +81,10 @@ pub(crate) use update_args::*;
 mod credential_input;
 mod credential_profile_args;
 pub(crate) use credential_profile_args::*;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    path = "credentials/windows.rs"
+)]
 mod credentials;
 pub(crate) mod guided;
 mod guided_credentials;
@@ -2118,6 +2121,7 @@ pub(crate) use hosts::{
     HOST_LONG_ABOUT, HostCommand, HostsArgs, handle_host_command, handle_hosts_command,
 };
 pub(crate) use login::{LoginArgs, handle_login_command};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use mesh_commands::owner::LocalMeshOwner;
 pub(crate) use mesh_commands::retained::StateDir as MeshStateDir;
 pub(crate) use mesh_commands::*;

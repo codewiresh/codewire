@@ -155,6 +155,7 @@ pub(super) async fn doctor_local_store_check() -> DoctorCheck {
 
 /// The store's row for its answer to the test write: `Err(_)` for no answer
 /// within doctor's bound, and a refusal by its closed reason, if any.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_store_row(
     backend: &str,
     answer: Result<Result<(), Option<String>>, tokio::time::error::Elapsed>,

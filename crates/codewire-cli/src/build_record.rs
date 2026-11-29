@@ -8,12 +8,17 @@
 //! executable. The record never holds a digest of its own executable; the
 //! identity's `sha256` and `size` are always computed from the bytes.
 
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use anyhow::Context as _;
 use codewire_cw_release::build_record::{self as shared, BuildRecord};
+#[cfg(unix)]
 use codewire_cw_release::identity::{CwPayloadIdentity, Platform};
 
 include!(concat!(env!("OUT_DIR"), "/build_record.rs"));
@@ -47,6 +52,7 @@ pub(crate) fn embedded() -> anyhow::Result<BuildRecord> {
 
 /// Open only this executable's image; Linux /proc/self/exe names the running
 /// inode. Incoming release admission always receives an already-held file.
+#[cfg(unix)]
 pub(crate) fn executable_identity(
     decoded: &BuildRecord,
     record: &[u8],
@@ -78,6 +84,7 @@ pub(crate) fn executable_identity(
     shared::identify(&mut file, path, record, marker(), host)
 }
 
+#[cfg(unix)]
 pub(crate) fn admit_incoming(
     file: &mut File,
     path: &Path,

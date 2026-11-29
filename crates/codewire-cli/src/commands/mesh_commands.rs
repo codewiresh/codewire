@@ -3,7 +3,12 @@ use std::path::Path;
 use super::*;
 
 pub(crate) mod network_output;
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    path = "mesh_commands/owner_windows.rs"
+)]
 pub(crate) mod owner;
+#[cfg_attr(not(unix), path = "mesh_commands/retained_windows.rs")]
 pub(crate) mod retained;
 pub(crate) mod selection;
 

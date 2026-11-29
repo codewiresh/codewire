@@ -397,6 +397,7 @@ async fn drive_with_io(
 /// Whether stdin is a terminal this process is in the background of, as
 /// under `timeout` without `--foreground`. Reading it would stop `cw` with
 /// SIGTTIN, so the run gets no input there, as `ssh -n` gives none (#4883).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stdin_is_background_terminal() -> bool {
     let stdin = std::io::stdin();
     stdin.is_terminal()
@@ -406,7 +407,13 @@ fn stdin_is_background_terminal() -> bool {
         )
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn stdin_is_background_terminal() -> bool {
+    false
+}
+
 /// A terminal whose foreground process group is known and is not `own`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_terminal_background(
     foreground: Option<rustix::process::Pid>,
     own: rustix::process::Pid,

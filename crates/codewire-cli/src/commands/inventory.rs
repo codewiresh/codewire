@@ -346,14 +346,14 @@ pub(crate) async fn environment_inventory(
     Ok(inventory.finish(options.state.as_deref()))
 }
 
-/// The local VMs, or `None` when the local VM runtime was never set up.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A Codewire sandbox has no local VMs, so its cw never opens or starts a
 /// local VM store there (docs/dev/SANDBOX-DAEMON.md, #5202).
 fn lists_local_vms(env: &impl config::Env) -> bool {
     config::sandbox_server_url(env).is_none()
 }
 
+/// The local VMs, or `None` when the local VM runtime was never set up.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn local_vms() -> anyhow::Result<Option<Vec<codewire_local_vmm::control::v1::Environment>>> {
     if !native_state_exists()? {
         return Ok(None);
