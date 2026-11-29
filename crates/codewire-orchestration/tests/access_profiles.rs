@@ -13,6 +13,9 @@ mod destroy;
 #[path = "access_profiles_sources/mod.rs"]
 mod sources;
 
+#[path = "access_profiles_edits/mod.rs"]
+mod edits;
+
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use support::*;
@@ -122,7 +125,9 @@ async fn public_profiles_auth_owner_pagination_and_immutable_revision_cas() -> R
         ensure!(historical["accessProfile"] == profile, "historical revision was rewritten");
         h.rpc.error("GetAccessProfile", Auth::Alice, json!({"name":"WORK"}), "invalid_argument").await?;
         let current = h.rpc.ok("GetAccessProfile", Auth::Alice, json!({"name":"work"})).await?;
-        ensure!(current == updated);
+        ensure!(current["accessProfile"] == updated["accessProfile"]);
+        // No environment selects it, so the edit reached none (#6339).
+        ensure!(updated["reach"] == json!({}), "{updated}");
         for revision in ["0", "18446744073709551615"] {
             h.rpc.error("GetAccessProfile", Auth::Alice,
                 json!({"accessProfileId":id(&profile)?,"revision":revision}), "invalid_argument").await?;

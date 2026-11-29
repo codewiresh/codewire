@@ -139,7 +139,19 @@ impl PersonalConfirmation {
     }
 }
 
-/// Profile authority with no KEK provider or protected-material read path.
+/// One committed-to-be profile edit, as [`PlatformAccessProfileStore::update_in`]
+/// made it: the revision it replaced and the new one, each with its selected
+/// credentials' metadata (never material), plus any personal bindings advanced
+/// in the same transaction (#6339, #6736).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileEdit {
+    pub previous: AccessProfile,
+    pub profile: AccessProfile,
+    pub before: BTreeMap<CredentialId, CredentialMetadata>,
+    pub after: BTreeMap<CredentialId, CredentialMetadata>,
+    pub advanced_bindings: Vec<AdvancedEnvironmentBinding>,
+}
+
 /// An environment whose binding revision was advanced by
 /// [`PlatformAccessProfileStore::update_in`], paired with its revision before
 /// the update so callers can revert that single environment inside the same
@@ -466,17 +478,18 @@ impl PlatformAccessProfileStore {
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfile, Error> {
         let mut tx = self.begin_transaction().await?;
-        let (profile, _) = self
+        let edit = self
             .update_in(&mut tx, owner, id, expected_revision, entries)
             .await?;
         tx.commit().await.map_err(database_error)?;
-        Ok(profile)
+        Ok(edit.profile)
     }
 
-    /// Transactional half of [`Self::update`], returning the new profile
-    /// revision and the environment bindings whose revisions were advanced so
-    /// callers can synchronize live workspace bindings in the same transaction
-    /// (#6736).
+    /// Transactional half of [`Self::update`], returning both revisions, their
+    /// credential metadata (never material), and the environment bindings whose
+    /// revisions were advanced so callers can check confirmation, synchronize
+    /// live workspace bindings, and write the audit row in the same transaction
+    /// (#6339, #6736).
     ///
     /// For personal profiles, `platform_environment_access_bindings` rows
     /// belonging to `owner`'s profile are locked in `environment_id` order
@@ -490,7 +503,7 @@ impl PlatformAccessProfileStore {
         id: &AccessProfileId,
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
-    ) -> Result<(AccessProfile, Vec<AdvancedEnvironmentBinding>), Error> {
+    ) -> Result<ProfileEdit, Error> {
         let expected = generation(expected_revision)?;
         let next = expected.checked_add(1).ok_or(Error::InvalidInput)?;
         lock_owner(tx, owner).await?;
@@ -530,9 +543,19 @@ impl PlatformAccessProfileStore {
         let profile = AccessProfile {
             revision: next as u64,
             entries,
-            ..current
+            ..current.clone()
         };
         let credentials = load_credentials(tx, &profile).await?;
+        // The replaced revision's own credentials, for the edit's record: each
+        // not already locked above, in the same sorted order.
+        let mut before = BTreeMap::new();
+        for credential_id in current.entries.values().collect::<BTreeSet<_>>() {
+            let metadata = match credentials.get(credential_id) {
+                Some(metadata) => metadata.clone(),
+                None => lock_credential(tx, &current.owner, credential_id).await?,
+            };
+            before.insert(credential_id.clone(), metadata);
+        }
         validate_profile_entries(&profile, &credentials, &self.catalog).map_err(access_error)?;
         insert_revision(tx, &profile).await?;
         let changed = sqlx::query(
@@ -569,7 +592,13 @@ impl PlatformAccessProfileStore {
             .await
             .map_err(database_error)?;
         }
-        Ok((profile, advanced_bindings))
+        Ok(ProfileEdit {
+            previous: current,
+            profile,
+            before,
+            after: credentials,
+            advanced_bindings,
+        })
     }
 
     /// Relabel the profile without publishing a revision. The name lives on

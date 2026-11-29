@@ -646,6 +646,30 @@ test("an ended or refused Claude sign-in says to start again, keeping the name",
   await artifactScreenshot(page, "claude-sign-in-ended.png");
 });
 
+test("a profile edit that delivers a sign-in asks first, lists where it goes and sends exactly that list back", { tag: "@mobile" }, async ({ page }) => {
+  const posts: string[] = [];
+  page.on("request", (request) => { if (request.method() === "POST") posts.push(request.url()); });
+  await page.goto(`${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/settings-credentials-profile-sign-in.html`);
+  const confirm = dialog(page, 'Edit profile "work"');
+  await expect(confirm).toBeVisible();
+  await expect(confirm.locator(".cw-dialog-body > p")).toHaveText(
+    "Anyone who can open an environment using profile \"work\" will be able to read this sign-in, including billing-api, which others can open. Continue?",
+  );
+  await expect(confirm.getByRole("heading", { level: 3 })).toHaveText("Reaches 2 environments");
+  const environments = confirm.getByRole("list", { name: "Environments", exact: true }).getByRole("listitem");
+  await expect(environments).toHaveText(["billing-api Others can open", "notes"]);
+  // Cancel is the safe default; Continue sends the edit and the listed ids, nothing typed.
+  await expect(confirm.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await expect(confirm.locator('form[method="post"] input[name="confirmed_environments"]')).toHaveValue("fixture-environment-billing fixture-environment-notes");
+  await expect(confirm.locator('input:not([type="hidden"])')).toHaveCount(0);
+  await footer(confirm, "Continue", true);
+  await fits(page, confirm);
+  await artifactScreenshot(page, "profile-sign-in-confirm.png");
+  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(confirm).toBeHidden();
+  expect(posts).toEqual([]);
+});
+
 test("a Claude sign-in row names its account and Reconnect starts a new sign-in for it", { tag: "@mobile" }, async ({ page }) => {
   const row = page.locator(".cw-credential-row").filter({ hasText: "Personal Claude" });
   await expect(row.locator(".cw-credential-identity strong + span")).toHaveText("Claude");

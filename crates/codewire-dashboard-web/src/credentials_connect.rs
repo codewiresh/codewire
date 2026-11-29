@@ -13,8 +13,8 @@ use codewire_proto::codewire::v1::{
     GenerateSshCredentialRequest, GetAccessProfileRequest, GetCredentialRequest,
     GithubAppAccountKind, GithubAppPendingPermissions, ListAccessProfilesRequest,
     ListCredentialsRequest, RenameAccessProfileRequest, RenameCredentialRequest,
-    RotateApiKeyCredentialRequest, UpdateAccessProfileRequest, enroll_codex_response,
-    get_access_profile_request, get_credential_request,
+    RotateApiKeyCredentialRequest, enroll_codex_response, get_access_profile_request,
+    get_credential_request,
 };
 use connectrpc::{
     ConnectError, ErrorCode,
@@ -37,6 +37,8 @@ mod status;
 use status::{credential_status, credential_status_at};
 mod live_check;
 pub(crate) use live_check::live_check_allowed;
+mod profile_edit;
+pub(crate) use profile_edit::{EditReach, ProfileEditError, ReachedEnvironment, update_profile};
 mod enrollment_failure;
 pub(crate) use enrollment_failure::github_authorization_feedback;
 use enrollment_failure::{failed, failed_error};
@@ -927,43 +929,6 @@ pub(crate) async fn create_profile(
         .into_option()
         .ok_or_else(invalid_metadata)?;
     validate_profile_ack(&profile, None, Some(&name), 1, &expected_entries)?;
-    Ok(())
-}
-
-pub(crate) async fn update_profile(
-    state: &AppState,
-    cookie: HeaderValue,
-    profile_id: String,
-    expected_revision: u64,
-    entries: Vec<AccessProfileEntry>,
-) -> Result<(), ConnectError> {
-    let expected_entries = canonical_entries(&entries)?;
-    if expected_revision == 0 || expected_revision >= i64::MAX as u64 {
-        return Err(invalid_metadata());
-    }
-    let next_revision = expected_revision
-        .checked_add(1)
-        .ok_or_else(invalid_metadata)?;
-    let response = profile_client(state, cookie)
-        .update_access_profile(UpdateAccessProfileRequest {
-            access_profile_id: profile_id.clone(),
-            expected_revision,
-            entries,
-            ..Default::default()
-        })
-        .await?
-        .into_owned();
-    let profile = response
-        .access_profile
-        .into_option()
-        .ok_or_else(invalid_metadata)?;
-    validate_profile_ack(
-        &profile,
-        Some(&profile_id),
-        None,
-        next_revision,
-        &expected_entries,
-    )?;
     Ok(())
 }
 

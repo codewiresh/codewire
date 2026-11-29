@@ -46,6 +46,24 @@ pub(crate) struct CredentialProfileSetArgs {
     pub(crate) slot: Option<String>,
     #[arg(value_name = "CREDENTIAL", help = SELECTOR_HELP)]
     pub(crate) credential: Option<String>,
+    #[arg(
+        short,
+        long,
+        help = "Put a sign-in into the environments that use the profile without asking; needed without a terminal"
+    )]
+    pub(crate) yes: bool,
+}
+
+impl CredentialProfileSetArgs {
+    /// `profile`'s SSH slot set to the credential `id`, which never asks.
+    pub(crate) fn ssh_key(profile: String, id: &str) -> Self {
+        Self {
+            profile,
+            slot: Some("ssh".to_owned()),
+            credential: Some(format!("id:{id}")),
+            yes: false,
+        }
+    }
 }
 
 #[derive(Debug, Args)]

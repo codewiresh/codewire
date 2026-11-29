@@ -93,10 +93,35 @@ message UpdateAccessProfileRequest {
   uint64 expected_revision = 2;
   // Replaces the complete entry set. Empty explicitly removes every slot.
   repeated AccessProfileEntry entries = 3;
+  // Required when the edit moves a slot to a different credential that is
+  // delivered into the environment itself (a Codex ChatGPT or Claude
+  // sign-in): the environments the edit reaches, exactly as the server
+  // listed them in its FAILED_PRECONDITION refusal
+  // (DIRECT_DELIVERY_CONFIRMATION_REQUIRED). The edit commits only when
+  // they equal what it reaches at commit; otherwise it is refused again
+  // with the current list.
+  DirectDeliveryConfirmation direct_delivery_confirmation = 4;
+}
+
+// The user's confirmation of where a directly delivered credential goes.
+message DirectDeliveryConfirmation {
+  repeated string environment_ids = 1;
 }
 
 message UpdateAccessProfileResponse {
   AccessProfile access_profile = 1;
+  // Where the edit applied, for a personal profile.
+  AccessProfileEditReach reach = 2;
+}
+
+// How many environments selecting the profile an edit reached: running ones
+// that follow it (on their next request), running ones still pinned to
+// their revision (at their next restart), and stopped ones (when they
+// start).
+message AccessProfileEditReach {
+  uint32 applied = 1;
+  uint32 at_next_restart = 2;
+  uint32 stopped = 3;
 }
 
 // Metadata-only rename: preserve the identity, current revision, every

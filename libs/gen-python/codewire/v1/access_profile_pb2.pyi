@@ -78,20 +78,40 @@ class CreateAccessProfileResponse(_message.Message):
     def __init__(self, access_profile: _Optional[_Union[AccessProfile, _Mapping]] = ...) -> None: ...
 
 class UpdateAccessProfileRequest(_message.Message):
-    __slots__ = ("access_profile_id", "expected_revision", "entries")
+    __slots__ = ("access_profile_id", "expected_revision", "entries", "direct_delivery_confirmation")
     ACCESS_PROFILE_ID_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_REVISION_FIELD_NUMBER: _ClassVar[int]
     ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    DIRECT_DELIVERY_CONFIRMATION_FIELD_NUMBER: _ClassVar[int]
     access_profile_id: str
     expected_revision: int
     entries: _containers.RepeatedCompositeFieldContainer[AccessProfileEntry]
-    def __init__(self, access_profile_id: _Optional[str] = ..., expected_revision: _Optional[int] = ..., entries: _Optional[_Iterable[_Union[AccessProfileEntry, _Mapping]]] = ...) -> None: ...
+    direct_delivery_confirmation: DirectDeliveryConfirmation
+    def __init__(self, access_profile_id: _Optional[str] = ..., expected_revision: _Optional[int] = ..., entries: _Optional[_Iterable[_Union[AccessProfileEntry, _Mapping]]] = ..., direct_delivery_confirmation: _Optional[_Union[DirectDeliveryConfirmation, _Mapping]] = ...) -> None: ...
+
+class DirectDeliveryConfirmation(_message.Message):
+    __slots__ = ("environment_ids",)
+    ENVIRONMENT_IDS_FIELD_NUMBER: _ClassVar[int]
+    environment_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, environment_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class UpdateAccessProfileResponse(_message.Message):
-    __slots__ = ("access_profile",)
+    __slots__ = ("access_profile", "reach")
     ACCESS_PROFILE_FIELD_NUMBER: _ClassVar[int]
+    REACH_FIELD_NUMBER: _ClassVar[int]
     access_profile: AccessProfile
-    def __init__(self, access_profile: _Optional[_Union[AccessProfile, _Mapping]] = ...) -> None: ...
+    reach: AccessProfileEditReach
+    def __init__(self, access_profile: _Optional[_Union[AccessProfile, _Mapping]] = ..., reach: _Optional[_Union[AccessProfileEditReach, _Mapping]] = ...) -> None: ...
+
+class AccessProfileEditReach(_message.Message):
+    __slots__ = ("applied", "at_next_restart", "stopped")
+    APPLIED_FIELD_NUMBER: _ClassVar[int]
+    AT_NEXT_RESTART_FIELD_NUMBER: _ClassVar[int]
+    STOPPED_FIELD_NUMBER: _ClassVar[int]
+    applied: int
+    at_next_restart: int
+    stopped: int
+    def __init__(self, applied: _Optional[int] = ..., at_next_restart: _Optional[int] = ..., stopped: _Optional[int] = ...) -> None: ...
 
 class RenameAccessProfileRequest(_message.Message):
     __slots__ = ("access_profile_id", "expected_revision", "expected_name", "name")

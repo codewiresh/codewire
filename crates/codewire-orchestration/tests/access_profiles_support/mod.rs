@@ -245,6 +245,9 @@ impl Harness {
             codewire_server_core::migrate::ensure_schema(url.as_str()).await?;
             let db = PgPoolOptions::new().max_connections(8).connect(url.as_str()).await?;
             seed(&db).await?;
+            sqlx::query("SELECT public.codewire_ensure_sandbox_audit_partitions(now())")
+                .execute(&db)
+                .await?;
             sqlx::query(&format!("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
                 NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'", quote(&role)))
                 .execute(&admin).await?;
@@ -257,11 +260,14 @@ impl Harness {
                 "SELECT ON public.platform_credentials".into(),
                 "SELECT (id,is_admin,enabled) ON public.users".into(),
                 "SELECT (id,deletion_state,dedicated_cpu,systemd_environments_enabled) ON public.organizations".into(),
-                "SELECT (id,org_id,preset_id,created_by,type,state,desired_state,deletion_requested_at,external_cleanup_completed_at,retry_count,started_at,stopped_at,cpu_millicores,memory_mb,disk_gb,source_snapshot_id,isolation_tier,ttl_seconds,project_spec,environment_operation_generation,systemd_workspace,runtime_profile) ON public.environments".into(),
+                "SELECT (id,org_id,preset_id,created_by,name,type,state,desired_state,deletion_requested_at,external_cleanup_completed_at,retry_count,started_at,stopped_at,cpu_millicores,memory_mb,disk_gb,source_snapshot_id,isolation_tier,ttl_seconds,project_spec,environment_operation_generation,systemd_workspace,runtime_profile) ON public.environments".into(),
                 // PostgreSQL row locks need UPDATE privilege on at least one
                 // column. Neither grant authorizes lifecycle/membership edits.
                 "UPDATE (state_changed_at) ON public.environments".into(),
-                "SELECT (id,user_id,org_id) ON public.org_members".into(),
+                "SELECT (id,user_id,org_id,role) ON public.org_members".into(),
+                "SELECT (environment_id,user_id) ON public.environment_access".into(),
+                "INSERT ON public.audit_logs".into(),
+                "INSERT ON public.sandbox_audit_events".into(),
                 "UPDATE (updated_at) ON public.org_members".into(),
                 "SELECT (token_hash,user_id,client_id,scopes,expires_at) ON public.oidc_access_tokens".into(),
                 "SELECT (id,disabled) ON public.oidc_clients".into(),

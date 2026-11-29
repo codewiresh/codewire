@@ -124,6 +124,8 @@ struct RejectedAddition<'a> {
     sign_in: Option<claude_sign_in::CodeStep<'a>>,
     /// An Antigravity sign-in's dialog reopened at its callback/code step.
     antigravity_sign_in: Option<antigravity_sign_in::CodeStep<'a>>,
+    /// A profile edit's confirmation that it may deliver a sign-in (#6339).
+    delivery: Option<crate::view::ProfileDeliveryView>,
 }
 
 async fn render_page(
@@ -234,7 +236,7 @@ async fn render_page(
         profiles: data.profiles,
         choices: data.choices,
         csrf_token: csrf.clone(),
-        message: approved_message(message).into(),
+        message: profiles::message(message),
         error: approved_error(error).into(),
         retained_name: retained_name.into(),
         github_notice_deferred: live && github_connected,
@@ -243,6 +245,9 @@ async fn render_page(
         render_credential_settings_page(CredentialSettingsTemplate {
             view: &dashboard,
             page: &page,
+            delivery: rejected
+                .as_ref()
+                .and_then(|rejected| rejected.delivery.as_ref()),
         }),
         csrf_cookie(&state.public_origin, &csrf),
     );
@@ -276,6 +281,7 @@ async fn reject_addition(
             name,
             sign_in: None,
             antigravity_sign_in: None,
+            delivery: None,
         }),
     )
     .await
@@ -1711,6 +1717,13 @@ mod tests {
     }
 
     pub(super) fn render_view(page: &CredentialSettingsView) -> String {
+        render_with(page, None)
+    }
+
+    pub(super) fn render_with(
+        page: &CredentialSettingsView,
+        delivery: Option<&crate::view::ProfileDeliveryView>,
+    ) -> String {
         let view = DashboardView {
             account_id: "synthetic-account".to_owned(),
             user_name: "Dashboard User".into(),
@@ -1741,9 +1754,13 @@ mod tests {
             support_mailto: String::new(),
             updates_enabled: false,
         };
-        CredentialSettingsTemplate { view: &view, page }
-            .render()
-            .unwrap()
+        CredentialSettingsTemplate {
+            view: &view,
+            page,
+            delivery,
+        }
+        .render()
+        .unwrap()
     }
 
     #[test]

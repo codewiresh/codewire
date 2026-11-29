@@ -264,6 +264,8 @@ fn client() -> reqwest::Client {
 // credential consumer of the same navigation contract, without real material.
 #[path = "credentials_navigation_tests.rs"]
 mod credentials_navigation_tests;
+#[path = "profile_edit_navigation_tests.rs"]
+mod profile_edit_navigation_tests;
 
 #[test]
 fn navigation_is_exact_and_feedback_has_one_query_without_private_input() {

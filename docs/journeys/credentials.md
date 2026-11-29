@@ -1350,8 +1350,10 @@ Live hot-sync of personal profile and secret edits shipped in #6736 / #6745
 (`04e7529b3c`: slot-only `cwp1_` placeholders so already-running `claude` /
 `codex` / `agy` / `gh` processes keep working across in-place credential swaps
 without restarting, plus atomic launch-epoch digest binding and immediate relay
-wakeup), and #6787 (`7f5f85da80`: signed `pod-runtime` pin bump). Edit-impact
-counts and direct-delivery confirmation prompts remain tracked in #6339.
+wakeup), #6787 (`7f5f85da80`: signed `pod-runtime` pin bump), #6798 (monotonic
+lifetime interception on live unset), and #6339 (edit reach counts,
+direct-delivery confirmation in CLI and dashboard, and profile + per-Sandbox
+audit logging).
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the
@@ -1411,6 +1413,11 @@ counts and direct-delivery confirmation prompts remain tracked in #6339.
     one another member can open, and asks for confirmation; declined, it
     changes nothing and delivers nothing, and with `--yes` it commits. An
     edit in the same form behind the front door asks nothing.
+  - The same edit in the dashboard's profile editor opens a dialog with the
+    same question and list. Cancel changes nothing; Continue commits, and the
+    page then says where it applied. An environment added to the profile
+    while the dialog is open makes Continue show the dialog again with it
+    listed.
   - The environment bound before the release keeps working on its old
     placeholder and its pinned revision. The edit counts it as "at next
     restart", not "applied", and the credential its revision selects can't

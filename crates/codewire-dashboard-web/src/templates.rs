@@ -14,8 +14,9 @@ use crate::view::{
     AuthFormView, CredentialSettingsView, DashboardView, DevicePageView, EnvironmentRow,
     EnvironmentsPageView, GithubAcceptView, InvitationPageView, MembersPageView,
     OrganizationContext, OrganizationFormView, OrganizationRow, PersonalApiKeysPageView,
-    PersonalSecretsPageView, PresetsPageView, SecretBucketPageView, SecretProjectsPageView,
-    SettingsPageView, SetupTwoFactorView, TerminalPageView, TwoFactorRecoveryView,
+    PersonalSecretsPageView, PresetsPageView, ProfileDeliveryView, SecretBucketPageView,
+    SecretProjectsPageView, SettingsPageView, SetupTwoFactorView, TerminalPageView,
+    TwoFactorRecoveryView,
 };
 
 #[derive(Template)]
@@ -235,6 +236,8 @@ pub(crate) struct SettingsTemplate<'a> {
 pub(crate) struct CredentialSettingsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) page: &'a CredentialSettingsView,
+    /// A sign-in edit's confirmation, open on arrival.
+    pub(crate) delivery: Option<&'a ProfileDeliveryView>,
 }
 
 #[derive(Template)]

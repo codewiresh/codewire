@@ -37,6 +37,12 @@ pub(in crate::commands) enum Change<'a> {
     DeleteProfile {
         question: &'a str,
     },
+    /// A profile edit that delivers a sign-in into the environments listed
+    /// in `details` and confirmed by `question` (#6339).
+    DeliverSignIn {
+        details: Option<&'a str>,
+        question: &'a str,
+    },
 }
 
 /// True to go on; false when the user said no, after saying it was
@@ -61,6 +67,12 @@ pub(in crate::commands) fn confirm(
                 Change::Revoke => output::revoke_question(placement, name),
                 Change::Delete { active } => output::delete_question(placement, name, active),
                 Change::DeleteProfile { question } => question.to_owned(),
+                Change::DeliverSignIn { details, question } => {
+                    if let Some(details) = details {
+                        eprintln!("{details}");
+                    }
+                    question.to_owned()
+                }
             };
             let confirmed = prompt_confirm_default_no(&question)?;
             if !confirmed {
@@ -82,6 +94,13 @@ fn unconfirmed(placement: &str, name: &str, change: Change<'_>, json: bool) -> S
             "profile",
             name,
             &format!("--profile {name} delete"),
+            json,
+        ),
+        Change::DeliverSignIn { .. } => refusal::unconfirmed(
+            placement,
+            "profile",
+            name,
+            &format!("--profile {name} set"),
             json,
         ),
     }
@@ -109,6 +128,30 @@ mod tests {
                 false
             ),
             "cloud profile \"daily\" was not deleted: `cw credentials --cloud --profile daily delete` asks first, and there is no terminal to ask at; add `--yes` to delete it"
+        );
+        assert_eq!(
+            unconfirmed(
+                "cloud",
+                "daily",
+                Change::DeliverSignIn {
+                    details: None,
+                    question: "",
+                },
+                false
+            ),
+            "cloud profile \"daily\" was not updated: `cw credentials --cloud --profile daily set` asks first, and there is no terminal to ask at; add `--yes` to update it"
+        );
+        assert_eq!(
+            unconfirmed(
+                "cloud",
+                "daily",
+                Change::DeliverSignIn {
+                    details: None,
+                    question: "",
+                },
+                true
+            ),
+            "cloud profile \"daily\" was not updated: `cw credentials --cloud --profile daily set --output json` never asks; add `--yes` to update it"
         );
     }
 

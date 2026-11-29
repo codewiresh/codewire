@@ -627,8 +627,8 @@ pub(in crate::commands) mod refusal {
         )
     }
 
-    /// `revoke` or `delete` with nobody to ask and no `--yes`, as `cw rm`
-    /// refuses.
+    /// `revoke`, `delete`, or a sign-in profile `set` with nobody to ask and no
+    /// `--yes`, as `cw rm` refuses.
     /// `what` is "credential" or "profile"; `command` is what
     /// follows the placement flag, ending in the verb.
     pub(in crate::commands) fn unconfirmed(
@@ -639,6 +639,12 @@ pub(in crate::commands) mod refusal {
         json: bool,
     ) -> String {
         let verb = command.rsplit(' ').next().unwrap_or(command);
+        let (past, action) = match verb {
+            "set" => ("updated", "update"),
+            "revoke" => ("revoked", "revoke"),
+            "delete" => ("deleted", "delete"),
+            other => (other, other),
+        };
         let why = if json {
             format!("`cw credentials --{placement} {command} --output json` never asks")
         } else {
@@ -646,7 +652,7 @@ pub(in crate::commands) mod refusal {
                 "`cw credentials --{placement} {command}` asks first, and there is no terminal to ask at"
             )
         };
-        format!("{placement} {what} {name:?} was not {verb}d: {why}; add `--yes` to {verb} it")
+        format!("{placement} {what} {name:?} was not {past}: {why}; add `--yes` to {action} it")
     }
 
     /// `delete` whose revoke succeeded and whose delete failed or may not
@@ -1155,6 +1161,110 @@ pub(in crate::commands) fn profile_now_holds(name: &str, credential: &str) -> St
 /// What an `unset` says.
 pub(in crate::commands) fn profile_removed(name: &str, slot: &str) -> String {
     format!("Profile {name:?} no longer has a credential for {slot}")
+}
+
+fn reached_label(environment: &crate::commands::platform_profiles::ReachedEnvironment) -> &str {
+    if environment.name.is_empty() {
+        environment.id.as_str()
+    } else {
+        environment.name.as_str()
+    }
+}
+
+/// The list of reached environments shown before the sign-in confirmation
+/// question, naming every environment and marking those others can open
+/// (#6339).
+pub(in crate::commands) fn sign_in_reached_list(
+    reached: &[crate::commands::platform_profiles::ReachedEnvironment],
+) -> Option<String> {
+    if reached.is_empty() {
+        return None;
+    }
+    let heading = if reached.len() == 1 {
+        "Reaches 1 environment:".to_owned()
+    } else {
+        format!("Reaches {} environments:", reached.len())
+    };
+    let mut lines = Vec::with_capacity(reached.len() + 1);
+    lines.push(heading);
+    for environment in reached {
+        let label = reached_label(environment);
+        if environment.shared {
+            lines.push(format!("  {label} (others can open)"));
+        } else {
+            lines.push(format!("  {label}"));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+/// The question before a `set` that puts a sign-in into the environments
+/// using profile `name`, naming those others can open (#6339; the owner's
+/// wording).
+pub(in crate::commands) fn sign_in_question(
+    name: &str,
+    reached: &[crate::commands::platform_profiles::ReachedEnvironment],
+) -> String {
+    let shared: Vec<&str> = reached
+        .iter()
+        .filter(|environment| environment.shared)
+        .map(reached_label)
+        .collect();
+    let including = match shared.as_slice() {
+        [] => String::new(),
+        [one] => format!(", including {one}, which others can open"),
+        [rest @ .., last] => format!(
+            ", including {} and {last}, which others can open",
+            rest.join(", ")
+        ),
+    };
+    format!(
+        "Anyone who can open an environment using profile {name:?} will be able to read this sign-in{including}. Continue?"
+    )
+}
+
+/// Where a profile edit applied, or nothing when no environment uses it
+/// (#6339; the owner's wording).
+pub(in crate::commands) fn edit_reach(
+    applied: u32,
+    at_next_restart: u32,
+    stopped: u32,
+) -> Option<String> {
+    let mut later = Vec::new();
+    if stopped > 0 {
+        later.push(if stopped == 1 {
+            "1 stopped one gets it when it starts".to_owned()
+        } else {
+            format!("{stopped} stopped ones get it when they start")
+        });
+    }
+    if at_next_restart > 0 {
+        later.push(if at_next_restart == 1 {
+            "1 at its next restart".to_owned()
+        } else {
+            format!("{at_next_restart} at their next restart")
+        });
+    }
+    let later = later.join(", and ");
+    match (applied, later.is_empty()) {
+        (0, true) => None,
+        (0, false) => Some(format!("{}{}.", later[..1].to_uppercase(), &later[1..])),
+        (applied, true) => Some(format!("Applied to {}.", running(applied))),
+        (applied, false) => Some(format!(
+            "Applied to {}. {}{}.",
+            running(applied),
+            later[..1].to_uppercase(),
+            &later[1..]
+        )),
+    }
+}
+
+fn running(applied: u32) -> String {
+    if applied == 1 {
+        "1 running environment".to_owned()
+    } else {
+        format!("{applied} running environments")
+    }
 }
 
 /// A command's one-line result on stdout, marked done.

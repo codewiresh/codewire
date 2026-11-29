@@ -39,6 +39,7 @@ pub(super) async fn handle_platform_credentials(
                     profile,
                     slot: Some("ssh".to_owned()),
                     credential: Some(format!("id:{}", credential.id)),
+                    yes: false,
                 }),
             )
             .await
@@ -95,7 +96,7 @@ async fn handle_profile(
                     .retain(|entry| entry.capability_slot != slot);
                 profile.entries.push(entry);
                 let done = super::credentials::output::profile_now_holds(&profile.name, &held);
-                update_profile(client, profile, &done).await
+                update_profile(client, profile, &done, args.yes).await
             } else {
                 // No empty revision is published first. A failed/uncertain
                 // create is not retried as update or treated as success.
@@ -133,7 +134,8 @@ async fn handle_profile(
             );
             {
                 let done = super::credentials::output::profile_removed(&profile.name, &args.slot);
-                update_profile(client, profile, &done).await
+                // Removing a slot never delivers anything, so it asks nothing.
+                update_profile(client, profile, &done, false).await
             }
         }
         CredentialProfileCommand::Delete(args) => {
@@ -428,23 +430,90 @@ async fn update_profile(
     client: &CodewireClient,
     profile: rpc::AccessProfile,
     done: &str,
+    yes: bool,
 ) -> anyhow::Result<()> {
     // Exactly one read/modify/CAS attempt; preserve every other selected slot.
     // A conflict is returned, never refetched and silently overwritten.
-    let response = client
-        .update_access_profile(rpc::UpdateAccessProfileRequest {
-            access_profile_id: profile.id,
-            expected_revision: profile.revision,
-            entries: profile.entries,
-            ..Default::default()
-        })
-        .await?;
+    let request = |confirmed: Option<Vec<String>>| rpc::UpdateAccessProfileRequest {
+        access_profile_id: profile.id.clone(),
+        expected_revision: profile.revision,
+        entries: profile.entries.clone(),
+        direct_delivery_confirmation: confirmed
+            .map(
+                |environment_ids| codewire_proto::codewire::v1::DirectDeliveryConfirmation {
+                    environment_ids,
+                    ..Default::default()
+                },
+            )
+            .into(),
+        ..Default::default()
+    };
+    let response = match client.update_access_profile(request(None)).await {
+        // The edit puts a sign-in into the environments that use the
+        // profile: name them, ask, and confirm exactly those (#6339).
+        Err(error) => {
+            let Some(reached) = sign_in_reach(&error) else {
+                return Err(error.into());
+            };
+            let details = super::credentials::output::sign_in_reached_list(&reached);
+            let question = super::credentials::output::sign_in_question(&profile.name, &reached);
+            if !super::credentials::confirm::confirm(
+                "cloud",
+                &profile.name,
+                super::credentials::confirm::Change::DeliverSignIn {
+                    details: details.as_deref(),
+                    question: &question,
+                },
+                yes,
+                OutputFormat::Text,
+            )? {
+                return Ok(());
+            }
+            let confirmed = reached
+                .into_iter()
+                .map(|environment| environment.id)
+                .collect();
+            client
+                .update_access_profile(request(Some(confirmed)))
+                .await?
+        }
+        Ok(response) => response,
+    };
     response
         .access_profile
         .into_option()
         .context("Codewire returned no profile")?;
     super::credentials::output::print_done(done);
+    if let Some(reach) = response.reach.into_option()
+        && let Some(line) = super::credentials::output::edit_reach(
+            reach.applied,
+            reach.at_next_restart,
+            reach.stopped,
+        )
+    {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// One environment a sign-in edit would reach, as the refusal names it.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(super) struct ReachedEnvironment {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) shared: bool,
+}
+
+/// The environments of the cloud's direct-delivery refusal; none for any
+/// other error.
+fn sign_in_reach(error: &rpc::ClientError) -> Option<Vec<ReachedEnvironment>> {
+    if error.code() != rpc::ErrorCode::FailedPrecondition {
+        return None;
+    }
+    let info = error
+        .error_info()
+        .filter(|info| info.reason() == "DIRECT_DELIVERY_CONFIRMATION_REQUIRED")?;
+    serde_json::from_str(info.metadata().get("environments")?).ok()
 }
 
 /// The default profile first; the rest keep the platform's order.
@@ -477,6 +546,65 @@ async fn print_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The question before a sign-in edit names each environment and marks
+    /// those others can open; the result says where the edit applied, and
+    /// nothing when no environment uses the profile (#6339).
+    #[test]
+    fn a_sign_in_edit_asks_by_environment_and_says_where_it_applied() {
+        let reached = [
+            ReachedEnvironment {
+                id: "env-a".into(),
+                name: "work".into(),
+                shared: true,
+            },
+            ReachedEnvironment {
+                id: "env-b".into(),
+                name: "notes".into(),
+                shared: false,
+            },
+        ];
+        assert_eq!(
+            super::super::credentials::output::sign_in_reached_list(&reached).as_deref(),
+            Some("Reaches 2 environments:\n  work (others can open)\n  notes")
+        );
+        assert_eq!(
+            super::super::credentials::output::sign_in_question("dev", &reached),
+            "Anyone who can open an environment using profile \"dev\" will be able to read this sign-in, including work, which others can open. Continue?"
+        );
+        let private = [ReachedEnvironment {
+            shared: false,
+            ..reached[0].clone()
+        }];
+        assert_eq!(
+            super::super::credentials::output::sign_in_reached_list(&private).as_deref(),
+            Some("Reaches 1 environment:\n  work")
+        );
+        assert_eq!(
+            super::super::credentials::output::sign_in_question("dev", &private),
+            "Anyone who can open an environment using profile \"dev\" will be able to read this sign-in. Continue?"
+        );
+        assert_eq!(
+            super::super::credentials::output::sign_in_reached_list(&[]),
+            None
+        );
+        let reach = super::super::credentials::output::edit_reach;
+        assert_eq!(
+            reach(3, 1, 2).as_deref(),
+            Some(
+                "Applied to 3 running environments. 2 stopped ones get it when they start, and 1 at its next restart."
+            )
+        );
+        assert_eq!(
+            reach(1, 0, 0).as_deref(),
+            Some("Applied to 1 running environment.")
+        );
+        assert_eq!(
+            reach(0, 2, 1).as_deref(),
+            Some("1 stopped one gets it when it starts, and 2 at their next restart.")
+        );
+        assert_eq!(super::super::credentials::output::edit_reach(0, 0, 0), None);
+    }
     use wiremock::matchers::{body_bytes, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -536,6 +664,7 @@ mod tests {
             profile: "user/work".into(),
             slot: Some("codex".into()),
             credential: Some("name:codex-work".into()),
+            yes: false,
         })
     }
 
@@ -724,11 +853,13 @@ mod tests {
                 profile: "user/work".into(),
                 slot: Some("github".into()),
                 credential: None,
+                yes: false,
             }),
             CredentialProfileCommand::Set(CredentialProfileSetArgs {
                 profile: "user/work".into(),
                 slot: Some("github".into()),
                 credential: Some("name:github-work".into()),
+                yes: false,
             }),
             CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
                 profile: "work".into(),

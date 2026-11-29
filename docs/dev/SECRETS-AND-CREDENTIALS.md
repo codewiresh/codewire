@@ -1968,12 +1968,37 @@ restart or manual revision re-bind:
   launch (new terminal tab or Agent Chat session) without restarting the
   sandbox; host-bound secrets keep their `#4003` first-bind invariant.
 
-### Follow-on: edit UX, confirmation prompts and impact counts (#6339, approved, not yet shipped)
+### Edit UX, direct-delivery confirmation, impact counts and audit (#6339)
 
-The remaining parts of #6339 build on #6736 (which already ships live binding
-hot-sync and slot-only `cwp1_` placeholder derivation): direct-delivery edit
-confirmation prompts, audit event detail, and "Applied to N running…"
-CLI/dashboard counts. Its design rules remain:
+Building on #6736 (live binding hot-sync and slot-only `cwp1_` placeholder
+derivation), personal profile edits also enforce direct-delivery confirmation,
+report where the edit applied, and write audit records:
+
+- **Direct-delivery confirmation.** Moving a slot to a different directly
+  delivered credential (a Codex ChatGPT or Claude sign-in) commits only when
+  `UpdateAccessProfileRequest.direct_delivery_confirmation` lists exactly the
+  environments selecting the profile computed in the edit's transaction under
+  the profile lock. Without a confirmation, or with one that no longer matches,
+  the service rolls back and answers `FAILED_PRECONDITION` with `ErrorInfo`
+  reason `DIRECT_DELIVERY_CONFIRMATION_REQUIRED` and metadata `environments`
+  (id, name and whether anyone besides the creator can open it; never a
+  credential value). Both `cw credentials --cloud --profile NAME set` (asking
+  or taking `--yes`) and the dashboard's profile-edit confirmation dialog
+  (`Edit profile "<name>"`, `Reaches N environments`, `Others can open`) resend
+  exactly the listed set. An edit away from a sign-in asks nothing.
+- **What an edit reports.** `UpdateAccessProfileResponse.reach` reports how
+  many running environments it applied to, how many apply at their next
+  restart, and how many stopped ones pick it up when they start. Both the CLI
+  (after `set` and `unset`) and the dashboard (after saving a profile) show the
+  owner-approved line: `"Applied to 3 running environments. 2 stopped ones get
+  it when they start, and 1 at its next restart."`
+- **Audit.** Every committed edit writes one `access_profile.updated` row in
+  `audit_logs` in the edit's transaction (profile, revision, changed slots by
+  id and kind, reach counts, confirmation flags; never a value) and records
+  per-Sandbox `sandbox_audit_events` (`credentials` `detached` / `attached`) on
+  each running Sandbox where the edit applied live.
+
+Design notes retained for reference:
 
 - **An environment selects a profile, not a revision.** Today a bind records
   the profile revision it was made from, and the environment keeps that

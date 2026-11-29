@@ -22,6 +22,14 @@ pub(crate) enum WebError {
 /// SCREAMING_SNAKE. `Ok(None)` when there is none; `Err` when the detail is
 /// repeated, undecodable or not Codewire's, so a caller never trusts it.
 pub(crate) fn codewire_reason(error: &ConnectError) -> Result<Option<String>, ()> {
+    Ok(codewire_error_info(error)?.map(|info| info.reason))
+}
+
+/// The whole detail behind [`codewire_reason`], for a reason that defines
+/// metadata keys of its own.
+pub(crate) fn codewire_error_info(
+    error: &ConnectError,
+) -> Result<Option<codewire_proto::google::rpc::ErrorInfo>, ()> {
     let mut details = error.details.iter().filter(|detail| {
         matches!(
             detail.type_url.as_str(),
@@ -43,5 +51,5 @@ pub(crate) fn codewire_reason(error: &ConnectError) -> Result<Option<String>, ()
     if info.domain != "codewire.sh" || info.reason.is_empty() {
         return Err(());
     }
-    Ok(Some(info.reason))
+    Ok(Some(info))
 }

@@ -308,7 +308,8 @@ async fn personal_profile_edit_hot_syncs_live_pod_workspace_binding() -> Result<
                     "entries": [
                         { "capabilitySlot": "codex", "credentialId": CREDENTIAL },
                         { "capabilitySlot": "anthropic", "credentialId": CLAUDE_CREDENTIAL }
-                    ]
+                    ],
+                    "directDeliveryConfirmation": { "environmentIds": [ENV] }
                 }),
             )
             .await?;

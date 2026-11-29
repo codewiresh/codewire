@@ -343,6 +343,7 @@ async fn provider_name_acts_on_one_credential_and_a_bare_shared_name_changes_not
             profile: "daily".into(),
             slot: Some("openai".into()),
             credential: Some("walk".into()),
+            yes: false,
         },
     )
     .await
@@ -445,6 +446,7 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
             profile: "same".into(),
             slot: Some("openai".into()),
             credential: Some("walk".into()),
+            yes: false,
         },
     )
     .await

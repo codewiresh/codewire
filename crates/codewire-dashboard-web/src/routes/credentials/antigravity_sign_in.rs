@@ -86,6 +86,7 @@ async fn reopen(
         name,
         sign_in: None,
         antigravity_sign_in,
+        delivery: None,
     };
     render_page(state, headers, query, Some(rejected)).await
 }

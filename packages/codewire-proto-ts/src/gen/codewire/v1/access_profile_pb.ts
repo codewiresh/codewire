@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/access_profile.proto.
  */
 export const file_codewire_v1_access_profile: GenFile = /*@__PURE__*/
-  fileDesc("CiBjb2Rld2lyZS92MS9hY2Nlc3NfcHJvZmlsZS5wcm90bxILY29kZXdpcmUudjEiRAoSQWNjZXNzUHJvZmlsZUVudHJ5EhcKD2NhcGFiaWxpdHlfc2xvdBgBIAEoCRIVCg1jcmVkZW50aWFsX2lkGAIgASgJIoEBCg1BY2Nlc3NQcm9maWxlEgoKAmlkGAEgASgJEgwKBG5hbWUYAiABKAkSEAoIcmV2aXNpb24YAyABKAQSMAoHZW50cmllcxgEIAMoCzIfLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGVFbnRyeRISCgppc19kZWZhdWx0GAUgASgIIkIKGUxpc3RBY2Nlc3NQcm9maWxlc1JlcXVlc3QSEQoJcGFnZV9zaXplGAEgASgFEhIKCnBhZ2VfdG9rZW4YAiABKAkiagoaTGlzdEFjY2Vzc1Byb2ZpbGVzUmVzcG9uc2USMwoPYWNjZXNzX3Byb2ZpbGVzGAEgAygLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkidgoXR2V0QWNjZXNzUHJvZmlsZVJlcXVlc3QSGwoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAlIABIOCgRuYW1lGAIgASgJSAASFQoIcmV2aXNpb24YAyABKARIAYgBAUIKCghzZWxlY3RvckILCglfcmV2aXNpb24iTgoYR2V0QWNjZXNzUHJvZmlsZVJlc3BvbnNlEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZSJcChpDcmVhdGVBY2Nlc3NQcm9maWxlUmVxdWVzdBIMCgRuYW1lGAEgASgJEjAKB2VudHJpZXMYAiADKAsyHy5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlRW50cnkiUQobQ3JlYXRlQWNjZXNzUHJvZmlsZVJlc3BvbnNlEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZSKEAQoaVXBkYXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkSGQoRZXhwZWN0ZWRfcmV2aXNpb24YAiABKAQSMAoHZW50cmllcxgDIAMoCzIfLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGVFbnRyeSJRChtVcGRhdGVBY2Nlc3NQcm9maWxlUmVzcG9uc2USMgoOYWNjZXNzX3Byb2ZpbGUYASABKAsyGi5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlIncKGlJlbmFtZUFjY2Vzc1Byb2ZpbGVSZXF1ZXN0EhkKEWFjY2Vzc19wcm9maWxlX2lkGAEgASgJEhkKEWV4cGVjdGVkX3JldmlzaW9uGAIgASgEEhUKDWV4cGVjdGVkX25hbWUYAyABKAkSDAoEbmFtZRgEIAEoCSJRChtSZW5hbWVBY2Nlc3NQcm9maWxlUmVzcG9uc2USMgoOYWNjZXNzX3Byb2ZpbGUYASABKAsyGi5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlIlIKGkRlbGV0ZUFjY2Vzc1Byb2ZpbGVSZXF1ZXN0EhkKEWFjY2Vzc19wcm9maWxlX2lkGAEgASgJEhkKEWV4cGVjdGVkX3JldmlzaW9uGAIgASgEIh0KG0RlbGV0ZUFjY2Vzc1Byb2ZpbGVSZXNwb25zZSI7Ch5TZXREZWZhdWx0QWNjZXNzUHJvZmlsZVJlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkiVQofU2V0RGVmYXVsdEFjY2Vzc1Byb2ZpbGVSZXNwb25zZRIyCg5hY2Nlc3NfcHJvZmlsZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGUiZQohTGlzdEFjY2Vzc1Byb2ZpbGVSZXZpc2lvbnNSZXF1ZXN0EhkKEWFjY2Vzc19wcm9maWxlX2lkGAEgASgJEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJInsKFUFjY2Vzc1Byb2ZpbGVSZXZpc2lvbhIyCg5hY2Nlc3NfcHJvZmlsZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGUSLgoKY3JlYXRlZF9hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAidAoiTGlzdEFjY2Vzc1Byb2ZpbGVSZXZpc2lvbnNSZXNwb25zZRI1CglyZXZpc2lvbnMYASADKAsyIi5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlUmV2aXNpb24SFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJInUKH0Vudmlyb25tZW50QWNjZXNzUHJvZmlsZUJpbmRpbmcSFgoOZW52aXJvbm1lbnRfaWQYASABKAkSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYAiABKAkSHwoXYWNjZXNzX3Byb2ZpbGVfcmV2aXNpb24YAyABKAQiPAoiR2V0RW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlUmVxdWVzdBIWCg5lbnZpcm9ubWVudF9pZBgBIAEoCSKMAQojR2V0RW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlUmVzcG9uc2USPQoHYmluZGluZxgBIAEoCzIsLmNvZGV3aXJlLnYxLkVudmlyb25tZW50QWNjZXNzUHJvZmlsZUJpbmRpbmcSJgoecGVyc29uYWxfY3JlZGVudGlhbHNfY29uZmlybWVkGAIgASgIMpMIChRBY2Nlc3NQcm9maWxlU2VydmljZRJqChJMaXN0QWNjZXNzUHJvZmlsZXMSJi5jb2Rld2lyZS52MS5MaXN0QWNjZXNzUHJvZmlsZXNSZXF1ZXN0GicuY29kZXdpcmUudjEuTGlzdEFjY2Vzc1Byb2ZpbGVzUmVzcG9uc2UiA5ACARJkChBHZXRBY2Nlc3NQcm9maWxlEiQuY29kZXdpcmUudjEuR2V0QWNjZXNzUHJvZmlsZVJlcXVlc3QaJS5jb2Rld2lyZS52MS5HZXRBY2Nlc3NQcm9maWxlUmVzcG9uc2UiA5ACARJoChNDcmVhdGVBY2Nlc3NQcm9maWxlEicuY29kZXdpcmUudjEuQ3JlYXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QaKC5jb2Rld2lyZS52MS5DcmVhdGVBY2Nlc3NQcm9maWxlUmVzcG9uc2USaAoTVXBkYXRlQWNjZXNzUHJvZmlsZRInLmNvZGV3aXJlLnYxLlVwZGF0ZUFjY2Vzc1Byb2ZpbGVSZXF1ZXN0GiguY29kZXdpcmUudjEuVXBkYXRlQWNjZXNzUHJvZmlsZVJlc3BvbnNlEmgKE1JlbmFtZUFjY2Vzc1Byb2ZpbGUSJy5jb2Rld2lyZS52MS5SZW5hbWVBY2Nlc3NQcm9maWxlUmVxdWVzdBooLmNvZGV3aXJlLnYxLlJlbmFtZUFjY2Vzc1Byb2ZpbGVSZXNwb25zZRJoChNEZWxldGVBY2Nlc3NQcm9maWxlEicuY29kZXdpcmUudjEuRGVsZXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QaKC5jb2Rld2lyZS52MS5EZWxldGVBY2Nlc3NQcm9maWxlUmVzcG9uc2USdAoXU2V0RGVmYXVsdEFjY2Vzc1Byb2ZpbGUSKy5jb2Rld2lyZS52MS5TZXREZWZhdWx0QWNjZXNzUHJvZmlsZVJlcXVlc3QaLC5jb2Rld2lyZS52MS5TZXREZWZhdWx0QWNjZXNzUHJvZmlsZVJlc3BvbnNlEoIBChpMaXN0QWNjZXNzUHJvZmlsZVJldmlzaW9ucxIuLmNvZGV3aXJlLnYxLkxpc3RBY2Nlc3NQcm9maWxlUmV2aXNpb25zUmVxdWVzdBovLmNvZGV3aXJlLnYxLkxpc3RBY2Nlc3NQcm9maWxlUmV2aXNpb25zUmVzcG9uc2UiA5ACARKFAQobR2V0RW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlEi8uY29kZXdpcmUudjEuR2V0RW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlUmVxdWVzdBowLmNvZGV3aXJlLnYxLkdldEVudmlyb25tZW50QWNjZXNzUHJvZmlsZVJlc3BvbnNlIgOQAgFCtQEKD2NvbS5jb2Rld2lyZS52MUISQWNjZXNzUHJvZmlsZVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("CiBjb2Rld2lyZS92MS9hY2Nlc3NfcHJvZmlsZS5wcm90bxILY29kZXdpcmUudjEiRAoSQWNjZXNzUHJvZmlsZUVudHJ5EhcKD2NhcGFiaWxpdHlfc2xvdBgBIAEoCRIVCg1jcmVkZW50aWFsX2lkGAIgASgJIoEBCg1BY2Nlc3NQcm9maWxlEgoKAmlkGAEgASgJEgwKBG5hbWUYAiABKAkSEAoIcmV2aXNpb24YAyABKAQSMAoHZW50cmllcxgEIAMoCzIfLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGVFbnRyeRISCgppc19kZWZhdWx0GAUgASgIIkIKGUxpc3RBY2Nlc3NQcm9maWxlc1JlcXVlc3QSEQoJcGFnZV9zaXplGAEgASgFEhIKCnBhZ2VfdG9rZW4YAiABKAkiagoaTGlzdEFjY2Vzc1Byb2ZpbGVzUmVzcG9uc2USMwoPYWNjZXNzX3Byb2ZpbGVzGAEgAygLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZRIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkidgoXR2V0QWNjZXNzUHJvZmlsZVJlcXVlc3QSGwoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAlIABIOCgRuYW1lGAIgASgJSAASFQoIcmV2aXNpb24YAyABKARIAYgBAUIKCghzZWxlY3RvckILCglfcmV2aXNpb24iTgoYR2V0QWNjZXNzUHJvZmlsZVJlc3BvbnNlEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZSJcChpDcmVhdGVBY2Nlc3NQcm9maWxlUmVxdWVzdBIMCgRuYW1lGAEgASgJEjAKB2VudHJpZXMYAiADKAsyHy5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlRW50cnkiUQobQ3JlYXRlQWNjZXNzUHJvZmlsZVJlc3BvbnNlEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZSLTAQoaVXBkYXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkSGQoRZXhwZWN0ZWRfcmV2aXNpb24YAiABKAQSMAoHZW50cmllcxgDIAMoCzIfLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGVFbnRyeRJNChxkaXJlY3RfZGVsaXZlcnlfY29uZmlybWF0aW9uGAQgASgLMicuY29kZXdpcmUudjEuRGlyZWN0RGVsaXZlcnlDb25maXJtYXRpb24iNQoaRGlyZWN0RGVsaXZlcnlDb25maXJtYXRpb24SFwoPZW52aXJvbm1lbnRfaWRzGAEgAygJIoUBChtVcGRhdGVBY2Nlc3NQcm9maWxlUmVzcG9uc2USMgoOYWNjZXNzX3Byb2ZpbGUYASABKAsyGi5jb2Rld2lyZS52MS5BY2Nlc3NQcm9maWxlEjIKBXJlYWNoGAIgASgLMiMuY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZUVkaXRSZWFjaCJTChZBY2Nlc3NQcm9maWxlRWRpdFJlYWNoEg8KB2FwcGxpZWQYASABKA0SFwoPYXRfbmV4dF9yZXN0YXJ0GAIgASgNEg8KB3N0b3BwZWQYAyABKA0idwoaUmVuYW1lQWNjZXNzUHJvZmlsZVJlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkSGQoRZXhwZWN0ZWRfcmV2aXNpb24YAiABKAQSFQoNZXhwZWN0ZWRfbmFtZRgDIAEoCRIMCgRuYW1lGAQgASgJIlEKG1JlbmFtZUFjY2Vzc1Byb2ZpbGVSZXNwb25zZRIyCg5hY2Nlc3NfcHJvZmlsZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGUiUgoaRGVsZXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkSGQoRZXhwZWN0ZWRfcmV2aXNpb24YAiABKAQiHQobRGVsZXRlQWNjZXNzUHJvZmlsZVJlc3BvbnNlIjsKHlNldERlZmF1bHRBY2Nlc3NQcm9maWxlUmVxdWVzdBIZChFhY2Nlc3NfcHJvZmlsZV9pZBgBIAEoCSJVCh9TZXREZWZhdWx0QWNjZXNzUHJvZmlsZVJlc3BvbnNlEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZSJlCiFMaXN0QWNjZXNzUHJvZmlsZVJldmlzaW9uc1JlcXVlc3QSGQoRYWNjZXNzX3Byb2ZpbGVfaWQYASABKAkSEQoJcGFnZV9zaXplGAIgASgFEhIKCnBhZ2VfdG9rZW4YAyABKAkiewoVQWNjZXNzUHJvZmlsZVJldmlzaW9uEjIKDmFjY2Vzc19wcm9maWxlGAEgASgLMhouY29kZXdpcmUudjEuQWNjZXNzUHJvZmlsZRIuCgpjcmVhdGVkX2F0GAIgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCJ0CiJMaXN0QWNjZXNzUHJvZmlsZVJldmlzaW9uc1Jlc3BvbnNlEjUKCXJldmlzaW9ucxgBIAMoCzIiLmNvZGV3aXJlLnYxLkFjY2Vzc1Byb2ZpbGVSZXZpc2lvbhIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkidQofRW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlQmluZGluZxIWCg5lbnZpcm9ubWVudF9pZBgBIAEoCRIZChFhY2Nlc3NfcHJvZmlsZV9pZBgCIAEoCRIfChdhY2Nlc3NfcHJvZmlsZV9yZXZpc2lvbhgDIAEoBCI8CiJHZXRFbnZpcm9ubWVudEFjY2Vzc1Byb2ZpbGVSZXF1ZXN0EhYKDmVudmlyb25tZW50X2lkGAEgASgJIowBCiNHZXRFbnZpcm9ubWVudEFjY2Vzc1Byb2ZpbGVSZXNwb25zZRI9CgdiaW5kaW5nGAEgASgLMiwuY29kZXdpcmUudjEuRW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlQmluZGluZxImCh5wZXJzb25hbF9jcmVkZW50aWFsc19jb25maXJtZWQYAiABKAgykwgKFEFjY2Vzc1Byb2ZpbGVTZXJ2aWNlEmoKEkxpc3RBY2Nlc3NQcm9maWxlcxImLmNvZGV3aXJlLnYxLkxpc3RBY2Nlc3NQcm9maWxlc1JlcXVlc3QaJy5jb2Rld2lyZS52MS5MaXN0QWNjZXNzUHJvZmlsZXNSZXNwb25zZSIDkAIBEmQKEEdldEFjY2Vzc1Byb2ZpbGUSJC5jb2Rld2lyZS52MS5HZXRBY2Nlc3NQcm9maWxlUmVxdWVzdBolLmNvZGV3aXJlLnYxLkdldEFjY2Vzc1Byb2ZpbGVSZXNwb25zZSIDkAIBEmgKE0NyZWF0ZUFjY2Vzc1Byb2ZpbGUSJy5jb2Rld2lyZS52MS5DcmVhdGVBY2Nlc3NQcm9maWxlUmVxdWVzdBooLmNvZGV3aXJlLnYxLkNyZWF0ZUFjY2Vzc1Byb2ZpbGVSZXNwb25zZRJoChNVcGRhdGVBY2Nlc3NQcm9maWxlEicuY29kZXdpcmUudjEuVXBkYXRlQWNjZXNzUHJvZmlsZVJlcXVlc3QaKC5jb2Rld2lyZS52MS5VcGRhdGVBY2Nlc3NQcm9maWxlUmVzcG9uc2USaAoTUmVuYW1lQWNjZXNzUHJvZmlsZRInLmNvZGV3aXJlLnYxLlJlbmFtZUFjY2Vzc1Byb2ZpbGVSZXF1ZXN0GiguY29kZXdpcmUudjEuUmVuYW1lQWNjZXNzUHJvZmlsZVJlc3BvbnNlEmgKE0RlbGV0ZUFjY2Vzc1Byb2ZpbGUSJy5jb2Rld2lyZS52MS5EZWxldGVBY2Nlc3NQcm9maWxlUmVxdWVzdBooLmNvZGV3aXJlLnYxLkRlbGV0ZUFjY2Vzc1Byb2ZpbGVSZXNwb25zZRJ0ChdTZXREZWZhdWx0QWNjZXNzUHJvZmlsZRIrLmNvZGV3aXJlLnYxLlNldERlZmF1bHRBY2Nlc3NQcm9maWxlUmVxdWVzdBosLmNvZGV3aXJlLnYxLlNldERlZmF1bHRBY2Nlc3NQcm9maWxlUmVzcG9uc2USggEKGkxpc3RBY2Nlc3NQcm9maWxlUmV2aXNpb25zEi4uY29kZXdpcmUudjEuTGlzdEFjY2Vzc1Byb2ZpbGVSZXZpc2lvbnNSZXF1ZXN0Gi8uY29kZXdpcmUudjEuTGlzdEFjY2Vzc1Byb2ZpbGVSZXZpc2lvbnNSZXNwb25zZSIDkAIBEoUBChtHZXRFbnZpcm9ubWVudEFjY2Vzc1Byb2ZpbGUSLy5jb2Rld2lyZS52MS5HZXRFbnZpcm9ubWVudEFjY2Vzc1Byb2ZpbGVSZXF1ZXN0GjAuY29kZXdpcmUudjEuR2V0RW52aXJvbm1lbnRBY2Nlc3NQcm9maWxlUmVzcG9uc2UiA5ACAUK1AQoPY29tLmNvZGV3aXJlLnYxQhJBY2Nlc3NQcm9maWxlUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
  * An opaque credential reference for one supported capability. No provider
@@ -247,6 +247,19 @@ export type UpdateAccessProfileRequest = Message<"codewire.v1.UpdateAccessProfil
    * @generated from field: repeated codewire.v1.AccessProfileEntry entries = 3;
    */
   entries: AccessProfileEntry[];
+
+  /**
+   * Required when the edit moves a slot to a different credential that is
+   * delivered into the environment itself (a Codex ChatGPT or Claude
+   * sign-in): the environments the edit reaches, exactly as the server
+   * listed them in its FAILED_PRECONDITION refusal
+   * (DIRECT_DELIVERY_CONFIRMATION_REQUIRED). The edit commits only when
+   * they equal what it reaches at commit; otherwise it is refused again
+   * with the current list.
+   *
+   * @generated from field: codewire.v1.DirectDeliveryConfirmation direct_delivery_confirmation = 4;
+   */
+  directDeliveryConfirmation?: DirectDeliveryConfirmation | undefined;
 };
 
 /**
@@ -257,6 +270,25 @@ export const UpdateAccessProfileRequestSchema: GenMessage<UpdateAccessProfileReq
   messageDesc(file_codewire_v1_access_profile, 8);
 
 /**
+ * The user's confirmation of where a directly delivered credential goes.
+ *
+ * @generated from message codewire.v1.DirectDeliveryConfirmation
+ */
+export type DirectDeliveryConfirmation = Message<"codewire.v1.DirectDeliveryConfirmation"> & {
+  /**
+   * @generated from field: repeated string environment_ids = 1;
+   */
+  environmentIds: string[];
+};
+
+/**
+ * Describes the message codewire.v1.DirectDeliveryConfirmation.
+ * Use `create(DirectDeliveryConfirmationSchema)` to create a new message.
+ */
+export const DirectDeliveryConfirmationSchema: GenMessage<DirectDeliveryConfirmation> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_access_profile, 9);
+
+/**
  * @generated from message codewire.v1.UpdateAccessProfileResponse
  */
 export type UpdateAccessProfileResponse = Message<"codewire.v1.UpdateAccessProfileResponse"> & {
@@ -264,6 +296,13 @@ export type UpdateAccessProfileResponse = Message<"codewire.v1.UpdateAccessProfi
    * @generated from field: codewire.v1.AccessProfile access_profile = 1;
    */
   accessProfile?: AccessProfile | undefined;
+
+  /**
+   * Where the edit applied, for a personal profile.
+   *
+   * @generated from field: codewire.v1.AccessProfileEditReach reach = 2;
+   */
+  reach?: AccessProfileEditReach | undefined;
 };
 
 /**
@@ -271,7 +310,39 @@ export type UpdateAccessProfileResponse = Message<"codewire.v1.UpdateAccessProfi
  * Use `create(UpdateAccessProfileResponseSchema)` to create a new message.
  */
 export const UpdateAccessProfileResponseSchema: GenMessage<UpdateAccessProfileResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 9);
+  messageDesc(file_codewire_v1_access_profile, 10);
+
+/**
+ * How many environments selecting the profile an edit reached: running ones
+ * that follow it (on their next request), running ones still pinned to
+ * their revision (at their next restart), and stopped ones (when they
+ * start).
+ *
+ * @generated from message codewire.v1.AccessProfileEditReach
+ */
+export type AccessProfileEditReach = Message<"codewire.v1.AccessProfileEditReach"> & {
+  /**
+   * @generated from field: uint32 applied = 1;
+   */
+  applied: number;
+
+  /**
+   * @generated from field: uint32 at_next_restart = 2;
+   */
+  atNextRestart: number;
+
+  /**
+   * @generated from field: uint32 stopped = 3;
+   */
+  stopped: number;
+};
+
+/**
+ * Describes the message codewire.v1.AccessProfileEditReach.
+ * Use `create(AccessProfileEditReachSchema)` to create a new message.
+ */
+export const AccessProfileEditReachSchema: GenMessage<AccessProfileEditReach> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_access_profile, 11);
 
 /**
  * Metadata-only rename: preserve the identity, current revision, every
@@ -312,7 +383,7 @@ export type RenameAccessProfileRequest = Message<"codewire.v1.RenameAccessProfil
  * Use `create(RenameAccessProfileRequestSchema)` to create a new message.
  */
 export const RenameAccessProfileRequestSchema: GenMessage<RenameAccessProfileRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 10);
+  messageDesc(file_codewire_v1_access_profile, 12);
 
 /**
  * @generated from message codewire.v1.RenameAccessProfileResponse
@@ -329,7 +400,7 @@ export type RenameAccessProfileResponse = Message<"codewire.v1.RenameAccessProfi
  * Use `create(RenameAccessProfileResponseSchema)` to create a new message.
  */
 export const RenameAccessProfileResponseSchema: GenMessage<RenameAccessProfileResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 11);
+  messageDesc(file_codewire_v1_access_profile, 13);
 
 /**
  * Refused with FAILED_PRECONDITION for the owner's default profile: make
@@ -354,7 +425,7 @@ export type DeleteAccessProfileRequest = Message<"codewire.v1.DeleteAccessProfil
  * Use `create(DeleteAccessProfileRequestSchema)` to create a new message.
  */
 export const DeleteAccessProfileRequestSchema: GenMessage<DeleteAccessProfileRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 12);
+  messageDesc(file_codewire_v1_access_profile, 14);
 
 /**
  * @generated from message codewire.v1.DeleteAccessProfileResponse
@@ -367,7 +438,7 @@ export type DeleteAccessProfileResponse = Message<"codewire.v1.DeleteAccessProfi
  * Use `create(DeleteAccessProfileResponseSchema)` to create a new message.
  */
 export const DeleteAccessProfileResponseSchema: GenMessage<DeleteAccessProfileResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 13);
+  messageDesc(file_codewire_v1_access_profile, 15);
 
 /**
  * Make one of the owner's profiles their default, replacing the previous
@@ -388,7 +459,7 @@ export type SetDefaultAccessProfileRequest = Message<"codewire.v1.SetDefaultAcce
  * Use `create(SetDefaultAccessProfileRequestSchema)` to create a new message.
  */
 export const SetDefaultAccessProfileRequestSchema: GenMessage<SetDefaultAccessProfileRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 14);
+  messageDesc(file_codewire_v1_access_profile, 16);
 
 /**
  * @generated from message codewire.v1.SetDefaultAccessProfileResponse
@@ -405,7 +476,7 @@ export type SetDefaultAccessProfileResponse = Message<"codewire.v1.SetDefaultAcc
  * Use `create(SetDefaultAccessProfileResponseSchema)` to create a new message.
  */
 export const SetDefaultAccessProfileResponseSchema: GenMessage<SetDefaultAccessProfileResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 15);
+  messageDesc(file_codewire_v1_access_profile, 17);
 
 /**
  * Every revision of one of the owner's profiles, newest first (#4717). Another
@@ -439,7 +510,7 @@ export type ListAccessProfileRevisionsRequest = Message<"codewire.v1.ListAccessP
  * Use `create(ListAccessProfileRevisionsRequestSchema)` to create a new message.
  */
 export const ListAccessProfileRevisionsRequestSchema: GenMessage<ListAccessProfileRevisionsRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 16);
+  messageDesc(file_codewire_v1_access_profile, 18);
 
 /**
  * One immutable revision: that revision's entries, with the profile's current
@@ -465,7 +536,7 @@ export type AccessProfileRevision = Message<"codewire.v1.AccessProfileRevision">
  * Use `create(AccessProfileRevisionSchema)` to create a new message.
  */
 export const AccessProfileRevisionSchema: GenMessage<AccessProfileRevision> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 17);
+  messageDesc(file_codewire_v1_access_profile, 19);
 
 /**
  * @generated from message codewire.v1.ListAccessProfileRevisionsResponse
@@ -487,7 +558,7 @@ export type ListAccessProfileRevisionsResponse = Message<"codewire.v1.ListAccess
  * Use `create(ListAccessProfileRevisionsResponseSchema)` to create a new message.
  */
 export const ListAccessProfileRevisionsResponseSchema: GenMessage<ListAccessProfileRevisionsResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 18);
+  messageDesc(file_codewire_v1_access_profile, 20);
 
 /**
  * Exact selection, not an access grant or proof that a runtime is ready.
@@ -516,7 +587,7 @@ export type EnvironmentAccessProfileBinding = Message<"codewire.v1.EnvironmentAc
  * Use `create(EnvironmentAccessProfileBindingSchema)` to create a new message.
  */
 export const EnvironmentAccessProfileBindingSchema: GenMessage<EnvironmentAccessProfileBinding> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 19);
+  messageDesc(file_codewire_v1_access_profile, 21);
 
 /**
  * @generated from message codewire.v1.GetEnvironmentAccessProfileRequest
@@ -533,7 +604,7 @@ export type GetEnvironmentAccessProfileRequest = Message<"codewire.v1.GetEnviron
  * Use `create(GetEnvironmentAccessProfileRequestSchema)` to create a new message.
  */
 export const GetEnvironmentAccessProfileRequestSchema: GenMessage<GetEnvironmentAccessProfileRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 20);
+  messageDesc(file_codewire_v1_access_profile, 22);
 
 /**
  * @generated from message codewire.v1.GetEnvironmentAccessProfileResponse
@@ -557,7 +628,7 @@ export type GetEnvironmentAccessProfileResponse = Message<"codewire.v1.GetEnviro
  * Use `create(GetEnvironmentAccessProfileResponseSchema)` to create a new message.
  */
 export const GetEnvironmentAccessProfileResponseSchema: GenMessage<GetEnvironmentAccessProfileResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_access_profile, 21);
+  messageDesc(file_codewire_v1_access_profile, 23);
 
 /**
  * AccessProfileService manages the authenticated user's personal platform

@@ -458,6 +458,7 @@ pub(super) async fn offer_assignment(
             profile: String::new(),
             slot: Some(slot.into()),
             credential: Some(format!("id:{}", saved.id)),
+            yes: false,
         }),
     };
     complete_profile(globals, &mut args, placement)
@@ -556,6 +557,7 @@ pub(super) async fn choose_profile_reference(
                 profile: String::new(),
                 slot: None,
                 credential: None,
+                yes: false,
             }),
         };
         complete(globals, &mut args, placement, false).await?;

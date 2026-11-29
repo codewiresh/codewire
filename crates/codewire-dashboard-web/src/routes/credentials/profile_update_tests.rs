@@ -18,7 +18,9 @@ use codewire_proto::codewire::v1::{
     UpdateAccessProfileRequest, UpdateAccessProfileResponse,
 };
 
-use super::entries;
+use super::{confirmed_ids, entries, message, updated};
+use crate::credentials_connect::EditReach;
+use crate::view::ProfileDeliveryView;
 
 const ORIGIN: &str = "https://dashboard.synthetic.invalid";
 const ACCOUNT: &str = "synthetic-account";
@@ -336,4 +338,163 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
             entry("antigravity", ANTIGRAVITY_ID),
         ]
     );
+}
+
+#[test]
+fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
+    use super::super::tests::{page_view, render_view, render_with};
+    use crate::credentials_connect::{CredentialSettingsData, ReachedEnvironment};
+    use crate::view::{CredentialChoicesView, CredentialProfileRowView};
+
+    const WORK: &str = "00000000-0000-4000-8000-000000000032";
+    const SOLO: &str = "00000000-0000-4000-8000-000000000033";
+    const SIGN_IN: &str = "00000000-0000-4000-8000-000000000034";
+    const DRAFT: &str = "00000000-0000-4000-8000-000000000003";
+
+    let data = || CredentialSettingsData {
+        credentials: Vec::new(),
+        profiles: vec![CredentialProfileRowView {
+            id: PROFILE_ID.into(),
+            name: "dev".into(),
+            revision: 9,
+            is_default: false,
+            entries: Vec::new(),
+            attention: Vec::new(),
+            codex: String::new(),
+            openai: String::new(),
+            anthropic: String::new(),
+            gemini: String::new(),
+            antigravity: String::new(),
+            ssh: String::new(),
+        }],
+        choices: CredentialChoicesView::default(),
+    };
+    let delivery = |environments| ProfileDeliveryView {
+        profile_id: PROFILE_ID.into(),
+        expected_revision: 9,
+        codex: String::new(),
+        openai: String::new(),
+        anthropic: SIGN_IN.into(),
+        gemini: Some(String::new()),
+        antigravity: None,
+        ssh: String::new(),
+        environments,
+    };
+    let confirmation = |html: &str| {
+        let start = html
+            .find(&format!(
+                "<dialog class=\"cw-dialog cw-credential-dialog\" data-dialog id=\"profile-{PROFILE_ID}-confirm\""
+            ))
+            .expect("no confirmation dialog");
+        let end = start + html[start..].find("</dialog>").unwrap();
+        html[start..end].to_owned()
+    };
+
+    let page = page_view("", "", data(), &format!("?creation_draft={DRAFT}"), "");
+    let reached = vec![
+        ReachedEnvironment {
+            id: WORK.into(),
+            name: "work".into(),
+            shared: true,
+        },
+        ReachedEnvironment {
+            id: SOLO.into(),
+            name: "solo".into(),
+            shared: false,
+        },
+    ];
+    let html = render_with(&page, Some(&delivery(reached)));
+    let dialog = confirmation(&html);
+    assert!(dialog.contains("data-dialog-auto-open>"));
+    assert!(dialog.contains(&format!(
+        "<h2 id=\"profile-{PROFILE_ID}-confirm-title\">Edit profile \"dev\"</h2>"
+    )));
+    assert!(dialog.contains(
+        "<p>Anyone who can open an environment using profile &#34;dev&#34; will be able to read this sign-in, including work, which others can open. Continue?</p>"
+    ));
+    assert!(dialog.contains(
+        "<h3 class=\"cw-section-label\">Reaches 2 environments</h3><ul class=\"cw-row-list\" aria-label=\"Environments\"><li><strong>work</strong> <span class=\"cw-badge\" data-tone=\"warning\">Others can open</span></li><li><strong>solo</strong></li>"
+    ));
+    assert!(dialog.contains(&format!(
+        "action=\"/settings/credentials/_actions/profiles/update?creation_draft={DRAFT}\""
+    )));
+    for (name, value) in [
+        ("_csrf", "synthetic-csrf"),
+        ("profile_id", PROFILE_ID),
+        ("expected_revision", "9"),
+        ("codex", ""),
+        ("openai", ""),
+        ("anthropic", SIGN_IN),
+        ("gemini", ""),
+        ("ssh", ""),
+        ("confirmed_environments", &format!("{WORK} {SOLO}")),
+    ] {
+        assert!(
+            dialog.contains(&format!(
+                "<input type=\"hidden\" name=\"{name}\" value=\"{value}\">"
+            )),
+            "{name}"
+        );
+    }
+    assert!(!dialog.contains("name=\"antigravity\""));
+    assert!(dialog.contains(&format!(
+        "<form class=\"cw-dialog-launcher\" method=\"get\" action=\"/settings/credentials/\"><input type=\"hidden\" name=\"creation_draft\" value=\"{DRAFT}\"><button class=\"cw-button cw-button--outline\" type=\"submit\" data-dialog-close autofocus>Cancel</button></form>"
+    )));
+    assert!(dialog.contains(&format!(
+        "<button class=\"cw-button\" type=\"submit\" form=\"profile-{PROFILE_ID}-confirm-form\">Continue</button>"
+    )));
+
+    // Reaching no environment still asks and lists nothing.
+    let empty_page = page_view("", "", data(), "", "");
+    let empty_html = render_with(&empty_page, Some(&delivery(Vec::new())));
+    let empty_dialog = confirmation(&empty_html);
+    assert!(empty_dialog.contains("will be able to read this sign-in. Continue?</p>"));
+    assert!(!empty_dialog.contains("<ul") && !empty_dialog.contains("<h3"));
+    assert!(
+        empty_dialog.contains("<input type=\"hidden\" name=\"confirmed_environments\" value=\"\">")
+    );
+    assert!(!render_view(&empty_page).contains("-confirm\""));
+}
+
+#[test]
+fn confirmation_ids_and_saved_edit_reach_messages_are_validated() {
+    const WORK: &str = "00000000-0000-4000-8000-000000000032";
+    const SOLO: &str = "00000000-0000-4000-8000-000000000033";
+
+    assert_eq!(confirmed_ids(""), Ok(Vec::new()));
+    assert_eq!(
+        confirmed_ids(&format!("{WORK} {SOLO}")),
+        Ok(vec![WORK.to_owned(), SOLO.to_owned()])
+    );
+    for field in [
+        "env-a".to_owned(),
+        format!("{WORK} {WORK}"),
+        format!("{WORK}  {SOLO}"),
+        format!("{WORK},{SOLO}"),
+        format!(" {WORK}"),
+    ] {
+        assert_eq!(confirmed_ids(&field), Err(()), "{field}");
+    }
+    let reach = |applied, at_next_restart, stopped| EditReach {
+        applied,
+        at_next_restart,
+        stopped,
+    };
+    assert_eq!(
+        message(&updated(reach(3, 1, 2))),
+        "Credential profile updated. Applied to 3 running environments. 2 stopped ones get it when they start, and 1 at its next restart."
+    );
+    assert_eq!(updated(reach(0, 0, 0)), "profile-updated");
+    assert_eq!(message("profile-updated"), "Credential profile updated.");
+    assert_eq!(message("profile-renamed"), "Credential profile renamed.");
+    for code in [
+        "profile-updated-3-1",
+        "profile-updated-3-1-2-4",
+        "profile-updated-+3-1-2",
+        "profile-updated-3--1-2",
+        "profile-updated-4294967296-0-0",
+        "profile-updated-0-0-0",
+    ] {
+        assert_eq!(message(code), "", "{code}");
+    }
 }

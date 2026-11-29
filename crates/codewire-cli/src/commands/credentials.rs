@@ -1183,11 +1183,7 @@ async fn generate_local_ssh_into_profile(
     let record = generate_local_ssh(client, args).await?;
     set_profile_entry(
         client,
-        CredentialProfileSetArgs {
-            profile,
-            slot: Some("ssh".to_owned()),
-            credential: Some(format!("id:{}", record.metadata.id)),
-        },
+        CredentialProfileSetArgs::ssh_key(profile, record.metadata.id.as_str()),
     )
     .await
 }
@@ -1256,11 +1252,7 @@ pub(crate) async fn offer_local_profile_ssh_key(profile: &str) -> anyhow::Result
     };
     set_profile_entry(
         &mut client,
-        CredentialProfileSetArgs {
-            profile: profile.to_owned(),
-            slot: Some("ssh".to_owned()),
-            credential: Some(format!("id:{credential}")),
-        },
+        CredentialProfileSetArgs::ssh_key(profile.to_owned(), credential.as_str()),
     )
     .await
 }

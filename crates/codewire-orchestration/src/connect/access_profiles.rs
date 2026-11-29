@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use buffa_types::Timestamp;
 use codewire_proto::codewire::v1::{
-    AccessProfile, AccessProfileEntry, AccessProfileRevision, AccessProfileService,
-    CreateAccessProfileRequest, CreateAccessProfileResponse, DeleteAccessProfileRequest,
-    DeleteAccessProfileResponse, EnvironmentAccessProfileBinding, GetAccessProfileRequest,
-    GetAccessProfileResponse, GetEnvironmentAccessProfileRequest,
+    AccessProfile, AccessProfileEditReach, AccessProfileEntry, AccessProfileRevision,
+    AccessProfileService, CreateAccessProfileRequest, CreateAccessProfileResponse,
+    DeleteAccessProfileRequest, DeleteAccessProfileResponse, EnvironmentAccessProfileBinding,
+    GetAccessProfileRequest, GetAccessProfileResponse, GetEnvironmentAccessProfileRequest,
     GetEnvironmentAccessProfileResponse, ListAccessProfileRevisionsRequest,
     ListAccessProfileRevisionsResponse, ListAccessProfilesRequest, ListAccessProfilesResponse,
     RenameAccessProfileRequest, RenameAccessProfileResponse, SetDefaultAccessProfileRequest,
@@ -17,12 +17,51 @@ use codewire_proto::codewire::v1::{
     get_access_profile_request,
 };
 use codewire_server_core::auth::AuthUser;
-use codewire_server_core::connect::{auth_user, rpc_app_error};
+use codewire_server_core::connect::{auth_user, rpc_app_error, wire_error};
+use codewire_server_core::connect_error::{
+    ConnectCode, ConnectError, ConnectErrorDetail, ERROR_INFO_DOMAIN, ErrorInfo,
+};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
-use crate::access_profiles::{AccessProfiles, ProfileSelector, profile_entries};
+use crate::access_profiles::edit::ReachedEnvironment;
+use crate::access_profiles::{AccessProfiles, ProfileSelector, ProfileUpdate, profile_entries};
+
+/// The ErrorInfo reason of a profile edit that moves a slot to a different
+/// directly delivered credential without its owner's confirmation of where it
+/// goes, or with one that no longer matches (#6339).
+pub const DIRECT_DELIVERY_CONFIRMATION_REQUIRED: &str = "DIRECT_DELIVERY_CONFIRMATION_REQUIRED";
+
+/// The refusal: which environments the edit would deliver the sign-in to,
+/// each by id and name and whether anyone but its creator can open it, as
+/// ErrorInfo metadata `environments` (a JSON list). Nothing else is said.
+fn confirmation_required(reached: &[ReachedEnvironment]) -> connectrpc::ConnectError {
+    let environments: Vec<serde_json::Value> = reached
+        .iter()
+        .map(|environment| {
+            serde_json::json!({
+                "id": environment.id,
+                "name": environment.name,
+                "shared": environment.shared,
+            })
+        })
+        .collect();
+    wire_error(&ConnectError {
+        code: ConnectCode::FailedPrecondition,
+        message: "this edit delivers a sign-in into the environments that use the profile; \
+                  confirm them to continue"
+            .into(),
+        details: vec![ConnectErrorDetail::ErrorInfo(ErrorInfo {
+            reason: DIRECT_DELIVERY_CONFIRMATION_REQUIRED.into(),
+            domain: ERROR_INFO_DOMAIN.into(),
+            metadata: std::collections::BTreeMap::from([(
+                "environments".to_owned(),
+                serde_json::Value::Array(environments).to_string(),
+            )]),
+        })],
+    })
+}
 
 /// Bounds each response's admission, including pool acquisition and waits.
 const PROFILE_REQUEST_BOUND: Duration = Duration::from_secs(5);
@@ -151,7 +190,11 @@ impl AccessProfileService for ProfileConnectService {
                 .map(|entry| (entry.capability_slot.as_str(), entry.credential_id.as_str())),
         )
         .map_err(|error| rpc_app_error(&error, &ctx))?;
-        let profile = bounded(
+        let confirmed = request
+            .direct_delivery_confirmation
+            .as_option()
+            .map(|confirmation| confirmation.environment_ids.clone());
+        let update = bounded(
             &ctx,
             self.request_bound,
             self.profiles.update(
@@ -159,13 +202,28 @@ impl AccessProfileService for ProfileConnectService {
                 &request.access_profile_id,
                 request.expected_revision,
                 entries,
+                confirmed.as_deref(),
             ),
         )
         .await?;
-        connectrpc::Response::ok(UpdateAccessProfileResponse {
-            access_profile: Some(proto_profile(profile.0, profile.1)).into(),
-            ..Default::default()
-        })
+        match update {
+            ProfileUpdate::Updated {
+                profile,
+                default,
+                reach,
+            } => connectrpc::Response::ok(UpdateAccessProfileResponse {
+                access_profile: Some(proto_profile(profile, default)).into(),
+                reach: Some(AccessProfileEditReach {
+                    applied: reach.applied,
+                    at_next_restart: reach.at_next_restart,
+                    stopped: reach.stopped,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }),
+            ProfileUpdate::ConfirmationRequired(reached) => Err(confirmation_required(&reached)),
+        }
     }
 
     async fn rename_access_profile(

@@ -19,16 +19,33 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgPool, Postgres, Transaction};
 
+pub mod edit;
+
+/// What [`AccessProfiles::update`] did: committed the edit and counted where
+/// it applied, or rolled it back because it moves a slot to a different
+/// directly delivered credential without its owner's confirmation of exactly
+/// these environments (#6339).
+pub enum ProfileUpdate {
+    Updated {
+        profile: AccessProfile,
+        default: bool,
+        reach: edit::EditReach,
+    },
+    ConfirmationRequired(Vec<edit::ReachedEnvironment>),
+}
+
 /// Account-scoped profile metadata and explicit environment selections.
 #[derive(Clone)]
 pub struct AccessProfiles {
+    pool: PgPool,
     profiles: PlatformAccessProfileStore,
 }
 
 impl AccessProfiles {
     pub fn new(pool: PgPool) -> Self {
         Self {
-            profiles: PlatformAccessProfileStore::new(pool, builtin_provider_catalog()),
+            profiles: PlatformAccessProfileStore::new(pool.clone(), builtin_provider_catalog()),
+            pool,
         }
     }
 
@@ -36,6 +53,7 @@ impl AccessProfiles {
     /// ceiling; see [`PlatformAccessProfileStore::with_statement_timeout`].
     pub fn with_statement_timeout(self, bound: std::time::Duration) -> Self {
         Self {
+            pool: self.pool,
             profiles: self.profiles.with_statement_timeout(bound),
         }
     }
@@ -196,7 +214,8 @@ impl AccessProfiles {
         id: &str,
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
-    ) -> AppResult<(AccessProfile, bool)> {
+        confirmed: Option<&[String]>,
+    ) -> AppResult<ProfileUpdate> {
         let owner = personal_owner(user)?;
         positive_revision(expected_revision)?;
         let id = profile_id(id)?;
@@ -205,23 +224,81 @@ impl AccessProfiles {
             .begin_transaction()
             .await
             .map_err(profile_error)?;
-        let (profile, advanced_bindings) = self
+        let edit = self
             .profiles
             .update_in(&mut tx, &owner, &id, expected_revision, entries)
             .await
             .map_err(profile_error)?;
-        for binding in &advanced_bindings {
-            sync_live_workspace_binding(
+        let mut reached = edit::reached(&mut tx, edit.profile.id.as_str())
+            .await
+            .map_err(database_error)?;
+        let confirmation_required = edit::needs_confirmation(&edit);
+        if confirmation_required && !confirmed.is_some_and(|ids| edit::confirms(ids, &reached)) {
+            tx.rollback().await.map_err(database_error)?;
+            return Ok(ProfileUpdate::ConfirmationRequired(reached));
+        }
+        let mut reverted_envs = BTreeSet::new();
+        for binding in &edit.advanced_bindings {
+            if sync_live_workspace_binding(
                 &mut tx,
-                &profile.id,
+                &edit.profile.id,
                 &binding.environment_id,
                 binding.previous_revision,
-                profile.revision,
+                edit.profile.revision,
             )
-            .await?;
+            .await?
+                == LiveSyncOutcome::RevertedToPreviousRevision
+            {
+                reverted_envs.insert(binding.environment_id.as_str().to_owned());
+            }
         }
+        for env in &mut reached {
+            if env.reached == edit::Reached::Applied && reverted_envs.contains(&env.id) {
+                env.reached = edit::Reached::AtNextRestart;
+            }
+        }
+        let reach = edit::EditReach::of(&reached);
+        edit::audit(
+            &mut tx,
+            &user.user_id,
+            &edit,
+            reach,
+            confirmation_required,
+            confirmation_required,
+        )
+        .await
+        .map_err(database_error)?;
         tx.commit().await.map_err(database_error)?;
-        self.with_default(&owner, profile).await
+
+        // Record per-Sandbox audit events (`sandbox_audit_events`) for each
+        // running Sandbox where the edit applied live (#6339). Best-effort
+        // after commit, matching `record_policy_edited`.
+        let sandbox_events = edit::sandbox_credential_events(&edit);
+        if !sandbox_events.is_empty() {
+            for env in reached
+                .iter()
+                .filter(|e| e.reached == edit::Reached::Applied)
+            {
+                for event in &sandbox_events {
+                    crate::connect::audit::record_action(
+                        &self.pool,
+                        None,
+                        user,
+                        &env.org_id,
+                        &env.id,
+                        crate::audit::What::Credentials(event.clone()),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let (profile, default) = self.with_default(&owner, edit.profile).await?;
+        Ok(ProfileUpdate::Updated {
+            profile,
+            default,
+            reach,
+        })
     }
 
     /// Relabel only: the current revision, entries and bindings are unchanged.
@@ -497,13 +574,19 @@ fn plan_live_workspace_binding_sync(
 /// `operation_generation` no longer matches, this environment's
 /// `platform_environment_access_bindings.profile_revision` is reverted to
 /// `previous_revision` inside the same transaction so both tables stay aligned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveSyncOutcome {
+    AppliedOrNoLivePod,
+    RevertedToPreviousRevision,
+}
+
 async fn sync_live_workspace_binding(
     tx: &mut Transaction<'_, Postgres>,
     profile_id: &AccessProfileId,
     environment_id: &EnvironmentId,
     previous_revision: u64,
     new_revision: u64,
-) -> AppResult<()> {
+) -> AppResult<LiveSyncOutcome> {
     let live_pods: Vec<(String, String)> = sqlx::query_as(
         "SELECT pod_uid, managed_credential_clients FROM sandbox_workspace_bindings \
          WHERE environment_id = $1 AND released_at IS NULL AND credential_scope = 'pod' \
@@ -514,7 +597,7 @@ async fn sync_live_workspace_binding(
     .await
     .map_err(database_error)?;
     if live_pods.is_empty() {
-        return Ok(());
+        return Ok(LiveSyncOutcome::AppliedOrNoLivePod);
     }
     let env = crate::worker::env_data::load_environment_in(&mut *tx, environment_id.as_str())
         .await
@@ -580,6 +663,7 @@ async fn sync_live_workspace_binding(
             .execute(&mut **tx)
             .await
             .map_err(database_error)?;
+        Ok(LiveSyncOutcome::AppliedOrNoLivePod)
     } else {
         let prev = i64::try_from(previous_revision).map_err(|_| invalid_profile())?;
         let next = i64::try_from(new_revision).map_err(|_| invalid_profile())?;
@@ -604,8 +688,8 @@ async fn sync_live_workspace_binding(
         .execute(&mut **tx)
         .await
         .map_err(database_error)?;
+        Ok(LiveSyncOutcome::RevertedToPreviousRevision)
     }
-    Ok(())
 }
 pub(crate) fn profile_error(error: PlatformProfileError) -> AppError {
     use PlatformProfileError as E;

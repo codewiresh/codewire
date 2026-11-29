@@ -10,11 +10,13 @@ use std::fmt;
 
 mod account_access;
 mod invitation;
+mod profile_delivery;
 
 pub(crate) use account_access::{AccountAccessView, AccountDeletionOffer, LinkedIdentityView};
 pub(crate) use invitation::{
     InvitationOpenSubmission, InvitationPageView, InvitationState, InvitationView,
 };
+pub(crate) use profile_delivery::{ProfileDeliveryView, edit_reach};
 
 #[derive(Default, Deserialize)]
 pub(crate) struct AuthQuery {
@@ -772,6 +774,10 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) antigravity: Option<String>,
     #[serde(default)]
     pub(crate) ssh: String,
+    /// The environments a confirmation dialog listed, space-separated;
+    /// absent from the edit itself (#6339).
+    #[serde(default)]
+    pub(crate) confirmed_environments: Option<String>,
 }
 
 #[derive(Deserialize)]
