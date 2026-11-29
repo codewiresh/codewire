@@ -5,8 +5,8 @@ use codewire_platform_credentials::ConfirmedWith;
 use codewire_project::{CredentialBinding, NetworkBinding, ProjectSpec};
 
 use super::runner::{
-    OutputBuffer, automation_create_request_id, automation_sandbox_name, build_action_command,
-    build_sandbox_create_body, sanitize_error_message,
+    OutputBuffer, SandboxPollState, automation_create_request_id, automation_sandbox_name,
+    build_action_command, build_sandbox_create_body, sanitize_error_message,
 };
 use super::scheduler::scheduled_occurrence_key;
 use super::{AutomationActionKind, AutomationCadence, AutomationRecord};
@@ -190,4 +190,38 @@ fn build_sandbox_create_body_forwards_network_policy_defaults_image_and_never_re
     assert_eq!(body.network_policy.as_deref(), Some("locked"));
     assert!(body.confirm_personal_credentials);
     assert_eq!(body.confirmed_with, ConfirmedWith::UserToken);
+}
+
+#[test]
+fn sandbox_poll_state_treats_creating_and_startup_states_as_booting() {
+    for state in ["pending", "creating", "starting"] {
+        assert_eq!(
+            SandboxPollState::parse(state, false, ""),
+            SandboxPollState::Booting,
+            "state {state} must stay Booting"
+        );
+    }
+    assert_eq!(
+        SandboxPollState::parse("running", false, ""),
+        SandboxPollState::Booting
+    );
+    assert_eq!(
+        SandboxPollState::parse("running", true, ""),
+        SandboxPollState::Ready
+    );
+    assert_eq!(
+        SandboxPollState::parse("error", false, ""),
+        SandboxPollState::TerminalError
+    );
+    assert_eq!(
+        SandboxPollState::parse("creating", false, "boom"),
+        SandboxPollState::TerminalError
+    );
+    for state in ["stopping", "stopped", "destroying", "destroyed"] {
+        assert_eq!(
+            SandboxPollState::parse(state, false, ""),
+            SandboxPollState::TerminalStopped,
+            "state {state} must fail as TerminalStopped"
+        );
+    }
 }

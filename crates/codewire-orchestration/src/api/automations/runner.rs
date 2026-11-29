@@ -113,7 +113,7 @@ pub(crate) struct ActionOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SandboxPollState {
+pub(super) enum SandboxPollState {
     Booting,
     Ready,
     TerminalError,
@@ -121,13 +121,13 @@ enum SandboxPollState {
 }
 
 impl SandboxPollState {
-    fn parse(state: &str, setup_complete: bool, setup_error: &str) -> Self {
+    pub(super) fn parse(state: &str, setup_complete: bool, setup_error: &str) -> Self {
         if !setup_error.trim().is_empty() {
             return Self::TerminalError;
         }
         match state {
             "running" if setup_complete => Self::Ready,
-            "pending" | "starting" | "running" => Self::Booting,
+            "pending" | "creating" | "starting" | "running" => Self::Booting,
             "error" => Self::TerminalError,
             _ => Self::TerminalStopped,
         }
