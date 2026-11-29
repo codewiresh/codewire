@@ -253,9 +253,14 @@ fn secret_row(secret: SecretMetadata) -> SecretRow {
         .or_else(|| secret.created_at.into_option())
         .map(|timestamp| past_time(timestamp.seconds))
         .unwrap_or_else(|| "—".to_owned());
+    let binding = secret
+        .binding
+        .into_option()
+        .and_then(crate::secret_binding::SecretBindingView::from_proto);
     SecretRow {
         key: secret.key,
         updated,
+        binding,
     }
 }
 
@@ -291,15 +296,27 @@ pub(crate) async fn delete_secret_project(
     Ok(())
 }
 
+pub(crate) struct SecretWrite {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) binding: Option<codewire_proto::codewire::v1::SecretBinding>,
+    pub(crate) plain: bool,
+}
+
 pub(crate) async fn set_secret(
     state: &AppState,
     cookie: HeaderValue,
     org_id: String,
     bucket: SecretBucket<'_>,
-    key: String,
-    value: String,
+    write: SecretWrite,
 ) -> Result<(), ConnectError> {
     let client = secret_client(state, cookie);
+    let SecretWrite {
+        key,
+        value,
+        binding,
+        plain,
+    } = write;
     match bucket {
         SecretBucket::Organization => {
             client
@@ -307,6 +324,8 @@ pub(crate) async fn set_secret(
                     org_id,
                     key,
                     value,
+                    binding: binding.into(),
+                    plain,
                     ..Default::default()
                 })
                 .await?;
@@ -316,6 +335,8 @@ pub(crate) async fn set_secret(
                 .set_user_secret(SetUserSecretRequest {
                     key,
                     value,
+                    binding: binding.into(),
+                    plain,
                     ..Default::default()
                 })
                 .await?;
@@ -327,6 +348,8 @@ pub(crate) async fn set_secret(
                     secret_project_id: project_id.to_owned(),
                     key,
                     value,
+                    binding: binding.into(),
+                    plain,
                     ..Default::default()
                 })
                 .await?;

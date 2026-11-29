@@ -41,6 +41,7 @@ mod public_rates;
 mod raw_auth;
 mod response;
 mod routes;
+mod secret_binding;
 mod secrets_presets_connect;
 mod security;
 mod server_timing;

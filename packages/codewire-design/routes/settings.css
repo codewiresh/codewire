@@ -110,6 +110,8 @@
 /* Personal secrets and API keys. */
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) > .cw-card { margin-top: var(--space-4); }
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) .cw-card-content { display: grid; gap: var(--space-3); }
+[data-dashboard-app] .cw-personal-secret-host-list { display: grid; gap: var(--space-2); margin: 0 0 var(--space-3); padding: 0; list-style: none; }
+[data-dashboard-app] .cw-personal-secret-host-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-block: var(--space-1); border-bottom: var(--border-width) solid var(--border-subtle); }
 
 @media (scripting: enabled) {
   [data-dashboard-app] .cw-personal-api-keys-page [data-scriptless] { display: none; }

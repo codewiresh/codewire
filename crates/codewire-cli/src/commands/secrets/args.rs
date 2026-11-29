@@ -23,7 +23,7 @@ pub(crate) enum SecretsCommand {
         command: SecretProjectCommand,
     },
     #[command(
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         about = "List the presets --preset fills a key's hosts and header from"
     )]
     Presets(ScopedSecretListArgs),

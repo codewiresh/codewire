@@ -17,76 +17,76 @@ use codewire_access::{
 use crate::error_report::with_next_step;
 use crate::secret_client::NO_SCHEME;
 
-/// The binding flags of `cw secrets set`. They stay out of `--help`, and
-/// are refused, until host-bound secrets ship
-/// ([`codewire_access::HOST_BOUND_SECRETS`]). No flag here conflicts with
-/// another at parse time, so every use is answered by that refusal first.
+/// The binding flags of `cw secrets set`. They follow
+/// [`codewire_access::HOST_BOUND_SECRETS`]: hidden and refused while off, and
+/// shown in `--help` once enabled. No flag here conflicts with another at
+/// parse time, so every invalid combination is answered with one clear error.
 #[derive(Clone, Debug, Default, Args)]
 pub(crate) struct SecretBindingArgs {
     #[arg(
         long = "host",
         value_name = "HOST",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Send the value only to HOST; adds to its hosts; repeatable"
     )]
     pub(crate) hosts: Vec<String>,
     #[arg(
         long = "remove-host",
         value_name = "HOST",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Stop sending the value to HOST; repeatable; needs no value"
     )]
     pub(crate) remove_hosts: Vec<String>,
     #[arg(
         long = "header",
         value_name = "NAME",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "The header that carries the value (default Authorization); at most 2"
     )]
     pub(crate) headers: Vec<String>,
     #[arg(
         long,
         value_name = "WORD",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "The word before the value (default Bearer); none for the value alone"
     )]
     pub(crate) scheme: Option<String>,
     #[arg(
         long,
         value_name = "PREFIX",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Put before the placeholder; '' clears it; needs no value"
     )]
     pub(crate) prefix: Option<String>,
     #[arg(
         long,
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Send it as a Basic auth password (user name x-access-token)"
     )]
     pub(crate) basic: bool,
     #[arg(
         long,
         value_name = "NAME",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "The Basic auth user name, with --basic"
     )]
     pub(crate) username: Option<String>,
     #[arg(
         long = "basic-user",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Send it as a Basic auth user name with an empty password"
     )]
     pub(crate) basic_user: bool,
     #[arg(
         long,
         value_name = "NAME",
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Fill hosts, header, scheme and prefix from a preset (cw secrets presets)"
     )]
     pub(crate) preset: Option<String>,
     #[arg(
         long,
-        hide = true,
+        hide = !codewire_access::HOST_BOUND_SECRETS,
         help = "Remove every host: the secret becomes plain"
     )]
     pub(crate) plain: bool,

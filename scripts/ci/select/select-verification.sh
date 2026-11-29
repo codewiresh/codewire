@@ -1747,6 +1747,7 @@ if [ "$event_selected" = false ]; then
       apps/dashboard/e2e/ssr-dashboard.design-system.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.desktop-panel.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.durable-terminal.ssr.ts|\
+      apps/dashboard/e2e/ssr-dashboard.host-bound-secrets.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.legal-pages.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.onboarding.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.organization-layout.ssr.ts|\

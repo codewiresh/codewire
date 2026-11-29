@@ -2571,6 +2571,69 @@ pub(crate) struct SecretProjectRow {
 pub(crate) struct SecretRow {
     pub(crate) key: String,
     pub(crate) updated: String,
+    pub(crate) binding: Option<crate::secret_binding::SecretBindingView>,
+}
+
+impl SecretRow {
+    pub(crate) fn is_bound(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    pub(crate) fn delivery_label(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.delivery_summary.as_str())
+            .unwrap_or("Plain in environment")
+    }
+
+    pub(crate) fn sent_as_label(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.sent_as.as_str())
+            .unwrap_or("Authorization: Bearer")
+    }
+
+    pub(crate) fn hosts(&self) -> &[String] {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.hosts.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn hosts_text(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.hosts_text.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn preset(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.preset.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn header(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.header.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn scheme(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.scheme.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.prefix.as_str())
+            .unwrap_or("")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2593,14 +2656,51 @@ pub(crate) struct SecretProjectsPageView {
 }
 
 // Deliberately has no secret-value field. The renderer can preserve a
-// non-sensitive key after validation, but every response renders the value
-// input blank so secret material cannot enter retained HTML.
+// non-sensitive key and host-binding metadata after validation, but every
+// response renders the value input blank so secret material cannot enter
+// retained HTML.
 #[derive(Debug, Default)]
 pub(crate) struct SecretFormView {
     pub(crate) key: String,
     pub(crate) key_error: String,
+    pub(crate) preset: String,
+    pub(crate) preset_error: String,
+    pub(crate) hosts: String,
+    pub(crate) hosts_error: String,
+    pub(crate) header: String,
+    pub(crate) header_error: String,
+    pub(crate) scheme: String,
+    pub(crate) scheme_error: String,
+    pub(crate) prefix: String,
+    pub(crate) prefix_error: String,
+    pub(crate) value_error: String,
     pub(crate) form_error: String,
     pub(crate) expanded: bool,
+    pub(crate) action_key: String,
+    pub(crate) action_mode: String,
+}
+
+impl SecretFormView {
+    pub(crate) fn has_errors(&self) -> bool {
+        !self.key_error.is_empty()
+            || !self.preset_error.is_empty()
+            || !self.hosts_error.is_empty()
+            || !self.header_error.is_empty()
+            || !self.scheme_error.is_empty()
+            || !self.prefix_error.is_empty()
+            || !self.value_error.is_empty()
+            || !self.form_error.is_empty()
+    }
+
+    pub(crate) fn has_sent_as_errors(&self) -> bool {
+        !self.header_error.is_empty()
+            || !self.scheme_error.is_empty()
+            || !self.prefix_error.is_empty()
+    }
+
+    pub(crate) fn is_row_action(&self, key: &str, mode: &str) -> bool {
+        self.action_key == key && self.action_mode == mode
+    }
 }
 
 // Only metadata is retained. Submitted values must never enter a page view.
@@ -2653,7 +2753,22 @@ pub(crate) struct SecretSetSubmission {
     #[serde(rename = "_csrf")]
     pub(crate) csrf: String,
     pub(crate) key: String,
+    #[serde(default)]
     pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) mode: String,
+    #[serde(default)]
+    pub(crate) preset: String,
+    #[serde(default)]
+    pub(crate) hosts: String,
+    #[serde(default)]
+    pub(crate) header: String,
+    #[serde(default)]
+    pub(crate) scheme: String,
+    #[serde(default)]
+    pub(crate) prefix: String,
+    #[serde(default)]
+    pub(crate) remove_host: String,
 }
 
 #[derive(Debug, Deserialize)]

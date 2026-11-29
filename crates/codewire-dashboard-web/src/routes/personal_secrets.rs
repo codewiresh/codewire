@@ -75,9 +75,22 @@ pub(super) struct SetForm {
     #[serde(default)]
     pub(super) account_id: String,
     pub(super) key: String,
+    #[serde(default)]
     pub(super) value: String,
     #[serde(default)]
     pub(super) mode: String,
+    #[serde(default)]
+    pub(super) preset: String,
+    #[serde(default)]
+    pub(super) hosts: String,
+    #[serde(default)]
+    pub(super) header: String,
+    #[serde(default)]
+    pub(super) scheme: String,
+    #[serde(default)]
+    pub(super) prefix: String,
+    #[serde(default)]
+    pub(super) remove_host: String,
 }
 
 #[derive(Deserialize)]
@@ -200,44 +213,124 @@ pub(super) async fn set_action(
             Ok(context) => context,
             Err(response) => return response,
         };
+    let active_dialog = match form.mode.as_str() {
+        "replace" => "value",
+        "protect" => "protect",
+        "hosts" | "remove_host" | "plain" => "hosts",
+        _ => "add-secret",
+    };
     let mut page = PersonalSecretsPageView {
         form: SecretFormView {
             key: form.key.trim().to_owned(),
+            preset: form.preset.trim().to_owned(),
+            hosts: form.hosts.clone(),
+            header: form.header.trim().to_owned(),
+            scheme: form.scheme.trim().to_owned(),
+            prefix: form.prefix.trim().to_owned(),
             ..Default::default()
         },
-        active_dialog: if form.mode == "replace" {
-            "value"
-        } else {
-            "add-secret"
-        }
-        .into(),
+        active_dialog: active_dialog.into(),
         ..Default::default()
     };
     validate_key(&mut page.form);
-    if validate_workload_secret_value(form.value.as_bytes()).is_err() {
-        page.form.form_error = format!(
-            "Enter a nonempty UTF-8 value of at most {MAX_WORKLOAD_SECRET_VALUE_BYTES} bytes, without NUL characters. Values are never shown again."
-        );
-    }
-    if !matches!(form.mode.as_str(), "add" | "replace") {
+    if !matches!(
+        form.mode.as_str(),
+        "add" | "replace" | "protect" | "hosts" | "remove_host" | "plain"
+    ) {
         page.form.form_error = "Reload Secrets before trying again.".into();
     }
-    if page.form.key_error.is_empty() && page.form.form_error.is_empty() {
+    let existing = if page.form.key_error.is_empty()
+        && page.form.form_error.is_empty()
+        && (matches!(
+            form.mode.as_str(),
+            "protect" | "hosts" | "remove_host" | "plain"
+        ) || (form.mode == "replace" && !form.value.is_empty()))
+    {
+        let cursor = if secrets_presets_connect::valid_user_secret_cursor(&query.cursor) {
+            query.cursor.as_str()
+        } else {
+            ""
+        };
+        match secrets_presets_connect::user_secret_page(&state, cookie.clone(), cursor).await {
+            Ok(inventory) => inventory
+                .secrets
+                .into_iter()
+                .find(|row| row.key == page.form.key)
+                .and_then(|row| row.binding),
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return private(login_redirect(PATH, &headers));
+            }
+            Err(error) => {
+                page.form.form_error = mutation_error(error.code).into();
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let resolved = if page.form.key_error.is_empty() && page.form.form_error.is_empty() {
+        let binding_mode = if form.mode == "replace" {
+            "value"
+        } else {
+            form.mode.as_str()
+        };
+        let resolved = crate::secret_binding::resolve_secret_write(
+            &mut page.form,
+            crate::secret_binding::BindingSubmission {
+                mode: binding_mode,
+                preset: &form.preset,
+                hosts: &form.hosts,
+                header: &form.header,
+                scheme: &form.scheme,
+                prefix: &form.prefix,
+                remove_host: &form.remove_host,
+            },
+            &form.value,
+            existing.as_ref(),
+        );
+        if resolved.is_some()
+            && !form.value.is_empty()
+            && validate_workload_secret_value(form.value.as_bytes()).is_err()
+        {
+            page.form.form_error = format!(
+                "Enter a nonempty UTF-8 value of at most {MAX_WORKLOAD_SECRET_VALUE_BYTES} bytes, without NUL characters. Values are never shown again."
+            );
+            None
+        } else {
+            resolved
+        }
+    } else {
+        None
+    };
+
+    if let Some(resolved) = resolved {
         let result = secrets_presets_connect::set_secret(
             &state,
             cookie.clone(),
             String::new(),
             SecretBucket::User,
-            page.form.key.clone(),
-            form.value,
+            secrets_presets_connect::SecretWrite {
+                key: page.form.key.clone(),
+                value: form.value,
+                binding: resolved.binding,
+                plain: resolved.plain,
+            },
         )
         .await;
         match result {
-            Ok(()) => return feedback(&headers, &query, "message", "secret-saved"),
+            Ok(()) => return feedback(&headers, &query, "message", resolved.success_message),
             Err(error) if error.code == ErrorCode::Unauthenticated => {
                 return private(login_redirect(PATH, &headers));
             }
-            Err(error) => page.form.form_error = mutation_error(error.code).into(),
+            Err(error) => {
+                crate::secret_binding::apply_connect_secret_error(&mut page.form, &error);
+                if page.form.form_error
+                    == "Codewire couldn't save the secret. Nothing changed; try again."
+                {
+                    page.form.form_error = mutation_error(error.code).into();
+                }
+            }
         }
     }
     render(
@@ -456,7 +549,10 @@ fn resolve_editor(page: &mut PersonalSecretsPageView) {
         return;
     }
     if let Some(index) = page.secrets.iter().position(|row| row.key == page.form.key)
-        && matches!(page.active_dialog.as_str(), "value" | "rename")
+        && matches!(
+            page.active_dialog.as_str(),
+            "value" | "rename" | "protect" | "hosts"
+        )
     {
         page.active_dialog = format!("secret-{}-{}", index + 1, page.active_dialog);
         return;
@@ -509,6 +605,18 @@ fn mutation_error(code: ErrorCode) -> &'static str {
 fn approved_message(code: &str) -> &'static str {
     match code {
         "secret-saved" => "Secret saved. Storing it does not attach it to a sandbox.",
+        "secret-protected" => {
+            "Secret protected. Running Sandboxes get new hosts when they start again."
+        }
+        "secret-hosts-saved" => {
+            "Secret hosts updated. Running Sandboxes get new hosts when they start again."
+        }
+        "secret-host-removed" => {
+            "Host removed. Running Sandboxes stopped sending the secret there."
+        }
+        "secret-plain" => {
+            "Secret is now plain in the environment. Running Sandboxes keep the placeholder until they start again."
+        }
         "secret-renamed" => "Secret renamed. Review workloads that use the old key.",
         "secret-deleted" => {
             "Secret deleted. Values already projected into a running workload are not removed."

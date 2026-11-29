@@ -3413,12 +3413,11 @@ configures is bound like any secret, and named by its variable in the MCP
 configuration (`${FANCY_TOKEN}`); Codewire doesn't write MCP configuration
 in this slice.
 
-**The CLI.** Until host-bound delivery ships (projection and the swap
-above), `codewire_access::HOST_BOUND_SECRETS` is off: every binding flag
+**The CLI.** `codewire_access::HOST_BOUND_SECRETS` gates host-bound secrets
+in the CLI and local store (now `true`); while `false`, every binding flag
 below, and `cw secrets presets`, is refused before anything is asked or
 sent, with `✗ Sending a secret only to its hosts isn't available yet`, and
-the flags stay out of `--help`. Both stores refuse a bind the same way, so
-plain secrets behave exactly as before. `cw secrets … set KEY` takes
+the flags stay out of `--help`. `cw secrets … set KEY` takes
 `--host HOST` (repeatable, adds a host), `--remove-host HOST` (repeatable),
 `--header NAME` (at most two), `--scheme WORD` (`none` for the value
 alone), `--prefix TEXT` (`''` clears it), `--basic [--username NAME]`,

@@ -15,13 +15,11 @@ use crate::{
     ANTIGRAVITY_HOSTS, CLAUDE_TOKEN_HOST, FRONT_DOOR_HOSTS, GEMINI_API_HOST, GITHUB_HOSTS,
 };
 
-/// Whether a secret may be bound to hosts at all. Off: nothing projects a
-/// bound secret's placeholder or swaps its value yet, and a bound secret is
-/// never projected raw, so binding one would only break it. While off, `cw
-/// secrets set` refuses every binding flag and the stores refuse a bind;
-/// plain secrets behave exactly as before. The change that ships projection
-/// and the front door's swap (#4003) turns it on.
-pub const HOST_BOUND_SECRETS: bool = false;
+/// Whether a secret may be bound to hosts at all (#4003). On by default once
+/// projection and the front door's swap shipped; when off, `cw secrets set`
+/// refuses every binding flag and the stores refuse a bind so plain secrets
+/// keep behaving as before.
+pub const HOST_BOUND_SECRETS: bool = true;
 /// The most hosts one binding names.
 pub const MAX_BOUND_HOSTS: usize = 16;
 /// The most bound-secret hosts one environment's selection binds, so that with

@@ -60,12 +60,13 @@ async fn every_binding_flag_and_presets_are_refused_before_anything_is_asked() {
 }
 
 #[test]
-fn the_binding_flags_and_presets_stay_out_of_the_help() {
+fn the_binding_flags_and_presets_follow_the_host_bound_switch() {
+    const { assert!(codewire_access::HOST_BOUND_SECRETS) };
     let mut root = Cli::command();
     let secrets = root.find_subcommand_mut("secrets").unwrap();
     let help = secrets.render_long_help().to_string();
     assert!(help.contains("projects"), "{help}");
-    assert!(!help.contains("presets"), "{help}");
+    assert!(help.contains("presets"), "{help}");
     let set = secrets.find_subcommand_mut("set").unwrap();
     let help = set.render_long_help().to_string();
     assert!(help.contains("--output"), "{help}");
@@ -81,7 +82,7 @@ fn the_binding_flags_and_presets_stay_out_of_the_help() {
         "--preset",
         "--plain",
     ] {
-        assert!(!help.contains(flag), "{flag} is in the help:\n{help}");
+        assert!(help.contains(flag), "{flag} is missing from help:\n{help}");
     }
     let list = Cli::command()
         .find_subcommand_mut("secrets")

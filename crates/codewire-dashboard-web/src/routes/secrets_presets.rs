@@ -6,7 +6,10 @@ use axum::{
 };
 use codewire_project::ResourceSpec;
 use codewire_proto::codewire::v1::UpdatePresetRequest;
-use codewire_workload_secrets::{MAX_WORKLOAD_SECRET_KEY_BYTES, validate_workload_secret_key};
+use codewire_workload_secrets::{
+    MAX_WORKLOAD_SECRET_KEY_BYTES, MAX_WORKLOAD_SECRET_VALUE_BYTES, validate_workload_secret_key,
+    validate_workload_secret_value,
+};
 use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
 
@@ -273,13 +276,108 @@ pub(super) async fn set_secret(
             &headers,
         );
     }
+    let mode = submission.mode.trim().to_owned();
+    let key = submission.key.trim().to_owned();
+    let is_row_action = matches!(
+        mode.as_str(),
+        "protect" | "hosts" | "remove_host" | "plain" | "value"
+    );
     let mut form = SecretFormView {
-        key: submission.key.trim().to_owned(),
-        expanded: true,
+        key: key.clone(),
+        preset: submission.preset.trim().to_owned(),
+        hosts: submission.hosts.clone(),
+        header: submission.header.trim().to_owned(),
+        scheme: submission.scheme.trim().to_owned(),
+        prefix: submission.prefix.trim().to_owned(),
+        expanded: !is_row_action,
+        action_key: if is_row_action {
+            key.clone()
+        } else {
+            String::new()
+        },
+        action_mode: if is_row_action {
+            if mode == "remove_host" || mode == "plain" {
+                "hosts".to_owned()
+            } else {
+                mode.clone()
+            }
+        } else {
+            String::new()
+        },
         ..Default::default()
     };
-    validate_secret_form(&mut form, &submission.value);
-    if !form.key_error.is_empty() || !form.form_error.is_empty() {
+    if !valid_secret_key(&form.key) {
+        form.key_error = format!(
+            "Use 1–{MAX_WORKLOAD_SECRET_KEY_BYTES} ASCII letters, numbers, or underscores; start with a letter or underscore"
+        );
+    }
+    let existing = if form.key_error.is_empty()
+        && (matches!(mode.as_str(), "protect" | "hosts" | "remove_host" | "plain")
+            || (mode == "value" && !submission.value.is_empty()))
+    {
+        match secrets_presets_connect::secrets(
+            &state,
+            cookie.clone(),
+            &organization.id,
+            bucket_scope(&bucket),
+        )
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .find(|row| row.key == form.key)
+                .and_then(|row| row.binding),
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return login_redirect(&continuation, &headers);
+            }
+            Err(error) => {
+                apply_secret_error(&mut form, &error);
+                return render_secret_form_error(
+                    &state,
+                    &headers,
+                    (dashboard, organization, cookie),
+                    &bucket,
+                    form,
+                    &submission.csrf,
+                    &draft,
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+
+    let resolved = if form.key_error.is_empty() {
+        let resolved = crate::secret_binding::resolve_secret_write(
+            &mut form,
+            crate::secret_binding::BindingSubmission {
+                mode: &mode,
+                preset: &submission.preset,
+                hosts: &submission.hosts,
+                header: &submission.header,
+                scheme: &submission.scheme,
+                prefix: &submission.prefix,
+                remove_host: &submission.remove_host,
+            },
+            &submission.value,
+            existing.as_ref(),
+        );
+        if resolved.is_some()
+            && !submission.value.is_empty()
+            && validate_workload_secret_value(submission.value.as_bytes()).is_err()
+        {
+            form.value_error = format!(
+                "Enter a nonempty UTF-8 value of at most {MAX_WORKLOAD_SECRET_VALUE_BYTES} bytes, without NUL characters. Values are never shown again."
+            );
+            None
+        } else {
+            resolved
+        }
+    } else {
+        None
+    };
+    let Some(resolved) = resolved else {
         return render_secret_form_error(
             &state,
             &headers,
@@ -290,22 +388,26 @@ pub(super) async fn set_secret(
             &draft,
         )
         .await;
-    }
+    };
 
     let result = secrets_presets_connect::set_secret(
         &state,
         cookie.clone(),
         organization.id.clone(),
         bucket_scope(&bucket),
-        form.key.clone(),
-        submission.value,
+        secrets_presets_connect::SecretWrite {
+            key: form.key.clone(),
+            value: submission.value,
+            binding: resolved.binding,
+            plain: resolved.plain,
+        },
     )
     .await;
     match result {
         Ok(()) => secret_mutation_redirect(
             secret_bucket_path(&organization.slug, &bucket),
             &draft,
-            "secret-saved",
+            resolved.success_message,
             "",
             &headers,
         ),
@@ -643,7 +745,7 @@ async fn bucket_page(
             };
             (
                 project.name,
-                "A named collection of application secrets, not a deployment stage. Values are never shown in the dashboard.",
+                "A project of application secrets. A protected secret is sent only to its hosts; the Sandbox holds a placeholder.",
                 organization.can_admin,
             )
         }
@@ -817,6 +919,7 @@ async fn render_preset_form_error(
     }
 }
 
+#[cfg(test)]
 fn validate_secret_form(form: &mut SecretFormView, value: &str) {
     if !valid_secret_key(&form.key) {
         form.key_error = format!(
@@ -865,19 +968,7 @@ fn apply_project_error(form: &mut SecretProjectFormView, error: &ConnectError) {
 }
 
 fn apply_secret_error(form: &mut SecretFormView, error: &ConnectError) {
-    for (field, description) in bad_request_fields(error) {
-        if field.trim_start_matches('/') == "key" {
-            form.key_error = description;
-        }
-    }
-    if form.key_error.is_empty() {
-        form.form_error = if error.code == ErrorCode::PermissionDenied {
-            "You do not have permission to change these secrets."
-        } else {
-            "The secret update could not be confirmed. Reload before retrying."
-        }
-        .to_owned();
-    }
+    crate::secret_binding::apply_connect_secret_error(form, error);
 }
 
 fn preset_form(submission: &PresetUpdateSubmission) -> PresetFormView {
@@ -1052,6 +1143,18 @@ fn secrets_message(value: &str) -> &'static str {
         "project-created" => "Secret project created.",
         "project-deleted" => "Secret project and its stored values deleted.",
         "secret-saved" => "Secret saved. Its value will not be shown.",
+        "secret-protected" => {
+            "Secret protected. Running Sandboxes get new hosts when they start again."
+        }
+        "secret-hosts-saved" => {
+            "Secret hosts updated. Running Sandboxes get new hosts when they start again."
+        }
+        "secret-host-removed" => {
+            "Host removed. Running Sandboxes stopped sending the secret there."
+        }
+        "secret-plain" => {
+            "Secret is now plain in the environment. Running Sandboxes keep the placeholder until they start again."
+        }
         "secret-renamed" => "Secret key renamed.",
         "secret-deleted" => "Secret deleted.",
         _ => "",
@@ -1243,6 +1346,7 @@ mod tests {
             secrets: vec![crate::view::SecretRow {
                 key: "<script>secret-key</script>".into(),
                 updated: "just now".into(),
+                binding: None,
             }],
             can_manage: true,
             form: SecretFormView::default(),
@@ -1257,8 +1361,37 @@ mod tests {
         .render()
         .expect("render secret bucket");
         assert!(!secret_body.contains("<script>secret-key</script>"));
+        assert!(secret_body.contains("Plain in environment"));
+        assert!(secret_body.contains("Protect"));
         assert_eq!(secret_body.matches("maxlength=\"255\"").count(), 2);
         assert!(!secret_body.contains("maxlength=\"256\""));
+
+        // Bound secrets show "Bound to <hosts>", offer Hosts + Make plain, and omit Rename (#4003).
+        let bound_binding = crate::secret_binding::SecretBindingView::from_proto(
+            codewire_proto::codewire::v1::SecretBinding {
+                hosts: vec!["api.fancy.com".into(), "api2.fancy.com".into()],
+                preset: "stripe".into(),
+                ..Default::default()
+            },
+        );
+        let bound_page = SecretBucketPageView {
+            secrets: vec![crate::view::SecretRow {
+                key: "FANCY_TOKEN".into(),
+                updated: "just now".into(),
+                binding: bound_binding,
+            }],
+            ..secret_page
+        };
+        let bound_body = OrganizationSecretBucketContentTemplate {
+            organization: &organization,
+            page: &bound_page,
+        }
+        .render()
+        .expect("render bound secret bucket");
+        assert!(bound_body.contains("Bound to api.fancy.com +1 · preset stripe"));
+        assert!(bound_body.contains(">Hosts</summary>"));
+        assert!(bound_body.contains("Make plain"));
+        assert!(!bound_body.contains(">Rename</summary>"));
 
         let preset_page = PresetsPageView {
             presets: vec![crate::view::PresetRow {

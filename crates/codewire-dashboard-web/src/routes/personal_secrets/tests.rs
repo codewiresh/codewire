@@ -105,6 +105,26 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                 let mut secrets = vec![SecretMetadata { key: "DATABASE_URL".into(), ..Default::default() }];
                 if source.inventory.load(Ordering::SeqCst) == 1 {
                     secrets.extend((0..100).map(|index| SecretMetadata { key: format!("KEY{index:03}"), ..Default::default() }));
+                } else if source.inventory.load(Ordering::SeqCst) == 3 {
+                    secrets.extend((0..100).map(|index| SecretMetadata { key: format!("KEY{index:03}"), ..Default::default() }));
+                    secrets.push(SecretMetadata {
+                        key: "ZZ_BOUND".into(),
+                        binding: Some(codewire_proto::codewire::v1::SecretBinding {
+                            hosts: vec!["api.fancy.com".into(), "api2.fancy.com".into()],
+                            presentation: Some(
+                                codewire_proto::codewire::v1::secret_binding::Presentation::Header(
+                                    Box::new(codewire_proto::codewire::v1::SecretHeaderPresentation {
+                                        headers: vec!["Authorization".into()],
+                                        scheme: Some("Bearer".into()),
+                                        ..Default::default()
+                                    }),
+                                ),
+                            ),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    });
                 }
                 return proto_response(ListUserSecretsResponse { secrets, ..Default::default() });
             }
@@ -112,8 +132,14 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                 let bytes = to_bytes(request.into_body(), 256 * 1024).await.unwrap();
                 let success = if path.ends_with("/SetUserSecret") {
                     let body = SetUserSecretRequest::decode_from_slice(&bytes).unwrap();
-                    assert_eq!(body.key, "DATABASE_URL");
-                    assert!(!body.value.is_empty());
+                    if body.key == "ZZ_BOUND" {
+                        let binding = body.binding.into_option().expect("ZZ_BOUND update must carry binding");
+                        assert_eq!(binding.hosts, ["api.fancy.com"]);
+                        assert!(body.value.is_empty());
+                    } else {
+                        assert_eq!(body.key, "DATABASE_URL");
+                        assert!(!body.value.is_empty());
+                    }
                     proto_response(SetUserSecretResponse::default())
                 } else if path.ends_with("/RenameUserSecret") {
                     let body = RenameUserSecretRequest::decode_from_slice(&bytes).unwrap();
@@ -185,6 +211,12 @@ fn set_form(csrf: &str, account: &str, value: &str) -> Result<Form<SetForm>, For
         key: "DATABASE_URL".into(),
         value: value.into(),
         mode: "add".into(),
+        preset: String::new(),
+        hosts: String::new(),
+        header: String::new(),
+        scheme: String::new(),
+        prefix: String::new(),
+        remove_host: String::new(),
     }))
 }
 
@@ -364,6 +396,7 @@ fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
         secrets: vec![crate::view::SecretRow {
             key: "DATABASE_URL".into(),
             updated: "recently".into(),
+            binding: None,
         }],
         form: SecretFormView {
             key: "<unsafe>".into(),
@@ -386,11 +419,12 @@ fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
         rendered
             .matches("name=\"account_id\" value=\"account-1\"")
             .count(),
-        8 // Four dialog forms and four native no-JavaScript forms.
+        10 // Five dialog forms (add, protect, value, rename, delete) and five native no-JavaScript forms.
     );
-    assert_eq!(rendered.matches("data-dialog-private").count(), 4);
+    assert_eq!(rendered.matches("data-dialog-private").count(), 6);
     for form in [
         "fallback-add-secret-form",
+        "fallback-secret-1-protect-form",
         "fallback-secret-1-value-form",
         "fallback-secret-1-rename-form",
         "fallback-secret-1-delete-form",
@@ -409,6 +443,7 @@ fn recovery_uses_current_key_identity_not_stale_row_index_or_untrusted_dialog() 
         secrets: vec![crate::view::SecretRow {
             key: "CURRENT".into(),
             updated: String::new(),
+            binding: None,
         }],
         form: SecretFormView {
             key: "OLD".into(),
@@ -1020,4 +1055,82 @@ async fn malformed_draft_does_not_bypass_native_write_authentication_or_form_gua
     }
     web_server.abort();
     authority_server.abort();
+}
+
+#[tokio::test]
+async fn page_two_bound_secret_supports_remove_host_make_plain_and_local_value_validation() {
+    let (state, source, server) = fixture().await;
+    source.inventory.store(3, Ordering::SeqCst);
+    let (headers, csrf) = browser_headers();
+    let page2 = || PageQuery {
+        cursor: "KEY098".into(),
+        ..Default::default()
+    };
+
+    // Page 2 renders the bound secret with per-host Remove and Make plain actions.
+    let response = page(State(state.clone()), headers.clone(), parsed_query(page2())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains("Bound to api.fancy.com +1"));
+    assert!(html.contains("name=\"mode\" value=\"remove_host\""));
+    assert!(html.contains("name=\"remove_host\" value=\"api2.fancy.com\""));
+    assert!(html.contains("name=\"mode\" value=\"plain\""));
+    assert!(html.contains("Make plain"));
+
+    // Page 2 remove_host finds existing on page 2 and succeeds without requiring a value.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            value: String::new(),
+            mode: "remove_host".into(),
+            preset: String::new(),
+            hosts: String::new(),
+            header: String::new(),
+            scheme: String::new(),
+            prefix: String::new(),
+            remove_host: "api2.fancy.com".into(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("message=secret-host-removed")
+    );
+    assert_eq!(source.calls("/SetUserSecret"), 1);
+
+    // Page 2 replace validates bound value locally before calling SetUserSecret.
+    source.reset();
+    let response = set_action(
+        State(state),
+        headers,
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf,
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            value: "bad\nvalue".into(),
+            mode: "replace".into(),
+            preset: String::new(),
+            hosts: String::new(),
+            header: String::new(),
+            scheme: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(source.calls("/SetUserSecret"), 0);
+    let rendered = body(response).await;
+    assert!(rendered.contains("printable ASCII"));
+    server.abort();
 }
