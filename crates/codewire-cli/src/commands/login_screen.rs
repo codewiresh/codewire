@@ -12,7 +12,7 @@ use std::io::{IsTerminal as _, Write as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::output::{Capabilities, OutputMode, Role, Status, Style};
+use crate::output::{Capabilities, Charset, OutputMode, Role, Status, Style};
 
 mod keys;
 
@@ -31,6 +31,18 @@ pub(super) const ANTIGRAVITY_PASTE_CODE_PROMPT: &str =
 /// The hint under the link while `c` copies it.
 pub(super) const COPY_HINT: &str = "Press c to copy the link";
 
+/// Rows between the paste prompt and the `COPY_HINT` line above it
+/// (`COPY_HINT\n\n<prompt>`), plus the synthetic-build note when compiled in.
+pub(super) const PASTE_PROMPT_HINT_ROWS_ABOVE: u8 = if SYNTHETIC_SIGN_IN { 3 } else { 2 };
+
+/// Rows between the waiting line and the `COPY_HINT` line in a device-code
+/// flow (`COPY_HINT\n\nEnter this code:\n<CODE>\n\n<waiting>`).
+pub(super) const DEVICE_CODE_HINT_ROWS_ABOVE: u8 = if SYNTHETIC_SIGN_IN { 6 } else { 5 };
+
+/// Rows between the waiting line and the `COPY_HINT` line in `cw login`
+/// (`COPY_HINT\n\n<waiting>`).
+const LOGIN_HINT_ROWS_ABOVE: u8 = 2;
+
 /// Where ChatGPT turns on the device-code sign-in Codex needs.
 const CODEX_DEVICE_SETTINGS: &str = "https://chatgpt.com/#settings/Security";
 
@@ -39,6 +51,8 @@ const CODEX_DEVICE_SETTINGS: &str = "https://chatgpt.com/#settings/Security";
 pub(super) struct ScreenCaps {
     /// The link as an OSC 8 hyperlink: stderr is a live terminal.
     pub(super) link: bool,
+    /// Style links and hints with colour/underline (`NO_COLOR` disables this).
+    pub(super) color: bool,
     /// The copy key, its hint and the waiting line: an interactive
     /// terminal, and no JSON.
     pub(super) keys: bool,
@@ -49,6 +63,7 @@ impl ScreenCaps {
     /// Piped, or under `--output json`: the plain URL, no hint, no keys.
     pub(super) const PLAIN: Self = Self {
         link: false,
+        color: false,
         keys: false,
     };
 }
@@ -57,6 +72,7 @@ pub(super) fn screen_caps() -> ScreenCaps {
     let caps = Capabilities::from_process(OutputMode::Text);
     ScreenCaps {
         link: caps.live,
+        color: caps.color_stderr,
         keys: caps.live
             && caps.interactive
             && !crate::error_report::json_requested(std::env::args_os().skip(1)),
@@ -105,20 +121,21 @@ impl<'a> SignInScreen<'a> {
 /// The link screen: the title, then where to sign in, true whether or not a
 /// browser opened. At a terminal the link is clickable and `c` copies it.
 pub(super) fn link_screen(sign_in: SignInScreen<'_>, url: &str, caps: ScreenCaps) -> String {
+    let style = Style::new(caps.color, Charset::Unicode);
     let link = if caps.link {
-        hyperlink(url)
+        styled_hyperlink(url, style)
     } else {
         url.to_owned()
     };
     let hint = if caps.keys {
-        format!("{INDENT}{COPY_HINT}\n")
+        format!("{INDENT}{}\n", style.paint(Role::Dim, COPY_HINT))
     } else {
         String::new()
     };
     // Codex's device code works only once the account allows it (screen 3).
     let first_time = if sign_in.provider == "Codex" {
         let settings = if caps.link {
-            hyperlink(CODEX_DEVICE_SETTINGS)
+            styled_hyperlink(CODEX_DEVICE_SETTINGS, style)
         } else {
             CODEX_DEVICE_SETTINGS.to_owned()
         };
@@ -134,13 +151,36 @@ pub(super) fn link_screen(sign_in: SignInScreen<'_>, url: &str, caps: ScreenCaps
     )
 }
 
-/// `url` as an OSC 8 hyperlink whose text is the URL itself; anything but
-/// a [`safe_link`] stays plain text.
-pub(super) fn hyperlink(url: &str) -> String {
+/// Deterministic short OSC 8 `id=` parameter for `url`, so terminals that wrap
+/// long URLs (such as Google's ~676-character OAuth URL) across several rows
+/// treat every wrapped row as one unified clickable link (#6555).
+fn hyperlink_id(url: &str) -> String {
+    // 64-bit FNV-1a: deterministic, ASCII hex, no external dependency.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("cw-{hash:016x}")
+}
+
+/// `url` as an OSC 8 hyperlink whose text is the URL itself, styled as a link
+/// (cyan + underline) when `style` has colour; anything but a [`safe_link`]
+/// stays plain text.
+pub(super) fn styled_hyperlink(url: &str, style: Style) -> String {
     if !safe_link(url) {
         return url.to_owned();
     }
-    format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\")
+    let id = hyperlink_id(url);
+    let label = style.paint(Role::Link, url);
+    format!("\x1b]8;id={id};{url}\x1b\\{label}\x1b]8;;\x1b\\")
+}
+
+/// `url` as an uncoloured OSC 8 hyperlink whose text is the URL itself;
+/// anything but a [`safe_link`] stays plain text.
+#[cfg(test)]
+pub(super) fn hyperlink(url: &str) -> String {
+    styled_hyperlink(url, Style::new(false, Charset::Unicode))
 }
 
 /// A link a terminal may be handed: `https://`, or `http://` to the loopback
@@ -356,9 +396,10 @@ pub(super) async fn device_login_wait<T>(
         safe_link(url),
         "the server sent a sign-in page that isn't a plain https link; nothing was opened"
     );
+    let caps = Capabilities::from_process(OutputMode::Text);
     let screen = screen_caps();
     let link = if screen.link && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        hyperlink(url)
+        styled_hyperlink(url, caps.stdout_style())
     } else {
         url.to_owned()
     };
@@ -370,12 +411,15 @@ pub(super) async fn device_login_wait<T>(
     }
     if screen.keys {
         // The key watch draws the waiting line under the hint.
-        eprintln!("{INDENT}{COPY_HINT}");
+        eprintln!(
+            "{INDENT}{}",
+            caps.stderr_style().paint(Role::Dim, COPY_HINT)
+        );
     } else {
         eprintln!("Waiting for authorization...");
     }
     let keys = KeyWatch::new();
-    keys.watch(url);
+    keys.watch(url, LOGIN_HINT_ROWS_ABOVE);
     let polled = tokio::select! {
         result = polled => result,
         () = keys.cancelled() => anyhow::bail!("login cancelled; nothing was saved"),
@@ -406,10 +450,9 @@ pub(super) fn show_link(sign_in: SignInScreen<'_>, url: &str) {
 mod tests {
     use super::*;
 
-    use crate::output::Charset;
-
     const URL: &str = "https://claude.com/cai/oauth/authorize?code=true&state=s";
     const PLAIN: Style = Style::new(false, Charset::Unicode);
+    const COLOURED: Style = Style::new(true, Charset::Unicode);
 
     /// A sign-in opens the browser only at a terminal, and a synthetic build
     /// never opens it, so its connect never loads a provider's real page
@@ -475,13 +518,28 @@ mod tests {
         let screen = SignInScreen::local("Codex", "n@example.com");
         let terminal = ScreenCaps {
             link: true,
+            color: false,
             keys: true,
         };
         assert_eq!(
             link_screen(screen, URL, terminal),
             format!(
-                "Connect Codex as n@example.com, on this computer\n\n  First time? Turn on \"Enable device code authorization for Codex\" here:\n  {}\n\n  Open this link to sign in:\n  \x1b]8;;{URL}\x1b\\{URL}\x1b]8;;\x1b\\\n  Press c to copy the link\n",
-                hyperlink(CODEX_DEVICE_SETTINGS)
+                "Connect Codex as n@example.com, on this computer\n\n  First time? Turn on \"Enable device code authorization for Codex\" here:\n  {}\n\n  Open this link to sign in:\n  {}\n  Press c to copy the link\n",
+                hyperlink(CODEX_DEVICE_SETTINGS),
+                hyperlink(URL)
+            )
+        );
+        let coloured_terminal = ScreenCaps {
+            link: true,
+            color: true,
+            keys: true,
+        };
+        assert_eq!(
+            link_screen(screen, URL, coloured_terminal),
+            format!(
+                "Connect Codex as n@example.com, on this computer\n\n  First time? Turn on \"Enable device code authorization for Codex\" here:\n  {}\n\n  Open this link to sign in:\n  {}\n  \x1b[2mPress c to copy the link\x1b[0m\n",
+                styled_hyperlink(CODEX_DEVICE_SETTINGS, COLOURED),
+                styled_hyperlink(URL, COLOURED)
             )
         );
         let piped = link_screen(screen, URL, ScreenCaps::PLAIN);
@@ -491,10 +549,87 @@ mod tests {
 
     #[test]
     fn the_hyperlink_is_osc_8_around_the_url() {
+        let url = "https://example.test/a";
+        let id = hyperlink_id(url);
         assert_eq!(
-            hyperlink("https://example.test/a"),
-            "\x1b]8;;https://example.test/a\x1b\\https://example.test/a\x1b]8;;\x1b\\"
+            hyperlink(url),
+            format!("\x1b]8;id={id};{url}\x1b\\{url}\x1b]8;;\x1b\\")
         );
+        assert_eq!(
+            styled_hyperlink(url, COLOURED),
+            format!("\x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\")
+        );
+    }
+
+    /// A long (~676-char) Antigravity Google OAuth URL gets a deterministic
+    /// OSC 8 `id=` parameter (grouping wrapped rows into one clickable target)
+    /// and cyan underline styling at a colour terminal, stays uncoloured under
+    /// `NO_COLOR`, and emits zero escapes when piped (#6555).
+    #[test]
+    fn long_antigravity_oauth_url_is_styled_and_grouped_with_osc8_id() {
+        let long_url = concat!(
+            "https://accounts.google.com/o/oauth2/auth",
+            "?client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+            "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback",
+            "&response_type=code",
+            "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform",
+            "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email",
+            "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile",
+            "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcclog",
+            "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fexperimentsandconfigs",
+            "+openid",
+            "&access_type=offline",
+            "&prompt=consent",
+            "&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "&code_challenge_method=S256",
+            "&state=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert!(long_url.len() > 600, "expected ~676-char Google OAuth URL");
+        assert!(safe_link(long_url));
+        let id = hyperlink_id(long_url);
+        assert!(id.starts_with("cw-") && id.len() == 19, "{id}");
+
+        let screen = SignInScreen::cloud("Antigravity", "agy");
+        let coloured = link_screen(
+            screen,
+            long_url,
+            ScreenCaps {
+                link: true,
+                color: true,
+                keys: true,
+            },
+        );
+        assert!(
+            coloured.contains(&format!(
+                "\x1b]8;id={id};{long_url}\x1b\\\x1b[36;4m{long_url}\x1b[0m\x1b]8;;\x1b\\"
+            )),
+            "{coloured:?}"
+        );
+        assert!(
+            coloured.ends_with("  \x1b[2mPress c to copy the link\x1b[0m\n"),
+            "{coloured:?}"
+        );
+
+        let no_color = link_screen(
+            screen,
+            long_url,
+            ScreenCaps {
+                link: true,
+                color: false,
+                keys: true,
+            },
+        );
+        assert!(
+            no_color.contains(&format!(
+                "\x1b]8;id={id};{long_url}\x1b\\{long_url}\x1b]8;;\x1b\\"
+            )),
+            "{no_color:?}"
+        );
+        assert!(!no_color.contains("\x1b["), "{no_color:?}");
+
+        let piped = link_screen(screen, long_url, ScreenCaps::PLAIN);
+        assert!(!piped.contains('\x1b'), "{piped:?}");
+        assert!(piped.lines().any(|line| line.trim() == long_url));
     }
 
     /// A link from a server is handed to the terminal only when it is a
@@ -542,7 +677,7 @@ mod tests {
             "http://127.0.0.1:80/device",
         ] {
             assert!(safe_link(link), "{link:?}");
-            assert!(hyperlink(link).starts_with("\x1b]8;;"), "{link:?}");
+            assert!(hyperlink(link).starts_with("\x1b]8;id=cw-"), "{link:?}");
         }
     }
 

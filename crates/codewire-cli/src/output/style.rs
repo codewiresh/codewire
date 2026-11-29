@@ -57,6 +57,8 @@ pub(crate) enum Role {
     /// Quiet secondary detail: timing, location, source.
     Dim,
     Strong,
+    /// Clickable terminal link: cyan and underlined.
+    Link,
 }
 
 impl Role {
@@ -68,6 +70,7 @@ impl Role {
             Role::Failure => "\x1b[31m",
             Role::Dim => "\x1b[2m",
             Role::Strong => "\x1b[1m",
+            Role::Link => "\x1b[36;4m",
         }
     }
 }
@@ -273,6 +276,10 @@ mod tests {
         assert_eq!(color.status(Status::Attention), "\x1b[33m!\x1b[0m");
         assert_eq!(color.status(Status::Failed), "\x1b[31m✗\x1b[0m");
         assert_eq!(color.paint(Role::Dim, "2.1s"), "\x1b[2m2.1s\x1b[0m");
+        assert_eq!(
+            color.paint(Role::Link, "https://example.test"),
+            "\x1b[36;4mhttps://example.test\x1b[0m"
+        );
         assert_eq!(color.paint(Role::Strong, ""), "");
     }
 

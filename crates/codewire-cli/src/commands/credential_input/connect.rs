@@ -519,7 +519,10 @@ impl Interrupt {
     pub(in crate::commands) fn watch_keys(&self, url: &str) {
         self.listen();
         if let Some(source) = self.source.get() {
-            source.watch(url);
+            source.watch(
+                url,
+                crate::commands::login_screen::DEVICE_CODE_HINT_ROWS_ABOVE,
+            );
         }
     }
 

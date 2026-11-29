@@ -780,6 +780,7 @@ impl RouteHost {
             ("antigravity", "antigravity-api") => &[
                 Self::AntigravityDaily,
                 Self::AntigravityProd,
+                Self::AntigravityOAuth,
                 Self::AntigravityUserinfo,
             ],
             ("antigravity", "antigravity-oauth-token") => &[Self::AntigravityOAuth],
@@ -1391,12 +1392,17 @@ mod tests {
             BTreeSet::from([
                 ANTIGRAVITY_DAILY_HOST,
                 ANTIGRAVITY_PROD_HOST,
+                ANTIGRAVITY_OAUTH_HOST,
                 ANTIGRAVITY_USERINFO_HOST,
             ])
         );
         assert_eq!(
             RouteHost::intercepted("antigravity", "antigravity-api", ANTIGRAVITY_USERINFO_HOST),
             Some(RouteHost::AntigravityUserinfo)
+        );
+        assert_eq!(
+            RouteHost::intercepted("antigravity", "antigravity-api", ANTIGRAVITY_OAUTH_HOST),
+            Some(RouteHost::AntigravityOAuth)
         );
     }
 

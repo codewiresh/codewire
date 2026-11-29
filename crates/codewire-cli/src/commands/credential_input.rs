@@ -702,12 +702,12 @@ pub(super) fn profile_set_credential(
 
 /// The provider whose credentials a profile slot takes, so `set SLOT NAME`
 /// needs no `PROVIDER/` (#4928): codex and openai take OpenAI's, anthropic
-/// Anthropic's, gemini Google's, ssh the SSH keys.
+/// Anthropic's, gemini and antigravity Google's, ssh the SSH keys.
 pub(super) fn slot_provider(slot: &str) -> Option<&'static str> {
     match slot {
         "codex" | "openai" => Some("openai"),
         "anthropic" => Some("anthropic"),
-        "gemini" => Some("google"),
+        "gemini" | "antigravity" => Some("google"),
         "ssh" => Some("ssh"),
         _ => None,
     }
@@ -719,14 +719,12 @@ pub(super) fn supported_profile_slot(
     kind: CredentialAuthKind,
 ) -> anyhow::Result<CapabilitySlot> {
     anyhow::ensure!(
-        matches!(
-            value,
-            "codex" | "openai" | "github" | "anthropic" | "gemini" | "ssh"
-        ),
-        "unsupported provider; use codex, openai, github, anthropic, gemini or ssh"
+        PROFILE_SLOTS.contains(&value),
+        "unsupported provider; use codex, openai, github, anthropic, gemini, antigravity or ssh"
     );
-    let slot = CapabilitySlot::parse(value)
-        .context("unknown provider; use codex, openai, github, anthropic, gemini or ssh")?;
+    let slot = CapabilitySlot::parse(value).context(
+        "unknown provider; use codex, openai, github, anthropic, gemini, antigravity or ssh",
+    )?;
     let catalog = builtin_provider_catalog();
     let policy = catalog
         .get(provider)
@@ -986,8 +984,12 @@ fn read_terminal_bytes(
         let fd = input.as_raw_fd();
         let mut more = || super::login_screen::keys_readable(fd, PASTE_BURST_MS);
         let copied = |url: &str| {
-            // Raw mode: a line ends with a carriage return too.
-            eprint!("\r\n{}\r\n{prompt}", super::login_screen::copy_link(url));
+            let feedback = in_place_copy_feedback(
+                &super::login_screen::copy_link(url),
+                prompt,
+                super::login_screen::PASTE_PROMPT_HINT_ROWS_ABOVE,
+            );
+            eprint!("{feedback}");
             // Nothing can report a failed write to stderr; the screen just goes without it.
             let _ = std::io::stderr().flush();
         };
@@ -1015,6 +1017,13 @@ fn read_terminal_bytes(
 
 fn read_hidden_bytes(reader: &mut impl Read, maximum: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     read_hidden_bytes_with(reader, maximum, None)
+}
+
+/// Replaces the "Press c to copy the link" hint line `rows_above` the paste
+/// prompt in place and returns the cursor to the end of `prompt` without
+/// scrolling or emitting a duplicate prompt row (#6555).
+fn in_place_copy_feedback(copied_line: &str, prompt: &str, rows_above: u8) -> String {
+    format!("\x1b[{rows_above}A\r\x1b[2K{copied_line}\x1b[{rows_above}B\r{prompt}")
 }
 
 /// How long after a `c` more input means a paste rather than the copy key:
@@ -2064,6 +2073,32 @@ mod tests {
         assert!(
             unknown.to_string().contains("use codex, openai"),
             "{unknown}"
+        );
+        // Antigravity slot takes Google OAuth and refuses Gemini API keys (#6555).
+        let google = ProviderId::parse("google").unwrap();
+        assert_eq!(slot_provider("antigravity"), Some("google"));
+        assert_eq!(
+            profile_slot_for("agy", "antigravity", &google, CredentialAuthKind::OAuth)
+                .unwrap()
+                .as_str(),
+            "antigravity"
+        );
+        assert!(
+            profile_slot_for("gem", "antigravity", &google, CredentialAuthKind::ApiKey).is_err()
+        );
+    }
+
+    #[test]
+    fn copy_key_updates_hint_in_place_without_duplicating_the_paste_prompt() {
+        let prompt = super::super::login_screen::ANTIGRAVITY_PASTE_CODE_PROMPT;
+        let feedback = in_place_copy_feedback("  ✓ Copied", prompt, 2);
+        assert_eq!(
+            feedback,
+            format!("\x1b[2A\r\x1b[2K  ✓ Copied\x1b[2B\r{prompt}")
+        );
+        assert!(
+            !feedback.contains('\n'),
+            "in-place copy feedback must not emit newlines that scroll or duplicate the prompt: {feedback:?}"
         );
     }
 

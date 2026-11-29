@@ -70,8 +70,10 @@ impl KeyWatch {
     }
 
     /// Start reading keys for `url`, only at an interactive terminal. A
-    /// second call keeps the first watch.
-    pub(in crate::commands) fn watch(&self, url: &str) {
+    /// second call keeps the first watch. `hint_rows_above` is how many rows
+    /// above the waiting line the "Press c to copy the link" hint sits, so
+    /// pressing `c` updates it in place instead of scrolling new lines (#6555).
+    pub(in crate::commands) fn watch(&self, url: &str, hint_rows_above: u8) {
         if !super::screen_caps().keys {
             return;
         }
@@ -85,7 +87,7 @@ impl KeyWatch {
         // The blank line above the waiting line, before raw mode.
         eprintln!();
         *thread = Some(std::thread::spawn(move || {
-            read_keys(&url, &stop, &cancel);
+            read_keys(&url, hint_rows_above, &stop, &cancel);
         }));
     }
 
@@ -159,8 +161,15 @@ fn waiting_line(waited: std::time::Duration, frame: usize, ascii: bool) -> Strin
     )
 }
 
+/// Updates the "Press c to copy the link" hint line `rows_above` the waiting
+/// line in place and moves the cursor back to column 1 of the waiting line
+/// without emitting newlines or scrolling (#6555).
+fn in_place_hint_update(copied_line: &str, rows_above: u8) -> String {
+    format!("\x1b[{rows_above}A\r\x1b[2K{copied_line}\x1b[{rows_above}B\r")
+}
+
 #[cfg(unix)]
-fn read_keys(url: &str, stop: &AtomicBool, cancel: &Cancel) {
+fn read_keys(url: &str, hint_rows_above: u8, stop: &AtomicBool, cancel: &Cancel) {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     let Ok(raw) = crate::terminal_attach::RawModeGuard::enable() else {
@@ -195,9 +204,15 @@ fn read_keys(url: &str, stop: &AtomicBool, cancel: &Cancel) {
         for key in crate::output::decode_keys(&buffer[..read]) {
             match action(key) {
                 Some(Action::Copy) => {
-                    // Raw mode: a line ends with a carriage return too.
-                    eprint!("\r\x1b[2K{}\r\n", super::copy_link(url));
-                    drawn = None;
+                    let copied = super::copy_link(url);
+                    eprint!(
+                        "{}{}",
+                        in_place_hint_update(&copied, hint_rows_above),
+                        waiting_line(started.elapsed(), frame, ascii)
+                    );
+                    // Nothing can report a failed write to stderr; the screen just goes without it.
+                    let _ = std::io::stderr().flush();
+                    drawn = Some(std::time::Instant::now());
                 }
                 Some(Action::Cancel) if cancel.set.load(Ordering::SeqCst) => {
                     // The terminal is given back, cursor shown, before exit
@@ -217,7 +232,7 @@ fn read_keys(url: &str, stop: &AtomicBool, cancel: &Cancel) {
 }
 
 #[cfg(not(unix))]
-fn read_keys(_: &str, _: &AtomicBool, _: &Cancel) {}
+fn read_keys(_: &str, _: u8, _: &AtomicBool, _: &Cancel) {}
 
 /// Whether `fd` has input within `timeout_ms`.
 #[cfg(unix)]
@@ -279,8 +294,18 @@ mod tests {
     async fn a_watch_off_a_terminal_reads_nothing_and_drops_cleanly() {
         // The test's stdin is not an interactive terminal.
         let watch = KeyWatch::new();
-        watch.watch("https://example.test/a");
+        watch.watch("https://example.test/a", 2);
         assert!(watch.thread.lock().unwrap().is_none());
         drop(watch);
+    }
+
+    #[test]
+    fn copy_during_wait_updates_hint_in_place_without_scrolling() {
+        let update = in_place_hint_update("  ✓ Copied", 5);
+        assert_eq!(update, "\x1b[5A\r\x1b[2K  ✓ Copied\x1b[5B\r");
+        assert!(
+            !update.contains('\n'),
+            "in-place hint update must not emit newlines: {update:?}"
+        );
     }
 }
