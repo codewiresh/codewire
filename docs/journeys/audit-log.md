@@ -2,19 +2,26 @@
 
 A hosted Sandbox's audit log (#6189): what happened to it and through it,
 who did it, and who may read it. `SPEC.md` "Sandbox audit log" defines it;
-the hosted refusal log (#6144) is its `refused` kind. This journey was
-written before the code. `cw audit` does not exist yet, and the commands
-below are the ones SPEC proposes. Its exact text is in
-[`docs/design/previews/cw-audit.txt`](../design/previews/cw-audit.txt). The
-format is in [README.md](README.md).
+the hosted refusal log (#6144) is its `refused` kind. `cw audit`'s output
+shape is in [`docs/design/previews/cw-audit.txt`](../design/previews/cw-audit.txt).
+The format is in [README.md](README.md).
 
 ## Where it stands
 
-Written first; every step is not yet observed.
+Partly observed on Dev (`8c68d9ecd4`, 2026-11-29): lifecycle, policy,
+refused events, `cw audit` (text, `--kind`, `--output json`, deleted-Sandbox
+ID lookup), `cw --cloud policy log`, `cw --cloud info` (`Refused:` line),
+and the dashboard `/audit/` route's unauthenticated redirect passed. Gaps
+observed on Dev: `cw --cloud audit` is currently rejected even though
+`cw audit` suggests `--cloud`; tailnet-routed `cw shell`/`cw exec`/`cw run`
+recorded no `access` events; Dev's `codewire-credential-service` does not
+yet have credential-audit reporting configured; the in-Sandbox `cw` binary
+does not yet carry `audit`; and authenticated dashboard UI, multi-role
+access (M/D/O/X), and local-VM refusal were not exercised in this walk.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `audit-log` | not yet observed | not yet observed |
+| `audit-log` | partly observed (`8c68d9ecd4`, 2026-11-29) | not yet observed |
 
 ## `audit-log`: a Sandbox's members see what happened to it
 
@@ -165,4 +172,20 @@ Written first; every step is not yet observed.
     grow and lines don't multiply;
   - the policy revisions in the proof assume the policy was new at step 1;
     `policy allow` for GitHub makes revision 2.
-- **Observed:** not yet observed.
+- **Observed:** partly, on Dev (`8c68d9ecd4`), 2026-11-29, using `cw` fetched from `8c68d9ecd4` main CI (`scripts/dev/fetch-main-build cw --commit 8c68d9ecd4`) as an organization owner against a temporary scratch Sandbox (`walk-audit-6189`, ID `38940540-297c-4eb2-8f3e-772252e07fdd`) and policy (`walk-audit-6189`), both removed by exact ID/name afterwards (tracked under #6189):
+  - **Passed:**
+    - Right after create (`Egress: enforced`), `cw audit walk-audit-6189 --kind refused` printed `No refused events for walk-audit-6189 in the last 7 days.` with `-> cw audit walk-audit-6189` (exit 0).
+    - Lifecycle events (`Created`, `Stopped`, `Started`, `Deleted`) and policy events (`Enforcing open rev 0`, `Policy changed from open to walk-audit-6189`, `Enforcing walk-audit-6189 rev 2`, `walk-audit-6189 edited ...: rev 2 → rev 3 · allows crates.io:443`, `Enforcing walk-audit-6189 rev 3`) all appeared with actors and timestamps. (After stop/start, an extra transient `Enforcing walk-audit-6189 rev 0` appeared 3s before `Enforcing walk-audit-6189 rev 3`.)
+    - Refusals folded and annotated cleanly: five `curl https://crates.io/` calls under rev 2 folded to one `Refused crates.io (dns) · name not allowed by walk-audit-6189 rev 2 · 10× · ... · Allowed since rev 3` (`allowed_since_revision: 3` in JSON); UDP to `8.8.8.8:53` recorded `Refused 8.8.8.8:53 (udp) · UDP not carried · 1×`; `curl https://pypi.org/` under rev 3 recorded `Refused pypi.org (dns) · name not allowed by walk-audit-6189 rev 3 · 2×`; the next-step line offered `-> cw --cloud policy allow walk-audit-6189 pypi.org` and omitted `crates.io`.
+    - `cw audit --kind refused` filtered to the three refusal entries and the same `->` step.
+    - `cw audit --output json` emitted clean JSON (`environment`, `policy` rev 3, `events`, `next_cursor: null`, `allowed_since_revision: 3`) with no command lines, paths, headers, bodies, or credentials.
+    - `cw --cloud policy log walk-audit-6189` (text and `--output json`) matched the local-VM table layout (`Showing the last 7 days.`, same `->` step) and JSON shape (`refusals`, `dropped`, `rejected`).
+    - `cw --cloud info walk-audit-6189` printed `Refused: 13 requests in the last 7 days, the last 44s ago; \`cw --cloud policy log walk-audit-6189\` lists them`.
+    - After `cw --cloud rm 38940540-297c-4eb2-8f3e-772252e07fdd --yes`, `cw audit 38940540-297c-4eb2-8f3e-772252e07fdd` (text and JSON) returned all 14 events with `Deleted` first.
+    - Dashboard Audit log route `GET /{slug}/{environment_id}/audit/` is live on Dev and redirects unauthenticated requests (`HTTP/2 303`, `cache-control: no-store`) to `/login?return_to=...`.
+  - **Gaps and steps not yet observed:**
+    - `cw --cloud audit` exits 1 with `The --cloud flag does not apply to \`cw audit\``, even though `cw audit <name>` on a development build without `CODEWIRE_NATIVE_STATE_ROOT` suggests adding `--cloud`; running `cw audit` with a scratch `CODEWIRE_NATIVE_STATE_ROOT` or by exact ID worked.
+    - `access` events: `cw shell`, `cw exec`, and `cw run` connected over tailnet/relay rather than orchestration's HTTP/ConnectRPC proxies and produced 0 `access` events (`codewire-coordinator` tailnet admission is not yet wired to the audit log).
+    - `credentials` events: Dev's `codewire-credential-service` does not yet set `CREDENTIAL_AUDIT_ORCHESTRATION_URL` / `_ROOTS` / `_TOKEN_FILE`, so managed-agent credential uses through the broker emitted 0 `credentials` events on a second scratch Sandbox (`ed54a9c3-0ffd-415b-8029-97ffd43a67b7`).
+    - Inside the Sandbox, the runtime `cw` binary did not yet include the `audit` subcommand (`unrecognized subcommand 'audit'`).
+    - Authenticated dashboard Audit log rendering, live SSE updates, filter chips, multi-role access (member/admin/owner/other-org, member refusal after delete), and local-VM refusal (`cw audit walk-log`) were not exercised in this walk.
