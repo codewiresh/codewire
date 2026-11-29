@@ -26,7 +26,7 @@ observed**.
 | `cred-sign-in-screen` | partly observed, #4885 at aea6abdb8, 2026-11-16 (steps 1 and 2 for Claude and Codex at a pty; GitHub, `cw login`, piped, `TERM=dumb` and SSH not yet observed) | not yet observed | not yet observed |
 | `profile-revisions` | not yet observed | not yet observed | not yet observed |
 | `profile-default` | not yet observed | not yet observed | not yet observed |
-| `profile-edit-live` | not yet observed | not yet observed | failed on Dev, 2026-11-29, Dev source `5f93780a58` (`#6774`): the HTTP 503 trigger failure from `8c68d9ecd4` is fixed (`set anthropic` exits 0 and advances `profile_revision` `1→2` and `2→3` while the Sandbox stays running), but immediately after the live edit (and 8+ min later) every `cw --cloud exec` and `cw --cloud run` into that running Sandbox fails with `environment launch denied or expired` until `cw --cloud stop` + `start` (#6736) |
+| `profile-edit-live` | not yet observed | not yet observed | observed on Dev, 2026-11-29, Dev source `7f5f85da80` (`#6781` + `#6787`, `codewire/deploy` `cec03f42`): live personal profile edits (`set anthropic` key A→B, `unset anthropic`, live add `claude_sign_in`, live in-place `claude_sign_in` swap) hot-sync into the running Sandbox with zero restarts; `cw --cloud exec` and `cw --cloud run` succeed immediately after every edit (no `environment launch denied or expired`); slot-only `cwp1_` placeholder stays identical across swaps and a single persistent `claude` stream-json PID completes turn 1 and turn 2 seamlessly across the live OAuth swap; stopped Sandbox boots cleanly on the latest revision (#6736). Plain secret edits, edit-impact/direct-delivery prompts (#6339), and org profiles (#6354) not yet observed |
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
@@ -1346,13 +1346,12 @@ appears after the page has loaded.
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
 Live hot-sync of personal profile and secret edits shipped in #6736 / #6745
-(`f883f3a943`) with a follow-up trigger migration in #6774 (`5f93780a58`) and
-this change (#6781: slot-only `cwp1_` placeholders so already-running `claude`
-/ `codex` / `agy` / `gh` processes keep working across in-place credential swaps
+(`f883f3a943`), with follow-up fixes in #6774 (`5f93780a58`), #6781
+(`04e7529b3c`: slot-only `cwp1_` placeholders so already-running `claude` /
+`codex` / `agy` / `gh` processes keep working across in-place credential swaps
 without restarting, plus atomic launch-epoch digest binding and immediate relay
-wakeup; awaiting pod-runtime image pin bump and Dev re-walk, see Observed
-below). Edit-impact counts and direct-delivery confirmation prompts remain
-tracked in #6339.
+wakeup), and #6787 (`7f5f85da80`: signed `pod-runtime` pin bump). Edit-impact
+counts and direct-delivery confirmation prompts remain tracked in #6339.
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the
@@ -1474,6 +1473,51 @@ tracked in #6339.
       (`set anthropic` back to key A, advancing `profile_revision` `2→3`)
       succeeded (`exit 0`) and immediately reproduced
       `environment launch denied or expired` on `cw --cloud exec`.
+  - Hosted Sandbox on Dev, 2026-11-29, Dev source `7f5f85da80` (`#6781` +
+    `#6787`, `codewire/deploy` `cec03f42`, `pod-runtime`
+    `sha256:dd2325c65cd7666fd89356127db343a43cba05d239763717af3bfcf5f2d8e966`),
+    with a temporary scratch Sandbox (`walk-6736-env`, `egress_enforcement:
+    enforcing`), scratch personal profile (`walk-6736-live`), two synthetic
+    Anthropic API keys (`walk-6736-key-a`, `walk-6736-key-b`), and two active
+    connected Claude sign-ins in the personal Dev account (all scratch objects
+    deleted by exact id afterwards; recorded on #6736):
+    - **Live API-key swap (`rev 1 → rev 2`) + post-hotsync `exec`/`run`:**
+      bound `walk-6736-key-a` projected `ANTHROPIC_AUTH_TOKEN` as a 48-char
+      `cwp1_` placeholder (`sha256[:12]=11200137213b`, `ANTHROPIC_API_KEY`
+      empty). A persistent background worker (`PID 75`) holding that rev-1
+      placeholder received Anthropic `HTTP 401 invalid x-api-key` (confirming
+      broker swap to `x-api-key`). Live-swapping to `walk-6736-key-b` while
+      running succeeded (`exit 0`); immediately afterwards `cw --cloud exec`
+      and `cw --cloud run` both succeeded (`RUN_OK_REV2`, no `environment
+      launch denied or expired`), `ANTHROPIC_AUTH_TOKEN` kept the exact same
+      slot placeholder (`sha256[:12]=11200137213b`), and `PID 75` continued
+      reaching Anthropic (`HTTP 401 invalid x-api-key`) without restarting.
+    - **Live `unset anthropic` (`rev 2 → rev 3`):** live `unset` succeeded
+      (`exit 0`); immediately afterwards `cw --cloud exec` saw
+      `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` both cleared (len 0) and
+      `cw --cloud run` succeeded (`RUN_OK_REV3`). On `PID 75`'s next request
+      with the stale placeholder, the broker immediately stopped rewriting it
+      to `x-api-key` (Anthropic replied `401 Invalid bearer token` rather than
+      `invalid x-api-key`; note that under `unset` the broker did not return
+      `403 no_credential_selected`).
+    - **Live add Claude sign-in (`rev 3 → rev 4`) and live in-place `claude`
+      swap (`rev 4 → rev 5`):** live-setting the first connected Claude sign-in
+      populated `~/.claude/.credentials.json` with the same 48-char slot
+      placeholder (`sha256[:12]=11200137213b`, `ANTHROPIC_AUTH_TOKEN` unset)
+      without restarting the Sandbox; `claude -p "reply with REV4OK and nothing
+      else"` returned `REV4OK` (`exit 0`). A single persistent `claude --print
+      --input-format stream-json --output-format stream-json --verbose` process
+      (`PID 159`) completed Turn 1 on rev 4 (`stop_reason: end_turn`), stayed
+      alive across the live swap to the second connected Claude sign-in (rev 5,
+      placeholder unchanged `sha256[:12]=11200137213b`, post-swap `cw --cloud
+      run` `RUN_OK_REV5`), and completed Turn 2 (`stop_reason: end_turn`) in
+      the same session and same PID with zero restarts.
+    - **Stopped Sandbox restart (`rev 5 → rev 6`):** stopping the Sandbox,
+      running `unset anthropic` while stopped, and starting it again booted
+      cleanly with `~/.claude/.credentials.json` absent and
+      `ANTHROPIC_AUTH_TOKEN` unset.
+    - **Not yet observed:** plain secret edits, edit-impact / direct-delivery
+      prompts (#6339), organization profiles (#6354), and local VMs.
 
 ## 18. `cred-creator-departed`: a Sandbox whose creator left, was removed or was disabled
 
