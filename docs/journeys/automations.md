@@ -30,7 +30,31 @@ checking the scheduled result.
 
 **Observed**
 
-Kind, Dev and Production are not yet observed.
+- **Dev (`044826180a`, 2026-11-29)** — Steps 1–4 observed working on Dev with a
+  synthetic member of an enabled organization:
+  - Empty Automations page rendered `200` offering `Create automation` and
+    `No automations yet`.
+  - Created and edited a daily Command automation
+    (`5a762ab0-8445-4999-b110-0f68d9ebb05f`, `echo automation-smoke-v2`),
+    switching from preset `0a2c472e-d56c-4cb2-ba89-e5b0aa9ebed6` to a newly
+    created preset `81f69de0-5043-46ec-aec5-0b675d03793f`, verified `nextRunAt`
+    and `200` on the automation detail page.
+  - Manual `Run now` (`543c17bb-b426-44af-9048-c3223b9ccc0d`, trigger
+    `AUTOMATION_RUN_TRIGGER_MANUAL`) booted hosted Sandbox
+    `9bc9e2bc-b6bc-466d-9ad4-2c294051bc2d` under the same organization,
+    succeeded with output `automation-smoke-v2`, rendered `200` on the
+    dashboard run detail page, and cleaned up the Sandbox to `destroyed`.
+  - Scheduled occurrence (`8a37f040-9e25-41d9-ad5e-3967fc73a20d`, trigger
+    `AUTOMATION_RUN_TRIGGER_SCHEDULED`, occurrence
+    `scheduled:2026-11-29T15:47:28Z`) booted hosted Sandbox
+    `df17e7ec-413c-4a84-8d7b-5d240b00c8e1` under the same organization and
+    succeeded with `automation-smoke-v2` (confirming the absence of the
+    `creating`-state bug observed on Dev at `3aebecbfab` and fixed in #6783).
+  - Step 5 (live provider-backed Agent prompt) is not yet observed on Dev
+    because synthetic Dev accounts do not hold real provider keys; `codex`,
+    `claude`, and `agy` argv generation and runner execution are covered by
+    unit and Postgres integration tests.
+- Kind and Production are not yet observed.
 
 ## `automations-organization-gate`
 
@@ -60,7 +84,29 @@ switch. Each directly refused request creates no run.
 
 **Observed**
 
-Kind, Dev and Production are not yet observed.
+- **Dev (`044826180a`, 2026-11-29)** — All 5 steps observed working on Dev with
+  two synthetic organizations and two synthetic users:
+  - With both organizations disabled, `ListAutomations` returned `403`, the
+    dashboard sidebar omitted `Automations`, direct `/automations/` requests
+    were refused, and non-admin `AdminService/SetOrganizationAutomations`
+    returned `403`.
+  - With only the first organization enabled, its sidebar showed `Automations`
+    and its empty page rendered `200`, while the second organization omitted
+    the nav item and refused direct `/automations/`.
+  - Requests scoped to the disabled second organization (`ListAutomations`,
+    `GetAutomation`, `RunAutomation`, `GetAutomationRun`) referencing the first
+    organization's automation (`5a762ab0-8445-4999-b110-0f68d9ebb05f`) or run
+    (`543c17bb-b426-44af-9048-c3223b9ccc0d`) all returned `403`.
+  - Selecting a preset owned by the second organization while creating an
+    automation in the first returned `404` and saved `0` definitions.
+  - Enabling the second organization showed an empty `ListAutomations` (`0`
+    records) and returned `404` for cross-org `GetAutomation`, `RunAutomation`,
+    `ListAutomationRuns`, and `GetAutomationRun`, while the first
+    organization's automation remained intact.
+  - As a second member of the first organization, `GetAutomation` returned
+    `200`, while `UpdateAutomation` and `RunAutomation` both returned `403` and
+    created `0` runs.
+- Kind and Production are not yet observed.
 
 ## `automations-disable-before-launch`
 
@@ -82,4 +128,17 @@ a single new scheduled run after re-enable.
 
 **Observed**
 
-Kind, Dev and Production are not yet observed.
+- **Dev (`044826180a`, 2026-11-29)** — Steps 1–4 observed working on Dev:
+  - Disabling the organization caused `RunAutomation` on the existing
+    automation (`5a762ab0-8445-4999-b110-0f68d9ebb05f`) to return `403`.
+  - Letting a scheduled occurrence pass while disabled created `0` new runs and
+    `0` new Sandboxes and advanced `next_run_at` into the future.
+  - Re-enabling the organization did not replay the disabled interval (`0`
+    extra runs / `0` Sandboxes), and the next regular occurrence ran once and
+    succeeded (`af9c4a4e-d2b5-4667-982b-af97b6cdac12`, occurrence
+    `scheduled:2026-11-29T15:48:20Z`, Sandbox
+    `c7c1cc52-2fe9-4b5b-94f1-79ac28a9d70f`).
+  - Removing the owner of a scheduled automation
+    (`fcc77af5-704e-4d6c-859c-26621207036d`) before its next due occurrence
+    produced `0` runs and `0` Sandboxes.
+- Kind and Production are not yet observed.
