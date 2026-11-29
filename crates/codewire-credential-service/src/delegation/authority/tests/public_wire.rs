@@ -715,17 +715,10 @@ async fn a_front_door_delegation_with_no_environment_row_gets_its_owners_local_p
             .store
             .owner_local_placeholder_key(&owner, &environment)
             .await?;
-        let profile_revision = selection
-            .platform
-            .profile
-            .as_ref()
-            .map_or(0, |(_, revision)| *revision);
         let expected = codewire_access::CredentialPlaceholder::derive(
             &key,
             &environment,
-            profile_revision,
             &CapabilitySlot::codex(),
-            &credential.metadata.id,
         );
         ensure!(
             opened.login.access_token() == expected.as_str(),
@@ -767,7 +760,6 @@ async fn a_front_door_delegation_with_no_environment_row_gets_its_owners_local_p
 /// selects one Anthropic API key, and the route's rate limit starts empty.
 pub(super) struct SeedRoute<'a> {
     pub(super) h: &'a Harness,
-    key: codewire_access::CredentialId,
     pub(super) selection: OwnerLocalSelection,
     pub(super) open: proto::CredentialDelegationOpen,
     url: String,
@@ -838,7 +830,6 @@ pub(super) async fn with_route(
         .await?;
         let route = SeedRoute {
             h: &h,
-            key: key.metadata.id,
             open: opening(&selection),
             selection,
             url: format!("http://{address}"),
@@ -882,12 +873,6 @@ async fn a_seed_placeholder_is_its_delegation_leases_derivation() -> Result<()> 
         let environment = codewire_access::EnvironmentId::parse(
             route.selection.local_environment_id.to_string(),
         )?;
-        let (_, revision) = route
-            .selection
-            .platform
-            .profile
-            .clone()
-            .context("a profile")?;
         let derived = codewire_access::CredentialPlaceholder::derive(
             &route
                 .h
@@ -895,9 +880,7 @@ async fn a_seed_placeholder_is_its_delegation_leases_derivation() -> Result<()> 
                 .owner_local_placeholder_key(&OwnerId::parse(ALICE)?, &environment)
                 .await?,
             &environment,
-            revision,
             &CapabilitySlot::anthropic(),
-            &route.key,
         );
         ensure!(
             codewire_access::CredentialPlaceholder::parse(&answer.placeholders[0].placeholder)?

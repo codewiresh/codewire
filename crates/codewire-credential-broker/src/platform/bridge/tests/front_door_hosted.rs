@@ -285,29 +285,23 @@ impl FrontDoor {
     }
 }
 
-/// The placeholder this environment's login files carry for `record` in
-/// `slot` under `binding`: derived from the environment, the binding's
-/// revision, the slot and the credential (`docs/dev/SECRETS-AND-CREDENTIALS.md`,
-/// "Per-environment placeholders").
+/// The placeholder this environment's login files carry for `slot` under
+/// `binding`: derived from the environment and slot alone
+/// (`docs/dev/SECRETS-AND-CREDENTIALS.md`, "Per-environment placeholders").
 async fn placeholder(
     f: &DatabaseFixture,
     binding: &EnvironmentAccessBinding,
     slot: &CapabilitySlot,
-    record: &CredentialRecord,
 ) -> Result<String> {
     let key = f
         .store
         .environment_placeholder_key(&binding.environment_id)
         .await?;
-    Ok(CredentialPlaceholder::derive(
-        &key,
-        &binding.environment_id,
-        binding.profile_revision,
-        slot,
-        &record.metadata.id,
+    Ok(
+        CredentialPlaceholder::derive(&key, &binding.environment_id, slot)
+            .as_str()
+            .to_owned(),
     )
-    .as_str()
-    .to_owned())
 }
 
 /// A stored Codex ChatGPT sign-in named `label`, unexpired, and its access
@@ -449,7 +443,7 @@ async fn codex_through_the_front_door_reaches_only_the_credentials_account() -> 
     hosted_case(async |f, hosted| {
         let (record, access) = codex_sign_in(f, "account-header").await?;
         let binding = f.select(CapabilitySlot::codex(), &record).await?;
-        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex(), &record).await?;
+        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
         let mut front_door = hosted.front_door(f).await?;
         let answer = front_door
             .send(codex_request(&placeholder, AGENT_ACCOUNT))
@@ -471,7 +465,7 @@ async fn codex_at_a_routed_origin_reaches_only_the_credentials_account() -> Resu
     hosted_case(async |f, hosted| {
         let (record, access) = codex_sign_in(f, "routed-account").await?;
         let binding = f.select(CapabilitySlot::codex(), &record).await?;
-        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex(), &record).await?;
+        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
         let mut front_door = hosted.front_door(f).await?;
         let mut discovery = codex_request(&placeholder, AGENT_ACCOUNT);
         discovery.method = "GET".into();
@@ -509,7 +503,7 @@ async fn claude_usage_through_the_front_door_is_swapped_and_its_reply_redacted()
             )
             .await?;
         let binding = f.select(CapabilitySlot::anthropic(), &sign_in).await?;
-        let placeholder = placeholder(f, &binding, &CapabilitySlot::anthropic(), &sign_in).await?;
+        let placeholder = placeholder(f, &binding, &CapabilitySlot::anthropic()).await?;
         let mut front_door = hosted.front_door(f).await?;
         let answer = front_door
             .send(v1::CredentialBridgeRequest {
@@ -561,7 +555,7 @@ async fn a_revoked_credential_is_refused_at_the_front_door_and_never_sent() -> R
     hosted_case(async |f, hosted| {
         let (record, access) = codex_sign_in(f, "revoked").await?;
         let binding = f.select(CapabilitySlot::codex(), &record).await?;
-        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex(), &record).await?;
+        let placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
         let mut front_door = hosted.front_door(f).await?;
         let answer = front_door
             .send(codex_request(&placeholder, CREDENTIAL_ACCOUNT))
@@ -592,48 +586,55 @@ async fn a_revoked_credential_is_refused_at_the_front_door_and_never_sent() -> R
 
 /// A credential, selected in the Codex slot and used once through the front
 /// door; then another selected in its place within the same epoch, which
-/// moves the profile's revision and so the placeholder.
+/// moves the profile's revision while keeping the slot's placeholder unchanged
+/// (#6736) so already-running agents keep working without restarting.
 struct Reselected {
     front_door: FrontDoor,
-    old_placeholder: String,
-    new_placeholder: String,
+    slot_placeholder: String,
+    other_slot_placeholder: String,
     new_access: String,
 }
 
 async fn reselect(f: &DatabaseFixture, hosted: &Hosted) -> Result<Reselected> {
     let (first, first_access) = codex_sign_in(f, "first").await?;
     let binding = f.select(CapabilitySlot::codex(), &first).await?;
-    let old_placeholder = placeholder(f, &binding, &CapabilitySlot::codex(), &first).await?;
+    let slot_placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
+    let other_slot_placeholder = placeholder(f, &binding, &CapabilitySlot::anthropic()).await?;
     let mut front_door = hosted.front_door(f).await?;
     let answer = front_door
-        .send(codex_request(&old_placeholder, CREDENTIAL_ACCOUNT))
+        .send(codex_request(&slot_placeholder, CREDENTIAL_ACCOUNT))
         .await?;
     served_with(
         &answer,
         &hosted.provider.sent()[0],
         &first_access,
-        &old_placeholder,
+        &slot_placeholder,
     )?;
 
     let (second, new_access) = codex_sign_in(f, "second").await?;
     let binding = f.select(CapabilitySlot::codex(), &second).await?;
-    let new_placeholder = placeholder(f, &binding, &CapabilitySlot::codex(), &second).await?;
-    ensure!(new_placeholder != old_placeholder);
+    let after_swap_placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
+    ensure!(after_swap_placeholder == slot_placeholder);
+    ensure!(other_slot_placeholder != slot_placeholder);
     Ok(Reselected {
         front_door,
-        old_placeholder,
-        new_placeholder,
+        slot_placeholder,
+        other_slot_placeholder,
         new_access,
     })
 }
 
 impl Reselected {
-    /// The new placeholder is served with the newly selected credential.
-    async fn new_is_served(&mut self, hosted: &Hosted) -> Result<()> {
+    /// The existing slot placeholder is served with the newly selected
+    /// credential without needing a new placeholder inside the Sandbox.
+    async fn existing_placeholder_is_served_with_new_credential(
+        &mut self,
+        hosted: &Hosted,
+    ) -> Result<()> {
         let calls = hosted.provider.calls();
         let answer = self
             .front_door
-            .send(codex_request(&self.new_placeholder, CREDENTIAL_ACCOUNT))
+            .send(codex_request(&self.slot_placeholder, CREDENTIAL_ACCOUNT))
             .await?;
         let sent = hosted.provider.sent();
         ensure!(sent.len() == calls + 1, "{answer:?}");
@@ -641,17 +642,20 @@ impl Reselected {
             &answer,
             &sent[calls],
             &self.new_access,
-            &self.new_placeholder,
+            &self.slot_placeholder,
         )
     }
 
-    /// The old placeholder is answered 403 `selected_credential_only`, and
-    /// nothing reaches the provider.
-    async fn old_is_refused(&mut self, hosted: &Hosted) -> Result<()> {
+    /// Another slot's placeholder is answered 403 `selected_credential_only`,
+    /// and nothing reaches the provider.
+    async fn wrong_slot_placeholder_is_refused(&mut self, hosted: &Hosted) -> Result<()> {
         let calls = hosted.provider.calls();
         let answer = self
             .front_door
-            .send(codex_request(&self.old_placeholder, CREDENTIAL_ACCOUNT))
+            .send(codex_request(
+                &self.other_slot_placeholder,
+                CREDENTIAL_ACCOUNT,
+            ))
             .await?;
         let Answer::Refused(failure) = &answer else {
             anyhow::bail!("{answer:?}");
@@ -663,10 +667,11 @@ impl Reselected {
     }
 }
 
-/// #6197: a reselect reaches a running epoch once its authority decision is
-/// older than its reuse (`docs/dev/SECRETS-AND-CREDENTIALS.md`: rebinding
-/// the running environment applies within 60 seconds): the new placeholder
-/// is served, and the old one refused.
+/// #6197, #6736: a reselect reaches a running epoch once its authority
+/// decision is older than its reuse (`docs/dev/SECRETS-AND-CREDENTIALS.md`:
+/// rebinding the running environment applies within 60 seconds): the existing
+/// slot placeholder is served with the newly selected credential, and another
+/// slot's placeholder is still refused.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn a_reselect_reaches_a_running_epoch_once_its_decision_is_past_reuse() -> Result<()> {
@@ -678,8 +683,10 @@ async fn a_reselect_reaches_a_running_epoch_once_its_decision_is_past_reuse() ->
         )
         .await;
         tokio::time::resume();
-        reselected.new_is_served(hosted).await?;
-        reselected.old_is_refused(hosted).await
+        reselected
+            .existing_placeholder_is_served_with_new_credential(hosted)
+            .await?;
+        reselected.wrong_slot_placeholder_is_refused(hosted).await
     })
     .await
 }

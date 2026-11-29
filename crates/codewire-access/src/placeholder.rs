@@ -1,22 +1,23 @@
-//! Per-environment credential placeholders (#3999).
+//! Per-environment credential placeholders (#3999, #6736).
 //!
-//! An environment is given a placeholder in place of each credential its
+//! An environment is given a placeholder in place of each capability slot its
 //! profile selects. The value is derived, never stored: an HMAC over the
-//! environment, its binding's profile revision, the slot and the credential,
-//! under a key the credential authority keeps in its protected store. No
-//! environment can read that key; any process of the authority's own OS user
-//! that can read the store can. So a placeholder differs for every one of
-//! them, the authority can compute it again at any time, and an environment
-//! cannot compute any other environment's. A placeholder grants nothing by
-//! itself; it only names, to that environment's own broker, the credential it
-//! stands for.
+//! environment and the capability slot, under a key the credential authority
+//! keeps in its protected store. No environment can read that key; any process
+//! of the authority's own OS user that can read the store can. So a
+//! placeholder differs for every environment and slot, the authority can
+//! compute it again at any time, and an environment cannot compute any other
+//! environment's. A placeholder grants nothing by itself; it only names, to
+//! that environment's own broker, the capability slot whose currently selected
+//! credential it stands for.
 //!
-//! The revision input is the binding's, not the VM generation (#3999,
-//! deliberately changed from #4308): a VM checkpoint restored in place boots
-//! a new generation with the same binding, so its running agents keep their
-//! placeholder and keep working. A fork is another environment, so it gets
-//! new placeholders and its agents start again: that isolation comes from the
-//! environment ID. Any rebind to another revision or credential changes it.
+//! Neither the VM generation, the binding's profile revision, nor the selected
+//! credential ID enters the derivation (#6736): a VM checkpoint restored in
+//! place or a live profile edit that swaps one credential for another in the
+//! same slot keeps the exact same placeholder inside the environment so
+//! already-running agents keep working while the front door swaps in the newly
+//! selected credential outside the box. A fork is another environment, so it
+//! gets new placeholders: that isolation comes from the environment ID.
 
 use std::fmt;
 
@@ -27,12 +28,12 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{AccessError, CapabilitySlot, CredentialId, EnvironmentId};
+use crate::{AccessError, CapabilitySlot, EnvironmentId};
 
 mod secret;
 pub use secret::{ApplicationSecretKey, SecretPlaceholder};
 
-/// The wire form's leading tag, which also versions the derivation.
+/// The wire form's leading tag.
 pub const CREDENTIAL_PLACEHOLDER_TAG: &str = "cwp1_";
 /// The derived value's length before encoding.
 const PLACEHOLDER_BYTES: usize = 32;
@@ -43,10 +44,10 @@ pub const CREDENTIAL_PLACEHOLDER_LENGTH: usize =
     CREDENTIAL_PLACEHOLDER_TAG.len() + PLACEHOLDER_ENCODED_BYTES;
 /// The key's length.
 pub const PLACEHOLDER_KEY_BYTES: usize = 32;
-/// HMAC input prefix that keeps this derivation apart from any other use of
-/// the key. The environment, a zero byte, the profile revision, the slot, a zero
-/// byte and the credential ID follow it.
-const DERIVATION_DOMAIN: &[u8] = b"codewire.credential-placeholder/v1\0";
+/// HMAC input prefix that keeps this slot-only derivation apart from any other
+/// use of the key. The environment, a zero byte, and the capability slot follow
+/// it.
+const DERIVATION_DOMAIN: &[u8] = b"codewire.credential-placeholder/v2\0";
 
 /// The authority's placeholder key. Never sent to an environment or a
 /// broker; only placeholders derived from it are. Not `Clone`, and zeroized
@@ -112,30 +113,23 @@ impl fmt::Debug for PlaceholderKey {
 pub struct CredentialPlaceholder(String);
 
 impl CredentialPlaceholder {
-    /// The placeholder for `credential_id` in `slot` of one environment at
-    /// one binding: HMAC-SHA256 keyed by `key` over
-    /// `codewire.credential-placeholder/v1\0`, the environment ID, a zero
-    /// byte, `binding_revision` as eight big-endian bytes, the slot, a zero
-    /// byte and the credential ID. No identifier can contain a zero byte and
-    /// the revision has a fixed width, so the input is unambiguous.
-    /// `binding_revision` is the selected binding's profile revision, zero
-    /// for a grant no profile selects; never the VM generation (see the
-    /// module documentation).
+    /// The placeholder for `slot` of one environment: HMAC-SHA256 keyed by
+    /// `key` over `codewire.credential-placeholder/v2\0`, the environment ID,
+    /// a zero byte, and the capability slot. Neither identifier can contain a
+    /// zero byte, so the input is unambiguous. Neither profile revision nor
+    /// credential ID enters the derivation so live credential swaps in the same
+    /// slot keep the placeholder unchanged for already-running processes
+    /// (#6736).
     pub fn derive(
         key: &PlaceholderKey,
         environment_id: &EnvironmentId,
-        binding_revision: u64,
         slot: &CapabilitySlot,
-        credential_id: &CredentialId,
     ) -> Self {
         let mut mac = Hmac::<Sha256>::new_from_slice(&*key.0).expect("HMAC accepts any key length");
         mac.update(DERIVATION_DOMAIN);
         mac.update(environment_id.as_str().as_bytes());
         mac.update(&[0]);
-        mac.update(&binding_revision.to_be_bytes());
         mac.update(slot.as_str().as_bytes());
-        mac.update(&[0]);
-        mac.update(credential_id.as_str().as_bytes());
         // Not a secret: the environment holds it.
         Self(format!(
             "{CREDENTIAL_PLACEHOLDER_TAG}{}",
@@ -227,11 +221,8 @@ pub mod known_answer {
         key
     };
     pub const ENVIRONMENT: &str = "environment-a";
-    /// The selected binding's profile revision (#4812).
-    pub const BINDING_REVISION: u64 = 0x0102_0304_0506_0708;
     pub const SLOT: &str = "codex";
-    pub const CREDENTIAL: &str = "credential-a";
-    pub const PLACEHOLDER: &str = "cwp1_CrtskkVMKO8hWIv0dqtomFhFamB5zbu6Peo4NJ8QLZc";
+    pub const PLACEHOLDER: &str = "cwp1_o5Do_jZm15VkY6B6qqOqtXOKUSYBPN1fAUXgsbXq_eI";
 }
 
 #[cfg(test)]

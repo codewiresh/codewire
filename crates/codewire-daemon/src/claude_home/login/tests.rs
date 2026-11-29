@@ -218,9 +218,7 @@ fn a_placeholder_access_token_is_written_as_delivered() {
         &codewire_access::PlaceholderKey::from_slice(&[9; codewire_access::PLACEHOLDER_KEY_BYTES])
             .unwrap(),
         &codewire_access::EnvironmentId::parse("environment-a").unwrap(),
-        GENERATION,
         &codewire_access::CapabilitySlot::parse("anthropic").unwrap(),
-        &codewire_access::CredentialId::parse(CREDENTIAL).unwrap(),
     );
     assert!(
         placeholder
@@ -841,9 +839,7 @@ fn placeholder_access() -> codewire_access::CredentialPlaceholder {
         &codewire_access::PlaceholderKey::from_slice(&[9; codewire_access::PLACEHOLDER_KEY_BYTES])
             .unwrap(),
         &codewire_access::EnvironmentId::parse("environment-a").unwrap(),
-        GENERATION,
         &codewire_access::CapabilitySlot::parse("anthropic").unwrap(),
-        &codewire_access::CredentialId::parse(CREDENTIAL).unwrap(),
     )
 }
 

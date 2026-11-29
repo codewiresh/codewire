@@ -242,3 +242,201 @@ async fn a_launch_is_committed_before_its_commit_byte_so_a_later_failure_is_neve
     launcher.read_to_end(&mut sent).await.unwrap();
     assert_eq!(sent, [LAUNCH_COMMIT]);
 }
+
+fn strict_projection_response(
+    identity: &CredentialBridgeConfig,
+    expected_digest: [u8; 32],
+    request: codewire_daemon_proto::codewire::bridge::v1::EnvironmentProjectionRequest,
+) -> codewire_daemon_proto::codewire::bridge::v1::EnvironmentProjectionResponse {
+    use codewire_daemon_proto::codewire::bridge::v1 as bridge_v1;
+    use codewire_workload_secrets::{EnvironmentProjection, seal_environment_projection};
+    if request.selection_sha256 == expected_digest {
+        let recipient: [u8; 32] = request.recipient_public_key.try_into().unwrap();
+        let ctx = ProjectionContext {
+            environment_id: *identity.environment_id.as_bytes(),
+            operation_generation: identity.environment_generation,
+            selection_sha256: expected_digest,
+            deadline_unix_ms: request.deadline_unix_ms,
+        };
+        let projection = EnvironmentProjection::from_entries([(
+            "SYNTHETIC_SECRET".into(),
+            b"rotated-value".to_vec().into(),
+        )])
+        .unwrap();
+        let sealed =
+            seal_environment_projection(projection, &ctx, recipient, now_unix_ms().unwrap())
+                .unwrap();
+        bridge_v1::EnvironmentProjectionResponse {
+            request_id: request.request_id,
+            result: Some(
+                bridge_v1::environment_projection_response::Result::SealedProjection(sealed),
+            ),
+        }
+    } else {
+        bridge_v1::EnvironmentProjectionResponse {
+            request_id: request.request_id,
+            result: Some(bridge_v1::environment_projection_response::Result::Failure(
+                bridge_v1::CredentialBridgeFailureReason::Denied as i32,
+            )),
+        }
+    }
+}
+
+/// Reproduces and proves the #6736 post-hotsync launch fix:
+/// 1. When a hosted `LaunchRendezvous` was prepared with rev 1's digest and the
+///    active epoch rotates to rev 2's `projection_selection_sha256` before
+///    rendezvous delivery, `relay_accepted_launch` binds rev 2's digest into
+///    BOTH the context sent to the launcher (HPKE AAD) and the broker request,
+///    so a strict host that enforces `selection_sha256 == rev2` succeeds and
+///    the launcher opens the sealed projection cleanly.
+/// 2. Conversely, when the epoch omits `projection_selection_sha256` (legacy
+///    daemon / stale digest) while the host enforces `rev2`, the host refuses
+///    with `Denied` and the launch fails with `PermissionDenied`
+///    ("environment launch denied or expired").
+#[tokio::test]
+async fn hosted_launch_refreshes_selection_digest_from_active_epoch_and_rejects_mismatched_digest()
+{
+    use codewire_credential_bridge::{EpochProjection, EpochReplacement};
+    use codewire_daemon_proto::codewire::bridge::v1 as bridge_v1;
+    use codewire_workload_secrets::ProjectionRecipient;
+    use tokio::sync::mpsc;
+    use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
+
+    let rev1_digest = [3_u8; 32];
+    let rev2_digest = [9_u8; 32];
+
+    for (epoch_digest, expect_success) in [(Some(rev2_digest), true), (None, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut configuration = config(directory.path());
+        configuration.credential_bridge.as_mut().unwrap().transport =
+            crate::CredentialBridgeTransport::Hosted;
+        configuration
+            .launch_projection
+            .as_mut()
+            .unwrap()
+            .selection_sha256 = rev1_digest;
+
+        let bridge = CredentialBridge::new(configuration.credential_bridge.clone());
+        let shared = bridge.shared_bridge().unwrap();
+        let identity = configuration.credential_bridge.as_ref().unwrap().clone();
+
+        // Prepare the launch while boot/rev1 digest is still in `configuration`.
+        let mut prepared = PreparedProcess::prepare_configured(
+            (&configuration, &bridge),
+            &["/usr/bin/env".into()],
+            "/workspace",
+            &crate::env::ProcessEnvironment {
+                entries: vec!["PUBLIC=value".into()],
+                override_names: std::collections::BTreeSet::from(["PUBLIC".into()]),
+            },
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let launch = prepared.launch.take().unwrap();
+        assert_eq!(launch.context.selection_sha256, rev1_digest);
+
+        // Rotate the bridge epoch AFTER `prepare_configured` froze rev1_digest.
+        let (host_tx, host_rx) = mpsc::channel(4);
+        let (prepared_conn, mut guest_rx) = shared.prepare_connection().unwrap();
+        assert!(matches!(
+            guest_rx.next().await.unwrap().unwrap().payload,
+            Some(bridge_v1::credential_bridge_guest_message::Payload::Ready(
+                _
+            ))
+        ));
+        let active_conn = prepared_conn
+            .activate_with_projection(
+                ReceiverStream::new(host_rx),
+                &[],
+                EpochProjection {
+                    placeholders: Default::default(),
+                    managed_credential_clients: None,
+                    projection_selection_sha256: epoch_digest,
+                },
+                EpochReplacement::FailPending,
+            )
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(active_conn.run_until(std::future::pending::<()>()));
+
+        // Strict broker host: accepts ONLY rev2_digest (matching credential-service).
+        let host_task = tokio::spawn(async move {
+            let Some(Ok(message)) = guest_rx.next().await else {
+                return;
+            };
+            let Some(bridge_v1::credential_bridge_guest_message::Payload::EnvironmentProjection(
+                request,
+            )) = message.payload
+            else {
+                panic!("expected EnvironmentProjection request, got {message:?}");
+            };
+            let response = strict_projection_response(&identity, rev2_digest, request);
+            let _ = host_tx
+                .send(Ok(bridge_v1::CredentialBridgeHostMessage {
+                    payload: Some(
+                        bridge_v1::credential_bridge_host_message::Payload::EnvironmentProjection(
+                            response,
+                        ),
+                    ),
+                }))
+                .await;
+            // Keep the epoch open until validation and commit complete.
+            let _ = guest_rx.next().await;
+            drop(host_tx);
+        });
+
+        let mut channel = tokio::net::UnixStream::connect(&launch.path).await.unwrap();
+        let deliver_task = tokio::spawn(launch.deliver(std::process::id()));
+
+        let mut context_bytes = [0; codewire_workload_secrets::launcher::LAUNCH_CONTEXT_BYTES];
+        channel.read_exact(&mut context_bytes).await.unwrap();
+        let sent_digest: [u8; 32] = context_bytes[32..64].try_into().unwrap();
+        let sent_deadline = u64::from_be_bytes(context_bytes[64..72].try_into().unwrap());
+        let mut overrides_len = [0; 4];
+        channel.read_exact(&mut overrides_len).await.unwrap();
+        let mut overrides = vec![0; u32::from_be_bytes(overrides_len) as usize];
+        channel.read_exact(&mut overrides).await.unwrap();
+
+        let recipient = ProjectionRecipient::new();
+        channel.write_all(&recipient.public_key()).await.unwrap();
+
+        if expect_success {
+            assert_eq!(sent_digest, rev2_digest);
+            let mut ct_len = [0; 4];
+            channel.read_exact(&mut ct_len).await.unwrap();
+            let mut ciphertext = vec![0; u32::from_be_bytes(ct_len) as usize];
+            channel.read_exact(&mut ciphertext).await.unwrap();
+
+            // Open with the exact context sent on the wire: proves HPKE AAD agrees!
+            let decoded_ctx = ProjectionContext {
+                environment_id: context_bytes[8..24].try_into().unwrap(),
+                operation_generation: u64::from_be_bytes(context_bytes[24..32].try_into().unwrap()),
+                selection_sha256: sent_digest,
+                deadline_unix_ms: sent_deadline,
+            };
+            let opened = recipient
+                .open(&ciphertext, &decoded_ctx, now_unix_ms().unwrap())
+                .expect("HPKE AAD matches active epoch's rotated digest");
+            assert_eq!(
+                opened.entries().collect::<Vec<_>>(),
+                vec![("SYNTHETIC_SECRET", "rotated-value")]
+            );
+
+            channel.write_all(&[LAUNCH_READY]).await.unwrap();
+            let mut commit = [0];
+            channel.read_exact(&mut commit).await.unwrap();
+            assert_eq!(commit, [LAUNCH_COMMIT]);
+            deliver_task.await.unwrap().unwrap();
+        } else {
+            assert_eq!(sent_digest, rev1_digest);
+            let error = deliver_task.await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        conn_task.abort();
+        host_task.abort();
+    }
+}

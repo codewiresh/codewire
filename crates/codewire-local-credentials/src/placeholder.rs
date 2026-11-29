@@ -3,10 +3,12 @@
 //! A placeholder is derived, never stored: [`CredentialPlaceholder::derive`]
 //! under one 32-byte key the authority keeps as an entry of its protected
 //! store, beside credential material and never in its metadata database.
-//! Every binding's placeholders are the same after the authority restarts,
-//! and nothing an environment can read is an input to the key. They follow
-//! the binding's profile revision, not the VM generation, so a VM checkpoint
-//! restored in place keeps them (see `codewire_access`'s placeholder docs).
+//! Every environment's slot placeholders are the same after the authority
+//! restarts, and nothing an environment can read is an input to the key. They
+//! depend only on the environment and capability slot, never on the VM
+//! generation, profile revision, or selected credential, so a VM checkpoint
+//! restored in place or a live credential swap keeps them unchanged (see
+//! `codewire_access`'s placeholder docs).
 //!
 //! The key belongs to one authority root. Its entry is named by the root's
 //! ID, a random value the root's metadata keeps, because an operating-system
@@ -34,7 +36,7 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use codewire_access::{
-    ApplicationSecretKey, CapabilitySlot, CredentialId, CredentialPlaceholder, DerivedGrant,
+    ApplicationSecretKey, CapabilitySlot, CredentialId, CredentialPlaceholder,
     EnvironmentAccessBinding, EnvironmentId, PLACEHOLDER_KEY_BYTES, PlaceholderKey,
 };
 use codewire_protected_store::{
@@ -130,13 +132,6 @@ fn placeholder_key_entry_for(authority_id: &str) -> Result<ProtectedEntryId, Loc
         .map_err(|_| LocalCredentialError::CorruptMetadata)
 }
 
-/// The derivation's revision input for `grant`: its binding's profile
-/// revision, or zero for a grant no profile selects. Never the VM
-/// generation, so a VM checkpoint restored in place keeps its placeholders.
-fn binding_revision(grant: &DerivedGrant) -> u64 {
-    grant.profile.as_ref().map_or(0, |profile| profile.revision)
-}
-
 /// A lease's admission and the placeholder it carries, when there is one.
 type LeaseAdmission = (CredentialOperationAdmission, Option<CredentialPlaceholder>);
 
@@ -175,7 +170,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         credential_id: &CredentialId,
         selected: Option<&EnvironmentAccessBinding>,
     ) -> Result<CredentialPlaceholder, LocalCredentialError> {
-        let (entry, revision) = {
+        let entry = {
             let connection = self.connection()?;
             check_selected_environment_binding(&connection, environment_id, selected)?;
             let (grant, record) = self.admit_environment_slot_at(
@@ -189,21 +184,12 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             if grant.credential_id != *credential_id {
                 return Err(LocalCredentialError::CredentialOperationLeaseDenied);
             }
-            (
-                placeholder_key_entry(&connection)?,
-                binding_revision(&grant),
-            )
+            placeholder_key_entry(&connection)?
         };
         // The database is released first: loading may wait on the store, and
         // a lease needs the database but never the store for its placeholder.
         let key = self.load_placeholder_key(&entry)?;
-        Ok(CredentialPlaceholder::derive(
-            key,
-            environment_id,
-            revision,
-            slot,
-            credential_id,
-        ))
+        Ok(CredentialPlaceholder::derive(key, environment_id, slot))
     }
 
     /// This environment's placeholders for each of `slots` its `selected`
@@ -266,7 +252,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         slot: &CapabilitySlot,
         selected: &EnvironmentAccessBinding,
     ) -> Result<Option<CredentialPlaceholder>, LocalCredentialError> {
-        let (entry, credential_id) = {
+        let entry = {
             let connection = self.connection()?;
             check_selected_environment_binding(&connection, environment_id, Some(selected))?;
             let Some(withheld) = self.withheld_environment_slot_at(
@@ -284,15 +270,13 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
                 Some(MaterialState::Ready),
             )?;
             deny_generic_ssh_lease(&record.public.metadata)?;
-            (placeholder_key_entry(&connection)?, withheld.credential)
+            placeholder_key_entry(&connection)?
         };
         let key = self.load_placeholder_key(&entry)?;
         Ok(Some(CredentialPlaceholder::derive(
             key,
             environment_id,
-            selected.profile_revision,
             slot,
-            &credential_id,
         )))
     }
 
@@ -320,7 +304,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         request: &CredentialOperationLeaseRequest,
     ) -> Result<LeaseAdmission, LocalCredentialError> {
         let admission = self.admit_environment_credential_operation(request)?;
-        let placeholder = self.loaded_placeholder(request, &admission);
+        let placeholder = self.loaded_placeholder(request);
         Ok((admission, placeholder))
     }
 
@@ -333,25 +317,18 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         expected: Option<&EnvironmentAccessBinding>,
     ) -> Result<LeaseAdmission, LocalCredentialError> {
         let admission = self.admit_selected_environment_credential_operation(request, expected)?;
-        let placeholder = self.loaded_placeholder(request, &admission);
+        let placeholder = self.loaded_placeholder(request);
         Ok((admission, placeholder))
     }
 
-    /// The admitted credential's placeholder from a key already loaded: no
-    /// store access and no failure, so it cannot fail or delay the lease.
+    /// The admitted slot's placeholder from a key already loaded: no store
+    /// access and no failure, so it cannot fail or delay the lease.
     fn loaded_placeholder(
         &self,
         request: &CredentialOperationLeaseRequest,
-        admission: &CredentialOperationAdmission,
     ) -> Option<CredentialPlaceholder> {
         self.placeholder_key.loaded.get().map(|key| {
-            CredentialPlaceholder::derive(
-                key,
-                &request.environment_id,
-                binding_revision(&admission.grant),
-                &request.capability_slot,
-                &admission.grant.credential_id,
-            )
+            CredentialPlaceholder::derive(key, &request.environment_id, &request.capability_slot)
         })
     }
 

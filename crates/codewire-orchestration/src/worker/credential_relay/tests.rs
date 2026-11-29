@@ -170,6 +170,46 @@ async fn a_pass_tells_each_relay_whether_the_broker_can_admit_it() {
     }
 }
 
+/// #6736: a running, admissible environment's log lines still skip DB reads,
+/// while a live binding hot-sync notification (`BindingChanged`) reconciles
+/// that environment immediately so the epoch rotates without waiting for the
+/// periodic tick.
+#[tokio::test]
+async fn a_binding_change_notification_reconciles_a_running_admissible_relay_immediately() {
+    let config = config();
+    let mut relays = Relays::default();
+    let env_id = Uuid::from_u128(1);
+    let initial = Live {
+        target: target(1, "pod-a", 1),
+        admissible: true,
+    };
+    relays.reconcile(&config, &[initial], None);
+    assert!(!relays.awaits(env_id));
+    assert!(!relays.should_reconcile(RelayNotification::EnvironmentLog(env_id)));
+    assert!(relays.should_reconcile(RelayNotification::BindingChanged(env_id)));
+
+    let mut rotated = target(1, "pod-a", 1);
+    rotated.projection_selection_sha256 = "b".repeat(64);
+    rotated.managed_credential_clients = "v1:anthropic".to_owned();
+    relays.reconcile(
+        &config,
+        &[Live {
+            target: rotated.clone(),
+            admissible: true,
+        }],
+        Some(env_id),
+    );
+    assert_eq!(relays.running[&env_id].target, rotated);
+
+    relays.stop_all();
+    for (_, task) in relays.stopping.drain() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("a stopped relay ends")
+            .unwrap();
+    }
+}
+
 /// The orchestration Deployment mounts exactly the relay identity and broker
 /// trust this module reads.
 #[test]

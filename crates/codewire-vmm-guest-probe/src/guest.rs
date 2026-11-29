@@ -6779,15 +6779,13 @@ mod tests {
     #[test]
     fn an_intercepted_workload_plan_holds_the_placeholder_and_no_base_url() {
         use codewire_access::{
-            CapabilitySlot, CredentialId, CredentialPlaceholder, EnvironmentId, Interception,
+            CapabilitySlot, CredentialPlaceholder, EnvironmentId, Interception,
             ManagedCredentialClients, PLACEHOLDER_KEY_BYTES, PlaceholderKey,
         };
         let placeholder = CredentialPlaceholder::derive(
             &PlaceholderKey::from_slice(&[7; PLACEHOLDER_KEY_BYTES]).unwrap(),
             &EnvironmentId::parse("environment-a").unwrap(),
-            1,
             &CapabilitySlot::parse("anthropic").unwrap(),
-            &CredentialId::parse("anthropic-key").unwrap(),
         );
         let interception = Interception::new(Some(placeholder.clone()));
         let mut image = test_workspace_plan();

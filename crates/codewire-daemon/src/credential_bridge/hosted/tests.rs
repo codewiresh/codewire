@@ -729,3 +729,85 @@ async fn a_hold_ends_the_open_epoch_and_refuses_another_until_released() {
         .unwrap();
     bridge.shutdown().await;
 }
+
+/// A live profile edit rotates the hosted bridge epoch with a new
+/// `projection_selection_sha256`. A launch arriving during the epoch handover
+/// waits for the successor epoch and adopts its digest instead of falling back
+/// to the boot digest, whether interception is on or off (#6736).
+#[tokio::test]
+async fn a_hosted_launch_waits_for_successor_epoch_digest_during_handover() {
+    let rev1_digest = [0x11; 32];
+    let rev2_digest = [0x22; 32];
+    for intercepted in [false, true] {
+        let (_temp, bridge, path) = fixture();
+        let bridge = bridge.intercepting(intercepted);
+        let mut config = hosted_config(&bridge, intercepted);
+        config.launch_projection = Some(crate::config::LaunchProjectionConfig {
+            selection_sha256: rev1_digest,
+            native: None,
+        });
+
+        let open_with_digest = |digest: [u8; 32]| {
+            let mut message = open(&bridge);
+            if let Some(v1::credential_bridge_host_message::Payload::Open(ref mut inner)) =
+                message.payload
+            {
+                inner.projection_selection_sha256 = digest.to_vec();
+            }
+            message
+        };
+
+        let (sender, mut first) = prepared(&bridge, &path).await;
+        first.output.next().await.unwrap().unwrap();
+        sender
+            .send(Ok(open_with_digest(rev1_digest)))
+            .await
+            .unwrap();
+        bridge
+            .wait_for_initial_host(&context(&bridge))
+            .await
+            .unwrap();
+        let launch = bridge.launch_config(&config).await;
+        assert_eq!(
+            launch.launch_projection.as_ref().unwrap().selection_sha256,
+            rev1_digest
+        );
+
+        // Epoch 1 closes before epoch 2 connects (the live-edit handover gap).
+        drop(sender);
+        assert!(first.output.next().await.is_none());
+
+        let waiting = tokio::spawn({
+            let bridge = bridge.clone();
+            let config = config.clone();
+            async move {
+                bridge
+                    .launch_config(&config)
+                    .await
+                    .launch_projection
+                    .as_ref()
+                    .unwrap()
+                    .selection_sha256
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !waiting.is_finished(),
+            "launch_config must wait in the handover gap (intercepted={intercepted})"
+        );
+
+        let (sender, mut second) = prepared(&bridge, &path).await;
+        second.output.next().await.unwrap().unwrap();
+        sender
+            .send(Ok(open_with_digest(rev2_digest)))
+            .await
+            .unwrap();
+        let adopted = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("launch_config finishes when epoch 2 activates")
+            .unwrap();
+        assert_eq!(adopted, rev2_digest, "intercepted={intercepted}");
+        drop(sender);
+        bridge.shutdown().await;
+    }
+}

@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Result, ensure};
 use codewire_access::{
-    CapabilitySlot, CredentialId, CredentialPlaceholder, EnvironmentId, OwnerId, PlaceholderKey,
+    CapabilitySlot, CredentialPlaceholder, EnvironmentId, OwnerId, PlaceholderKey,
     builtin_provider_catalog,
 };
 use codewire_platform_credentials::{PlatformCredentialError as Error, PlatformCredentialStore};
@@ -44,14 +44,12 @@ async fn environment(db: &TestDatabase, org: &str, id: &str) -> Result<Environme
     Ok(EnvironmentId::parse(id)?)
 }
 
-/// What a lease in `environment` derives under `key` for one fixed credential.
+/// What a lease in `environment` derives under `key` for one fixed slot.
 fn derived(key: &PlaceholderKey, environment: &EnvironmentId) -> Result<CredentialPlaceholder> {
     Ok(CredentialPlaceholder::derive(
         key,
         environment,
-        7,
         &CapabilitySlot::parse("anthropic")?,
-        &CredentialId::parse("anthropic-sign-in")?,
     ))
 }
 

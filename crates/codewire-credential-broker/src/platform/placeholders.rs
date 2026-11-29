@@ -24,10 +24,10 @@ pub(crate) struct EpochPlaceholders(
     std::sync::Mutex<std::collections::HashMap<PlaceholderInputs, CredentialPlaceholder>>,
 );
 
-/// Exactly the derivation's inputs: environment, the binding's profile
-/// revision, capability slot and credential. So a rebind within an epoch
-/// derives again, and a new generation of the same binding does not.
-type PlaceholderInputs = (String, u64, String, String);
+/// Exactly the derivation's inputs: environment and capability slot (#6736).
+/// Neither profile revision nor credential ID enters the derivation, so live
+/// swaps in the same slot keep the placeholder unchanged.
+type PlaceholderInputs = (String, String);
 
 /// Whose leases carry a placeholder when their epoch has a cache: a hosted
 /// epoch's, and a delegation's that declared a front door (#4909). Only their
@@ -42,9 +42,7 @@ pub(super) fn leases_carry_placeholders(identity: &RuntimeIdentity) -> bool {
 pub(super) fn placeholder_inputs(grant: &DerivedGrant) -> PlaceholderInputs {
     (
         grant.environment_id.as_str().to_owned(),
-        grant.profile.as_ref().map_or(0, |profile| profile.revision),
         grant.capability_slot.as_str().to_owned(),
-        grant.credential_id.as_str().to_owned(),
     )
 }
 
@@ -281,21 +279,14 @@ fn projected_grants(available: &AvailableGrants, github_bound: bool) -> Projecte
     }
 }
 
-/// `grant`'s placeholder under its environment's `key`: the same derivation,
-/// from the same grant fields, as a local lease's. Like local, it takes the
-/// selected binding's profile revision, not the environment generation, so a
-/// new generation of the same binding keeps its placeholders (#4812).
+/// `grant`'s placeholder under its environment's `key`: the same slot-only
+/// derivation as a local lease's, independent of profile revision, VM
+/// generation, and credential ID (#6736).
 pub(super) fn lease_placeholder(
     key: &PlaceholderKey,
     grant: &DerivedGrant,
 ) -> CredentialPlaceholder {
-    CredentialPlaceholder::derive(
-        key,
-        &grant.environment_id,
-        grant.profile.as_ref().map_or(0, |profile| profile.revision),
-        &grant.capability_slot,
-        &grant.credential_id,
-    )
+    CredentialPlaceholder::derive(key, &grant.environment_id, &grant.capability_slot)
 }
 
 /// The seed placeholders of a local VM on a platform profile (#4001;

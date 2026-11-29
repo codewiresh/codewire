@@ -41,13 +41,8 @@ async fn a_hosted_lease_carries_its_environments_placeholder_only_when_turned_on
             .store
             .environment_placeholder_key(&grant.environment_id)
             .await?;
-        let expected = CredentialPlaceholder::derive(
-            &key,
-            &grant.environment_id,
-            grant.profile.as_ref().map_or(0, |profile| profile.revision),
-            &grant.capability_slot,
-            &grant.credential_id,
-        );
+        let expected =
+            CredentialPlaceholder::derive(&key, &grant.environment_id, &grant.capability_slot);
         for leased in [&first, &second] {
             anyhow::ensure!(
                 BrokerCredentialLease::placeholder(leased)
@@ -128,15 +123,15 @@ fn a_hosted_lease_derives_the_shared_known_answer() {
     };
     let grant = DerivedGrant {
         environment_id: EnvironmentId::parse(known_answer::ENVIRONMENT).unwrap(),
-        // Not the derivation's input: a new generation of the same binding
-        // keeps its placeholder (#4812).
+        // Not a derivation input: environment and slot alone decide the
+        // placeholder (#6736).
         environment_generation: 1,
         profile: Some(GrantProfile {
             id: AccessProfileId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
-            revision: known_answer::BINDING_REVISION,
+            revision: 7,
         }),
         capability_slot: CapabilitySlot::parse(known_answer::SLOT).unwrap(),
-        credential_id: CredentialId::parse(known_answer::CREDENTIAL).unwrap(),
+        credential_id: CredentialId::parse("credential-a").unwrap(),
         credential_revocation_generation: 1,
         expires_at_unix: None,
         permissions: Default::default(),
@@ -148,28 +143,50 @@ fn a_hosted_lease_derives_the_shared_known_answer() {
     assert_eq!(placeholder.as_str(), known_answer::PLACEHOLDER);
 }
 
-// The epoch's placeholder cache is keyed by exactly the derivation's inputs:
-// a rebind to another profile revision derives again within the epoch, and a
-// new generation of the same binding reuses (#4001 step C3).
+// The epoch's placeholder cache and derivation depend only on environment and
+// capability slot (#6736): a live swap to another profile revision or
+// credential keeps the exact same placeholder so already-running processes
+// keep working, while another environment or slot derives a distinct one.
 #[test]
-fn the_epoch_cache_key_follows_the_binding_revision_not_the_generation() {
-    use codewire_access::{AccessProfileId, EnvironmentId, GrantProfile, known_answer};
-    let grant = |generation: u64, revision: u64| DerivedGrant {
-        environment_id: EnvironmentId::parse(known_answer::ENVIRONMENT).unwrap(),
-        environment_generation: generation,
-        profile: Some(GrantProfile {
-            id: AccessProfileId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
-            revision,
-        }),
-        capability_slot: CapabilitySlot::parse(known_answer::SLOT).unwrap(),
-        credential_id: CredentialId::parse(known_answer::CREDENTIAL).unwrap(),
-        credential_revocation_generation: 1,
-        expires_at_unix: None,
-        permissions: Default::default(),
+fn the_epoch_cache_key_and_placeholder_stay_stable_across_revisions_and_credential_swaps() {
+    use codewire_access::{
+        AccessProfileId, EnvironmentId, GrantProfile, PlaceholderKey, known_answer,
     };
+    let grant =
+        |environment: &str, generation: u64, revision: u64, slot: &str, credential: &str| {
+            DerivedGrant {
+                environment_id: EnvironmentId::parse(environment).unwrap(),
+                environment_generation: generation,
+                profile: Some(GrantProfile {
+                    id: AccessProfileId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
+                    revision,
+                }),
+                capability_slot: CapabilitySlot::parse(slot).unwrap(),
+                credential_id: CredentialId::parse(credential).unwrap(),
+                credential_revocation_generation: 1,
+                expires_at_unix: None,
+                permissions: Default::default(),
+            }
+        };
+    let key = PlaceholderKey::from_slice(&known_answer::KEY).unwrap();
     let inputs = super::super::placeholders::placeholder_inputs;
-    assert_eq!(inputs(&grant(1, 5)), inputs(&grant(2, 5)));
-    assert_ne!(inputs(&grant(1, 5)), inputs(&grant(1, 6)));
+    let derive = |g: &DerivedGrant| super::super::placeholders::lease_placeholder(&key, g);
+
+    let rev1_cred_a = grant(known_answer::ENVIRONMENT, 1, 1, "anthropic", "cred-a");
+    let rev2_cred_b = grant(known_answer::ENVIRONMENT, 1, 2, "anthropic", "cred-b");
+    let gen2_cred_b = grant(known_answer::ENVIRONMENT, 2, 2, "anthropic", "cred-b");
+    let other_slot = grant(known_answer::ENVIRONMENT, 1, 1, "codex", "cred-a");
+    let other_env = grant("environment-b", 1, 1, "anthropic", "cred-a");
+
+    assert_eq!(inputs(&rev1_cred_a), inputs(&rev2_cred_b));
+    assert_eq!(inputs(&rev1_cred_a), inputs(&gen2_cred_b));
+    assert!(derive(&rev1_cred_a).ct_eq(&derive(&rev2_cred_b)));
+    assert!(derive(&rev1_cred_a).ct_eq(&derive(&gen2_cred_b)));
+
+    assert_ne!(inputs(&rev1_cred_a), inputs(&other_slot));
+    assert_ne!(inputs(&rev1_cred_a), inputs(&other_env));
+    assert!(!derive(&rev1_cred_a).ct_eq(&derive(&other_slot)));
+    assert!(!derive(&rev1_cred_a).ct_eq(&derive(&other_env)));
 }
 
 async fn local_root_rows(pool: &PgPool) -> Result<i64> {
@@ -220,13 +237,7 @@ async fn an_owner_local_lease_carries_a_placeholder_from_its_owners_local_root()
         };
         let derived = |key: &codewire_access::PlaceholderKey,
                        grant: &codewire_access::DerivedGrant| {
-            CredentialPlaceholder::derive(
-                key,
-                &grant.environment_id,
-                grant.profile.as_ref().map_or(0, |profile| profile.revision),
-                &grant.capability_slot,
-                &grant.credential_id,
-            )
+            CredentialPlaceholder::derive(key, &grant.environment_id, &grant.capability_slot)
         };
         let user = fixture.context.user_id.clone();
 

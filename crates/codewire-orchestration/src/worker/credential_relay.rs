@@ -321,6 +321,16 @@ impl Relays {
             .is_none_or(|running| !*running.admissible.borrow())
     }
 
+    /// Whether `notification` should trigger an immediate `live_target` read
+    /// and reconcile pass. Log lines still skip running admissible relays; a
+    /// live binding change always reconciles immediately (#6736).
+    fn should_reconcile(&self, notification: RelayNotification) -> bool {
+        match notification {
+            RelayNotification::EnvironmentLog(environment) => self.awaits(environment),
+            RelayNotification::BindingChanged(_) => true,
+        }
+    }
+
     fn stop(&mut self, environment: Uuid) {
         if let Some(running) = self.running.remove(&environment) {
             running.cancellation.cancel();
@@ -332,6 +342,25 @@ impl Relays {
         let environments: Vec<Uuid> = self.running.keys().copied().collect();
         for environment in environments {
             self.stop(environment);
+        }
+    }
+}
+
+/// Notification channel that announces live workspace binding hot-syncs
+/// (payload: `environment_id`), so the relay rotates its epoch immediately
+/// instead of waiting for the periodic reconcile tick (#6736).
+pub(crate) const CREDENTIAL_RELAY_BINDINGS_CHANNEL: &str = "credential_relay_bindings";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayNotification {
+    EnvironmentLog(Uuid),
+    BindingChanged(Uuid),
+}
+
+impl RelayNotification {
+    fn environment_id(self) -> Uuid {
+        match self {
+            Self::EnvironmentLog(id) | Self::BindingChanged(id) => id,
         }
     }
 }
@@ -449,9 +478,9 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
     loop {
         // `None` is the periodic pass over every environment; a notification
         // passes over only its environment.
-        let only = tokio::select! {
+        let notification = tokio::select! {
             _ = ticker.tick() => None,
-            Some(environment) = notifications.recv() => Some(environment),
+            Some(notification) = notifications.recv() => Some(notification),
         };
         // Live relays are one long pass: a draining leader waits until they
         // are stopped here before the next one can start its own.
@@ -468,10 +497,11 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
         {
             tracing::warn!(%error, "credential relay: settle undecided bindings failed");
         }
-        let live = match only {
+        let only = notification.map(RelayNotification::environment_id);
+        let live = match notification {
             None => live_targets(&ctx.pool, &config.namespace).await,
-            Some(environment) if relays.awaits(environment) => {
-                live_target(&ctx.pool, &config.namespace, environment)
+            Some(notification) if relays.should_reconcile(notification) => {
+                live_target(&ctx.pool, &config.namespace, notification.environment_id())
                     .await
                     .map(|live| live.into_iter().collect())
             }
@@ -485,10 +515,10 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
     }
 }
 
-/// Every environment log notification's environment, from this process's own
-/// listener. A log line is not a state change, so each is only a hint: the
-/// loop reads the environment's live binding again before acting on it.
-fn spawn_environment_notifications(pool: PgPool) -> mpsc::Receiver<Uuid> {
+/// Every environment log or live binding hot-sync notification, from this
+/// process's own listener. Each is a hint: the loop reads the environment's
+/// live binding again before acting on it.
+fn spawn_environment_notifications(pool: PgPool) -> mpsc::Receiver<RelayNotification> {
     let (sender, receiver) = mpsc::channel(NOTIFICATION_BUFFER);
     tokio::spawn(async move {
         loop {
@@ -501,16 +531,25 @@ fn spawn_environment_notifications(pool: PgPool) -> mpsc::Receiver<Uuid> {
     receiver
 }
 
-async fn forward_notifications(pool: &PgPool, sender: &mpsc::Sender<Uuid>) -> anyhow::Result<()> {
+async fn forward_notifications(
+    pool: &PgPool,
+    sender: &mpsc::Sender<RelayNotification>,
+) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.listen(ENVIRONMENT_LOGS_CHANNEL).await?;
+    listener.listen(CREDENTIAL_RELAY_BINDINGS_CHANNEL).await?;
     loop {
         let Some(notification) = listener.try_recv().await? else {
             anyhow::bail!("environment notification connection lost");
         };
         if let Ok(environment) = Uuid::parse_str(notification.payload()) {
+            let event = if notification.channel() == CREDENTIAL_RELAY_BINDINGS_CHANNEL {
+                RelayNotification::BindingChanged(environment)
+            } else {
+                RelayNotification::EnvironmentLog(environment)
+            };
             // A full queue drops the hint; the periodic pass still runs.
-            let _ = sender.try_send(environment);
+            let _ = sender.try_send(event);
         }
     }
 }

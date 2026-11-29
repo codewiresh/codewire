@@ -720,14 +720,12 @@ fn a_runtime_move_names_another_catalog_than_its_bound_one() {
     assert_eq!(Seed::decode(&reserved), Err(SeedError::NonZeroReserved));
 }
 
-fn placeholder(slot: &str, credential: &str) -> codewire_access::CredentialPlaceholder {
+fn placeholder(slot: &str, env_suffix: &str) -> codewire_access::CredentialPlaceholder {
     codewire_access::CredentialPlaceholder::derive(
         &codewire_access::PlaceholderKey::from_slice(&[5; codewire_access::PLACEHOLDER_KEY_BYTES])
             .unwrap(),
-        &codewire_access::EnvironmentId::parse("environment-a").unwrap(),
-        7,
+        &codewire_access::EnvironmentId::parse(format!("environment-{env_suffix}")).unwrap(),
         &codewire_access::CapabilitySlot::parse(slot).unwrap(),
-        &codewire_access::CredentialId::parse(credential).unwrap(),
     )
 }
 

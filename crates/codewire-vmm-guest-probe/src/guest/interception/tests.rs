@@ -1,5 +1,5 @@
 use codewire_access::{
-    CapabilitySlot, CredentialId, CredentialPlaceholder, EnvironmentId, ManagedCredentialClients,
+    CapabilitySlot, CredentialPlaceholder, EnvironmentId, ManagedCredentialClients,
     PLACEHOLDER_KEY_BYTES, PlaceholderKey,
 };
 use uuid::Uuid;
@@ -7,13 +7,11 @@ use uuid::Uuid;
 use super::*;
 use crate::{EgressCaCertificate, SeedPlaceholders};
 
-fn placeholder(credential: &str) -> CredentialPlaceholder {
+fn placeholder(tag: &str) -> CredentialPlaceholder {
     CredentialPlaceholder::derive(
         &PlaceholderKey::from_slice(&[9; PLACEHOLDER_KEY_BYTES]).unwrap(),
-        &EnvironmentId::parse("environment-a").unwrap(),
-        1,
+        &EnvironmentId::parse(format!("environment-{tag}")).unwrap(),
         &CapabilitySlot::parse("anthropic").unwrap(),
-        &CredentialId::parse(credential).unwrap(),
     )
 }
 

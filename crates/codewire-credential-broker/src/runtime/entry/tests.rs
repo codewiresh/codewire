@@ -235,6 +235,15 @@ enum LeasePlan {
     Withheld(codewire_access::WithheldReason),
     /// The anthropic slot holds a Claude sign-in.
     ClaudeSignIn,
+    /// The slot holds a specific credential at `revision`, deriving its
+    /// slot-only placeholder under `known_answer::KEY` (#6736).
+    SwappedApiKey {
+        revision: u64,
+        credential_id: &'static str,
+        material: &'static [u8],
+    },
+    /// No credential is selected in the slot (#6736 unset).
+    NotSelected,
 }
 
 /// Every host a route table may bind, and every name under the routed
@@ -345,6 +354,9 @@ impl BrokerLeaseProvider for Authority {
         if let LeasePlan::Withheld(reason) = planned {
             return Err(BrokerLeaseError::ReconnectRequired(reason));
         }
+        if matches!(planned, LeasePlan::NotSelected) {
+            return Err(BrokerLeaseError::NotSelected);
+        }
         let (provider, kind) = match slot.as_str() {
             "anthropic" if matches!(planned, LeasePlan::ClaudeSignIn) => {
                 ("anthropic", CredentialAuthKind::ClaudeSignIn)
@@ -387,8 +399,31 @@ impl BrokerLeaseProvider for Authority {
             LeasePlan::NewRevocation => lease.metadata.revocation_generation += 1,
             LeasePlan::NewerSignIn => lease.material_generation += 1,
             LeasePlan::RefreshedJustNow => lease.material = codex_sign_in_refreshed_ago(0),
+            LeasePlan::SwappedApiKey {
+                revision,
+                credential_id,
+                material,
+            } => {
+                let credential = codewire_access::CredentialId::parse(credential_id).unwrap();
+                lease.metadata.id = credential.clone();
+                lease.grant.credential_id = credential;
+                if let Some(profile) = lease.grant.profile.as_mut() {
+                    profile.revision = revision;
+                }
+                lease.material = zeroize::Zeroizing::new(material.to_vec());
+                let key = codewire_access::PlaceholderKey::from_slice(
+                    &codewire_access::known_answer::KEY,
+                )
+                .unwrap();
+                lease.placeholder = Some(codewire_access::CredentialPlaceholder::derive(
+                    &key,
+                    &lease.grant.environment_id,
+                    &lease.grant.capability_slot,
+                ));
+            }
             LeasePlan::Ordinary
             | LeasePlan::Denied
+            | LeasePlan::NotSelected
             | LeasePlan::Withheld(_)
             | LeasePlan::ClaudeSignIn => {}
         }
@@ -3222,4 +3257,103 @@ async fn gemini_front_door_swap_loopback_refusal_and_fail_closed_checks() {
     ));
     assert_eq!(recorded.leases(), 1);
     assert_eq!(recorded.outbound().len(), 1);
+}
+
+/// #6736: swapping a slot's credential in place keeps the slot placeholder
+/// unchanged so an already-running process inside the Sandbox keeps sending its
+/// initial `cwp1_` placeholder while the front door swaps in the newly selected
+/// credential outside the box. Unsetting the slot fails closed with
+/// `NotSelected` (`no_credential_selected`).
+#[tokio::test]
+async fn a_live_credential_swap_keeps_the_slot_placeholder_and_serves_the_new_credential() {
+    let key =
+        codewire_access::PlaceholderKey::from_slice(&codewire_access::known_answer::KEY).unwrap();
+    let env_id = codewire_access::EnvironmentId::parse("synthetic-environment").unwrap();
+    let slot_placeholder =
+        codewire_access::CredentialPlaceholder::derive(&key, &env_id, &CapabilitySlot::anthropic());
+
+    let recorded = Recorded::default();
+    recorded.plan.lock().unwrap().extend([
+        LeasePlan::SwappedApiKey {
+            revision: 1,
+            credential_id: "11111111-1111-4111-8111-111111111111",
+            material: b"sk-ant-synthetic-first",
+        },
+        LeasePlan::SwappedApiKey {
+            revision: 2,
+            credential_id: "22222222-2222-4222-8222-222222222222",
+            material: b"sk-ant-synthetic-second",
+        },
+        LeasePlan::NotSelected,
+    ]);
+    let broker = recorded.broker().with_untouched_forwards_refused();
+
+    let make_request = || {
+        let mut request = cases()[2].request("api.anthropic.com");
+        request.headers.push(v1::CredentialHttpHeader {
+            name: "x-api-key".into(),
+            value: slot_placeholder.as_str().as_bytes().to_vec(),
+        });
+        request
+    };
+
+    // Rev 1: initial running process sends `slot_placeholder` -> swapped with cred A.
+    let (status, _, _) = collect(
+        broker
+            .execute_front_door(make_request())
+            .await
+            .expect("rev 1 request succeeds"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Rev 2: credential swapped to cred B; SAME process sends the SAME `slot_placeholder`
+    // without restarting -> front door swaps in cred B outside the box.
+    let (status, _, _) = collect(
+        broker
+            .execute_front_door(make_request())
+            .await
+            .expect("rev 2 request succeeds with existing placeholder"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let outbound = recorded.outbound();
+    assert_eq!(outbound.len(), 2);
+    let api_key_header = |idx: usize| -> Vec<u8> {
+        outbound[idx]
+            .2
+            .iter()
+            .find(|(name, _)| name == "x-api-key")
+            .map(|(_, value)| value.clone())
+            .unwrap()
+    };
+    assert_eq!(api_key_header(0), b"sk-ant-synthetic-first");
+    assert_eq!(api_key_header(1), b"sk-ant-synthetic-second");
+    for (_, _, headers, _) in &outbound {
+        assert!(
+            headers.iter().all(|(_, value)| !value
+                .windows(slot_placeholder.as_str().len())
+                .any(|w| w == slot_placeholder.as_str().as_bytes())),
+            "placeholder never reaches upstream"
+        );
+    }
+
+    // Rev 3: slot unset -> same placeholder fails closed with 403 `no_credential_selected`,
+    // and zero additional upstream calls are sent.
+    let (status, headers, _) = collect(
+        broker
+            .execute_front_door(make_request())
+            .await
+            .expect("unset slot answers with refusal response"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        headers
+            .get(codewire_access::REFUSAL_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("no_credential_selected")
+    );
+    assert_eq!(recorded.outbound().len(), 2);
 }

@@ -586,9 +586,7 @@ fn an_intercepting_writer_writes_only_a_placeholder_access_token() {
         &codewire_access::PlaceholderKey::from_slice(&[9; codewire_access::PLACEHOLDER_KEY_BYTES])
             .unwrap(),
         &codewire_access::EnvironmentId::parse("environment-a").unwrap(),
-        GENERATION,
         &codewire_access::CapabilitySlot::parse("codex").unwrap(),
-        &codewire_access::CredentialId::parse(CREDENTIAL).unwrap(),
     );
     let mut placeholder_login = opened(CREDENTIAL, 2, T0 + 86_400);
     placeholder_login.login = CodexLogin::new(

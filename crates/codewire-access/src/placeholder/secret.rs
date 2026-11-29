@@ -138,8 +138,8 @@ impl fmt::Debug for SecretPlaceholder {
 mod tests {
     use super::*;
     use crate::{
-        CREDENTIAL_PLACEHOLDER_LENGTH, CapabilitySlot, CredentialId, CredentialPlaceholder,
-        SecretKind, known_answer,
+        CREDENTIAL_PLACEHOLDER_LENGTH, CapabilitySlot, CredentialPlaceholder, SecretKind,
+        known_answer,
     };
 
     const PROJECT: &str = "0f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f5a6b";
@@ -206,13 +206,11 @@ mod tests {
         let original = placeholder_key();
         let application = PlaceholderKey(Zeroizing::new(*key().0));
         let environment_id = environment("environment-a");
-        for (slot, credential) in [("codex", "credential-a"), ("anthropic", "fancy_token")] {
+        for slot in ["codex", "anthropic"] {
             let slot = CapabilitySlot::parse(slot).unwrap();
-            let credential = CredentialId::parse(credential).unwrap();
-            let under_original =
-                CredentialPlaceholder::derive(&original, &environment_id, 3, &slot, &credential);
+            let under_original = CredentialPlaceholder::derive(&original, &environment_id, &slot);
             let under_application =
-                CredentialPlaceholder::derive(&application, &environment_id, 3, &slot, &credential);
+                CredentialPlaceholder::derive(&application, &environment_id, &slot);
             assert_ne!(under_original.as_str(), under_application.as_str());
         }
     }

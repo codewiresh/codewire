@@ -226,24 +226,28 @@ impl CredentialBridge {
         };
         let hosted_intercepted = bridge_config.transport == CredentialBridgeTransport::Hosted
             && config.interception.is_some();
+        let hosted_projection = bridge_config.transport == CredentialBridgeTransport::Hosted
+            && config.launch_projection.is_some();
         let projection = if hosted_intercepted {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(codewire_workload_secrets::PROJECTION_REQUEST_LIFETIME_MS);
-            self.shared()
-                .ok()
-                .map(|shared| shared.active_projection(deadline))
-        } else {
-            None
-        };
-        let projection = match projection {
-            Some(future) => future.await.unwrap_or_default(),
-            None => match self.shared() {
-                Ok(shared) => match shared.current_projection().await {
-                    Some(projection) => projection,
-                    None => return std::borrow::Cow::Borrowed(config),
-                },
+            match self.shared() {
+                Ok(shared) => shared.active_projection(deadline).await.unwrap_or_default(),
                 Err(_) => return std::borrow::Cow::Borrowed(config),
-            },
+            }
+        } else {
+            let Ok(shared) = self.shared() else {
+                return std::borrow::Cow::Borrowed(config);
+            };
+            let current = if hosted_projection {
+                shared.current_or_successor_projection().await
+            } else {
+                shared.current_projection().await
+            };
+            match current {
+                Some(projection) => projection,
+                None => return std::borrow::Cow::Borrowed(config),
+            }
         };
         let launch = hotsync::apply_epoch_projection(config, &projection);
         #[cfg(target_os = "linux")]
@@ -289,6 +293,12 @@ impl CredentialBridge {
         context: &codewire_workload_secrets::ProjectionContext,
     ) -> Result<(), Status> {
         self.shared()?.wait_for_initial_host(context).await
+    }
+
+    pub(crate) async fn current_or_successor_projection(
+        &self,
+    ) -> Option<codewire_credential_bridge::EpochProjection> {
+        self.shared().ok()?.current_or_successor_projection().await
     }
 
     pub(crate) async fn connect(

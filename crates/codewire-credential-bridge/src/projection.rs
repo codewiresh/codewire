@@ -130,6 +130,31 @@ impl CredentialBridge {
             .map(|active| active.projection.clone())
     }
 
+    /// The currently active epoch's projection config, or if a previous epoch
+    /// ended and a replacement is in handover, wait up to
+    /// [`SUCCESSOR_EPOCH_WAIT`] for its successor (#6736). Before the first
+    /// epoch connects, returns `None` immediately.
+    pub async fn current_or_successor_projection(&self) -> Option<EpochProjection> {
+        let successor = tokio::time::Instant::now() + SUCCESSOR_EPOCH_WAIT;
+        loop {
+            let admitted = self.host_admitted.notified();
+            tokio::pin!(admitted);
+            admitted.as_mut().enable();
+            {
+                let state = self.inner.lock().await;
+                if let Some(active) = &state.active {
+                    return Some(active.projection.clone());
+                }
+                if state.next_epoch == 0 {
+                    return None;
+                }
+            }
+            if tokio::time::timeout_at(successor, admitted).await.is_err() {
+                return None;
+            }
+        }
+    }
+
     /// Request only this environment's already-selected values at an actual
     /// launcher. The application HTTP ingress does not expose this method.
     /// Callers recheck lifecycle authority after resolution and before exec.

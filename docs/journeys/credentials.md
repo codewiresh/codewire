@@ -1346,10 +1346,13 @@ appears after the page has loaded.
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
 Live hot-sync of personal profile and secret edits shipped in #6736 / #6745
-(`f883f3a943`) with a follow-up trigger migration in #6774 (`5f93780a58`), but
-still fails on Dev `5f93780a58` for post-edit launches (see Observed below);
-slot-only in-place placeholder reuse and edit-impact counts remain tracked in
-#6339.
+(`f883f3a943`) with a follow-up trigger migration in #6774 (`5f93780a58`) and
+this change (#6781: slot-only `cwp1_` placeholders so already-running `claude`
+/ `codex` / `agy` / `gh` processes keep working across in-place credential swaps
+without restarting, plus atomic launch-epoch digest binding and immediate relay
+wakeup; awaiting pod-runtime image pin bump and Dev re-walk, see Observed
+below). Edit-impact counts and direct-delivery confirmation prompts remain
+tracked in #6339.
 
 - **Entry points:** `cw credentials --local --profile NAME set|unset SLOT`
   and `cw credentials --cloud --profile NAME set|unset SLOT`; the

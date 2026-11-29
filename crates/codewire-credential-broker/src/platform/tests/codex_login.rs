@@ -777,9 +777,7 @@ async fn a_delegated_epoch_with_a_front_door_leases_its_environments_placeholder
         let expected = codewire_access::CredentialPlaceholder::derive(
             &key,
             &grant.environment_id,
-            grant.profile.as_ref().map_or(0, |profile| profile.revision),
             &grant.capability_slot,
-            &grant.credential_id,
         );
         ensure!(
             BrokerCredentialLease::placeholder(&lease).is_some_and(|value| value.ct_eq(&expected)),

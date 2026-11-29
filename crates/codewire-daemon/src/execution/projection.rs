@@ -170,7 +170,7 @@ impl Drop for LaunchRendezvous {
 /// authenticates and pins its peer; this operation has no source selector.
 pub(super) async fn relay_accepted_launch(
     mut channel: tokio::net::UnixStream,
-    context: ProjectionContext,
+    mut context: ProjectionContext,
     bridge: &CredentialBridge,
     wait_for_initial_host: bool,
     override_names: &std::collections::BTreeSet<String>,
@@ -182,15 +182,28 @@ pub(super) async fn relay_accepted_launch(
         .checked_sub(now_unix_ms()?)
         .ok_or_else(denied)?;
     tokio::time::timeout(std::time::Duration::from_millis(remaining), async {
+        if wait_for_initial_host
+            && let Some(epoch_projection) = bridge.current_or_successor_projection().await
+            && let Some(selection_sha256) = epoch_projection.projection_selection_sha256
+        {
+            // After a live profile edit rotated the bridge epoch (#6736), bind
+            // the active (or incoming successor) epoch's digest into `context`
+            // before sending it to the launcher so HPKE AAD and the broker
+            // projection request use the exact same digest. Before the first
+            // epoch connects (`next_epoch == 0`, e.g. startup bootstrap), this
+            // returns `None` immediately so the launcher still receives the
+            // boot context before waiting for initial host admission below.
+            context.selection_sha256 = selection_sha256;
+        }
         channel.write_all(&encode_context(&context)?).await?;
         channel.write_all(&overrides).await?;
         let mut recipient = [0; 32];
         channel.read_exact(&mut recipient).await?;
         if wait_for_initial_host {
-            // Startup and Hosted setup may wait for the first authenticated host.
-            // Keep the exact context/deadline and never replay a request; after
-            // an epoch ended, the bridge waits only briefly for its successor
-            // (#6099).
+            // Startup and Hosted setup may wait for the first authenticated
+            // host. Keep the exact context/deadline and never replay a request;
+            // after an epoch ended, the bridge waits only briefly for its
+            // successor (#6099).
             bridge
                 .wait_for_initial_host(&context)
                 .await

@@ -4,10 +4,6 @@ fn slot(value: &str) -> CapabilitySlot {
     CapabilitySlot::parse(value).unwrap()
 }
 
-fn credential(value: &str) -> CredentialId {
-    CredentialId::parse(value).unwrap()
-}
-
 fn environment(value: &str) -> EnvironmentId {
     EnvironmentId::parse(value).unwrap()
 }
@@ -17,24 +13,16 @@ fn key(byte: u8) -> PlaceholderKey {
     PlaceholderKey::from_slice(&[byte; PLACEHOLDER_KEY_BYTES]).unwrap()
 }
 
-fn derived_in(
-    key_byte: u8,
-    environment_id: &str,
-    generation: u64,
-    slot_name: &str,
-    credential_id: &str,
-) -> CredentialPlaceholder {
+fn derived_in(key_byte: u8, environment_id: &str, slot_name: &str) -> CredentialPlaceholder {
     CredentialPlaceholder::derive(
         &key(key_byte),
         &environment(environment_id),
-        generation,
         &slot(slot_name),
-        &credential(credential_id),
     )
 }
 
-fn derived(key_byte: u8, slot_name: &str, credential_id: &str) -> CredentialPlaceholder {
-    derived_in(key_byte, "environment-a", 7, slot_name, credential_id)
+fn derived(key_byte: u8, slot_name: &str) -> CredentialPlaceholder {
+    derived_in(key_byte, "environment-a", slot_name)
 }
 
 /// `value` with its character at `index` replaced by `replacement`.
@@ -44,7 +32,7 @@ fn replaced(value: &str, index: usize, replacement: &str) -> String {
 
 #[test]
 fn the_wire_form_is_the_tag_and_43_base64url_characters() {
-    let placeholder = derived(7, "codex", "credential-a");
+    let placeholder = derived(7, "codex");
     assert_eq!(CREDENTIAL_PLACEHOLDER_LENGTH, 48);
     assert_eq!(placeholder.as_str().len(), CREDENTIAL_PLACEHOLDER_LENGTH);
     assert!(placeholder.as_str().starts_with("cwp1_"));
@@ -61,7 +49,7 @@ fn the_wire_form_is_the_tag_and_43_base64url_characters() {
 
 #[test]
 fn parse_refuses_everything_but_the_exact_form_and_looks_like_agrees() {
-    let valid = derived(7, "codex", "credential-a").as_str().to_owned();
+    let valid = derived(7, "codex").as_str().to_owned();
     let body = &valid[CREDENTIAL_PLACEHOLDER_TAG.len()..];
     let last = valid.len() - 1;
     let refused = [
@@ -126,7 +114,7 @@ fn parse_refuses_everything_but_the_exact_form_and_looks_like_agrees() {
 
 #[test]
 fn debug_never_prints_the_value() {
-    let placeholder = derived(7, "codex", "credential-a");
+    let placeholder = derived(7, "codex");
     let body = &placeholder.as_str()[CREDENTIAL_PLACEHOLDER_TAG.len()..];
     let rendered = format!("{placeholder:?}");
     assert_eq!(rendered, "CredentialPlaceholder(cwp1_[REDACTED])");
@@ -138,7 +126,7 @@ fn debug_never_prints_the_value() {
 
 #[test]
 fn ct_eq_holds_for_equal_values_and_fails_for_any_single_character_difference() {
-    let placeholder = derived(7, "codex", "credential-a");
+    let placeholder = derived(7, "codex");
     let value = placeholder.as_str();
     assert!(placeholder.ct_eq(&CredentialPlaceholder::parse(value).unwrap()));
     assert!(placeholder.ct_eq(&placeholder.clone()));
@@ -159,14 +147,12 @@ fn ct_eq_holds_for_equal_values_and_fails_for_any_single_character_difference() 
 
 #[test]
 fn derivation_is_deterministic_and_separates_every_input() {
-    let base = derived_in(7, "environment-a", 7, "codex", "credential-a");
-    assert!(base.ct_eq(&derived_in(7, "environment-a", 7, "codex", "credential-a")));
+    let base = derived_in(7, "environment-a", "codex");
+    assert!(base.ct_eq(&derived_in(7, "environment-a", "codex")));
     for other in [
-        derived_in(8, "environment-a", 7, "codex", "credential-a"),
-        derived_in(7, "environment-b", 7, "codex", "credential-a"),
-        derived_in(7, "environment-a", 8, "codex", "credential-a"),
-        derived_in(7, "environment-a", 7, "openai", "credential-a"),
-        derived_in(7, "environment-a", 7, "codex", "credential-b"),
+        derived_in(8, "environment-a", "codex"),
+        derived_in(7, "environment-b", "codex"),
+        derived_in(7, "environment-a", "openai"),
     ] {
         assert!(!base.ct_eq(&other));
         assert_ne!(base.as_str(), other.as_str());
@@ -178,119 +164,42 @@ fn derivation_is_deterministic_and_separates_every_input() {
 #[derive(Clone, Copy)]
 struct Inputs {
     environment: &'static str,
-    generation: u64,
     slot: &'static str,
-    credential: &'static str,
-}
-
-/// The boundary between two adjacent inputs and what keeps it: a zero byte
-/// after the environment and after the slot, and the generation's fixed width.
-#[derive(Clone, Copy, Debug)]
-enum Boundary {
-    EnvironmentGeneration,
-    GenerationSlot,
-    SlotCredential,
 }
 
 impl Inputs {
-    /// The documented HMAC input with what keeps `removed` taken away: its
-    /// zero byte dropped, or the generation written without leading zeros.
-    fn input_without(self, removed: Boundary) -> Vec<u8> {
-        let generation = self.generation.to_be_bytes();
-        let generation = match removed {
-            Boundary::GenerationSlot => {
-                let first = generation.iter().position(|&byte| byte != 0);
-                generation[first.unwrap_or(generation.len())..].to_vec()
-            }
-            _ => generation.to_vec(),
-        };
-        let mut input = b"codewire.credential-placeholder/v1\0".to_vec();
+    /// The documented HMAC input without the zero byte separating environment
+    /// and slot.
+    fn input_without_separator(self) -> Vec<u8> {
+        let mut input = b"codewire.credential-placeholder/v2\0".to_vec();
         input.extend_from_slice(self.environment.as_bytes());
-        if !matches!(removed, Boundary::EnvironmentGeneration) {
-            input.push(0);
-        }
-        input.extend_from_slice(&generation);
         input.extend_from_slice(self.slot.as_bytes());
-        if !matches!(removed, Boundary::SlotCredential) {
-            input.push(0);
-        }
-        input.extend_from_slice(self.credential.as_bytes());
         input
     }
 
     fn derived(self) -> CredentialPlaceholder {
-        derived_in(
-            7,
-            self.environment,
-            self.generation,
-            self.slot,
-            self.credential,
-        )
+        derived_in(7, self.environment, self.slot)
     }
 }
 
-/// For each boundary between adjacent inputs, two sets of inputs whose HMAC
-/// input would be identical without what keeps that boundary derive
-/// different values.
+/// Two sets of inputs whose HMAC input would be identical without the zero
+/// byte between environment and slot derive different values.
 #[test]
 fn shifted_boundaries_between_inputs_do_not_collide() {
-    let pairs = [
-        (
-            Boundary::EnvironmentGeneration,
-            // The environment's last character becomes the generation's
-            // first byte, and the generation's last byte the slot's first.
-            Inputs {
-                environment: "environment-ab",
-                generation: 0x63,
-                slot: "odex",
-                credential: "credential-a",
-            },
-            Inputs {
-                environment: "environment-a",
-                generation: 0x6200_0000_0000_0000,
-                slot: "codex",
-                credential: "credential-a",
-            },
-        ),
-        (
-            Boundary::GenerationSlot,
-            Inputs {
-                environment: "environment-a",
-                generation: 0x63,
-                slot: "odex",
-                credential: "credential-a",
-            },
-            Inputs {
-                environment: "environment-a",
-                generation: 0,
-                slot: "codex",
-                credential: "credential-a",
-            },
-        ),
-        (
-            Boundary::SlotCredential,
-            Inputs {
-                environment: "environment-a",
-                generation: 7,
-                slot: "a",
-                credential: "bc",
-            },
-            Inputs {
-                environment: "environment-a",
-                generation: 7,
-                slot: "ab",
-                credential: "c",
-            },
-        ),
-    ];
-    for (boundary, left, right) in pairs {
-        assert_eq!(
-            left.input_without(boundary),
-            right.input_without(boundary),
-            "{boundary:?}: the pair must collide without the boundary"
-        );
-        assert!(!left.derived().ct_eq(&right.derived()), "{boundary:?}");
-    }
+    let left = Inputs {
+        environment: "environment-ac",
+        slot: "odex",
+    };
+    let right = Inputs {
+        environment: "environment-a",
+        slot: "codex",
+    };
+    assert_eq!(
+        left.input_without_separator(),
+        right.input_without_separator(),
+        "the pair must collide without the separator"
+    );
+    assert!(!left.derived().ct_eq(&right.derived()));
 }
 
 #[test]
@@ -316,14 +225,11 @@ fn a_key_is_exactly_32_bytes() {
 fn derivation_matches_the_documented_layout() {
     let key_bytes = [0x2a_u8; PLACEHOLDER_KEY_BYTES];
     let mut input = Vec::new();
-    input.extend_from_slice(b"codewire.credential-placeholder/v1");
+    input.extend_from_slice(b"codewire.credential-placeholder/v2");
     input.push(0);
     input.extend_from_slice(b"environment-a");
     input.push(0);
-    input.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 2]);
     input.extend_from_slice(b"codex");
-    input.push(0);
-    input.extend_from_slice(b"credential-a");
     let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes).unwrap();
     mac.update(&input);
     let expected = format!(
@@ -334,9 +240,7 @@ fn derivation_matches_the_documented_layout() {
     let placeholder = CredentialPlaceholder::derive(
         &PlaceholderKey::from_slice(&key_bytes).unwrap(),
         &environment("environment-a"),
-        0x0102,
         &slot("codex"),
-        &credential("credential-a"),
     );
     assert_eq!(placeholder.as_str(), expected);
 }
@@ -350,13 +254,11 @@ fn derivation_matches_a_known_answer() {
     let placeholder = CredentialPlaceholder::derive(
         &PlaceholderKey::from_slice(&known_answer::KEY).unwrap(),
         &environment(known_answer::ENVIRONMENT),
-        known_answer::BINDING_REVISION,
         &slot(known_answer::SLOT),
-        &credential(known_answer::CREDENTIAL),
     );
     assert_eq!(
         placeholder.as_str(),
-        "cwp1_CrtskkVMKO8hWIv0dqtomFhFamB5zbu6Peo4NJ8QLZc"
+        "cwp1_o5Do_jZm15VkY6B6qqOqtXOKUSYBPN1fAUXgsbXq_eI"
     );
     assert_eq!(placeholder.as_str(), known_answer::PLACEHOLDER);
 }
@@ -395,13 +297,7 @@ fn an_owner_local_key_is_the_roots_hkdf_expand_for_its_environment() {
         0x24, 0x0c,
     ];
     let derived_under = |key: &PlaceholderKey, environment_id: &str| {
-        CredentialPlaceholder::derive(
-            key,
-            &environment(environment_id),
-            7,
-            &slot("anthropic"),
-            &credential("claude-sign-in"),
-        )
+        CredentialPlaceholder::derive(key, &environment(environment_id), &slot("anthropic"))
     };
     let a = PlaceholderKey::owner_local(&key(7), &environment("environment-a"));
     let vector = PlaceholderKey::from_slice(&expected).unwrap();

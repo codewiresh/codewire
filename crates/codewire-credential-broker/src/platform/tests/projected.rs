@@ -25,13 +25,8 @@ async fn an_intercepted_epoch_projects_the_granted_anthropic_placeholder_and_ren
             .store
             .environment_placeholder_key(&grant.environment_id)
             .await?;
-        let expected = CredentialPlaceholder::derive(
-            &key,
-            &grant.environment_id,
-            grant.profile.as_ref().map_or(0, |profile| profile.revision),
-            &grant.capability_slot,
-            &grant.credential_id,
-        );
+        let expected =
+            CredentialPlaceholder::derive(&key, &grant.environment_id, &grant.capability_slot);
         anyhow::ensure!(
             projected
                 .anthropic()

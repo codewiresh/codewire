@@ -1825,19 +1825,38 @@ restart or manual revision re-bind:
   environments with the new `managed_credential_clients` and
   `projection_selection_sha256` (skipping any environment whose declared
   `project_spec.environment` collides with a newly reserved key so its running
-  Pod is not corrupted) and notifies the credential relay. The credential relay
+  Pod is not corrupted) and notifies the credential relay immediately on commit
+  so it reconciles without waiting for the periodic tick. The credential relay
   detects the binding change, rotates the environment's credential bridge epoch,
   and carries the broker-admitted `managed_credential_clients`,
   `projection_selection_sha256`, and `placeholders` on `CredentialBridgeOpen`.
   `cw-egress` observes the updated `managed_credential_clients` on its
   assignment watch and reloads the Pod's front-door interception hosts.
+- **Slot-only `cwp1_` placeholders (in-place swap without restarting running
+  agents).** For every provider capability slot, `CredentialPlaceholder::derive`
+  is an HMAC-SHA256 over the environment ID and the capability slot only
+  (`codewire.credential-placeholder/v2\0 || environment_id || \0 || slot`) under
+  the environment's placeholder key (preserving the `cwp1_` 48-character wire
+  form). Host-bound application secrets keep their own `ApplicationSecretKey`
+  derivation (`binding_id`, `binding_generation`, #4003). Swapping one
+  credential for another in the same slot and form (e.g. one Anthropic API key
+  for another, or swapping a Claude, Codex, Antigravity, or GitHub credential)
+  keeps the exact same `cwp1_` placeholder inside the sandbox while the front
+  door and credential broker swap in the newly selected credential outside the
+  box — an already-running `claude`, `codex`, `agy`, or `gh` process keeps
+  working on its next request without starting a new process or terminal.
+  Unsetting a slot leaves its old `cwp1_` refused with `403
+  no_credential_selected`.
 - **Live projection refresh inside `codewire-daemon`.** When a new epoch
   activates with updated managed clients, placeholders, or selection digest,
   `codewire-daemon` immediately:
-  - applies the active epoch's managed clients, placeholders, and projection
-    selection digest to every subsequent managed launch (new terminal tabs,
-    `cw exec`, and new Agent Chat sessions), converging `gh` configuration and
-    requesting fresh application secret projections;
+  - binds each managed launch's projection request atomically to the active
+    epoch's `projection_selection_sha256` (waiting across an epoch handover for
+    hosted bridges with launch projection) and applies the active epoch's
+    managed clients and placeholders to every subsequent managed launch (new
+    terminal tabs, `cw exec`, `cw run`, and new Agent Chat sessions),
+    converging `gh` configuration and requesting fresh application secret
+    projections;
   - syncs managed home configuration (`~/.codex/config.toml`,
     `~/.claude/settings.json`, SSH `known_hosts`);
   - starts, wakes immediately, or stops and clears the managed login writers
@@ -1847,19 +1866,20 @@ restart or manual revision re-bind:
 - **Local profiles and VMs.** Updating a local profile advances its
   `environment_access_bindings` to the new revision in the same SQLite
   transaction, allows running local brokers to replace onto the advanced
-  revision of the same profile, and lets stopped or restarted local VMs boot
+  revision of the same profile (preserving the slot's `cwp1_` placeholder for
+  already-running processes), and lets stopped or restarted local VMs boot
   directly on the advanced revision.
 - **Plain secret edits.** Adding, updating, renaming, or deleting plain
   organization, project, or user secrets takes effect on the next managed
   launch (new terminal tab or Agent Chat session) without restarting the
   sandbox; host-bound secrets keep their `#4003` first-bind invariant.
 
-### Follow-on: slot-only placeholders and edit UX (#6339, approved, not yet shipped)
+### Follow-on: edit UX, confirmation prompts and impact counts (#6339, approved, not yet shipped)
 
-The remaining parts of #6339 build on #6736: slot-only `cwp1_` placeholder
-derivation so already-running processes keep working across in-place key swaps
-without relaunching, direct-delivery edit confirmation prompts, and "Applied to
-N running…" CLI/dashboard counts. Its design rules remain:
+The remaining parts of #6339 build on #6736 (which already ships live binding
+hot-sync and slot-only `cwp1_` placeholder derivation): direct-delivery edit
+confirmation prompts, audit event detail, and "Applied to N running…"
+CLI/dashboard counts. Its design rules remain:
 
 - **An environment selects a profile, not a revision.** Today a bind records
   the profile revision it was made from, and the environment keeps that
@@ -2599,20 +2619,20 @@ carries none. A boot whose credentials come from the platform gets them from
 the platform, derived under its owner's local root ("Its seed placeholders"
 below).
 
-- **The value.** `cwp1_` and 43 base64url characters, an HMAC over the
-  environment, the selected binding's profile revision, the slot and the
-  credential, under a key the credential authority keeps in its protected
-  store. It is derived and never stored. No environment can read the key, so
-  an environment cannot compute another environment's placeholder. A
-  placeholder grants nothing by itself; it only names, to that environment's
-  own broker, the credential it stands for.
-- **What changes it.** The binding's profile revision, not the VM
-  generation. A VM checkpoint restored in place boots a new generation with
-  the same binding, so its running agents keep their placeholder. A fork is
-  another environment and gets new placeholders. Any rebind to another
-  revision or credential changes them. #6339 drops the revision and
-  credential inputs, so only the environment and the slot change them
-  ([Profile edits reach running environments](#profile-edits-reach-running-environments-approved-not-yet-shipped)).
+- **The value.** `cwp1_` and 43 base64url characters, an HMAC-SHA256 over the
+  environment and the capability slot (`codewire.credential-placeholder/v2\0`),
+  under a key the credential authority keeps in its protected store. It is
+  derived and never stored. No environment can read the key, so an environment
+  cannot compute another environment's placeholder. A placeholder grants
+  nothing by itself; it only names, to that environment's own broker, the
+  capability slot whose currently selected credential it stands for.
+- **What changes it.** Only the environment (and its key) or the capability
+  slot. Neither the VM generation, the binding's profile revision, nor the
+  selected credential ID changes it (#6736). A VM checkpoint restored in place
+  or a live profile edit that swaps one credential for another in the same slot
+  keeps the exact same placeholder inside the environment so already-running
+  agents keep working while the front door swaps in the new credential outside
+  the box. A fork is another environment and gets new placeholders.
 - **Who can ask for one.** The authority's
   `GetEnvironmentCredentialPlaceholders` call returns, for each requested
   slot the environment's selected binding grants, the placeholder that
@@ -2777,8 +2797,8 @@ below).
     3. **What it answers:** for each requested slot the profile grants, the
        placeholder a delegation lease of that boot would carry: derived
        under this owner's local key for the request's environment ID, from
-       the same inputs as the lease (environment, profile revision, slot,
-       credential). The environment ID must be a UUID already in canonical
+       the same inputs as the lease (environment and slot). The environment ID
+       must be a UUID already in canonical
        form (lowercase, hyphenated, not nil), the form a delegation's Ready
        must carry, or the call is refused. The key is derived from the
        parsed UUID's canonical string, never the request's raw bytes, so a

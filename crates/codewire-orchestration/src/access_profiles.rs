@@ -550,7 +550,14 @@ async fn sync_live_workspace_binding(
         }
         LiveBindingSyncPlan::RevertToPreviousRevision => false,
     };
-    if !synced {
+    if synced {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL)
+            .bind(environment_id.as_str())
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    } else {
         let prev = i64::try_from(previous_revision).map_err(|_| invalid_profile())?;
         let next = i64::try_from(new_revision).map_err(|_| invalid_profile())?;
         tracing::warn!(

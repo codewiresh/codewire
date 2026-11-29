@@ -272,16 +272,6 @@ fn request(
 }
 
 impl Fixture {
-    /// The environment's binding revision: the derivation's input, never the
-    /// VM generation a lease names.
-    fn binding_revision(&self) -> u64 {
-        self.authority
-            .get_environment_access_binding(&self.environment)
-            .unwrap()
-            .binding
-            .profile_revision
-    }
-
     fn lease(
         &self,
         environment_id: &EnvironmentId,
@@ -429,12 +419,13 @@ fn loading_the_root_key_gives_every_later_lease_its_placeholder() {
     assert_eq!(fixture.store.key_entry(|key| key.reads), reads);
 }
 
-/// A placeholder follows the environment's binding, not its VM generation
-/// (#3999): a VM checkpoint restored in place boots a new generation with the
-/// same binding and keeps it. Another slot, another environment, a profile
-/// revision bump and another credential each give a different one.
+/// A placeholder depends only on the environment and capability slot (#6736):
+/// a VM checkpoint restored in place, a profile revision bump, or a credential
+/// swap in the same slot all keep the exact same placeholder so already-running
+/// agents keep working without restarting. Another slot or another environment
+/// gives a different one.
 #[test]
-fn a_placeholder_follows_the_binding_not_the_vm_generation() {
+fn a_placeholder_depends_only_on_environment_and_slot() {
     let fixture = fixture();
     let environment = &fixture.environment;
     let base = fixture
@@ -451,7 +442,8 @@ fn a_placeholder_follows_the_binding_not_the_vm_generation() {
     let other_slot = fixture.leased(environment, 7, openai());
     let other_environment = fixture.leased(&fixture.other_environment, 7, codex());
 
-    // The same profile at its next revision, selecting the same credential.
+    // The same profile at its next revision, selecting the same credential:
+    // the placeholder stays unchanged.
     let binding = fixture
         .authority
         .get_environment_access_binding(environment)
@@ -480,8 +472,10 @@ fn a_placeholder_follows_the_binding_not_the_vm_generation() {
         bumped.revision
     );
     let next_revision = fixture.leased(environment, 8, codex());
+    assert!(next_revision.ct_eq(&base));
 
-    // Another credential: the profile that selects `second`.
+    // Another credential in the same slot: the profile that selects `second`
+    // keeps the exact same slot placeholder so running processes keep working.
     let (profile_id, revision) = &fixture.second_profile;
     fixture
         .authority
@@ -494,22 +488,17 @@ fn a_placeholder_follows_the_binding_not_the_vm_generation() {
         )
         .unwrap();
     let other_credential = fixture.leased(environment, 8, codex());
+    assert!(other_credential.ct_eq(&base));
     assert!(
         fixture
             .unleased(environment, 8, &codex(), &fixture.second)
             .unwrap()
-            .ct_eq(&other_credential)
+            .ct_eq(&base)
     );
 
-    let all = [
-        &base,
-        &other_slot,
-        &other_environment,
-        &next_revision,
-        &other_credential,
-    ];
-    for (index, left) in all.iter().enumerate() {
-        for right in &all[index + 1..] {
+    let distinct = [&base, &other_slot, &other_environment];
+    for (index, left) in distinct.iter().enumerate() {
+        for right in &distinct[index + 1..] {
             assert!(!left.ct_eq(right));
         }
     }
@@ -567,9 +556,7 @@ fn a_stored_key_is_used_as_it_is() {
     let expected = CredentialPlaceholder::derive(
         &PlaceholderKey::from_slice(&key_bytes).unwrap(),
         &fixture.environment,
-        fixture.binding_revision(),
         &codex(),
-        &fixture.first,
     );
     assert!(
         fixture
@@ -606,9 +593,7 @@ fn a_corrupt_key_is_replaced_like_an_absent_one() {
         let expected = CredentialPlaceholder::derive(
             &PlaceholderKey::from_slice(&replaced).unwrap(),
             &fixture.environment,
-            fixture.binding_revision(),
             &codex(),
-            &fixture.first,
         );
         assert!(placeholder.ct_eq(&expected));
         assert!(
