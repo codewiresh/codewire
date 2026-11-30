@@ -155,10 +155,10 @@
 /* The Sandbox detail page's preview ports. */
 .cw-port-panel { scroll-margin-top: var(--space-4); }
 .cw-port-panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
-.cw-port-list { display: grid; margin: 0 0 var(--space-4); padding: 0; list-style: none; }
-.cw-port-row { display: grid; grid-template-columns: minmax(8rem, 1fr) auto auto; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-bottom: var(--border-width) solid var(--border-subtle); }
-.cw-port-row strong, .cw-port-row small { display: block; }
-.cw-port-row small { margin-top: var(--space-0-5); color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-port-list, .cw-snapshot-list { display: grid; margin: 0 0 var(--space-4); padding: 0; list-style: none; }
+.cw-port-row, .cw-snapshot-row { display: grid; grid-template-columns: minmax(8rem, 1fr) auto auto; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-bottom: var(--border-width) solid var(--border-subtle); }
+.cw-port-row strong, .cw-port-row small, .cw-snapshot-row strong, .cw-snapshot-row small { display: block; }
+.cw-port-row small, .cw-snapshot-row small { margin-top: var(--space-0-5); color: var(--fg-tertiary); font-size: var(--text-small); }
 /* The add-port form is a .cw-field-row: Add port sits on the input line. */
 .cw-port-form { grid-template-columns: 7rem minmax(8rem, 1fr) minmax(15rem, 1fr) auto; column-gap: var(--space-3); }
 .cw-port-preview-url { display: block; overflow-wrap: anywhere; font-size: var(--text-small); }
@@ -181,7 +181,7 @@
   .cw-filter-menu-panel { right: 0; left: auto; }
   .cw-sandbox-table th:last-child { width: var(--space-10); }
   .cw-create-resources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .cw-port-form, .cw-port-row { grid-template-columns: minmax(0, 1fr); }
+  .cw-port-form, .cw-port-row, .cw-snapshot-row { grid-template-columns: minmax(0, 1fr); }
   .cw-port-form > .cw-button { grid-row: auto; }
   /* The first field keeps the remove button on its input line; the other
      fields take the full width below. */

@@ -19,14 +19,24 @@ async function transport(page: Page) {
   const state = { accountId: "account-a", sessions: [] as Session[], connections: [] as Connection[],
     launches: 0, stops: 0, lists: 0, launchFailure: "", stopFailure: "", listStatus: 200, listError: "sign-in-required", listGate: Promise.resolve(), launchGate: Promise.resolve(),
     statusGate: Promise.resolve(), statusAvailable: true, running: true, setupComplete: true, detail: null as Detail | null,
-    setupFailed: false, notice: null as Record<string, unknown> | null };
-  // Only the opted-in readiness request is answered with setupRunning.
-  await page.route("**/_fragments/terminal-readiness?fields=terminals", async (route) => {
+    setupFailed: false, notice: null as Record<string, unknown> | null,
+    lifecycle: null as Record<string, unknown> | null };
+  // Only the opted-in readiness request is answered with setupRunning and lifecycle.
+  await page.route("**/_fragments/terminal-readiness?fields=lifecycle", async (route) => {
     await state.statusGate;
     await route.fulfill({ status: state.statusAvailable ? 200 : 503, json: {
       environmentId: environment, running: state.running, setupComplete: state.setupComplete,
       setupRunning: state.running && !state.setupComplete && !state.setupFailed, setupFailed: state.setupFailed,
       ...(state.notice ? { notice: state.notice } : {}),
+      lifecycle: state.lifecycle ?? {
+        stateLabel: state.detail?.state === "destroying" ? "deleting…" : state.detail?.state === "destroyed" ? "deleted" : (state.detail?.state ?? (state.running ? "running" : "stopped")),
+        suspended: false, hibernated: false,
+        suspendEligible: state.running && state.detail?.pending !== true,
+        resumeEligible: false,
+        hibernateEligible: state.running && state.detail?.pending !== true,
+        snapshotEligible: !state.running && state.detail?.state === "stopped" && state.detail?.pending !== true,
+        forkEligible: !["destroying", "destroyed"].includes(state.detail?.state ?? ""),
+      },
       detail: state.detail ?? { state: state.running ? "running" : "stopped", desiredState: state.running ? "started" : "stopped",
         tone: state.running ? "success" : "neutral", lastEvent: "just now", resources: "1 vCPU · 2 GiB · 10 GiB",
         cpuMillicores: 1000, memoryMib: 2048, diskGib: 10, startEligible: !state.running, stopEligible: state.running,
@@ -425,7 +435,96 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   // The Sandbox's Audit log is a page of its own (#6189).
   await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
-  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Resize", "Delete"]);
+  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Suspend", "Hibernate", "Fork", "Resize", "Delete"]);
+});
+
+test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork according to Sandbox state", { tag: "@mobile" }, async ({ page }) => {
+  const state = await transport(page);
+  await openFixture(page);
+  const viewportWidth = page.viewportSize()!.width;
+  const assertFitsViewport = async (locator: import("@playwright/test").Locator) => {
+    const box = await locator.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(-1);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(viewportWidth + 1);
+  };
+  // Running standard Sandbox: Suspend, Hibernate dialog, and Fork dialog.
+  let menu = await openMenu(page, "More actions");
+  await assertFitsViewport(menu.locator(":scope > .cw-menu-panel"));
+  await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Resume", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Snapshot", exact: true })).toBeHidden();
+  await menu.getByRole("button", { name: "Hibernate", exact: true }).click();
+  const hibernateDialog = page.getByRole("dialog", { name: "Hibernate Fixture Sandbox?", exact: true });
+  await expect(hibernateDialog).toBeVisible();
+  await assertFitsViewport(hibernateDialog);
+  await expect(hibernateDialog).toContainText("starting the Sandbox again restores your processes and files");
+  await hibernateDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(hibernateDialog).toBeHidden();
+
+  // Fork dialog loads snapshots via HTMX and displays ready snapshot + fork form.
+  menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Fork", exact: true }).click();
+  const forkDialog = page.getByRole("dialog", { name: "Fork Fixture Sandbox", exact: true });
+  await expect(forkDialog).toBeVisible();
+  await assertFitsViewport(forkDialog);
+  await expect(forkDialog.getByLabel("Snapshot to fork from", { exact: true })).toContainText("before-upgrade");
+  await expect(forkDialog.getByRole("button", { name: "Create fork", exact: true })).toBeVisible();
+  await forkDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(forkDialog).toBeHidden();
+
+  // Suspended Sandbox: pill reads suspended, banner + header + menu offer Resume, Suspend hides.
+  state.lifecycle = {
+    stateLabel: "suspended", suspended: true, hibernated: false,
+    suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+    snapshotEligible: false, forkEligible: true,
+  };
+  state.notice = {
+    kind: "banner", tone: "info", action: "resume", label: "Resume", dismissible: false, graphic: "",
+    text: "Suspended (2 min ago). Processes and open files are paused in memory. Resume or open a terminal to wake it.",
+  };
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+  await expect(page.locator('[data-sandbox-actions] > button[data-sandbox-action="resume"]')).toBeVisible();
+  await expect(page.locator('[data-sandbox-notice-action="resume"]')).toBeVisible();
+  menu = await openMenu(page, "More actions");
+  await expect(menu.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Hibernate", exact: true })).toBeVisible();
+  await menu.locator(":scope > summary").click();
+
+  // Hibernated (stopped) Sandbox: pill reads hibernated, notice says Start restores, Snapshot dialog opens.
+  state.running = false;
+  state.detail = {
+    state: "stopped", desiredState: "stopped", tone: "neutral", lastEvent: "5 min ago",
+    resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+    startEligible: true, stopEligible: false, deleteEligible: true, deletionState: "unscheduled",
+    shutdownAt: null, actionsAllowed: true, pending: false,
+  };
+  state.lifecycle = {
+    stateLabel: "hibernated", suspended: false, hibernated: true,
+    suspendEligible: false, resumeEligible: false, hibernateEligible: false,
+    snapshotEligible: true, forkEligible: true,
+  };
+  state.notice = {
+    kind: "message", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped",
+    text: "Hibernated (5 min ago). Processes and files are saved and will restore on Start.",
+  };
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
+  await expect(page.locator("[data-sandbox-notice-text]")).toContainText("will restore on Start");
+  menu = await openMenu(page, "More actions");
+  await expect(menu.getByRole("button", { name: "Snapshot", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Hibernate", exact: true })).toBeHidden();
+  await menu.getByRole("button", { name: "Snapshot", exact: true }).click();
+  const snapshotDialog = page.getByRole("dialog", { name: "Snapshot Fixture Sandbox", exact: true });
+  await expect(snapshotDialog).toBeVisible();
+  await expect(snapshotDialog.getByLabel("Snapshot name", { exact: true })).toHaveValue("fixture-sandbox-snapshot");
+  await expect(snapshotDialog.getByRole("button", { name: "Create snapshot", exact: true })).toBeEnabled();
+  await snapshotDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(snapshotDialog).toBeHidden();
 });
 
 test("the status bar follows the selected terminal's connection", async ({ page }) => {
@@ -2634,8 +2733,8 @@ test("inventory retains usable Actions at each responsive breakpoint and quick s
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
   const table = page.getByRole("table");
   await expect(table.locator('thead th:not([scope="col"])')).toHaveCount(0);
-  await expect(table.getByText("Snapshot", { exact: true })).toHaveCount(0);
-  await expect(table.getByText("Region", { exact: true })).toHaveCount(0);
+  await expect(table.locator("thead").getByText("Snapshot", { exact: true })).toHaveCount(0);
+  await expect(table.locator("thead").getByText("Region", { exact: true })).toHaveCount(0);
   await expect(page.locator(".cw-quota-stub")).toHaveCount(0);
   for (const width of [1280, 900, 390]) {
     await page.setViewportSize({ width, height: 800 });

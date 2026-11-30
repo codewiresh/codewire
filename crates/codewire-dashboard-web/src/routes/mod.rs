@@ -34,6 +34,7 @@ mod personal_api_keys;
 mod personal_secrets;
 mod public;
 pub(crate) mod sandbox_audit;
+mod sandbox_lifecycle;
 mod sandbox_resize;
 mod sandbox_rows;
 mod sandbox_settings;
@@ -793,6 +794,30 @@ fn sandbox_list_routes() -> Router<AppState> {
         )
         .route("/{slug}/_actions/sandboxes/stop", post(environments::stop))
         .route(
+            "/{slug}/_actions/sandboxes/suspend",
+            post(sandbox_lifecycle::suspend),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/resume",
+            post(sandbox_lifecycle::resume),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/hibernate",
+            post(sandbox_lifecycle::hibernate),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/snapshot",
+            post(sandbox_lifecycle::create_snapshot),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/snapshot/delete",
+            post(sandbox_lifecycle::delete_snapshot),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/fork",
+            post(sandbox_lifecycle::fork),
+        )
+        .route(
             "/{slug}/_actions/sandboxes/retry-setup",
             post(setup_retry::retry_setup),
         )
@@ -852,6 +877,10 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_fragments/resize-operation",
             get(sandbox_resize::operation),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/sandbox-snapshots",
+            get(sandbox_lifecycle::snapshots_fragment),
         )
         .route(
             "/{slug}/{environment_id}/_fragments/terminal-readiness",

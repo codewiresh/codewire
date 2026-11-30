@@ -66,11 +66,20 @@
       && ["startEligible", "stopEligible", "deleteEligible", "actionsAllowed", "pending"].every((key) => typeof value[key] === "boolean");
   }
 
+  const lifecycleFields = ["stateLabel", "suspended", "hibernated", "suspendEligible", "resumeEligible", "hibernateEligible", "snapshotEligible", "forkEligible"];
+  const validStateLabels = [...states, "deleting…", "deleted", "suspended", "hibernated"];
+  function validLifecycle(value) {
+    return P.closed(value, lifecycleFields)
+      && validStateLabels.includes(value.stateLabel)
+      && ["suspended", "hibernated", "suspendEligible", "resumeEligible", "hibernateEligible", "snapshotEligible", "forkEligible"]
+        .every((key) => typeof value[key] === "boolean");
+  }
+
   // The one thing the page says about the Sandbox's state, and its action (#3772).
   // A banner sits above whatever still shows below it; a message is centred
   // where nothing runs; setup lists its steps there.
   const noticeActions = { "": [""], start: ["Start", "Start again"], retry: ["Try again"], delete: ["Delete"],
-    refresh: ["Refresh status"], "retry-setup": ["Retry setup"] };
+    refresh: ["Refresh status"], "retry-setup": ["Retry setup"], resume: ["Resume"] };
   function validNotice(value) {
     return P.closed(value, ["kind", "text", "tone", "action", "label", "dismissible", "graphic"])
       && ["none", "banner", "message", "setup"].includes(value.kind)
@@ -86,10 +95,10 @@
     const environmentId = root.dataset.terminalEnvironmentId;
     const slug = root.dataset.terminalOrgSlug;
     if (!P.uuid.test(environmentId || "") || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug || "") || slug.length < 3 || slug.length > 48) return;
-    // Ask for setupRunning and the status message explicitly: the server omits
-    // them for pages that predate them, whose closed-shape check would
-    // otherwise reject the response.
-    const url = `/${encodeURIComponent(slug)}/${environmentId}/_fragments/terminal-readiness?fields=terminals`;
+    // Ask for setupRunning, status, terminals and lifecycle explicitly: the
+    // server omits them for pages that predate them, whose closed-shape check
+    // would otherwise reject the response.
+    const url = `/${encodeURIComponent(slug)}/${environmentId}/_fragments/terminal-readiness?fields=lifecycle`;
     const heading = document.querySelector("[data-sandbox-observation]");
     const observesDetail = heading?.dataset.sandboxEnvironmentId === environmentId;
     let submissionPending = false;
@@ -149,7 +158,7 @@
       heading.dataset.observationAvailable = String(available);
       if (available) {
         const state = heading.querySelector("[data-sandbox-state]");
-        state.textContent = stateLabels[detail.state] || detail.state;
+        state.textContent = value.lifecycle?.stateLabel || stateLabels[detail.state] || detail.state;
         state.dataset.tone = detail.tone;
         // A Sandbox being deleted has no actions and no terminal; a deleted
         // one says so and links back. A failed deletion (error) restores
@@ -201,10 +210,14 @@
       if (reload) reload.hidden = !returnedAfterSubmission;
       for (const control of document.querySelectorAll("[data-sandbox-action]")) {
         const action = control.dataset.sandboxAction;
-        const eligible = available && !submissionPending && !(resizeLocked && ["start", "stop", "delete", "resize"].includes(action))
+        const life = value?.lifecycle;
+        const eligible = available && !submissionPending && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate"].includes(action))
           && ({ start: detail.startEligible, stop: detail.stopEligible,
           delete: detail.deleteEligible, resize: detail.actionsAllowed && !detail.pending && value.setupRunning !== true,
-          ports: detail.actionsAllowed, connect: value.running && (value.setupComplete || value.setupFailed === true) })[action] === true;
+          ports: detail.actionsAllowed, connect: value.running && (value.setupComplete || value.setupFailed === true),
+          suspend: life?.suspendEligible === true, resume: life?.resumeEligible === true,
+          hibernate: life?.hibernateEligible === true, snapshot: life?.snapshotEligible === true,
+          fork: life?.forkEligible === true })[action] === true;
         if (control instanceof HTMLButtonElement) control.disabled = !eligible;
         if (control instanceof HTMLAnchorElement) {
           control.hidden = !eligible;
@@ -330,11 +343,12 @@
         const value = JSON.parse(text);
         // A server from before setupRunning omits it; that reads as false, so
         // Resize behaves as before and the server's refusal covers setup.
-        if (!P.closed(value, ["environmentId", "running", "setupComplete", "detail"], ["setupRunning", "notice", "setupFailed"])
+        if (!P.closed(value, ["environmentId", "running", "setupComplete", "detail"], ["setupRunning", "notice", "setupFailed", "lifecycle"])
           || value.environmentId !== environmentId || typeof value.running !== "boolean"
           || typeof value.setupComplete !== "boolean"
           || ["setupRunning", "setupFailed"].some((key) => Object.hasOwn(value, key) && typeof value[key] !== "boolean")
           || (Object.hasOwn(value, "notice") && !validNotice(value.notice))
+          || (Object.hasOwn(value, "lifecycle") && !validLifecycle(value.lifecycle))
           || !validDetail(value.detail)) throw new Error("Invalid readiness");
         if (version === epoch && !paused && !document.hidden && root.isConnected) { settled = everSettled = true; report(true, value); }
       } catch {
@@ -395,7 +409,7 @@
         return;
       }
       // Review resize only prepares a plan; it is not a lifecycle mutation.
-      if (!["start", "stop", "delete"].includes(submit.dataset.sandboxAction)) return;
+      if (!["start", "stop", "delete", "suspend", "resume", "hibernate"].includes(submit.dataset.sandboxAction)) return;
       submissionPending = true;
       // Disable on the next task, after the native form captures its successful
       // controls. A subsequent poll cannot clear a still-unacknowledged submit.

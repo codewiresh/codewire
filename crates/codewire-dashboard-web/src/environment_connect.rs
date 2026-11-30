@@ -906,6 +906,11 @@ pub(crate) struct LifecycleActions {
     pub(crate) start: bool,
     pub(crate) stop: bool,
     pub(crate) delete: bool,
+    pub(crate) suspend: bool,
+    pub(crate) resume: bool,
+    pub(crate) hibernate: bool,
+    pub(crate) snapshot: bool,
+    pub(crate) fork: bool,
 }
 
 pub(crate) fn lifecycle_actions(row: &EnvironmentRow) -> LifecycleActions {
@@ -917,6 +922,11 @@ pub(crate) fn lifecycle_actions(row: &EnvironmentRow) -> LifecycleActions {
         stop: allowed && !pending && row.can_stop,
         delete: row.can_destroy
             && (!pending || start_intent_unconverged(row.state, row.desired_state)),
+        suspend: allowed && !pending && row.can_suspend(),
+        resume: allowed && !pending && row.can_resume(),
+        hibernate: allowed && !pending && row.can_hibernate(),
+        snapshot: allowed && !pending && row.can_snapshot(),
+        fork: allowed && row.can_fork(),
     }
 }
 
@@ -940,18 +950,34 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
     } else {
         environment.name.clone()
     };
+    let suspended = state == "running" && environment.suspended_at.as_option().is_some();
+    let suspended_at = environment
+        .suspended_at
+        .into_option()
+        .map(|timestamp| past_time(timestamp.seconds))
+        .unwrap_or_default();
     EnvironmentRow {
         id: environment.id.clone(),
         name: display_name,
         state,
-        state_tone: state_tone(state),
-        state_symbol: state_symbol(state),
+        state_tone: if suspended {
+            "neutral"
+        } else {
+            state_tone(state)
+        },
+        state_symbol: if suspended {
+            "○"
+        } else {
+            state_symbol(state)
+        },
         stop_reason: if environment.stop_reason == "idle" {
             "idle"
         } else {
             ""
         },
         idle_stop_seconds: environment.idle_stop_seconds,
+        suspended,
+        suspended_at,
         hibernated: state == "stopped" && environment.hibernated_at.as_option().is_some(),
         hibernate_reason: match environment.hibernate_reason.as_str() {
             "idle" => "idle",
@@ -1329,7 +1355,9 @@ fn past_time(seconds: i64) -> String {
     }
 }
 
+mod lifecycle;
 mod notice;
+pub(crate) use lifecycle::{hibernate_environment, resume_environment, suspend_environment};
 
 #[cfg(test)]
 use notice::{NO_ROOM, PENDING, STARTING};

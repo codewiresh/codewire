@@ -142,6 +142,20 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
         ("running", _) if row.setup_running => {
             SandboxNotice::banner(SETTING_UP.to_owned(), "neutral").kind("setup")
         }
+        ("running", _) if row.suspended => {
+            let when = if row.suspended_at.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", row.suspended_at)
+            };
+            SandboxNotice::banner(
+                format!(
+                    "Suspended{when}. Processes and open files are paused in memory. Resume or open a terminal to wake it."
+                ),
+                "info",
+            )
+            .offering(actions.resume, "resume", "Resume")
+        }
         ("running", _) if !row.hibernate_fallback_reason.is_empty() => SandboxNotice {
             dismissible: true,
             ..SandboxNotice::banner(
@@ -199,13 +213,17 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
             };
             let text = if row.hibernate_reason == "idle" && row.idle_hibernate_seconds > 0 {
                 format!(
-                    "Hibernated after {} idle{when}. Processes and files are saved.",
+                    "Hibernated after {} idle{when}. Processes and files are saved and will restore on Start.",
                     codewire_project::idle_stop_words(row.idle_hibernate_seconds)
                 )
             } else if row.hibernate_reason == "idle" {
-                format!("Hibernated after being idle{when}. Processes and files are saved.")
+                format!(
+                    "Hibernated after being idle{when}. Processes and files are saved and will restore on Start."
+                )
             } else {
-                format!("Hibernated{when}. Processes and files are saved.")
+                format!(
+                    "Hibernated{when}. Processes and files are saved and will restore on Start."
+                )
             };
             SandboxNotice::message("stopped", text, "neutral").offering(
                 actions.start,
@@ -399,5 +417,51 @@ mod tests {
             "{}",
             banner.text
         );
+    }
+
+    #[test]
+    fn a_suspended_sandbox_pill_reads_suspended_and_banner_offers_resume() {
+        let mut suspended_env = Environment {
+            id: "00000000-0000-4000-8000-000000000004".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            ..Default::default()
+        };
+        let mut ts = suspended_env.suspended_at.into_option().unwrap_or_default();
+        ts.seconds = chrono::Utc::now().timestamp() - 120;
+        suspended_env.suspended_at = Some(ts).into();
+
+        let suspended = environment_row(suspended_env);
+        assert!(suspended.suspended);
+        assert_eq!(suspended.state_label(), "suspended");
+        assert_eq!(suspended.state_tone, "neutral");
+        assert!(!suspended.can_suspend());
+        assert!(suspended.can_resume());
+        assert!(suspended.can_hibernate());
+        assert!(!suspended.can_snapshot());
+        assert!(suspended.can_fork());
+
+        let notice = sandbox_notice(&suspended);
+        assert_eq!(notice.kind, "banner");
+        assert_eq!(notice.tone, "info");
+        assert_eq!(notice.action, "resume");
+        assert_eq!(notice.label, "Resume");
+        assert!(notice.text.contains("paused in memory"), "{}", notice.text);
+
+        // Confidential Sandboxes never expose sleep, snapshot, or fork actions.
+        let confidential = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000005".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            isolation_tier: codewire_proto::codewire::v1::IsolationTier::Confidential.into(),
+            setup_complete: true,
+            ..Default::default()
+        });
+        assert!(!confidential.can_suspend());
+        assert!(!confidential.can_resume());
+        assert!(!confidential.can_hibernate());
+        assert!(!confidential.can_snapshot());
+        assert!(!confidential.can_fork());
     }
 }

@@ -1127,6 +1127,11 @@ pub(crate) struct EnvironmentRow {
     pub(crate) stop_reason: &'static str,
     /// Its idle timeout in seconds, 0 for off (#3384).
     pub(crate) idle_stop_seconds: i32,
+    /// Whether this running `standard` Sandbox's VM is paused in memory (#5529).
+    /// Its stored state stays "running"; the state pill reads "suspended".
+    pub(crate) suspended: bool,
+    /// Relative time it suspended, or "" (#5529).
+    pub(crate) suspended_at: String,
     /// Whether this stopped `standard` Sandbox holds a restorable hibernate
     /// memory image (#6647). The state pill reads "hibernated".
     pub(crate) hibernated: bool,
@@ -1273,16 +1278,63 @@ impl EnvironmentRow {
     }
 
     /// The lifecycle state as people read it. Deletion uses the product's
-    /// Delete language, and a hibernated Sandbox reads "hibernated"; every
-    /// other state reads as its name.
+    /// Delete language, a hibernated Sandbox reads "hibernated", and a
+    /// suspended Sandbox reads "suspended"; every other state reads as its name.
     pub(crate) fn state_label(&self) -> &'static str {
         if self.hibernated {
             return "hibernated";
+        }
+        if self.suspended {
+            return "suspended";
         }
         match self.state {
             "destroying" => "deleting…",
             "destroyed" => "deleted",
             state => state,
+        }
+    }
+
+    pub(crate) fn can_suspend(&self) -> bool {
+        self.state == "running" && !self.suspended && self.isolation_tier == "standard"
+    }
+
+    pub(crate) fn can_resume(&self) -> bool {
+        self.state == "running" && self.suspended && self.isolation_tier == "standard"
+    }
+
+    pub(crate) fn can_hibernate(&self) -> bool {
+        self.state == "running" && self.isolation_tier == "standard"
+    }
+
+    pub(crate) fn can_snapshot(&self) -> bool {
+        self.state == "stopped" && self.isolation_tier != "confidential"
+    }
+
+    pub(crate) fn can_fork(&self) -> bool {
+        !self.deletion_started() && self.isolation_tier != "confidential"
+    }
+
+    /// Suggests a valid default snapshot name derived from this Sandbox's name.
+    pub(crate) fn suggested_snapshot_name(&self) -> String {
+        let mut slug = String::new();
+        for ch in self.name.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                if slug.is_empty() && !ch.is_ascii_alphanumeric() {
+                    continue;
+                }
+                slug.push(ch.to_ascii_lowercase());
+            } else if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
+            if slug.len() >= 100 {
+                break;
+            }
+        }
+        let base = slug.trim_end_matches('-');
+        if base.is_empty() {
+            "sandbox-snapshot".to_owned()
+        } else {
+            format!("{base}-snapshot")
         }
     }
 
@@ -1506,6 +1558,40 @@ impl SandboxListContext {
 
     pub(crate) fn detail_url(&self, slug: &str, environment_id: &str) -> String {
         self.path(slug, Some(environment_id))
+    }
+
+    pub(crate) fn snapshots_fragment_url(
+        &self,
+        slug: &str,
+        environment_id: &str,
+        return_to: &str,
+    ) -> String {
+        if !codewire_server_core::organization_slug::valid_organization_slug(slug)
+            || !uuid::Uuid::parse_str(environment_id)
+                .is_ok_and(|id| id.to_string() == environment_id)
+        {
+            return String::new();
+        }
+        let context = self.normalized();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair(
+            "return_to",
+            if return_to == "detail" {
+                "detail"
+            } else {
+                "list"
+            },
+        );
+        if !context.list_search.is_empty() {
+            query.append_pair("list_search", &context.list_search);
+        }
+        if context.list_state != "all" {
+            query.append_pair("list_state", &context.list_state);
+        }
+        format!(
+            "/{slug}/{environment_id}/_fragments/sandbox-snapshots?{}",
+            query.finish()
+        )
     }
 
     fn path(&self, slug: &str, environment_id: Option<&str>) -> String {
@@ -2110,6 +2196,14 @@ pub(crate) struct SandboxStartView {
 impl EnvironmentsPageView {
     pub(crate) fn detail_url(&self, slug: &str, environment_id: &str) -> String {
         SandboxListContext::new(&self.search, &self.state).detail_url(slug, environment_id)
+    }
+
+    pub(crate) fn snapshots_fragment_url(&self, slug: &str, environment_id: &str) -> String {
+        SandboxListContext::new(&self.search, &self.state).snapshots_fragment_url(
+            slug,
+            environment_id,
+            "list",
+        )
     }
 
     pub(crate) fn state_selected(&self, value: &str) -> bool {

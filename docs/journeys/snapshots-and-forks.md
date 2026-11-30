@@ -39,6 +39,7 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | `ckpt-restore` | `cw checkpoint restore`: a local VM back at a checkpoint's instant, in place | does not apply; a running source observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
 | `ckpt-fork` | `cw create --local --checkpoint`: a running copy beside the source | does not apply; observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
 | `snap-dashboard` | the organization's Snapshots page | hidden for launch (#4582) | hidden for launch (#4582) |
+| `sandbox-menu-sleep-and-fork` | Sandbox `...` overflow menu: Suspend, Resume, Hibernate, Snapshot and Fork (#6818) | not yet observed | not yet observed |
 
 ## Before any of these
 
@@ -692,3 +693,47 @@ Issues: #4370 (hosted snapshots on Production; forks landed in #3754), #4379
 - **Observed:** not yet observed. `apps/dashboard/e2e/ssr-dashboard.routes.ssr.ts`
   covers the page on Kind today; the hide changes that spec to expect the
   404.
+
+## `sandbox-menu-sleep-and-fork`: Sandbox `...` menu Suspend, Resume, Hibernate, Snapshot and Fork
+
+Issue: #6818 (Slice 1, wired to existing hosted RPCs).
+
+- **Entry points:** the Sandbox `...` overflow menu on each Sandboxes inventory
+  list row (`/{slug}/`) and in the Sandbox workspace toolbar (`/{slug}/{id}/`).
+- **States to exercise:**
+  - running `standard` Sandbox: `...` menu offers **Suspend**, **Hibernate**
+    (confirmation dialog), and **Fork** (dialog); **Resume** and **Snapshot**
+    are hidden;
+  - suspended `standard` Sandbox: pill reads `suspended`, workspace banner and
+    header offer **Resume**, `...` menu offers **Resume**, **Hibernate**, and
+    **Fork**; **Suspend** is hidden;
+  - hibernated `standard` Sandbox (`state = stopped`, `hibernated_at` set):
+    pill reads `hibernated`, inventory row and workspace notice state that
+    saved processes and files restore on Start, and `...` menu offers
+    **Start**, **Snapshot**, and **Fork**;
+  - stopped non-confidential Sandbox: `...` menu offers **Snapshot** (dialog
+    with name input calling `CreateSnapshot`) and **Fork** (dialog listing
+    existing snapshots via `ListSnapshots`, offering `Create fork` from a ready
+    snapshot via `CreateEnvironment` with `source_snapshot_id` and `Delete` via
+    `DeleteSnapshot`);
+  - confidential or deleting Sandbox: Suspend, Resume, Hibernate, Snapshot and
+    Fork are hidden;
+  - refusal states (non-owner, non-standard runtime, name conflict, snapshot
+    not ready, zero credit, rate limit): mapped to clear inline/banner error
+    feedback without losing page context.
+- **Driving it:**
+  1. Open a running `standard` Sandbox on Dev; click `...` -> **Suspend**.
+     Verify pill switches to `suspended` and **Resume** appears in the header,
+     banner, and `...` menu.
+  2. Click **Resume**; verify the Sandbox wakes and returns to `running`.
+  3. Click `...` -> **Hibernate** -> **Hibernate Sandbox**; verify the Sandbox
+     hibernates, pill reads `hibernated`, and feedback says processes and files
+     will restore on Start.
+  4. On a stopped Sandbox, click `...` -> **Snapshot**, enter a name, and
+     submit; once the snapshot is `ready`, open `...` -> **Fork**, select the
+     ready snapshot, enter an optional fork name, and click **Create fork** to
+     land on the new forked Sandbox.
+- **Proof:** each RPC completes with matching state pill, notice copy, and
+  redirect/fragment updates; forked Sandbox starts on the copied workspace
+  disk.
+- **Observed:** not yet observed on Dev or Production.

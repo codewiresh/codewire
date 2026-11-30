@@ -1,0 +1,41 @@
+<form class="cw-form" method="post" action="/fixture-org/_actions/sandboxes/fork" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+  <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+  <input type="hidden" name="return_to" value="detail">
+  <input type="hidden" name="list_search" value="quiet-mesa">
+  <input type="hidden" name="list_state" value="running">
+  <div class="cw-field">
+    <label class="cw-label" for="sandbox-fork-content-snapshot">Snapshot to fork from</label>
+    <select class="cw-select" id="sandbox-fork-content-snapshot" name="snapshot_id" required>
+      <option value="cccccccc-cccc-cccc-cccc-cccccccccccc">before-upgrade (10 GiB) · 5 min ago</option>
+    </select>
+  </div>
+  <div class="cw-field">
+    <label class="cw-label" for="sandbox-fork-content-name">New Sandbox name (optional)</label>
+    <input class="cw-input" id="sandbox-fork-content-name" name="name" maxlength="128" placeholder="Fixture Sandbox-fork" autocomplete="off">
+    <p class="cw-field-help">Starts a new standard Sandbox with a copy of the selected snapshot's workspace disk.</p>
+  </div>
+  <div><button class="cw-button" type="submit">Create fork</button></div>
+</form>
+<section aria-label="Snapshots of Fixture Sandbox">
+  <div class="cw-section-header">
+    <h3 class="cw-section-title">Snapshots of Fixture Sandbox</h3>
+    <button class="cw-button cw-button--outline cw-button--small" type="button" hx-get="sandbox-snapshots.html" hx-target="#sandbox-fork-content">Refresh</button>
+  </div>
+  <ul class="cw-snapshot-list">
+    <li class="cw-snapshot-row">
+      <div><strong>before-upgrade</strong><small>10 GiB · 5 min ago</small></div>
+      <span class="cw-status cw-status--quiet" data-tone="success">ready</span>
+      <form method="post" action="/fixture-org/_actions/sandboxes/snapshot/delete" hx-post="/fixture-org/_actions/sandboxes/snapshot/delete" hx-target="#sandbox-fork-content">
+        <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+        <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+        <input type="hidden" name="snapshot_id" value="cccccccc-cccc-cccc-cccc-cccccccccccc">
+        <input type="hidden" name="dialog" value="true">
+        <input type="hidden" name="return_to" value="detail">
+        <input type="hidden" name="list_search" value="quiet-mesa">
+        <input type="hidden" name="list_state" value="running">
+        <button class="cw-button cw-button--outline cw-button--small cw-danger-button" type="submit" aria-label="Delete snapshot before-upgrade">Delete</button>
+      </form>
+    </li>
+  </ul>
+</section>

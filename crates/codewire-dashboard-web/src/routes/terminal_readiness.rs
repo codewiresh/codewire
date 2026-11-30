@@ -32,7 +32,24 @@ struct Readiness {
     /// the same reason as `setupRunning`.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_failed: Option<bool>,
+    /// Sleep and snapshot/fork presentation for the Sandbox overflow menu
+    /// (#6818). Sent only to pages requesting `fields=lifecycle`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<LifecycleState>,
     detail: Detail,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleState {
+    state_label: &'static str,
+    suspended: bool,
+    hibernated: bool,
+    suspend_eligible: bool,
+    resume_eligible: bool,
+    hibernate_eligible: bool,
+    snapshot_eligible: bool,
+    fork_eligible: bool,
 }
 
 /// The fixed, enumerated fields a page can opt into. Anything else, including
@@ -52,6 +69,8 @@ enum ReadinessFields {
     Status,
     /// `fields=terminals` adds those and `setupFailed` (#4767).
     Terminals,
+    /// `fields=lifecycle` adds those and `lifecycle` (#6818).
+    Lifecycle,
 }
 
 /// Lifecycle eligibility is presentation, never mutation authorization. Each
@@ -88,16 +107,39 @@ impl Readiness {
         let allowed = row.confidential_actions_allowed;
         let status = matches!(
             fields,
-            Some(ReadinessFields::Status | ReadinessFields::Terminals)
+            Some(ReadinessFields::Status | ReadinessFields::Terminals | ReadinessFields::Lifecycle)
         );
-        let terminals = fields == Some(ReadinessFields::Terminals);
+        let terminals = matches!(
+            fields,
+            Some(ReadinessFields::Terminals | ReadinessFields::Lifecycle)
+        );
+        let lifecycle = fields == Some(ReadinessFields::Lifecycle);
+        let notice = status.then(|| {
+            let mut notice = row.notice();
+            if !lifecycle && notice.action == "resume" {
+                notice.action = "";
+                notice.label = "";
+            }
+            notice
+        });
+        let lifecycle_state = lifecycle.then(|| LifecycleState {
+            state_label: row.state_label(),
+            suspended: row.suspended,
+            hibernated: row.hibernated,
+            suspend_eligible: actions.suspend,
+            resume_eligible: actions.resume,
+            hibernate_eligible: actions.hibernate,
+            snapshot_eligible: actions.snapshot,
+            fork_eligible: actions.fork,
+        });
         Self {
             environment_id: row.id.clone(),
             running: row.state == "running" && row.confidential_actions_allowed,
             setup_complete,
             setup_running: fields.is_some().then_some(row.setup_running),
-            notice: status.then(|| row.notice()),
+            notice,
             setup_failed: terminals.then_some(!row.setup_failure.is_empty()),
+            lifecycle: lifecycle_state,
             detail: Detail {
                 state: row.state,
                 desired_state: row.desired_state,
@@ -531,6 +573,73 @@ mod tests {
         ] {
             let value = render("install: exited 1", fields);
             assert!(value.get("setupFailed").is_none());
+        }
+    }
+
+    /// Only a page asking for `fields=lifecycle` receives the `lifecycle` block
+    /// and the `resume` notice action, so older open tabs keep their exact
+    /// closed JSON schema across deploys (#6818).
+    #[test]
+    fn lifecycle_state_and_resume_notice_are_sent_only_for_lifecycle_fields() {
+        use axum::http::Uri;
+        let base = "https://dashboard.invalid/org/id/_fragments/terminal-readiness";
+        let query = Query::<ReadinessQuery>::try_from_uri(
+            &format!("{base}?fields=lifecycle").parse::<Uri>().unwrap(),
+        )
+        .map(|Query(query)| query.fields);
+        assert!(query.unwrap() == Some(ReadinessFields::Lifecycle));
+
+        let make_suspended = || {
+            let mut env = Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Running.into(),
+                desired_state: DesiredState::Started.into(),
+                setup_complete: true,
+                ..Default::default()
+            };
+            let mut ts = env.suspended_at.into_option().unwrap_or_default();
+            ts.seconds = chrono::Utc::now().timestamp() - 60;
+            env.suspended_at = Some(ts).into();
+            environment_connect::environment_row(env)
+        };
+
+        let lifecycle = serde_json::to_value(Readiness::new(
+            make_suspended(),
+            true,
+            DesiredState::Started as i32,
+            Some(ReadinessFields::Lifecycle),
+        ))
+        .unwrap();
+        assert_eq!(lifecycle["lifecycle"]["stateLabel"], "suspended");
+        assert_eq!(lifecycle["lifecycle"]["suspended"], true);
+        assert_eq!(lifecycle["lifecycle"]["hibernated"], false);
+        assert_eq!(lifecycle["lifecycle"]["suspendEligible"], false);
+        assert_eq!(lifecycle["lifecycle"]["resumeEligible"], true);
+        assert_eq!(lifecycle["lifecycle"]["hibernateEligible"], true);
+        assert_eq!(lifecycle["lifecycle"]["snapshotEligible"], false);
+        assert_eq!(lifecycle["lifecycle"]["forkEligible"], true);
+        assert_eq!(lifecycle["notice"]["action"], "resume");
+        assert_eq!(lifecycle["notice"]["label"], "Resume");
+        assert!(serde_json::to_vec(&lifecycle).unwrap().len() <= 2048);
+
+        for fields in [
+            None,
+            Some(ReadinessFields::Setup),
+            Some(ReadinessFields::Status),
+            Some(ReadinessFields::Terminals),
+        ] {
+            let value = serde_json::to_value(Readiness::new(
+                make_suspended(),
+                true,
+                DesiredState::Started as i32,
+                fields,
+            ))
+            .unwrap();
+            assert!(value.get("lifecycle").is_none());
+            if let Some(notice) = value.get("notice") {
+                assert_eq!(notice["action"], "");
+                assert_eq!(notice["label"], "");
+            }
         }
     }
 }

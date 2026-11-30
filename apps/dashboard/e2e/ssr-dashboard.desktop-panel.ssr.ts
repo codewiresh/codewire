@@ -77,8 +77,11 @@ async function transport(page: Page) {
   const answer = () => ({ accountId: state.accountId, state: state.desktop, ...(state.desktop === "running" ? { password } : {}) });
   // The Sandbox's readiness, which the test can stop and start, and the
   // terminal beside the panel: one quiet session.
-  await page.route("**/_fragments/terminal-readiness?fields=terminals", (route) => (state.readiness += 1, route.fulfill({ json: {
+  await page.route("**/_fragments/terminal-readiness?fields=lifecycle", (route) => (state.readiness += 1, route.fulfill({ json: {
     environmentId: environment, running: state.sandboxRunning, setupComplete: true, setupRunning: false, setupFailed: false,
+    lifecycle: { stateLabel: state.sandboxRunning ? "running" : "stopped", suspended: false, hibernated: false,
+      suspendEligible: state.sandboxRunning, resumeEligible: false, hibernateEligible: state.sandboxRunning,
+      snapshotEligible: !state.sandboxRunning, forkEligible: true },
     detail: { state: state.sandboxRunning ? "running" : "stopped", desiredState: state.sandboxRunning ? "started" : "stopped",
       tone: state.sandboxRunning ? "success" : "neutral", lastEvent: "just now", resources: "1 vCPU · 2 GiB · 10 GiB",
       cpuMillicores: 1000, memoryMib: 2048, diskGib: 10, startEligible: !state.sandboxRunning, stopEligible: state.sandboxRunning,

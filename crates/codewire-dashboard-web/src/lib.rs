@@ -45,6 +45,7 @@ mod secret_binding;
 mod secrets_presets_connect;
 mod security;
 mod server_timing;
+mod snapshot_connect;
 mod sse_heartbeat;
 mod state;
 mod templates;

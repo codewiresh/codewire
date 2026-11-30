@@ -710,9 +710,10 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
     [docs/dev/IDLE-STOP.md](docs/dev/IDLE-STOP.md), "Suspend". Internally,
     orchestration's `RuntimeDriver::scale_down`/`scale_up` are the stop and
     start (agent-sandbox's `operatingMode: Suspended`), never this.
-  - **Hibernate** (target, not shipped, `#6647`): a `standard` Sandbox with
+  - **Hibernate** (`#6647`): a `standard` Sandbox with
     `idle_hibernate` on (off by default, `on` = 6 hours, taking `idle_stop`'s
-    place on `standard`) or on `cw hibernate NAME` writes its VM's memory and
+    place on `standard`) or on `cw hibernate NAME` (or **Hibernate** in the
+    dashboard Sandbox `...` overflow menu, `#6818`) writes its VM's memory and
     device state to its LUKS-encrypted volume outside guest reach at Pod
     SIGTERM and deletes the Pod. The next start restores the VM with its
     processes, sessions, files, name, preview URL and tailnet identity intact
@@ -727,6 +728,23 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
     (`commodity`, `confidential`) never suspend or hibernate and refuse by
     name. The contract is
     [docs/dev/SANDBOX-SLEEP.md](docs/dev/SANDBOX-SLEEP.md).
+  - **Dashboard Sandbox overflow menu** (`#6818`): each Sandbox's `...` menu
+    (in the Sandboxes inventory list row and in the Sandbox workspace toolbar)
+    exposes the hosted lifecycle actions that apply to its current state and
+    runtime tier:
+    - **Suspend** for running `standard` Sandboxes (`SuspendEnvironment`),
+      showing the `suspended` state pill and feedback while paused;
+    - **Resume** for suspended `standard` Sandboxes (`ResumeEnvironment`), both
+      in the `...` menu and as a direct workspace action / banner action;
+    - **Hibernate** (with confirmation dialog) for running or suspended
+      `standard` Sandboxes (`HibernateEnvironment`), with the `hibernated`
+      state pill and status feedback indicating that Start restores saved
+      processes and files;
+    - **Snapshot** (dialog calling `CreateSnapshot`) for stopped
+      non-confidential Sandboxes, and **Fork** (dialog listing the caller's
+      snapshots via `ListSnapshots`, allowing snapshot deletion via
+      `DeleteSnapshot` and creating a new Sandbox via `CreateEnvironment` with
+      `source_snapshot_id`) for non-confidential Sandboxes.
 - **Not on `standard` at first:** a user's own image, private images, and
   snapshots and forks.
 

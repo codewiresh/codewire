@@ -539,6 +539,27 @@ impl TerminalTemplate<'_> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-snapshots.html")]
+pub(crate) struct SandboxSnapshotsTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) environment_id: &'a str,
+    pub(crate) environment_name: &'a str,
+    pub(crate) can_snapshot: bool,
+    pub(crate) suggested_snapshot_name: &'a str,
+    pub(crate) return_to: &'a str,
+    pub(crate) list_context: &'a crate::view::SandboxListContext,
+    pub(crate) csrf_token: &'a str,
+    pub(crate) target_id: &'a str,
+    pub(crate) refresh_url: &'a str,
+    pub(crate) sandbox_snapshots: &'a [crate::snapshot_connect::SnapshotRow],
+    pub(crate) other_ready_snapshots: &'a [crate::snapshot_connect::SnapshotRow],
+    pub(crate) has_ready_snapshots: bool,
+    pub(crate) has_capturing_snapshots: bool,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "environment-ports.html")]
 pub(crate) struct EnvironmentPortsTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,

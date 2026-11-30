@@ -165,9 +165,10 @@ pub(crate) fn browser_websocket_origin(public_origin: &str, api_origin: &str) ->
 /// start request received"). Alerts stay for what the list cannot show.
 fn detail_message(message: &str) -> String {
     match message {
-        "environment-created" | "environment-started" | "environment-sources-restarting" => {
-            String::new()
-        }
+        "environment-created"
+        | "environment-started"
+        | "environment-forked"
+        | "environment-sources-restarting" => String::new(),
         other => super::environments::page_message(other).into(),
     }
 }
@@ -226,7 +227,7 @@ mod tests {
     #[test]
     fn disruptive_controls_use_native_dialogs_and_keep_the_detail_context() {
         let template = include_str!("../../templates/terminal.html");
-        for name in ["stop", "delete"] {
+        for name in ["stop", "delete", "hibernate", "snapshot", "fork"] {
             assert!(template.contains(&format!("data-dialog-open=\"sandbox-{name}\"")));
             assert!(template.contains(&format!("data-dialog id=\"sandbox-{name}\"")));
         }
@@ -237,18 +238,18 @@ mod tests {
             template
                 .matches("data-dialog-close autofocus>Cancel")
                 .count(),
-            3
+            5
         );
         assert_eq!(
             template
                 .matches("name=\"return_to\" value=\"detail\"")
                 .count(),
-            4
+            8
         );
-        // Start, the status panel's Start, Stop and Delete; Retry setup and
-        // its reclone confirmation return to the detail page by themselves.
+        // Start, the status panel's Start, Stop, Delete, Suspend, Resume,
+        // Hibernate, Snapshot, Retry setup, and its reclone confirmation.
         for name in ["list_search", "list_state"] {
-            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 6);
+            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 10);
         }
         assert!(
             template

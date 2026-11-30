@@ -1,0 +1,78 @@
+{% if !message.is_empty() %}<p class="cw-alert" role="status">{{ message }}</p>{% endif %}
+{% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
+{% if has_ready_snapshots %}
+<form class="cw-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/fork" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <input type="hidden" name="environment_id" value="{{ environment_id }}">
+  <input type="hidden" name="return_to" value="{{ return_to }}">
+  <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+  <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+  <div class="cw-field">
+    <label class="cw-label" for="{{ target_id }}-snapshot">Snapshot to fork from</label>
+    <select class="cw-select" id="{{ target_id }}-snapshot" name="snapshot_id" required>
+      {% if !sandbox_snapshots.is_empty() %}{% for snapshot in sandbox_snapshots %}{% if snapshot.is_ready %}
+      <option value="{{ snapshot.id }}">{{ snapshot.name }}{% if !snapshot.size_label.is_empty() %} ({{ snapshot.size_label }}){% endif %} · {{ snapshot.created }}</option>
+      {% endif %}{% endfor %}{% endif %}
+      {% if !other_ready_snapshots.is_empty() %}
+      <optgroup label="Other ready snapshots">
+        {% for snapshot in other_ready_snapshots %}
+        <option value="{{ snapshot.id }}">{{ snapshot.name }}{% if !snapshot.size_label.is_empty() %} ({{ snapshot.size_label }}){% endif %} · {{ snapshot.created }}</option>
+        {% endfor %}
+      </optgroup>
+      {% endif %}
+    </select>
+  </div>
+  <div class="cw-field">
+    <label class="cw-label" for="{{ target_id }}-name">New Sandbox name (optional)</label>
+    <input class="cw-input" id="{{ target_id }}-name" name="name" maxlength="128" placeholder="{{ environment_name }}-fork" autocomplete="off">
+    <p class="cw-field-help">Starts a new standard Sandbox with a copy of the selected snapshot's workspace disk.</p>
+  </div>
+  <div><button class="cw-button" type="submit">Create fork</button></div>
+</form>
+{% else if has_capturing_snapshots %}
+<p class="cw-field-help" role="status">A disk snapshot of {{ environment_name }} is still capturing. Refresh once it is ready to fork a new Sandbox.</p>
+{% else %}
+<p class="cw-empty-inline">{% if can_snapshot %}No ready snapshots yet. Take a disk snapshot of {{ environment_name }} first, then fork a new Sandbox from it.{% else %}No ready snapshots yet. Stop {{ environment_name }} to capture a hosted disk snapshot, then fork from it here.{% endif %}</p>
+{% endif %}
+{% if !sandbox_snapshots.is_empty() %}
+<section aria-label="Snapshots of {{ environment_name }}">
+  <div class="cw-section-header">
+    <h3 class="cw-section-title">Snapshots of {{ environment_name }}</h3>
+    <button class="cw-button cw-button--outline cw-button--small" type="button" hx-get="{{ refresh_url }}" hx-target="#{{ target_id }}">Refresh</button>
+  </div>
+  <ul class="cw-snapshot-list">
+    {% for snapshot in sandbox_snapshots %}
+    <li class="cw-snapshot-row">
+      <div><strong>{{ snapshot.name }}</strong><small>{% if !snapshot.size_label.is_empty() %}{{ snapshot.size_label }} · {% endif %}{{ snapshot.created }}{% if !snapshot.failure_reason.is_empty() %} · {{ snapshot.failure_reason }}{% endif %}</small></div>
+      <span class="cw-status cw-status--quiet" data-tone="{{ snapshot.state_tone }}">{{ snapshot.state }}</span>
+      {% if snapshot.can_delete %}
+      <form method="post" action="/{{ organization.slug }}/_actions/sandboxes/snapshot/delete" hx-post="/{{ organization.slug }}/_actions/sandboxes/snapshot/delete" hx-target="#{{ target_id }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="environment_id" value="{{ environment_id }}">
+        <input type="hidden" name="snapshot_id" value="{{ snapshot.id }}">
+        <input type="hidden" name="dialog" value="true">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+        <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+        <button class="cw-button cw-button--outline cw-button--small cw-danger-button" type="submit" aria-label="Delete snapshot {{ snapshot.name }}">Delete</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% else if can_snapshot %}
+<form class="cw-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/snapshot" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <input type="hidden" name="environment_id" value="{{ environment_id }}">
+  <input type="hidden" name="return_to" value="{{ return_to }}">
+  <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+  <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+  <div class="cw-field">
+    <label class="cw-label" for="{{ target_id }}-create-name">Snapshot name</label>
+    <input class="cw-input" id="{{ target_id }}-create-name" name="name" value="{{ suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+    <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
+  </div>
+  <div><button class="cw-button cw-button--outline" type="submit">Create snapshot</button></div>
+</form>
+{% endif %}

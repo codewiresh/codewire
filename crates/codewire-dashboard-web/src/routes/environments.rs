@@ -104,12 +104,12 @@ impl EnvironmentsQuery {
 #[derive(Debug, Deserialize)]
 pub(super) struct EnvironmentIdSubmission {
     #[serde(rename = "_csrf")]
-    csrf: String,
-    environment_id: String,
+    pub(super) csrf: String,
+    pub(super) environment_id: String,
     #[serde(default)]
-    return_to: String,
+    pub(super) return_to: String,
     #[serde(flatten)]
-    list_context: SandboxListContext,
+    pub(super) list_context: SandboxListContext,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1705,7 +1705,7 @@ where
     }
 }
 
-fn lifecycle_return_path(
+pub(super) fn lifecycle_return_path(
     slug: &str,
     environment_id: &str,
     return_to: &str,
@@ -1735,7 +1735,15 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
         .expect("server-owned lifecycle path");
     if matches!(
         message,
-        "environment-started" | "environment-stopping" | "environment-destroying"
+        "environment-started"
+            | "environment-stopping"
+            | "environment-destroying"
+            | "environment-suspended"
+            | "environment-resumed"
+            | "environment-hibernating"
+            | "environment-forked"
+            | "snapshot-capturing"
+            | "snapshot-deleting"
     ) {
         target.query_pairs_mut().append_pair("message", message);
     } else if matches!(
@@ -1748,6 +1756,19 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
             | "rate-limited"
             | "unconfirmed"
             | "unavailable"
+            | "suspend-unsupported"
+            | "suspend-refused"
+            | "hibernate-unsupported"
+            | "hibernate-stopped"
+            | "name-taken"
+            | "snapshot-name-invalid"
+            | "snapshot-name-taken"
+            | "snapshot-limit"
+            | "snapshot-unavailable"
+            | "snapshot-not-authorized"
+            | "snapshot-not-found"
+            | "snapshot-not-ready"
+            | "snapshot-busy"
     ) {
         target.query_pairs_mut().append_pair("error", error);
     }
@@ -2283,6 +2304,16 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "environment-created" => "Sandbox creation started.",
         "environment-started" => "Sandbox start requested.",
         "environment-stopping" => "Sandbox stop requested.",
+        "environment-suspended" => {
+            "Sandbox suspended. Processes are paused in memory; resume or open it to wake."
+        }
+        "environment-resumed" => "Sandbox resumed.",
+        "environment-hibernating" => {
+            "Sandbox hibernate requested. Processes and files are being saved and will restore on Start."
+        }
+        "environment-forked" => "Forked Sandbox creation started.",
+        "snapshot-capturing" => "Disk snapshot capture started. Open Fork again once it is ready.",
+        "snapshot-deleting" => "Snapshot deletion requested.",
         "environment-sources-unchanged" => "Sandbox sources are unchanged.",
         "environment-sources-stored" => "Sandbox sources saved. The Sandbox remains stopped.",
         "environment-sources-restarting" => "Sandbox sources saved; managed restart requested.",
@@ -2384,6 +2415,29 @@ pub(super) fn page_error(value: &str) -> &'static str {
         }
         "network-policy-change-failed" => {
             "The network policy could not be saved. Open Edit again to review the current policy."
+        }
+        "suspend-unsupported" => "Only standard Sandboxes can be suspended or resumed.",
+        "suspend-refused" => "The Sandbox could not suspend right now. Try again in a moment.",
+        "hibernate-unsupported" => "Only standard Sandboxes can be hibernated.",
+        "hibernate-stopped" => "A stopped Sandbox has no running VM to hibernate.",
+        "name-taken" => "A Sandbox with that name already exists.",
+        "snapshot-name-invalid" => {
+            "Enter a snapshot name starting with a letter or digit (up to 128 letters, digits, dots, underscores, or hyphens)."
+        }
+        "snapshot-name-taken" => {
+            "You already have a snapshot with that name. Choose a different name."
+        }
+        "snapshot-limit" => {
+            "This organization has reached its snapshot limit. Delete an existing snapshot first."
+        }
+        "snapshot-unavailable" => "Hosted disk snapshots are not available on this deployment.",
+        "snapshot-not-authorized" => "Only the Sandbox's creator can snapshot it.",
+        "snapshot-not-found" => "That snapshot no longer exists.",
+        "snapshot-not-ready" => {
+            "That snapshot is not ready yet. Wait for capture to finish, then try again."
+        }
+        "snapshot-busy" => {
+            "That snapshot is currently capturing or being used to create a Sandbox. Try again shortly."
         }
         _ => "",
     }
@@ -3175,6 +3229,8 @@ mod tests {
                 state_symbol: "●",
                 stop_reason: "",
                 idle_stop_seconds: 0,
+                suspended: false,
+                suspended_at: String::new(),
                 hibernated: false,
                 hibernate_reason: "",
                 hibernated_at: String::new(),
@@ -3271,6 +3327,8 @@ mod tests {
             state_symbol: "●",
             stop_reason: "",
             idle_stop_seconds: 0,
+            suspended: false,
+            suspended_at: String::new(),
             hibernated: false,
             hibernate_reason: "",
             hibernated_at: String::new(),
