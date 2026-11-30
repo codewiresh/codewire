@@ -26,7 +26,7 @@ test.describe("server-rendered organization creation", () => {
     expect(browserRequests.every((url) => url.startsWith(`${ssrUrl}/`))).toBe(true);
   });
 
-  test("creates an organization through HTMX and returns to the dashboard", { tag: "@smoke" }, async ({ page, isMobile }) => {
+  test("creates an organization through HTMX and routes to plan selection before org home", { tag: "@smoke" }, async ({ page, isMobile }) => {
     test.skip(!!isMobile, "covered by the desktop interaction contract");
     const slug = `${slugPrefix}-htmx`;
     await page.goto("/organizations/new/");
@@ -40,8 +40,15 @@ test.describe("server-rendered organization creation", () => {
     await page.getByRole("button", { name: "Create Organization" }).click();
     const response = await post;
     expect(response.status()).toBe(200);
-    expect(response.headers()["hx-redirect"]).toBe(`/${slug}/`);
+    expect(response.headers()["hx-redirect"]).toBe(`/${slug}/onboarding/plan?flow=org`);
 
+    await page.waitForURL((url) => (
+      url.pathname === `/${slug}/` || url.pathname === `/${slug}/onboarding/plan`
+    ));
+    if (new URL(page.url()).pathname === `/${slug}/onboarding/plan`) {
+      await expect(page.getByRole("heading", { name: "Choose a plan to unlock Cloud" })).toBeVisible();
+      await page.getByRole("link", { name: "Skip for now", exact: true }).click();
+    }
     await expect(page).toHaveURL(`${ssrUrl}/${slug}/`);
     await page.locator(".cw-sidebar-slot .cw-org-switcher > summary").click();
     const organization = page.locator(".cw-sidebar-slot .cw-org-menu a", { hasText: "SSR HTMX Organization" });
@@ -80,7 +87,13 @@ test.describe("server-rendered organization creation", () => {
     await page.getByRole("button", { name: "Create Organization" }).click();
     const response = await post;
     expect(response.status()).toBe(200);
-    expect(response.headers()["hx-redirect"]).toBe(`/${slug}/`);
+    expect(response.headers()["hx-redirect"]).toBe(`/${slug}/onboarding/plan?flow=org`);
+    await page.waitForURL((url) => (
+      url.pathname === `/${slug}/` || url.pathname === `/${slug}/onboarding/plan`
+    ));
+    if (new URL(page.url()).pathname === `/${slug}/onboarding/plan`) {
+      await page.getByRole("link", { name: "Skip for now", exact: true }).click();
+    }
     await expect(page).toHaveURL(`${ssrUrl}/${slug}/`);
     await expect(page.locator(".cw-sidebar-slot .cw-org-menu a", {
       hasText: "SSR Legacy Cookie Organization",
@@ -138,7 +151,9 @@ test.describe("server-rendered organization creation", () => {
     await page.getByLabel("Organization Name").fill("First Organization");
     await page.getByLabel("Slug").fill(slug);
     await page.getByRole("button", { name: "Create Organization" }).click();
-    await expect(page).toHaveURL(`${ssrUrl}/${slug}/`);
+    await page.waitForURL((url) => (
+      url.pathname === `/${slug}/` || url.pathname === `/${slug}/onboarding/plan`
+    ));
 
     await page.goto("/organizations/new/");
     await page.getByLabel("Organization Name").fill("Duplicate Organization");
@@ -173,7 +188,13 @@ test.describe("server-rendered organization creation", () => {
     await page.getByLabel("Slug").press("Enter");
     const response = await post;
     expect(response.status()).toBe(303);
-    expect(response.headers().location).toBe(`/${slug}/`);
+    expect(response.headers().location).toBe(`/${slug}/onboarding/plan?flow=org`);
+    await page.waitForURL((url) => (
+      url.pathname === `/${slug}/` || url.pathname === `/${slug}/onboarding/plan`
+    ));
+    if (new URL(page.url()).pathname === `/${slug}/onboarding/plan`) {
+      await page.getByRole("link", { name: "Skip for now", exact: true }).click();
+    }
     await expect(page).toHaveURL(`${ssrUrl}/${slug}/`);
     await expect(page.locator(".cw-sidebar-slot .cw-org-menu a", { hasText: "SSR No JavaScript Organization" })).toContainText("Owner");
     await context.close();

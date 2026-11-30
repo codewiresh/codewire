@@ -153,6 +153,7 @@ async fn github_callbacks_drop_bad_navigation_without_changing_authorization_or_
                     let navigation = GitHubAppNavigation {
                         organization_id: ORG.into(),
                         draft_id: Some(DRAFT.into()),
+                        return_to_onboarding: false,
                     };
                     let cookie = github_app_authorization_cookie(
                         ORIGIN,

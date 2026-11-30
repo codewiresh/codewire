@@ -80,39 +80,64 @@ Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
 
 ## 3. `onboarding-2fa`: secure your account
 
-- **Entry points:** Step 3 of onboarding (`/{slug}/onboarding/2fa`).
+- **Entry points:** Step 3 of onboarding (`/{slug}/onboarding/2fa`), `/setup-2fa`,
+  Account › Security **Set up**, and any 2FA-enforced route visited while 2FA is
+  not yet enabled and not skipped for the session. There is only one 2FA setup UI
+  (the onboarding 2FA design); the legacy standalone `setup-two-factor.html`
+  screen is retired and never interrupts users before organization creation.
 - **States to exercise:** top-aligned QR cutout with Steps 1 and 2 aligned down
   the right column; setup key partially masked by default; clicking the eye
   icon reveals/hides the full key; clicking the copy icon copies the full key
-  and swaps to a green checkmark; wrong 6-digit code error; valid 6-digit code
-  enabling 2FA; **Set up later** skipping to Step 4.
+  and swaps to a green checkmark; wrong 6-digit code error re-rendering the same
+  onboarding 2FA card with the same QR/secret; valid 6-digit code enabling 2FA
+  and showing one-time recovery codes; **Set up later** skipping to the return
+  target for this session only; Step 3's progress dot staying unfinished on
+  later steps until 2FA is actually enabled; revisiting a 2FA-enforced route
+  without 2FA re-opening the onboarding 2FA step.
 - **Driving it:**
-  1. Confirm the setup key starts masked (e.g. `ABCD •••• •••• WXYZ`), toggle
-     visibility with the eye icon, and click the copy icon.
-  2. Either enter a valid 6-digit TOTP code and submit **Enable two-factor
+  1. Confirm first-run sign-in lands on `/onboarding/workspace` (Step 1) and
+     never intercepts with 2FA before organization creation.
+  2. On Step 3, confirm the setup key starts masked (e.g. `ABCD •••• •••• WXYZ`),
+     toggle visibility with the eye icon, and click the copy icon.
+  3. Either enter a valid 6-digit TOTP code and submit **Enable two-factor
      authentication**, or click **Set up later**.
 - **Proof:** enabling 2FA activates TOTP on the account and shows recovery
-  codes before Step 4; **Set up later** marks the session skip and advances to
-  `/{slug}/onboarding/code`. An account that already enabled 2FA skips Step 3.
+  codes before continuing to `return_to` (default `/{slug}/onboarding/code`);
+  **Set up later** marks the session skip and advances while leaving Step 3's
+  progress dot unfinished; hitting any 2FA-enforced route on a new session
+  re-opens the onboarding 2FA step instead of a legacy standalone page. An
+  account that already enabled 2FA skips Step 3.
 - **Gotchas:** onboarding workspace and plan routes allow pre-2FA sessions so
-  users reach 2FA at Step 3 rather than before organization creation.
+  users reach 2FA at Step 3 rather than before organization creation, while
+  all protected dashboard, sandbox, settings, and API routes still enforce 2FA
+  server-side.
 - **Observed:** not yet observed.
 
-## 4. `onboarding-code`: connect your code
+## 4. `onboarding-code`: connect GitHub, Git, and SSH
 
 - **Entry points:** Step 4 of onboarding (`/{slug}/onboarding/code`).
-- **States to exercise:** GitHub App OAuth connect returning to Step 4 with a
-  connected badge; generating or importing an SSH key inline; **Continue**
-  enabling once at least one code provider is connected; **Skip for now**
-  advancing to Step 5.
+- **States to exercise:** step title and nav label naming GitHub, Git, and SSH
+  (never "Connect your code"); **Connect GitHub** submitting a direct POST to
+  start GitHub App OAuth authorization and returning directly to
+  `/{slug}/onboarding/code` with a `Connected` badge; SSH key row (**Connect Git
+  & SSH**) for GitLab, Bitbucket, Forgejo, or any Git host; **Continue** and
+  **Skip for now** advancing to Step 5.
 - **Driving it:**
-  1. Confirm GitHub (`icon-github`) and SSH key (`icon-key`) appear with
-     single-line action buttons (`Connect`, `Add key`).
-  2. Connect GitHub or add an SSH key (or click **Skip for now**).
-- **Proof:** connected credentials appear in Settings → Credentials and
-  **Continue** advances to `/{slug}/onboarding/ai`.
-- **Gotchas:** real GitHub OAuth requires a human sign-in; SSH key generation
-  can be walked without external provider credentials.
+  1. Confirm the heading reads **Connect GitHub, Git, and SSH** with card
+     headings **Connect GitHub** and **Connect Git & SSH**.
+  2. Click **Connect GitHub** and verify it posts directly to
+     `/{slug}/onboarding/code/_actions/github/authorize`, redirecting straight
+     to GitHub OAuth with the browser-bound onboarding return cookie instead of
+     opening `/settings/credentials/`.
+  3. Return from the GitHub callback and confirm it lands back on
+     `/{slug}/onboarding/code` with `Connected` shown (or click **Skip for
+     now**).
+- **Proof:** connected credentials appear in Settings → Credentials, the GitHub
+  callback returns directly to Step 4, and **Continue** advances to
+  `/{slug}/onboarding/ai`.
+- **Gotchas:** real GitHub OAuth requires a human sign-in; direct POST target
+  and callback return can be verified with a mock GitHub endpoint or live
+  OAuth redirect inspection.
 - **Observed:** not yet observed.
 
 ## 5. `onboarding-ai`: bring your AI subscription
@@ -137,17 +162,28 @@ Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
 
 ## 6. `onboarding-resume-and-bypass`: resume, second org, invitations and self-hosted
 
-- **Entry points:** reloading mid-onboarding; visiting `/{slug}/` before
-  choosing a plan; creating a second organization; accepting an invitation to
-  an existing organization; running with billing disabled or on the `unlimited`
-  rate card.
+- **Entry points:** `/onboarding` and `/onboarding/` (deterministic live-state
+  resume), reloading mid-onboarding; visiting `/dashboard/` mid-onboarding;
+  visiting `/{slug}/` before choosing a plan; creating a second organization;
+  accepting an invitation to an existing organization; running with billing
+  disabled or on the `unlimited` rate card.
 - **States to exercise:**
-  - reloading after Step 1 lands back on Step 2 (plan);
+  - `/onboarding`, `/onboarding/`, `/dashboard/`, or any already-completed
+    onboarding step URL resolves live server state (org -> plan -> 2FA ->
+    GitHub/Git/SSH -> AI) and routes directly to the first genuinely incomplete
+    step — never sending a user who already chose a plan, enabled 2FA, or
+    connected GitHub back to completed steps;
+  - dismissing onboarding (`X`) when 2FA is complete lands on the valid `/{slug}/`
+    organization page (`200 OK`, never 404); dismissing before 2FA keeps 2FA
+    unfinished and re-opens `/{slug}/onboarding/2fa` on protected routes;
   - direct navigation to `/{slug}/` without a plan redirects to
     `/{slug}/onboarding/plan`, while `/settings/` and `/{slug}/billing/` stay
     reachable;
-  - creating a second organization runs Steps 1–2 and skips personal 2FA/Git/AI
-    steps;
+  - creating a new organization via `/organizations/new/` as an
+    already-onboarded user redirects to `/{slug}/onboarding/plan?flow=org` (2
+    progress dots) and finishes directly on `/{slug}/` after picking a plan,
+    returning from Stripe Checkout, saving a PAYG card, or skipping/dismissing,
+    without replaying personal 2FA/GitHub/AI steps;
   - accepting an organization invitation skips Steps 1–2 and enters the personal
     steps (2FA if needed, code, AI);
   - self-hosted (`STRIPE_SECRET_KEY` unset) or `unlimited` organizations skip

@@ -1,5 +1,6 @@
         <form class="cw-onboarding-close" method="post" action="/onboarding/_actions/dismiss">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+          {% if !chrome.org_slug.is_empty() %}<input type="hidden" name="org" value="{{ chrome.org_slug }}">{% endif %}
           <button class="cw-icon-button" type="submit" aria-label="Close onboarding" title="Close onboarding">
             <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg>
           </button>

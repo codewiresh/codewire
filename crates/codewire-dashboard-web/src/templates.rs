@@ -15,8 +15,7 @@ use crate::view::{
     EnvironmentsPageView, GithubAcceptView, InvitationPageView, MembersPageView,
     OrganizationContext, OrganizationFormView, OrganizationRow, PersonalApiKeysPageView,
     PersonalSecretsPageView, PresetsPageView, ProfileDeliveryView, SecretBucketPageView,
-    SecretProjectsPageView, SettingsPageView, SetupTwoFactorView, TerminalPageView,
-    TwoFactorRecoveryView,
+    SecretProjectsPageView, SettingsPageView, TerminalPageView, TwoFactorRecoveryView,
 };
 
 #[derive(Template)]
@@ -190,12 +189,6 @@ pub(crate) struct AuthStatusTemplate<'a> {
     pub(crate) description: &'a str,
     pub(crate) primary_label: &'a str,
     pub(crate) primary_url: &'a str,
-}
-
-#[derive(Template)]
-#[template(path = "setup-two-factor.html")]
-pub(crate) struct SetupTwoFactorTemplate<'a> {
-    pub(crate) view: &'a SetupTwoFactorView,
 }
 
 #[derive(Template)]
@@ -584,12 +577,17 @@ pub(crate) struct ErrorTemplate<'a> {
     pub(crate) message: &'a str,
 }
 
-/// Shared chrome rendered across the 5-step first-run onboarding overlay (#6659).
+/// Shared chrome rendered across the onboarding overlay (#6659, #6823).
 pub(crate) struct OnboardingChrome {
     pub(crate) step: u8,
     pub(crate) email: String,
     pub(crate) org_slug: String,
     pub(crate) csrf_token: String,
+    /// Live completion state of Steps 1..=5: `[workspace, plan, 2fa, code, ai]`.
+    pub(crate) step_done: [bool; 5],
+    /// When true (creating a new org as an already-onboarded user), show only
+    /// the 2-step org-creation progress bar and finish directly on `/{slug}/`.
+    pub(crate) org_only: bool,
 }
 
 #[derive(Template)]
@@ -614,6 +612,7 @@ pub(crate) struct OnboardingPlanTemplate<'a> {
 pub(crate) struct OnboardingTwoFactorTemplate<'a> {
     pub(crate) chrome: &'a OnboardingChrome,
     pub(crate) two_factor_enabled: bool,
+    pub(crate) return_to: &'a str,
     pub(crate) qr_svg: &'a str,
     pub(crate) secret: &'a str,
     pub(crate) grouped_secret: &'a str,

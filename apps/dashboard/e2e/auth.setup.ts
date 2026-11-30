@@ -29,7 +29,11 @@ const completeTwoFactorSetup = async (page: Page) => {
   await expect(page.getByRole("heading", { name: /secure your account/i }))
     .toBeVisible({ timeout: 15000 });
 
-  const secret = (await page.getByTestId("totp-secret").textContent())?.trim();
+  const secretEl = page.getByTestId("totp-secret");
+  const secret = (
+    (await secretEl.getAttribute("data-raw-secret"))?.trim()
+    || (await secretEl.textContent())?.trim()
+  );
   if (!secret) throw new Error("2FA setup secret was not visible");
   enrolledTotpSecret = secret;
 

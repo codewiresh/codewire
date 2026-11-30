@@ -40,18 +40,30 @@ pub(super) async fn dashboard(
         Ok(cookie) => cookie,
         Err(()) => return login_redirect(DASHBOARD_PATH, &headers),
     };
-    let (identity, organizations) = identity_and_organizations(&state, &headers, cookie).await;
+    let (identity, organizations) =
+        identity_and_organizations(&state, &headers, cookie.clone()).await;
     let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return login_redirect(DASHBOARD_PATH, &headers),
         Err(error) => return error_page(error),
     };
     if !identity.onboarding_completed() {
-        let target = match organizations.ok().and_then(|list| list.into_iter().next()) {
-            Some(org) => format!("/{}/onboarding/plan", org.slug),
-            None => crate::routes::ONBOARDING_WORKSPACE_PATH.to_owned(),
-        };
-        return crate::response::redirect(target, &headers);
+        let orgs = organizations.as_deref().unwrap_or(&[]);
+        let progress = super::onboarding::resolve_onboarding_progress(
+            &state,
+            &identity,
+            cookie.clone(),
+            orgs,
+            (!query.org.is_empty()).then_some(query.org.as_str()),
+        )
+        .await;
+        if let Some(target) = progress.first_incomplete_path() {
+            return crate::response::redirect(target, &headers);
+        }
+        super::onboarding::mark_onboarding_completed_best_effort(&state, cookie).await;
+        if !progress.org_slug.is_empty() {
+            return crate::response::redirect(format!("/{}/", progress.org_slug), &headers);
+        }
     }
     if let Err(WebError::TwoFactorRequired) = enforce_two_factor(&identity) {
         return two_factor_redirect(DASHBOARD_PATH, &headers);

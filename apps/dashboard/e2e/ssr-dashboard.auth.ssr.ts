@@ -1,6 +1,6 @@
 // covers: src/raw_auth.rs src/routes/authentication.rs src/routes/device.rs src/routes/settings.rs
 // covers: templates/auth-form.html templates/auth-status.html templates/dashboard.html
-// covers: templates/device.html templates/settings.html templates/setup-two-factor.html
+// covers: templates/device.html templates/settings.html templates/onboarding-two-factor.html
 // covers: templates/two-factor-recovery.html
 import { expect, test, type Page } from "@playwright/test";
 import { createPublicKey, verify } from "node:crypto";
@@ -239,7 +239,9 @@ test.describe.serial("server-rendered identity flows", () => {
       .toBe(0);
     expect(await page.getByTestId("recovery-code").count()).toBe(0);
 
-    const secret = (await page.getByTestId("totp-secret").textContent())?.trim() || "";
+    const secret = (await page.getByTestId("totp-secret").getAttribute("data-raw-secret"))?.trim()
+      || (await page.getByTestId("totp-secret").textContent())?.trim()
+      || "";
     expect(secret).not.toBe("");
     const currentCode = new OTPAuth.TOTP({ secret }).generate();
     const invalidCode = currentCode === "000000" ? "000001" : "000000";
@@ -253,7 +255,9 @@ test.describe.serial("server-rendered identity flows", () => {
     await page.waitForLoadState("domcontentloaded");
     expect(await page.getByRole("alert").count()).toBe(1);
     const secretAfterRejection =
-      (await page.getByTestId("totp-secret").textContent())?.trim() || "";
+      (await page.getByTestId("totp-secret").getAttribute("data-raw-secret"))?.trim()
+      || (await page.getByTestId("totp-secret").textContent())?.trim()
+      || "";
     expect(secretAfterRejection === secret).toBe(true);
     expect(await page.getByTestId("recovery-code").count()).toBe(0);
 
@@ -311,7 +315,9 @@ test.describe.serial("server-rendered identity flows", () => {
 
     await expect(page.getByRole("heading", { name: "Secure your account" })).toBeVisible();
     await expect(page.getByRole("alert")).toHaveCount(0);
-    totpSecret = (await page.getByTestId("totp-secret").textContent())?.trim() || "";
+    totpSecret = (await page.getByTestId("totp-secret").getAttribute("data-raw-secret"))?.trim()
+      || (await page.getByTestId("totp-secret").textContent())?.trim()
+      || "";
     expect(totpSecret).not.toBe("");
     const setupCode = new OTPAuth.TOTP({ secret: totpSecret }).generate();
     lastTotpCode = setupCode;

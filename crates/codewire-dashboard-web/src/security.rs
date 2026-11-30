@@ -59,10 +59,12 @@ pub(crate) struct GitHubAppAuthorizationContinuation {
 pub(crate) struct GitHubAppNavigation {
     pub(crate) organization_id: String,
     pub(crate) draft_id: Option<String>,
+    pub(crate) return_to_onboarding: bool,
 }
 
 // Navigation tail layout: version, organization length, organization bytes,
-// draft flag, then an optional canonical draft ID. Organization IDs are opaque
+// mode byte (0 = none, 1 = canonical draft ID, 2 = return to onboarding code
+// step), then an optional canonical draft ID. Organization IDs are opaque
 // (currently 32 hex bytes), so their length is explicit and bounded.
 const GITHUB_APP_NAVIGATION_LAYOUT_VERSION: u8 = 2;
 const GITHUB_APP_NAVIGATION_ORGANIZATION_MAX_BYTES: usize = 128;
@@ -78,6 +80,7 @@ impl GitHubAppNavigation {
                 .draft_id
                 .as_deref()
                 .is_some_and(|id| !crate::environment_drafts::canonical_id(id))
+            || (self.return_to_onboarding && self.draft_id.is_some())
         {
             return None;
         }
@@ -86,9 +89,13 @@ impl GitHubAppNavigation {
         bytes.push(GITHUB_APP_NAVIGATION_LAYOUT_VERSION);
         bytes.push(u8::try_from(organization.len()).ok()?);
         bytes.extend_from_slice(organization);
-        bytes.push(u8::from(self.draft_id.is_some()));
-        if let Some(id) = &self.draft_id {
+        if self.return_to_onboarding {
+            bytes.push(2);
+        } else if let Some(id) = &self.draft_id {
+            bytes.push(1);
             bytes.extend_from_slice(id.as_bytes());
+        } else {
+            bytes.push(0);
         }
         Some(URL_SAFE_NO_PAD.encode(bytes))
     }
@@ -113,20 +120,22 @@ impl GitHubAppNavigation {
         if !crate::environment_drafts::organization_id(organization_id) {
             return None;
         }
-        let draft_id = match rest {
-            [0] => None,
+        let (draft_id, return_to_onboarding) = match rest {
+            [0] => (None, false),
             [1, id @ ..] if id.len() == GITHUB_APP_NAVIGATION_DRAFT_BYTES => {
                 let id = std::str::from_utf8(id).ok()?;
                 if !crate::environment_drafts::canonical_id(id) {
                     return None;
                 }
-                Some(id.into())
+                (Some(id.into()), false)
             }
+            [2] => (None, true),
             _ => return None,
         };
         Some(Self {
             organization_id: organization_id.into(),
             draft_id,
+            return_to_onboarding,
         })
     }
 }
@@ -788,6 +797,7 @@ mod tests {
         let nav = GitHubAppNavigation {
             organization_id: "6bf8d155e84c4fc5b479b17022fe41dd".into(),
             draft_id: Some("00000000-0000-4000-8000-000000000003".into()),
+            return_to_onboarding: false,
         };
         let headers = |value: &str| {
             HeaderMap::from_iter([(
@@ -959,11 +969,21 @@ mod tests {
         }
         let org_only = GitHubAppNavigation {
             draft_id: None,
+            return_to_onboarding: false,
             ..nav.clone()
         };
         assert_eq!(
             GitHubAppNavigation::decode(&org_only.encode().unwrap()),
             Some(org_only)
+        );
+        let onboarding = GitHubAppNavigation {
+            draft_id: None,
+            return_to_onboarding: true,
+            ..nav.clone()
+        };
+        assert_eq!(
+            GitHubAppNavigation::decode(&onboarding.encode().unwrap()),
+            Some(onboarding)
         );
         for organization_id in [
             "00000000-0000-4000-8000-000000000002".to_owned(),

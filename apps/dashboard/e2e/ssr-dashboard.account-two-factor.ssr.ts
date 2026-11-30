@@ -1,6 +1,6 @@
 // covers: src/account_two_factor.rs src/raw_auth.rs src/routes/authentication.rs
 // covers: src/routes/settings.rs templates/auth-form.html templates/settings.html
-// covers: templates/setup-two-factor.html templates/two-factor-recovery.html
+// covers: templates/onboarding-two-factor.html templates/two-factor-recovery.html
 import { expect, request as playwrightRequest, test, type Page, type Response } from "@playwright/test";
 import * as OTPAuth from "otpauth";
 import {
@@ -106,7 +106,9 @@ test.describe.serial("Account › Security replaces the authenticator after a fr
     await fillField(page, "#password", TEST_PASSWORD);
     await page.getByRole("button", { name: /sign in/i }).click();
     await expect(page.getByRole("heading", { name: "Secure your account" })).toBeVisible();
-    secret = (await page.getByTestId("totp-secret").textContent())?.trim() || "";
+    secret = (await page.getByTestId("totp-secret").getAttribute("data-raw-secret"))?.trim()
+      || (await page.getByTestId("totp-secret").textContent())?.trim()
+      || "";
     expect(secret).not.toBe("");
     await fillField(page, "#code", currentCode(secret));
     await page.getByRole("button", { name: /enable two-factor authentication/i }).click();

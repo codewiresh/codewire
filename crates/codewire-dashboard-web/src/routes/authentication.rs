@@ -25,12 +25,10 @@ use crate::{
     },
     state::AppState,
     templates::{
-        AuthFormTemplate, AuthStatusTemplate, SetupTwoFactorTemplate, TwoFactorRecoveryTemplate,
+        AuthFormTemplate, AuthStatusTemplate, OnboardingChrome, OnboardingTwoFactorTemplate,
+        TwoFactorRecoveryTemplate,
     },
-    view::{
-        AuthFormSubmission, AuthFormView, AuthQuery, OAuthProviderLink, SetupTwoFactorView,
-        TwoFactorRecoveryView,
-    },
+    view::{AuthFormSubmission, AuthFormView, AuthQuery, OAuthProviderLink, TwoFactorRecoveryView},
 };
 
 mod sign_up;
@@ -178,10 +176,16 @@ struct ValidateTwoFactorRequest<'a> {
     token: &'a str,
 }
 
+fn default_onboarding_completed() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct AuthUserResponse {
     #[serde(default)]
     two_factor_enabled: bool,
+    #[serde(default = "default_onboarding_completed")]
+    onboarding_completed: bool,
 }
 
 #[derive(Deserialize)]
@@ -450,11 +454,10 @@ pub(super) async fn login_action(
         let response = redirect(auth_path("/two-factor", &form), &headers);
         return with_response_cookie(response, cookie);
     }
-    let target = if body
-        .user
-        .as_ref()
-        .is_some_and(|user| user.two_factor_enabled)
-    {
+    let target = if body.user.as_ref().is_some_and(|user| {
+        user.two_factor_enabled
+            || (!user.onboarding_completed && completion == crate::routes::DASHBOARD_PATH)
+    }) {
         completion
     } else {
         auth_url_for_target("/setup-2fa", &completion)
@@ -982,6 +985,39 @@ pub(super) async fn setup_two_factor(
     if identity.two_factor_enabled() {
         return redirect(target, &headers);
     }
+    let (org_slug, org_id) = super::onboarding::preferred_org(&state, &headers, &target).await;
+    let continuation_path = target
+        .split_once('?')
+        .map_or(target.as_str(), |(path, _)| path);
+    // First-run users always complete org creation and plan selection before
+    // reaching Step 3 (2FA), never getting interrupted by 2FA beforehand.
+    if !identity.onboarding_completed() && target == crate::routes::DASHBOARD_PATH {
+        if org_slug.is_empty() {
+            return redirect(
+                crate::routes::ONBOARDING_WORKSPACE_PATH.to_owned(),
+                &headers,
+            );
+        }
+        if let Ok(cookie) = canonical_cookie(&headers)
+            && !crate::billing_connect::organization_has_active_plan(&state, cookie, &org_id)
+                .await
+                .unwrap_or(false)
+        {
+            return redirect(format!("/{org_slug}/onboarding/plan"), &headers);
+        }
+    }
+    if !org_slug.is_empty() && continuation_path != OIDC_CALLBACK_PATH {
+        let default_next = format!("/{org_slug}/onboarding/code");
+        let destination = if (!identity.onboarding_completed()
+            && target == crate::routes::DASHBOARD_PATH)
+            || target == default_next
+        {
+            format!("/{org_slug}/onboarding/2fa")
+        } else {
+            auth_url_for_target(&format!("/{org_slug}/onboarding/2fa"), &target)
+        };
+        return redirect(destination, &headers);
+    }
     let cookie = match canonical_cookie(&headers) {
         Ok(cookie) => cookie,
         Err(()) => {
@@ -1015,9 +1051,13 @@ pub(super) async fn setup_two_factor(
         &state,
         &headers,
         StatusCode::OK,
-        &setup,
-        target,
-        String::new(),
+        TwoFactorSetupPage {
+            email: identity.email(),
+            org_slug: &org_slug,
+            setup: &setup,
+            return_to: &target,
+            error: "",
+        },
     )
 }
 
@@ -1073,14 +1113,26 @@ pub(super) async fn setup_two_factor_action(
         Ok(response) if response.status == StatusCode::UNAUTHORIZED => {
             redirect(auth_url_for_target("/login", &form.return_to), &headers)
         }
-        Ok(response) => setup_two_factor_response(
-            &state,
-            &headers,
-            response.status,
-            &setup,
-            safe_target(&form.return_to),
-            user_message(response.status, "two-factor-setup").to_owned(),
-        ),
+        Ok(response) => {
+            let target = safe_target(&form.return_to);
+            let email = authenticated_identity(&state, &headers)
+                .await
+                .map(|identity| identity.email().to_owned())
+                .unwrap_or_default();
+            let org_slug = super::onboarding::preferred_org_slug(&state, &headers, &target).await;
+            setup_two_factor_response(
+                &state,
+                &headers,
+                response.status,
+                TwoFactorSetupPage {
+                    email: &email,
+                    org_slug: &org_slug,
+                    setup: &setup,
+                    return_to: &target,
+                    error: user_message(response.status, "two-factor-setup"),
+                },
+            )
+        }
         Err(()) => error_page(WebError::IdentityUnavailable),
     }
 }
@@ -1133,31 +1185,58 @@ pub(super) fn totp_qr_svg(totp_uri: &str) -> Option<String> {
     })
 }
 
+struct TwoFactorSetupPage<'a> {
+    email: &'a str,
+    org_slug: &'a str,
+    setup: &'a TwoFactorEnableResponse,
+    return_to: &'a str,
+    error: &'a str,
+}
+
 fn setup_two_factor_response(
     state: &AppState,
     headers: &HeaderMap,
     status: StatusCode,
-    setup: &TwoFactorEnableResponse,
-    return_to: String,
-    error: String,
+    page: TwoFactorSetupPage<'_>,
 ) -> Response {
-    let Some(qr_svg) = totp_qr_svg(&setup.totp_uri) else {
+    let Some(qr_svg) = totp_qr_svg(&page.setup.totp_uri) else {
         return error_page(WebError::IdentityUnavailable);
     };
     let csrf = page_csrf_token(headers);
-    let continuation_path = return_to
+    let continuation_path = page
+        .return_to
         .split_once('?')
-        .map_or(return_to.as_str(), |(path, _)| path);
+        .map_or(page.return_to, |(path, _)| path);
     let ends_in_callback = continuation_path == OIDC_CALLBACK_PATH;
-    let view = SetupTwoFactorView {
+    let (grouped_secret, masked_secret) = super::onboarding::format_totp_secret(&page.setup.secret);
+    let chrome = OnboardingChrome {
+        step: 3,
+        email: page.email.to_owned(),
+        org_slug: page.org_slug.to_owned(),
         csrf_token: csrf.clone(),
-        return_to,
-        qr_svg,
-        secret: setup.secret.clone(),
-        error,
+        step_done: [
+            !page.org_slug.is_empty(),
+            !page.org_slug.is_empty(),
+            false,
+            false,
+            false,
+        ],
+        org_only: false,
     };
     let response = with_csrf_cookie(
-        render_template(status, SetupTwoFactorTemplate { view: &view }),
+        render_template(
+            status,
+            OnboardingTwoFactorTemplate {
+                chrome: &chrome,
+                two_factor_enabled: false,
+                return_to: page.return_to,
+                qr_svg: &qr_svg,
+                secret: &page.setup.secret,
+                grouped_secret: &grouped_secret,
+                masked_secret: &masked_secret,
+                error: page.error,
+            },
+        ),
         csrf_cookie(&state.public_origin, &csrf),
     );
     if ends_in_callback {

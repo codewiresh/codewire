@@ -15,7 +15,10 @@ use axum::{
 use buffa::Message as _;
 use codewire_proto::codewire::{
     console::v1::{GetBillingOverviewResponse, ListPaymentMethodsResponse},
-    v1::{ListOrganizationsResponse, OrgRole, Organization, OrganizationMembership},
+    v1::{
+        Credential, CredentialAuthenticationKind, CredentialStatus, ListCredentialsResponse,
+        ListOrganizationsResponse, OrgRole, Organization, OrganizationMembership,
+    },
 };
 
 use super::*;
@@ -26,13 +29,23 @@ struct MockBackend {
     two_factor_enabled: AtomicBool,
     onboarding_completed: AtomicBool,
     billing_enabled: AtomicBool,
+    has_active_plan: AtomicBool,
+    has_github: AtomicBool,
+    has_ai: AtomicBool,
     has_org: AtomicBool,
+    has_second_org: AtomicBool,
     fail_complete_onboarding: AtomicBool,
+    verify_2fa_succeeds: AtomicBool,
     complete_onboarding_calls: AtomicUsize,
     two_factor_enable_calls: AtomicUsize,
+    github_complete_calls: AtomicUsize,
 }
 
-async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_with_github(
+    backend: Arc<MockBackend>,
+    github_app_slug: &str,
+    github_app_client_id: &str,
+) -> (AppState, String, tokio::task::JoinHandle<()>) {
     let router = Router::new().fallback(any(move |uri: Uri| {
         let backend = backend.clone();
         async move {
@@ -50,6 +63,33 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
                 return (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+                    .into_response();
+            }
+            if path == "/api/auth/sign-in" {
+                let body = serde_json::json!({
+                    "user": {
+                        "id": "user-1",
+                        "email": "test@example.test",
+                        "name": "Test User",
+                        "two_factor_enabled": backend.two_factor_enabled.load(Ordering::SeqCst),
+                        "onboarding_completed": backend.onboarding_completed.load(Ordering::SeqCst),
+                    },
+                    "session": {
+                        "id": "sess-1",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                });
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (
+                            header::SET_COOKIE,
+                            "codewire.session_token=synthetic; Path=/; HttpOnly; SameSite=Lax",
+                        ),
+                    ],
                     body.to_string(),
                 )
                     .into_response();
@@ -76,6 +116,7 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
                 let body = serde_json::json!({
                     "totpUri": format!("otpauth://totp/Codewire:live?secret={mock_code}&issuer=Codewire"),
                     "secret": mock_code,
+                    "backupCodes": ["CODE-1", "CODE-2"],
                 });
                 return (
                     StatusCode::OK,
@@ -84,11 +125,28 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
                 )
                     .into_response();
             }
+            if path == "/api/auth/two-factor/verify" {
+                if backend.verify_2fa_succeeds.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"enabled":true}"#,
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":"invalid code"}"#,
+                )
+                    .into_response();
+            }
             if path.ends_with("/ListOrganizations") {
-                let organizations = if backend.has_org.load(Ordering::SeqCst) {
-                    vec![OrganizationMembership {
+                let mut organizations = Vec::new();
+                if backend.has_org.load(Ordering::SeqCst) {
+                    organizations.push(OrganizationMembership {
                         organization: Some(Organization {
-                            id: "org-1".into(),
+                            id: "6bf8d155e84c4fc5b479b17022fe41dd".into(),
                             name: "Example Org".into(),
                             slug: "example-org".into(),
                             ..Default::default()
@@ -96,10 +154,21 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
                         .into(),
                         role: OrgRole::Owner.into(),
                         ..Default::default()
-                    }]
-                } else {
-                    Vec::new()
-                };
+                    });
+                }
+                if backend.has_second_org.load(Ordering::SeqCst) {
+                    organizations.push(OrganizationMembership {
+                        organization: Some(Organization {
+                            id: "7bf8d155e84c4fc5b479b17022fe41de".into(),
+                            name: "Second Org".into(),
+                            slug: "second-org".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        role: OrgRole::Owner.into(),
+                        ..Default::default()
+                    });
+                }
                 let bytes = ListOrganizationsResponse {
                     organizations,
                     ..Default::default()
@@ -112,9 +181,87 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
                 )
                     .into_response();
             }
+            if path.ends_with("/ListCredentials") {
+                let mut credentials = Vec::new();
+                if backend.has_github.load(Ordering::SeqCst) {
+                    credentials.push(Credential {
+                        id: "cred-gh".into(),
+                        provider: "github".into(),
+                        authentication_kind: CredentialAuthenticationKind::Oauth.into(),
+                        status: CredentialStatus::Active.into(),
+                        ..Default::default()
+                    });
+                }
+                if backend.has_ai.load(Ordering::SeqCst) {
+                    credentials.push(Credential {
+                        id: "cred-ai".into(),
+                        provider: "claude".into(),
+                        authentication_kind: CredentialAuthenticationKind::ClaudeSignIn.into(),
+                        status: CredentialStatus::Active.into(),
+                        ..Default::default()
+                    });
+                }
+                let bytes = ListCredentialsResponse {
+                    credentials,
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/CreateOrganization")
+                || path.ends_with("/ListEnvironments")
+                || path.ends_with("/ListCredentialProfiles")
+                || path.ends_with("/ListSecretProjects")
+                || path.ends_with("/ListPresets")
+                || path.ends_with("/ListUserSecrets")
+            {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    Vec::<u8>::new(),
+                )
+                    .into_response();
+            }
+            if path.ends_with("/CompleteGithubAppAuthorization") {
+                backend.github_complete_calls.fetch_add(1, Ordering::SeqCst);
+                let bytes = codewire_proto::codewire::v1::CompleteGithubAppAuthorizationResponse {
+                    credential: Some(Credential {
+                        id: "00000000-0000-4000-8000-000000000001".into(),
+                        name: "octocat".into(),
+                        provider: "github".into(),
+                        authentication_kind: CredentialAuthenticationKind::Oauth.into(),
+                        status: CredentialStatus::Active.into(),
+                        account_hint: Some("octocat".into()),
+                        revocation_generation: 1,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
             if path.ends_with("/GetBillingOverview") {
+                let has_plan = backend.has_active_plan.load(Ordering::SeqCst);
                 let bytes = GetBillingOverviewResponse {
                     billing_enabled: backend.billing_enabled.load(Ordering::SeqCst),
+                    plan: if has_plan { "pro".into() } else { String::new() },
+                    status: if has_plan {
+                        "active".into()
+                    } else {
+                        String::new()
+                    },
+                    active_subscriptions: i32::from(has_plan),
                     ..Default::default()
                 }
                 .encode_to_vec();
@@ -151,17 +298,22 @@ async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHa
         api_origin: origin.parse().unwrap(),
         credential_origin: origin.parse().unwrap(),
         identity_origin_string: origin.clone(),
-        browser_api_origin: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
         billing_origin: origin.parse().unwrap(),
         docs_root: Default::default(),
         confidential_storage_enabled: false,
         turnstile_site_key: String::new(),
-        github_app_slug: String::new(),
-        github_app_client_id: String::new(),
+        github_app_slug: github_app_slug.into(),
+        github_app_client_id: github_app_client_id.into(),
         support_email: None,
         updates_site: None,
         analytics: None,
     });
+    (state, origin, server)
+}
+
+async fn spawn_mock(backend: Arc<MockBackend>) -> (AppState, tokio::task::JoinHandle<()>) {
+    let (state, _, server) = spawn_mock_with_github(backend, "", "").await;
     (state, server)
 }
 
@@ -218,6 +370,8 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         email: "user@example.test".into(),
         org_slug: "example-org".into(),
         csrf_token: "csrf-token".into(),
+        step_done: [true, true, true, false, false],
+        org_only: false,
     };
     let form = OrganizationFormView::default();
     let c1 = chrome_with_org(1);
@@ -252,6 +406,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
             OnboardingTwoFactorTemplate {
                 chrome: &c3,
                 two_factor_enabled: false,
+                return_to: "/example-org/onboarding/code",
                 qr_svg: "<svg></svg>",
                 secret: "AAAAAAAAAAAAAAAA",
                 grouped_secret: "AAAA AAAA AAAA AAAA",
@@ -323,6 +478,8 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         email: "new@example.test".into(),
         org_slug: String::new(),
         csrf_token: "csrf-token".into(),
+        step_done: [false; 5],
+        org_only: false,
     };
     let html = OnboardingWorkspaceTemplate {
         chrome: &no_org,
@@ -339,63 +496,169 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
             .count(),
         4
     );
+
+    // Step 3 dot stays unfinished on Step 4/5 while two_factor_enabled is false.
+    let skipped_2fa = OnboardingChrome {
+        step: 4,
+        email: "user@example.test".into(),
+        org_slug: "example-org".into(),
+        csrf_token: "csrf-token".into(),
+        step_done: [true, true, false, false, false],
+        org_only: false,
+    };
+    let step4_html = OnboardingCodeTemplate {
+        chrome: &skipped_2fa,
+        github_connected: false,
+        ssh_connected: false,
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(step4_html.contains("Connect GitHub, Git, and SSH"));
+    assert!(!step4_html.contains("Connect your code"));
+    assert!(step4_html.contains(
+        r#"href="/example-org/onboarding/2fa" aria-label="Step 3: Secure your account"></a>"#
+    ));
+    assert!(
+        step4_html.contains(r#"action="/example-org/onboarding/code/_actions/github/authorize""#)
+    );
 }
 
 #[tokio::test]
-async fn workspace_page_populates_first_org_slug_for_step_dots() {
+async fn workspace_page_routes_existing_org_users_to_first_incomplete_step() {
     let backend = Arc::new(MockBackend {
-        has_org: AtomicBool::new(true),
+        has_org: AtomicBool::new(false),
+        billing_enabled: AtomicBool::new(true),
         ..Default::default()
     });
-    let (state, server) = spawn_mock(backend).await;
+    let (state, server) = spawn_mock(backend.clone()).await;
     let (headers, _) = browser_headers();
-    let response = workspace_page(State(state), headers).await;
+
+    // Without an organization, Step 1 renders normally.
+    let response = workspace_page(State(state.clone()), headers.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_string(response).await;
+    assert!(html.contains("Name your organization"));
+
+    // Once an org exists without a plan, Step 1 routes directly to Step 2.
+    backend.has_org.store(true, Ordering::SeqCst);
+    let redirect_plan = workspace_page(State(state), headers).await;
+    assert_eq!(redirect_plan.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        html.matches(r#"<a class="cw-onboarding-step-dot""#).count(),
-        5
+        redirect_plan.headers().get(header::LOCATION).unwrap(),
+        "/example-org/onboarding/plan"
     );
-    assert!(html.contains(r#"href="/example-org/onboarding/plan""#));
-    assert!(html.contains(r#"href="/example-org/onboarding/ai""#));
     server.abort();
 }
 
 #[tokio::test]
-async fn dismiss_action_validates_csrf_marks_complete_best_effort_and_redirects() {
+async fn dismiss_action_validates_csrf_preserves_2fa_gate_and_lands_on_real_org_route() {
     let backend = Arc::new(MockBackend {
         has_org: AtomicBool::new(true),
+        two_factor_enabled: AtomicBool::new(false),
         onboarding_completed: AtomicBool::new(false),
         ..Default::default()
     });
-    let (state, server) = spawn_mock(backend.clone()).await;
+    let (state, origin, server) = spawn_mock_with_github(backend.clone(), "", "").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
     let (headers, csrf) = browser_headers();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
 
     // Missing/wrong CSRF is rejected.
     let rejected = dismiss_action(
         State(state.clone()),
         headers.clone(),
-        Form(crate::view::CsrfSubmission {
+        Form(DismissSubmission {
             csrf: "wrong".into(),
+            org: String::new(),
         }),
     )
     .await;
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
     assert_eq!(backend.complete_onboarding_calls.load(Ordering::SeqCst), 0);
 
-    // Valid CSRF calls complete-onboarding and redirects to /{org_slug}/sandboxes/.
-    let response = dismiss_action(
+    // Dismissing BEFORE 2FA does NOT mark onboarding complete; landing on /example-org/ enforces 2FA and re-opens 2FA onboarding.
+    let pre_2fa = dismiss_action(
         State(state.clone()),
         headers.clone(),
-        Form(crate::view::CsrfSubmission { csrf: csrf.clone() }),
+        Form(DismissSubmission {
+            csrf: csrf.clone(),
+            org: "example-org".into(),
+        }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(pre_2fa.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        response.headers().get(header::LOCATION).unwrap(),
-        "/example-org/sandboxes/"
+        pre_2fa.headers().get(header::LOCATION).unwrap(),
+        "/example-org/"
+    );
+    assert_eq!(backend.complete_onboarding_calls.load(Ordering::SeqCst), 0);
+
+    let gated = client
+        .get(format!("{web_origin}/example-org/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gated.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        gated.headers()[header::LOCATION],
+        "/setup-2fa?return_to=%2Fexample-org%2F"
+    );
+
+    // Dismissing AFTER 2FA marks complete and lands on /example-org/, which is a real 200 OK route (never 404).
+    backend.two_factor_enabled.store(true, Ordering::SeqCst);
+    let post_2fa = dismiss_action(
+        State(state.clone()),
+        headers.clone(),
+        Form(DismissSubmission {
+            csrf: csrf.clone(),
+            org: "example-org".into(),
+        }),
+    )
+    .await;
+    assert_eq!(post_2fa.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        post_2fa.headers().get(header::LOCATION).unwrap(),
+        "/example-org/"
     );
     assert_eq!(backend.complete_onboarding_calls.load(Ordering::SeqCst), 1);
+
+    let org_home = client
+        .get(format!("{web_origin}/example-org/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_home.status(), StatusCode::OK);
 
     // Even if complete-onboarding fails and the user has no org, dismiss still redirects cleanly to /.
     backend
@@ -405,26 +668,31 @@ async fn dismiss_action_validates_csrf_marks_complete_best_effort_and_redirects(
     let fallback = dismiss_action(
         State(state),
         headers,
-        Form(crate::view::CsrfSubmission { csrf }),
+        Form(DismissSubmission {
+            csrf,
+            org: String::new(),
+        }),
     )
     .await;
     assert_eq!(fallback.status(), StatusCode::SEE_OTHER);
     assert_eq!(fallback.headers().get(header::LOCATION).unwrap(), "/");
+    web.abort();
     server.abort();
 }
 
 #[tokio::test]
-async fn direct_visits_to_plan_and_2fa_render_even_for_already_enrolled_users() {
+async fn plan_and_2fa_skip_completed_steps_and_render_incomplete_steps() {
     let backend = Arc::new(MockBackend {
         has_org: AtomicBool::new(true),
-        two_factor_enabled: AtomicBool::new(true),
-        billing_enabled: AtomicBool::new(false),
+        two_factor_enabled: AtomicBool::new(false),
+        billing_enabled: AtomicBool::new(true),
+        has_active_plan: AtomicBool::new(false),
         ..Default::default()
     });
     let (state, server) = spawn_mock(backend.clone()).await;
     let (headers, csrf) = browser_headers();
 
-    // GET /{slug}/onboarding/plan renders the plan cards even when billing is disabled.
+    // GET /{slug}/onboarding/plan renders the plan cards when billing is enabled and no plan is chosen yet.
     let plan = plan_page(
         State(state.clone()),
         Path("example-org".into()),
@@ -436,28 +704,11 @@ async fn direct_visits_to_plan_and_2fa_render_even_for_already_enrolled_users() 
     let plan_html = body_string(plan).await;
     assert!(plan_html.contains("Choose a plan to unlock Cloud"));
 
-    // GET /{slug}/onboarding/2fa renders an honest read-only enabled state without mutating 2FA or showing a fake setup form.
-    let two_fa = two_factor_page(
-        State(state.clone()),
-        Path("example-org".into()),
-        headers.clone(),
-    )
-    .await;
-    assert_eq!(two_fa.status(), StatusCode::OK);
-    let two_fa_html = body_string(two_fa).await;
-    assert!(two_fa_html.contains("Secure your account"));
-    assert!(two_fa_html.contains("Two-factor authentication is enabled on your account"));
-    assert!(two_fa_html.contains(r#"href="/example-org/onboarding/code""#));
-    assert!(two_fa_html.contains(r#"href="/settings/security/""#));
-    assert!(!two_fa_html.contains("/setup-2fa/_actions/verify"));
-    assert!(!two_fa_html.contains("data-totp-secret-display"));
-    assert_eq!(backend.two_factor_enable_calls.load(Ordering::SeqCst), 0);
-
     // When 2FA is not yet enabled, GET /{slug}/onboarding/2fa initiates live TOTP setup.
-    backend.two_factor_enabled.store(false, Ordering::SeqCst);
     let two_fa_setup = two_factor_page(
         State(state.clone()),
         Path("example-org".into()),
+        Query(TwoFactorQuery::default()),
         headers.clone(),
     )
     .await;
@@ -466,9 +717,39 @@ async fn direct_visits_to_plan_and_2fa_render_even_for_already_enrolled_users() 
     assert!(two_fa_setup_html.contains(r#"action="/setup-2fa/_actions/verify""#));
     assert!(two_fa_setup_html.contains("AAAA •••• •••• AAAA"));
     assert_eq!(backend.two_factor_enable_calls.load(Ordering::SeqCst), 1);
-    backend.two_factor_enabled.store(true, Ordering::SeqCst);
 
-    // Step 2 POST action still skips straight to /{slug}/onboarding/code when 2FA is already enabled.
+    // Once plan + 2FA are already done, visiting /onboarding/plan or /onboarding/2fa skips straight to /onboarding/code without mutating 2FA.
+    backend.has_active_plan.store(true, Ordering::SeqCst);
+    backend.two_factor_enabled.store(true, Ordering::SeqCst);
+    let plan_skip = plan_page(
+        State(state.clone()),
+        Path("example-org".into()),
+        Query(PlanQuery::default()),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(plan_skip.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        plan_skip.headers().get(header::LOCATION).unwrap(),
+        "/example-org/onboarding/code"
+    );
+
+    let two_fa_skip = two_factor_page(
+        State(state.clone()),
+        Path("example-org".into()),
+        Query(TwoFactorQuery::default()),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(two_fa_skip.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        two_fa_skip.headers().get(header::LOCATION).unwrap(),
+        "/example-org/onboarding/code"
+    );
+    assert_eq!(backend.two_factor_enable_calls.load(Ordering::SeqCst), 1);
+
+    // Step 2 POST action skips straight to /{slug}/onboarding/code when 2FA is already enabled and billing is disabled.
+    backend.billing_enabled.store(false, Ordering::SeqCst);
     let choose = choose_plan_action(
         State(state),
         Path("example-org".into()),
@@ -476,6 +757,7 @@ async fn direct_visits_to_plan_and_2fa_render_even_for_already_enrolled_users() 
         Form(ChoosePlanSubmission {
             csrf,
             plan: "payg".into(),
+            flow: String::new(),
         }),
     )
     .await;
@@ -485,4 +767,515 @@ async fn direct_visits_to_plan_and_2fa_render_even_for_already_enrolled_users() 
         "/example-org/onboarding/code"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn first_run_sign_in_starts_at_workspace_and_2fa_enforced_routes_reopen_onboarding_2fa() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(false),
+        two_factor_enabled: AtomicBool::new(false),
+        onboarding_completed: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let (_, origin, mock) = spawn_mock_with_github(backend.clone(), "", "").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+
+    // 1. First-run sign-in (onboarding_completed=false, 2FA off) goes to /dashboard/ -> /onboarding/workspace, never /setup-2fa.
+    let sign_in = client
+        .post(format!("{web_origin}/login/_actions/sign-in"))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "_csrf={csrf}&email=test%40example.test&password=pass"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sign_in.status(), StatusCode::SEE_OTHER);
+    assert_eq!(sign_in.headers()[header::LOCATION], "/dashboard/");
+
+    let dash = client
+        .get(format!("{web_origin}/dashboard/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::SEE_OTHER);
+    assert_eq!(dash.headers()[header::LOCATION], "/onboarding/workspace");
+
+    // 2. Direct /setup-2fa?return_to=%2Fdashboard%2F for a first-run user with no org also routes to /onboarding/workspace.
+    let pre_org = client
+        .get(format!("{web_origin}/setup-2fa?return_to=%2Fdashboard%2F"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_org.status(), StatusCode::SEE_OTHER);
+    assert_eq!(pre_org.headers()[header::LOCATION], "/onboarding/workspace");
+
+    // 3. Once the user has an org, hitting a 2FA-enforced route or /setup-2fa re-opens /{slug}/onboarding/2fa.
+    backend.has_org.store(true, Ordering::SeqCst);
+    let gated = client
+        .get(format!("{web_origin}/setup-2fa?return_to=%2Fsettings%2F"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gated.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        gated.headers()[header::LOCATION],
+        "/example-org/onboarding/2fa?return_to=%2Fsettings%2F"
+    );
+
+    // 4. Invalid 6-digit code re-renders the onboarding 2FA design (never legacy setup-two-factor.html).
+    let bad_code = client
+        .post(format!("{web_origin}/setup-2fa/_actions/verify"))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "_csrf={csrf}&return_to=%2Fexample-org%2Fonboarding%2Fcode&code=000000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_code.status(), StatusCode::BAD_REQUEST);
+    let bad_html = bad_code.text().await.unwrap();
+    assert!(bad_html.contains(r#"data-route="onboarding-2fa""#));
+    assert!(bad_html.contains("data-totp-secret-display"));
+    assert!(bad_html.contains("cw-alert--error"));
+    assert!(!bad_html.contains(r#"data-route="setup-two-factor""#));
+
+    // 5. Already-onboarded user with no org hitting /setup-2fa renders the onboarding 2FA design directly.
+    backend.has_org.store(false, Ordering::SeqCst);
+    backend.onboarding_completed.store(true, Ordering::SeqCst);
+    let no_org_setup = client
+        .get(format!("{web_origin}/setup-2fa?return_to=%2Fdashboard%2F"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_org_setup.status(), StatusCode::OK);
+    let no_org_html = no_org_setup.text().await.unwrap();
+    assert!(no_org_html.contains(r#"data-route="onboarding-2fa""#));
+    assert!(no_org_html.contains("data-totp-secret-display"));
+
+    web.abort();
+    mock.abort();
+}
+
+#[tokio::test]
+async fn already_onboarded_new_org_routes_to_plan_only_and_finishes_on_org_home() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(true),
+        has_second_org: AtomicBool::new(true),
+        two_factor_enabled: AtomicBool::new(true),
+        onboarding_completed: AtomicBool::new(true),
+        billing_enabled: AtomicBool::new(true),
+        has_active_plan: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let (state, origin, mock) = spawn_mock_with_github(backend.clone(), "", "").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (headers, csrf) = browser_headers();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+
+    // 1. POST /organizations/_actions/create routes to /{slug}/onboarding/plan?flow=org.
+    let created = client
+        .post(format!("{web_origin}/organizations/_actions/create"))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}&name=Second+Org&slug=second-org"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        created.headers()[header::LOCATION],
+        "/second-org/onboarding/plan?flow=org"
+    );
+
+    // 2. GET /second-org/onboarding/plan?flow=org shows 2-step stepper and Skip link to /second-org/.
+    let plan = plan_page(
+        State(state.clone()),
+        Path("second-org".into()),
+        Query(PlanQuery {
+            flow: "org".into(),
+            ..Default::default()
+        }),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(plan.status(), StatusCode::OK);
+    let plan_html = body_string(plan).await;
+    assert!(plan_html.contains(r#"aria-label="Step 2 of 2""#));
+    assert!(plan_html.contains(r#"href="/second-org/">Skip for now</a>"#));
+    assert!(plan_html.contains(r#"name="flow" value="org""#));
+    assert!(!plan_html.contains("/onboarding/2fa"));
+    assert!(!plan_html.contains("/onboarding/code"));
+    assert!(!plan_html.contains("/onboarding/ai"));
+
+    // 3. Choosing a plan in org-only flow lands directly on /second-org/.
+    backend.billing_enabled.store(false, Ordering::SeqCst);
+    let chosen = choose_plan_action(
+        State(state.clone()),
+        Path("second-org".into()),
+        headers.clone(),
+        Form(ChoosePlanSubmission {
+            csrf: csrf.clone(),
+            plan: "payg".into(),
+            flow: "org".into(),
+        }),
+    )
+    .await;
+    assert_eq!(chosen.status(), StatusCode::SEE_OTHER);
+    assert_eq!(chosen.headers()[header::LOCATION], "/second-org/");
+
+    // 4. Dismissing from /second-org/onboarding/plan?flow=org also lands on /second-org/ (not example-org).
+    let dismissed = dismiss_action(
+        State(state),
+        headers,
+        Form(DismissSubmission {
+            csrf,
+            org: "second-org".into(),
+        }),
+    )
+    .await;
+    assert_eq!(dismissed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(dismissed.headers()[header::LOCATION], "/second-org/");
+
+    web.abort();
+    mock.abort();
+}
+
+#[tokio::test]
+async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_to_step() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(true),
+        two_factor_enabled: AtomicBool::new(true),
+        onboarding_completed: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let (_, origin, mock) =
+        spawn_mock_with_github(backend.clone(), "codewire-dev", "Iv1.testclient").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: "codewire-dev".into(),
+        github_app_client_id: "Iv1.testclient".into(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+
+    // 1. Step 4 allows form-action to https://github.com and renders direct POST form + updated copy.
+    let page = client
+        .get(format!("{web_origin}/example-org/onboarding/code"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let csp = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("form-action 'self' https://github.com"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Connect GitHub, Git, and SSH"));
+    assert!(!html.contains("Connect your code"));
+    assert!(html.contains(r#"action="/example-org/onboarding/code/_actions/github/authorize""#));
+
+    // 2. Posting Connect GitHub redirects straight to GitHub OAuth with the browser-bound callback cookie.
+    let auth = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/code/_actions/github/authorize"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::SEE_OTHER);
+    let location = auth.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(location.starts_with("https://github.com/login/oauth/authorize?"));
+    let parsed = url::Url::parse(&location).unwrap();
+    let oauth_state = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let auth_cookie = auth
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("codewire_github_app_authorization="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 3. GitHub callback returns directly to /example-org/onboarding/code.
+    let callback = client
+        .get(format!(
+            "{web_origin}/api/v1/github/oauth/callback?code=gh-code-123&state={oauth_state}"
+        ))
+        .header(header::COOKIE, format!("{cookie}; {auth_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        callback.headers()[header::LOCATION],
+        "/example-org/onboarding/code"
+    );
+    assert_eq!(backend.github_complete_calls.load(Ordering::SeqCst), 1);
+
+    web.abort();
+    mock.abort();
+}
+
+#[tokio::test]
+async fn onboarding_entry_and_dashboard_route_deterministically_from_live_state() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(false),
+        billing_enabled: AtomicBool::new(true),
+        has_active_plan: AtomicBool::new(false),
+        two_factor_enabled: AtomicBool::new(false),
+        has_github: AtomicBool::new(false),
+        has_ai: AtomicBool::new(false),
+        onboarding_completed: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let (_, origin, mock) = spawn_mock_with_github(backend.clone(), "", "").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+
+    // Helper: assert /onboarding, /onboarding/, and /dashboard/ all land on expected target.
+    let assert_entry = |expected: &'static str| {
+        let client = &client;
+        let web_origin = &web_origin;
+        let cookie = &cookie;
+        async move {
+            for path in ["/onboarding", "/onboarding/", "/dashboard/"] {
+                let res = client
+                    .get(format!("{web_origin}{path}"))
+                    .header(header::COOKIE, cookie)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::SEE_OTHER, "path={path}");
+                assert_eq!(res.headers()[header::LOCATION], expected, "path={path}");
+            }
+        }
+    };
+
+    // State 0: no org -> Step 1 (/onboarding/workspace).
+    assert_entry("/onboarding/workspace").await;
+
+    // State 1: org exists, no plan -> Step 2 (/{slug}/onboarding/plan).
+    backend.has_org.store(true, Ordering::SeqCst);
+    assert_entry("/example-org/onboarding/plan").await;
+
+    // State 2: org + active plan, no 2FA -> Step 3 (/{slug}/onboarding/2fa).
+    backend.has_active_plan.store(true, Ordering::SeqCst);
+    assert_entry("/example-org/onboarding/2fa").await;
+
+    // State 3: org + active plan + 2FA, no GitHub/SSH -> Step 4 (/{slug}/onboarding/code).
+    backend.two_factor_enabled.store(true, Ordering::SeqCst);
+    assert_entry("/example-org/onboarding/code").await;
+
+    // State 4: org + active plan + 2FA + GitHub, no AI -> Step 5 (/{slug}/onboarding/ai).
+    // Crucially, NEVER bounces back to /onboarding/plan, /onboarding/2fa, or /onboarding/code!
+    backend.has_github.store(true, Ordering::SeqCst);
+    assert_entry("/example-org/onboarding/ai").await;
+    for completed_url in [
+        "/onboarding/workspace",
+        "/example-org/onboarding/plan",
+        "/example-org/onboarding/2fa",
+        "/example-org/onboarding/code",
+    ] {
+        let res = client
+            .get(format!("{web_origin}{completed_url}"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "url={completed_url}");
+        assert_eq!(
+            res.headers()[header::LOCATION],
+            "/example-org/onboarding/ai",
+            "url={completed_url}"
+        );
+    }
+
+    // Step 5 renders accurate live step_done dots (1..=4 done, 5 current).
+    let ai_page_res = client
+        .get(format!("{web_origin}/example-org/onboarding/ai"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_page_res.status(), StatusCode::OK);
+    let ai_html = ai_page_res.text().await.unwrap();
+    assert_eq!(ai_html.matches(r#"data-state="done""#).count(), 4);
+    assert_eq!(ai_html.matches(r#"data-state="current""#).count(), 1);
+
+    // POST /{slug}/onboarding/_actions/complete lands on /example-org/ (real 200 OK route, NOT /sandboxes/).
+    let completed = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/_actions/complete"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(completed.headers()[header::LOCATION], "/example-org/");
+
+    // State 5: all 5 steps complete (including AI) -> /onboarding, /onboarding/, /dashboard/ land cleanly on /example-org/ (200 OK).
+    backend.has_ai.store(true, Ordering::SeqCst);
+    assert_entry("/example-org/").await;
+    let org_home = client
+        .get(format!("{web_origin}/example-org/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_home.status(), StatusCode::OK);
+
+    // Unauthenticated GET /onboarding redirects to /login?return_to=%2Fonboarding.
+    let unauth = client
+        .get(format!("{web_origin}/onboarding"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        unauth.headers()[header::LOCATION],
+        "/login?return_to=%2Fonboarding"
+    );
+
+    web.abort();
+    mock.abort();
 }

@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Connect your code · Codewire</title>
+    <title>Connect GitHub, Git, and SSH · Codewire</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
@@ -14,7 +14,7 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-code-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-code-title">Connect your code</h1>
+          <h1 id="onboarding-code-title">Connect GitHub, Git, and SSH</h1>
           <p class="cw-onboarding-subtitle">Give sandboxes access to clone private repositories and push pull requests.</p>
         </header>
         {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
@@ -25,14 +25,17 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-github"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">GitHub</h2>
+                <h2 class="cw-onboarding-provider-title">Connect GitHub</h2>
                 <p class="cw-onboarding-provider-desc">Install the GitHub App to pick repositories and open PRs.</p>
               </div>
             </div>
             {% if github_connected %}
             <span class="cw-badge" data-tone="success">Connected</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">Connect</a>
+            <form method="post" action="/{{ chrome.org_slug }}/onboarding/code/_actions/github/authorize">
+              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit">Connect GitHub</button>
+            </form>
             {% endif %}
           </div>
 
@@ -42,14 +45,14 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">SSH key</h2>
+                <h2 class="cw-onboarding-provider-title">Connect Git &amp; SSH</h2>
                 <p class="cw-onboarding-provider-desc">Works with GitLab, Bitbucket, Forgejo, or any Git host.</p>
               </div>
             </div>
             {% if ssh_connected %}
             <span class="cw-badge" data-tone="success">Key added</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">Add key</a>
+            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">Add SSH key</a>
             {% endif %}
           </div>
         </div>

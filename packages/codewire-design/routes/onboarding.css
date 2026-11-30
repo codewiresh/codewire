@@ -483,6 +483,11 @@ a.cw-onboarding-step-dot:hover {
   border-bottom: var(--border-width) solid var(--border-subtle);
 }
 
+.cw-onboarding-provider-row form {
+  margin: 0;
+  flex-shrink: 0;
+}
+
 .cw-onboarding-provider-row:last-child {
   border-bottom: 0;
 }

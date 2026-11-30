@@ -13,29 +13,40 @@ use crate::{
     response::{HTMX_REQUEST, login_redirect, safe_auth_continuation, two_factor_redirect},
     templates::{
         AdminAccountsTemplate, AdminAuditTemplate, AdminFeedbackTemplate,
-        AdminOrganizationTemplate, AdminOrganizationsTemplate, OrganizationFormTemplate,
-        OrganizationListTemplate, SetupTwoFactorTemplate, TwoFactorRecoveryTemplate,
+        AdminOrganizationTemplate, AdminOrganizationsTemplate, OnboardingChrome,
+        OnboardingTwoFactorTemplate, OrganizationFormTemplate, OrganizationListTemplate,
+        TwoFactorRecoveryTemplate,
     },
     transport::browser_headers,
     view::{
         AccountAccessView, DashboardView, OrganizationFormView, OrganizationRow,
-        SetupTwoFactorView, TwoFactorRecoveryView, apply_organization_error,
-        valid_organization_slug, validate_organization_form,
+        TwoFactorRecoveryView, apply_organization_error, valid_organization_slug,
+        validate_organization_form,
     },
 };
 
 #[test]
 fn two_factor_template_exposes_an_escaped_manual_setup_key() {
-    let view = SetupTwoFactorView {
+    let chrome = OnboardingChrome {
+        step: 3,
+        email: "user@example.test".into(),
+        org_slug: "example-org".into(),
         csrf_token: "csrf-token".into(),
-        return_to: "/dashboard".into(),
-        qr_svg: "<svg aria-hidden=\"true\"></svg>".into(),
-        secret: "<unsafe-secret>".into(),
-        error: String::new(),
+        step_done: [true, true, false, false, false],
+        org_only: false,
     };
-    let body = SetupTwoFactorTemplate { view: &view }
-        .render()
-        .expect("render two-factor setup page");
+    let body = OnboardingTwoFactorTemplate {
+        chrome: &chrome,
+        two_factor_enabled: false,
+        return_to: "/dashboard",
+        qr_svg: "<svg aria-hidden=\"true\"></svg>",
+        secret: "<unsafe-secret>",
+        grouped_secret: "<unsafe-secret>",
+        masked_secret: "<unsafe-secret>",
+        error: "",
+    }
+    .render()
+    .expect("render two-factor setup page");
 
     assert!(body.contains("data-testid=\"totp-secret\""));
     assert!(!body.contains("<unsafe-secret>"));

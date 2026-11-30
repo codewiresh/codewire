@@ -1109,9 +1109,46 @@ fn plan_card_summary(overview: &GetBillingOverviewResponse, default_card: &str) 
     }
 }
 
+/// Whether `overview` shows the organization has already satisfied onboarding
+/// Step 2 (either billing is disabled/unmetered, an active/trialing/past_due
+/// plan is chosen, or an active subscription exists).
+pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) -> bool {
+    if !overview.billing_enabled || overview.unmetered {
+        return true;
+    }
+    let plan = overview.plan.trim().to_ascii_lowercase();
+    let status = overview.status.trim().to_ascii_lowercase();
+    let has_named_plan = matches!(plan.as_str(), "payg" | "pro" | "max")
+        && (status.is_empty() || matches!(status.as_str(), "active" | "trialing" | "past_due"));
+    has_named_plan || overview.active_subscriptions > 0
+}
+
+/// Lightweight check for whether an organization has already satisfied the
+/// onboarding plan step, without fetching Stripe payment methods.
+pub(crate) async fn organization_has_active_plan(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+) -> Result<bool, crate::error::WebError> {
+    let billing = client(state, cookie);
+    let overview = billing
+        .get_billing_overview(GetBillingOverviewRequest {
+            org_id: org_id.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| match error.code {
+            connectrpc::ErrorCode::Unauthenticated => crate::error::WebError::Unauthorized,
+            _ => crate::error::WebError::Connect(error),
+        })?
+        .into_owned();
+    Ok(overview_has_active_plan(&overview))
+}
+
 /// Reads the minimal billing overview and Stripe publishable key for onboarding Step 2 (#6659).
 pub(crate) struct OnboardingBillingFacts {
     pub(crate) billing_enabled: bool,
+    pub(crate) has_active_plan: bool,
     pub(crate) has_payment_method: bool,
     pub(crate) stripe_publishable_key: String,
 }
@@ -1137,9 +1174,11 @@ pub(crate) async fn onboarding_billing_facts(
             _ => crate::error::WebError::Connect(error),
         })?
         .into_owned();
+    let has_active_plan = overview_has_active_plan(&overview);
     if !overview.billing_enabled {
         return Ok(OnboardingBillingFacts {
             billing_enabled: false,
+            has_active_plan,
             has_payment_method: false,
             stripe_publishable_key: String::new(),
         });
@@ -1161,6 +1200,7 @@ pub(crate) async fn onboarding_billing_facts(
     };
     Ok(OnboardingBillingFacts {
         billing_enabled: overview.billing_enabled,
+        has_active_plan,
         has_payment_method: overview.has_payment_method,
         stripe_publishable_key: publishable_key,
     })

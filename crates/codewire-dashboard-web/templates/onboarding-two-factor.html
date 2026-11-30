@@ -34,14 +34,14 @@
             <span class="cw-badge" data-tone="success">Enabled</span>
           </div>
         </div>
-        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/code">Continue</a>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="{{ return_to }}">Continue</a>
         <div class="cw-onboarding-skip">
           <a class="cw-link-button" href="/settings/security/">Manage two-factor authentication</a>
         </div>
         {% else %}
         <form method="post" action="/setup-2fa/_actions/verify">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-          <input type="hidden" name="return_to" value="/{{ chrome.org_slug }}/onboarding/code">
+          <input type="hidden" name="return_to" value="{{ return_to }}">
           <div class="cw-onboarding-totp">
             <div class="cw-onboarding-qr" aria-label="Authenticator setup QR code">{{ qr_svg|safe }}</div>
             <div class="cw-onboarding-totp-col">
@@ -61,8 +61,8 @@
                 </div>
               </div>
               <div class="cw-onboarding-totp-step">
-                <label class="cw-onboarding-totp-label" for="onboarding-totp-code">2. Enter 6-digit code</label>
-                <input class="cw-input cw-onboarding-totp-code" id="onboarding-totp-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" data-totp-code required autofocus>
+                <label class="cw-onboarding-totp-label" for="code">2. Enter 6-digit code</label>
+                <input class="cw-input cw-onboarding-totp-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" data-totp-code required autofocus>
               </div>
             </div>
           </div>
@@ -71,7 +71,7 @@
         <div class="cw-onboarding-skip">
           <form method="post" action="/setup-2fa/_actions/skip">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-            <input type="hidden" name="return_to" value="/{{ chrome.org_slug }}/onboarding/code">
+            <input type="hidden" name="return_to" value="{{ return_to }}">
             <button class="cw-link-button" type="submit">Set up later</button>
           </form>
         </div>

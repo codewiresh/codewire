@@ -180,27 +180,6 @@ impl fmt::Debug for AuthFormView {
     }
 }
 
-pub(crate) struct SetupTwoFactorView {
-    pub(crate) csrf_token: String,
-    pub(crate) return_to: String,
-    pub(crate) qr_svg: String,
-    pub(crate) secret: String,
-    pub(crate) error: String,
-}
-
-impl fmt::Debug for SetupTwoFactorView {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SetupTwoFactorView")
-            .field("csrf_token", &redacted(&self.csrf_token))
-            .field("return_to", &redacted(&self.return_to))
-            .field("qr_svg", &redacted(&self.qr_svg))
-            .field("secret", &redacted(&self.secret))
-            .field("error", &self.error)
-            .finish()
-    }
-}
-
 pub(crate) struct TwoFactorRecoveryView {
     pub(crate) return_to: String,
     pub(crate) backup_codes: Vec<String>,
@@ -3103,13 +3082,6 @@ mod secret_debug_tests {
 
     #[test]
     fn two_factor_and_device_debug_redact_capabilities() {
-        let setup = SetupTwoFactorView {
-            csrf_token: MARKER.into(),
-            return_to: MARKER.into(),
-            qr_svg: MARKER.into(),
-            secret: MARKER.into(),
-            error: String::new(),
-        };
         let recovery = TwoFactorRecoveryView {
             return_to: MARKER.into(),
             backup_codes: vec![MARKER.into()],
@@ -3133,7 +3105,6 @@ mod secret_debug_tests {
         };
 
         for diagnostic in [
-            format!("{setup:?}"),
             format!("{recovery:?}"),
             format!("{device:?}"),
             format!("{submission:?}"),

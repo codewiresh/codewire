@@ -115,9 +115,11 @@ pub(super) async fn create_organization(
         }
     };
     match create_organization_rpc(&state, cookie, &form).await {
-        // A new organization opens on its own home. The browser keeps its
+        // Route newly created organizations into plan selection scoped to the
+        // org-only flow so already-onboarded users land on /{slug}/ without
+        // replaying personal onboarding steps (#6823). The browser keeps its
         // CSRF token across actions (#4555).
-        Ok(()) => redirect(format!("/{}/", form.slug), &headers),
+        Ok(()) => redirect(format!("/{}/onboarding/plan?flow=org", form.slug), &headers),
         Err(error) if error.code == ErrorCode::Unauthenticated => {
             login_redirect(NEW_ORGANIZATION_PATH, &headers)
         }

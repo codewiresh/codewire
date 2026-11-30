@@ -6,7 +6,7 @@
 // covers: templates/organization-api-keys.html templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/organization-members-content.html
 // covers: templates/organization-members.html templates/organization-settings-nav.html
-// covers: templates/settings-navigation.html templates/setup-two-factor.html
+// covers: templates/settings-navigation.html templates/onboarding-two-factor.html
 // covers: templates/two-factor-recovery.html
 import { expect, test } from "./helpers/test";
 import type { Page } from "@playwright/test";
@@ -182,9 +182,10 @@ test.describe.serial("server-rendered organization governance", () => {
       await fillField(page, "#email", outsiderEmail);
       await fillField(page, "#password", TEST_PASSWORD);
       await page.getByRole("button", { name: /sign in/i }).click();
-      await expect(page).toHaveURL(/\/setup-2fa\?return_to=/);
+      await expect(page).toHaveURL(/\/(setup-2fa|[^/]+\/onboarding\/2fa)\?return_to=/);
 
-      const secret = (await page.getByTestId("totp-secret").textContent())?.trim();
+      const secret = (await page.getByTestId("totp-secret").getAttribute("data-raw-secret"))?.trim()
+        || (await page.getByTestId("totp-secret").textContent())?.trim();
       expect(secret).toBeTruthy();
       await fillField(page, "#code", new OTPAuth.TOTP({ secret: secret! }).generate());
       await page.getByRole("button", { name: /enable two-factor authentication/i }).click();

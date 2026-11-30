@@ -45,3 +45,29 @@ test("onboarding overlay places the X close button in the upper right and render
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   expect(shellBox.x + shellBox.width).toBeLessThanOrEqual(width + 1);
 });
+
+test("two-factor setup uses the onboarding 2FA card with masked key reveal and 6-digit code gate", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/setup-two-factor.html`);
+
+  await expect(page.locator("body")).toHaveAttribute("data-route", "onboarding-2fa");
+  await expect(page.getByRole("heading", { level: 1, name: "Secure your account" })).toBeVisible();
+
+  const secret = page.getByTestId("totp-secret");
+  await expect(secret).toHaveText("JBSW •••• •••• 3PXP");
+  await page.getByRole("button", { name: "Show setup key", exact: true }).click();
+  await expect(secret).toHaveText("JBSW Y3DP EHPK 3PXP");
+  await page.getByRole("button", { name: "Hide setup key", exact: true }).click();
+  await expect(secret).toHaveText("JBSW •••• •••• 3PXP");
+
+  const submit = page.getByRole("button", { name: "Enable two-factor authentication", exact: true });
+  await expect(submit).toBeDisabled();
+  await page.locator("#code").fill("123456");
+  await expect(submit).toBeEnabled();
+
+  const width = page.viewportSize()!.width;
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  const shellBox = (await page.locator(".cw-onboarding-shell").boundingBox())!;
+  expect(shellBox.x + shellBox.width).toBeLessThanOrEqual(width + 1);
+});

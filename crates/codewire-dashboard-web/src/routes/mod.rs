@@ -186,6 +186,8 @@ fn account_routes() -> Router<AppState> {
 
 fn onboarding_routes() -> Router<AppState> {
     Router::new()
+        .route("/onboarding", get(onboarding::entry_page))
+        .route("/onboarding/", get(onboarding::entry_page))
         .route("/onboarding/workspace", get(onboarding::workspace_page))
         .route(
             "/onboarding/workspace/_actions/create",
@@ -214,6 +216,10 @@ fn onboarding_routes() -> Router<AppState> {
         )
         .route("/{slug}/onboarding/2fa", get(onboarding::two_factor_page))
         .route("/{slug}/onboarding/code", get(onboarding::code_page))
+        .route(
+            "/{slug}/onboarding/code/_actions/github/authorize",
+            post(onboarding::github_authorize_action).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/{slug}/onboarding/ai", get(onboarding::ai_page))
         .route(
             "/{slug}/onboarding/_actions/complete",

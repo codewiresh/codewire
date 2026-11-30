@@ -740,6 +740,7 @@ pub(super) async fn github_app_authorize_action(
                             DraftReturn::Exact(id) => Some(id.clone()),
                             _ => None,
                         },
+                        return_to_onboarding: false,
                     })
             })
     };
@@ -816,6 +817,10 @@ pub(super) async fn github_app_callback(
             );
         }
     };
+    let return_to_onboarding = callback
+        .navigation
+        .as_ref()
+        .is_some_and(|nav| nav.return_to_onboarding);
     let context = callback
         .navigation
         .as_ref()
@@ -834,21 +839,25 @@ pub(super) async fn github_app_callback(
                 })
         })
         .unwrap_or_default();
+    let onboarding_org =
+        (return_to_onboarding && !context.org.is_empty()).then_some(context.org.as_str());
     let dialog = callback
         .credential_id
         .as_deref()
         .map(|id| row_action_dialog("credential", id, "reconnect"))
         .filter(|dialog| !dialog.is_empty())
         .unwrap_or_else(|| "connect-github".to_owned());
+    let error_redirect = |code: &str| {
+        if let Some(slug) = onboarding_org {
+            redirect(format!("/{slug}/onboarding/code?error={code}"), &headers)
+        } else {
+            page_error_redirect(code, &dialog, &context, &headers)
+        }
+    };
     let response = if !query.error.is_empty() {
-        page_error_redirect(
-            github_callback_error(&query.error),
-            &dialog,
-            &context,
-            &headers,
-        )
+        error_redirect(github_callback_error(&query.error))
     } else if !valid_github_app_callback_code(&query.code) {
-        page_error_redirect("github-app-failed", &dialog, &context, &headers)
+        error_redirect("github-app-failed")
     } else {
         match credentials_connect::complete_github_app_authorization(
             &state,
@@ -862,14 +871,19 @@ pub(super) async fn github_app_callback(
             Ok(pending) => {
                 // What the notice would find has just changed.
                 state.github_checks.forget(&dashboard.account_id);
-                github_connected_response(&pending, &context, &headers)
+                github_connected_response(&pending, &context, onboarding_org, &headers)
             }
             Err(error) if error.code == ErrorCode::AlreadyExists => {
-                page_error_redirect("github-app-already-connected", &dialog, &context, &headers)
+                error_redirect("github-app-already-connected")
             }
             Err(error) => {
                 if let Some(feedback) = credentials_connect::github_authorization_feedback(&error) {
-                    page_error_redirect(feedback, &dialog, &context, &headers)
+                    error_redirect(feedback)
+                } else if let Some(slug) = onboarding_org {
+                    redirect(
+                        format!("/{slug}/onboarding/code?error=github-app-failed"),
+                        &headers,
+                    )
                 } else {
                     credential_mutation_error(error.code, false, &dialog, &context, &headers)
                 }
@@ -892,11 +906,15 @@ pub(super) async fn github_app_callback(
 fn github_connected_response(
     pending: &[credentials_connect::GithubPendingPermissions],
     context: &QueryParameters,
+    onboarding_org: Option<&str>,
     headers: &HeaderMap,
 ) -> Response {
     match credentials_connect::GithubPendingPermissions::first_page(pending) {
         Some(url) => redirect(url, headers),
-        None => page_redirect("github-app-connected", false, context, headers),
+        None => match onboarding_org {
+            Some(slug) => redirect(format!("/{slug}/onboarding/code"), headers),
+            None => page_redirect("github-app-connected", false, context, headers),
+        },
     }
 }
 
@@ -919,7 +937,7 @@ fn github_app_installation_url(app_slug: &str) -> String {
     target.into()
 }
 
-fn github_app_authorization_url(
+pub(super) fn github_app_authorization_url(
     client_id: &str,
     public_origin: &str,
     callback_state: &str,
@@ -1789,7 +1807,7 @@ mod tests {
         let context = QueryParameters::default();
         let headers = HeaderMap::new();
         let respond = |list: &[GithubPendingPermissions]| {
-            let response = github_connected_response(list, &context, &headers);
+            let response = github_connected_response(list, &context, None, &headers);
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert!(response.headers().get(header::SET_COOKIE).is_none());
             response.headers()[header::LOCATION]

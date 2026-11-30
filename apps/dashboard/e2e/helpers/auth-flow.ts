@@ -9,11 +9,20 @@ export const fillField = async (page: Page, selector: string, value: string) => 
   await field.pressSequentially(value, { delay: 20 });
 };
 
+export const readTotpSetupSecret = async (page: Page) => {
+  const secretEl = page.getByTestId("totp-secret");
+  return (
+    (await secretEl.getAttribute("data-raw-secret"))?.trim()
+    || (await secretEl.textContent())?.trim()
+    || ""
+  );
+};
+
 export const completeTwoFactorSetup = async (page: Page) => {
   await expect(page.getByRole("heading", { name: /secure your account/i }))
     .toBeVisible({ timeout: 15000 });
 
-  const secret = (await page.getByTestId("totp-secret").textContent())?.trim();
+  const secret = await readTotpSetupSecret(page);
   if (!secret) throw new Error("2FA setup secret was not visible");
 
   const code = new OTPAuth.TOTP({ secret }).generate();

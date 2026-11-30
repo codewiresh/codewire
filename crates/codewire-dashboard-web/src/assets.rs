@@ -649,7 +649,6 @@ mod tests {
             include_str!("../templates/auth-form.html"),
             include_str!("../templates/auth-status.html"),
             include_str!("../templates/invitation.html"),
-            include_str!("../templates/setup-two-factor.html"),
             include_str!("../templates/two-factor-recovery.html"),
         ] {
             assert!(template.contains(AUTH_STYLE_PATH));

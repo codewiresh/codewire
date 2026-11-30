@@ -38,6 +38,7 @@
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="pro">
+              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
               <button class="cw-button cw-button--outline cw-button--pill" type="submit">Choose Pro</button>
             </form>
           </article>
@@ -59,6 +60,7 @@
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="max">
+              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
               <button class="cw-button cw-button--success cw-button--pill" type="submit">Choose Max</button>
             </form>
           </article>
@@ -80,6 +82,7 @@
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="payg">
+              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
               <button class="cw-button cw-button--outline cw-button--pill" type="submit">Choose PAYG</button>
             </form>
             {% else %}
@@ -90,6 +93,11 @@
           </article>
         </div>
 
+        {% if chrome.org_only %}
+        <div class="cw-onboarding-skip">
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/">Skip for now</a>
+        </div>
+        {% endif %}
         <p class="cw-onboarding-enterprise">Need higher concurrency, self-hosted support, or SSO? <a href="mailto:hello@codewire.sh">Contact us</a></p>
       </section>
     {% include "onboarding-footer.html" %}
@@ -117,7 +125,7 @@
         </footer>
       </form>
     </dialog>
-    <div hidden data-card-setup data-card-stripe="https://js.stripe.com/v3/" data-card-key="{{ stripe_publishable_key }}" data-card-begin="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-begin" data-card-finish="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-finish"><input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}"></div>
+    <div hidden data-card-setup data-card-stripe="https://js.stripe.com/v3/" data-card-key="{{ stripe_publishable_key }}" data-card-begin="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-begin" data-card-finish="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-finish{% if chrome.org_only %}?flow=org{% endif %}"><input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}"></div>
     {% endif %}
   </body>
 </html>

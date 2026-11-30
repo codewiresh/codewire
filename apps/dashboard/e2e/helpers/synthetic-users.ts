@@ -25,11 +25,12 @@ export async function seedSyntheticIdentity(
   await sql.begin(async (tx) => {
     const [user] = await tx.unsafe(`
       INSERT INTO users
-        (id, email, name, email_verified, enabled, two_factor_enabled, is_admin)
-      VALUES ($1, $2, $3, true, true, false, $4)
+        (id, email, name, email_verified, enabled, two_factor_enabled, is_admin, onboarding_completed_at)
+      VALUES ($1, $2, $3, true, true, false, $4, NOW())
       ON CONFLICT (email) DO UPDATE SET
         name = EXCLUDED.name, email_verified = true, enabled = true,
         two_factor_enabled = false, is_admin = EXCLUDED.is_admin,
+        onboarding_completed_at = NOW(),
         locked_until = NULL, failed_login_attempts = 0, updated_at = NOW()
       RETURNING id
     `, [randomBytes(16).toString("hex"), email, name, isAdmin]);
