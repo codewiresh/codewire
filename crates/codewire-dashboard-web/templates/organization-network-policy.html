@@ -28,7 +28,7 @@
         <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><div class="cw-page-title-row"><h1 class="cw-page-title cw-mono">{{ page.policy.name }}</h1><span class="cw-badge" data-tone="info">rev {{ page.policy.revision }}</span></div>{% if organization.can_admin %}<button class="cw-text-action" type="button" data-dialog-open="delete-network-policy" aria-haspopup="dialog" aria-controls="delete-network-policy">Delete</button>{% endif %}</div><p class="cw-page-description">{% if !page.policy.saved.is_empty() %}Revision {{ page.policy.revision }} saved {{ page.policy.saved }}. {% endif %}Every change is saved at once as a new revision.</p></header>
         {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
-        <p class="cw-alert cw-alert--warning" role="status">{{ page.not_enforced() }}</p>
+        {% if let Some(notice) = page.not_enforced() %}<p class="cw-alert cw-alert--warning" role="status">{{ notice }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="network-policy-rules-title">
           <div class="cw-section-header"><div><h2 id="network-policy-rules-title" class="cw-section-title">Allowed destinations</h2></div></div>
           {% if page.policy.rules.is_empty() %}<p class="cw-network-policy-none">Nothing. Sandboxes on this policy reach nothing on the Internet.</p>{% else %}

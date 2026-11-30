@@ -33,7 +33,7 @@
         <p class="cw-alert cw-alert--error" role="alert">Network policies couldn't be loaded. This doesn't mean you have none.</p>
         <p><a class="cw-text-action" href="/{{ organization.slug }}/network-policies/">Retry</a></p>
         {% else %}
-        <p class="cw-alert cw-alert--warning" role="status">{{ page.not_enforced() }}</p>
+        {% if let Some(notice) = page.not_enforced() %}<p class="cw-alert cw-alert--warning" role="status">{{ notice }}</p>{% endif %}
         {% if !organization.can_admin %}<p class="cw-alert cw-alert--info" role="status">You can read these policies and choose one for Sandboxes you create. Owners and admins change them.</p>{% endif %}
         <section class="cw-section" aria-labelledby="network-policies-builtin-title">
           <div class="cw-section-header"><div><h2 id="network-policies-builtin-title" class="cw-section-title">Built in</h2></div></div>

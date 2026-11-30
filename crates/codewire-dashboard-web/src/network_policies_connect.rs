@@ -11,9 +11,9 @@ use codewire_egress_policy::{BuiltinPolicy, DEFAULT_ALLOW_PORTS};
 use codewire_proto::codewire::v1::__buffa::oneof::{network_policy_selector, network_policy_usage};
 use codewire_proto::codewire::v1::{
     CreateNetworkPolicyRequest, DeleteNetworkPolicyRequest, GetNetworkPolicyRequest,
-    ListNetworkPoliciesRequest, NetworkPolicy, NetworkPolicyRule, NetworkPolicySelector,
-    NetworkPolicyServiceClient, NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest,
-    UpdateNetworkPolicyRequest,
+    GetNetworkPolicyResponse, ListNetworkPoliciesRequest, ListNetworkPoliciesResponse,
+    NetworkPolicy, NetworkPolicyRule, NetworkPolicySelector, NetworkPolicyServiceClient,
+    NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest, UpdateNetworkPolicyRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -84,6 +84,16 @@ pub(crate) struct PolicyList {
     /// Sandboxes that select nothing. The service counts them under `open`
     /// since #3997, so this stays empty until the page is rewired.
     pub(crate) unselected: Usage,
+    /// Whether this deployment enforces hosted network policies.
+    pub(crate) hosted_policies_enforced: bool,
+}
+
+/// One stored policy read from the platform, with whether this deployment
+/// enforces hosted network policies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyDetail {
+    pub(crate) policy: PolicyRow,
+    pub(crate) hosted_policies_enforced: bool,
 }
 
 /// An allowed destination as the user typed it, before the store judges it.
@@ -182,19 +192,11 @@ pub(crate) async fn update_sandbox(
     Ok(())
 }
 
-pub(crate) async fn list(
-    state: &AppState,
-    cookie: HeaderValue,
-    org_id: &str,
-) -> Result<PolicyList, ConnectError> {
-    let response = client(state, cookie)
-        .list_network_policies(ListNetworkPoliciesRequest {
-            org_id: org_id.to_owned(),
-            ..Default::default()
-        })
-        .await?
-        .into_owned();
-    let mut list = PolicyList::default();
+fn policy_list_from_response(response: ListNetworkPoliciesResponse) -> PolicyList {
+    let mut list = PolicyList {
+        hosted_policies_enforced: response.hosted_policies_enforced,
+        ..Default::default()
+    };
     let mut stored = std::collections::HashMap::new();
     for usage in &response.usage {
         match &usage.selection {
@@ -218,7 +220,38 @@ pub(crate) async fn list(
         .iter()
         .map(|policy| policy_row(policy, stored.remove(&policy.id).unwrap_or_default()))
         .collect();
-    Ok(list)
+    list
+}
+
+fn policy_detail_from_response(
+    response: GetNetworkPolicyResponse,
+) -> Result<PolicyDetail, ConnectError> {
+    let hosted_policies_enforced = response.hosted_policies_enforced;
+    let policy = response.policy.into_option().ok_or_else(|| {
+        ConnectError::new(
+            connectrpc::ErrorCode::Internal,
+            "the network policy store answered with no policy",
+        )
+    })?;
+    Ok(PolicyDetail {
+        policy: policy_row(&policy, Usage::default()),
+        hosted_policies_enforced,
+    })
+}
+
+pub(crate) async fn list(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+) -> Result<PolicyList, ConnectError> {
+    let response = client(state, cookie)
+        .list_network_policies(ListNetworkPoliciesRequest {
+            org_id: org_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(policy_list_from_response(response))
 }
 
 /// One policy at its current revision, with what selects it.
@@ -227,7 +260,7 @@ pub(crate) async fn get(
     cookie: HeaderValue,
     org_id: &str,
     name: &str,
-) -> Result<PolicyRow, ConnectError> {
+) -> Result<PolicyDetail, ConnectError> {
     let response = client(state, cookie.clone())
         .get_network_policy(GetNetworkPolicyRequest {
             org_id: org_id.to_owned(),
@@ -236,20 +269,19 @@ pub(crate) async fn get(
         })
         .await?
         .into_owned();
-    let policy = response.policy.into_option().ok_or_else(|| {
-        ConnectError::new(
-            connectrpc::ErrorCode::Internal,
-            "the network policy store answered with no policy",
-        )
-    })?;
+    let mut detail = policy_detail_from_response(response)?;
     // Usage comes with the list; a failed read of it costs only the count.
-    let usage = list(state, cookie, org_id)
+    detail.policy.usage = list(state, cookie, org_id)
         .await
         .ok()
-        .and_then(|list| list.policies.into_iter().find(|row| row.id == policy.id))
+        .and_then(|list| {
+            list.policies
+                .into_iter()
+                .find(|row| row.id == detail.policy.id)
+        })
         .map(|row| row.usage)
         .unwrap_or_default();
-    Ok(policy_row(&policy, usage))
+    Ok(detail)
 }
 
 /// A policy at revision 1: the rules of `from` (one of the organization's
@@ -476,5 +508,31 @@ mod tests {
         };
         assert_eq!(usage.more(), 2);
         assert_eq!(Usage::default().more(), 0);
+    }
+
+    #[test]
+    fn list_and_get_responses_preserve_hosted_enforcement_state() {
+        for enforced in [false, true] {
+            let list = policy_list_from_response(ListNetworkPoliciesResponse {
+                hosted_policies_enforced: enforced,
+                ..Default::default()
+            });
+            assert_eq!(list.hosted_policies_enforced, enforced);
+
+            let detail = policy_detail_from_response(GetNetworkPolicyResponse {
+                policy: Some(NetworkPolicy {
+                    id: "id-web".into(),
+                    name: "web".into(),
+                    revision: 2,
+                    ..Default::default()
+                })
+                .into(),
+                hosted_policies_enforced: enforced,
+                ..Default::default()
+            })
+            .expect("decode policy detail");
+            assert_eq!(detail.hosted_policies_enforced, enforced);
+            assert_eq!(detail.policy.name, "web");
+        }
     }
 }

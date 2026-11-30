@@ -199,7 +199,7 @@ pub(super) async fn allow(
             let current =
                 network_policies_connect::get(&state, cookie, &organization.id, &submission.policy)
                     .await
-                    .map(|policy| policy.revision);
+                    .map(|detail| detail.policy.revision);
             let code = if current.is_ok_and(|current| current != submission.revision) {
                 "revision"
             } else {

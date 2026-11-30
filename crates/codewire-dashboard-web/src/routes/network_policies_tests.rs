@@ -6,7 +6,7 @@ use crate::view::OrganizationRow;
 
 /// The not-enforced sentence as rendered; askama escapes its apostrophe.
 const NOT_ENFORCED_SHOWN: &str =
-    "enforce network policies yet, so a policy here changes nothing a Sandbox can reach.";
+    "enforced on this deployment, so a policy here changes nothing a Sandbox can reach.";
 
 fn organization(can_admin: bool) -> OrganizationContext {
     OrganizationContext::from_row(&OrganizationRow {
@@ -138,6 +138,62 @@ fn a_switched_off_store_and_a_failed_read_say_so_in_plain_words() {
     assert!(failed.contains(">Retry</a>"));
 }
 
+fn policy_page(policy: PolicyRow, hosted_policies_enforced: bool) -> String {
+    let page = PolicyPageView {
+        policy,
+        hosted_policies_enforced,
+        csrf_token: "csrf".into(),
+        message: "",
+        error: String::new(),
+        allow: AllowForm::default(),
+        check_input: String::new(),
+        check: None,
+        check_error: "",
+    };
+    NetworkPolicyTemplate {
+        view: &DashboardView::default(),
+        organization: &organization(true),
+        page: &page,
+        active_tab: "network-policies",
+    }
+    .render()
+    .expect("render the policy")
+}
+
+#[test]
+fn the_not_enforced_notice_follows_deployment_enforcement_on_list_and_detail_pages() {
+    let enforced_list = list_page(
+        StoreState::Ready,
+        PolicyList {
+            hosted_policies_enforced: true,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!enforced_list.contains(NOT_ENFORCED_SHOWN));
+    assert!(!enforced_list.contains("cw-alert--warning"));
+
+    let unenforced_list = list_page(
+        StoreState::Ready,
+        PolicyList {
+            hosted_policies_enforced: false,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(unenforced_list.contains(NOT_ENFORCED_SHOWN));
+    assert!(unenforced_list.contains("cw-alert--warning"));
+
+    let row = policy("web", &[("docs.rs", &[443])], usage(1, &["api"]));
+    let enforced_detail = policy_page(row.clone(), true);
+    assert!(!enforced_detail.contains(NOT_ENFORCED_SHOWN));
+    assert!(!enforced_detail.contains("cw-alert--warning"));
+
+    let unenforced_detail = policy_page(row, false);
+    assert!(unenforced_detail.contains(NOT_ENFORCED_SHOWN));
+    assert!(unenforced_detail.contains("cw-alert--warning"));
+}
+
 #[test]
 fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
     let page = PolicyPageView {
@@ -146,6 +202,7 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
             &[("*.crates.io", &[22, 80, 443])],
             usage(1, &["api"]),
         ),
+        hosted_policies_enforced: true,
         csrf_token: "csrf".into(),
         message: "",
         error: String::new(),
@@ -177,4 +234,5 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
     assert!(html.contains(r#"name="revision" value="3""#));
     assert!(html.contains("ports 22, 80, 443"));
     assert!(html.contains("Used by 1 Sandbox"));
+    assert!(!html.contains(NOT_ENFORCED_SHOWN));
 }

@@ -106,9 +106,9 @@ pub(crate) struct ListPageView {
     pub(crate) create: CreateForm,
 }
 
-/// Said on every page while hosted Sandboxes don't enforce network
-/// policies (#4000), in the words `cw --cloud policy` uses.
-const NOT_ENFORCED: &str = "Hosted Sandboxes don't enforce network policies yet, so a policy here changes nothing a Sandbox can reach.";
+/// Shown when the deployment reports hosted network policies are not enforced,
+/// in the words `cw --cloud policy` uses.
+const NOT_ENFORCED: &str = "Network policies aren't enforced on this deployment, so a policy here changes nothing a Sandbox can reach.";
 
 impl ListPageView {
     pub(crate) fn ready(&self) -> bool {
@@ -123,19 +123,20 @@ impl ListPageView {
         self.store == StoreState::Unavailable
     }
 
-    pub(crate) fn not_enforced(&self) -> &'static str {
-        NOT_ENFORCED
+    pub(crate) fn not_enforced(&self) -> Option<&'static str> {
+        (!self.list.hosted_policies_enforced).then_some(NOT_ENFORCED)
     }
 }
 
 impl PolicyPageView {
-    pub(crate) fn not_enforced(&self) -> &'static str {
-        NOT_ENFORCED
+    pub(crate) fn not_enforced(&self) -> Option<&'static str> {
+        (!self.hosted_policies_enforced).then_some(NOT_ENFORCED)
     }
 }
 
 pub(crate) struct PolicyPageView {
     pub(crate) policy: PolicyRow,
+    pub(crate) hosted_policies_enforced: bool,
     pub(crate) csrf_token: String,
     pub(crate) message: &'static str,
     /// The store's own words, such as delete's refusal naming Sandboxes.
@@ -401,14 +402,14 @@ async fn render_policy(
         check_input,
     } = feedback;
     let continuation = policy_path(&organization.slug, name);
-    let policy = match network_policies_connect::get(state, cookie, &organization.id, name).await {
-        Ok(policy) => policy,
+    let detail = match network_policies_connect::get(state, cookie, &organization.id, name).await {
+        Ok(detail) => detail,
         Err(error) => return connect_page_error(error, &continuation, headers),
     };
     let (check, check_error) = if check_input.trim().is_empty() {
         (None, "")
     } else {
-        match network_policies_connect::check(&policy, check_input) {
+        match network_policies_connect::check(&detail.policy, check_input) {
             Ok(answer) => (Some(answer), ""),
             Err(CheckError::Destination) => (
                 None,
@@ -424,7 +425,8 @@ async fn render_policy(
         StatusCode::UNPROCESSABLE_ENTITY
     };
     let page = PolicyPageView {
-        policy,
+        policy: detail.policy,
+        hosted_policies_enforced: detail.hosted_policies_enforced,
         csrf_token: token.clone(),
         message,
         error,
@@ -553,7 +555,7 @@ async fn change(
     // so, show the current revision, and keep what the user typed.
     let current = network_policies_connect::get(&state, cookie.clone(), &organization.id, &name)
         .await
-        .map(|policy| policy.revision)
+        .map(|detail| detail.policy.revision)
         .unwrap_or(submission.revision);
     let message = if current != submission.revision {
         format!(
