@@ -682,6 +682,62 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertNotIn(SECRET_KEY, result.stdout + result.stderr)
 
+    def test_windows_archive_and_checksums_publish_and_retain(self):
+        import struct
+        sys.path.insert(0, str(fx.ROOT / "scripts/ci/release"))
+        import cw_windows_package as win_pkg
+
+        # Build a valid synthetic Windows release dir whose build record matches
+        # the fixture delivery's exact source revision and tree digest.
+        candidate = release.prepared_candidate(self.deliveries["new"])
+        body = release.canonical({
+            "package_version": fx.VERSION,
+            "rustc": candidate["rustc"],
+            "source_revision": candidate["source_sha"],
+            "source_tree_sha256": candidate["source_tree"],
+            "target": "x86_64-pc-windows-gnu",
+        })
+        exe = bytearray(0x200)
+        exe[:2] = b"MZ"
+        struct.pack_into("<I", exe, 0x3C, 0x80)
+        exe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", exe, 0x84, 0x8664)
+        exe += release.BUILD_RECORD_MAGIC + struct.pack("<I", len(body)) + body + b"\x5a" * 64
+        win_base = self.base / "win-r2"
+        win_base.mkdir()
+        exe_path = win_base / "cw.exe"
+        exe_path.write_bytes(bytes(exe))
+        win_dist = win_base / "dist"
+        asset, digest = win_pkg.build_archive(exe_path, fx.VERSION, win_dist)
+        win_pkg.write_manifests(fx.VERSION, digest, win_dist / "manifests")
+        (win_dist / "SHA256SUMS.windows.asc").write_bytes(
+            self.signer.sign((win_dist / "SHA256SUMS.windows").read_bytes()))
+
+        with self.quiet():
+            counts, promoted = r2.publish(self.s3, self.origin, self.deliveries["new"], self.trust,
+                                          promote_channel="stable", windows_dist=win_dist)
+        self.assertEqual(promoted, "promoted")
+        self.assertIn(release.blob_key(digest), self.fake.objects)
+        self.assertIn(release.release_key(fx.VERSION, "SHA256SUMS.windows"), self.fake.objects)
+        self.assertIn(release.release_key(fx.VERSION, "SHA256SUMS.windows.asc"), self.fake.objects)
+        self.assertEqual(self.fake.objects[release.blob_key(digest)][0], (win_dist / asset).read_bytes())
+        # Probe on retry retains both the four-target delivery and the signed Windows release.
+        retain_unix = self.retain_dir("-win-unix")
+        retain_win = self.retain_dir("-win-pkg")
+        with self.quiet():
+            state = r2.probe(self.s3, self.fresh, fx.VERSION, retain_unix, self.trust,
+                             windows_dist=win_dist, retain_windows_into=retain_win)
+        self.assertEqual(state, "retained")
+        self.assertEqual((retain_win / asset).read_bytes(), (win_dist / asset).read_bytes())
+        self.assertEqual((retain_win / "SHA256SUMS.windows.asc").read_bytes(),
+                         (win_dist / "SHA256SUMS.windows.asc").read_bytes())
+        self.assertTrue((retain_win / "manifests/scoop/cw.json").is_file())
+        # Incomplete Windows publication (missing .asc) is refused on probe.
+        del self.fake.objects[release.release_key(fx.VERSION, "SHA256SUMS.windows.asc")]
+        with self.assertRaises(r2.Conflict):
+            r2.probe(self.s3, self.fresh, fx.VERSION, self.retain_dir("-win-incomplete-unix"), self.trust,
+                     windows_dist=win_dist, retain_windows_into=self.retain_dir("-win-incomplete-pkg"))
+
 
 if __name__ == "__main__":
     result = unittest.main(argv=[sys.argv[0], "-v"], exit=False).result

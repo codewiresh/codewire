@@ -39,9 +39,7 @@ machine or a published release.
   `%LOCALAPPDATA%\Programs\Codewire`, and for the local steps WSL2 with
   Ubuntu installed (`wsl --install`).
 - A release that publishes `cw-vX.Y.Z-windows-amd64.zip` in its
-  `SHA256SUMS`. Until the release pipeline builds it, a dry run's archive
-  from `scripts/ci/release/cw_windows_package.py archive` served at the same
-  keys stands in.
+  `SHA256SUMS.windows` (alongside the four Unix targets in `SHA256SUMS`).
 
 ## `win-install`: install it
 

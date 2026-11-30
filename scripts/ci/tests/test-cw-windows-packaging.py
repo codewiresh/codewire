@@ -27,26 +27,28 @@ sys.path.insert(0, str(ROOT / "scripts/ci/release"))
 import cw_windows_package as pkg  # noqa: E402
 
 SCRIPT = ROOT / "scripts/ci/release/cw_windows_package.py"
+PACKAGE_SCRIPT = ROOT / "scripts/ci/release/package-cw-windows.sh"
 INSTALLER = ROOT / "apps/cli/install.ps1"
 VERSION = "v1.2.3"
 RUSTC = "rustc 1.93.0 (synthetic 2026-01-01)"
 
 
-def build_record(version, target):
-    body = json.dumps({"package_version": version, "rustc": RUSTC, "source_revision": None,
-                       "source_tree_sha256": None, "target": target},
+def build_record(version, target, source_revision=None, source_tree=None, rustc=RUSTC):
+    body = json.dumps({"package_version": version, "rustc": rustc, "source_revision": source_revision,
+                       "source_tree_sha256": source_tree, "target": target},
                       sort_keys=True, separators=(",", ":")).encode() + b"\n"
     return pkg.release.BUILD_RECORD_MAGIC + struct.pack("<I", len(body)) + body
 
 
-def pe_executable(version=VERSION, target="x86_64-pc-windows-msvc", machine=0x8664, record=True):
+def pe_executable(version=VERSION, target="x86_64-pc-windows-msvc", machine=0x8664, record=True,
+                  source_revision=None, source_tree=None, rustc=RUSTC):
     data = bytearray(0x200)
     data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 0x80)
     data[0x80:0x84] = b"PE\0\0"
     struct.pack_into("<H", data, 0x84, machine)
     if record:
-        data += build_record(version, target)
+        data += build_record(version, target, source_revision=source_revision, source_tree=source_tree, rustc=rustc)
     data += b"\x5a" * 64
     return bytes(data)
 
@@ -144,6 +146,81 @@ class ArchiveTest(unittest.TestCase):
                                  "--output", str(self.base / "bad-version"))
         self.assertEqual(result.returncode, 1)
 
+    def test_verify_admits_canonical_package_and_rejects_tampering(self):
+        exe = self.write_exe(pe_executable(target="x86_64-pc-windows-gnu"))
+        dist = self.base / "dist"
+        self.assertEqual(self.run_script("archive", "--version", VERSION, "--exe", str(exe),
+                                         "--dist", str(dist)).returncode, 0)
+        self.assertEqual(self.run_script("manifests", "--version", VERSION,
+                                         "--sums", str(dist / "SHA256SUMS.windows"),
+                                         "--output", str(dist / "manifests")).returncode, 0)
+        ok = self.run_script("verify", "--version", VERSION, "--dist", str(dist))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn(f"verified asset=cw-{VERSION}-windows-amd64.zip version={VERSION}", ok.stdout)
+        self.assertIn("manifests=true signed=false", ok.stdout)
+        # Tampering a manifest fails verification.
+        scoop = dist / "manifests/scoop/cw.json"
+        original_scoop = scoop.read_text()
+        scoop.write_text(original_scoop.replace("cw.exe", "evil.exe"))
+        bad_manifest = self.run_script("verify", "--version", VERSION, "--dist", str(dist))
+        self.assertEqual(bad_manifest.returncode, 1)
+        self.assertIn("Scoop manifest differs", bad_manifest.stderr)
+        scoop.write_text(original_scoop)
+        # Tampering the zip without updating SHA256SUMS.windows fails verification.
+        zip_path = dist / f"cw-{VERSION}-windows-amd64.zip"
+        zip_path.write_bytes(zip_path.read_bytes() + b"x")
+        bad_zip = self.run_script("verify", "--version", VERSION, "--dist", str(dist))
+        self.assertEqual(bad_zip.returncode, 1)
+
+    def test_package_script_gates_authenticode_and_refuses_release_secrets(self):
+        exe = self.write_exe(pe_executable(target="x86_64-pc-windows-gnu"))
+        dist = self.base / "pkg-unsigned"
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.base), "RUNNER_TEMP": str(self.base)}
+        unsigned = subprocess.run(["bash", str(PACKAGE_SCRIPT), VERSION, str(exe), str(dist)],
+                                  env=env, capture_output=True, text=True)
+        self.assertEqual(unsigned.returncode, 0, unsigned.stderr + unsigned.stdout)
+        self.assertIn("Authenticode signing skipped", unsigned.stdout)
+        self.assertTrue((dist / f"cw-{VERSION}-windows-amd64.zip").is_file())
+        self.assertTrue((dist / "SHA256SUMS.windows").is_file())
+        self.assertTrue((dist / "manifests/scoop/cw.json").is_file())
+        # Admitted Authenticode without a signer fails closed.
+        missing_signer = subprocess.run(
+            ["bash", str(PACKAGE_SCRIPT), VERSION, str(exe), str(self.base / "pkg-nosigner")],
+            env={**env, "CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED": "true"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(missing_signer.returncode, 1)
+        self.assertIn("CW_WINDOWS_AUTHENTICODE_SIGNER", missing_signer.stderr)
+        # Admitted Authenticode with a fake signer packages the signed bytes.
+        signer = self.base / "fake-authenticode.sh"
+        signer.write_text("#!/usr/bin/env bash\nset -euo pipefail\ncp \"$1\" \"$2\"\nprintf 'SIG' >> \"$2\"\n")
+        signer.chmod(0o755)
+        dist_signed = self.base / "pkg-signed"
+        signed = subprocess.run(
+            ["bash", str(PACKAGE_SCRIPT), VERSION, str(exe), str(dist_signed)],
+            env={**env, "CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED": "true",
+                 "CW_WINDOWS_AUTHENTICODE_SIGNER": str(signer)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(signed.returncode, 0, signed.stderr + signed.stdout)
+        self.assertIn("authenticode=true", signed.stdout)
+        self.assertNotEqual((dist / f"cw-{VERSION}-windows-amd64.zip").read_bytes(),
+                            (dist_signed / f"cw-{VERSION}-windows-amd64.zip").read_bytes())
+        # Malformed gate value or release secret fails closed.
+        bad_gate = subprocess.run(
+            ["bash", str(PACKAGE_SCRIPT), VERSION, str(exe), str(self.base / "pkg-badgate")],
+            env={**env, "CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED": "maybe"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(bad_gate.returncode, 1)
+        with_secret = subprocess.run(
+            ["bash", str(PACKAGE_SCRIPT), VERSION, str(exe), str(self.base / "pkg-secret")],
+            env={**env, "CW_RELEASE_GPG_PRIVATE_KEY": "synthetic"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(with_secret.returncode, 1)
+        self.assertIn("must not reach Windows packaging", with_secret.stderr)
+
 
 class InstallerContractTest(unittest.TestCase):
     """What install.ps1 must keep, read from its text."""
@@ -156,7 +233,7 @@ class InstallerContractTest(unittest.TestCase):
         self.assertIn("'Accept-Encoding' = 'identity'", self.text)
         self.assertIn("[Net.SecurityProtocolType]::Tls12", self.text)
         self.assertIn("cw/v1/channels/stable.json", self.text)
-        self.assertIn('cw/v1/releases/$Version/SHA256SUMS', self.text)
+        self.assertIn('cw/v1/releases/$Version/SHA256SUMS.windows', self.text)
         self.assertIn('cw/v1/blobs/sha256/$digest', self.text)
 
     def test_it_installs_the_asset_the_packager_writes_after_checking_its_digest(self):
@@ -192,7 +269,7 @@ class InstallerRunTest(unittest.TestCase):
         archive = pkg.archive_bytes(self.exe, b"LICENSE")
         self.digest = hashlib.sha256(archive).hexdigest()
         self.write(f"cw/v1/blobs/sha256/{self.digest}", archive)
-        self.write(f"cw/v1/releases/{VERSION}/SHA256SUMS",
+        self.write(f"cw/v1/releases/{VERSION}/SHA256SUMS.windows",
                    f"{self.digest}  cw-{VERSION}-windows-amd64.zip\n".encode())
         self.write("cw/v1/channels/stable.json",
                    json.dumps({"pointer": {"release_tag": VERSION}}).encode())
@@ -229,7 +306,7 @@ Invoke-CwInstaller {' '.join(args)}
         self.assertEqual((self.base / "bin/cw.exe").read_bytes(), self.exe)
         self.assertIn(f"Installed cw {VERSION}", result.stdout)
         self.assertEqual((self.base / "fetched.log").read_text().split(),
-                         ["cw/v1/channels/stable.json", f"cw/v1/releases/{VERSION}/SHA256SUMS",
+                         ["cw/v1/channels/stable.json", f"cw/v1/releases/{VERSION}/SHA256SUMS.windows",
                           f"cw/v1/blobs/sha256/{self.digest}"])
 
     def test_a_tampered_archive_is_refused_and_nothing_is_installed(self):
@@ -245,7 +322,7 @@ Invoke-CwInstaller {' '.join(args)}
         bad = self.install("-Version 'latest'", f"-InstallDir '{self.base / 'bin'}'", "-NoModifyPath")
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(bad.stderr, "cw install: REJECT version must be an exact release tag such as v1.2.3\n")
-        self.write(f"cw/v1/releases/{VERSION}/SHA256SUMS", b"")
+        self.write(f"cw/v1/releases/{VERSION}/SHA256SUMS.windows", b"")
         unlisted = self.install(f"-Version {VERSION}", f"-InstallDir '{self.base / 'bin'}'", "-NoModifyPath")
         self.assertEqual(unlisted.returncode, 1)
         self.assertEqual(unlisted.stderr,

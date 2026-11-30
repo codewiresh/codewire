@@ -50,6 +50,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cw_release as release  # noqa: E402
 
+
+def _windows_pkg():
+    # Lazy import: nix_release_pin.py imports cw_release_r2 from the minimal
+    # source-approval checkout, which stages only what nix_release_pin uses.
+    import cw_windows_package
+    return cw_windows_package
+
 BUCKET = "codewire-releases"
 # The release bucket's S3 API origin, for example https://<account>.r2.cloudflarestorage.com.
 ENDPOINT_VARIABLE = "CODEWIRE_R2_RELEASES_ENDPOINT"
@@ -267,12 +274,13 @@ def put_immutable(s3, key, data, content_type):
     raise Uncertain(f"{key}: object still absent after {ATTEMPTS} conditional attempts")
 
 
-def immutable_objects(dist):
+def immutable_objects(dist, windows_dist=None):
     """A signed delivery's immutable objects in publication order.
 
     Content-addressed blobs come first (their count is returned), then the
-    recovery receipt, then SHA256SUMS, its signature and the manifest
-    signature, with release.json last.
+    recovery receipt, then SHA256SUMS, its signature, optional Windows
+    SHA256SUMS.windows and its signature, and the manifest signature, with
+    release.json last.
     """
     paths = release.delivery_paths(dist)
     manifest_bytes = release.read_regular(paths["manifest"], release.MAX_JSON)
@@ -302,6 +310,18 @@ def immutable_objects(dist):
         for digest, size in local_runtime[1]:
             add({"key": release.blob_key(digest), "sha256": digest, "size": size},
                 release.read_regular(runtime_blobs / digest, MAX_OBJECT), "application/octet-stream")
+    win_sums, win_sums_sig = None, None
+    if windows_dist is not None:
+        windows_pkg = _windows_pkg()
+        win_dir = Path(windows_dist)
+        win_asset = windows_pkg.asset_name(version)
+        win_zip = release.read_regular(win_dir / win_asset, release.MAX_EXECUTABLE)
+        win_sums = release.read_regular(win_dir / "SHA256SUMS.windows", release.MAX_JSON)
+        win_sums_sig = release.read_regular(win_dir / "SHA256SUMS.windows.asc", release.MAX_SIGNATURE)
+        win_digest = release.sha256(win_zip)
+        require(win_sums == f"{win_digest}  {win_asset}\n".encode(),
+                "SHA256SUMS.windows does not match the Windows archive")
+        add(release.object_ref(release.blob_key(win_digest), win_zip), win_zip, "application/zip")
     blobs = len(objects)
     sums = release.read_regular(paths["sums"], release.MAX_JSON)
     sums_sig = release.read_regular(paths["sums_sig"], release.MAX_SIGNATURE)
@@ -310,6 +330,11 @@ def immutable_objects(dist):
     add(release.object_ref(release.release_key(version, RECEIPT), receipt), receipt, "application/json")
     add(manifest["checksums"]["file"], sums, "text/plain")
     add(manifest["checksums"]["signature"], sums_sig, "application/pgp-signature")
+    if win_sums is not None:
+        add(release.object_ref(release.release_key(version, "SHA256SUMS.windows"), win_sums),
+            win_sums, "text/plain")
+        add(release.object_ref(release.release_key(version, "SHA256SUMS.windows.asc"), win_sums_sig),
+            win_sums_sig, "application/pgp-signature")
     add(release.object_ref(release.release_key(version, "release.json.asc"), signature), signature,
         "application/pgp-signature")
     add(release.object_ref(release.release_key(version, "release.json"), manifest_bytes), manifest_bytes,
@@ -327,7 +352,7 @@ def read_back(reader, objects, label):
     log(f"{label} readback objects={len(objects)} exact=true")
 
 
-def probe(s3, dist, version, retain_into, trust):
+def probe(s3, dist, version, retain_into, trust, windows_dist=None, retain_windows_into=None):
     """Decide whether this run publishes fresh or retains an earlier signature.
 
     A committed release.json or a recovery receipt is materialized with its
@@ -378,8 +403,49 @@ def probe(s3, dist, version, retain_into, trust):
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)  # Only this probe created it.
         raise
+    if windows_dist is not None and retain_windows_into is not None:
+        win_sums = observe("SHA256SUMS.windows", release.MAX_JSON)
+        win_sums_sig = observe("SHA256SUMS.windows.asc", release.MAX_SIGNATURE)
+        if (win_sums is None) != (win_sums_sig is None):
+            raise Conflict("published Windows release is incomplete: SHA256SUMS.windows and its signature disagree")
+        if win_sums is not None:
+            materialize_windows(s3, Path(retain_windows_into), version, candidate, win_sums, win_sums_sig, trust)
     log(f"probe release={version} state=retained objects_verified=true")
     return "retained"
+
+
+def materialize_windows(s3, root, version, candidate, sums, sums_sig, trust):
+    """Materialize an already-published signed Windows release from R2."""
+    windows_pkg = _windows_pkg()
+    require(not root.exists(), "Windows retain directory already exists")
+    try:
+        release.verify_detached(sums, sums_sig, trust)
+        asset = windows_pkg.asset_name(version)
+        lines = sums.decode("ascii").splitlines()
+        require(len(lines) == 1 and len(lines[0].split()) == 2 and lines[0].split()[1] == asset,
+                "published SHA256SUMS.windows is malformed", Conflict)
+        digest = lines[0].split()[0]
+        require(release.is_hex(digest, 64), "published SHA256SUMS.windows digest is malformed", Conflict)
+        key = release.blob_key(digest)
+        try:
+            response = s3.get(key, release.MAX_EXECUTABLE)
+        except TransportError:
+            raise PublishError(f"{key}: readback failed; outcome unknown") from None
+        require(response.status == 200 and release.sha256(response.body) == digest,
+                f"{key}: published Windows archive is missing or differs", Conflict)
+        root.mkdir(mode=0o755)
+        release.write_new(root / asset, response.body)
+        release.write_new(root / "SHA256SUMS.windows", sums)
+        release.write_new(root / "SHA256SUMS.windows.asc", sums_sig)
+        windows_pkg.write_manifests(version, digest, root / "manifests")
+        windows_pkg.verify_dist(root, version, trust=trust, source_revision=candidate["source_sha"],
+                                source_tree=candidate["source_tree"])
+    except (windows_pkg.PackageError, release.ReleaseError, UnicodeDecodeError) as error:
+        shutil.rmtree(root, ignore_errors=True)
+        raise Conflict(f"retained Windows release does not verify: {error}") from None
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def materialize(s3, root, manifest, manifest_bytes, signature, sums, sums_sig):
@@ -502,9 +568,15 @@ def promote(s3, origin, objects, channel_bytes, version, trust):
     return "promoted"
 
 
-def publish(s3, origin, dist, trust, promote_channel=None):
-    version, _, objects, blobs = immutable_objects(dist)
+def publish(s3, origin, dist, trust, promote_channel=None, windows_dist=None):
+    version, _, objects, blobs = immutable_objects(dist, windows_dist=windows_dist)
     release.verify_delivery(dist, trust)
+    if windows_dist is not None:
+        windows_pkg = _windows_pkg()
+        try:
+            windows_pkg.verify_dist(windows_dist, version, trust=trust)
+        except windows_pkg.PackageError as error:
+            raise PublishError(f"Windows release does not verify: {error}") from None
     counts = {"created": 0, "identical": 0}
 
     def put(batch):
@@ -576,9 +648,12 @@ def main(argv=None):
     probe_parser.add_argument("--dist", type=Path, required=True)
     probe_parser.add_argument("--version", required=True)
     probe_parser.add_argument("--retain-into", type=Path, required=True)
+    probe_parser.add_argument("--windows-dist", type=Path)
+    probe_parser.add_argument("--retain-windows-into", type=Path)
     probe_parser.add_argument("--credentials", type=Path, required=True)
     publish_parser = sub.add_parser("publish")
     publish_parser.add_argument("--dist", type=Path, required=True)
+    publish_parser.add_argument("--windows-dist", type=Path)
     publish_parser.add_argument("--credentials", type=Path, required=True)
     publish_parser.add_argument("--promote", choices=("none",) + release.CHANNELS, default="none")
     offered_parser = sub.add_parser("offered")
@@ -592,10 +667,12 @@ def main(argv=None):
         s3 = S3(transport, load_credentials(args.credentials))
         if args.command == "probe":
             require(release.release_version(args.version), "release version is invalid")
-            print(probe(s3, args.dist, args.version, args.retain_into, release.PRODUCTION_TRUST))
+            print(probe(s3, args.dist, args.version, args.retain_into, release.PRODUCTION_TRUST,
+                        windows_dist=args.windows_dist, retain_windows_into=args.retain_windows_into))
         else:
             publish(s3, PublicOrigin(transport), args.dist, release.PRODUCTION_TRUST,
-                    None if args.promote == "none" else args.promote)
+                    None if args.promote == "none" else args.promote,
+                    windows_dist=args.windows_dist)
     except (PublishError, release.ReleaseError) as error:
         print(f"cw-release-r2: REJECT {type(error).__name__}: {error}", file=sys.stderr)
         return 3 if isinstance(error, Uncertain) else 1

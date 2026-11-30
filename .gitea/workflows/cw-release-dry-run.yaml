@@ -86,6 +86,8 @@ on:
       - 'libs/daemon-proto/**'
       - 'proto/**'
       - 'apps/cli/GPG_PUBLIC_KEY.asc'
+      - 'apps/cli/install.ps1'
+      - 'LICENSE'
       - 'images/cw-runtime/**'
       - 'scripts/ci/release/**'
       - 'deployments/docker/rust-base.Dockerfile'
@@ -155,6 +157,8 @@ env:
   CARGO_HTTP_TIMEOUT: '20'
   CARGO_NET_RETRY: '5'
   DRY_RUN_VERSION: v0.0.0
+  # Authenticode signing for Windows cw.exe (#6797): off in dry runs (never signs).
+  CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED: 'false'
 
 jobs:
   protected-main:
@@ -964,13 +968,68 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-windows:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
+    # Native Windows x86_64 cw.exe (#6797), cross-compiled on the trusted
+    # BuildKit builder beside the runtime and Linux/macOS builds. Windows cw.exe
+    # delegates --local to Linux cw in WSL2 and embeds no local runtime. OIDC is
+    # on only for the builder client-certificate login; build-cw-windows.sh drops
+    # the ID-token request credentials once that login is done and before any
+    # compile.
+    name: Build the Windows x86_64 cw.exe
+    needs: [protected-main, superseded]
+    if: needs.superseded.outputs.superseded == 'false'
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 60
+    env:
+      OPENBAO_ROLE: codewire-source-release-dry-run-build
+      OPENBAO_AUDIENCE: openbao-codewire-source-release-dry-run-build
+      # The owner's recovery (trusted-buildkit.sh): build in the job when the
+      # repository variable CODEWIRE_IN_JOB_BUILD_SHA names the commit this run
+      # builds.
+      CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == needs.protected-main.outputs.source_sha && '1' || '0' }}
+      SOURCE_SHA: ${{ needs.protected-main.outputs.source_sha }}
+    outputs:
+      superseded: ${{ steps.superseded.outputs.superseded }}
+      cw_exe_sha256: ${{ steps.build.outputs.cw_exe_sha256 }}
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.protected-main.outputs.source_sha }}
+          fetch-depth: 0
+
+      # Main may have moved on while this run waited for a builder: decide
+      # again, by the same rule, before using one. A superseded commit skips
+      # the rest of this job in seconds, and the jobs after it skip.
+      - name: Skip a superseded commit
+        id: superseded
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: scripts/ci/release/dry-run-superseded.sh "$SOURCE_SHA" "$BEFORE"
+
+      - name: Build the Windows cw.exe
+        id: build
+        if: steps.superseded.outputs.superseded == 'false'
+        run: scripts/ci/release/build-cw-windows.sh . "$DRY_RUN_VERSION" x86_64-pc-windows-gnu .cw-windows
+
+      - name: Hand the Windows cw.exe to the assembly
+        if: steps.superseded.outputs.superseded == 'false'
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: cw-dry-run-x86_64-pc-windows-gnu-${{ github.run_id }}
+          path: .cw-windows/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
   assemble:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
-    # The release's packaging: the four cws each built in its own job,
-    # imported and prepared, and the unsigned delivery verified.
+    # The release's packaging: the four Unix cws and the Windows cw.exe each
+    # built in its own job, imported/packaged and verified.
     name: Assemble and verify the unsigned four-target delivery
-    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]
-    if: needs.build-linux-musl.outputs.superseded == 'false' && needs.build-linux-gnu.outputs.superseded == 'false'
+    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]
+    if: needs.build-linux-musl.outputs.superseded == 'false' && needs.build-linux-gnu.outputs.superseded == 'false' && needs.build-windows.outputs.superseded == 'false'
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     timeout-minutes: 30
     env:
@@ -1014,6 +1073,13 @@ jobs:
         with:
           name: cw-dry-run-aarch64-unknown-linux-gnu-${{ github.run_id }}
           path: dist-linux
+
+      - name: Receive the Windows x86_64 cw.exe
+        if: steps.superseded.outputs.superseded == 'false'
+        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
+        with:
+          name: cw-dry-run-x86_64-pc-windows-gnu-${{ github.run_id }}
+          path: dist-windows-exe
 
       - name: Verify the received macOS pair is the stand-in-signed pair
         if: steps.superseded.outputs.superseded == 'false'
@@ -1067,3 +1133,31 @@ jobs:
           else
             [ ! -e dist/cw-release/delivery/local-runtime ]
           fi
+
+      - name: Verify the received Windows cw.exe is the built cw.exe
+        if: steps.superseded.outputs.superseded == 'false'
+        env:
+          WIN_EXE_SHA256: ${{ needs.build-windows.outputs.cw_exe_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WIN_EXE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          asset="cw-$DRY_RUN_VERSION-x86_64-pc-windows-gnu.exe"
+          [ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]
+
+      - name: Package and verify the Windows archive and WinGet/Scoop manifests
+        if: steps.superseded.outputs.superseded == 'false'
+        run: |
+          set -euo pipefail
+          scripts/ci/release/package-cw-windows.sh \
+            "$DRY_RUN_VERSION" \
+            "dist-windows-exe/cw-$DRY_RUN_VERSION-x86_64-pc-windows-gnu.exe" \
+            dist/cw-windows
+
+      - name: Hand the dry-run Windows manifests as an artifact
+        if: steps.superseded.outputs.superseded == 'false'
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: cw-dry-run-windows-manifests-${{ github.run_id }}
+          path: dist/cw-windows/manifests/
+          if-no-files-found: error
+          retention-days: 1

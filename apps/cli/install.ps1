@@ -1,7 +1,7 @@
 # Install cw for Windows from releases.codewire.sh with only stock Windows
 # tools: PowerShell 5.1 or later. This first download trusts HTTPS to
 # releases.codewire.sh: the archive must match the SHA-256 that the release's
-# SHA256SUMS lists for cw-<version>-windows-amd64.zip, the same check
+# SHA256SUMS.windows lists for cw-<version>-windows-amd64.zip, the same check
 # apps/cli/install.sh makes on macOS and Linux.
 #
 # Usage:
@@ -227,8 +227,8 @@ function Install-Cw {
             $Version = Get-CwChannelTag ([System.IO.File]::ReadAllText($channel))
         }
 
-        $sumsPath = Join-Path $work 'SHA256SUMS'
-        Invoke-CwFetch "cw/v1/releases/$Version/SHA256SUMS" $sumsPath $script:CwMaxDocument 60
+        $sumsPath = Join-Path $work 'SHA256SUMS.windows'
+        Invoke-CwFetch "cw/v1/releases/$Version/SHA256SUMS.windows" $sumsPath $script:CwMaxDocument 60
         $asset = Get-CwAssetName $Version $target
         $digest = Get-CwListedDigest ([System.IO.File]::ReadAllText($sumsPath)) $asset
 

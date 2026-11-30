@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Windows cw release archive and package-manager manifests (#6797).
 
+  admit      admit one freshly built cw.exe: unchanged source, digested
+             Cargo dep-info inputs, x86-64 PE header and closed build record
   archive    admit one built cw.exe and write cw-<version>-windows-amd64.zip
              (cw.exe, LICENSE, README.txt; fixed timestamps and order, so the
-             same bytes give the same archive) and its SHA256SUMS line
+             same bytes give the same archive) and its SHA256SUMS.windows line
   manifests  write the WinGet (Codewire.cw, schema 1.6.0) and Scoop manifests
              for one archive, by its published digest
+  verify     re-derive and verify a packaged Windows release directory
+             (reproducible zip, PE build record, SHA256SUMS.windows, manifests,
+             and optional OpenPGP signature)
 
 The executable is admitted only as an x86-64 Windows PE whose one embedded cw
 build record (crates/codewire-cli/build.rs) names this version and a Windows
 target. The archive is served content-addressed like every release object,
 at cw/v1/blobs/sha256/<digest>, which is the URL both manifests name and the
-digest apps/cli/install.ps1 checks. Nothing here signs, publishes or uses the
-network.
+digest apps/cli/install.ps1 checks in cw/v1/releases/<version>/SHA256SUMS.windows.
+Nothing here signs, publishes or uses the network.
 """
 
 import argparse
@@ -22,6 +27,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -76,7 +82,7 @@ def check_pe_amd64(data):
     require(machine == PE_MACHINE_AMD64, "cw.exe is not an x86-64 executable")
 
 
-def admit_executable(data, version):
+def admit_executable(data, version, target=None, source_revision=None, source_tree=None, rustc=None):
     """The executable's build record must name this version and a Windows target."""
     require(release.release_version(version), "version must be vMAJOR.MINOR.PATCH")
     require(release.MIN_EXECUTABLE <= len(data) <= release.MAX_EXECUTABLE, "cw.exe is out of bounds")
@@ -87,9 +93,30 @@ def admit_executable(data, version):
         raise PackageError(f"cw.exe build record: {error}") from None
     require(record["package_version"] == version,
             f"cw.exe was built as {record['package_version']}, not {version}")
-    require(record["target"] in WINDOWS_BUILD_TARGETS,
-            f"cw.exe was built for {record['target']}, not Windows x86-64")
+    if target is not None:
+        require(target in WINDOWS_BUILD_TARGETS, f"{target} is not a Windows x86-64 target")
+        require(record["target"] == target, f"cw.exe was built for {record['target']}, not {target}")
+    else:
+        require(record["target"] in WINDOWS_BUILD_TARGETS,
+                f"cw.exe was built for {record['target']}, not Windows x86-64")
+    for field, expected in (("source_revision", source_revision),
+                            ("source_tree_sha256", source_tree),
+                            ("rustc", rustc)):
+        if expected is not None:
+            require(record[field] == expected,
+                    f"cw.exe compiled {field} {record[field]} differs from the admitted {expected}")
     return record
+
+
+def admit_build(root, executable, depinfo, target, version, revision, tree_before, rustc, allowed_outside):
+    """Admit one freshly built cw.exe: unchanged source, digested inputs and its record."""
+    require(release.head_revision(root) == revision and release.source_tree_sha256(root) == tree_before,
+            "source changed during the build; no admission is emitted")
+    inputs = release.check_build_inputs(root, depinfo, allowed_outside)
+    data = release.read_regular(executable, release.MAX_EXECUTABLE)
+    record = admit_executable(data, version, target=target, source_revision=revision,
+                              source_tree=tree_before, rustc=rustc)
+    return data, record, release.sha256(data), inputs
 
 
 def archive_bytes(executable, license_text):
@@ -190,9 +217,58 @@ def digest_from_sums(sums_path, version):
     return digests[0]
 
 
+def verify_dist(dist, version, trust=None, source_revision=None, source_tree=None):
+    """Re-derive and verify a packaged Windows release directory."""
+    require(release.release_version(version), "version must be vMAJOR.MINOR.PATCH")
+    dist = Path(dist)
+    name = asset_name(version)
+    sums_bytes = release.read_regular(dist / "SHA256SUMS.windows", release.MAX_JSON)
+    zip_bytes = release.read_regular(dist / name, release.MAX_EXECUTABLE)
+    digest = release.sha256(zip_bytes)
+    require(sums_bytes == f"{digest}  {name}\n".encode(),
+            f"SHA256SUMS.windows does not match {name}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as archive:
+            require(archive.namelist() == ["cw.exe", "LICENSE", "README.txt"],
+                    "Windows archive entries are not exactly cw.exe, LICENSE, README.txt")
+            executable = archive.read("cw.exe")
+            license_bytes = archive.read("LICENSE")
+            readme_bytes = archive.read("README.txt")
+    except zipfile.BadZipFile:
+        raise PackageError(f"{name} is not a valid zip archive") from None
+    record = admit_executable(executable, version, source_revision=source_revision, source_tree=source_tree)
+    require(readme_bytes == README.encode(), "README.txt in Windows archive differs from expected text")
+    require(archive_bytes(executable, license_bytes) == zip_bytes,
+            f"{name} is not in canonical reproducible zip form")
+    manifests_dir = dist / "manifests"
+    has_manifests = manifests_dir.exists()
+    if has_manifests:
+        winget_dir = manifests_dir / "winget" / "manifests" / "c" / "Codewire" / "cw" / version.removeprefix("v")
+        for filename, expected_text in winget_manifests(version, digest).items():
+            actual = release.read_regular(winget_dir / filename, release.MAX_JSON).decode()
+            require(actual == expected_text, f"WinGet manifest {filename} differs from {name}")
+        actual_scoop = release.read_regular(manifests_dir / "scoop" / "cw.json", release.MAX_JSON).decode()
+        require(actual_scoop == scoop_manifest(version, digest), f"Scoop manifest differs from {name}")
+    if trust is not None:
+        sums_sig = release.read_regular(dist / "SHA256SUMS.windows.asc", release.MAX_SIGNATURE)
+        release.verify_detached(sums_bytes, sums_sig, trust)
+    return {"version": version, "asset": name, "sha256": digest, "record": record,
+            "manifests": has_manifests, "signed": trust is not None}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    admit = commands.add_parser("admit")
+    admit.add_argument("--source-root", required=True, type=Path)
+    admit.add_argument("--executable", required=True, type=Path)
+    admit.add_argument("--depinfo", required=True, type=Path)
+    admit.add_argument("--target", required=True)
+    admit.add_argument("--version", required=True)
+    admit.add_argument("--source-sha", required=True)
+    admit.add_argument("--source-digest-before", required=True)
+    admit.add_argument("--target-dir", required=True, type=Path)
+    admit.add_argument("--cargo-home", required=True, type=Path)
     archive = commands.add_parser("archive")
     archive.add_argument("--version", required=True)
     archive.add_argument("--exe", required=True, type=Path)
@@ -203,16 +279,34 @@ def main(argv=None):
     source.add_argument("--sha256")
     source.add_argument("--sums", type=Path)
     manifests.add_argument("--output", required=True, type=Path)
+    verify = commands.add_parser("verify")
+    verify.add_argument("--version", required=True)
+    verify.add_argument("--dist", required=True, type=Path)
+    verify.add_argument("--signed", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.command == "archive":
+        if args.command == "admit":
+            rustc = release.toolchain_rustc(args.source_root, subprocess.check_output(
+                ["rustc", "--version"], cwd=args.source_root, text=True))
+            _, record, digest, inputs = admit_build(
+                args.source_root, args.executable, args.depinfo, args.target, args.version,
+                args.source_sha, args.source_digest_before, rustc,
+                (args.target_dir, args.cargo_home / "registry", args.cargo_home / "git"))
+            print(f"cw-windows: admitted target={record['target']} version={record['package_version']} "
+                  f"inputs={inputs} sha256={digest}")
+        elif args.command == "archive":
             name, digest = build_archive(args.exe, args.version, args.dist)
             print(f"cw-windows: archive {name} sha256={digest}")
-        else:
+        elif args.command == "manifests":
             digest = args.sha256 or digest_from_sums(args.sums, args.version)
             for path in write_manifests(args.version, digest, args.output):
                 print(f"cw-windows: wrote {os.path.relpath(path, args.output)}")
-    except (PackageError, release.ReleaseError, OSError) as error:
+        else:
+            result = verify_dist(args.dist, args.version, release.PRODUCTION_TRUST if args.signed else None)
+            print(f"cw-windows: verified asset={result['asset']} version={result['version']} "
+                  f"sha256={result['sha256']} manifests={str(result['manifests']).lower()} "
+                  f"signed={str(result['signed']).lower()}")
+    except (PackageError, release.ReleaseError, subprocess.CalledProcessError, OSError) as error:
         print(f"cw-windows: {error}", file=sys.stderr)
         return 1
     return 0

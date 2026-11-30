@@ -1017,6 +1017,16 @@ run_present_paths_case windows_packaging_test \
   'go_consumer_interop go_support policy release confidential_script_tests security security_js' \
   scripts/ci/release/cw_windows_package.py \
   scripts/ci/tests/test-cw-windows-packaging.py
+run_present_paths_case windows_release_builder_test \
+  pull_request refs/pull/6797/head false \
+  'go_consumer_interop go_support policy policy_shell release confidential_script_tests security security_js' \
+  scripts/ci/release/build-cw-windows.sh \
+  scripts/ci/release/cw-release-windows-build.sh \
+  scripts/ci/release/cw-release-windows.Dockerfile \
+  scripts/ci/release/cw-release-windows.Dockerfile.dockerignore \
+  scripts/ci/release/cw-release-windows.hcl \
+  scripts/ci/release/package-cw-windows.sh \
+  scripts/ci/tests/test-build-cw-windows.sh
 # The support-image superseded-commit rule is part of support-images.yaml.
 run_present_paths_case support_superseded_rule \
   pull_request refs/pull/3013/head false \

@@ -513,7 +513,7 @@ if text.count("ref: refs/tags/${{ needs.release-selection.outputs.release_tag }}
 PY
 }
 assert_confirmed_checkouts "$deploy_workflow" 1
-assert_confirmed_checkouts "$cli_workflow" 9
+assert_confirmed_checkouts "$cli_workflow" 10
 # One release run runs one main commit (#5009): every checkout is either main
 # pinned to the run's own commit, so a merge to main mid-release changes none
 # of its scripts, or the selected tag into .release-source, the only build

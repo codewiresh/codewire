@@ -15,6 +15,8 @@ Environment:
   CW_RELEASE_GPG_PRIVATE_KEY  ASCII-armored private key (required)
   CW_RELEASE_GPG_KEY_ID       exact 40-character primary fingerprint (required)
   CW_RELEASE_GPG_PASSPHRASE   optional passphrase, passed on file descriptor 0
+  CW_RELEASE_WINDOWS_DIST_DIR optional packaged Windows release directory whose
+                              SHA256SUMS.windows is signed alongside the delivery
 EOF
 }
 
@@ -90,6 +92,17 @@ else
   python3 "$release_py" manifest --dist "$dist" >/dev/null
   sign "$manifest" "$manifest_sig"
   mode=fresh
+fi
+if [ -n "${CW_RELEASE_WINDOWS_DIST_DIR:-}" ]; then
+  win_sums="$CW_RELEASE_WINDOWS_DIST_DIR/SHA256SUMS.windows"
+  win_sums_sig="$CW_RELEASE_WINDOWS_DIST_DIR/SHA256SUMS.windows.asc"
+  [ -f "$win_sums" ] || die 'SHA256SUMS.windows is missing'
+  if [ -e "$win_sums_sig" ]; then
+    # A retained Windows release keeps its already-published signature.
+    [ -f "$win_sums_sig" ] || die 'SHA256SUMS.windows.asc is not a regular file'
+  else
+    sign "$win_sums" "$win_sums_sig"
+  fi
 fi
 python3 "$release_py" pointer --dist "$dist"
 sign "$pointer" "$work/pointer.asc"

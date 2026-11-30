@@ -80,6 +80,9 @@ env:
   # The scoped R2 release route is admitted; publication and channel changes
   # remain explicit dispatch inputs (runbooks/cw-release-delivery.md).
   CW_RELEASE_R2_ROUTE_ADMITTED: 'true'
+  # Authenticode signing for Windows cw.exe (#6797): stays disabled until a
+  # Windows code-signing certificate is provisioned in OpenBao and admitted.
+  CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED: 'false'
 
 jobs:
   # The schedule and a dispatch both start here. This job holds only the
@@ -1009,18 +1012,74 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-windows:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
+    # Native Windows x86_64 cw.exe (#6797), cross-compiled on the trusted
+    # BuildKit builder beside the Linux and macOS builds. Windows cw.exe
+    # delegates --local to Linux cw in WSL2 and embeds no local runtime, so it
+    # starts immediately after release selection. OIDC is on only for the
+    # builder client-certificate login; build-cw-windows.sh drops the ID-token
+    # request credentials as soon as that login is done and before any compile.
+    name: Build the Windows x86_64 cw.exe
+    needs: [release-selection]
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 60
+    env:
+      OPENBAO_ROLE: ${{ github.event_name == 'schedule' && 'codewire-source-cli-release-build-schedule' || 'codewire-source-cli-release-build' }}
+      OPENBAO_AUDIENCE: ${{ github.event_name == 'schedule' && 'openbao-codewire-source-cli-release-build-schedule' || 'openbao-codewire-source-cli-release-build' }}
+      # The owner's recovery (trusted-buildkit.sh): build in the job when the
+      # repository variable CODEWIRE_IN_JOB_BUILD_SHA names this run's commit.
+      CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
+    outputs:
+      cw_exe_sha256: ${{ steps.build.outputs.cw_exe_sha256 }}
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/tags/${{ needs.release-selection.outputs.release_tag }}
+          path: .release-source
+          fetch-depth: 0
+
+      - name: Confirm selected release checkout
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}
+          TAG_OBJECT_SHA: ${{ needs.release-selection.outputs.tag_object_sha }}
+        run: scripts/ci/release/confirm-release-checkout.sh .release-source
+
+      - name: Build the Windows cw.exe
+        id: build
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+          CW_RELEASE_SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}
+        run: scripts/ci/release/build-cw-windows.sh .release-source "$RELEASE_TAG" x86_64-pc-windows-gnu .cw-windows
+
+      - name: Hand the Windows cw.exe to packaging
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: cw-release-x86_64-pc-windows-gnu-${{ github.run_id }}
+          path: .cw-windows/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
   build-release:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
-    # Packaging once all four cws exist: the signed macOS pair and the two
-    # Linux cws, each bound to the bytes its job built; it compiles only cw's
-    # signature verifier. No OIDC, signing, mirror or R2 capability exists in
-    # this job.
+    # Packaging once all four Unix cws and the Windows cw.exe exist: the signed
+    # macOS pair, both Linux cws and the Windows cw.exe, each bound to the bytes
+    # its job built; it compiles only cw's signature verifier. No OIDC, signing,
+    # mirror or R2 capability exists in this job.
     name: Build four-target cw release delivery
-    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]
+    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     timeout-minutes: 30
     outputs:
       delivery_sha256: ${{ steps.prepare.outputs.delivery_sha256 }}
+      windows_delivery_sha256: ${{ steps.prepare-windows.outputs.windows_delivery_sha256 }}
       verifier_sha256: ${{ steps.verifier.outputs.verifier_sha256 }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1070,6 +1129,12 @@ jobs:
         with:
           name: cw-release-aarch64-unknown-linux-gnu-${{ github.run_id }}
           path: .release-source/dist-linux
+
+      - name: Receive the Windows x86_64 cw.exe
+        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
+        with:
+          name: cw-release-x86_64-pc-windows-gnu-${{ github.run_id }}
+          path: .release-source/dist-windows-exe
 
       - name: Verify the received macOS pair is the signed pair
         working-directory: .release-source
@@ -1139,6 +1204,47 @@ jobs:
           path: .release-source/dist/cw-release/
           if-no-files-found: error
           retention-days: 1
+
+      - name: Verify the received Windows cw.exe is the built cw.exe
+        working-directory: .release-source
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+          WIN_EXE_SHA256: ${{ needs.build-windows.outputs.cw_exe_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WIN_EXE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          asset="cw-$RELEASE_TAG-x86_64-pc-windows-gnu.exe"
+          [ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]
+
+      - name: Package Windows archive and WinGet/Scoop manifests
+        id: prepare-windows
+        working-directory: .release-source
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ../scripts/ci/release/package-cw-windows.sh \
+            "$RELEASE_TAG" \
+            "dist-windows-exe/cw-$RELEASE_TAG-x86_64-pc-windows-gnu.exe" \
+            dist/cw-windows
+          printf 'windows_delivery_sha256=%s\n' \
+            "$(python3 ../scripts/ci/release/cw_release.py digest --dist dist/cw-windows)" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the unsigned Windows delivery to signing
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: cw-release-windows-delivery-${{ github.run_id }}
+          path: .release-source/dist/cw-windows/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Hand the Windows package-manager manifests as an artifact
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: cw-release-windows-manifests-${{ github.run_id }}
+          path: .release-source/dist/cw-windows/manifests/
+          if-no-files-found: error
+          retention-days: 30
 
       # cw verifies signatures with its own narrow verifier, not GnuPG. The
       # signing job runs this exact build of it before anything is published,
@@ -1228,6 +1334,23 @@ jobs:
           [ "$(python3 ../scripts/ci/release/cw_release.py digest --dist dist/cw-release)" = "$DELIVERY_SHA256" ]
           python3 ../scripts/ci/release/cw_release.py verify --dist dist/cw-release --unsigned
 
+      - name: Receive the unsigned Windows delivery
+        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
+        with:
+          name: cw-release-windows-delivery-${{ github.run_id }}
+          path: .release-source/dist/cw-windows
+
+      - name: Verify the received Windows delivery is the built delivery
+        working-directory: .release-source
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+          WINDOWS_DELIVERY_SHA256: ${{ needs.build-release.outputs.windows_delivery_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WINDOWS_DELIVERY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [ "$(python3 ../scripts/ci/release/cw_release.py digest --dist dist/cw-windows)" = "$WINDOWS_DELIVERY_SHA256" ]
+          python3 ../scripts/ci/release/cw_windows_package.py verify --version "$RELEASE_TAG" --dist dist/cw-windows
+
       - name: Receive cw's release-signature verifier
         uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
         with:
@@ -1259,16 +1382,25 @@ jobs:
           ../scripts/ci/setup/fetch-openbao-releases-r2-credentials.sh "$r2_work/aws-credentials"
           state="$(python3 ../scripts/ci/release/cw_release_r2.py probe \
             --dist dist/cw-release --version "$RELEASE_TAG" \
-            --retain-into dist/cw-release-retained --credentials "$r2_work/aws-credentials")"
+            --retain-into dist/cw-release-retained \
+            --windows-dist dist/cw-windows \
+            --retain-windows-into dist/cw-windows-retained \
+            --credentials "$r2_work/aws-credentials")"
           if [ "$state" = retained ]; then
             # A retry keeps the exact signed bytes already published.
             mv dist/cw-release dist/cw-release-rebuilt
             mv dist/cw-release-retained dist/cw-release
+            if [ -d dist/cw-windows-retained ]; then
+              mv dist/cw-windows dist/cw-windows-rebuilt
+              mv dist/cw-windows-retained dist/cw-windows
+            fi
           fi
           printf 'CW_RELEASE_R2_STATE=%s\n' "$state" >> "$GITHUB_ENV"
 
       - name: Sign release delivery
         working-directory: .release-source
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
         run: |
           set -euo pipefail
           umask 077
@@ -1285,7 +1417,8 @@ jobs:
             CW_RELEASE_GPG_PRIVATE_KEY="$(<"$signing_work/key/private-key.asc")"
             CW_RELEASE_GPG_PASSPHRASE="$(<"$signing_work/key/passphrase")"
             CW_RELEASE_GPG_KEY_ID="$(<"$signing_work/key/key-id")"
-            export CW_RELEASE_GPG_PRIVATE_KEY CW_RELEASE_GPG_PASSPHRASE CW_RELEASE_GPG_KEY_ID
+            CW_RELEASE_WINDOWS_DIST_DIR=dist/cw-windows
+            export CW_RELEASE_GPG_PRIVATE_KEY CW_RELEASE_GPG_PASSPHRASE CW_RELEASE_GPG_KEY_ID CW_RELEASE_WINDOWS_DIST_DIR
             ../scripts/ci/release/verify-cw-release-signing-key.sh apps/cli/GPG_PUBLIC_KEY.asc
             ../scripts/ci/release/sign-cw-release.sh dist/cw-release
           )
@@ -1294,6 +1427,9 @@ jobs:
           gpg --import apps/cli/GPG_PUBLIC_KEY.asc
           gpg --verify dist/cw-release/SHA256SUMS.asc dist/cw-release/SHA256SUMS
           (cd dist/cw-release && sha256sum --check --ignore-missing SHA256SUMS)
+          gpg --verify dist/cw-windows/SHA256SUMS.windows.asc dist/cw-windows/SHA256SUMS.windows
+          (cd dist/cw-windows && sha256sum --check SHA256SUMS.windows)
+          python3 ../scripts/ci/release/cw_windows_package.py verify --version "$RELEASE_TAG" --dist dist/cw-windows --signed
 
       - name: Verify the signed delivery with cw's built-in verifier
         working-directory: .release-source
@@ -1301,6 +1437,16 @@ jobs:
           set -euo pipefail
           ../.release-verifier/verify-release-signatures apps/cli/GPG_PUBLIC_KEY.asc \
             A38FF6BC6623FCA611A7A32B5EFBF0F4A5870815 dist/cw-release
+
+      - name: Stage Windows assets for release publication
+        working-directory: .release-source
+        env:
+          RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          install -m 0644 "dist/cw-windows/cw-$RELEASE_TAG-windows-amd64.zip" "dist/cw-release/cw-$RELEASE_TAG-windows-amd64.zip"
+          install -m 0644 dist/cw-windows/SHA256SUMS.windows dist/cw-release/SHA256SUMS.windows
+          install -m 0644 dist/cw-windows/SHA256SUMS.windows.asc dist/cw-release/SHA256SUMS.windows.asc
 
       # A published release's assets never change (#4444). Stop before
       # anything is written when the tag's Gitea release already holds an
@@ -1320,7 +1466,8 @@ jobs:
           set -euo pipefail
           [ "$CW_RELEASE_R2_ROUTE_ADMITTED" = 'true' ]
           python3 ../scripts/ci/release/cw_release_r2.py publish \
-            --dist dist/cw-release --credentials "${RUNNER_TEMP:?}/codewire-release-r2/aws-credentials" \
+            --dist dist/cw-release --windows-dist dist/cw-windows \
+            --credentials "${RUNNER_TEMP:?}/codewire-release-r2/aws-credentials" \
             --promote "$PROMOTE_CHANNEL"
 
       - name: Receive the runtime part records

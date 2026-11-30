@@ -44,6 +44,7 @@ LINUX_TARGETS = "x86_64-unknown-linux-musl aarch64-unknown-linux-gnu"
 # and the owner's in-job recovery is off unless the repository variable names
 # the run's commit.
 LINUX_BUILDS = (("build-linux-musl", "x86_64-unknown-linux-musl"), ("build-linux-gnu", "aarch64-unknown-linux-gnu"))
+WINDOWS_BUILD = ("build-windows", "x86_64-pc-windows-gnu")
 RELEASE_BUILD_ROLE = "codewire-source-cli-release-build"
 DRY_RUN_BUILD_ROLE = "codewire-source-release-dry-run-build"
 IN_JOB_RECOVERY = "      CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}\n"
@@ -81,6 +82,24 @@ def linux_build_errors(block, job, target, role, source, version, recovery=IN_JO
             errors.append(f"{job} holds capability {capability}")
     # build-cw-linux.sh drops the ID-token request credentials after the one
     # login; no step may hand them on.
+    if "ACTIONS_ID_TOKEN_REQUEST" in block or "ACTIONS_RUNTIME_TOKEN" in block:
+        errors.append(f"{job} hands on the job's OIDC request or runtime credentials")
+    return errors
+
+
+def windows_build_errors(block, job, target, role, source, version, recovery=IN_JOB_RECOVERY):
+    """The Windows cw.exe build job: builder login, recovery switch, exact target."""
+    errors = []
+    if (builder_login(role, scheduled=role != DRY_RUN_BUILD_ROLE) not in block
+            or block.count("OPENBAO_ROLE:") != 1):
+        errors.append(f"{job} does not log in to the trusted builder as exactly {role}")
+    if recovery not in block:
+        errors.append(f"{job} does not keep the in-job build for the owner's recovery only")
+    if f'run: scripts/ci/release/build-cw-windows.sh {source} "{version}" {target} .cw-windows\n' not in block:
+        errors.append(f"{job} does not build exactly the {target} cw.exe")
+    for capability in CAPABILITIES + MACOS_SIGNING:
+        if capability != "enable-openid-connect" and capability in block:
+            errors.append(f"{job} holds capability {capability}")
     if "ACTIONS_ID_TOKEN_REQUEST" in block or "ACTIONS_RUNTIME_TOKEN" in block:
         errors.append(f"{job} hands on the job's OIDC request or runtime credentials")
     return errors
@@ -402,15 +421,19 @@ def check(text, ci_text):
                           "kernel-builder-mirror-record", "build-runtime-linux",
                           "build-helper-darwin", "sign-helper",
                           "pack-runtime", "build-darwin", "sign-darwin", "build-linux-musl", "build-linux-gnu",
-                          "build-release", "package-release", "propose-nix-release-pin",
+                          "build-windows", "build-release", "package-release", "propose-nix-release-pin",
                           "update-homebrew-tap"], "unexpected job set")
     errors.extend(kernel_builder_mirror_errors(header, blocks))
     runtime, darwin = blocks.get("build-runtime-linux", ""), blocks.get("build-darwin", "")
     pack = blocks.get("pack-runtime", "")
     linux_builds = {target: blocks.get(job, "") for job, target in LINUX_BUILDS}
+    win_job, win_target = WINDOWS_BUILD
+    windows_build = blocks.get(win_job, "")
     macos_signing = blocks.get("sign-darwin", "")
     helper_build, helper_signing = blocks.get("build-helper-darwin", ""), blocks.get("sign-helper", "")
     build, package = blocks.get("build-release", ""), blocks.get("package-release", "")
+    need(re.findall(r"^  CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED: '([^'\n]*)'$", header, re.M) == ["false"],
+         "Windows Authenticode signing gate is not explicitly set to false while no cert exists")
 
     # The local VM runtime every release cw embeds (#2539, #2733): built from the release
     # source's own scripts, slow parts included on a cache miss, by jobs with
@@ -441,6 +464,7 @@ def check(text, ci_text):
     for upload, job in (("Hand the Linux side to the macOS build", runtime),
                         ("Hand the local runtime to the cw builds", pack),
                         ("Hand the runtime part records to publication", pack),
+                        ("Hand the Windows cw.exe to packaging", windows_build),
                         *(("Hand the cw to packaging", block) for block in linux_builds.values())):
         need("          include-hidden-files: true\n" in dict(steps(job)).get(upload, ""),
              f"{upload!r} skips its hidden path")
@@ -480,6 +504,15 @@ def check(text, ci_text):
         need("      cw_sha256: ${{ steps.build.outputs.cw_sha256 }}\n" in block
              and f"name: cw-release-{target}-${{{{ github.run_id }}}}" in block,
              f"{job} does not hand over and bind its cw")
+    # Windows cw.exe builds on the trusted BuildKit builder right after release
+    # selection (it embeds no local runtime).
+    need("    needs: [release-selection]\n    runs-on: " + TRUSTED_LIGHT + "\n" in windows_build,
+         "build-windows does not build on a protected runner right after release selection")
+    errors.extend(windows_build_errors(windows_build, win_job, win_target, RELEASE_BUILD_ROLE,
+                                       ".release-source", "$RELEASE_TAG"))
+    need("      cw_exe_sha256: ${{ steps.build.outputs.cw_exe_sha256 }}\n" in windows_build
+         and f"name: cw-release-{win_target}-${{{{ github.run_id }}}}" in windows_build,
+         "build-windows does not hand over and bind its cw.exe")
     # Every release cw is compiled exactly once, in its own build job.
     built = [target for block in blocks.values()
              for targets in re.findall(r"CW_RELEASE_TARGETS='([^']*)'", block) for target in targets.split()]
@@ -595,15 +628,27 @@ def check(text, ci_text):
     need("rcodesign-stand-in" not in text, "the release signs with the rcodesign stand-in")
 
     # pack-runtime for the runtime document's digest, sign-darwin for the
-    # signed pair and each Linux build for its cw.
-    need("    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n" in build,
-         "packaging does not wait for the runtime, the signed macOS pair and both Linux cws")
+    # signed pair, each Linux build for its cw, and build-windows for cw.exe.
+    need("    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n"
+         in build,
+         "packaging does not wait for the runtime, the signed macOS pair, both Linux cws and Windows cw.exe")
     linux_received = dict(steps(build)).get("Verify the received Linux cws are the built cws", "")
     need("          MUSL_SHA256: ${{ needs.build-linux-musl.outputs.cw_sha256 }}\n" in linux_received
          and "          GNU_SHA256: ${{ needs.build-linux-gnu.outputs.cw_sha256 }}\n" in linux_received
          and '[ "$(sha256sum "dist-linux/$asset" | cut -c1-64)" = "${pair#*=}" ]' in linux_received
          and all(f"name: cw-release-{target}-${{{{ github.run_id }}}}" in build for _, target in LINUX_BUILDS),
          "packaging does not bind each received Linux cw to the cw its job built")
+    win_received = dict(steps(build)).get("Verify the received Windows cw.exe is the built cw.exe", "")
+    win_packaged = dict(steps(build)).get("Package Windows archive and WinGet/Scoop manifests", "")
+    need("          WIN_EXE_SHA256: ${{ needs.build-windows.outputs.cw_exe_sha256 }}\n" in win_received
+         and '[ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]' in win_received
+         and f"name: cw-release-{win_target}-${{{{ github.run_id }}}}" in build,
+         "packaging does not bind the received Windows cw.exe to build-windows")
+    need("../scripts/ci/release/package-cw-windows.sh" in win_packaged
+         and "windows_delivery_sha256" in build
+         and "name: cw-release-windows-delivery-${{ github.run_id }}" in build
+         and "name: cw-release-windows-manifests-${{ github.run_id }}" in build,
+         "packaging does not package and hand over the Windows archive and WinGet/Scoop manifests")
     need("name: cw-release-darwin-signed-${{ github.run_id }}" in build
          and "name: cw-release-darwin-${{ github.run_id }}" not in build
          and "DARWIN_SUMS_SHA256: ${{ needs.sign-darwin.outputs.darwin_sums_sha256 }}" in build,
@@ -812,6 +857,19 @@ def check(text, ci_text):
     need("cw_release.py digest --dist dist/cw-release)\" = \"$DELIVERY_SHA256\" ]"
          in by_name.get("Verify the received delivery is the built delivery", ""),
          "received delivery is not checked against the built digest")
+    win_verify = by_name.get("Verify the received Windows delivery is the built delivery", "")
+    need("WINDOWS_DELIVERY_SHA256: ${{ needs.build-release.outputs.windows_delivery_sha256 }}" in win_verify
+         and "cw_release.py digest --dist dist/cw-windows)\" = \"$WINDOWS_DELIVERY_SHA256\" ]" in win_verify
+         and 'cw_windows_package.py verify --version "$RELEASE_TAG" --dist dist/cw-windows' in win_verify,
+         "received Windows delivery is not checked against the built digest")
+    need("CW_RELEASE_WINDOWS_DIST_DIR=dist/cw-windows" in sign
+         and 'cw_windows_package.py verify --version "$RELEASE_TAG" --dist dist/cw-windows --signed' in sign,
+         "signing step does not sign and verify SHA256SUMS.windows")
+    need("--windows-dist dist/cw-windows" in probe and "--windows-dist dist/cw-windows" in publish,
+         "R2 probe or publish omits the Windows release delivery")
+    stage_win = by_name.get("Stage Windows assets for release publication", "")
+    need('cw-$RELEASE_TAG-windows-amd64.zip' in stage_win and 'SHA256SUMS.windows.asc' in stage_win,
+         "Windows assets are not staged for release publication")
     mirror = by_name.get("Publish signed release assets", "")
     need("fetch-openbao-github-mirror-credentials.sh" in mirror and "mint-github-app-token.sh" in mirror,
          "GitHub mirror no longer uses the OIDC GitHub App boundary")
@@ -957,8 +1015,31 @@ MUTATIONS = {
         f"CW_RELEASE_BUILD_CMD='cargo zigbuild' CW_RELEASE_TARGETS='{LINUX_TARGETS}' CW_RELEASE_IMPORT_DIR=dist-darwin",
         1),
     "packaging before a Linux cw": lambda t: t.replace(
-        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n",
-        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl]\n", 1),
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n",
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-windows]\n", 1),
+    "packaging before Windows cw.exe": lambda t: t.replace(
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n",
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n", 1),
+    "Windows build under the signing role": lambda t: in_job(
+        t, "build-windows", f"      OPENBAO_ROLE: {by_event(RELEASE_BUILD_ROLE)}\n",
+        f"      OPENBAO_ROLE: {by_event('codewire-source-cli-release-signing')}\n"),
+    "Windows build in the job by default": lambda t: in_job(
+        t, "build-windows", IN_JOB_RECOVERY, "      CODEWIRE_IN_JOB_BUILD: '1'\n"),
+    "Windows build hands on OIDC request token": lambda t: in_job(
+        t, "build-windows", "          CW_RELEASE_SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}\n",
+        "          CW_RELEASE_SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}\n"
+        "          BUILD_OIDC: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}\n"),
+    "unbound Windows cw.exe": lambda t: t.replace(
+        '[ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]', "true", 1),
+    "unbound Windows delivery in package-release": lambda t: t.replace(
+        '[ "$(python3 ../scripts/ci/release/cw_release.py digest --dist dist/cw-windows)" = "$WINDOWS_DELIVERY_SHA256" ]',
+        "true", 1),
+    "R2 publish without Windows dist": lambda t: t.replace(
+        "--dist dist/cw-release --windows-dist dist/cw-windows", "--dist dist/cw-release", 1),
+    "Windows signing dropped": lambda t: t.replace("CW_RELEASE_WINDOWS_DIST_DIR=dist/cw-windows\n", "", 1),
+    "Windows Authenticode enabled without admission": lambda t: t.replace(
+        "CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED: 'false'", "CW_RELEASE_WINDOWS_AUTHENTICODE_ADMITTED: 'true'", 1),
+    "release Windows build cancels its run": lambda t: add_cancel(t, "build-windows"),
     "unbound Linux cw": lambda t: t.replace(
         '[ "$(sha256sum "dist-linux/$asset" | cut -c1-64)" = "${pair#*=}" ]', "true", 1),
     "Linux cw bound to another job": lambda t: t.replace(
@@ -982,11 +1063,11 @@ MUTATIONS = {
     "unbound macOS pair": lambda t: t.replace(
         '[ "$(sha256sum dist-darwin/SHA256SUMS | cut -c1-64)" = "$DARWIN_SUMS_SHA256" ]', 'true', 1),
     "build without the signed pair": lambda t: t.replace(
-        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]",
-        "    needs: [release-selection, pack-runtime, build-linux-musl, build-linux-gnu]", 1),
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]",
+        "    needs: [release-selection, pack-runtime, build-linux-musl, build-linux-gnu, build-windows]", 1),
     "build before signing": lambda t: t.replace(
-        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]",
-        "    needs: [release-selection, pack-runtime, build-darwin, build-linux-musl, build-linux-gnu]", 1),
+        "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]",
+        "    needs: [release-selection, pack-runtime, build-darwin, build-linux-musl, build-linux-gnu, build-windows]", 1),
     "build from the unsigned pair": lambda t: t.replace(
         "          name: cw-release-darwin-signed-${{ github.run_id }}\n          path: .release-source/dist-darwin\n",
         "          name: cw-release-darwin-${{ github.run_id }}\n          path: .release-source/dist-darwin\n", 1),
@@ -1339,13 +1420,14 @@ def check_dry_run(text, release):
     need(list(blocks) == ["protected-main", "superseded", "build-runtime-linux", "build-helper-darwin",
                           "sign-helper", "pack-runtime", "build-darwin", "test-vz-helper-darwin",
                           "walk-local-vm-darwin", "say-no-mac-walk", "sign-darwin",
-                          "build-linux-musl", "build-linux-gnu", "assemble"], "unexpected dry-run job set")
+                          "build-linux-musl", "build-linux-gnu", "build-windows", "assemble"],
+         "unexpected dry-run job set")
     # A wedged step must fail within its job's limit instead of holding the
     # one-at-a-time dry-run queue until the runner's 330-minute limit.
     for job, limit in (("build-runtime-linux", 100), ("build-helper-darwin", 30), ("sign-helper", 20),
                        ("pack-runtime", 30), ("build-darwin", 60), ("test-vz-helper-darwin", 15),
                        ("walk-local-vm-darwin", 30), ("say-no-mac-walk", 5), ("sign-darwin", 20),
-                       ("build-linux-musl", 60), ("build-linux-gnu", 60), ("assemble", 30)):
+                       ("build-linux-musl", 60), ("build-linux-gnu", 60), ("build-windows", 60), ("assemble", 30)):
         found = re.findall(r"^    timeout-minutes: ([0-9]+)$", blocks.get(job, ""), re.M)
         need(found == [str(limit)], f"dry-run job {job} lacks its {limit}-minute limit")
     # A newer main push cancels a superseded push run, queued or building
@@ -1419,6 +1501,16 @@ def check_dry_run(text, release):
         need(f"name: cw-dry-run-{target}-${{{{ github.run_id }}}}" in blocks.get(job, "")
              and f"name: cw-dry-run-{target}-${{{{ github.run_id }}}}" in assemble,
              f"dry-run job {job} does not build and hand over exactly the {target} cw")
+    win_job, win_target = WINDOWS_BUILD
+    windows_build = blocks.get(win_job, "")
+    need("    needs: [protected-main, superseded]\n    if: needs.superseded.outputs.superseded == 'false'\n"
+         "    runs-on: " + TRUSTED_LIGHT + "\n" in windows_build,
+         "dry-run build-windows does not wait for the main-only guard on a protected runner")
+    errors.extend(windows_build_errors(windows_build, f"dry-run job {win_job}", win_target, DRY_RUN_BUILD_ROLE,
+                                       ".", "$DRY_RUN_VERSION", DRY_RUN_IN_JOB_RECOVERY))
+    need(f"name: cw-dry-run-{win_target}-${{{{ github.run_id }}}}" in windows_build
+         and f"name: cw-dry-run-{win_target}-${{{{ github.run_id }}}}" in assemble,
+         f"dry-run job {win_job} does not build and hand over exactly the {win_target} cw.exe")
     need("    needs: [protected-main, superseded]\n    if: needs.superseded.outputs.superseded == 'false'\n"
          "    runs-on: " + MACOS + "\n" in helper_build,
          "the helper build does not wait for the main-only guard on the protected Mac runner")
@@ -1441,14 +1533,15 @@ def check_dry_run(text, release):
                '        run: scripts/ci/release/dry-run-superseded.sh "$SOURCE_SHA" "$BEFORE"')
     gate = re.compile(r"^        if: steps\.superseded\.outputs\.superseded == 'false'( && |$)", re.M)
     for job in ("build-runtime-linux", "build-helper-darwin", "pack-runtime", "build-darwin",
-                "test-vz-helper-darwin", "walk-local-vm-darwin", "build-linux-musl", "build-linux-gnu", "assemble"):
+                "test-vz-helper-darwin", "walk-local-vm-darwin", "build-linux-musl", "build-linux-gnu",
+                "build-windows", "assemble"):
         named = steps(blocks.get(job, ""))
         need(len(named) > 2 and "actions-checkout" in named[0][0] and named[1][1].startswith(recheck),
              f"dry-run job {job} does not decide supersession again before its first step")
         for name, body in named[2:]:
             need(gate.search(body) is not None, f"dry-run job {job} step {name!r} runs for a superseded commit")
     for job in ("build-runtime-linux", "build-helper-darwin", "pack-runtime", "build-darwin", "build-linux-musl",
-                "build-linux-gnu"):
+                "build-linux-gnu", "build-windows"):
         need("      superseded: ${{ steps.superseded.outputs.superseded }}\n" in blocks.get(job, ""),
              f"dry-run job {job} does not hand its supersession decision on")
     need("    if: needs.build-darwin.outputs.superseded == 'false'\n" in blocks.get("sign-darwin", ""),
@@ -1456,8 +1549,9 @@ def check_dry_run(text, release):
     need("    if: needs.build-helper-darwin.outputs.superseded == 'false'\n" in helper_sign,
          "the dry-run helper signing runs after the helper build found the commit superseded")
     need("    if: needs.build-linux-musl.outputs.superseded == 'false'"
-         " && needs.build-linux-gnu.outputs.superseded == 'false'\n" in assemble,
-         "the dry-run assembly runs after a Linux cw build found the commit superseded")
+         " && needs.build-linux-gnu.outputs.superseded == 'false'"
+         " && needs.build-windows.outputs.superseded == 'false'\n" in assemble,
+         "the dry-run assembly runs after a Linux or Windows cw build found the commit superseded")
     # The Mac walks a local VM with exactly this run's arm64 cw and packed
     # runtime (#4478), and the VZ helper's own tests run in their own job. A
     # run that embeds no runtime walks nothing, so the walk job is skipped,
@@ -1574,26 +1668,34 @@ def check_dry_run(text, release):
          and 'cp -R "$work/macos/runtime/." .local-runtime/' in mac_build
          and "          name: cw-dry-run-runtime-${{ github.run_id }}\n          path: .local-runtime/\n" in pack,
          "the dry run does not check the delivery embeds exactly the runtime it built")
-    # No job holds a credential but the two Linux builds' login for the
-    # trusted builder's client certificate (#3119).
+    # No job holds a credential but the Linux and Windows builds' login for the
+    # trusted builder's client certificate (#3119, #6797).
     # The push paths name the builder's scripts, which hold no capability.
-    without_builder_login = re.sub(r"^      - '[^'\n]*'\n", "", text.replace(builder_login(DRY_RUN_BUILD_ROLE), "", 2),
+    without_builder_login = re.sub(r"^      - '[^'\n]*'\n", "", text.replace(builder_login(DRY_RUN_BUILD_ROLE), "", 3),
                                    flags=re.M)
     for capability in CAPABILITIES:
         need(capability not in without_builder_login, f"dry run holds capability {capability}")
-    need(text.count("OPENBAO_ROLE:") == 2 and text.count(builder_login(DRY_RUN_BUILD_ROLE)) == 2,
-         "the dry run holds an OIDC role other than the Linux builds' builder login")
+    need(text.count("OPENBAO_ROLE:") == 3 and text.count(builder_login(DRY_RUN_BUILD_ROLE)) == 3,
+         "the dry run holds an OIDC role other than the Linux and Windows builds' builder login")
     need("    runs-on: " + MACOS + "\n" in darwin and "    runs-on: " + MACOS + "\n" in pack,
          "the dry-run macOS build is not on the protected Mac runner")
     need(f"CW_RELEASE_TARGETS='{DARWIN_TARGETS}'" in darwin, "the dry-run macOS build is not the Mac pair")
-    need("    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n" in assemble
-         and "    runs-on: " + TRUSTED_LIGHT + "\n" in assemble,
-         "the dry-run assembly does not follow the macOS signing job and both Linux cws on a protected runner")
+    need("    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n"
+         in assemble and "    runs-on: " + TRUSTED_LIGHT + "\n" in assemble,
+         "the dry-run assembly does not follow the macOS signing job, both Linux cws and Windows cw.exe on a protected runner")
     linux_received = dict(steps(assemble)).get("Verify the received Linux cws are the built cws", "")
     need("          MUSL_SHA256: ${{ needs.build-linux-musl.outputs.cw_sha256 }}\n" in linux_received
          and "          GNU_SHA256: ${{ needs.build-linux-gnu.outputs.cw_sha256 }}\n" in linux_received
          and '[ "$(sha256sum "dist-linux/$asset" | cut -c1-64)" = "${pair#*=}" ]' in linux_received,
          "the dry-run assembly does not bind each received Linux cw")
+    win_received = dict(steps(assemble)).get("Verify the received Windows cw.exe is the built cw.exe", "")
+    win_packaged = dict(steps(assemble)).get("Package and verify the Windows archive and WinGet/Scoop manifests", "")
+    need("          WIN_EXE_SHA256: ${{ needs.build-windows.outputs.cw_exe_sha256 }}\n" in win_received
+         and '[ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]' in win_received,
+         "the dry-run assembly does not bind the received Windows cw.exe")
+    need("scripts/ci/release/package-cw-windows.sh" in win_packaged
+         and "name: cw-dry-run-windows-manifests-${{ github.run_id }}" in assemble,
+         "the dry-run assembly does not package and verify the Windows archive and manifests")
     # The release's macOS signing job, with the rcodesign stand-in in place of
     # Apple: the same pinned install and signer, never a key or a signature.
     sign = blocks.get("sign-darwin", "")
@@ -1907,8 +2009,22 @@ DRY_RUN_MUTATIONS = {
         "          name: cw-dry-run-darwin-signed-${{ github.run_id }}\n          path: dist-darwin\n",
         "          name: cw-dry-run-darwin-${{ github.run_id }}\n          path: dist-darwin\n", 1),
     "dry-run assembly skips signing": lambda t: t.replace(
-        "    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n",
-        "    needs: [protected-main, pack-runtime, build-linux-musl, build-linux-gnu]\n", 1),
+        "    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n",
+        "    needs: [protected-main, pack-runtime, build-linux-musl, build-linux-gnu, build-windows]\n", 1),
+    "dry-run assembly skips Windows build": lambda t: t.replace(
+        "    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]\n",
+        "    needs: [protected-main, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu]\n", 1),
+    "dry-run Windows cw under the cli-release role": lambda t: in_job(
+        t, "build-windows", f"      OPENBAO_ROLE: {DRY_RUN_BUILD_ROLE}\n", f"      OPENBAO_ROLE: {RELEASE_BUILD_ROLE}\n"),
+    "dry-run Windows cw built in the job by default": lambda t: in_job(
+        t, "build-windows", DRY_RUN_IN_JOB_RECOVERY, "      CODEWIRE_IN_JOB_BUILD: '1'\n"),
+    "dry-run Windows cw unbound": lambda t: in_job(
+        t, "assemble", '[ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]', "true"),
+    "dry-run Windows build does not decide again": lambda t: in_job(
+        t, "build-windows", "        id: superseded\n", "        id: decided\n"),
+    "dry-run assembly ignores Windows supersession": lambda t: in_job(
+        t, "assemble", " && needs.build-windows.outputs.superseded == 'false'", ""),
+    "dry-run Windows build cancels its run": lambda t: add_cancel(t, "build-windows", DRY_RUN_CANCEL_IF),
     "dry-run assembly binds the unsigned digest": lambda t: t.replace(
         "DARWIN_SUMS_SHA256: ${{ needs.sign-darwin.outputs.darwin_sums_sha256 }}",
         "DARWIN_SUMS_SHA256: ${{ needs.build-darwin.outputs.darwin_sums_sha256 }}", 1),

@@ -451,10 +451,12 @@ class DeliveryTest(unittest.TestCase):
         shutil.copy2(self.signer.public, repo / "apps/cli/GPG_PUBLIC_KEY.asc")
         return repo / "scripts/ci/release/sign-cw-release.sh"
 
-    def run_signer(self, script, dist, key_id=None):
+    def run_signer(self, script, dist, key_id=None, extra_env=None):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.base), "LC_ALL": "C",
                "CW_RELEASE_GPG_PRIVATE_KEY": self.signer.secret_key(),
                "CW_RELEASE_GPG_KEY_ID": key_id or self.signer.fingerprint}
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(["bash", str(script), str(dist)], env=env, capture_output=True, text=True, timeout=600)
 
     def test_real_signer_refuses_a_synthetic_key_before_signing(self):
@@ -496,6 +498,27 @@ class DeliveryTest(unittest.TestCase):
         result = self.run_signer(script, partial)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("partially signed", result.stderr)
+
+    def test_signer_signs_windows_sums_and_retains_signature(self):
+        script = self.signing_repo("signing-repo-windows")
+        base = self.base / "fresh-signer-windows"
+        base.mkdir()
+        dist, _, _ = fx.unsigned_delivery(base)
+        win_dist = base / "cw-windows"
+        win_dist.mkdir()
+        win_sums = win_dist / "SHA256SUMS.windows"
+        win_sums.write_text(f"{'ab' * 32}  cw-{fx.VERSION}-windows-amd64.zip\n")
+        result = self.run_signer(script, dist, extra_env={"CW_RELEASE_WINDOWS_DIST_DIR": str(win_dist)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        win_sig = (win_dist / "SHA256SUMS.windows.asc").read_bytes()
+        release.verify_detached(win_sums.read_bytes(), win_sig, self.signer.trust)
+        # Retained retry keeps the already-signed SHA256SUMS.windows.asc unchanged.
+        paths = release.delivery_paths(dist)
+        paths["pointer"].unlink()
+        paths["channel"].unlink()
+        retained = self.run_signer(script, dist, extra_env={"CW_RELEASE_WINDOWS_DIST_DIR": str(win_dist)})
+        self.assertEqual(retained.returncode, 0, retained.stderr)
+        self.assertEqual((win_dist / "SHA256SUMS.windows.asc").read_bytes(), win_sig)
 
     def test_tree_digest_binds_every_file(self):
         before = release.tree_digest(self.dist)
