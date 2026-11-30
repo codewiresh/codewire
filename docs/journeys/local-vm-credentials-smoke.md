@@ -114,8 +114,8 @@ and Codex sign-ins are synthetic, served by synthetic providers on loopback.
     signature is denied. Not yet observed: the smoke's step still asserts
     the generic `denied` it had before #5593.
   - The start with the credential still revoked succeeds (#5545). It prints,
-    before its next step, exactly `KIND 'NAME' in profile PROFILE is revoked;
-    agents in this VM can't use it.` and the command that fixes it. The VM's
+    before its next step, `! KIND 'NAME' in profile PROFILE is revoked` with
+    the indented command that fixes it. The VM's
     other capabilities keep working, and the revoked one's request is still
     refused. With interception on, the boot's seed carries the withheld
     credential's placeholder, so the start doesn't fail with

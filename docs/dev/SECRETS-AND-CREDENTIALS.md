@@ -2160,11 +2160,11 @@ explanation, such as `Codex needs Reconnect in Codewire Settings → Credentials
 Reconnecting the same identity restores it on the next request, without a
 restart or rebind. For the same reason, creating a Sandbox or editing its
 sources with such a profile succeeds, with that capability unavailable.
-`cw create --cloud` and `cw update --cloud` then print the same line per
-withheld credential as a local VM's commands (below), with `--cloud` in the
-fix and `agents in this Sandbox`, read from the profile revision the Sandbox
-pinned (#5594). That read is best effort and bounded: when it fails, the
-command still succeeds and prints nothing for it. A
+`cw create --cloud` and `cw update --cloud` then print the same attention
+block per withheld credential as a local VM's commands (below), with `--cloud`
+in the fix, read from the profile revision the Sandbox pinned (#5594). That
+read is best effort and bounded: when it fails, the command still succeeds and
+prints nothing for it. A
 selected credential that no longer exists still refuses the whole runtime:
 bound credentials cannot be deleted, so that is integrity damage.
 A local VM on a platform profile (a delegation, #4909) is admitted the same
@@ -2189,9 +2189,9 @@ profile credential that was revoked, expired or needs reconnecting withholds
 only its own capability: `cw create --local`, `cw start --local` and
 `cw update --local` with that profile succeed, its requests are refused as
 they are while the VM runs, and every other capability keeps working. Each
-of those commands prints one line on stderr per withheld credential, for
-example `Claude (sign-in) 'walk' in profile work is revoked; agents in this
-VM can't use it.`, then the fix: a sign-in is reconnected under its own name
+of those commands prints an attention block on stderr per withheld credential,
+for example `! Claude (sign-in) 'walk' in profile work is revoked`, then the
+indented fix command: a sign-in is reconnected under its own name
 (`cw credentials --local connect claude --name walk`), and any other
 credential is replaced in the profile (`cw credentials --local --profile work
 set SLOT NAME`). An expired one `has expired` and a failed one `needs

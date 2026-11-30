@@ -19,7 +19,9 @@ pub(super) async fn handle_platform_env_create(
     )?;
     let mut prepared = prepare_platform_env_create(&args, &source)?;
     if matches!(args.output, OutputFormat::Text) {
-        eprintln!("Configuration: {}", prepared.1.text());
+        for notice in prepared.1.notices() {
+            eprintln!("Configuration: {notice}");
+        }
     }
     let guided_flow = args.guided && super::super::guided::available(args.output) && !args.yes;
     let platform =
@@ -41,7 +43,6 @@ pub(super) async fn handle_platform_env_create(
         )?;
         prepared = prepare_platform_env_create(&args, &source)?;
     }
-    let began = Instant::now();
     let (mut request, provenance) = prepared;
     request.source_snapshot_id = args.snapshot.clone();
     host_placement::apply(&args, &mut request)?;
@@ -73,15 +74,22 @@ pub(super) async fn handle_platform_env_create(
         request.network = Some(mesh.network_id);
     }
     request.network_policy = args.policy.clone().map(String::from);
-    let names =
-        sources::prepare_create_sources(platform, environment_client, &org, &args, &mut request)
-            .await?;
+    let (names, card_shown) = sources::prepare_create_sources(
+        platform,
+        environment_client,
+        &org,
+        &args,
+        &mut request,
+        provenance.card_label(),
+    )
+    .await?;
     // Only the guided create reviews, and it already knows its organization.
     if guided_flow
         && !super::super::launch_setup::review_cloud_create(&args, &request, org.id().await?)?
     {
         return Ok(None);
     }
+    let began = Instant::now();
     let environment = create_in_organization(environment_client, &org, &request).await?;
     if args.output == OutputFormat::Text
         && let Some(asked) = args.policy.as_deref()
@@ -111,20 +119,32 @@ pub(super) async fn handle_platform_env_create(
             .await;
     match args.output {
         OutputFormat::Json => {
+            let caps = super::super::lifecycle_output::capabilities(args.output);
             println!(
                 "{}",
                 serde_json::to_string_pretty(
                     &provenance.add_to(serde_json::to_value(&environment)?)
                 )?
             );
-            lifecycle::withheld::print_withheld(&withheld);
+            lifecycle::withheld::print_withheld(&withheld, &caps);
         }
         OutputFormat::Text if args.follow && !args.no_wait => {
             let caps = super::super::lifecycle_output::capabilities(args.output);
             let summary = lifecycle::cloud_summary(&environment, Outcome::Created, &names);
             let address = Address::platform(summary.host.as_deref());
             let interrupted = InterruptNotice::new(address, "creation", &summary.name);
-            super::super::lifecycle_output::print_context(&summary, &caps);
+            if !card_shown && !caps.is_machine() {
+                let card = sources::cloud_create_card(
+                    &summary.name,
+                    summary.host.as_deref(),
+                    summary.allocation,
+                    provenance.card_label(),
+                    environment.source_selection.as_ref(),
+                    &names,
+                    summary.network.clone(),
+                );
+                eprintln!("{}", card.render(caps.stderr_style()));
+            }
             // The platform holds the environment from here on: an
             // interrupt ends only the wait for its setup.
             // Boxed: this command's future stays small enough for a
@@ -141,7 +161,8 @@ pub(super) async fn handle_platform_env_create(
             ))
             .await
             .ok_or_else(|| interrupted.error(true))??;
-            print_with_withheld(summary, &withheld, &caps);
+            let elapsed = progress::format_duration(began.elapsed(), true);
+            print_created_with_withheld(summary, Some(&elapsed), &withheld, &caps);
         }
         OutputFormat::Text => {
             // Readiness was not observed: the result is pending.
@@ -157,6 +178,22 @@ pub(super) async fn handle_platform_env_create(
     Ok(Some(environment))
 }
 
+/// The outcome after progress, then the credentials its agents can't use,
+/// then its next step.
+fn print_created_with_withheld(
+    mut summary: crate::output::LifecycleSummary,
+    elapsed: Option<&str>,
+    withheld: &[String],
+    caps: &crate::output::Capabilities,
+) {
+    let next = summary.next.take();
+    super::super::lifecycle_output::print_created_outcome(&summary, elapsed, caps);
+    lifecycle::withheld::print_withheld(withheld, caps);
+    if let Some(next) = next {
+        print!("{}", crate::output::render_next(&next, caps.stdout_style()));
+    }
+}
+
 /// The summary, then the credentials its agents can't use, then its next
 /// step, as a local create prints them.
 fn print_with_withheld(
@@ -166,7 +203,7 @@ fn print_with_withheld(
 ) {
     let next = summary.next.take();
     super::super::lifecycle_output::print_summary(&summary, caps);
-    lifecycle::withheld::print_withheld(withheld);
+    lifecycle::withheld::print_withheld(withheld, caps);
     if let Some(next) = next {
         print!("{}", crate::output::render_next(&next, caps.stdout_style()));
     }

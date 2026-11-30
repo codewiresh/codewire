@@ -13,10 +13,33 @@ use codewire_project::SecretBindings;
 use super::super::OutputFormat;
 use super::{credential_ref, secret_refs};
 use crate::commands::progress::terminal_text;
-use crate::output::{SourceRef, VmLocation};
+use crate::output::{Allocation, Charset, NetworkRef, Role, SourceRef, Style, VmLocation};
 
-/// What the workload can see once sources are applied.
-const VISIBILITY: &str = "Application secrets are visible to the workload. Credential profiles reach providers only through their handlers.";
+const KIB: u64 = 1024;
+const MIB: u64 = KIB * 1024;
+const GIB: u64 = MIB * 1024;
+
+/// How a credential profile reaches providers without entering the VM.
+const CREDENTIAL_PROXY_NOTE: &str = "via credential proxy — keys never enter the VM";
+const CREDENTIAL_PROXY_NOTE_ASCII: &str = "via credential proxy - keys never enter the VM";
+
+/// How application secrets reach processes inside the VM.
+const SECRET_INJECTION_NOTE: &str = "injected into the VM — visible to workload processes";
+const SECRET_INJECTION_NOTE_ASCII: &str = "injected into the VM - visible to workload processes";
+
+fn credential_proxy_note(style: Style) -> &'static str {
+    match style.charset() {
+        Charset::Unicode => CREDENTIAL_PROXY_NOTE,
+        Charset::Ascii => CREDENTIAL_PROXY_NOTE_ASCII,
+    }
+}
+
+fn secret_injection_note(style: Style) -> &'static str {
+    match style.charset() {
+        Charset::Unicode => SECRET_INJECTION_NOTE,
+        Charset::Ascii => SECRET_INJECTION_NOTE_ASCII,
+    }
+}
 
 /// One source selection as the preview shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +69,16 @@ impl SourceRows {
         }
     }
 
+    /// Empty sources (`Credentials: none`, `Secrets: none`).
+    pub(crate) fn empty() -> Self {
+        Self {
+            credentials: SourceRef::None,
+            revision: None,
+            secrets: SourceRef::None,
+            cloud_server: None,
+        }
+    }
+
     pub(crate) fn with_project_environment(
         mut self,
         secrets: &SecretBindings,
@@ -62,20 +95,143 @@ impl SourceRows {
         self
     }
 
-    fn render(&self) -> String {
+    fn render_styled(&self, style: Style, show_notes: bool) -> String {
+        let quiet = |missing: bool, text: String| {
+            if missing {
+                style.paint(Role::Dim, &text)
+            } else {
+                text
+            }
+        };
         let revision = self
             .revision
-            .map(|revision| format!(" · revision {revision}"))
+            .map(|revision| style.paint(Role::Dim, &format!("{}rev {revision}", style.separator())))
             .unwrap_or_default();
         let mut text = format!(
-            "  Credentials: {}{revision}\n  Secrets:     {}\n",
-            self.credentials.text(),
-            self.secrets.text()
+            "  {:<13}{}{revision}\n",
+            "Credentials:",
+            quiet(self.credentials.is_none(), self.credentials.text()),
         );
+        if show_notes && !self.credentials.is_none() {
+            text.push_str(&format!(
+                "  {:<13}{}\n",
+                "",
+                style.paint(Role::Dim, credential_proxy_note(style))
+            ));
+        }
+        text.push_str(&format!(
+            "  {:<13}{}\n",
+            "Secrets:",
+            quiet(self.secrets.is_none(), self.secrets.text()),
+        ));
+        if show_notes && !self.secrets.is_none() {
+            text.push_str(&format!(
+                "  {:<13}{}\n",
+                "",
+                style.paint(Role::Dim, secret_injection_note(style))
+            ));
+        }
         if let Some(server) = &self.cloud_server {
-            text.push_str(&format!("  Cloud:       {server}\n"));
+            text.push_str(&format!("  {:<13}{server}\n", "Cloud:"));
         }
         text
+    }
+}
+
+/// The top environment card shown once at the start of `cw create`, before
+/// source confirmation or progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CreateCard {
+    name: String,
+    location: VmLocation,
+    host: Option<String>,
+    allocation: Allocation,
+    config_source: Option<String>,
+    rows: SourceRows,
+    network: NetworkRef,
+    policy: Option<String>,
+}
+
+impl CreateCard {
+    pub(crate) fn new(name: &str, location: VmLocation, rows: SourceRows) -> Self {
+        let allocation = match location {
+            VmLocation::Local => Allocation::local(2, 4096, 20 * GIB),
+            VmLocation::Cloud => Allocation::cloud(2000, 8192, 120),
+        };
+        Self {
+            name: terminal_text(name),
+            location,
+            host: None,
+            allocation,
+            config_source: None,
+            rows,
+            network: NetworkRef::NotAttached,
+            policy: None,
+        }
+    }
+
+    pub(crate) fn with_host(mut self, host: Option<&str>) -> Self {
+        self.host = host.map(terminal_text).filter(|host| !host.is_empty());
+        self
+    }
+
+    pub(crate) fn with_allocation(mut self, allocation: Allocation) -> Self {
+        self.allocation = allocation;
+        self
+    }
+
+    pub(crate) fn with_config_source(mut self, config_source: Option<String>) -> Self {
+        self.config_source = config_source
+            .map(|source| terminal_text(&source))
+            .filter(|source| !source.is_empty());
+        self
+    }
+
+    pub(crate) fn with_network(mut self, network: NetworkRef) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub(crate) fn with_policy(mut self, policy: Option<String>) -> Self {
+        self.policy = policy
+            .map(|policy| terminal_text(&policy))
+            .filter(|policy| !policy.is_empty());
+        self
+    }
+
+    pub(crate) fn render(&self, style: Style) -> String {
+        let place = match &self.host {
+            Some(host) => format!("VM on host {}", terminal_text(host)),
+            None => location_text(self.location).to_owned(),
+        };
+        let mut out = format!(
+            "{}{}\n",
+            style.paint(Role::Strong, &terminal_text(&self.name)),
+            style.paint(Role::Dim, &format!("{}{place}", style.separator())),
+        );
+        let mut subtitle = Vec::new();
+        if let Some(size) = self.allocation.render(style) {
+            subtitle.push(size);
+        }
+        if let Some(source) = &self.config_source {
+            subtitle.push(source.clone());
+        }
+        if !subtitle.is_empty() {
+            let line = subtitle.join(style.separator());
+            out.push_str(&format!("  {}\n", style.paint(Role::Dim, &line)));
+        }
+        out.push('\n');
+        out.push_str(&self.rows.render_styled(style, true));
+        let network = if self.network.is_attached() {
+            self.network.text()
+        } else {
+            style.paint(Role::Dim, &self.network.text())
+        };
+        out.push_str(&format!("  {:<13}{network}\n", "Network:"));
+        if let Some(policy) = &self.policy {
+            out.push_str(&format!("  {:<13}{}\n", "Policy:", terminal_text(policy)));
+        }
+        out
     }
 }
 
@@ -97,12 +253,7 @@ fn location_text(location: VmLocation) -> &'static str {
 
 /// The preview before a create that selects sources.
 pub(crate) fn create_preview(name: &str, location: VmLocation, rows: &SourceRows) -> String {
-    format!(
-        "Create environment {} · {} with these sources:\n{}{VISIBILITY}\n",
-        terminal_text(name),
-        location_text(location),
-        rows.render()
-    )
+    CreateCard::new(name, location, rows.clone()).render(Style::new(false, Charset::Unicode))
 }
 
 /// The preview before an update that changes sources.
@@ -113,12 +264,13 @@ pub(crate) fn update_preview(
     replacement: &SourceRows,
     effect: UpdateEffect,
 ) -> String {
+    let plain = Style::new(false, Charset::Unicode);
     format!(
         "Change the sources of environment {} · {}\nNow:\n{}Then:\n{}{}\n",
         terminal_text(name),
         location_text(location),
-        current.render(),
-        replacement.render(),
+        current.render_styled(plain, false),
+        replacement.render_styled(plain, true),
         match effect {
             UpdateEffect::Restart => "This restarts the environment; its workspace is kept.",
             UpdateEffect::NextStart => "The environment uses them from its next start.",
@@ -159,12 +311,20 @@ pub(crate) fn confirm(yes: bool, output: OutputFormat) -> anyhow::Result<()> {
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
     confirm_with(yes, interactive, || {
-        eprint!("Apply these sources? [y/N]: ");
+        eprint!("\nApply these sources? [y/N]: ");
         std::io::stderr()
             .flush()
             .context("flush source confirmation")?;
-        read_confirmation(std::io::stdin().lock())
-    })
+        let confirmed = read_confirmation(std::io::stdin().lock())?;
+        if confirmed {
+            eprintln!();
+        }
+        Ok(confirmed)
+    })?;
+    if yes && matches!(output, OutputFormat::Text) {
+        eprintln!();
+    }
+    Ok(())
 }
 
 fn confirm_with(
@@ -228,7 +388,7 @@ mod tests {
         );
         assert_eq!(
             create_preview("app", VmLocation::Cloud, &cloud),
-            "Create environment app · cloud VM with these sources:\n  Credentials: work (cloud) · revision 3\n  Secrets:     app-dev (cloud), organization secrets (cloud)\nApplication secrets are visible to the workload. Credential profiles reach providers only through their handlers.\n"
+            "app · cloud VM\n  2 vCPU · 8 GiB RAM · 120 GiB disk\n\n  Credentials: work (cloud) · rev 3\n               via credential proxy — keys never enter the VM\n  Secrets:     app-dev (cloud), organization secrets (cloud)\n               injected into the VM — visible to workload processes\n  Network:     not attached\n"
         );
         let local = SourceRows::new(
             &bindings(
@@ -243,7 +403,7 @@ mod tests {
         );
         assert_eq!(
             create_preview("app", VmLocation::Local, &local),
-            "Create environment app · local VM with these sources:\n  Credentials: none\n  Secrets:     app-dev (local), personal secrets (local)\nApplication secrets are visible to the workload. Credential profiles reach providers only through their handlers.\n"
+            "app · local VM\n  2 vCPU · 4 GiB RAM · 20 GiB disk\n\n  Credentials: none\n  Secrets:     app-dev (local), personal secrets (local)\n               injected into the VM — visible to workload processes\n  Network:     not attached\n"
         );
         for preview in [
             create_preview("app", VmLocation::Cloud, &cloud),
@@ -268,7 +428,7 @@ mod tests {
         .with_cloud_server(Some("https://codewire.example"));
         assert_eq!(
             update_preview("app", VmLocation::Local, &now, &then, UpdateEffect::Restart),
-            "Change the sources of environment app · local VM\nNow:\n  Credentials: none\n  Secrets:     none\nThen:\n  Credentials: none\n  Secrets:     personal secrets (cloud)\n  Cloud:       https://codewire.example\nThis restarts the environment; its workspace is kept.\n"
+            "Change the sources of environment app · local VM\nNow:\n  Credentials: none\n  Secrets:     none\nThen:\n  Credentials: none\n  Secrets:     personal secrets (cloud)\n               injected into the VM — visible to workload processes\n  Cloud:       https://codewire.example\nThis restarts the environment; its workspace is kept.\n"
         );
         assert!(
             update_preview(
@@ -280,6 +440,41 @@ mod tests {
             )
             .ends_with("The environment uses them from its next start.\n")
         );
+    }
+
+    #[test]
+    fn create_card_renders_colour_no_color_and_ascii_dumb_modes() {
+        let id = "856b6b9e-a520-48c7-aab1-8ac915465f28";
+        let rows = SourceRows::new(
+            &bindings("", false, None),
+            None,
+            Some(&format!("platform:id:{id}")),
+            Some("user/default"),
+            Some(8),
+        );
+        let card = CreateCard::new("test-proxy", VmLocation::Cloud, rows)
+            .with_config_source(Some("default image".to_owned()));
+
+        let plain = card.render(Style::new(false, Charset::Unicode));
+        assert_eq!(
+            plain,
+            "test-proxy · cloud VM\n  2 vCPU · 8 GiB RAM · 120 GiB disk · default image\n\n  Credentials: default (cloud) · rev 8\n               via credential proxy — keys never enter the VM\n  Secrets:     none\n  Network:     not attached\n"
+        );
+        assert!(!plain.contains('\x1b'));
+
+        let ascii = card.render(Style::new(false, Charset::Ascii));
+        assert!(ascii.is_ascii(), "{ascii}");
+        assert!(!ascii.contains('\x1b'));
+        assert!(ascii.contains("via credential proxy - keys never enter the VM\n"));
+
+        let colour = card.render(Style::new(true, Charset::Unicode));
+        assert!(colour.starts_with("\x1b[1mtest-proxy\x1b[0m\x1b[2m · cloud VM\x1b[0m\n"));
+        assert!(
+            colour.contains("  \x1b[2m2 vCPU · 8 GiB RAM · 120 GiB disk · default image\x1b[0m\n")
+        );
+        assert!(colour.contains(
+            "  Credentials: default (cloud)\x1b[2m · rev 8\x1b[0m\n               \x1b[2mvia credential proxy — keys never enter the VM\x1b[0m\n"
+        ));
     }
 
     #[test]

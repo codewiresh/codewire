@@ -319,7 +319,6 @@ fn a_create_shows_its_stages_and_leaves_the_servers_bookkeeping_to_cw_logs() {
             "Waiting for sandbox ready",
             "SSH access ready",
             "Configuring environment",
-            "Setup complete",
         ],
         "{shown}"
     );
@@ -333,6 +332,7 @@ fn a_create_shows_its_stages_and_leaves_the_servers_bookkeeping_to_cw_logs() {
         "started timestamp recorded",
         "Marking running",
         "Starting setup",
+        "Setup complete",
     ] {
         assert!(!shown.contains(internal), "{internal} shown:\n{shown}");
     }
@@ -342,6 +342,7 @@ fn a_create_shows_its_stages_and_leaves_the_servers_bookkeeping_to_cw_logs() {
         "state transition creating -> running",
         "Creating namespace",
         "Checking sidecar readiness",
+        "Setup complete",
     ] {
         assert!(logs.contains(kept), "{kept} missing from cw logs:\n{logs}");
     }
@@ -609,7 +610,6 @@ fn clone_progress_fixture_updates_one_live_line_on_a_terminal() {
             "    ✓ Cloned repository 1 of 2  3s",
             "    ✓ Cloned repository 2 of 2  2s",
             "  ✓ Cloning repositories  5s",
-            "  ✓ Setup complete",
         ]
     );
     // Progress rows update the per-repository stage in place; its clock
@@ -1046,8 +1046,7 @@ async fn follow_resumes_after_the_last_row_when_the_stream_fails() {
         output(view),
         "  ◐ Creating sandbox\n\
          \x20 ✓ Creating sandbox  20s\n\
-         \x20 ! Log stream interrupted (connection reset); resuming, attempt 1 of 3\n\
-         \x20 ✓ Setup complete\n"
+         \x20 ! Log stream interrupted (connection reset); resuming, attempt 1 of 3\n"
     );
 }
 
@@ -1088,8 +1087,7 @@ async fn follow_resumes_silently_when_the_call_deadline_rotates_a_healthy_stream
     assert_eq!(
         output(view),
         "  ◐ Creating sandbox\n\
-         \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n\
-         \x20 ✓ Setup complete\n"
+         \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n"
     );
 }
 
@@ -1212,11 +1210,10 @@ async fn create_waits_for_setup_complete_then_daemon_readiness() {
     assert!(daemon_checked.get());
     let rendered = output(view);
     let lines: Vec<_> = rendered.lines().collect();
-    let tail = &lines[lines.len() - 3..];
-    assert_eq!(tail[0], "  ✓ Setup complete");
-    assert_eq!(tail[1], "  ◐ Waiting for the workspace daemon");
+    let tail = &lines[lines.len() - 2..];
+    assert_eq!(tail[0], "  ◐ Waiting for the workspace daemon");
     assert!(
-        tail[2].starts_with("  ✓ Workspace daemon ready  0."),
+        tail[1].starts_with("  ✓ Workspace daemon ready  0."),
         "{rendered}"
     );
 }

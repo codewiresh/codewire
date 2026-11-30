@@ -7,7 +7,7 @@ use codewire_client as rpc;
 use codewire_project::StoragePlacement;
 
 use crate::commands::credentials::output::CredentialView;
-use crate::commands::credentials::output::withheld::withheld_line;
+use crate::commands::credentials::output::withheld::{print_withheld_lines, withheld_line};
 use crate::commands::lifecycle_output::{bounded, exact_reference_id};
 use crate::config::ResolvedPlatformConfig;
 use crate::presentation::EnvironmentSourceSelection;
@@ -29,10 +29,11 @@ pub(in crate::commands::environment) async fn withheld_credentials(
 }
 
 /// Prints `lines` on stderr, before the result's next step.
-pub(in crate::commands::environment) fn print_withheld(lines: &[String]) {
-    for line in lines {
-        eprintln!("{line}");
-    }
+pub(in crate::commands::environment) fn print_withheld(
+    lines: &[String],
+    caps: &crate::output::Capabilities,
+) {
+    print_withheld_lines(lines, caps);
 }
 
 async fn withheld_lines(
@@ -146,11 +147,8 @@ mod tests {
         assert_eq!(
             lines(&profile, &credentials, 100),
             [
-                "Claude (sign-in) 'walk' in profile 'team work' is revoked; agents in this Sandbox \
-                 can't use it. Reconnect with `cw credentials --cloud connect claude --name walk`.",
-                "OpenAI API key 'walk' in profile 'team work' has expired; agents in this Sandbox \
-                 can't use it. Replace it with `cw credentials --cloud --profile 'team work' set \
-                 openai NAME`.",
+                "! Claude (sign-in) 'walk' in profile 'team work' is revoked\n  cw credentials --cloud connect claude --name walk",
+                "! OpenAI API key 'walk' in profile 'team work' has expired\n  cw credentials --cloud --profile 'team work' set openai NAME",
             ]
         );
         assert!(lines(&profile, &credentials[2..], 100).is_empty());

@@ -171,7 +171,7 @@ run_claude_sign_in_smoke() {
   log 'smoke-credential-claude: stopped and started, still refused'
   restart_failed_environment 'Claude revocation'
   # The start says which credential its agents can't use (#5545).
-  rg -qF "Claude (sign-in) '$CLAUDE_SIGN_IN_NAME' in profile $CLAUDE_PROFILE_NAME is revoked; agents in this VM can't use it." \
+  rg -qF "! Claude (sign-in) '$CLAUDE_SIGN_IN_NAME' in profile $CLAUDE_PROFILE_NAME is revoked" \
     "$RESTART_START_STDERR" || die 'smoke-credential-claude: the start did not say the sign-in is revoked'
   require_claude_call refused 'after a restart'
   log 'smoke-credential-claude: re-enrolled, in use again'

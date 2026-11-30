@@ -356,6 +356,10 @@ impl<W: Write> StartProgress<W> {
                 let message = terminal_text(&event.message);
                 match event.status.as_str() {
                     "completed" if hidden.is_some() => self.last_hidden = stage,
+                    "completed"
+                        if !self.bookkeeping
+                            && event.phase == "complete"
+                            && label == "Setup complete" => {}
                     "completed" => {
                         self.status.record(
                             depth,

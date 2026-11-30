@@ -423,6 +423,35 @@ impl LifecycleSummary {
         out
     }
 
+    /// The one-line outcome after the create card and progress have already
+    /// been shown on the terminal:
+    ///
+    /// ```text
+    ///
+    /// ✓ Environment test-proxy created · 0.8s
+    /// ```
+    pub(crate) fn render_created_outcome(&self, elapsed: Option<&str>, style: Style) -> String {
+        let elapsed = elapsed
+            .filter(|elapsed| !elapsed.is_empty())
+            .map(|elapsed| {
+                style.paint(
+                    Role::Dim,
+                    &format!("{}{}", style.separator(), terminal_text(elapsed)),
+                )
+            })
+            .unwrap_or_default();
+        let mut out = format!(
+            "\n{} Environment {} {}{elapsed}\n",
+            style.status(self.outcome.status()),
+            terminal_text(&self.name),
+            self.outcome.verb(),
+        );
+        if let Some(next) = &self.next {
+            out.push_str(&render_next(next, style));
+        }
+        out
+    }
+
     /// Where it runs: the host it was placed on, or its location.
     fn place(&self) -> String {
         match &self.host {
@@ -798,5 +827,26 @@ mod tests {
         );
         let colour = summary().render_context(Style::new(true, Charset::Unicode));
         assert!(colour.starts_with("\x1b[1mapp\x1b[0m\x1b[2m · local VM\x1b[0m\n"));
+    }
+
+    #[test]
+    fn created_outcome_renders_compact_headline_and_elapsed_time() {
+        let summary = LifecycleSummary {
+            outcome: Outcome::Created,
+            name: "test-proxy".to_owned(),
+            location: VmLocation::Cloud,
+            next: None,
+            ..summary()
+        };
+        assert_eq!(
+            summary.render_created_outcome(Some("0.8s"), PLAIN),
+            "\n✓ Environment test-proxy created · 0.8s\n"
+        );
+        let colour =
+            summary.render_created_outcome(Some("0.8s"), Style::new(true, Charset::Unicode));
+        assert_eq!(
+            colour,
+            "\n\x1b[32m✓\x1b[0m Environment test-proxy created\x1b[2m · 0.8s\x1b[0m\n"
+        );
     }
 }

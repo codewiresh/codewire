@@ -68,9 +68,19 @@ the docs, and nothing on screen is internal.
 
 ## Results and next steps
 
-- A lifecycle command prints one outcome line (`✓ Environment app created ·
-  local VM`), the size line, the credential, secret and network lines, then
-  one `→` line with the most useful next command.
+- `cw create` prints the environment card once at the top on stderr (name and
+  placement, size and configuration source, `Credentials:`, `Secrets:` and
+  `Network:`, with `via credential proxy — keys never enter the VM` under a
+  selected credential profile and `injected into the VM — visible to workload
+  processes` under selected application secrets), confirms sources there when
+  needed (`Apply these sources? [y/N]`), shows the progress stages without a
+  redundant `Setup complete` row, and finishes on a terminal with the compact
+  outcome line (`✓ Environment app created · 0.8s`), any `!` withheld-credential
+  attention block, and one `→` line with the most useful next command (piped
+  `stdout` still receives the full durable summary block). Other lifecycle
+  commands (`start`, `restart`) print one outcome line (`✓ Environment app
+  started · local VM`), the size line, the credential, secret and network
+  lines, then one `→` line with the most useful next command.
 - Sizes and times have one vocabulary everywhere, `info` included: `2 vCPU ·
   4 GiB RAM · 20 GiB disk`, and local or relative times. Text output never
   shows millicores, `8192MB`, raw RFC 3339 times or user IDs.

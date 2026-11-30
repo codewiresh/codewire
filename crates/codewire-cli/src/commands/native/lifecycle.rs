@@ -9,7 +9,7 @@ use super::*;
 use crate::commands::lifecycle_output::{
     Already, InterruptNotice, ResultBlock, already_line, bounded, credential_ref,
     environment_command, exact_reference_id, location_label, next_shell_command, print_context,
-    print_summary,
+    print_created_outcome, print_summary,
 };
 use crate::output::{
     Allocation, Capabilities, LifecycleSummary, MeshPlacement, NetworkRef, Outcome, SourceRef,
@@ -439,7 +439,7 @@ pub(crate) async fn start_native_environment(
     let withheld = super::profile::withheld_credentials(&started).await;
     match output {
         OutputFormat::Json => {
-            super::profile::print_withheld(&withheld);
+            super::profile::print_withheld(&withheld, &caps);
             print_native_environment(&started, output)
         }
         OutputFormat::Text => {
@@ -465,7 +465,7 @@ pub(crate) async fn start_native_environment(
                     runtime_move_line(&started.name, moved, caps.stdout_style())
                 );
             }
-            super::profile::print_withheld(&withheld);
+            super::profile::print_withheld(&withheld, &caps);
             if let Some(next) = next {
                 print!("{}", render_next(&next, caps.stdout_style()));
             }
@@ -1222,38 +1222,6 @@ pub(super) fn remove_result(
     }
 }
 
-/// The working context of a create, from what it will request.
-pub(super) struct CreateContext {
-    pub(super) credentials: SourceRef,
-    pub(super) secrets: SourceRef,
-    pub(super) network: NetworkRef,
-    pub(super) policy: CreatePolicy,
-}
-
-impl CreateContext {
-    pub(super) fn summary(
-        &self,
-        name: &str,
-        vcpus: u32,
-        memory_mib: u32,
-        disk_bytes: u64,
-    ) -> LifecycleSummary {
-        LifecycleSummary {
-            outcome: Outcome::Created,
-            name: name.to_owned(),
-            location: VmLocation::Local,
-            host: None,
-            allocation: Allocation::local(vcpus, memory_mib, disk_bytes),
-            credentials: self.credentials.clone(),
-            credentials_note: None,
-            secrets: self.secrets.clone(),
-            network: self.network.clone(),
-            policy: Some(self.policy.text()),
-            next: Some(next_shell_command(VmLocation::Local, name)),
-        }
-    }
-}
-
 /// Prints the summary of a created environment, then on stderr any profile
 /// credential its agents can't use (#5545); JSON keeps its shape.
 pub(crate) async fn print_native_created(
@@ -1267,7 +1235,7 @@ pub(crate) async fn print_native_created(
             let view = NativeEnvironmentView::try_from(&created.environment)?;
             let result = created.configuration.add_to(serde_json::to_value(&view)?);
             println!("{}", serde_json::to_string_pretty(&result)?);
-            super::profile::print_withheld(&withheld);
+            super::profile::print_withheld(&withheld, caps);
         }
         OutputFormat::Text => {
             let mut summary = local_summary(
@@ -1277,8 +1245,9 @@ pub(crate) async fn print_native_created(
             );
             // The credentials its agents can't use come before the next step.
             let next = summary.next.take();
-            print_summary(&summary, caps);
-            super::profile::print_withheld(&withheld);
+            let elapsed = crate::commands::progress::format_duration(created.elapsed, true);
+            print_created_outcome(&summary, Some(&elapsed), caps);
+            super::profile::print_withheld(&withheld, caps);
             if let Some(next) = next {
                 print!("{}", render_next(&next, caps.stdout_style()));
             }
@@ -1294,6 +1263,7 @@ pub(crate) struct NativeCreated {
     pub(crate) secrets: SourceRef,
     /// Where its configuration came from, for the JSON result.
     pub(crate) configuration: crate::commands::project_file::Provenance,
+    pub(crate) elapsed: Duration,
 }
 
 /// Where a local create's network policy came from (#2537).

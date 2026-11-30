@@ -279,6 +279,65 @@ impl Provenance {
         parts.join("; ")
     }
 
+    /// The short configuration label for a create card's subtitle, such as
+    /// `default image` or `codewire.yaml`.
+    pub(crate) fn card_label(&self) -> Option<String> {
+        let label = match &self.source {
+            ConfigSource::Discovered(path) => shown_file_or_path(path),
+            ConfigSource::DiscoveredWithLocal(path, _) => {
+                format!("{} + {LOCAL_FILE_NAME}", shown_file_or_path(path))
+            }
+            ConfigSource::Files(paths) => paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| match path.file_name() {
+                    Some(name) if index > 0 && path.parent() == paths[0].parent() => {
+                        terminal_text(&name.to_string_lossy())
+                    }
+                    _ => shown_file_or_path(path),
+                })
+                .collect::<Vec<_>>()
+                .join(" + "),
+            ConfigSource::Flags => {
+                if self.default_image {
+                    "default image".to_owned()
+                } else {
+                    return None;
+                }
+            }
+            ConfigSource::NoFile => {
+                if self.default_image {
+                    "default image".to_owned()
+                } else {
+                    "--no-file".to_owned()
+                }
+            }
+        };
+        Some(label)
+    }
+
+    /// Caveats that are not part of [`Self::card_label`], such as ignored
+    /// local settings on a cloud create.
+    pub(crate) fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if self.repositories_from_flags && self.source.path().is_some() {
+            notices.push("repositories from --repo, not the file".to_owned());
+        }
+        if let Some(repository) = &self.repository_defaults {
+            notices.push(format!(
+                "Codewire Cloud fills omitted settings from the defaults saved for {}",
+                terminal_text(repository)
+            ));
+        }
+        for field in &self.unused_fields {
+            notices.push(format!("{field} applies to local VMs only"));
+        }
+        if self.skipped_local_file.is_some() {
+            notices.push(format!("{LOCAL_FILE_NAME} applies to local VMs only"));
+        }
+        notices
+    }
+
     /// The `configuration` object of a create's JSON result.
     pub(crate) fn json(&self) -> serde_json::Value {
         #[derive(Serialize)]
@@ -344,6 +403,17 @@ impl Provenance {
         }
         value
     }
+}
+
+/// A file's own name when it sits in the invoking directory, or [`shown_path`].
+fn shown_file_or_path(path: &Path) -> String {
+    if let (Ok(cwd), Some(parent), Some(name)) =
+        (invoking_directory(), path.parent(), path.file_name())
+        && cwd == parent
+    {
+        return terminal_text(&name.to_string_lossy());
+    }
+    shown_path(path)
 }
 
 /// A host path with the home directory shortened to `~`.

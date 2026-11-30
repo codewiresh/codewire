@@ -299,6 +299,44 @@ pub(crate) fn print_summary(summary: &LifecycleSummary, caps: &Capabilities) {
     }
 }
 
+/// The compact outcome on stdout after the create card and progress have
+/// already been shown on the terminal, or the full durable summary when either
+/// stdout or stderr is not a terminal.
+pub(crate) fn print_created_outcome(
+    summary: &LifecycleSummary,
+    elapsed: Option<&str>,
+    caps: &Capabilities,
+) {
+    if caps.is_machine() {
+        return;
+    }
+    use std::io::IsTerminal as _;
+    print!(
+        "{}",
+        render_created_outcome_for_streams(
+            summary,
+            elapsed,
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+            caps.stdout_style(),
+        )
+    );
+}
+
+fn render_created_outcome_for_streams(
+    summary: &LifecycleSummary,
+    elapsed: Option<&str>,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    style: Style,
+) -> String {
+    if stdout_tty && stderr_tty {
+        summary.render_created_outcome(elapsed, style)
+    } else {
+        summary.render(style)
+    }
+}
+
 /// What the command works on, on stderr before its progress, in text mode
 /// only.
 pub(crate) fn print_context(summary: &LifecycleSummary, caps: &Capabilities) {
@@ -772,5 +810,45 @@ mod tests {
         );
         let hostile = ResultBlock::new(Status::Failed, "app\x1b[2J").render(PLAIN);
         assert!(!hostile.contains('\x1b'));
+    }
+
+    #[test]
+    fn created_outcome_is_compact_only_when_both_stdout_and_stderr_are_terminals() {
+        use crate::output::{Allocation, NetworkRef, Outcome};
+
+        let summary = LifecycleSummary {
+            outcome: Outcome::Created,
+            name: "app".to_owned(),
+            location: VmLocation::Local,
+            host: None,
+            allocation: Allocation::local(2, 4096, 20 * 1024 * 1024 * 1024),
+            credentials: SourceRef::None,
+            credentials_note: None,
+            secrets: SourceRef::None,
+            network: NetworkRef::NotAttached,
+            policy: None,
+            next: None,
+        };
+        let compact = summary.render_created_outcome(Some("0.8s"), PLAIN);
+        let full = summary.render(PLAIN);
+        assert_ne!(compact, full);
+
+        assert_eq!(
+            render_created_outcome_for_streams(&summary, Some("0.8s"), true, true, PLAIN),
+            compact
+        );
+        for (stdout_tty, stderr_tty) in [(false, true), (false, false), (true, false)] {
+            assert_eq!(
+                render_created_outcome_for_streams(
+                    &summary,
+                    Some("0.8s"),
+                    stdout_tty,
+                    stderr_tty,
+                    PLAIN,
+                ),
+                full,
+                "expected full durable summary for stdout_tty={stdout_tty}, stderr_tty={stderr_tty}"
+            );
+        }
     }
 }

@@ -595,7 +595,9 @@ pub(crate) async fn create_native_environment(
     )?;
     anchor_workspace(&mut workspace, &source, implicit);
     if !reviewed && matches!(args.output, OutputFormat::Text) {
-        eprintln!("Configuration: {}", provenance.text());
+        for notice in provenance.notices() {
+            eprintln!("Configuration: {notice}");
+        }
         if let Some(notice) = &workspace.notice {
             eprintln!("{notice}");
         }
@@ -649,8 +651,9 @@ pub(crate) async fn create_native_environment(
         args.no_network,
         args.yes,
     )?;
+    let confirm_sources = native_project_requires_credential_authority(&project.spec);
     let mut credentials = connect_native_credential_authority_if_required(
-        native_project_requires_credential_authority(&project.spec),
+        confirm_sources,
         connect_local_credential_authority_for_boot,
     )
     .await?;
@@ -663,9 +666,6 @@ pub(crate) async fn create_native_environment(
         sources::SourceChanges::all(),
     )
     .await?;
-    if native_project_requires_credential_authority(&project.spec) {
-        sources::confirm_create_sources(&name, &project.spec, &selected, args.yes, args.output)?;
-    }
     if project
         .local_mounts
         .iter()
@@ -705,27 +705,31 @@ pub(crate) async fn create_native_environment(
         client.require_local_idle_sleep().map_err(native_status)?;
     }
     let (policy, spec) = lifecycle::CreatePolicy::take(args.policy.as_deref(), spec);
-    let context = lifecycle::CreateContext {
-        credentials: crate::commands::lifecycle_output::credential_ref(
-            spec.credentials
-                .as_ref()
-                .map(|binding| binding.profile.as_str()),
-            selected
-                .profile
-                .as_ref()
-                .map(|profile| profile.reference.as_str()),
-        ),
-        secrets: crate::commands::lifecycle_output::secret_refs_with_env(
-            &spec.secrets,
-            selected.project_name.as_deref(),
-            selected.project_environment_name.as_deref(),
-        ),
-        network: lifecycle::network_ref(mesh.as_ref()),
-        policy: policy.clone(),
-    };
+    lifecycle::require_policy_selection(&client, &policy.reference())?;
+    sources::present_local_create_card(
+        sources::LocalCreateCard {
+            name: &name,
+            allocation: crate::output::Allocation::local(vcpus, memory_mib, disk_bytes),
+            config_source: provenance.card_label(),
+            spec: &spec,
+            selected: &selected,
+            network: lifecycle::network_ref(mesh.as_ref()),
+            policy: Some(policy.text()),
+        },
+        confirm_sources,
+        args.yes,
+        args.output,
+        caps,
+    )?;
+    let secrets = crate::commands::lifecycle_output::secret_refs_with_env(
+        &spec.secrets,
+        selected.project_name.as_deref(),
+        selected.project_environment_name.as_deref(),
+    );
     let image = create_hint::CreateImage::of(&spec.image);
     let (project_spec_json, project_spec_sha256) =
         canonical_native_project_intent(spec, vcpus, memory_mib, disk_bytes)?;
+    let began = Instant::now();
     ensure_pinned_runtime().await?;
     let request = v1::CreateEnvironmentRequest {
         name,
@@ -763,11 +767,6 @@ pub(crate) async fn create_native_environment(
         idle_suspend_seconds,
         idle_hibernate_seconds,
     };
-    lifecycle::require_policy_selection(&client, &request.network_policy)?;
-    crate::commands::lifecycle_output::print_context(
-        &context.summary(&request.name, vcpus, memory_mib, disk_bytes),
-        caps,
-    );
     let progress = NativeProgress::new(caps).interruptible(
         caps,
         crate::commands::lifecycle_output::InterruptNotice::new(
@@ -797,8 +796,9 @@ pub(crate) async fn create_native_environment(
     sources::validate_created_environment(&environment, &request)?;
     Ok(Some(NativeCreated {
         environment,
-        secrets: context.secrets,
+        secrets,
         configuration: provenance,
+        elapsed: began.elapsed(),
     }))
 }
 
@@ -1748,7 +1748,8 @@ pub(crate) async fn handle_native_environment_update(
         updated.id == environment.id,
         "native environment identity changed after the source operation"
     );
-    profile::print_withheld(&profile::withheld_credentials(&updated).await);
+    let caps = crate::commands::lifecycle_output::capabilities(args.output);
+    profile::print_withheld(&profile::withheld_credentials(&updated).await, &caps);
     sources::print_update_result(&updated, restarts, args.output)
 }
 

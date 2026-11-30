@@ -267,7 +267,7 @@ async fn resolve_platform_sources(
 }
 
 /// The preview's rows for `selection`, named by `names`.
-fn preview_rows(
+pub(super) fn preview_rows(
     selection: &EnvironmentSourceSelection,
     names: &super::lifecycle::SourceNames,
 ) -> SourceRows {
@@ -288,13 +288,51 @@ fn preview_rows(
     )
 }
 
+fn request_allocation(request: &CreateEnvironmentRequest) -> crate::output::Allocation {
+    let resources = &request.project_spec.resources;
+    let default = request.preset_id.is_none() && request.project_spec.preset.is_empty();
+    let cpu = resources
+        .cpu_millicores
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(if default { 2000 } else { 0 });
+    let memory = resources
+        .memory_mib
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(if default { 8192 } else { 0 });
+    let disk = resources
+        .disk_gib
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(if default { 120 } else { 0 });
+    crate::output::Allocation::cloud(cpu, memory, disk)
+}
+
+pub(super) fn cloud_create_card(
+    name: &str,
+    host: Option<&str>,
+    allocation: crate::output::Allocation,
+    config_source: Option<String>,
+    selection: Option<&EnvironmentSourceSelection>,
+    names: &super::lifecycle::SourceNames,
+    network: crate::output::NetworkRef,
+) -> source_preview::CreateCard {
+    let rows = selection.map_or_else(SourceRows::empty, |selection| {
+        preview_rows(selection, names)
+    });
+    source_preview::CreateCard::new(name, VmLocation::Cloud, rows)
+        .with_host(host)
+        .with_allocation(allocation)
+        .with_config_source(config_source)
+        .with_network(network)
+}
+
 pub(super) async fn prepare_create_sources(
     platform: &config::ResolvedPlatformConfig,
     client: &EnvironmentClient,
     org: &super::CreateOrganization<'_>,
     args: &EnvCreateArgs,
     request: &mut CreateEnvironmentRequest,
-) -> anyhow::Result<super::lifecycle::SourceNames> {
+    config_source: Option<String>,
+) -> anyhow::Result<(super::lifecycle::SourceNames, bool)> {
     let mut selection = EnvironmentSourceSelection {
         secrets: request.project_spec.secrets.clone(),
         credentials: request.project_spec.credentials.clone(),
@@ -307,7 +345,7 @@ pub(super) async fn prepare_create_sources(
     // With no profile named and no --no-profile, the user's default profile.
     let from_default = select_default_profile(client, args.no_profile, &mut selection).await?;
     if selection.secrets.is_empty() && selection.credentials.is_none() {
-        return Ok(Default::default());
+        return Ok((Default::default(), false));
     }
     let org_id = org.id().await?;
     let names =
@@ -320,18 +358,23 @@ pub(super) async fn prepare_create_sources(
                 names.profile.as_deref().unwrap_or("default")
             );
         }
-        return Ok(apply_create_selection(request, selection, names));
+        return Ok((apply_create_selection(request, selection, names), false));
     }
-    eprint!(
-        "{}",
-        source_preview::create_preview(
+    if matches!(args.output, OutputFormat::Text) {
+        let caps = super::super::lifecycle_output::capabilities(args.output);
+        let card = cloud_create_card(
             request.name.as_deref().unwrap_or("(named by the server)"),
-            VmLocation::Cloud,
-            &preview_rows(&selection, &names),
-        )
-    );
+            request.placement_host.as_deref(),
+            request_allocation(request),
+            config_source,
+            Some(&selection),
+            &names,
+            crate::output::NetworkRef::cloud(request.network.as_deref(), None, None),
+        );
+        eprint!("{}", card.render(caps.stderr_style()));
+    }
     source_preview::confirm(args.yes, args.output)?;
-    Ok(apply_create_selection(request, selection, names))
+    Ok((apply_create_selection(request, selection, names), true))
 }
 
 /// A cloud create's profile, in order: `--profile`, then codewire.yaml (both
@@ -501,8 +544,10 @@ pub(super) async fn update_platform_sources(
     }
     // The credentials its agents can't use, as a local update says them
     // (#5594).
+    let caps = crate::commands::lifecycle_output::capabilities(args.output);
     super::lifecycle::withheld::print_withheld(
         &super::lifecycle::withheld::withheld_credentials(platform, Some(&selected)).await,
+        &caps,
     );
     Ok(())
 }

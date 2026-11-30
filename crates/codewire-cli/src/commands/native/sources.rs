@@ -1128,11 +1128,13 @@ pub(super) fn update_request(
     })
 }
 
-/// The preview's rows for `spec`, with the selected project's name when it
-/// is known, its profile and the cloud it reads cloud sources from.
+/// The preview's rows for `spec`, with the selected project's name and optional
+/// environment name when known, its profile and the cloud it reads cloud
+/// sources from.
 fn preview_rows(
     spec: &ProjectSpec,
     project_name: Option<&str>,
+    project_environment_name: Option<&str>,
     profile: Option<&ResolvedProfile>,
     platform: Option<&v1::PlatformSourceAuthority>,
 ) -> SourceRows {
@@ -1145,6 +1147,7 @@ fn preview_rows(
         profile.map(|profile| profile.reference.as_str()),
         profile.map(|profile| profile.revision),
     )
+    .with_project_environment(&spec.secrets, project_name, project_environment_name)
     .with_cloud_server(platform.map(|platform| platform.server_url.as_str()))
 }
 
@@ -1159,6 +1162,7 @@ pub(super) fn confirm_create_sources(
     let rows = preview_rows(
         spec,
         selected.project_name.as_deref(),
+        selected.project_environment_name.as_deref(),
         selected.profile.as_ref(),
         selected.platform.as_ref(),
     );
@@ -1167,6 +1171,53 @@ pub(super) fn confirm_create_sources(
         source_preview::create_preview(name, VmLocation::Local, &rows)
     );
     source_preview::confirm(yes, output)
+}
+
+pub(super) struct LocalCreateCard<'a> {
+    pub(super) name: &'a str,
+    pub(super) allocation: crate::output::Allocation,
+    pub(super) config_source: Option<String>,
+    pub(super) spec: &'a ProjectSpec,
+    pub(super) selected: &'a ResolvedSources,
+    pub(super) network: crate::output::NetworkRef,
+    pub(super) policy: Option<String>,
+}
+
+pub(super) fn present_local_create_card(
+    card: LocalCreateCard<'_>,
+    confirm_sources: bool,
+    yes: bool,
+    output: OutputFormat,
+    caps: &crate::output::Capabilities,
+) -> anyhow::Result<()> {
+    if confirm_sources {
+        validate_exact_sources(
+            card.spec,
+            card.selected.profile.as_ref(),
+            card.selected.platform.as_ref(),
+        )?;
+    }
+    let rows = preview_rows(
+        card.spec,
+        card.selected.project_name.as_deref(),
+        card.selected.project_environment_name.as_deref(),
+        card.selected.profile.as_ref(),
+        card.selected.platform.as_ref(),
+    );
+    if !caps.is_machine() {
+        let rendered = source_preview::CreateCard::new(card.name, VmLocation::Local, rows)
+            .with_allocation(card.allocation)
+            .with_config_source(card.config_source)
+            .with_network(card.network)
+            .with_policy(card.policy);
+        eprint!("{}", rendered.render(caps.stderr_style()));
+    }
+    if confirm_sources {
+        source_preview::confirm(yes, output)?;
+    } else if !caps.is_machine() {
+        eprintln!();
+    }
+    Ok(())
 }
 
 /// Whether `target`, `profile` and `platform` change what `environment`
@@ -1215,10 +1266,17 @@ pub(super) fn reviewed_update(
     let now = preview_rows(
         current,
         None,
+        None,
         profile_from_environment(environment).as_ref(),
         environment.platform_source_authority.as_ref(),
     );
-    let then = preview_rows(target, resolved.project_name.as_deref(), profile, platform);
+    let then = preview_rows(
+        target,
+        resolved.project_name.as_deref(),
+        resolved.project_environment_name.as_deref(),
+        profile,
+        platform,
+    );
     eprint!(
         "{}",
         source_preview::update_preview(

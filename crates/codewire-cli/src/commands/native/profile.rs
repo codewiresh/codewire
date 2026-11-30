@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::commands::credentials::output::CredentialView;
-use crate::commands::credentials::output::withheld::withheld_line;
+use crate::commands::credentials::output::withheld::{print_withheld_lines, withheld_line};
 
 /// Managed guests use a selected typed proxy, never the host agent's login.
 /// A local VM qualifies a managed agent by the rule hosted Sandboxes use
@@ -92,10 +92,8 @@ pub(super) async fn withheld_credentials(environment: &v1::Environment) -> Vec<S
 
 /// Prints `lines` on stderr. A summary prints them with its credential lines,
 /// before its next step.
-pub(super) fn print_withheld(lines: &[String]) {
-    for line in lines {
-        eprintln!("{line}");
-    }
+pub(super) fn print_withheld(lines: &[String], caps: &crate::output::Capabilities) {
+    print_withheld_lines(lines, caps);
 }
 
 /// One line per credential in the environment's local profile that its
@@ -175,8 +173,7 @@ mod tests {
         );
         assert_eq!(
             line(revoked, "work", "anthropic", 100).expect("revoked is withheld"),
-            "Claude (sign-in) 'walk' in profile work is revoked; agents in this VM can't use it. \
-             Reconnect with `cw credentials --local connect claude --name walk`."
+            "! Claude (sign-in) 'walk' in profile work is revoked\n  cw credentials --local connect claude --name walk"
         );
         let key = metadata(
             "openai",
@@ -186,8 +183,7 @@ mod tests {
         );
         assert_eq!(
             line(key, "work", "openai", 100).expect("past its expiry is withheld"),
-            "OpenAI API key 'walk' in profile work has expired; agents in this VM can't use it. \
-             Replace it with `cw credentials --local --profile work set openai NAME`."
+            "! OpenAI API key 'walk' in profile work has expired\n  cw credentials --local --profile work set openai NAME"
         );
         let failed = metadata(
             "openai",
@@ -198,7 +194,7 @@ mod tests {
         assert!(
             line(failed, "work", "codex", 100)
                 .expect("a failed refresh is withheld")
-                .contains(" needs reconnecting; ")
+                .contains(" needs reconnecting\n  ")
         );
         let active = metadata(
             "openai",
@@ -222,8 +218,7 @@ mod tests {
         spaced.display_name = "my walk".into();
         assert_eq!(
             line(spaced, "team work", "anthropic", 100).expect("revoked is withheld"),
-            "Claude (sign-in) 'my walk' in profile 'team work' is revoked; agents in this VM can't use \
-             it. Reconnect with `cw credentials --local connect claude --name 'my walk'`."
+            "! Claude (sign-in) 'my walk' in profile 'team work' is revoked\n  cw credentials --local connect claude --name 'my walk'"
         );
         let mut key = metadata(
             "openai",
@@ -235,9 +230,7 @@ mod tests {
         assert!(
             line(key, "team work", "openai", 100)
                 .expect("revoked is withheld")
-                .ends_with(
-                    "Replace it with `cw credentials --local --profile 'team work' set openai NAME`."
-                )
+                .ends_with("  cw credentials --local --profile 'team work' set openai NAME")
         );
     }
 }

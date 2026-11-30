@@ -1,7 +1,7 @@
 ---
 title: Application secrets
 description: Store values such as DATABASE_URL in organization, personal or project scope, and select which ones an environment's processes receive.
-updated: 2026-11-27
+updated: 2026-11-29
 weight: 2
 aliases: ["/guides/application-secrets"]
 ---
@@ -37,15 +37,15 @@ cw create --name app --image workspace --secrets docs-demo
 ```
 
 ```text
-Create environment app · cloud VM with these sources:
-  Credentials: none
-  Secrets:     docs-demo (cloud)
-Application secrets are visible to the workload. Credential profiles reach providers only through their handlers.
-Apply these sources? [y/N]: y
 app · cloud VM
-  2 vCPU · 8 GiB RAM · 120 GiB disk
+  2 vCPU · 8 GiB RAM · 120 GiB disk · default image
+
   Credentials: none
   Secrets:     docs-demo (cloud)
+               injected into the VM — visible to workload processes
+  Network:     not attached
+
+Apply these sources? [y/N]: y
 ```
 
 Every process in the sandbox gets it under its own name:
