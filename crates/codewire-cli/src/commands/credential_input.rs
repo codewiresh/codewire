@@ -8,9 +8,8 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use codewire_access::{
-    AccessProfileId, AccessProfileName, AccessProfileReference, CapabilitySlot, CredentialAuthKind,
-    CredentialFlow, CredentialId, CredentialVerb, ProviderId, builtin_provider_catalog,
-    credential_types_for,
+    AccessProfileId, AccessProfileName, AccessProfileReference, CredentialAuthKind, CredentialFlow,
+    CredentialId, CredentialVerb, credential_types_for,
 };
 use codewire_protected_store::{MAX_PROTECTED_VALUE_BYTES, ProtectedStoreBackend, ProtectedValue};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -68,8 +67,11 @@ pub(crate) async fn handle_credentials_command(
     globals: &Globals,
     mut args: CredentialsArgs,
 ) -> anyhow::Result<()> {
-    if matches!(&args.command, CredentialsCommand::Set(set) if set.slot.as_deref() == Some("github"))
-    {
+    if matches!(
+        &args.command,
+        CredentialsCommand::Set(set)
+            if set.slot.as_deref().and_then(canonical_profile_slot) == Some("github")
+    ) {
         anyhow::bail!(GITHUB_ALWAYS_INCLUDED);
     }
     if super::guided_credentials::missing(&args) && !super::guided::available(OutputFormat::Text) {
@@ -307,10 +309,16 @@ pub(super) fn resolve_credential_operation(
     let command = match command {
         CredentialsCommand::Set(mut args) => {
             args.profile = profile;
+            if let Some(canonical) = args.slot.as_deref().and_then(canonical_profile_slot) {
+                args.slot = Some(canonical.to_owned());
+            }
             CredentialProfileCommand::Set(args)
         }
         CredentialsCommand::Unset(mut args) => {
             args.profile = profile;
+            if let Some(canonical) = canonical_profile_slot(&args.slot) {
+                args.slot = canonical.to_owned();
+            }
             CredentialProfileCommand::Unset(args)
         }
         CredentialsCommand::List(args) => {
@@ -687,82 +695,6 @@ pub(super) const CLAUDE_TOKEN_PROMPT: &str = "  Token > ";
 /// never set or unset on a profile.
 pub(super) const GITHUB_ALWAYS_INCLUDED: &str = "every profile includes your one GitHub connection; connect or reconnect it with `credentials connect github`";
 
-/// The credential a `profile set` selects; every slot names exactly one.
-pub(super) fn profile_set_credential(
-    args: &super::CredentialProfileSetArgs,
-) -> anyhow::Result<&str> {
-    anyhow::ensure!(
-        args.slot.as_deref() != Some("github"),
-        GITHUB_ALWAYS_INCLUDED
-    );
-    args.credential
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("select a credential for this provider"))
-}
-
-/// The provider whose credentials a profile slot takes, so `set SLOT NAME`
-/// needs no `PROVIDER/` (#4928): codex and openai take OpenAI's, anthropic
-/// Anthropic's, gemini and antigravity Google's, ssh the SSH keys.
-pub(super) fn slot_provider(slot: &str) -> Option<&'static str> {
-    match slot {
-        "codex" | "openai" => Some("openai"),
-        "anthropic" => Some("anthropic"),
-        "gemini" | "antigravity" => Some("google"),
-        "ssh" => Some("ssh"),
-        _ => None,
-    }
-}
-
-pub(super) fn supported_profile_slot(
-    value: &str,
-    provider: &ProviderId,
-    kind: CredentialAuthKind,
-) -> anyhow::Result<CapabilitySlot> {
-    anyhow::ensure!(
-        PROFILE_SLOTS.contains(&value),
-        "unsupported provider; use codex, openai, github, anthropic, gemini, antigravity or ssh"
-    );
-    let slot = CapabilitySlot::parse(value).context(
-        "unknown provider; use codex, openai, github, anthropic, gemini, antigravity or ssh",
-    )?;
-    let catalog = builtin_provider_catalog();
-    let policy = catalog
-        .get(provider)
-        .and_then(|definition| definition.capabilities.get(&slot))
-        .context("this credential can't serve that provider")?;
-    anyhow::ensure!(
-        policy.authentication_kinds.contains(&kind),
-        "credential authentication kind is unsupported for this capability"
-    );
-    Ok(slot)
-}
-
-/// The slot `value` names in a profile, for the credential `name`; a
-/// credential of a kind the slot doesn't take is refused in one sentence
-/// that names the kinds it does take (#4938).
-pub(super) fn profile_slot_for(
-    name: &str,
-    value: &str,
-    provider: &ProviderId,
-    kind: CredentialAuthKind,
-) -> anyhow::Result<CapabilitySlot> {
-    supported_profile_slot(value, provider, kind).map_err(|error| {
-        match CapabilitySlot::parse(value) {
-            Ok(slot) if PROFILE_SLOTS.contains(&value) => {
-                let label = super::credentials::output::authentication_kind_label;
-                let kind = super::credentials::output::kind_label(provider.as_str(), label(kind));
-                anyhow::anyhow!(super::credentials::output::refusal::wrong_kind(
-                    name,
-                    &kind,
-                    value,
-                    &slot_takes(&slot),
-                ))
-            }
-            _ => error,
-        }
-    })
-}
-
 /// The rule for a credential's name, at its prompt and in its flag's help.
 pub(super) const NAME_HELP: &str = "Its name, up to 256 bytes; spaces at either end are dropped";
 
@@ -782,17 +714,6 @@ pub(super) fn expiry_arg(value: &str) -> Result<u64, String> {
         .and_then(|at| u64::try_from(at.and_utc().timestamp()).ok())
         .ok_or_else(|| format!("{value:?} isn't a date; use YYYY-MM-DD, such as 2027-11-15"))
 }
-
-/// The slots a profile has.
-pub(super) const PROFILE_SLOTS: [&str; 7] = [
-    "codex",
-    "openai",
-    "github",
-    "anthropic",
-    "gemini",
-    "antigravity",
-    "ssh",
-];
 
 /// What `cw credentials add` takes for a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -851,34 +772,6 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 12] = [
 
 /// How a credentials command names one credential.
 pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh or google), name:NAME or id:UUID";
-
-/// A profile slot, in `set` and `unset`.
-pub(super) const SLOT_HELP: &str = "Which of the profile's providers";
-
-/// The providers whose credentials a profile may hold.
-const PROFILE_PROVIDERS: [&str; 5] = ["openai", "anthropic", "github", "google", "ssh"];
-
-/// The kinds a profile's `slot` takes, by name, from the provider catalog.
-fn slot_takes(slot: &CapabilitySlot) -> Vec<String> {
-    let catalog = builtin_provider_catalog();
-    let mut takes = Vec::new();
-    for provider in PROFILE_PROVIDERS {
-        let Ok(id) = ProviderId::parse(provider) else {
-            continue;
-        };
-        let Some(policy) = catalog
-            .get(&id)
-            .and_then(|definition| definition.capabilities.get(slot))
-        else {
-            continue;
-        };
-        for kind in &policy.authentication_kinds {
-            let label = super::credentials::output::authentication_kind_label(*kind);
-            takes.push(super::credentials::output::kind_label(provider, label));
-        }
-    }
-    takes
-}
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.
@@ -1499,10 +1392,23 @@ fn read_ssh_passphrase(
 
 mod antigravity;
 pub(super) mod connect;
+pub(super) mod profile_slot;
 pub(super) mod types;
 
 #[cfg(test)]
+pub(super) use profile_slot::CLAUDE_SLOT_ALIAS;
+#[cfg(test)]
+use profile_slot::PROFILE_PROVIDERS;
+pub(super) use profile_slot::{
+    PROFILE_SLOTS, ProfileSlotParser, SLOT_HELP, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot,
+    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
+    supported_profile_slot,
+};
+
+#[cfg(test)]
 mod tests {
+    use codewire_access::ProviderId;
+
     use super::*;
 
     /// The profile's slots and providers are the registry's, in the order

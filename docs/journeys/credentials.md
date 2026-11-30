@@ -1254,8 +1254,13 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
     key file without a terminal`, then a `→` line naming
     `cw credentials generate ssh --name NAME` and `--key-file PATH`.
   - `--profile P set` with no slot. Expect "Which provider should this
-    profile use?" with `codex`, `openai`, `anthropic` and `ssh`: every slot
-    but GitHub's, which every profile includes.
+    profile use?" with `codex`, `openai`, `anthropic` (showing Claude and
+    Anthropic details so typing `claude` matches it), `gemini`, `antigravity`,
+    and `ssh`: every slot but GitHub's, which every profile includes.
+  - `--profile P set claude NAME` and `--profile P unset claude` (both
+    `--local` and `--cloud`) accept `claude` case-insensitively as an alias for
+    the canonical `anthropic` slot; stored and wire entries stay `anthropic`
+    (#6820).
 - **Proof:** each picker shows exactly the rows above, in that order, in
   both placements, and each choice runs its own flow whichever verb was
   typed. `cargo test -p codewire-cli credential_input::types` holds both

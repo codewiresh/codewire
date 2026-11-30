@@ -42,7 +42,7 @@ pub(crate) struct CredentialProfileSelectorArgs {
 pub(crate) struct CredentialProfileSetArgs {
     #[arg(skip)]
     pub(crate) profile: String,
-    #[arg(value_name = "PROVIDER", value_parser = PROFILE_SLOTS, help = SLOT_HELP)]
+    #[arg(value_name = "PROVIDER", value_parser = ProfileSlotParser, help = SLOT_HELP)]
     pub(crate) slot: Option<String>,
     #[arg(value_name = "CREDENTIAL", help = SELECTOR_HELP)]
     pub(crate) credential: Option<String>,
@@ -70,7 +70,7 @@ impl CredentialProfileSetArgs {
 pub(crate) struct CredentialProfileSlotArgs {
     #[arg(skip)]
     pub(crate) profile: String,
-    #[arg(value_name = "PROVIDER", value_parser = PROFILE_SLOTS, help = SLOT_HELP)]
+    #[arg(value_name = "PROVIDER", value_parser = ProfileSlotParser, help = SLOT_HELP)]
     pub(crate) slot: String,
 }
 

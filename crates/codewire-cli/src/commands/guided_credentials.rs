@@ -4,8 +4,8 @@ use codewire_access::{AccessProfileName, CredentialStatus, ProviderId};
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
-    PROFILE_SLOTS, execute_credential_operation, resolve_credential_operation,
-    supported_profile_slot, types,
+    PROFILE_SLOTS, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot, execute_credential_operation,
+    resolve_credential_operation, supported_profile_slot, types,
 };
 use super::guided::{self, Choice};
 use super::storage_placement::StoragePlacement;
@@ -78,7 +78,14 @@ pub(super) async fn complete(
             let slots = set_slots();
             let choices = slots
                 .iter()
-                .map(|slot| Choice::new(*slot, ""))
+                .map(|slot| {
+                    let detail = if *slot == "anthropic" {
+                        "Claude (sign-in), Claude (token), or Anthropic API key"
+                    } else {
+                        ""
+                    };
+                    Choice::new(*slot, detail)
+                })
                 .collect::<Vec<_>>();
             a.slot = Some(
                 slots[guided::choose("Which provider should this profile use?", &choices)?].into(),
@@ -153,7 +160,9 @@ async fn complete_profile(
     let CredentialsCommand::Set(set) = &mut args.command else {
         return Ok(());
     };
-    let slot = set.slot.as_deref().context("a provider is required")?;
+    let raw_slot = set.slot.as_deref().context("a provider is required")?;
+    let slot = canonical_profile_slot(raw_slot).context(UNSUPPORTED_PROFILE_SLOT)?;
+    set.slot = Some(slot.to_owned());
     if placement == StoragePlacement::Local {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -280,6 +289,7 @@ async fn enroll_for_profile(
     if !guided::confirm("No compatible credentials. Set one up now?")? {
         anyhow::bail!(super::credentials::output::refusal::CANCELLED);
     }
+    let slot = canonical_profile_slot(slot).context(UNSUPPORTED_PROFILE_SLOT)?;
     let command = match slot {
         "codex" => {
             let method = guided::choose(
@@ -388,9 +398,7 @@ async fn enroll_for_profile(
             guided: false,
         }),
         _ => {
-            anyhow::bail!(
-                "unsupported provider; use codex, openai, github, anthropic, gemini, antigravity or ssh"
-            )
+            anyhow::bail!(UNSUPPORTED_PROFILE_SLOT)
         }
     };
     let mut args = CredentialsArgs {
@@ -695,15 +703,15 @@ mod tests {
         }
     }
 
-    /// `set` takes, in either placement, exactly the slots its picker
-    /// offers: clap takes a profile's slots, and the shared check both
-    /// placements run refuses GitHub's (#5446).
+    /// `set` takes, in either placement, the slots its picker offers plus the
+    /// `claude` alias for `anthropic`: clap takes a profile's slots, and the
+    /// shared check both placements run refuses GitHub's (#5446, #6820).
     #[test]
     fn the_set_picker_offers_every_slot_set_takes() {
         let offered = set_slots();
         for placement in ["--local", "--cloud"] {
             for slot in PROVIDER_WORDS_FOR_TESTS {
-                let taken = match Cli::try_parse_from([
+                let parsed_slot = match Cli::try_parse_from([
                     "cw",
                     "credentials",
                     placement,
@@ -719,10 +727,22 @@ mod tests {
                                 ..
                             }),
                         ..
-                    }) => profile_set_credential(&args).is_ok(),
-                    _ => false,
+                    }) if profile_set_credential(&args).is_ok() => args.slot,
+                    _ => None,
                 };
-                assert_eq!(taken, offered.contains(&slot), "{placement} set {slot}");
+                let alias = slot == super::super::credential_input::CLAUDE_SLOT_ALIAS;
+                assert_eq!(
+                    parsed_slot.is_some(),
+                    offered.contains(&slot) || alias,
+                    "{placement} set {slot}"
+                );
+                if alias {
+                    assert_eq!(
+                        parsed_slot.as_deref(),
+                        Some("anthropic"),
+                        "{placement} set {slot} should normalize to anthropic"
+                    );
+                }
             }
         }
     }

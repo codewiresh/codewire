@@ -44,10 +44,10 @@ use super::credential_input::connect::{
 #[cfg(test)]
 use super::credential_input::supported_profile_slot;
 use super::credential_input::{
-    AddKind, CredentialName, CredentialOperation, GITHUB_ALWAYS_INCLUDED, ParsedProfileSelector,
+    AddKind, CredentialName, CredentialOperation, ParsedProfileSelector,
     SSH_PUBLIC_KEY_GITHUB_HINT, add_kind, admit_name, name_taken, parse_profile_selector,
-    profile_set_credential, profile_slot_for, prompt_credential_material, read_ssh_import,
-    settle_name, slot_provider, validate_ssh_generation, validate_ssh_import,
+    profile_set_credential, profile_slot_for, profile_unset_slot, prompt_credential_material,
+    read_ssh_import, settle_name, slot_provider, validate_ssh_generation, validate_ssh_import,
 };
 #[cfg(test)]
 use super::credential_input::{
@@ -1395,10 +1395,8 @@ async fn unset_profile_entry(
     client: &mut LocalCredentialClient,
     args: CredentialProfileSlotArgs,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(args.slot != "github", GITHUB_ALWAYS_INCLUDED);
+    let slot = profile_unset_slot(&args.slot)?;
     let profile = resolve_profile(client, &args.profile).await?;
-    let slot = CapabilitySlot::parse(trimmed_required(&args.slot, "provider")?)
-        .context("unknown provider; use codex, openai, github, anthropic or ssh")?;
     let mut entries = profile.profile.entries.clone();
     if entries.remove(&slot).is_none() {
         anyhow::bail!(output::refusal::slot_not_selected(

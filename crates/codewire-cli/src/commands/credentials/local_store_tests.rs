@@ -558,3 +558,94 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
             .all(|record| record.metadata.id != walk.metadata.id)
     );
 }
+
+/// #6820: `claude` is a local CLI alias for the canonical `anthropic` profile
+/// slot, preserving the single-slot guard across Claude sign-in, Claude token,
+/// and Anthropic API key, and unsetting cleanly via `unset claude`.
+#[tokio::test]
+async fn claude_slot_alias_sets_replaces_and_unsets_canonical_anthropic_slot_locally() {
+    let (_authority, mut client) = serve(Store::default()).await;
+    // Same-name OpenAI credential proves `slot_provider("claude")` scopes to `anthropic`.
+    let _openai_same = save(&mut client, "openai", CredentialAuthKind::ApiKey, "shared").await;
+    let sign_in = save(
+        &mut client,
+        "anthropic",
+        CredentialAuthKind::ClaudeSignIn,
+        "shared",
+    )
+    .await;
+    let api_key = save(
+        &mut client,
+        "anthropic",
+        CredentialAuthKind::ApiKey,
+        "anthropic-key",
+    )
+    .await;
+
+    set_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileSetArgs {
+            profile: "work".into(),
+            slot: Some("claude".into()),
+            credential: Some("shared".into()),
+            yes: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = client.list_profiles().await.unwrap().remove(0).profile;
+    assert_eq!(
+        profile.entries,
+        std::collections::BTreeMap::from([(
+            codewire_access::CapabilitySlot::anthropic(),
+            sign_in.metadata.id.clone(),
+        )])
+    );
+
+    // Replacing via uppercase alias overwrites the single canonical `anthropic` slot.
+    set_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileSetArgs {
+            profile: "work".into(),
+            slot: Some("CLAUDE".into()),
+            credential: Some("anthropic-key".into()),
+            yes: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = client.list_profiles().await.unwrap().remove(0).profile;
+    assert_eq!(
+        profile.entries,
+        std::collections::BTreeMap::from([(
+            codewire_access::CapabilitySlot::anthropic(),
+            api_key.metadata.id.clone(),
+        )])
+    );
+
+    unset_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileSlotArgs {
+            profile: "work".into(),
+            slot: "claude".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let profile = client.list_profiles().await.unwrap().remove(0).profile;
+    assert!(profile.entries.is_empty());
+
+    let missing = unset_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileSlotArgs {
+            profile: "work".into(),
+            slot: "CLAUDE".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        format!("{missing:#}"),
+        "local profile \"work\" has no anthropic credential to unset"
+    );
+}

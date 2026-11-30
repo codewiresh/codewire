@@ -6,8 +6,8 @@ use codewire_access::{AccessProfileScope, CredentialAuthKind, ProviderId};
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
-    CredentialOperation, GITHUB_ALWAYS_INCLUDED, ParsedProfileSelector, parse_profile_selector,
-    profile_set_credential, profile_slot_for, slot_provider,
+    CredentialOperation, ParsedProfileSelector, parse_profile_selector, profile_set_credential,
+    profile_slot_for, profile_unset_slot, slot_provider,
 };
 use super::*;
 
@@ -115,25 +115,24 @@ async fn handle_profile(
                 Ok(())
             }
         }
-        CredentialProfileCommand::Unset(args) if args.slot == "github" => {
-            anyhow::bail!(GITHUB_ALWAYS_INCLUDED)
-        }
         CredentialProfileCommand::Unset(args) => {
+            let slot = profile_unset_slot(&args.slot)?;
+            let slot = slot.as_str();
             let mut profile = resolve_profile(client, &args.profile, None).await?;
             let before = profile.entries.len();
             profile
                 .entries
-                .retain(|entry| entry.capability_slot != args.slot);
+                .retain(|entry| entry.capability_slot != slot);
             anyhow::ensure!(
                 profile.entries.len() != before,
                 super::credentials::output::refusal::slot_not_selected(
                     "cloud",
                     &profile.name,
-                    &args.slot
+                    slot
                 )
             );
             {
-                let done = super::credentials::output::profile_removed(&profile.name, &args.slot);
+                let done = super::credentials::output::profile_removed(&profile.name, slot);
                 // Removing a slot never delivers anything, so it asks nothing.
                 update_profile(client, profile, &done, false).await
             }
@@ -1189,5 +1188,183 @@ mod tests {
             .map(|r| r.access_profile.as_option().unwrap().revision)
             .collect();
         assert_eq!(numbers, vec![1, 2, 3]);
+    }
+
+    /// #6820: `set claude` and `unset claude` resolve cleanly to the canonical
+    /// `anthropic` slot on the wire for cloud profiles, preserving the single
+    /// `anthropic` slot across Claude sign-in and Anthropic API key.
+    #[tokio::test]
+    async fn claude_slot_alias_sets_replaces_and_unsets_canonical_anthropic_slot_in_cloud() {
+        const CLAUDE_CRED: &str = "33333333-3333-4333-8333-333333333333";
+        const KEY_CRED: &str = "44444444-4444-4444-8444-444444444444";
+
+        // 1. First `set claude` creates the profile with wire slot `anthropic`.
+        let server = MockServer::start().await;
+        unary(
+            &server,
+            "CredentialService",
+            "GetCredential",
+            rpc::GetCredentialRequest {
+                selector: Some(rpc::get_credential_request::Selector::Name(
+                    "claude-login".into(),
+                )),
+                provider: Some("anthropic".into()),
+                ..Default::default()
+            },
+            rpc::GetCredentialResponse {
+                credential: Some(rpc::Credential {
+                    id: CLAUDE_CRED.into(),
+                    name: "claude-login".into(),
+                    provider: "anthropic".into(),
+                    authentication_kind: rpc::CredentialAuthenticationKind::ClaudeSignIn.into(),
+                    status: rpc::CredentialStatus::Active.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        expect_list(&server, vec![]).await;
+        let created = rpc::AccessProfile {
+            id: PROFILE.into(),
+            name: "work".into(),
+            revision: 1,
+            entries: vec![rpc::AccessProfileEntry {
+                capability_slot: "anthropic".into(),
+                credential_id: CLAUDE_CRED.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        unary(
+            &server,
+            "AccessProfileService",
+            "CreateAccessProfile",
+            rpc::CreateAccessProfileRequest {
+                name: "work".into(),
+                entries: created.entries.clone(),
+                ..Default::default()
+            },
+            rpc::CreateAccessProfileResponse {
+                access_profile: Some(created.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Set(CredentialProfileSetArgs {
+                profile: "work".into(),
+                slot: Some("claude".into()),
+                credential: Some("claude-login".into()),
+                yes: false,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+
+        // 2. Replacing via `CLAUDE` overwrites the single canonical `anthropic` slot.
+        let server = MockServer::start().await;
+        unary(
+            &server,
+            "CredentialService",
+            "GetCredential",
+            rpc::GetCredentialRequest {
+                selector: Some(rpc::get_credential_request::Selector::Name(
+                    "anthropic-key".into(),
+                )),
+                provider: Some("anthropic".into()),
+                ..Default::default()
+            },
+            rpc::GetCredentialResponse {
+                credential: Some(rpc::Credential {
+                    id: KEY_CRED.into(),
+                    name: "anthropic-key".into(),
+                    provider: "anthropic".into(),
+                    authentication_kind: rpc::CredentialAuthenticationKind::ApiKey.into(),
+                    status: rpc::CredentialStatus::Active.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        expect_list(&server, vec![created.clone()]).await;
+        let replaced = rpc::AccessProfile {
+            revision: 2,
+            entries: vec![rpc::AccessProfileEntry {
+                capability_slot: "anthropic".into(),
+                credential_id: KEY_CRED.into(),
+                ..Default::default()
+            }],
+            ..created.clone()
+        };
+        unary(
+            &server,
+            "AccessProfileService",
+            "UpdateAccessProfile",
+            rpc::UpdateAccessProfileRequest {
+                access_profile_id: PROFILE.into(),
+                expected_revision: 1,
+                entries: replaced.entries.clone(),
+                ..Default::default()
+            },
+            rpc::UpdateAccessProfileResponse {
+                access_profile: Some(replaced.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Set(CredentialProfileSetArgs {
+                profile: "work".into(),
+                slot: Some("CLAUDE".into()),
+                credential: Some("anthropic-key".into()),
+                yes: false,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+
+        // 3. `unset claude` removes the canonical `anthropic` slot.
+        let server = MockServer::start().await;
+        expect_list(&server, vec![replaced.clone()]).await;
+        expect_exact(&server, None, replaced.clone()).await;
+        unary(
+            &server,
+            "AccessProfileService",
+            "UpdateAccessProfile",
+            rpc::UpdateAccessProfileRequest {
+                access_profile_id: PROFILE.into(),
+                expected_revision: 2,
+                entries: vec![],
+                ..Default::default()
+            },
+            rpc::UpdateAccessProfileResponse {
+                access_profile: Some(rpc::AccessProfile {
+                    revision: 3,
+                    entries: vec![],
+                    ..replaced
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
+                profile: "work".into(),
+                slot: "claude".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
     }
 }

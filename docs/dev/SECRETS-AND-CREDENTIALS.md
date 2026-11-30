@@ -368,7 +368,10 @@ cw credentials --cloud --profile=work set ssh work-ssh
 ```
 
 There is no `github` slot: the account's GitHub connection is part of every
-profile, and `set github` is refused.
+profile, and `set github` is refused. `claude` is accepted as a CLI input alias
+for the canonical `anthropic` profile slot (`set claude`, `unset claude`); the
+stored and wire slot name stays `anthropic`, preserving the single-slot guard
+across Claude sign-in, Claude token, and Anthropic API key (#6820).
 
 `add` and `connect` take every credential type, by the same words and flags,
 and run each type's own flow whichever verb was typed (#6286):
@@ -576,9 +579,10 @@ Every command that takes a credential name (`get`, `rename`, `rotate`,
   "github/work"); name one, for example ssh/github/work`. The CLI looks up
   both readings in both placements.
 - `--profile P set SLOT NAME` needs no prefix: the slot fixes the provider
-  (`codex` and `openai` take OpenAI's, `anthropic` Anthropic's, `ssh` the SSH
-  keys). A name only another provider has is still found, so the slot refuses
-  it in its own words.
+  (`codex` and `openai` take OpenAI's, `anthropic` and its `claude` alias
+  Anthropic's, `gemini` and `antigravity` Google's, `ssh` the SSH keys). A name
+  only another provider has is still found, so the slot refuses it in its own
+  words.
 - A command that suggests running itself again, such as a `delete` whose
   revoke succeeded, names the credential as `PROVIDER/NAME`.
 - `list`, `get` and the dashboard show the provider beside each name.
