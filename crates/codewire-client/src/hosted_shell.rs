@@ -46,6 +46,152 @@ pub const TAILNET_DIRECT_WAIT: Duration = Duration::from_secs(2);
 /// is 15 s.
 const API_ATTACH_ANSWER_WAIT: Duration = Duration::from_secs(30);
 
+/// An attachment that lasted this long was a working connection, so the next
+/// drop is a new one even if the session printed nothing.
+const RECONNECT_STAYED_UP: Duration = Duration::from_secs(30);
+
+/// Paces reattachments to a hosted shell while the connection is down. Only an
+/// attachment that stayed up for [`RECONNECT_STAYED_UP`] or carried new output
+/// starts a fresh reconnect window and notice; a flapping attachment neither
+/// spams [`ShellNotice::Reconnecting`] nor extends [`SHELL_GRACE`].
+#[derive(Default)]
+struct ReconnectPacing {
+    dropped_at: Option<tokio::time::Instant>,
+    attached_at: Option<tokio::time::Instant>,
+    last_output_offset: u64,
+    attempt: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LostDecision {
+    notify: bool,
+    recovered: bool,
+    wait: Duration,
+}
+
+impl ReconnectPacing {
+    fn reconnecting(&self) -> bool {
+        self.dropped_at.is_some()
+    }
+
+    fn attached(&mut self) {
+        self.attached_at = Some(tokio::time::Instant::now());
+    }
+
+    fn restarted(&mut self) {
+        self.dropped_at = Some(tokio::time::Instant::now());
+        self.attached_at = None;
+        self.attempt = self.attempt.max(1);
+    }
+
+    fn switched_to_tailnet(&mut self, output_offset: u64) {
+        if self.check_recovered(output_offset) {
+            self.dropped_at = None;
+            self.attempt = 0;
+        }
+        self.attached_at = None;
+        self.last_output_offset = output_offset;
+    }
+
+    fn lost(&mut self, output_offset: u64) -> Option<LostDecision> {
+        let recovered = self.check_recovered(output_offset);
+        self.attached_at = None;
+        if recovered {
+            self.dropped_at = None;
+            self.attempt = 0;
+        }
+        self.last_output_offset = output_offset;
+        let since = *self
+            .dropped_at
+            .get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() >= SHELL_GRACE {
+            return None;
+        }
+        let notify = self.attempt == 0;
+        self.attempt += 1;
+        Some(LostDecision {
+            notify,
+            recovered,
+            wait: Duration::from_millis(250 * u64::from(self.attempt.min(8))),
+        })
+    }
+
+    fn check_recovered(&self, output_offset: u64) -> bool {
+        let stayed_up = self
+            .attached_at
+            .is_some_and(|attached| attached.elapsed() >= RECONNECT_STAYED_UP);
+        stayed_up || output_offset > self.last_output_offset
+    }
+}
+
+/// Transport operations used by [`run_session_loop`]: attaching, detecting API
+/// fallback, waiting for the tailnet to return, and evicting a stale tailnet
+/// handle on interruption.
+trait ShellTransport {
+    type Tailnet;
+
+    fn attach(
+        &mut self,
+        open: AttachSessionOpen,
+    ) -> impl Future<Output = Result<(EnvironmentSessionAttachment, Via), HostedShellError>>;
+
+    fn on_api_fallback(&self) -> anyhow::Result<bool>;
+
+    fn tailnet_again(&self, retry_after: Duration) -> impl Future<Output = Self::Tailnet>;
+
+    fn install_tailnet(&mut self, tailnet: Self::Tailnet);
+
+    fn evict_interrupted(&mut self) -> Result<(), HostedShellError>;
+}
+
+struct LiveTransport<'a> {
+    client: &'a CodewireClient,
+    org_id: &'a str,
+    environment_id: &'a str,
+    tailnet: Option<EnvironmentTailnet>,
+}
+
+impl ShellTransport for LiveTransport<'_> {
+    type Tailnet = EnvironmentTailnet;
+
+    fn attach(
+        &mut self,
+        open: AttachSessionOpen,
+    ) -> impl Future<Output = Result<(EnvironmentSessionAttachment, Via), HostedShellError>> {
+        attach(self.client, open, &mut self.tailnet)
+    }
+
+    fn on_api_fallback(&self) -> anyhow::Result<bool> {
+        on_api_fallback(&self.tailnet)
+    }
+
+    fn tailnet_again(&self, retry_after: Duration) -> impl Future<Output = EnvironmentTailnet> {
+        tailnet_again(self.client, self.org_id, self.environment_id, retry_after)
+    }
+
+    fn install_tailnet(&mut self, tailnet: EnvironmentTailnet) {
+        self.tailnet = Some(tailnet);
+    }
+
+    fn evict_interrupted(&mut self) -> Result<(), HostedShellError> {
+        evict_interrupted_tailnet(&mut self.tailnet)
+    }
+}
+
+/// Evict a tailnet handle after an interrupted attachment so the next try
+/// rebuilds a fresh tailnet or falls back to the API instead of reusing a
+/// half-dead SSH handle whose `is_closed()` has not flipped yet. If the
+/// coordinator already refused this client, surface that refusal instead.
+fn evict_interrupted_tailnet(
+    tailnet: &mut Option<EnvironmentTailnet>,
+) -> Result<(), HostedShellError> {
+    if let Some(refused) = tailnet.as_ref().and_then(EnvironmentTailnet::refusal) {
+        return Err(HostedShellError::Client(refused));
+    }
+    *tailnet = None;
+    Ok(())
+}
+
 /// Why a hosted shell or an attachment failed.
 #[derive(Debug, thiserror::Error)]
 pub enum HostedShellError {
@@ -170,37 +316,63 @@ pub async fn run(
         .map(|session| session.session_id.clone())
         .ok_or_else(|| anyhow::anyhow!("the launched shell has no session id"))?;
 
-    let mut tailnet = None;
+    let mut transport = LiveTransport {
+        client,
+        org_id,
+        environment_id,
+        tailnet: None,
+    };
+    run_session_loop(
+        org_id,
+        environment_id,
+        &session_id,
+        terminal,
+        &mut transport,
+        &ask,
+    )
+    .await
+}
+
+async fn run_session_loop<T, Ask, Asked>(
+    org_id: &str,
+    environment_id: &str,
+    session_id: &str,
+    terminal: &mut impl ShellTerminal,
+    transport: &mut T,
+    ask: &Ask,
+) -> Result<i32, HostedShellError>
+where
+    T: ShellTransport,
+    Ask: Fn() -> Asked,
+    Asked: Future<Output = restart::EnvironmentAnswer>,
+{
     let mut output_offset = 0;
     let mut input_stream = InputStream::default();
-    let mut dropped_at: Option<Instant> = None;
-    let mut attempt = 0_u32;
+    let mut pacing = ReconnectPacing::default();
     let mut retry_after = TAILNET_RETRY_FIRST;
     loop {
         let (stream, input_offset) = input_stream.open();
         let open = AttachSessionOpen {
             org_id: org_id.into(),
             environment_id: environment_id.into(),
-            session_id: session_id.clone(),
+            session_id: session_id.to_owned(),
             output_offset,
             input_stream: stream,
             input_offset,
             ..Default::default()
         };
-        let pumped = match attach(client, open, &mut tailnet).await {
+        let mut attached_over_tailnet = false;
+        let pumped = match transport.attach(open).await {
             Ok((attachment, via)) => {
+                attached_over_tailnet = matches!(via, Via::Tailnet(_));
                 terminal.notice(ShellNotice::Attached(via));
-                dropped_at = None;
-                attempt = 0;
-                if tailnet.is_some() {
-                    retry_after = TAILNET_RETRY_FIRST;
-                }
-                let on_fallback = on_api_fallback(&tailnet)?;
+                pacing.attached();
+                let on_fallback = transport.on_api_fallback()?;
                 let back = async {
                     if !on_fallback {
                         return std::future::pending().await;
                     }
-                    tailnet_again(client, org_id, environment_id, retry_after).await
+                    transport.tailnet_again(retry_after).await
                 };
                 pump(attachment, output_offset, &mut input_stream, terminal, back).await?
             }
@@ -209,11 +381,11 @@ pub async fn run(
                 // (#4342): its time can outlast SHELL_GRACE, and the
                 // environment's daemon starts after it, so the next reattach
                 // is paced as after a drop.
-                if restart::failed_for_restart(&ask, &error).await {
+                if restart::failed_for_restart(ask, &error).await {
                     terminal.notice(ShellNotice::Restarting);
-                    restart::wait_for_restart(&ask).await?;
-                    dropped_at = Some(Instant::now());
-                    attempt = attempt.max(1);
+                    restart::wait_for_restart(ask).await?;
+                    transport.evict_interrupted()?;
+                    pacing.restarted();
                     continue;
                 }
                 // After a drop only the network is worth trying again; any
@@ -221,7 +393,7 @@ pub async fn run(
                 let network = error
                     .server_answer()
                     .is_none_or(restart::is_network_failure);
-                if dropped_at.is_none() || !network {
+                if !pacing.reconnecting() || !network {
                     return Err(error);
                 }
                 tracing::debug!(error = %error_chain(&error), "reattach failed");
@@ -236,26 +408,29 @@ pub async fn run(
             Pumped::Interrupted {
                 output_offset: next,
             } => {
+                transport.evict_interrupted()?;
                 output_offset = next;
-                let since = *dropped_at.get_or_insert_with(Instant::now);
-                if since.elapsed() >= SHELL_GRACE {
+                let Some(lost) = pacing.lost(output_offset) else {
                     return Err(anyhow::anyhow!(
                         "the connection to the environment was lost for 10 minutes; the shell has ended"
                     )
                     .into());
+                };
+                if attached_over_tailnet && lost.recovered {
+                    retry_after = TAILNET_RETRY_FIRST;
                 }
-                if attempt == 0 {
+                if lost.notify {
                     terminal.notice(ShellNotice::Reconnecting);
                 }
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt.min(8)))).await;
+                tokio::time::sleep(lost.wait).await;
             }
             Pumped::TailnetBack {
                 output_offset: next,
                 tailnet: connected,
             } => {
                 output_offset = next;
-                tailnet = Some(connected);
+                pacing.switched_to_tailnet(output_offset);
+                transport.install_tailnet(connected);
                 // Longer next time, if this attachment lands on the API again.
                 retry_after = next_retry(retry_after);
             }
@@ -311,9 +486,16 @@ pub async fn attach(
                     return Ok((attachment, Via::Tailnet(connected.path().ok())));
                 }
                 Err(error) if mode == SshTransportMode::Tailnet => {
+                    if let Some(refused) = connected.refusal() {
+                        return Err(HostedShellError::Client(refused));
+                    }
+                    *tailnet = None;
                     return Err(HostedShellError::Client(error));
                 }
                 Err(error) => {
+                    if let Some(refused) = connected.refusal() {
+                        return Err(HostedShellError::Client(refused));
+                    }
                     *tailnet = None;
                     reason = Some(error.message().to_owned());
                 }
@@ -513,6 +695,9 @@ fn resize(columns: u16, rows: u16) -> AttachSessionRequest {
 
 #[path = "hosted_shell/input_stream.rs"]
 mod input_stream;
+#[cfg(test)]
+#[path = "hosted_shell/reconnect_tests.rs"]
+mod reconnect_tests;
 #[path = "hosted_shell/restart.rs"]
 pub mod restart;
 #[path = "hosted_shell/terminal_reports.rs"]

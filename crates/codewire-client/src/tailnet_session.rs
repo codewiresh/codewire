@@ -46,6 +46,12 @@ const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long the end of a connection waits for its stream to shut down.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
+/// How long opening a session attachment over an existing tailnet SSH
+/// connection may take, from channel open through the daemon's first answer.
+/// A healthy daemon answers in milliseconds; a half-dead connection over a
+/// blackholed tunnel must fail fast so the caller can rebuild or fall back.
+const TAILNET_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The stream under an SSH connection, with its shutdown bounded by
 /// [`SHUTDOWN_GRACE`]. russh shuts its stream down whenever the connection
 /// ends, including after giving it up as dead, and keeps the connection's
@@ -553,36 +559,61 @@ async fn attach_over(
     ssh: &client::Handle<RecordedHostKey>,
     open: AttachSessionOpen,
 ) -> Result<EnvironmentSessionAttachment, ClientError> {
+    attach_over_with_timeout(ssh, open, TAILNET_ATTACH_TIMEOUT).await
+}
+
+async fn attach_over_with_timeout(
+    ssh: &client::Handle<RecordedHostKey>,
+    open: AttachSessionOpen,
+    limit: Duration,
+) -> Result<EnvironmentSessionAttachment, ClientError> {
+    let deadline = tokio::time::Instant::now() + limit;
     let lost = || {
         ClientError::from(ConnectError::unavailable(
             "the tailnet SSH connection was lost",
         ))
     };
-    let mut channel = ssh.channel_open_session().await.map_err(|_| lost())?;
-    channel
-        .request_subsystem(true, SESSION_SUBSYSTEM)
+    let timed_out = || {
+        ClientError::new(
+            ErrorCode::DeadlineExceeded,
+            "the tailnet SSH attachment timed out",
+        )
+    };
+    let mut channel = tokio::time::timeout_at(deadline, ssh.channel_open_session())
         .await
+        .map_err(|_| timed_out())?
         .map_err(|_| lost())?;
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Success) => break,
-            Some(ChannelMsg::Failure) => {
-                return Err(ClientError::new(
-                    ErrorCode::Unimplemented,
-                    "the environment's daemon does not serve session attachment over SSH",
-                ));
+    tokio::time::timeout_at(deadline, channel.request_subsystem(true, SESSION_SUBSYSTEM))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|_| lost())?;
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    return Err(ClientError::new(
+                        ErrorCode::Unimplemented,
+                        "the environment's daemon does not serve session attachment over SSH",
+                    ));
+                }
+                Some(_) => {}
+                None => return Err(lost()),
             }
-            Some(_) => {}
-            None => return Err(lost()),
         }
-    }
+    })
+    .await
+    .map_err(|_| timed_out())??;
     let open = AttachSessionRequest {
         input: Some(attach_session_request::Input::Open(Box::new(open))),
         ..Default::default()
     };
     let frame = encode_frame(&open)
         .map_err(|error| ClientError::new(ErrorCode::InvalidArgument, error.to_string()))?;
-    channel.data(&frame[..]).await.map_err(|_| lost())?;
+    tokio::time::timeout_at(deadline, channel.data(&frame[..]))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|_| lost())?;
 
     let (input_tx, input_rx) = tokio::sync::mpsc::channel(32);
     let (output_tx, output_rx) = tokio::sync::mpsc::channel(32);
@@ -593,12 +624,11 @@ async fn attach_over(
         output_tx,
         terminal_error_tx,
     ));
-    Ok(EnvironmentSessionAttachment::from_parts(
-        input_tx,
-        terminal_error_rx,
-        output_rx,
-        driver,
-    ))
+    let mut attachment =
+        EnvironmentSessionAttachment::from_parts(input_tx, terminal_error_rx, output_rx, driver);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    attachment.wait_for_answer(remaining).await?;
+    Ok(attachment)
 }
 
 /// Why the connection is not on direct UDP, from what the environment
@@ -712,6 +742,10 @@ impl client::Handler for RecordedHostKey {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tailnet_session/attach_tests.rs"]
+mod attach_tests;
 
 #[cfg(test)]
 #[path = "tailnet_ssh_flush_tests.rs"]

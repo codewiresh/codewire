@@ -10,7 +10,7 @@ use rand::RngCore;
 use crate::conn::WgDatagram;
 use crate::disco::{
     AllocateUDPRelayEndpointResponse, BindUDPRelayEndpoint, BindUDPRelayEndpointAnswer,
-    BindUDPRelayEndpointCommon, CallMeMaybeVia, Message, Pong, UDPRelayEndpoint,
+    BindUDPRelayEndpointCommon, CallMeMaybeVia, Message, Ping, Pong, UDPRelayEndpoint,
 };
 use crate::node::DiscoPublic;
 use crate::udp_relay::{self, RelayPacket};
@@ -18,7 +18,10 @@ use crate::udp_relay::{self, RelayPacket};
 use super::state::{
     disco_message_kind, is_acceptable_peer_endpoint, is_usable_direct_endpoint,
     make_relay_ping_action, DiscoAction, DiscoTarget, PeerRelayRequest, PeerState,
-    PendingPeerRelayRequest, RelayKey, RelayPeerEndpoint, Shared, State,
+    PendingPeerRelayRequest, RelayHeartbeat, RelayKey, RelayPeerEndpoint, Shared, State,
+};
+use super::{
+    PEER_RELAY_HEARTBEAT_INTERVAL, PEER_RELAY_HEARTBEAT_RETRY, PEER_RELAY_LIVENESS_TIMEOUT,
 };
 
 pub(super) enum RelayPacketOutcome {
@@ -104,8 +107,11 @@ pub(super) fn handle_relay_packet(
                     datagram: None,
                 };
             }
-            relay.mark_verified(now);
+            let retired = relay.mark_verified(now);
             let peer = peer.derp_key.clone();
+            if let Some(retired) = retired {
+                state.pending_tx.remove(&retired);
+            }
             let data = payload.to_vec();
             drop(state);
             shared
@@ -153,7 +159,7 @@ pub(super) fn handle_relay_disco_packet(
 
     let mut state = shared.state.lock().unwrap();
     let peer_key = state.resolve_relay_peer(source, vni, Instant::now())?;
-    let peer_disco = {
+    let (peer_disco, retired) = {
         let Some(peer) = state.peers_by_node.get_mut(&peer_key) else {
             state.peers_by_relay.remove(&RelayKey { addr: source, vni });
             return Some(Vec::new());
@@ -177,9 +183,12 @@ pub(super) fn handle_relay_disco_packet(
                 .fetch_add(1, Ordering::Relaxed);
             return Some(Vec::new());
         }
-        relay.mark_verified(now);
-        peer.disco_key
+        let retired = relay.mark_verified(now);
+        (peer.disco_key, retired)
     };
+    if let Some(retired) = retired {
+        state.pending_tx.remove(&retired);
+    }
     shared
         .stats
         .peer_relay_disco_received
@@ -362,7 +371,12 @@ pub(super) fn apply_call_me_maybe_via(
         tracing::debug!("rust tailnet ignored unusable UDP peer relay endpoint descriptor");
         return Vec::new();
     };
-    if let Some(existing) = peer.relay_endpoint.as_ref() {
+    let now = Instant::now();
+    if let Some(existing) = peer
+        .relay_endpoint
+        .as_ref()
+        .filter(|existing| existing.is_fresh(now))
+    {
         if existing.server_disco == relay.server_disco {
             if relay.lamport_id < existing.lamport_id {
                 tracing::debug!(
@@ -381,7 +395,9 @@ pub(super) fn apply_call_me_maybe_via(
                     relay_lamport_id = existing.lamport_id,
                     "rust tailnet reused duplicate UDP peer relay notification"
                 );
-                return (existing.verified_at.is_none() && existing.is_fresh(Instant::now()))
+                return existing
+                    .verified_at
+                    .is_none()
                     .then(|| relay_bind_action(&peer, existing))
                     .into_iter()
                     .collect();
@@ -424,6 +440,7 @@ pub(super) fn relay_endpoint_from_descriptor(
         steady_state_lifetime: endpoint.steady_state_lifetime,
         steady_expires_at: None,
         verified_at: None,
+        heartbeat: None,
         retry_call_me_maybe_via: None,
     })
 }
@@ -442,11 +459,12 @@ pub(super) fn apply_known_peer_relay_request(
         return Vec::new();
     };
     let now = Instant::now();
-    if let Some(relay) = peer
-        .relay_endpoint
-        .as_ref()
-        .filter(|relay| relay.remote_disco == peer.disco_key && relay.is_fresh(now))
-    {
+    if let Some(relay) = peer.relay_endpoint.as_ref().filter(|relay| {
+        relay.remote_disco == peer.disco_key
+            && relay.server_disco == bind_endpoint.server_disco
+            && relay.is_fresh(now)
+            && (response_generation.is_none() || relay.vni == bind_endpoint.vni)
+    }) {
         tracing::debug!(
             relay_addr = %relay.addr,
             relay_vni = relay.vni,
@@ -533,10 +551,21 @@ pub(super) fn register_relay_endpoint(
     relay: RelayPeerEndpoint,
 ) {
     state.remove_relay_keys_for_peer(&peer_key);
-    let Some(peer) = state.peers_by_node.get_mut(&peer_key) else {
-        return;
+    let retired = {
+        let Some(peer) = state.peers_by_node.get_mut(&peer_key) else {
+            return;
+        };
+        let retired = peer
+            .relay_endpoint
+            .as_ref()
+            .and_then(|old| old.heartbeat)
+            .map(|hb| hb.tx_id);
+        peer.relay_endpoint = Some(relay.clone());
+        retired
     };
-    peer.relay_endpoint = Some(relay.clone());
+    if let Some(retired) = retired {
+        state.pending_tx.remove(&retired);
+    }
     state.peers_by_relay.insert(relay.key(), peer_key);
     tracing::info!(
         relay_addr = %relay.addr,
@@ -577,6 +606,91 @@ pub(super) fn apply_peer_relay_request(
         request.advertise_endpoint,
         request.response_generation,
     )
+}
+
+/// Keep each in-use UDP peer relay path verified, and evict it to fall back to
+/// DERP when heartbeats go unanswered (for example after `codewire-udp-relay`
+/// restarts with a fresh VNI table and ephemeral disco key).
+pub(super) fn maintain_peer_relay_paths(shared: &Shared, now: Instant) -> Vec<DiscoAction> {
+    let mut state = shared.state.lock().unwrap();
+    let peer_keys = state.peers_by_node.keys().copied().collect::<Vec<_>>();
+    let mut actions = Vec::new();
+    let mut evicted = Vec::new();
+
+    for peer_key in peer_keys {
+        let Some(peer) = state.peers_by_node.get_mut(&peer_key) else {
+            continue;
+        };
+        if !peer.in_use(now) || peer.active_verified_endpoint(now).is_some() {
+            continue;
+        }
+        let Some(relay) = peer.relay_endpoint.as_mut() else {
+            continue;
+        };
+        let Some(verified_at) = relay.verified_at else {
+            continue;
+        };
+        if !relay.is_bound() || !relay.is_fresh(now) {
+            continue;
+        }
+        if now.saturating_duration_since(verified_at) < PEER_RELAY_HEARTBEAT_INTERVAL {
+            continue;
+        }
+        if let Some(hb) = relay.heartbeat {
+            if now.saturating_duration_since(hb.first_sent_at) >= PEER_RELAY_LIVENESS_TIMEOUT {
+                let addr = relay.addr;
+                let vni = relay.vni;
+                let retired = hb.tx_id;
+                peer.relay_endpoint = None;
+                evicted.push((peer_key, retired, addr, vni));
+                continue;
+            }
+            if now.saturating_duration_since(hb.last_sent_at) < PEER_RELAY_HEARTBEAT_RETRY {
+                continue;
+            }
+        }
+        let first_sent_at = relay.heartbeat.map_or(now, |hb| hb.first_sent_at);
+        let old_tx_id = relay.heartbeat.map(|hb| hb.tx_id);
+        let peer_node_key = peer.node_key;
+        let peer_disco = peer.disco_key;
+        let relay_addr = relay.addr;
+        let relay_vni = relay.vni;
+        if let Some(old_tx) = old_tx_id {
+            state.pending_tx.remove(&old_tx);
+        }
+        let ping = make_relay_ping_action(
+            &mut state,
+            &shared.local_node_key,
+            peer_node_key,
+            peer_disco,
+            relay_addr,
+            relay_vni,
+        );
+        let Message::Ping(Ping { tx_id, .. }) = ping.message else {
+            unreachable!("make_relay_ping_action always builds a Ping");
+        };
+        if let Some(peer) = state.peers_by_node.get_mut(&peer_key) {
+            if let Some(relay) = peer.relay_endpoint.as_mut() {
+                relay.heartbeat = Some(RelayHeartbeat {
+                    first_sent_at,
+                    last_sent_at: now,
+                    tx_id,
+                });
+            }
+        }
+        actions.push(ping);
+    }
+
+    for (peer_key, retired, addr, vni) in evicted {
+        state.pending_tx.remove(&retired);
+        state.remove_relay_keys_for_peer(&peer_key);
+        tracing::warn!(
+            relay_addr = %addr,
+            relay_vni = vni,
+            "rust tailnet UDP peer relay path timed out; falling back to DERP"
+        );
+    }
+    actions
 }
 
 pub(super) fn retry_unverified_peer_relay_negotiation(

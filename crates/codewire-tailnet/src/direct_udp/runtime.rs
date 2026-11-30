@@ -21,8 +21,8 @@ use super::discovery::{
     take_stun_response,
 };
 use super::peer_relay::{
-    apply_peer_relay_request, handle_relay_packet, retry_unverified_peer_relay_negotiation,
-    RelayPacketOutcome,
+    apply_peer_relay_request, handle_relay_packet, maintain_peer_relay_paths,
+    retry_unverified_peer_relay_negotiation, RelayPacketOutcome,
 };
 use super::state::{
     active_path_for_peer, derp_public_from_node, is_usable_direct_endpoint, path_for_peer,
@@ -200,6 +200,15 @@ async fn run_direct_transport(
                     tracing::debug!(
                         action_count = actions.len(),
                         "rust tailnet keeping direct UDP paths alive"
+                    );
+                }
+                send_disco_actions(&shared, &socket, &fallback_tx, actions).await;
+
+                let actions = maintain_peer_relay_paths(&shared, now);
+                if !actions.is_empty() {
+                    tracing::debug!(
+                        action_count = actions.len(),
+                        "rust tailnet keeping UDP peer relay paths alive"
                     );
                 }
                 send_disco_actions(&shared, &socket, &fallback_tx, actions).await;

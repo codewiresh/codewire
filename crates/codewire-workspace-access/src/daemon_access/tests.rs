@@ -1355,14 +1355,14 @@ mod session_attach {
             )
             .await
             .unwrap();
-            let mut attachment = ssh
-                .attach(open("session-00000000-0000-4000-8000-000000000000", 0))
-                .await
-                .unwrap();
-            let error = timeout(Duration::from_secs(20), attachment.next_output())
-                .await
-                .expect("the refusal arrived")
-                .unwrap_err();
+            let error = timeout(
+                Duration::from_secs(20),
+                ssh.attach(open("session-00000000-0000-4000-8000-000000000000", 0)),
+            )
+            .await
+            .expect("the refusal arrived")
+            .err()
+            .expect("missing session must be refused before returning an attachment");
             assert_eq!(error.code(), ErrorCode::FailedPrecondition);
             assert!(!error.message().is_empty());
             assert!(!error.is_retryable_transport_interruption());

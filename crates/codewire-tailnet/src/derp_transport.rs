@@ -21,6 +21,19 @@ use crate::wg::StaticSecret;
 
 const DERP_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const DERP_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+/// Send a DERP `Ping` after this long without receiving any frame from the
+/// relay, so a half-open TCP connection after a relay restart or NAT/LB drop
+/// is detected and reconnected instead of silently blackholing traffic.
+const DERP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// Wait at most this long for any frame (including the server's `Pong`) after
+/// sending a keepalive `Ping` before reconnecting.
+const DERP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound each DERP dial and handshake so a stalled rollout cannot wedge
+/// reconnect indefinitely.
+const DERP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound each DERP frame write so a full send buffer on a half-open socket
+/// fails fast and triggers reconnect.
+const DERP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DERP_PENDING_DATAGRAM_LIMIT: usize = 1024;
 const MAX_RESOLVED_DERP_ADDRESSES: usize = 16;
 
@@ -244,55 +257,18 @@ async fn connect_derp_transport_inner(
             );
             reconnect_delay = DERP_RECONNECT_INITIAL_DELAY;
 
-            loop {
-                while let Some(dg) = pending.pop_front() {
-                    if let Err(err) = client.send(&dg.peer, &dg.data).await {
-                        queue_pending_derp_datagram_front(&mut pending, dg);
-                        tracing::warn!(
-                            error = %err,
-                            "rust tailnet DERP transport send failed; reconnecting"
-                        );
-                        break;
-                    }
-                }
-                if !pending.is_empty() {
-                    break;
-                }
-
-                tokio::select! {
-                    () = wait_held(&mut hold) => {
-                        tracing::info!(derp_host = %target.host, "rust tailnet DERP transport held closed");
-                        break;
-                    }
-                    maybe = to_transport_rx.recv() => {
-                        let Some(dg) = maybe else { return; };
-                        if let Err(err) = client.send(&dg.peer, &dg.data).await {
-                            queue_pending_derp_datagram(&mut pending, dg);
-                            tracing::warn!(
-                                error = %err,
-                                "rust tailnet DERP transport send failed; reconnecting"
-                            );
-                            break;
-                        }
-                    }
-                    msg = client.recv() => {
-                        match msg {
-                            Ok(ReceivedMessage::Packet { source, data }) => {
-                                if from_transport_tx.send(WgDatagram { peer: source, data }).is_err() {
-                                    return;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "rust tailnet DERP transport receive failed; reconnecting"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
+            match drive_derp_client(
+                &mut client,
+                &mut hold,
+                &mut to_transport_rx,
+                &from_transport_tx,
+                &mut pending,
+                &target,
+            )
+            .await
+            {
+                DriveOutcome::Reconnect | DriveOutcome::Held => {}
+                DriveOutcome::Closed => return,
             }
         }
     });
@@ -304,6 +280,135 @@ async fn connect_derp_transport_inner(
         path_probe: None,
         local_endpoint_updates: None,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveOutcome {
+    Reconnect,
+    Held,
+    Closed,
+}
+
+async fn drive_derp_client<S>(
+    client: &mut derp::Client<S>,
+    hold: &mut watch::Receiver<bool>,
+    to_transport_rx: &mut mpsc::UnboundedReceiver<WgDatagram>,
+    from_transport_tx: &mpsc::UnboundedSender<WgDatagram>,
+    pending: &mut VecDeque<WgDatagram>,
+    target: &DerpTarget,
+) -> DriveOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut keepalive_due = tokio::time::Instant::now() + DERP_KEEPALIVE_INTERVAL;
+    let mut ping_pending = false;
+    let mut ping_seq = 0_u64;
+
+    loop {
+        while let Some(dg) = pending.pop_front() {
+            match tokio::time::timeout(DERP_SEND_TIMEOUT, client.send(&dg.peer, &dg.data)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    queue_pending_derp_datagram_front(pending, dg);
+                    tracing::warn!(
+                        error = %err,
+                        "rust tailnet DERP transport send failed; reconnecting"
+                    );
+                    return DriveOutcome::Reconnect;
+                }
+                Err(_) => {
+                    queue_pending_derp_datagram_front(pending, dg);
+                    tracing::warn!(
+                        derp_host = %target.host,
+                        "rust tailnet DERP transport send timed out; reconnecting"
+                    );
+                    return DriveOutcome::Reconnect;
+                }
+            }
+        }
+
+        tokio::select! {
+            () = wait_held(hold) => {
+                tracing::info!(derp_host = %target.host, "rust tailnet DERP transport held closed");
+                return DriveOutcome::Held;
+            }
+            () = tokio::time::sleep_until(keepalive_due) => {
+                if ping_pending {
+                    tracing::warn!(
+                        derp_host = %target.host,
+                        "rust tailnet DERP transport keepalive timed out; reconnecting"
+                    );
+                    return DriveOutcome::Reconnect;
+                }
+                ping_seq = ping_seq.wrapping_add(1);
+                let nonce = ping_seq.to_be_bytes();
+                match tokio::time::timeout(DERP_SEND_TIMEOUT, client.send_ping(nonce)).await {
+                    Ok(Ok(())) => {
+                        ping_pending = true;
+                        keepalive_due = tokio::time::Instant::now() + DERP_KEEPALIVE_TIMEOUT;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            error = %err,
+                            "rust tailnet DERP transport keepalive send failed; reconnecting"
+                        );
+                        return DriveOutcome::Reconnect;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            derp_host = %target.host,
+                            "rust tailnet DERP transport keepalive send timed out; reconnecting"
+                        );
+                        return DriveOutcome::Reconnect;
+                    }
+                }
+            }
+            maybe = to_transport_rx.recv() => {
+                let Some(dg) = maybe else { return DriveOutcome::Closed; };
+                match tokio::time::timeout(DERP_SEND_TIMEOUT, client.send(&dg.peer, &dg.data)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        queue_pending_derp_datagram(pending, dg);
+                        tracing::warn!(
+                            error = %err,
+                            "rust tailnet DERP transport send failed; reconnecting"
+                        );
+                        return DriveOutcome::Reconnect;
+                    }
+                    Err(_) => {
+                        queue_pending_derp_datagram(pending, dg);
+                        tracing::warn!(
+                            derp_host = %target.host,
+                            "rust tailnet DERP transport send timed out; reconnecting"
+                        );
+                        return DriveOutcome::Reconnect;
+                    }
+                }
+            }
+            msg = client.recv() => {
+                match msg {
+                    Ok(ReceivedMessage::Packet { source, data }) => {
+                        ping_pending = false;
+                        keepalive_due = tokio::time::Instant::now() + DERP_KEEPALIVE_INTERVAL;
+                        if from_transport_tx.send(WgDatagram { peer: source, data }).is_err() {
+                            return DriveOutcome::Closed;
+                        }
+                    }
+                    Ok(_) => {
+                        ping_pending = false;
+                        keepalive_due = tokio::time::Instant::now() + DERP_KEEPALIVE_INTERVAL;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "rust tailnet DERP transport receive failed; reconnecting"
+                        );
+                        return DriveOutcome::Reconnect;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// How a reconnect ended.
@@ -421,69 +526,18 @@ async fn connect_derp_client(
     };
     let mut last_error = None;
     for address in candidates {
-        let mut rng = OsRng;
-        let result = match (target.transport.clone(), address) {
-            (DerpTransport::Plain, ConnectAddress::Named(address)) => {
-                derp::connect_plain(&address, &target.host, private.clone(), &mut rng)
-                    .await
-                    .map(|client| client.boxed())
-            }
-            (DerpTransport::Plain, ConnectAddress::Resolved(address)) => {
-                derp::connect_plain_resolved(address, &target.host, private.clone(), &mut rng)
-                    .await
-                    .map(|client| client.boxed())
-            }
-            // `connect_derp_transport_platform` admits only verified TLS.
-            (DerpTransport::Plain, ConnectAddress::Platform(..)) => Err(derp::Error::Protocol(
-                "a platform DERP target must verify its certificate",
-            )),
-            (DerpTransport::Tls { skip_verify }, address) => {
-                let tls_config = if skip_verify {
-                    derp::insecure_tls_config_for_tests()
-                } else {
-                    derp::webpki_tls_config()
-                };
-                match address {
-                    ConnectAddress::Named(address) => derp::connect_tls(
-                        &address,
-                        &target.host,
-                        tls_config,
-                        private.clone(),
-                        &mut rng,
-                    )
-                    .await
-                    .map(|client| client.boxed()),
-                    ConnectAddress::Resolved(address) => derp::connect_tls_resolved(
-                        address,
-                        &target.host,
-                        tls_config,
-                        private.clone(),
-                        &mut rng,
-                    )
-                    .await
-                    .map(|client| client.boxed()),
-                    ConnectAddress::Platform(address, dial, roots) => {
-                        match (derp::webpki_tls_config_with_roots(&roots), skip_verify) {
-                            (Err(error), _) => Err(error),
-                            (Ok(_), true) => Err(derp::Error::Protocol(
-                                "a platform DERP target must verify its certificate",
-                            )),
-                            (Ok(config), false) => match dial(address).await {
-                                Ok(tcp) => derp::connect_tls_stream(
-                                    tcp,
-                                    &target.host,
-                                    config,
-                                    private.clone(),
-                                    &mut rng,
-                                )
-                                .await
-                                .map(|client| client.boxed()),
-                                Err(error) => Err(error.into()),
-                            },
-                        }
-                    }
-                }
-            }
+        let result = match tokio::time::timeout(
+            DERP_CONNECT_TIMEOUT,
+            connect_derp_candidate(target, address, private.clone()),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DERP connect timed out",
+            )
+            .into()),
         };
         match result {
             Ok(client) => return Ok(client),
@@ -491,6 +545,69 @@ async fn connect_derp_client(
         }
     }
     Err(last_error.unwrap_or(derp::Error::Protocol("DERP resolved address set is empty")))
+}
+
+async fn connect_derp_candidate(
+    target: &DerpTarget,
+    address: ConnectAddress,
+    private: NodePrivate,
+) -> Result<derp::Client<BoxedStream>, derp::Error> {
+    let mut rng = OsRng;
+    match (target.transport.clone(), address) {
+        (DerpTransport::Plain, ConnectAddress::Named(address)) => {
+            derp::connect_plain(&address, &target.host, private, &mut rng)
+                .await
+                .map(|client| client.boxed())
+        }
+        (DerpTransport::Plain, ConnectAddress::Resolved(address)) => {
+            derp::connect_plain_resolved(address, &target.host, private, &mut rng)
+                .await
+                .map(|client| client.boxed())
+        }
+        // `connect_derp_transport_platform` admits only verified TLS.
+        (DerpTransport::Plain, ConnectAddress::Platform(..)) => Err(derp::Error::Protocol(
+            "a platform DERP target must verify its certificate",
+        )),
+        (DerpTransport::Tls { skip_verify }, address) => {
+            let tls_config = if skip_verify {
+                derp::insecure_tls_config_for_tests()
+            } else {
+                derp::webpki_tls_config()
+            };
+            match address {
+                ConnectAddress::Named(address) => {
+                    derp::connect_tls(&address, &target.host, tls_config, private, &mut rng)
+                        .await
+                        .map(|client| client.boxed())
+                }
+                ConnectAddress::Resolved(address) => {
+                    derp::connect_tls_resolved(address, &target.host, tls_config, private, &mut rng)
+                        .await
+                        .map(|client| client.boxed())
+                }
+                ConnectAddress::Platform(address, dial, roots) => {
+                    match (derp::webpki_tls_config_with_roots(&roots), skip_verify) {
+                        (Err(error), _) => Err(error),
+                        (Ok(_), true) => Err(derp::Error::Protocol(
+                            "a platform DERP target must verify its certificate",
+                        )),
+                        (Ok(config), false) => match dial(address).await {
+                            Ok(tcp) => derp::connect_tls_stream(
+                                tcp,
+                                &target.host,
+                                config,
+                                private,
+                                &mut rng,
+                            )
+                            .await
+                            .map(|client| client.boxed()),
+                            Err(error) => Err(error.into()),
+                        },
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum ConnectAddress {
@@ -731,5 +848,138 @@ mod tests {
             Dial::named_address(&target, false),
             "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"
         );
+    }
+
+    async fn handshake_in_memory_derp_pair() -> (
+        derp::Client<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let server_key = NodePrivate::generate(&mut OsRng).public();
+        let client_key = NodePrivate::generate(&mut OsRng);
+        let server_task = tokio::spawn(async move {
+            let mut payload = Vec::with_capacity(8 + 32);
+            payload.extend_from_slice(derp::frame::MAGIC);
+            payload.extend_from_slice(server_key.as_bytes());
+            let greeting = derp::frame::encode_frame(derp::frame::FrameType::ServerKey, &payload);
+            server_stream.write_all(&greeting).await.unwrap();
+            server_stream.flush().await.unwrap();
+
+            let mut hdr = [0u8; derp::frame::FRAME_HEADER_LEN];
+            server_stream.read_exact(&mut hdr).await.unwrap();
+            let (typ, len) = derp::frame::decode_header(&hdr).unwrap();
+            assert_eq!(typ, derp::frame::FrameType::ClientInfo);
+            let mut body = vec![0u8; len as usize];
+            server_stream.read_exact(&mut body).await.unwrap();
+            server_stream
+        });
+        let client = derp::Client::handshake(client_stream, client_key, &mut OsRng)
+            .await
+            .unwrap();
+        let server_stream = server_task.await.unwrap();
+        (client, server_stream)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_derp_connection_is_probed_and_reconnected_after_keepalive_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client, mut server_stream) = handshake_in_memory_derp_pair().await;
+        let hold = DerpHold::new();
+        let mut held = hold.subscribe();
+        let (_to_tx, mut to_rx) = mpsc::unbounded_channel();
+        let (from_tx, _from_rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        let target = target();
+
+        let started = tokio::time::Instant::now();
+        let server_reader = tokio::spawn(async move {
+            let mut hdr = [0u8; derp::frame::FRAME_HEADER_LEN];
+            server_stream.read_exact(&mut hdr).await.unwrap();
+            let (typ, len) = derp::frame::decode_header(&hdr).unwrap();
+            assert_eq!(typ, derp::frame::FrameType::Ping);
+            let mut body = vec![0u8; len as usize];
+            server_stream.read_exact(&mut body).await.unwrap();
+            // Stay silent after reading the ping (simulating a dead relay).
+            server_stream
+        });
+
+        let outcome = drive_derp_client(
+            &mut client,
+            &mut held,
+            &mut to_rx,
+            &from_tx,
+            &mut pending,
+            &target,
+        )
+        .await;
+        let _keep_open = server_reader.await.unwrap();
+        assert_eq!(outcome, DriveOutcome::Reconnect);
+        assert_eq!(
+            started.elapsed(),
+            DERP_KEEPALIVE_INTERVAL + DERP_KEEPALIVE_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn responsive_derp_connection_stays_up_across_keepalive_pings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, mut server_stream) = handshake_in_memory_derp_pair().await;
+        let hold = DerpHold::new();
+        let mut held = hold.subscribe();
+        let (to_tx, mut to_rx) = mpsc::unbounded_channel();
+        let (from_tx, _from_rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        let target = target();
+
+        let pong_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pong_count_server = Arc::clone(&pong_count);
+        let server_task = tokio::spawn(async move {
+            let mut hdr = [0u8; derp::frame::FRAME_HEADER_LEN];
+            while server_stream.read_exact(&mut hdr).await.is_ok() {
+                let (typ, len) = derp::frame::decode_header(&hdr).unwrap();
+                let mut body = vec![0u8; len as usize];
+                if server_stream.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if typ == derp::frame::FrameType::Ping {
+                    pong_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let pong = derp::frame::encode_frame(derp::frame::FrameType::Pong, &body);
+                    if server_stream.write_all(&pong).await.is_err() {
+                        break;
+                    }
+                    let _ = server_stream.flush().await;
+                }
+            }
+        });
+
+        let drive = drive_derp_client(
+            &mut client,
+            &mut held,
+            &mut to_rx,
+            &from_tx,
+            &mut pending,
+            &target,
+        );
+        tokio::pin!(drive);
+        assert!(
+            tokio::time::timeout(
+                DERP_KEEPALIVE_INTERVAL * 3 + Duration::from_secs(5),
+                &mut drive
+            )
+            .await
+            .is_err(),
+            "responsive DERP server must keep the transport open across keepalive intervals"
+        );
+        assert!(
+            pong_count.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "client must probe periodically and stay connected when server answers Pong"
+        );
+        drop(to_tx);
+        assert_eq!(drive.await, DriveOutcome::Closed);
+        server_task.abort();
     }
 }

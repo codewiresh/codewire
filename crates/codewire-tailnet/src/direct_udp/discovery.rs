@@ -161,6 +161,14 @@ pub(super) fn apply_peer_update(shared: &Shared, nodes: Vec<Node>) -> Vec<DiscoA
             .filter(|peer| peer.disco_key == node.disco_key)
             .and_then(|peer| peer.relay_endpoint.clone())
             .filter(|relay| relay.remote_disco == node.disco_key && relay.is_fresh(now));
+        if relay_endpoint.is_none() {
+            retired_heartbeats.extend(
+                previous_peer
+                    .and_then(|peer| peer.relay_endpoint.as_ref())
+                    .and_then(|relay| relay.heartbeat)
+                    .map(|hb| hb.tx_id),
+            );
+        }
         let direct_probe = if verified_endpoint.is_some() || endpoints.is_empty() {
             DirectProbeState::Inactive
         } else if candidates_unchanged {

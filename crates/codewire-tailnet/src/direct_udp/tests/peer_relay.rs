@@ -1627,3 +1627,271 @@ fn public_only_ignores_call_me_maybe_via_relays_on_private_addresses() {
         Message::BindUDPRelayEndpoint(_)
     ));
 }
+
+#[test]
+fn unanswered_peer_relay_heartbeats_evict_dead_relay_and_fall_back_to_derp() {
+    let local_secret = StaticSecret::random_from_rng(OsRng);
+    let peer_secret = StaticSecret::random_from_rng(OsRng);
+    let local_node = NodePublic::from_raw(PublicKey::from(&local_secret).to_bytes());
+    let peer_node = NodePublic::from_raw(PublicKey::from(&peer_secret).to_bytes());
+    let local_disco = DiscoPrivate::generate(&mut OsRng);
+    let peer_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let options = Options::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Vec::new(),
+        local_node,
+        local_disco.clone(),
+    );
+    let shared = shared_for_test(&options);
+    let peer_key = *peer_node.as_bytes();
+    let relay_addr: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+    let server_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let endpoint = UDPRelayEndpoint {
+        server_disco,
+        client_disco: [local_disco.public(), peer_disco],
+        lamport_id: 1,
+        vni: 1,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec![relay_addr],
+    };
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.peers_by_node.insert(
+            peer_key,
+            peer_state(peer_node, peer_disco, reserve_local_endpoint()),
+        );
+    }
+    let _ = apply_peer_relay_request(
+        &shared,
+        PeerRelayRequest {
+            peer: peer_node,
+            bind_endpoint: endpoint.clone(),
+            advertise_endpoint: endpoint,
+            response_generation: None,
+        },
+    );
+    let t0 = Instant::now();
+    {
+        let mut state = shared.state.lock().unwrap();
+        let relay = state
+            .peers_by_node
+            .get_mut(&peer_key)
+            .unwrap()
+            .relay_endpoint
+            .as_mut()
+            .unwrap();
+        relay.mark_bound(t0);
+        relay.mark_verified(t0);
+    }
+
+    // WireGuard flows continuously while the relay silently blackholes packets
+    // (simulating codewire-udp-relay restarting with an empty VNI table).
+    let mut at = t0;
+    let mut pings = Vec::new();
+    let limit =
+        PEER_RELAY_HEARTBEAT_INTERVAL + PEER_RELAY_LIVENESS_TIMEOUT + Duration::from_secs(1);
+    while at <= t0 + limit {
+        let path = active_path_for_peer(&shared, &peer_key, at);
+        let actions = maintain_peer_relay_paths(&shared, at);
+        for action in &actions {
+            assert!(matches!(action.message, Message::Ping(_)));
+            assert!(matches!(
+                action.target,
+                DiscoTarget::Relay { addr, vni } if addr == relay_addr && vni == 1
+            ));
+            pings.push(at - t0);
+        }
+        if path.is_none() {
+            break;
+        }
+        at += PEER_RELAY_BIND_RETRY_INTERVAL;
+    }
+
+    assert!(
+        pings.len() >= 3,
+        "expected multiple relay heartbeat pings before eviction, got {pings:?}"
+    );
+    assert_eq!(pings[0], PEER_RELAY_HEARTBEAT_INTERVAL);
+    assert!(
+        active_path_for_peer(&shared, &peer_key, at).is_none(),
+        "dead peer relay must be evicted well before 300s steady-state lifetime"
+    );
+    assert_eq!(
+        path_for_peer(&shared, peer_node).transport,
+        PeerTransport::DerpRelay
+    );
+    assert_eq!(
+        peer_relay_endpoint_state(&shared, peer_node, peer_disco, at),
+        PeerRelayEndpointState::Missing
+    );
+    assert!(
+        shared.state.lock().unwrap().pending_tx.is_empty(),
+        "evicting a dead relay must retire its pending heartbeat transaction"
+    );
+}
+
+#[test]
+fn answered_peer_relay_heartbeat_keeps_relay_alive_and_idle_peer_is_not_probed() {
+    let local_secret = StaticSecret::random_from_rng(OsRng);
+    let peer_secret = StaticSecret::random_from_rng(OsRng);
+    let local_node = NodePublic::from_raw(PublicKey::from(&local_secret).to_bytes());
+    let peer_node = NodePublic::from_raw(PublicKey::from(&peer_secret).to_bytes());
+    let local_disco = DiscoPrivate::generate(&mut OsRng);
+    let peer_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let options = Options::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Vec::new(),
+        local_node,
+        local_disco.clone(),
+    );
+    let shared = shared_for_test(&options);
+    let peer_key = *peer_node.as_bytes();
+    let relay_addr: SocketAddr = "203.0.113.11:41641".parse().unwrap();
+    let endpoint = udp_relay_endpoint(
+        DiscoPrivate::generate(&mut OsRng).public(),
+        local_disco.public(),
+        peer_disco,
+        42,
+        relay_addr,
+    );
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.peers_by_node.insert(
+            peer_key,
+            peer_state(peer_node, peer_disco, reserve_local_endpoint()),
+        );
+    }
+    let _ = apply_peer_relay_request(
+        &shared,
+        PeerRelayRequest {
+            peer: peer_node,
+            bind_endpoint: endpoint.clone(),
+            advertise_endpoint: endpoint,
+            response_generation: None,
+        },
+    );
+    let t0 = Instant::now();
+    {
+        let mut state = shared.state.lock().unwrap();
+        let relay = state
+            .peers_by_node
+            .get_mut(&peer_key)
+            .unwrap()
+            .relay_endpoint
+            .as_mut()
+            .unwrap();
+        relay.mark_bound(t0);
+        relay.mark_verified(t0);
+    }
+
+    // Idle peer (no WireGuard sent) is not probed.
+    let idle_at = t0 + PEER_RELAY_HEARTBEAT_INTERVAL + PEER_RELAY_LIVENESS_TIMEOUT;
+    assert!(maintain_peer_relay_paths(&shared, idle_at).is_empty());
+    assert_eq!(
+        peer_relay_endpoint_state(&shared, peer_node, peer_disco, idle_at),
+        PeerRelayEndpointState::Active
+    );
+
+    // Busy peer whose heartbeat receives an answer stays on PeerRelay.
+    assert!(matches!(
+        active_path_for_peer(&shared, &peer_key, idle_at),
+        Some(ActivePeerPath::Relay { addr, vni: 42 }) if addr == relay_addr
+    ));
+    let ping = maintain_peer_relay_paths(&shared, idle_at);
+    assert_eq!(ping.len(), 1);
+    {
+        let mut state = shared.state.lock().unwrap();
+        let retired = state
+            .peers_by_node
+            .get_mut(&peer_key)
+            .unwrap()
+            .relay_endpoint
+            .as_mut()
+            .unwrap()
+            .mark_verified(idle_at);
+        if let Some(tx_id) = retired {
+            state.pending_tx.remove(&tx_id);
+        }
+    }
+    assert!(shared.state.lock().unwrap().pending_tx.is_empty());
+    assert!(matches!(
+        active_path_for_peer(&shared, &peer_key, idle_at + PEER_RELAY_LIVENESS_TIMEOUT),
+        Some(ActivePeerPath::Relay { addr, vni: 42 }) if addr == relay_addr
+    ));
+}
+
+#[test]
+fn peer_relay_request_replaces_existing_relay_when_server_disco_key_rotates() {
+    let local_secret = StaticSecret::random_from_rng(OsRng);
+    let peer_secret = StaticSecret::random_from_rng(OsRng);
+    let local_node = NodePublic::from_raw(PublicKey::from(&local_secret).to_bytes());
+    let peer_node = NodePublic::from_raw(PublicKey::from(&peer_secret).to_bytes());
+    let local_disco = DiscoPrivate::generate(&mut OsRng);
+    let peer_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let options = Options::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Vec::new(),
+        local_node,
+        local_disco.clone(),
+    );
+    let shared = shared_for_test(&options);
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.peers_by_node.insert(
+            *peer_node.as_bytes(),
+            peer_state(peer_node, peer_disco, reserve_local_endpoint()),
+        );
+    }
+
+    let relay_addr: SocketAddr = "198.51.100.10:41641".parse().unwrap();
+    let old_server_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let new_server_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let old_endpoint = udp_relay_endpoint(
+        old_server_disco,
+        local_disco.public(),
+        peer_disco,
+        1,
+        relay_addr,
+    );
+    let new_endpoint = udp_relay_endpoint(
+        new_server_disco,
+        local_disco.public(),
+        peer_disco,
+        1,
+        relay_addr,
+    );
+
+    let first = apply_peer_relay_request(
+        &shared,
+        PeerRelayRequest {
+            peer: peer_node,
+            bind_endpoint: old_endpoint.clone(),
+            advertise_endpoint: old_endpoint,
+            response_generation: None,
+        },
+    );
+    assert_eq!(first.len(), 2);
+
+    // After udp-relay restarts with a fresh ephemeral disco key, the same VNI
+    // on the new server_disco must replace the old relay rather than keeping it.
+    let rotated = apply_peer_relay_request(
+        &shared,
+        PeerRelayRequest {
+            peer: peer_node,
+            bind_endpoint: new_endpoint.clone(),
+            advertise_endpoint: new_endpoint,
+            response_generation: None,
+        },
+    );
+    assert_eq!(rotated.len(), 2);
+    let state = shared.state.lock().unwrap();
+    let relay = state
+        .peers_by_node
+        .get(peer_node.as_bytes())
+        .unwrap()
+        .relay_endpoint
+        .as_ref()
+        .unwrap();
+    assert_eq!(relay.server_disco, new_server_disco);
+}

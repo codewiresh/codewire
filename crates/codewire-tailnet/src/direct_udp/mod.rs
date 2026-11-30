@@ -31,6 +31,15 @@ const VERIFIED_ENDPOINT_TTL: Duration = Duration::from_secs(30);
 /// this old, so the pong renews it well inside [`VERIFIED_ENDPOINT_TTL`].
 /// magicsock heartbeats its best address for the same reason.
 const DIRECT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// While WireGuard rides a verified UDP peer relay, send a disco ping over
+/// the relay once this long has passed with no packet received from it.
+const PEER_RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Retry an unanswered peer-relay heartbeat ping at this cadence.
+const PEER_RELAY_HEARTBEAT_RETRY: Duration = Duration::from_secs(2);
+/// Drop a verified UDP peer relay and fall back to DERP once a peer in use
+/// has gone this long without answering relay heartbeats (for example after
+/// `codewire-udp-relay` restarts with a fresh VNI table and disco key).
+const PEER_RELAY_LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
 /// A peer is in use while this side sent it WireGuard this recently. Only
 /// peers in use get heartbeats or a new probe when their direct endpoint
 /// lapses, as with magicsock's `sessionActiveTimeout`.

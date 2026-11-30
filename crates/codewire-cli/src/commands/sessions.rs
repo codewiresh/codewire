@@ -2365,6 +2365,17 @@ async fn attach_session_until_detached(
                 output_offset: next_offset,
             } => {
                 let interrupted = matches!(exit, AttachExit::StreamInterrupted { .. });
+                if interrupted {
+                    if let Some(refused) = tailnet
+                        .as_ref()
+                        .and_then(codewire_client::tailnet_session::EnvironmentTailnet::refusal)
+                    {
+                        return Err(super::tailnet_shell::display_hosted_shell_error(
+                            codewire_client::hosted_shell::HostedShellError::Client(refused),
+                        ));
+                    }
+                    tailnet = None;
+                }
                 stalled = drain_stall(stalled, next_offset > output_offset, interrupted);
                 output_offset = next_offset;
                 let refreshed = target.get_unless_unreachable(&session.session_id).await?;

@@ -231,6 +231,14 @@ pub(super) struct DirectHeartbeat {
     pub(super) tx_id: [u8; 12],
 }
 
+/// Unanswered heartbeat pings sent over a verified UDP peer relay.
+#[derive(Clone, Copy)]
+pub(super) struct RelayHeartbeat {
+    pub(super) first_sent_at: Instant,
+    pub(super) last_sent_at: Instant,
+    pub(super) tx_id: [u8; 12],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RelayKey {
     pub(super) addr: SocketAddr,
@@ -249,6 +257,7 @@ pub(super) struct RelayPeerEndpoint {
     pub(super) steady_state_lifetime: Duration,
     pub(super) steady_expires_at: Option<Instant>,
     pub(super) verified_at: Option<Instant>,
+    pub(super) heartbeat: Option<RelayHeartbeat>,
     pub(super) retry_call_me_maybe_via: Option<UDPRelayEndpoint>,
 }
 
@@ -287,9 +296,10 @@ impl RelayPeerEndpoint {
         self.steady_expires_at = Some(now + self.steady_state_lifetime);
     }
 
-    pub(super) fn mark_verified(&mut self, now: Instant) {
+    pub(super) fn mark_verified(&mut self, now: Instant) -> Option<[u8; 12]> {
         self.verified_at = Some(now);
         self.refresh(now);
+        self.heartbeat.take().map(|hb| hb.tx_id)
     }
 
     pub(super) fn refresh(&mut self, now: Instant) {
