@@ -195,6 +195,7 @@ pub struct Handle {
     shared: Arc<Shared>,
     local_addr: SocketAddr,
     peer_relay_requests: mpsc::UnboundedSender<PeerRelayRequest>,
+    stun_server_updates: mpsc::UnboundedSender<Vec<SocketAddr>>,
     peer_relay_allocation_events:
         Arc<Mutex<Option<mpsc::UnboundedReceiver<PeerRelayAllocationEvent>>>>,
 }
@@ -243,6 +244,13 @@ impl Handle {
         peer_disco: &DiscoPublic,
     ) -> PeerRelayEndpointState {
         peer_relay_endpoint_state(&self.shared, *peer, *peer_disco, Instant::now())
+    }
+
+    /// Deliver STUN server addresses discovered after startup and trigger an
+    /// immediate STUN probe so DERP-first connections do not block on STUN DNS.
+    pub fn set_stun_servers(&self, servers: Vec<SocketAddr>) {
+        // Transport task may already have exited when the connection closed.
+        let _ = self.stun_server_updates.send(servers);
     }
 
     /// Ask the direct-UDP adapter to start a shared UDP peer-relay path for a

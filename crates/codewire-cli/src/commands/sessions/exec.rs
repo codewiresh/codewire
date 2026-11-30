@@ -60,13 +60,22 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             client,
             ..
         } => {
-            let connected = codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                &client,
-                &org_id,
-                &environment_id,
-            )
-            .await
-            .context("reach the environment over its tailnet");
+            let connect_fut = async {
+                codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
+                    &client,
+                    &org_id,
+                    &environment_id,
+                )
+                .await
+                .context("reach the environment over its tailnet")
+            };
+            let dir_fut = async {
+                match args.workdir {
+                    Some(_) => String::new(),
+                    None => declared_working_dir(&client, &org_id, &environment_id).await,
+                }
+            };
+            let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
             // A stopped environment fails here, on its missing host key; the
             // state is asked only then (#4689).
             let tailnet = match connected {
@@ -89,18 +98,10 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                     .await);
                 }
             };
-            tailnet
-                .wait_for_direct(codewire_client::hosted_shell::TAILNET_DIRECT_WAIT)
-                .await
-                .ok();
             let start = run_start(&args, Default::default(), "")?;
             let tty = args
                 .tty
                 .then_some((start.term.as_str(), start.columns, start.rows));
-            let default_dir = match args.workdir {
-                Some(_) => String::new(),
-                None => declared_working_dir(&client, &org_id, &environment_id).await,
-            };
             let channel = tailnet
                 .exec(&ssh_line(&args, &env, &default_dir), tty)
                 .await?;

@@ -1305,3 +1305,13 @@ fn a_setup_command_carries_only_the_projects_ordinary_environment() {
     };
     assert_eq!(setup_exec_env(&spec), spec.environment);
 }
+
+#[test]
+fn transient_daemon_connect_error_only_matches_upstream_unavailable() {
+    assert!(is_transient_daemon_connect_error(
+        &codewire_server_core::AppError::Upstream("environment daemon is unavailable".into())
+    ));
+    assert!(!is_transient_daemon_connect_error(
+        &codewire_server_core::AppError::Forbidden
+    ));
+}

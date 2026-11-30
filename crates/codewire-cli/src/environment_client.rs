@@ -43,6 +43,11 @@ impl EnvironmentClient {
         })
     }
 
+    /// Wrap an existing `CodewireClient` so callers reuse its connection pool.
+    pub(crate) fn from_client(inner: CodewireClient) -> Self {
+        Self { inner }
+    }
+
     /// The shared client, for the setup log feed the client core runs.
     pub(crate) fn codewire(&self) -> &CodewireClient {
         &self.inner

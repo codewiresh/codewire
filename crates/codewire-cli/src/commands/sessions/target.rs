@@ -28,10 +28,10 @@ pub(super) async fn resolve_environment_session_target_with(
     };
     let target = match environment.and_then(trimmed_str) {
         Some(requested) => {
-            let target =
+            let resolved =
                 resolve_named_execution_target(globals, paths, env, requested, Some(placement))
                     .await?;
-            environment_session_target_from_current(globals, paths, env, target).await?
+            environment_session_target_from_resolved(globals, paths, env, resolved).await?
         }
         None => {
             let selected = select_current_for_placement(paths, placement)?;
@@ -127,13 +127,17 @@ async fn resolve_unplaced_session_target(
             return Ok(native_session_target(environment));
         }
     }
-    let target = match environment.and_then(trimmed_str) {
+    match environment.and_then(trimmed_str) {
         Some(environment) => {
-            resolve_named_execution_target(globals, paths, env, environment, None).await?
+            let resolved =
+                resolve_named_execution_target(globals, paths, env, environment, None).await?;
+            environment_session_target_from_resolved(globals, paths, env, resolved).await
         }
-        None => config::current_target(&paths.mesh_data_dir)?,
-    };
-    environment_session_target_from_current(globals, paths, env, target).await
+        None => {
+            let target = config::current_target(&paths.mesh_data_dir)?;
+            environment_session_target_from_current(globals, paths, env, target).await
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -175,6 +179,32 @@ pub(crate) fn native_environment_session_working_dir(
         .to_owned()
 }
 
+async fn environment_session_target_from_resolved(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    resolved: ResolvedExecutionTarget,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    match resolved {
+        ResolvedExecutionTarget::Current(target) => {
+            environment_session_target_from_current(globals, paths, env, target).await
+        }
+        ResolvedExecutionTarget::Cloud {
+            target,
+            org_id,
+            environment,
+            client,
+        } => Ok(EnvironmentSessionTarget::Platform {
+            target,
+            org_id,
+            environment_id: environment.id.clone(),
+            host: environment.host.as_ref().map(|host| host.name.clone()),
+            hibernated: environment.hibernated(),
+            client,
+        }),
+    }
+}
+
 pub(super) async fn environment_session_target_from_current(
     globals: &Globals,
     paths: &ResolvePaths,
@@ -211,16 +241,20 @@ pub(super) async fn environment_session_target_from_current(
         }
         "env" => {
             let platform = resolve_platform(globals, paths, env)?;
-            let orgs = organization_client(&platform)?.list_orgs().await?;
+            let client = codewire_client(&platform)?;
+            let orgs = OrganizationClient::from_client(&platform, client.clone())
+                .list_orgs()
+                .await?;
             let environment_id = target.target_ref.clone();
             let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
-            let client = codewire_client(&platform)?;
-            let host = place::environment_host(&client, &org_id, &environment_id).await;
+            let (host, hibernated) =
+                place::environment_host_and_hibernated(&client, &org_id, &environment_id).await;
             Ok(EnvironmentSessionTarget::Platform {
                 target,
                 org_id,
                 environment_id,
                 host,
+                hibernated,
                 client: Box::new(client),
             })
         }

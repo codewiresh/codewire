@@ -190,23 +190,22 @@ pub(super) fn cleanup_unknown_refusal(place: &SessionPlace, name: &str) -> Strin
     }
 }
 
-/// The name of the host `environment_id` runs on, when it runs on one. A
-/// lookup that fails names none; the command's own call reports the failure.
-pub(super) async fn environment_host(
+/// The host name (when enrolled) and hibernate state of `environment_id` from
+/// a single lookup. A lookup that fails returns `(None, false)`; the command's
+/// own call reports the failure.
+pub(super) async fn environment_host_and_hibernated(
     client: &codewire_client::CodewireClient,
     org_id: &str,
     environment_id: &str,
-) -> Option<String> {
-    let response = client
-        .get_environment(codewire_client::GetEnvironmentRequest {
-            org_id: org_id.to_owned(),
-            environment_id: environment_id.to_owned(),
-            ..Default::default()
-        })
+) -> (Option<String>, bool) {
+    let Ok(environment) = crate::environment_client::EnvironmentClient::from_client(client.clone())
+        .get_environment(org_id, environment_id)
         .await
-        .ok()?;
-    let host = response.environment.into_option()?.host.into_option()?;
-    Some(host.name)
+    else {
+        return (None, false);
+    };
+    let host = environment.host.as_ref().map(|host| host.name.clone());
+    (host, environment.hibernated())
 }
 
 #[cfg(test)]

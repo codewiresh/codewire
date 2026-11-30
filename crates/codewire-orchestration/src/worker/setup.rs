@@ -2253,33 +2253,59 @@ pub(super) async fn read_daemon_readiness(
     } else {
         DAEMON_STATUS_TIMEOUT
     };
-    let status = tokio::time::timeout(
-        timeout,
-        crate::api::environment_daemon::environment_daemon_status_for_worker_at_pod_ip(
-            &pool,
-            runtime.as_deref(),
-            &session_secret,
-            &namespace,
-            env_id,
-            pod_ip.as_deref(),
-        ),
-    )
-    .await;
-    match status {
-        Ok(Ok(status)) => Some(DaemonReadiness {
-            state: crate::api::environment_daemon::daemon_state_token(status.state),
-            defaults_generation: reported_defaults_generation(&status.diagnostics),
-            message: status.message,
-        }),
-        Ok(Err(error)) => {
-            tracing::debug!(environment_id = env_id, error = %error, "setup: daemon status unavailable");
-            None
-        }
-        Err(_) => {
+    let deadline = tokio::time::Instant::now() + timeout;
+    // The guest daemon binds SSH (:2222) slightly before its gRPC server
+    // (:7777), so the first probe right after access_ready can hit
+    // ECONNREFUSED; retry briefly so create still observes defaults_generation
+    // and skips the redundant git-identity exec.
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(250).min(timeout);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             tracing::debug!(environment_id = env_id, "setup: daemon status timed out");
-            None
+            return None;
+        }
+        let status = tokio::time::timeout(
+            remaining,
+            crate::api::environment_daemon::environment_daemon_status_for_worker_at_pod_ip(
+                &pool,
+                runtime.as_deref(),
+                &session_secret,
+                &namespace,
+                env_id,
+                pod_ip.as_deref(),
+            ),
+        )
+        .await;
+        match status {
+            Ok(Ok(status)) => {
+                return Some(DaemonReadiness {
+                    state: crate::api::environment_daemon::daemon_state_token(status.state),
+                    defaults_generation: reported_defaults_generation(&status.diagnostics),
+                    message: status.message,
+                });
+            }
+            Ok(Err(error)) => {
+                let now = tokio::time::Instant::now();
+                let transient_connect = is_transient_daemon_connect_error(&error);
+                if transient_connect && now < retry_deadline {
+                    let pause = Duration::from_millis(10).min(retry_deadline - now);
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+                tracing::debug!(environment_id = env_id, error = %error, "setup: daemon status unavailable");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!(environment_id = env_id, "setup: daemon status timed out");
+                return None;
+            }
         }
     }
+}
+
+fn is_transient_daemon_connect_error(error: &codewire_server_core::AppError) -> bool {
+    matches!(error, codewire_server_core::AppError::Upstream(_))
 }
 
 fn sidecar_ready_timeout() -> Duration {
@@ -2397,7 +2423,7 @@ pub(crate) async fn handle_environment_setup_after_create_inline(
     )
     .await;
     if matches!(outcome, Ok(SetupAfterCreate::Ran)) {
-        handover.record_pod_start_marks(ctx, authority).await;
+        handover.spawn_pod_start_marks(ctx, authority);
     }
     outcome
 }
@@ -2416,7 +2442,21 @@ async fn run_setup(
     let after_create = handover.map(CreateHandover::runtime);
     tracing::info!(environment_id = env_id, "environment.setup received");
 
-    let env = load_environment(&ctx.pool, env_id).await?;
+    let binding_fut = async {
+        match handover {
+            Some(_) => super::workspace_binding::live_environment_binding(&ctx.pool, env_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    };
+    let (env_res, backend_res, binding) = tokio::join!(
+        load_environment(&ctx.pool, env_id),
+        load_backend_row(&ctx.pool, env_id),
+        binding_fut,
+    );
+    let env = env_res?;
     if setup_command_cancelled(&env.state, &env.desired_state) {
         tracing::info!(
             env = env_id,
@@ -2427,7 +2467,7 @@ async fn run_setup(
         return Ok(SetupAfterCreate::Ran);
     }
 
-    let backend = match load_backend_row(&ctx.pool, env_id).await {
+    let backend = match backend_res {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(env = env_id, error = %e, "setup: no backend row");
@@ -2448,20 +2488,13 @@ async fn run_setup(
         return Ok(SetupAfterCreate::Deferred);
     }
     // A database error here only costs the shortcut: setup's exec writes them.
-    let defaults_written = match handover {
-        Some(handover) => {
-            let binding = super::workspace_binding::live_environment_binding(&ctx.pool, env_id)
-                .await
-                .ok()
-                .flatten();
-            handover.daemon_wrote_defaults(
-                binding
-                    .as_ref()
-                    .map(|binding| (binding.pod_uid.as_str(), binding.operation_generation)),
-            )
-        }
-        None => false,
-    };
+    let defaults_written = handover.is_some_and(|handover| {
+        handover.daemon_wrote_defaults(
+            binding
+                .as_ref()
+                .map(|binding| (binding.pod_uid.as_str(), binding.operation_generation)),
+        )
+    });
     let phase_authority = SetupPhaseAuthority::new(authority.clone(), setup_identity)?;
     let mut runner = Runner {
         store: PgSetupStore {
@@ -2500,19 +2533,25 @@ async fn run_setup(
     }
     let since = runner.store.completed_since_accepted.get().copied();
     // One read of the runtime after setup serves both the milestone and the
-    // final reconcile's check; a setup that completed earlier and is not
-    // checking create's runtime reads nothing, as before.
-    let probe = if since.is_some() || after_create.is_some() {
-        probe_after_setup(ctx, &input.namespace, env_id).await
-    } else {
-        None
+    // final reconcile's check; overlap it with the two post-setup row reads.
+    let probe_fut = async {
+        if since.is_some() || after_create.is_some() {
+            probe_after_setup(ctx, &input.namespace, env_id).await
+        } else {
+            None
+        }
     };
+    let (probe, environment_res, backend_res) = tokio::join!(
+        probe_fut,
+        load_environment(&ctx.pool, env_id),
+        load_backend_row(&ctx.pool, env_id),
+    );
     if let Some(since) = since {
         record_setup_complete(ctx, &runner.ops.env, probe.as_ref(), since);
     }
 
-    let environment = load_environment(&ctx.pool, env_id).await?;
-    let backend = load_backend_row(&ctx.pool, env_id).await?;
+    let environment = environment_res?;
+    let backend = backend_res?;
     if final_reconcile_needed(after_create, &environment, &backend, probe.as_ref()) {
         super::create::reconcile_runtime_identity(
             ctx,

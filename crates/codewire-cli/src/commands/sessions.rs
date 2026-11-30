@@ -87,6 +87,8 @@ enum EnvironmentSessionTarget {
         environment_id: String,
         /// The host it runs on, when it runs on one.
         host: Option<String>,
+        /// Whether the lookup observed it stopped with a hibernate image (#6647).
+        hibernated: bool,
         client: Box<codewire_client::CodewireClient>,
     },
 }
@@ -525,19 +527,21 @@ impl EnvironmentSessionTarget {
 /// Wakes a hibernated Sandbox or local VM before interactive access (`cw shell`,
 /// `cw exec`, `cw attach`, `cw run`) connects to it (#6647, #5529).
 async fn wake_hibernated_session_target(
-    globals: &Globals,
+    _globals: &Globals,
     target: &EnvironmentSessionTarget,
 ) -> anyhow::Result<()> {
     match target {
         EnvironmentSessionTarget::Platform {
             org_id,
             environment_id,
+            hibernated,
+            client,
             ..
         } => {
-            let env = OsEnv;
-            let paths = ResolvePaths::from_env(&env)?;
-            let platform = resolve_platform(globals, &paths, &env)?;
-            let client = EnvironmentClient::new(&platform)?;
+            if !hibernated {
+                return Ok(());
+            }
+            let client = EnvironmentClient::from_client((**client).clone());
             super::environment::wake_hibernated_if_needed(&client, org_id, environment_id).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3156,6 +3160,7 @@ mod attach_offset_tests {
             org_id: "org".into(),
             environment_id: "env".into(),
             host: None,
+            hibernated: false,
             client: Box::new(client),
         }
     }

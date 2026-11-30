@@ -99,6 +99,8 @@ pub async fn wrap_transport(
         mpsc::unbounded_channel::<Vec<AddrPort>>();
     let (peer_relay_requests, peer_relay_requests_rx) =
         mpsc::unbounded_channel::<PeerRelayRequest>();
+    let (stun_server_updates, stun_server_updates_rx) =
+        mpsc::unbounded_channel::<Vec<std::net::SocketAddr>>();
     let (peer_relay_allocation_events, peer_relay_allocation_events_rx) =
         mpsc::unbounded_channel::<PeerRelayAllocationEvent>();
     let shared = Arc::new(Shared::new(&options, peer_relay_allocation_events));
@@ -112,6 +114,7 @@ pub async fn wrap_transport(
             to_conn,
             peer_updates_rx,
             peer_relay_requests_rx,
+            stun_server_updates_rx,
         },
         EndpointRefresh {
             static_endpoints,
@@ -138,6 +141,7 @@ pub async fn wrap_transport(
             shared,
             local_addr,
             peer_relay_requests,
+            stun_server_updates,
             peer_relay_allocation_events: Arc::new(Mutex::new(Some(
                 peer_relay_allocation_events_rx,
             ))),
@@ -157,6 +161,7 @@ async fn run_direct_transport(
         to_conn,
         mut peer_updates_rx,
         mut peer_relay_requests_rx,
+        mut stun_server_updates_rx,
     } = channels;
     let fallback_tx = fallback.to_transport;
     let mut fallback_rx = fallback.from_transport;
@@ -167,6 +172,7 @@ async fn run_direct_transport(
     peer_relay_bind_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_stun = Vec::<PendingStun>::new();
     let mut peer_relay_requests_closed = false;
+    let mut stun_server_updates_closed = false;
     tracing::debug!(
         advertised_endpoint_count = shared.advertised_socket_addrs().len(),
         stun_server_count = endpoint_refresh.stun_servers.len(),
@@ -234,6 +240,21 @@ async fn run_direct_transport(
                         send_disco_actions(&shared, &socket, &fallback_tx, actions).await;
                     }
                     None => peer_relay_requests_closed = true,
+                }
+            }
+            maybe = stun_server_updates_rx.recv(), if !stun_server_updates_closed => {
+                match maybe {
+                    Some(servers) if !servers.is_empty() && shared.peer_direct_udp_enabled => {
+                        endpoint_refresh.stun_servers = servers;
+                        refresh_advertised_endpoints(&shared, &mut endpoint_refresh, Vec::new());
+                        pending_stun = send_stun_refresh(&socket, &endpoint_refresh).await;
+                        tracing::debug!(
+                            request_count = pending_stun.len(),
+                            "rust tailnet async STUN refresh sent"
+                        );
+                    }
+                    Some(_) => {}
+                    None => stun_server_updates_closed = true,
                 }
             }
             maybe = from_conn.recv() => {

@@ -714,6 +714,45 @@ impl CoordinatorPeerSession {
         }
     }
 
+    /// Return the coordinator's DERP map without closing the stream.
+    ///
+    /// Responses read while waiting stay queued in `pending_responses`, so a
+    /// subsequent `run*` call still delivers every peer snapshot and DERP map
+    /// update in order.
+    pub async fn wait_for_derp_map(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, Error> {
+        for response in &self.pending_responses {
+            if let Some(coordinate_response::Msg::DerpMap(derp)) = &response.msg {
+                return decode_derp_map(&derp.derp_map_json);
+            }
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let Some(response) = self.stream.message::<CoordinateResponse>().await? else {
+                    return Err(connectrpc::ConnectError::unavailable(
+                        "typed coordinator stream closed before DERP map",
+                    )
+                    .into());
+                };
+                let response = response.to_owned_message();
+                let maybe_map = match &response.msg {
+                    Some(coordinate_response::Msg::DerpMap(derp)) => {
+                        Some(decode_derp_map(&derp.derp_map_json))
+                    }
+                    _ => None,
+                };
+                self.pending_responses.push_back(response);
+                if let Some(map) = maybe_map {
+                    return map;
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::SetupTimeout(timeout))?
+    }
+
     /// Drive the stream for a bounded KIND probe and count typed heartbeats.
     ///
     /// The normal client surface stays unbounded; this hook exists only for

@@ -551,45 +551,67 @@ impl WorkspaceBindingState {
         // no admission has yet.
         let proposed = intercepted(self.interception, &member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
-        let trusted = self
-            .store
-            .record_trust(pod_uid, proposed)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
         // #4003: the first bind records each bound secret the selection
-        // holds, with the decision and never apart from it.
+        // holds, with the decision and never apart from it. Overlap the
+        // independent trust, first-bind secrets, and front-door reads.
         let first_bind = binding.interception.is_none();
-        let bound_secrets = if first_bind {
-            self.store
-                .first_bind_secrets(&binding)
-                .await
-                .map_err(|_| BindError::Unavailable)?
-        } else {
-            Vec::new()
+        let trust_fut = self.store.record_trust(pod_uid, proposed);
+        let secrets_fut = async {
+            if first_bind {
+                self.store.first_bind_secrets(&binding).await
+            } else {
+                Ok(Vec::new())
+            }
         };
+        let front_door_fut = async {
+            if proposed && first_bind {
+                Some(self.store.front_door_hosts(pod_uid).await)
+            } else {
+                None
+            }
+        };
+        let (trusted, bound_secrets, prefetched_front_door) =
+            tokio::join!(trust_fut, secrets_fut, front_door_fut);
+        let trusted = trusted.map_err(|_| BindError::Unavailable)?;
+        let bound_secrets = bound_secrets.map_err(|_| BindError::Unavailable)?;
         // #6290: a first bind that would intercept is refused unless the Pod's
         // own front door reported every name its selection binds. A name
         // handed to a door with no route for it fails silently, and
         // interception is never quietly off. Until an admission reports, the
         // bind waits.
         if trusted && proposed && first_bind {
-            self.front_door_serves(pod_uid, &binding, &bound_secrets)
+            let reported = match prefetched_front_door {
+                Some(result) => result
+                    .map_err(|_| BindError::Unavailable)?
+                    .ok_or(BindError::Unavailable)?,
+                None => self
+                    .store
+                    .front_door_hosts(pod_uid)
+                    .await
+                    .map_err(|_| BindError::Unavailable)?
+                    .ok_or(BindError::Unavailable)?,
+            };
+            self.front_door_serves_reported(pod_uid, &binding, &bound_secrets, &reported)
                 .await?;
         }
-        let interception = self
-            .store
-            .record_interception(
-                caller.identity.pod_uid(),
-                trusted && proposed,
-                &bound_secrets,
-            )
-            .await
-            .map_err(|_| BindError::Unavailable)?;
-        self.interception_recorded(caller.identity.pod_uid());
-        let host_key_recorded = match host_key {
-            Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
-            None => false,
+        let interception_fut = async {
+            self.store
+                .record_interception(
+                    caller.identity.pod_uid(),
+                    trusted && proposed,
+                    &bound_secrets,
+                )
+                .await
+                .map_err(|_| BindError::Unavailable)
         };
+        let host_key_fut = async {
+            match host_key {
+                Some(key) => self.record_bind_host_key(&member, &binding, &key).await,
+                None => Ok(false),
+            }
+        };
+        let (interception, host_key_recorded) = tokio::try_join!(interception_fut, host_key_fut)?;
+        self.interception_recorded(caller.identity.pod_uid());
         let mut response = respond(
             &self.session_secret,
             &caller.identity,
@@ -645,11 +667,12 @@ impl WorkspaceBindingState {
     /// and recorded for the Pod, when one is missing, or when the bound
     /// secrets' hosts don't hold together. The create or start waiting for
     /// the Pod reads that record and ends with it.
-    async fn front_door_serves(
+    async fn front_door_serves_reported(
         &self,
         pod_uid: &str,
         binding: &LiveBinding,
         bound_secrets: &[codewire_access::FirstBindSecret],
+        reported: &super::store::FrontDoorReport,
     ) -> Result<(), BindError> {
         let clients =
             codewire_access::WorkspaceBindingClients::decode(&binding.managed_credential_clients)
@@ -658,12 +681,6 @@ impl WorkspaceBindingState {
         let intercepts = crate::egress::assignment::interception_bindings(true, clients)
             .map_err(|_| BindError::Unavailable)?;
         let needed = crate::egress::front_door_hosts::needed(&intercepts);
-        let reported = self
-            .store
-            .front_door_hosts(pod_uid)
-            .await
-            .map_err(|_| BindError::Unavailable)?
-            .ok_or(BindError::Unavailable)?;
         let bound_hosts =
             match super::bound_secrets::bound_hosts(bound_secrets, &intercepts, &self.reserved) {
                 Ok(hosts) => hosts,

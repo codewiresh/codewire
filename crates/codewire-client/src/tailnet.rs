@@ -183,6 +183,7 @@ pub(crate) async fn dial_tailnet_ssh(
 
     let agent_addr = prefix_from_uuid(&session.environment_uuid);
     let dst = SocketAddr::new(agent_addr.addr(), 22);
+    let dial_started = Instant::now();
     let stream = tokio::time::timeout(dial_timeout, session.conn.dial_context_tcp(dst))
         .await
         .with_context(|| {
@@ -192,12 +193,13 @@ pub(crate) async fn dial_tailnet_ssh(
             )
         })?
         .with_context(|| format!("tailnet TCP dial to {dst}"))?;
+    debug_phase("tcp_dial", dial_started);
 
     Ok(DialedTailnetSsh {
         stream,
         conn: session.conn,
         peer: session.peer,
-        coordinator_task: session.coordinator_task,
+        coordinator_task: session.coordinator_task.into_handle(),
     })
 }
 
@@ -279,11 +281,33 @@ fn native_shell_start(
     }
 }
 
+struct CoordinatorTaskGuard(Option<tokio::task::JoinHandle<crate::coordinator::Error>>);
+
+impl CoordinatorTaskGuard {
+    fn new(handle: tokio::task::JoinHandle<crate::coordinator::Error>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_handle(mut self) -> tokio::task::JoinHandle<crate::coordinator::Error> {
+        self.0
+            .take()
+            .expect("coordinator task handle taken more than once")
+    }
+}
+
+impl Drop for CoordinatorTaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct TailnetSession {
     environment_uuid: Uuid,
     conn: Arc<Conn>,
     peer: Node,
-    coordinator_task: tokio::task::JoinHandle<crate::coordinator::Error>,
+    coordinator_task: CoordinatorTaskGuard,
     derp_map: Option<Value>,
     direct_udp: Option<direct_udp::Handle>,
 }
@@ -322,23 +346,25 @@ async fn connect_tailnet_session(
     let identity =
         PrimaryCoordinateIdentity::client(org_id, environment_uuid).with_surface(surface);
 
+    // Open one coordinator stream and reuse it after reading the DERP map;
+    // any responses read during setup remain queued for the live loop.
     let phase = Instant::now();
-    let derp_map = fetch_initial_derp_map(client, identity.clone(), peer_timeout)
+    let mut coordinator = client
+        .connect_primary_coordinator_with_setup_timeout(identity.clone(), peer_timeout)
         .await
-        .context("fetch coordinator DERP map")?;
-    debug_phase("derp_map", phase);
+        .context("set up typed coordinator session")?;
+    debug_phase("coordinator", phase);
     let phase = Instant::now();
+    let derp_map = Some(
+        coordinator
+            .wait_for_derp_map(peer_timeout)
+            .await
+            .context("fetch coordinator DERP map")?,
+    );
+    debug_phase("derp_map", phase);
     let derp_target = derp_target_from_map(derp_map.as_ref())
         .unwrap_or_else(|| derp_target_from_platform_url(client.server_url()));
-    let stun_servers = if force_derp {
-        Vec::new()
-    } else {
-        resolve_stun_servers(stun_servers_from_map(derp_map.as_ref()))
-            .await
-            .context("resolve DERP map STUN servers")?
-    };
     let suppress_peer_direct_udp = suppress_peer_direct_udp_from_env(force_derp);
-    debug_phase("stun_resolve", phase);
 
     let LocalNode {
         id: client_id,
@@ -347,6 +373,15 @@ async fn connect_tailnet_session(
     } = LocalNode::fresh();
     let client_addr = prefix_from_uuid(&client_id);
     let disco_private = DiscoPrivate::generate(&mut OsRng);
+    let stun_candidates = if force_derp {
+        Vec::new()
+    } else {
+        stun_servers_from_map(derp_map.as_ref())
+    };
+    // Resolve STUN hostnames in the background so DERP-first connections do not
+    // stall on public DNS before dialing WireGuard/SSH.
+    let stun_lookup =
+        (!stun_candidates.is_empty()).then(|| tokio::spawn(resolve_stun_servers(stun_candidates)));
     let phase = Instant::now();
     let fallback_transport = connect_derp_relay(&derp_target, &secret, peer_timeout).await?;
     debug_phase("derp_connect", phase);
@@ -360,12 +395,22 @@ async fn connect_tailnet_session(
             tailnet_direct_udp_options(
                 local_node_key,
                 disco_private.clone(),
-                stun_servers,
+                Vec::new(),
                 suppress_peer_direct_udp,
             ),
         )
         .await
         .context("bind direct UDP transport")?;
+        if let Some(stun_lookup) = stun_lookup {
+            let stun_handle = handle.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(addrs)) = stun_lookup.await
+                    && !addrs.is_empty()
+                {
+                    stun_handle.set_stun_servers(addrs);
+                }
+            });
+        }
         let endpoints = handle.advertised_endpoints();
         (transport, endpoints, Some(handle))
     };
@@ -381,13 +426,7 @@ async fn connect_tailnet_session(
     let phase = Instant::now();
 
     let (target_peer, target_peer_rx) = watch::channel(None::<Node>);
-    let coordinator = client
-        .connect_primary_coordinator_with_setup_timeout(identity.clone(), peer_timeout)
-        .await
-        .context("set up typed coordinator session")?;
-    debug_phase("coordinator", phase);
-    let phase = Instant::now();
-    let coordinator_task = spawn_coordinator_task(
+    let coordinator_task = CoordinatorTaskGuard::new(spawn_coordinator_task(
         CoordinatorTask {
             conn: conn.clone(),
             client: client.clone(),
@@ -398,7 +437,7 @@ async fn connect_tailnet_session(
             suppress_peer_direct_udp,
         },
         coordinator,
-    );
+    ));
 
     let peer = wait_for_target_peer(target_peer_rx, peer_timeout)
         .await
@@ -1020,7 +1059,7 @@ fn expected_transport_from(value: &str) -> anyhow::Result<ExpectedTransport> {
         .map_err(|err| anyhow!("invalid CW_TAILNET_EXPECTED_TRANSPORT: {err}"))
 }
 
-fn debug_phase(phase: &str, started: Instant) {
+pub(crate) fn debug_phase(phase: &str, started: Instant) {
     if std::env::var_os("CW_DEBUG_TAILNET").is_some() {
         eprintln!(
             "cw tailnet: phase={phase} elapsed_ms={}",
@@ -1268,44 +1307,6 @@ fn derp_target_from_platform_url(url: &Url) -> DerpTarget {
     }
 }
 
-async fn fetch_initial_derp_map(
-    client: &CodewireClient,
-    identity: PrimaryCoordinateIdentity,
-    timeout: Duration,
-) -> anyhow::Result<Option<Value>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut coordinator = client
-        .connect_primary_coordinator_with_setup_timeout(identity, timeout)
-        .await
-        .context("connect typed coordinator")?;
-
-    let (derp_map_tx, derp_map_rx) = tokio::sync::oneshot::channel();
-    let mut derp_map_tx = Some(derp_map_tx);
-    let run = coordinator.run(CoordinatorHandlers {
-        on_peers: |_| {},
-        on_derp_map: move |map: &Value| {
-            if let Some(tx) = derp_map_tx.take() {
-                let _ = tx.send(map.clone());
-            }
-        },
-    });
-    tokio::pin!(run);
-
-    let map = tokio::time::timeout_at(deadline, async {
-        tokio::select! {
-            result = &mut run => {
-                result.context("read initial typed coordinator stream")?;
-                anyhow::bail!("typed coordinator stream closed before DERP map")
-            }
-            result = derp_map_rx => result.context("typed coordinator stream closed before DERP map"),
-        }
-    })
-    .await
-    .with_context(|| format!("DERP map wait timed out after {}", humantime(timeout)))??;
-
-    Ok(Some(map))
-}
-
 /// A STUN server named by a coordinator DERP map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StunServer {
@@ -1424,11 +1425,29 @@ pub fn stun_servers_from_map(map: Option<&Value>) -> Vec<StunServer> {
 
 /// Resolve STUN servers to their socket addresses, without duplicates.
 pub async fn resolve_stun_servers(servers: Vec<StunServer>) -> anyhow::Result<Vec<SocketAddr>> {
+    if servers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, server) in servers.into_iter().enumerate() {
+        set.spawn(async move {
+            let addrs: Vec<SocketAddr> = lookup_host((server.host.as_str(), server.port))
+                .await
+                .with_context(|| format!("resolve STUN host {}:{}", server.host, server.port))?
+                .collect();
+            Ok::<_, anyhow::Error>((idx, addrs))
+        });
+    }
+    let mut ordered: Vec<Option<Vec<SocketAddr>>> = Vec::new();
+    while let Some(result) = set.join_next().await {
+        let (idx, addrs) = result.context("join STUN DNS lookup")??;
+        if ordered.len() <= idx {
+            ordered.resize_with(idx + 1, || None);
+        }
+        ordered[idx] = Some(addrs);
+    }
     let mut resolved = Vec::new();
-    for server in servers {
-        let addrs = lookup_host((server.host.as_str(), server.port))
-            .await
-            .with_context(|| format!("resolve STUN host {}:{}", server.host, server.port))?;
+    for addrs in ordered.into_iter().flatten() {
         for addr in addrs {
             if !resolved.contains(&addr) {
                 resolved.push(addr);

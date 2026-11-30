@@ -360,6 +360,39 @@ async fn client_start_does_not_wait_for_stun() {
     assert_eq!(handle.advertised_endpoints(), vec![AddrPort(mapped)]);
 }
 
+#[tokio::test]
+async fn stun_servers_supplied_after_start_discover_and_publish_mapped_endpoint() {
+    let node_key = NodePublic::from_raw([0x77; 32]);
+    let mapped: SocketAddr = "203.0.113.9:41642".parse().unwrap();
+    let stun = fake_stun_server(mapped).await;
+    let (fallback, _fallback_out, _fallback_in) = recording_fallback();
+    let (mut transport, handle) = wrap_transport(
+        fallback,
+        Options::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Vec::new(),
+            node_key,
+            DiscoPrivate::generate(&mut OsRng),
+        )
+        .with_stun_before_start(false),
+    )
+    .await
+    .unwrap();
+    assert!(handle.advertised_endpoints().is_empty());
+
+    handle.set_stun_servers(vec![stun]);
+
+    let published = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.local_endpoint_updates.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("endpoint published after async STUN server delivery")
+    .unwrap();
+    assert_eq!(published, vec![AddrPort(mapped)]);
+    assert_eq!(handle.advertised_endpoints(), vec![AddrPort(mapped)]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_stream_moves_from_derp_to_direct_udp_once_disco_proves_it() {
     let pair = pair(ClientMode::DirectCapable).await;

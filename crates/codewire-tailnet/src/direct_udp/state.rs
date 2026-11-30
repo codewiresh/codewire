@@ -398,6 +398,7 @@ pub(super) struct TransportChannels {
     pub(super) to_conn: mpsc::UnboundedSender<WgDatagram>,
     pub(super) peer_updates_rx: mpsc::UnboundedReceiver<Vec<Node>>,
     pub(super) peer_relay_requests_rx: mpsc::UnboundedReceiver<PeerRelayRequest>,
+    pub(super) stun_server_updates_rx: mpsc::UnboundedReceiver<Vec<SocketAddr>>,
 }
 
 pub(super) struct PendingStun {

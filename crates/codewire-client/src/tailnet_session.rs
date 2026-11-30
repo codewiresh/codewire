@@ -184,16 +184,18 @@ impl EnvironmentSsh {
     /// this, a client that exits takes its user-space network with it, and
     /// the daemon learns of the end only from its keepalive.
     pub async fn close(&self, limit: Duration) {
+        let started = std::time::Instant::now();
         let _ = self
             .ssh
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
         let _ = tokio::time::timeout(limit, async {
             while !self.ssh.is_closed() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
+        crate::tailnet::debug_phase("ssh_close", started);
     }
 
     /// Attach to a durable session at `open.output_offset`. The attachment
@@ -435,16 +437,22 @@ impl EnvironmentTailnet {
         environment_id: &str,
         surface: codewire_proto::codewire::internal::v1::CoordinateClientSurface,
     ) -> anyhow::Result<Self> {
-        let recorded = client
-            .get_environment_host_key(GetEnvironmentHostKeyRequest {
-                org_id: org_id.into(),
-                environment_id: environment_id.into(),
-                ..Default::default()
-            })
-            .await
-            .context("read the environment's recorded SSH host key")?;
-        let dialed = dial_tailnet_ssh(client, org_id, environment_id, surface).await?;
+        let host_key_fut = async {
+            client
+                .get_environment_host_key(GetEnvironmentHostKeyRequest {
+                    org_id: org_id.into(),
+                    environment_id: environment_id.into(),
+                    ..Default::default()
+                })
+                .await
+                .context("read the environment's recorded SSH host key")
+        };
+        let (recorded, dialed) = tokio::try_join!(
+            host_key_fut,
+            dial_tailnet_ssh(client, org_id, environment_id, surface)
+        )?;
         let coordinator = dialed.coordinator_task;
+        let ssh_started = std::time::Instant::now();
         let ssh = match EnvironmentSsh::connect(dialed.stream, &recorded.public_key_openssh).await {
             Ok(ssh) => Arc::new(ssh),
             Err(error) => {
@@ -452,6 +460,7 @@ impl EnvironmentTailnet {
                 return Err(error);
             }
         };
+        crate::tailnet::debug_phase("ssh_connect", ssh_started);
         let refusal = Arc::new(std::sync::OnceLock::new());
         let coordinator_abort = coordinator.abort_handle();
         let refused = tokio::spawn({

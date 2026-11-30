@@ -61,23 +61,56 @@ fn unknown_environment_without_cloud(target_ref: &str, error: anyhow::Error) -> 
     anyhow::anyhow!("no environment named {target_ref:?}: {local}, and {cloud}")
 }
 
+pub(crate) enum ResolvedExecutionTarget {
+    Current(config::CurrentTargetConfig),
+    Cloud {
+        target: config::CurrentTargetConfig,
+        org_id: String,
+        environment: Box<Environment>,
+        client: Box<CodewireClient>,
+    },
+}
+
+impl std::fmt::Debug for ResolvedExecutionTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Current(target) => f.debug_tuple("Current").field(target).finish(),
+            Self::Cloud {
+                target,
+                org_id,
+                environment,
+                ..
+            } => f
+                .debug_struct("Cloud")
+                .field("target", target)
+                .field("org_id", org_id)
+                .field("environment_id", &environment.id)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 pub(crate) async fn resolve_named_execution_target(
     globals: &Globals,
     paths: &ResolvePaths,
     env: &impl config::Env,
     target_ref: &str,
     placement: Option<EnvironmentPlacement>,
-) -> anyhow::Result<config::CurrentTargetConfig> {
+) -> anyhow::Result<ResolvedExecutionTarget> {
     let target_ref = trimmed_required(target_ref, "target")?;
     #[cfg(unix)]
     if let Some(host) = resolve_host_reference(globals, target_ref, placement).await? {
-        return Ok(host.current_target());
+        return Ok(ResolvedExecutionTarget::Current(host.current_target()));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let local = match placement {
         Some(EnvironmentPlacement::Platform) => LocalAnswer::Absent,
         Some(EnvironmentPlacement::Local) => match native_environment(target_ref).await? {
-            Some(environment) => return Ok(local_execution_target(&environment.name)),
+            Some(environment) => {
+                return Ok(ResolvedExecutionTarget::Current(local_execution_target(
+                    &environment.name,
+                )));
+            }
             None => return Err(super::lifecycle_output::no_local_environment(target_ref)),
         },
         // Without a placement a local supervisor that cannot be asked never
@@ -95,7 +128,9 @@ pub(crate) async fn resolve_named_execution_target(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             match local {
                 LocalAnswer::Found(environment) => {
-                    return Ok(local_execution_target(&environment.name));
+                    return Ok(ResolvedExecutionTarget::Current(local_execution_target(
+                        &environment.name,
+                    )));
                 }
                 // Neither side could answer: the local failure is the one
                 // that applies, since the cloud is not set up here.
@@ -106,25 +141,49 @@ pub(crate) async fn resolve_named_execution_target(
         }
         Err(error) => return Err(error),
     };
-    let organization_client = organization_client(&platform)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
+    let client = codewire_client(&platform)?;
+    let organization_client = OrganizationClient::from_client(&platform, client.clone());
+    let environment_client = EnvironmentClient::from_client(client.clone());
     let orgs = organization_client.list_orgs().await.context("list orgs")?;
-    let org_id = current_org_id(&platform, &orgs)?;
+    let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
+
+    if placement == Some(EnvironmentPlacement::Platform)
+        && uuid::Uuid::parse_str(target_ref).is_ok()
+        && let Ok(environment) = environment_client
+            .get_environment(&org_id, target_ref)
+            .await
+    {
+        return Ok(ResolvedExecutionTarget::Cloud {
+            target: current_target_from_environment(&environment),
+            org_id,
+            environment: Box::new(environment),
+            client: Box::new(client),
+        });
+    }
+
     let environments = environment_client
         .list_environments(&org_id, false)
         .await
         .context("list environments")?;
     let platform_match = find_environment_match(&environments, target_ref)?;
+    let take_environment = |id: &str| {
+        environments
+            .into_iter()
+            .find(|environment| environment.id == id)
+            .ok_or_else(|| anyhow::anyhow!("environment {target_ref:?} not found"))
+    };
 
     if placement == Some(EnvironmentPlacement::Platform) {
         let Some((environment_id, _)) = platform_match else {
             return Err(super::lifecycle_output::no_cloud_environment(target_ref));
         };
-        let environment = environment_client
-            .get_environment(&org_id, &environment_id)
-            .await
-            .context("get environment")?;
-        return Ok(current_target_from_environment(&environment));
+        let environment = take_environment(&environment_id)?;
+        return Ok(ResolvedExecutionTarget::Cloud {
+            target: current_target_from_environment(&environment),
+            org_id,
+            environment: Box::new(environment),
+            client: Box::new(client),
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -133,7 +192,9 @@ pub(crate) async fn resolve_named_execution_target(
             "environment {target_ref:?} exists in both placements; use `cw use --local {target_ref}` or `cw use --cloud {target_ref}`"
         )
     })? {
-        PlacementChoice::Local(environment) => Ok(local_execution_target(&environment.name)),
+        PlacementChoice::Local(environment) => Ok(ResolvedExecutionTarget::Current(
+            local_execution_target(&environment.name),
+        )),
         PlacementChoice::Cloud {
             id,
             local_unavailable,
@@ -141,21 +202,25 @@ pub(crate) async fn resolve_named_execution_target(
             if let Some(local) = &local_unavailable {
                 report_cloud_answered(target_ref, local);
             }
-            let environment = environment_client
-                .get_environment(&org_id, &id)
-                .await
-                .context("get environment")?;
-            Ok(current_target_from_environment(&environment))
+            let environment = take_environment(&id)?;
+            Ok(ResolvedExecutionTarget::Cloud {
+                target: current_target_from_environment(&environment),
+                org_id,
+                environment: Box::new(environment),
+                client: Box::new(client),
+            })
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     match platform_match {
         Some((environment_id, _)) => {
-            let environment = environment_client
-                .get_environment(&org_id, &environment_id)
-                .await
-                .context("get environment")?;
-            Ok(current_target_from_environment(&environment))
+            let environment = take_environment(&environment_id)?;
+            Ok(ResolvedExecutionTarget::Cloud {
+                target: current_target_from_environment(&environment),
+                org_id,
+                environment: Box::new(environment),
+                client: Box::new(client),
+            })
         }
         None => anyhow::bail!("environment {target_ref:?} not found"),
     }

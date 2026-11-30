@@ -2461,6 +2461,24 @@ impl CreateHandover {
         }
     }
 
+    /// Writes the observational start marks in the background so inline create
+    /// responses return as soon as setup commits.
+    pub(super) fn spawn_pod_start_marks(&self, ctx: &WorkerContext, authority: &ActivityAuthority) {
+        let Some(marks) = self.pod_marks.clone() else {
+            return;
+        };
+        let pool = ctx.pool.clone();
+        let runtime = ctx.runtime.clone();
+        let authority = authority.clone();
+        tokio::spawn(async move {
+            let volumes = marks
+                .namespace
+                .as_deref()
+                .and_then(|namespace| volume_reader(runtime.as_deref(), namespace));
+            marks.record(&pool, volumes.as_ref(), &authority).await;
+        });
+    }
+
     pub(super) fn runtime(&self) -> &ReconciledRuntime {
         &self.runtime
     }

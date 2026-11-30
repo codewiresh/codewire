@@ -38,6 +38,14 @@ impl OrganizationClient {
         })
     }
 
+    /// Wrap an existing `CodewireClient` so callers reuse its connection pool.
+    pub(crate) fn from_client(config: &ResolvedPlatformConfig, inner: CodewireClient) -> Self {
+        Self {
+            inner,
+            public_origin: normalize_server_url(&config.server_url),
+        }
+    }
+
     pub async fn list_orgs(&self) -> anyhow::Result<Vec<OrgWithRole>> {
         let response = self
             .inner
