@@ -4,11 +4,11 @@
   "license": "AGPL-3.0-only",
   "description": "Coding agents seeded into the workspace image, installed with npm ci from the lockfile beside this file.",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.308",
+    "@anthropic-ai/claude-code": "2.1.332",
     "@earendil-works/pi-coding-agent": "1.0.0",
     "@google/gemini-cli": "0.62.0",
     "@moonshot-ai/kimi-code": "2.1.1",
-    "@openai/codex": "0.160.0",
+    "@openai/codex": "0.172.0",
     "@sourcegraph/amp": "0.0.1794830433-g119204"
   },
   "overrides": {
@@ -18,7 +18,7 @@
   },
   "allowScripts": {
     "@ampcode/cli@0.0.1794830433-g119204": true,
-    "@anthropic-ai/claude-code@2.1.308": true,
+    "@anthropic-ai/claude-code@2.1.332": true,
     "@github/keytar": false,
     "@google/genai": false,
     "@moonshot-ai/kimi-code": false,

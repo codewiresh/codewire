@@ -1,5 +1,6 @@
 {
   "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
   "grant_type": "refresh_token",
+  "refresh_reason": "scheduled",
   "refresh_token": "codewire-managed-no-refresh-token"
 }

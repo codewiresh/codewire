@@ -6,13 +6,13 @@ Codewire's managed marker (#6197). Tests in more than one crate, and
 `scripts/ci/verify/codex-login-compat.py`, read these files; change them
 only together with the behaviour they describe.
 
-- `refresh-request.json`: the body Codex 0.160.0 sends to refresh its
+- `refresh-request.json`: the body Codex 0.172.0 sends to refresh its
   ChatGPT sign-in, with `content-type: application/json` and no
-  `authorization` header: exactly these three members. Its `refresh_token`
+  `authorization` header: exactly these four members. Its `refresh_token`
   is the marker Codewire writes into `auth.json`,
-  `codewire-managed-no-refresh-token`. Codex refreshes when the login's
-  `last_refresh` is more than eight days old, and after its provider answers
-  401.
+  `codewire-managed-no-refresh-token`. Its `refresh_reason` is `"scheduled"`
+  when the login's `last_refresh` is more than eight days old, and
+  `"unauthorized_recovery"` after its provider answers 401.
 - `refresh-response.json`: the shape of the 200 `application/json` answer,
   exactly the three members Codex reads. The values in angle brackets are
   shapes, not literals:

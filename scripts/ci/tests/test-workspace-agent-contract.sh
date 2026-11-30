@@ -71,7 +71,7 @@ if [ "${FAIL_AGENT:-}" = cargo-clippy ] && [ "$(basename "$0"):$*" = 'cargo:clip
   exit 42
 fi
 if [ "$(basename "$0")" = codex ]; then
-  printf 'codex-cli %s\n' "${FAKE_CODEX_VERSION:-0.160.0}"
+  printf 'codex-cli %s\n' "${FAKE_CODEX_VERSION:-0.172.0}"
 else
   printf '%s test-version\n' "$(basename "$0")"
 fi
@@ -80,7 +80,7 @@ cat >"$work/bin/npm" <<'EOF'
 #!/bin/sh
 case "$*" in
   'config get prefix') printf '/home/codewire/.npm-global\n' ;;
-  'install --global --dry-run --ignore-scripts --no-audit --no-fund @openai/codex@0.160.0')
+  'install --global --dry-run --ignore-scripts --no-audit --no-fund @openai/codex@0.172.0')
     [ -f "$FAKE_PREFIX_STATE" ] || exit 254
     printf 'npm dry-run OK\n' ;;
   '--version') printf 'npm test-version\n' ;;
@@ -358,7 +358,7 @@ run_contract() {
     FAIL_BIN_STAT="${FAIL_BIN_STAT:-false}" \
     MALFORMED_BIN_STAT="${MALFORMED_BIN_STAT:-false}" \
     FAIL_AGENT="${FAIL_AGENT:-}" \
-    FAKE_CODEX_VERSION="${FAKE_CODEX_VERSION:-0.160.0}" \
+    FAKE_CODEX_VERSION="${FAKE_CODEX_VERSION:-0.172.0}" \
     FAKE_PREFIX_STATE="$work/prefix-state" \
     FAKE_FIXTURE_UID="$fixture_uid" \
     FAKE_SSH_EXPECTED_UID="${FAKE_SSH_EXPECTED_UID:-$fixture_uid}" \
@@ -380,7 +380,7 @@ if [[ -s "$work/success.err" ]]; then
   cat "$work/success.err" >&2
   fail 'successful contract emitted failure evidence'
 fi
-grep -Fxq 'codex-cli 0.160.0' "$work/success.out" || fail 'agent checks did not run'
+grep -Fxq 'codex-cli 0.172.0' "$work/success.out" || fail 'agent checks did not run'
 grep -Fxq 'npm dry-run OK' "$work/success.out" || fail 'Codex install-plan check did not run'
 if FAIL_AGENT=infocmp run_contract >"$work/terminfo.out" 2>"$work/terminfo.err"; then
   fail 'an image without the terminals'"'"' terminfo passed the contract'

@@ -189,17 +189,20 @@ class Case:
     reject: bool
     # How many refreshes: exactly this many, or at least it when `at_least`.
     refreshes: int
+    refresh_reason: str | None = None
     at_least: bool = False
 
 
 CASES = (
-    Case("an old login, refreshed by Codex itself", OLD_LOGIN, "answer", False, 1),
+    Case("an old login, refreshed by Codex itself", OLD_LOGIN, "answer", False, 1,
+         refresh_reason="scheduled"),
     # Codex tries again from more than one of its clients, never past the
     # marker it holds.
-    Case("an old login whose refresh is refused", OLD_LOGIN, "refuse", False, 1, at_least=True),
+    Case("an old login whose refresh is refused", OLD_LOGIN, "refuse", False, 1,
+         refresh_reason="scheduled", at_least=True),
     Case("a recent login", datetime.timedelta(0), "answer", False, 0),
     Case("a recent login whose token is rejected", datetime.timedelta(0), "answer", True, 1,
-         at_least=True),
+         refresh_reason="unauthorized_recovery", at_least=True),
 )
 
 
@@ -541,7 +544,10 @@ def run_case(case, agent, recorded, expected, placeholders, tls, authority, work
     except (OSError, ValueError):
         after = None
 
-    wrong, refreshes = requests_wrong(provider, expected)
+    case_expected = dict(expected)
+    if case.refresh_reason is not None:
+        case_expected["refresh_reason"] = case.refresh_reason
+    wrong, refreshes = requests_wrong(provider, case_expected)
     if status is None:
         wrong.append(f"the agent did not end within {AGENT_TIMEOUT_SECONDS} s")
     elif (status, printed) != (0, "ok"):
@@ -579,8 +585,9 @@ def main():
         recorded = json.loads(arguments.login.read_text())
         expected = json.loads(arguments.token_request.read_text())
         if not isinstance(expected, dict) or expected.get("refresh_token") != MARKER \
-                or expected.get("grant_type") != "refresh_token":
-            raise Failure("the request fixture is not a refresh with the marker")
+                or expected.get("grant_type") != "refresh_token" \
+                or expected.get("refresh_reason") != "scheduled":
+            raise Failure("the request fixture is not a scheduled refresh with the marker")
         placeholders = PlaceholderShape(json.loads(arguments.token_answer.read_text()))
         certificate_directory = arguments.work / "certificates"
         certificate_directory.mkdir()

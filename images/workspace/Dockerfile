@@ -42,11 +42,11 @@ FROM scratch AS atmos-arm64
 ADD --checksum=sha256:765226c8f8be4b586a80842b2f4c3f4cddd3b7932c9172a857a85f1b4fd01db8 \
   https://github.com/cloudposse/atmos/releases/download/v1.233.2/atmos_1.233.2_linux_arm64 /atmos
 FROM scratch AS agy-amd64
-ADD --checksum=sha256:a4960723ed9cf5b5ac72ed541db8df4d62741795261eb93a4681006ccb23d5ad --chmod=0644 \
-  https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.18/agy_cli_linux_x64.tar.gz /agy.tar.gz
+ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb --chmod=0644 \
+  https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.20/agy_cli_linux_x64.tar.gz /agy.tar.gz
 FROM scratch AS agy-arm64
-ADD --checksum=sha256:97799abac91ba0b29b77598b62f903b866461da17680263a182fef2cb796ab0d --chmod=0644 \
-  https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.18/agy_cli_linux_arm64.tar.gz /agy.tar.gz
+ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b --chmod=0644 \
+  https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.20/agy_cli_linux_arm64.tar.gz /agy.tar.gz
 FROM kubectl-${TARGETARCH} AS workspace-kubectl
 FROM atmos-${TARGETARCH} AS workspace-atmos
 FROM agy-${TARGETARCH} AS workspace-agy
@@ -377,7 +377,7 @@ RUN --mount=type=bind,from=workspace-agy,source=/agy.tar.gz,target=/tmp/agy.tar.
     tar -xzf /tmp/agy.tar.gz -C /tmp antigravity && \
     install -m 0755 /tmp/antigravity /opt/codewire/agents/antigravity/agy && \
     rm -f /tmp/antigravity && \
-    test "$(/opt/codewire/agents/antigravity/agy --version)" = '1.5.18'
+    test "$(/opt/codewire/agents/antigravity/agy --version)" = '1.5.20'
 # Seed coding agents from the exact versions accepted by the workspace image
 # contract, outside the persistent home mount. Interactive users can install
 # newer versions into their own prefix without sudo; PATH gives those versions

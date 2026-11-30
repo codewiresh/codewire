@@ -98,8 +98,12 @@ fn the_codex_token_endpoint_fixtures_keep_their_shape() {
     .unwrap();
     let mut members: Vec<_> = request.as_object().unwrap().keys().cloned().collect();
     members.sort_unstable();
-    assert_eq!(members, ["client_id", "grant_type", "refresh_token"]);
+    assert_eq!(
+        members,
+        ["client_id", "grant_type", "refresh_reason", "refresh_token"]
+    );
     assert_eq!(request["grant_type"], "refresh_token");
+    assert_eq!(request["refresh_reason"], "scheduled");
     assert_eq!(request["refresh_token"], CODEX_MANAGED_REFRESH_TOKEN);
     assert!(request["client_id"].is_string());
 

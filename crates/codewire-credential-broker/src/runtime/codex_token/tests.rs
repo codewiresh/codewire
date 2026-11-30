@@ -20,7 +20,7 @@ use crate::{
     BrokerUpstreamError, BrokerUpstreamRequest, BrokerUpstreamResponse, CanonicalCodexOAuthBundle,
 };
 
-/// The body Codex 0.160.0 sends, shared with the compatibility check.
+/// The body Codex 0.172.0 sends, shared with the compatibility check.
 const REQUEST_FIXTURE: &str = include_str!(
     "../../../../codewire-access/tests/fixtures/codex-oauth-token/refresh-request.json"
 );

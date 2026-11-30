@@ -129,7 +129,7 @@ for agent in codex claude gemini kimi pi amp aider agy; do
   if [ "$agent" = codex ]; then
     version="$("$agent" --version)"
     printf '%s\n' "$version"
-    test "$version" = 'codex-cli 0.160.0'
+    test "$version" = 'codex-cli 0.172.0'
   else
     "$agent" --version
   fi
@@ -145,7 +145,7 @@ test -z "${NPM_CONFIG_ALLOW_SCRIPTS:-}"
 # creates automatically. Establish that dry-run-only precondition as the same
 # unprivileged user; do not seed an agent or change any runtime startup path.
 mkdir -p /home/codewire/.npm-global/lib
-npm install --global --dry-run --ignore-scripts --no-audit --no-fund @openai/codex@0.160.0
+npm install --global --dry-run --ignore-scripts --no-audit --no-fund @openai/codex@0.172.0
 
 # The shipped agents live outside the persistent home. A self-updater that
 # wrote there would appear to succeed and then revert on the next restart, so

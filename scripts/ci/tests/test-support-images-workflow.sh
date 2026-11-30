@@ -327,9 +327,9 @@ grep -qF 'PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/
   <<<"$agents_stage" || fail 'aider is not installed in the fresh agents stage'
 grep -qF 'install -m 0755 /tmp/antigravity /opt/codewire/agents/antigravity/agy' \
   <<<"$agents_stage" || fail 'agy is not installed in the fresh agents stage'
-grep -qF 'ADD --checksum=sha256:a4960723ed9cf5b5ac72ed541db8df4d62741795261eb93a4681006ccb23d5ad' \
+grep -qF 'ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb' \
   "$WORKSPACE_DOCKERFILE" || fail 'agy amd64 archive is not checksum-pinned'
-grep -qF 'ADD --checksum=sha256:97799abac91ba0b29b77598b62f903b866461da17680263a182fef2cb796ab0d' \
+grep -qF 'ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b' \
   "$WORKSPACE_DOCKERFILE" || fail 'agy arm64 archive is not checksum-pinned'
 grep -qxF 'COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/' "$WORKSPACE_DOCKERFILE" ||
   fail 'the shipped agents do not reach the workspace once, owned by root'
@@ -463,11 +463,11 @@ import sys
 package = json.load(open(sys.argv[1]))
 lock = json.load(open(sys.argv[2]))
 agents = {
-    "@anthropic-ai/claude-code": "2.1.308",
+    "@anthropic-ai/claude-code": "2.1.332",
     "@earendil-works/pi-coding-agent": "1.0.0",
     "@google/gemini-cli": "0.62.0",
     "@moonshot-ai/kimi-code": "2.1.1",
-    "@openai/codex": "0.160.0",
+    "@openai/codex": "0.172.0",
     "@sourcegraph/amp": "0.0.1794830433-g119204",
 }
 assert package["dependencies"] == agents
@@ -483,7 +483,7 @@ for name, version in agents.items():
 allowed = [spec for spec, allow in package["allowScripts"].items() if allow is not False]
 assert allowed == [
     "@ampcode/cli@0.0.1794830433-g119204",
-    "@anthropic-ai/claude-code@2.1.308",
+    "@anthropic-ai/claude-code@2.1.332",
 ], allowed
 PY
   fail 'workspace agents are not one exact, registry-pinned lockfile'
