@@ -131,7 +131,7 @@ pub const CREDENTIAL_TYPES: [CredentialType; 9] = [
         http: Some(HttpProvider::AnthropicSubscriptionToken),
         agent: AgentHolds::Placeholder("CLAUDE_CODE_OAUTH_TOKEN"),
         hosts: &[ANTHROPIC_API_HOST],
-        detail: "your subscription; lasts a year, for automation, model requests only",
+        detail: "your subscription; uses claude setup-token",
         how: "Claude (token): your Claude subscription; the token from `claude setup-token`, from a hidden prompt or stdin; one-year expiry recorded",
     },
     CredentialType {

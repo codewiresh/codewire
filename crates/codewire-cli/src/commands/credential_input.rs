@@ -672,7 +672,7 @@ fn reject_unknown_selector_prefix(selector: &str, kind: &str) -> anyhow::Result<
 pub(super) const CLAUDE_SIGN_IN_HELP: &str =
     "Claude (sign-in): your subscription; shows your plan and usage";
 pub(super) const CLAUDE_TOKEN_HELP: &str =
-    "Claude (token): your subscription; lasts a year, for automation, model requests only";
+    "Claude (token): your subscription; uses claude setup-token";
 pub(super) const ANTIGRAVITY_SIGN_IN_HELP: &str =
     "Antigravity: sign in with your Google account for agy";
 /// The token screen's first line: no link to follow, only a paste.

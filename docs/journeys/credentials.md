@@ -420,8 +420,8 @@ Issues: #4945 (the command), #4714 (local).
   then does the same.
 - **Help:** `cw credentials connect --help` and the guided picker
   ("What do you want to connect?") list `Claude (sign-in)  your subscription;
-  shows your plan and usage` and `Claude (token)  your subscription; lasts a
-  year, for automation, model requests only`, after Codex and GitHub (step 15).
+  shows your plan and usage` and `Claude (token)  your subscription; uses
+  claude setup-token`, after Codex and GitHub (step 15).
 - **Profile:** `set anthropic NAME`.
 - **Use:** `claude -p "hi"`. Expect Claude Code in its token form
   (`CLAUDE_CODE_OAUTH_TOKEN` set to Codewire's placeholder, no token on
@@ -1232,7 +1232,7 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
     Codex              sign in with your ChatGPT account
     GitHub             sign in with your GitHub account
     Claude (sign-in)   your subscription; shows your plan and usage
-    Claude (token)     your subscription; lasts a year, for automation, model requests only
+    Claude (token)     your subscription; uses claude setup-token
     Anthropic API key  paste a key from console.anthropic.com
     OpenAI API key     paste a key from platform.openai.com
     SSH key            generate one, or import an OpenSSH key file

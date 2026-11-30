@@ -68,7 +68,7 @@ fn the_picker_shows_every_type_as_approved() {
             ),
             (
                 "Claude (token)",
-                "your subscription; lasts a year, for automation, model requests only"
+                "your subscription; uses claude setup-token"
             ),
             (
                 "Anthropic API key",

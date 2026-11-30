@@ -1,7 +1,7 @@
 ---
 title: Credentials
 description: Connect Codex, add OpenAI and Anthropic keys, a Claude subscription token or sign-in, SSH keys and GitHub, then build the credential profile an environment uses.
-updated: 2026-11-20
+updated: 2026-11-30
 weight: 1
 aliases: ["/guides/credentials"]
 ---
@@ -44,8 +44,7 @@ cw credentials --cloud rotate work-openai        # replace the key; clears its e
 A Claude Pro, Max, Team or Enterprise plan can serve Claude Code instead of an
 API key, in two forms, both connected with `connect` and both your Claude
 subscription: **Claude (sign-in)** shows your plan and usage; **Claude
-(token)** lasts a year, for automation, and makes model requests only. Both
-work with `--local` and `--cloud`.
+(token)** uses `claude setup-token`. Both work with `--local` and `--cloud`.
 
 **Token**: run `claude setup-token` on your own machine, then connect the
 printed token at once (from a hidden prompt, or piped to stdin):

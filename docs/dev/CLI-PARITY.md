@@ -321,8 +321,8 @@ Both Claude subscription forms are connected with `connect` (owner,
 `connect claude-token` takes the token `claude setup-token` prints, at a
 hidden prompt or from stdin. Help, the guided picker and the dashboard call
 them "Claude (sign-in)" and "Claude (token)", both your Claude subscription,
-and lists use the same names: the sign-in shows your plan and usage, the token
-lasts a year, for automation, with model requests only. A token is replaced by
+and lists use the same names: the sign-in shows your plan and usage, and the
+token uses `claude setup-token`. A token is replaced by
 repeating `connect claude-token --name NAME`, which asks first; `rotate` stays
 for API keys and says so. `add claude-subscription` stays a hidden alias for
 one release, printing one `→` line with the exact new command; `add` is for

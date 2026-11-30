@@ -727,8 +727,8 @@ takes the token `claude setup-token` prints. Help, the guided picker and
 `cw` lists call them **Claude (sign-in)** and **Claude (token)**, both the
 user's Claude subscription. The dashboard calls the sign-in **Connect Claude**
 and lists it as Claude (below), and keeps **Claude (token)**. The sign-in shows
-the plan and usage; the token lasts a year, suits automation and makes model
-requests only. A token is replaced by connecting it again under its name,
+the plan and usage; the token uses `claude setup-token`. A token is replaced by
+connecting it again under its name,
 which asks first, as every `connect` does; `rotate` is for API keys only and
 says so. `add claude-subscription` is a hidden alias of `connect claude-token`
 for one release: it prints one `→` line with the exact new command, then does

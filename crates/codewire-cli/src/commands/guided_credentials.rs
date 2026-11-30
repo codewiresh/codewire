@@ -348,7 +348,7 @@ async fn enroll_for_profile(
                 ),
                 Choice::new(
                     "Claude (token)",
-                    "your subscription; lasts a year, for automation, model requests only",
+                    "your subscription; uses claude setup-token",
                 ),
                 Choice::new("Anthropic API key", "Paste an API key"),
             ];

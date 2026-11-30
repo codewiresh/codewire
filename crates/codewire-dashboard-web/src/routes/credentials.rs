@@ -2147,7 +2147,7 @@ mod tests {
         assert!(add.contains(">Add token</button></footer>"));
         assert!(!add.contains("name=\"provider\""));
         assert!(!add.contains("name=\"credential_id\""));
-        assert!(html.contains("<strong id=\"add-claude-subscription-token-choice-name\">Claude (token)</strong><span id=\"add-claude-subscription-token-choice-description\">Your subscription; lasts a year, for automation.</span>"));
+        assert!(html.contains("<strong id=\"add-claude-subscription-token-choice-name\">Claude (token)</strong><span id=\"add-claude-subscription-token-choice-description\">Your subscription; uses claude setup-token.</span>"));
 
         // An expired token offers its replacement on the row itself.
         let mut data = dialog_data();

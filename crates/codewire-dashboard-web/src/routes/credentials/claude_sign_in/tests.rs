@@ -160,7 +160,7 @@ mod rendered {
             .unwrap();
         assert!(sign_in < token);
         assert!(html.contains("<span>Connect Claude</span>"));
-        assert!(html.contains("Your subscription; lasts a year, for automation."));
+        assert!(html.contains("Your subscription; uses claude setup-token."));
     }
 
     #[test]
