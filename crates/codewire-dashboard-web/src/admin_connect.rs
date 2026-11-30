@@ -9,13 +9,12 @@ use codewire_admin_proto::codewire::admin::v1::{
     GetOrganizationOverviewRequest, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
     ListConfidentialOrganizationsRequest, ListFeedbackRequest,
     ListOrganizationSandboxCountsRequest, ListOrganizationsRequest,
-    ListStandardRuntimeOrganizationsRequest, ListSubscriptionMigrationsRequest,
-    ListSystemdOrganizationsRequest, PlanSpec, PreviewSubscriptionMigrationRequest,
-    RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
-    SetOrganizationAgentChatRequest, SetOrganizationAutomationsRequest,
-    SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
-    SetOrganizationEnvironmentQuotaRequest, SetOrganizationRateCardRequest,
-    SetOrganizationStandardRuntimeRequest, SetOrganizationSystemdEnvironmentsRequest,
+    ListSubscriptionMigrationsRequest, ListSystemdOrganizationsRequest, PlanSpec,
+    PreviewSubscriptionMigrationRequest, RunSubscriptionMigrationRequest,
+    SetDefaultEnvironmentQuotaRequest, SetOrganizationAgentChatRequest,
+    SetOrganizationAutomationsRequest, SetOrganizationConfidentialEnvironmentsRequest,
+    SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
+    SetOrganizationRateCardRequest, SetOrganizationSystemdEnvironmentsRequest,
     SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
     UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
 };
@@ -333,9 +332,6 @@ pub(crate) struct AdminOrganizationView {
     /// Opted in to systemd workspaces (#5638); `None` while the billing
     /// service that owns the opt-in cannot be read.
     pub(crate) systemd_environments: Option<bool>,
-    /// Moved onto the standard runtime (#5602); `None` while orchestration,
-    /// which owns the move, cannot be read.
-    pub(crate) standard_runtime: Option<bool>,
     pub(crate) active_environments: i64,
     pub(crate) active_sandboxes: i64,
     pub(crate) used_cpu: String,
@@ -880,26 +876,6 @@ async fn systemd_organization_ids(
     )
 }
 
-/// The organizations moved onto the standard runtime (#5602), or `None`
-/// while orchestration cannot say.
-async fn standard_organization_ids(
-    state: &AppState,
-    cookie: HeaderValue,
-) -> Option<HashSet<String>> {
-    let response = admin_client(state, cookie)
-        .list_standard_runtime_organizations(ListStandardRuntimeOrganizationsRequest::default())
-        .await
-        .ok()?
-        .into_owned();
-    Some(
-        response
-            .organizations
-            .into_iter()
-            .map(|organization| organization.organization_id)
-            .collect(),
-    )
-}
-
 pub(crate) async fn organizations(
     state: &AppState,
     cookie: HeaderValue,
@@ -955,14 +931,13 @@ pub(crate) async fn organization(
     organization_id: &str,
 ) -> Result<AdminOrganizationView, ConnectError> {
     let admin_rpc = admin_client(state, cookie.clone());
-    let (response, confidential, systemd, standard) = tokio::join!(
+    let (response, confidential, systemd) = tokio::join!(
         admin_rpc.get_organization_overview(GetOrganizationOverviewRequest {
             organization_id: organization_id.to_owned(),
             ..Default::default()
         }),
         confidential_organization_ids(state, cookie.clone()),
-        systemd_organization_ids(state, cookie.clone()),
-        standard_organization_ids(state, cookie),
+        systemd_organization_ids(state, cookie),
     );
     let response = response?.into_owned();
     let organization = response.organization.into_option().unwrap_or_default();
@@ -977,7 +952,6 @@ pub(crate) async fn organization(
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
         systemd_environments: systemd.as_ref().map(|ids| ids.contains(&organization.id)),
-        standard_runtime: standard.as_ref().map(|ids| ids.contains(&organization.id)),
         id: organization.id,
         name: organization.name,
         slug: organization.slug,
@@ -1139,23 +1113,6 @@ pub(crate) async fn set_organization_automations(
         .set_organization_automations(SetOrganizationAutomationsRequest {
             organization_id: organization_id.to_owned(),
             automations,
-            ..Default::default()
-        })
-        .await?;
-    Ok(())
-}
-
-/// Moves one organization onto the standard runtime, or back (#5602).
-pub(crate) async fn set_standard_runtime(
-    state: &AppState,
-    cookie: HeaderValue,
-    organization_id: &str,
-    enabled: bool,
-) -> Result<(), ConnectError> {
-    admin_client(state, cookie)
-        .set_organization_standard_runtime(SetOrganizationStandardRuntimeRequest {
-            organization_id: organization_id.to_owned(),
-            enabled,
             ..Default::default()
         })
         .await?;

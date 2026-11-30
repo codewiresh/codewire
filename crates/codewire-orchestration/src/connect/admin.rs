@@ -478,9 +478,13 @@ impl AdminService for AdminConnectService {
         _request: ServiceRequest<'_, ListStandardRuntimeOrganizationsRequest>,
     ) -> ServiceResult<ListStandardRuntimeOrganizationsResponse> {
         let actor = auth_user(&ctx)?.clone();
-        let organizations = crate::sandbox::standard_move::list_core(&self.state.pool, &actor)
-            .await
-            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let organizations = crate::sandbox::standard_move::list_core(
+            &self.state.pool,
+            &self.state.sandbox_cfg,
+            &actor,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(ListStandardRuntimeOrganizationsResponse {
             organizations: organizations
                 .into_iter()
@@ -502,23 +506,12 @@ impl AdminService for AdminConnectService {
     ) -> ServiceResult<SetOrganizationStandardRuntimeResponse> {
         let actor = auth_user(&ctx)?.clone();
         let request = request.view();
-        let organization_id = required_organization_id(request.organization_id)
+        let _organization_id = required_organization_id(request.organization_id)
             .map_err(|error| rpc_app_error(&error, &ctx))?;
-        let previous = crate::sandbox::standard_move::set_core(
-            &self.state.pool,
-            &self.state.sandbox_cfg,
-            &actor,
-            organization_id,
-            request.enabled,
-        )
-        .await
-        .map_err(|error| rpc_app_error(&error, &ctx))?;
-        connectrpc::Response::ok(SetOrganizationStandardRuntimeResponse {
-            organization_id: organization_id.to_owned(),
-            enabled: request.enabled,
-            previous_enabled: previous,
-            ..Default::default()
-        })
+        Err(rpc_app_error(
+            &crate::sandbox::standard_move::set_retired(&actor),
+            &ctx,
+        ))
     }
 
     async fn adjust_organization_credit(

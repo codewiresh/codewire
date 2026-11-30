@@ -143,8 +143,14 @@ fn a_silence_is_forgotten_when_its_sandbox_is_no_longer_a_candidate() {
 }
 
 #[test]
-fn only_a_kata_guest_counts_its_whole_cpu() {
-    for profile in ["commodity", " commodity ", "confidential"] {
+fn only_a_vm_guest_counts_its_whole_cpu() {
+    for profile in [
+        "standard",
+        " standard ",
+        "commodity",
+        " commodity ",
+        "confidential",
+    ] {
         assert!(counts_guest_cpu(profile), "{profile:?}");
     }
     for profile in ["runc", "none", ""] {

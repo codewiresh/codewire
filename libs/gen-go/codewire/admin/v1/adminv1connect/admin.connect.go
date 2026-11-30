@@ -175,14 +175,19 @@ type AdminServiceClient interface {
 	// SetOrganizationAutomations changes one organization's access to Automations
 	// and writes an audit entry when that value changes.
 	SetOrganizationAutomations(context.Context, *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error)
-	// ListStandardRuntimeOrganizations lists the organizations moved onto the
-	// `standard` runtime profile, by slug.
+	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
+	// standard runtime gating has been retired and `standard` is controlled by
+	// the deployment's default runtime profile for all organizations. Returns all
+	// organizations when the deployment defaults to `standard`, or empty
+	// otherwise.
+	//
+	// Deprecated: do not use.
 	ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error)
-	// SetOrganizationStandardRuntime moves one organization onto the
-	// `standard` runtime profile, or back, and writes an audit entry. Only new
-	// sandboxes follow it. A move onto it is refused while the deployment
-	// doesn't make it available. Setting the value it already has changes
-	// nothing.
+	// SetOrganizationStandardRuntime is deprecated (#6817): per-organization
+	// standard runtime gating has been retired. Calls from global administrators
+	// fail with failed_precondition (`standard_runtime_org_toggle_retired`).
+	//
+	// Deprecated: do not use.
 	SetOrganizationStandardRuntime(context.Context, *connect.Request[v1.SetOrganizationStandardRuntimeRequest]) (*connect.Response[v1.SetOrganizationStandardRuntimeResponse], error)
 	// AdjustOrganizationCredit adds or removes compute credit with a reason,
 	// as a ledger entry naming the administrator, and writes an audit entry.
@@ -506,12 +511,16 @@ func (c *adminServiceClient) SetOrganizationAutomations(ctx context.Context, req
 
 // ListStandardRuntimeOrganizations calls
 // codewire.admin.v1.AdminService.ListStandardRuntimeOrganizations.
+//
+// Deprecated: do not use.
 func (c *adminServiceClient) ListStandardRuntimeOrganizations(ctx context.Context, req *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {
 	return c.listStandardRuntimeOrganizations.CallUnary(ctx, req)
 }
 
 // SetOrganizationStandardRuntime calls
 // codewire.admin.v1.AdminService.SetOrganizationStandardRuntime.
+//
+// Deprecated: do not use.
 func (c *adminServiceClient) SetOrganizationStandardRuntime(ctx context.Context, req *connect.Request[v1.SetOrganizationStandardRuntimeRequest]) (*connect.Response[v1.SetOrganizationStandardRuntimeResponse], error) {
 	return c.setOrganizationStandardRuntime.CallUnary(ctx, req)
 }
@@ -600,14 +609,19 @@ type AdminServiceHandler interface {
 	// SetOrganizationAutomations changes one organization's access to Automations
 	// and writes an audit entry when that value changes.
 	SetOrganizationAutomations(context.Context, *connect.Request[v1.SetOrganizationAutomationsRequest]) (*connect.Response[v1.SetOrganizationAutomationsResponse], error)
-	// ListStandardRuntimeOrganizations lists the organizations moved onto the
-	// `standard` runtime profile, by slug.
+	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
+	// standard runtime gating has been retired and `standard` is controlled by
+	// the deployment's default runtime profile for all organizations. Returns all
+	// organizations when the deployment defaults to `standard`, or empty
+	// otherwise.
+	//
+	// Deprecated: do not use.
 	ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error)
-	// SetOrganizationStandardRuntime moves one organization onto the
-	// `standard` runtime profile, or back, and writes an audit entry. Only new
-	// sandboxes follow it. A move onto it is refused while the deployment
-	// doesn't make it available. Setting the value it already has changes
-	// nothing.
+	// SetOrganizationStandardRuntime is deprecated (#6817): per-organization
+	// standard runtime gating has been retired. Calls from global administrators
+	// fail with failed_precondition (`standard_runtime_org_toggle_retired`).
+	//
+	// Deprecated: do not use.
 	SetOrganizationStandardRuntime(context.Context, *connect.Request[v1.SetOrganizationStandardRuntimeRequest]) (*connect.Response[v1.SetOrganizationStandardRuntimeResponse], error)
 	// AdjustOrganizationCredit adds or removes compute credit with a reason,
 	// as a ledger entry naming the administrator, and writes an audit entry.

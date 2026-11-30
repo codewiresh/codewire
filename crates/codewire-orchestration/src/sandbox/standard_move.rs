@@ -1,11 +1,12 @@
-//! One organization moves onto `standard` (#5602,
-//! `docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`, "Moving an organization").
+//! Deployment-wide `standard` runtime selection (#5602, #6817;
+//! `docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`, `docs/journeys/standard-runtime.md`
+//! `standard-all-orgs-default`).
 //!
-//! A deployment makes `standard` available without making it every
-//! organization's default; a global administrator moves one organization,
-//! and that organization's new creates record `standard`. Every environment
-//! records the profile its create chose (`environments.runtime_profile`,
-//! written once), and every later render and start reads only that record.
+//! When a deployment's default profile is `standard`, every organization —
+//! existing and new — defaults to `standard` unconditionally, with no per-org
+//! opt-in flag. Every environment records the profile its create chose
+//! (`environments.runtime_profile`, written once), and every later render and
+//! start reads only that record, preserving legacy `commodity` Sandboxes.
 
 use anyhow::Context;
 use axum::http::StatusCode;
@@ -18,12 +19,9 @@ use crate::sandbox::template::{
 };
 use crate::worker::create::SandboxWorkerCfg;
 
-/// The audit action of a move.
-pub const AUDIT_ACTION: &str = "admin.organization.standard_runtime";
-
 /// The standard runtime this deployment makes available: its runtime image
 /// and image disk are configured, and hosted egress, its VM's only network,
-/// is on. Startup, the create's choice and a move read this one function.
+/// is on. Startup and create checks read this one function.
 pub fn available(cfg: &SandboxWorkerCfg) -> Option<&StandardRuntime> {
     cfg.standard_runtime
         .as_ref()
@@ -31,45 +29,28 @@ pub fn available(cfg: &SandboxWorkerCfg) -> Option<&StandardRuntime> {
 }
 
 /// The profile a standard-tier create wants before checking whether the
-/// `standard` disk boots its image: `standard` when the organization is
-/// moved and the deployment makes it available, otherwise the deployment's
-/// own profile.
-pub fn wanted_profile(cfg: &SandboxWorkerCfg, organization_moved: bool) -> &str {
-    if organization_moved && available(cfg).is_some() {
-        RUNTIME_PROFILE_STANDARD
-    } else {
-        cfg.runtime_profile.trim()
-    }
+/// `standard` disk boots its image: always the deployment's configured default
+/// profile (`default_profile` in `SANDBOX_RUNTIME_CONFIG_JSON` or legacy
+/// `SANDBOX_RUNTIME_PROFILE`).
+pub fn wanted_profile(cfg: &SandboxWorkerCfg) -> &str {
+    cfg.runtime_profile.trim()
 }
 
 /// The profile a create records, decided once: `confidential` on the
-/// confidential tier; `standard` when the organization is moved and the
-/// deployment makes it available; otherwise the deployment's own profile.
-/// A `standard` VM boots only the image its disk was built from, so any other
-/// image records `commodity` ([`runtime_profile_of`]).
-pub fn create_profile<'a>(
-    cfg: &'a SandboxWorkerCfg,
-    isolation_tier: &str,
-    image: &str,
-    organization_moved: bool,
-) -> &'a str {
+/// confidential tier, otherwise the deployment's default profile (`standard`
+/// for all organizations in Dev and Production). A `standard` VM boots only
+/// the image its disk was built from, so any other image records `commodity`
+/// ([`runtime_profile_of`]).
+pub fn create_profile<'a>(cfg: &'a SandboxWorkerCfg, isolation_tier: &str, image: &str) -> &'a str {
     if isolation_tier == RUNTIME_PROFILE_CONFIDENTIAL {
         return RUNTIME_PROFILE_CONFIDENTIAL;
     }
-    let wanted = wanted_profile(cfg, organization_moved);
+    let wanted = wanted_profile(cfg);
     runtime_profile_of(wanted, cfg.standard_runtime.as_ref(), image)
 }
 
-/// Whether `org_id` is moved onto `standard`.
-pub async fn organization_moved(pool: &sqlx::PgPool, org_id: &str) -> AppResult<bool> {
-    sqlx::query_scalar("SELECT standard_runtime_enabled FROM organizations WHERE id = $1")
-        .bind(org_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("organization not found".into()))
-}
-
-/// A moved organization, as the admin list names it.
+/// An organization returned by the deprecated `ListStandardRuntimeOrganizations`
+/// admin RPC.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct MovedOrganization {
     pub organization_id: String,
@@ -77,93 +58,40 @@ pub struct MovedOrganization {
     pub name: String,
 }
 
-/// The organizations moved onto `standard`, by slug. Global administrators
-/// only.
-pub async fn list_core(pool: &sqlx::PgPool, actor: &AuthUser) -> AppResult<Vec<MovedOrganization>> {
+/// Deprecated compatibility handler for `ListStandardRuntimeOrganizations`:
+/// global administrators only. Returns every organization by slug when this
+/// deployment defaults to `standard`, or an empty list otherwise.
+pub async fn list_core(
+    pool: &sqlx::PgPool,
+    cfg: &SandboxWorkerCfg,
+    actor: &AuthUser,
+) -> AppResult<Vec<MovedOrganization>> {
     actor.require_global_admin()?;
+    if cfg.runtime_profile.trim() != RUNTIME_PROFILE_STANDARD || available(cfg).is_none() {
+        return Ok(Vec::new());
+    }
     Ok(sqlx::query_as(
         r#"SELECT id AS organization_id, slug, name FROM organizations
-            WHERE standard_runtime_enabled
             ORDER BY slug"#,
     )
     .fetch_all(pool)
     .await?)
 }
 
-/// While the deployment doesn't make `standard` available, no organization
-/// is moved onto it.
-fn unavailable() -> AppError {
+/// Deprecated compatibility refusal for `SetOrganizationStandardRuntime`:
+/// enforces global-administrator authentication first, then refuses the
+/// retired per-organization toggle with `failed_precondition`.
+pub fn set_retired(actor: &AuthUser) -> AppError {
+    if let Err(error) = actor.require_global_admin() {
+        return error;
+    }
     AppError::Coded {
         status: StatusCode::PRECONDITION_FAILED,
-        code: "standard_runtime_unavailable",
-        detail: "this deployment does not make the standard runtime available: it needs \
-                 SANDBOX_STANDARD_RUNTIME_IMAGE, SANDBOX_STANDARD_IMAGE_DISK and hosted egress on"
+        code: "standard_runtime_org_toggle_retired",
+        detail: "per-organization standard runtime gating has been retired; standard is \
+                 controlled by the deployment's default runtime profile for all organizations"
             .into(),
     }
-}
-
-/// Moves one organization onto `standard`, or back. Global administrators
-/// only; a move onto it is refused while the deployment doesn't make it
-/// available. The flag and its audit entry, naming the actor, the
-/// organization and the previous and new values, commit together. Setting
-/// the value it already has changes nothing. Returns the previous value.
-/// Only new creates follow it: an existing environment keeps its record.
-pub async fn set_core(
-    pool: &sqlx::PgPool,
-    cfg: &SandboxWorkerCfg,
-    actor: &AuthUser,
-    organization_id: &str,
-    enabled: bool,
-) -> AppResult<bool> {
-    actor.require_global_admin()?;
-    if enabled && available(cfg).is_none() {
-        return Err(unavailable());
-    }
-    let failure = |action: &'static str| {
-        move |error| {
-            tracing::error!(error = %error, action, "admin: organization standard runtime");
-            AppError::InternalMsg("failed to update the organization's standard runtime".into())
-        }
-    };
-    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
-    let previous: Option<bool> = sqlx::query_scalar(
-        "SELECT standard_runtime_enabled FROM organizations WHERE id = $1 FOR UPDATE",
-    )
-    .bind(organization_id)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(failure("read the organization"))?;
-    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
-    if previous == enabled {
-        return Ok(previous);
-    }
-    sqlx::query(
-        "UPDATE organizations SET standard_runtime_enabled = $2, updated_at = NOW() WHERE id = $1",
-    )
-    .bind(organization_id)
-    .bind(enabled)
-    .execute(&mut *transaction)
-    .await
-    .map_err(failure("update the organization"))?;
-    sqlx::query(
-        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
-           VALUES (gen_random_uuid()::text, NOW(), $1, $2, $3, 'warn')"#,
-    )
-    .bind(AUDIT_ACTION)
-    .bind(&actor.user_id)
-    .bind(serde_json::json!({
-        "organization_id": organization_id,
-        "previous": previous,
-        "standard_runtime_enabled": enabled,
-    }))
-    .execute(&mut *transaction)
-    .await
-    .map_err(failure("record the audit entry"))?;
-    transaction
-        .commit()
-        .await
-        .map_err(failure("commit the update"))?;
-    Ok(previous)
 }
 
 /// The environment a live Sandbox serves and its runtime class.

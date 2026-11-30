@@ -275,8 +275,7 @@ async fn assert_auth_boundary(harness: &Harness) {
             "SetOrganizationDedicatedCpu",
             json!({"organizationId": PRIMARY_ORG, "dedicatedCpu": true}),
         ),
-        // Nor move an organization onto `standard`, or list the moved ones
-        // (#5602).
+        // Nor call the deprecated per-org standard runtime RPCs (#5602, #6817).
         (
             "SetOrganizationStandardRuntime",
             json!({"organizationId": PRIMARY_ORG, "enabled": true}),
@@ -310,8 +309,8 @@ async fn assert_auth_boundary(harness: &Harness) {
         assert_connect_error(&denied, StatusCode::FORBIDDEN, "permission_denied", "");
     }
 
-    // A workload's token is no user credential: the move is refused before
-    // any handler runs (#5602).
+    // A workload's token is no user credential: the deprecated RPC is refused
+    // before any handler runs (#5602, #6817).
     let workload = harness
         .connect_json(
             ADMIN_SERVICE,
@@ -321,6 +320,18 @@ async fn assert_auth_boundary(harness: &Harness) {
         )
         .await;
     assert_connect_error(&workload, StatusCode::UNAUTHORIZED, "unauthenticated", "");
+
+    // Per-organization standard runtime toggling is retired even for a global
+    // admin (#6817).
+    let retired = harness
+        .connect_json(
+            ADMIN_SERVICE,
+            "SetOrganizationStandardRuntime",
+            json!({"organizationId": PRIMARY_ORG, "enabled": true}),
+            Auth::GlobalAdmin,
+        )
+        .await;
+    assert_connect_error(&retired, StatusCode::BAD_REQUEST, "failed_precondition", "");
 }
 
 async fn assert_resize_contract(harness: &Harness) {

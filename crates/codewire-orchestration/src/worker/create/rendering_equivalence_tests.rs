@@ -628,7 +628,6 @@ fn every_environment_renders_as_before() {
                         &cfg,
                         &env.isolation_tier,
                         image,
-                        false,
                     )
                     .to_owned(),
                     ..env.clone()

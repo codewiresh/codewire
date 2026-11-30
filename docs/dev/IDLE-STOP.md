@@ -41,11 +41,11 @@ The Sandbox is active in any minute in which one of these happens:
 
 - **CPU:** the Sandbox used at least 10% of one vCPU, 6 seconds of CPU time
   in the minute. The daemon samples the CPU every minute. A cloud Sandbox
-  runs under Kata (`commodity` or `confidential`), one VM to a Sandbox, so
+  runs one VM to a Sandbox (`standard`, `commodity` or `confidential`), so
   the daemon reads the guest kernel's `/proc/stat` (user, nice, system, irq
   and softirq time), which counts every process in the Sandbox. That
-  includes its Docker containers, which run in the `dind` container, outside
-  the workspace container's own cgroup. Under `runc`, used only for
+  includes its Docker containers, which run inside the VM outside the
+  workspace process's own cgroup. Under `runc`, used only for
   diagnostics such as Kind, the kernel is the host's, so only the workspace
   container's own cgroup counts (`cpu.stat`, `usage_usec`), without Docker.
   An idle guest uses under 2 seconds a minute (Dev, 2026-11-21). A busy
@@ -88,7 +88,7 @@ the Sandbox or its agent is doing.
 
 | Signal | Recorded by | Where |
 | --- | --- | --- |
-| CPU | the Sandbox's daemon, each minute: the guest kernel's CPU under Kata, the workspace container's cgroup under runc | its last active minute, which it reports to the worker |
+| CPU | the Sandbox's daemon, each minute: the guest kernel's CPU in a VM (`standard`, `commodity`, `confidential`), the workspace container's cgroup under `runc` | its last active minute, which it reports to the worker |
 | Terminal input or output: sessions, shells, the browser terminal, SSH channels | the daemon, which carries all of them | the same last active minute |
 | An SSH login or a new tailnet connection | the daemon, which accepts it | the same last active minute |
 | A managed agent's turn | the agent driver in the Sandbox, as session output the daemon carries | the same last active minute, once a minute while the turn runs, for at most 24 hours of one turn |

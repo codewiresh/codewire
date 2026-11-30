@@ -5,7 +5,6 @@ use super::*;
 fn submission(
     confidential: (Option<bool>, bool),
     systemd: (Option<bool>, bool),
-    standard: (Option<bool>, bool),
     dedicated_cpu: (Option<bool>, bool),
     agent_chat: (Option<bool>, bool),
 ) -> FeaturesSubmission {
@@ -18,8 +17,6 @@ fn submission(
         confidential: checked(confidential.1),
         systemd_was: systemd.0,
         systemd: checked(systemd.1),
-        standard_was: standard.0,
-        standard: checked(standard.1),
         dedicated_cpu_was: dedicated_cpu.0,
         dedicated_cpu: checked(dedicated_cpu.1),
         agent_chat_was: agent_chat.0,
@@ -32,7 +29,6 @@ fn submission(
 #[test]
 fn automations_has_its_own_switch() {
     let mut form = submission(
-        (None, false),
         (None, false),
         (None, false),
         (None, false),
@@ -53,37 +49,30 @@ fn only_the_switches_whose_box_differs_from_the_page_are_changed() {
     let unchanged = submission(
         (Some(true), true),
         (Some(false), false),
-        (Some(false), false),
         (Some(true), true),
         (Some(false), false),
     );
     assert_eq!(changes(&unchanged), []);
 
-    // Three boxes changed, in the list's order.
+    // Two boxes changed, in the list's order.
     let moved = submission(
         (Some(true), true),
         (Some(false), false),
-        (Some(false), true),
         (Some(true), false),
         (Some(false), true),
     );
     assert_eq!(
         changes(&moved),
-        [
-            (Feature::Standard, true),
-            (Feature::DedicatedCpu, false),
-            (Feature::AgentChat, true),
-        ]
+        [(Feature::DedicatedCpu, false), (Feature::AgentChat, true)]
     );
 }
 
 #[test]
 fn a_switch_the_page_could_not_read_is_never_changed() {
-    // No value shown for confidential or standard: their boxes are ignored.
+    // No value shown for confidential: its box is ignored.
     let partial = submission(
         (None, true),
         (Some(true), false),
-        (None, true),
         (Some(false), false),
         (Some(false), false),
     );

@@ -19,7 +19,9 @@ use sqlx::PgPool;
 use super::WorkerContext;
 use crate::api::environment_daemon::{DaemonActivity, environment_daemon_activity_for_worker};
 use crate::lifecycle::{PgLifecycleStore, Service};
-use crate::sandbox::template::{RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD,
+};
 
 /// `on` or `off`. Unset or empty is off.
 pub const IDLE_STOP_ENV: &str = "CODEWIRE_IDLE_STOP";
@@ -68,15 +70,15 @@ pub(crate) const NO_OPEN_REQUEST: &str = r#"NOT EXISTS (
         WHERE r.organization_id = e.org_id AND r.environment_id = e.id
           AND r.terminal_at IS NULL AND r.admitted_at > NOW() - interval '24 hours')"#;
 
-/// Whether the guest kernel's CPU is this Sandbox's own. Under Kata
-/// (`commodity`, `confidential`) each Sandbox is one VM, so the guest's CPU
-/// counts its Docker container, which runs beside the workspace in a cgroup
-/// of its own. Under `runc` or `none`, which only diagnostics use, the kernel
-/// is the host's, so only the workspace container's CPU counts.
+/// Whether the guest kernel's CPU is this Sandbox's own. Under VM profiles
+/// (`standard`, `commodity`, `confidential`) each Sandbox is one VM, so the
+/// guest's CPU counts every process including its Docker containers. Under
+/// `runc` or `none`, which only diagnostics use, the kernel is the host's, so
+/// only the workspace container's CPU counts.
 pub(crate) fn counts_guest_cpu(runtime_profile: &str) -> bool {
     matches!(
         runtime_profile.trim(),
-        RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL
     )
 }
 

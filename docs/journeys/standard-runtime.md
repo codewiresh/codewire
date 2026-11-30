@@ -27,7 +27,7 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 | `standard-stop-start` | not yet observed | steps 1 to 3 observed 2026-11-24 and 2026-11-26 (`#5602`); step 4 not yet | not yet observed |
 | `standard-admission` | not yet observed | observed 2026-11-26 (all 12 refusal cases vs passing baseline via live `--dry-run=server`, `#5602`) | not yet observed |
 | `standard-beside-commodity` | not yet observed | step 2 observed 2026-11-26 (custom `--image` fallback to `commodity`, `#5602`); step 1 not yet | not yet observed |
-| `standard-organization-move` | not yet observed | not yet observed | not yet observed |
+| `standard-all-orgs-default` | not yet observed | not yet observed | not yet observed |
 | `standard-suspend` | not yet observed | not yet observed | not yet observed |
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
 | `standard-hibernate` | not yet observed | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
@@ -35,9 +35,8 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 
 ## Before the walk
 
-- The walking organization is on `standard`. No command sets an
-  organization's profile yet (#5602); until one exists the walk runs on a
-  surface whose configured profile is `standard`, and the record says so.
+- Dev and Production run with `default_profile: "standard"` for all
+  organizations (#6817); no per-organization toggle or opt-in is needed.
 - Hosted egress is on for the surface. Without it a `standard` sandbox has no
   network at all and `standard-network` fails for the wrong reason.
 - On Dev, walk as the Dev smoke identity
@@ -334,42 +333,43 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
   stopping and starting after its organization moves to `standard`) is not
   yet observed.
 
-## `standard-organization-move`: one organization moves, the others don't
+## `standard-all-orgs-default`: every organization defaults to `standard` with no per-org checkbox
 
-Built, not yet observed (#5602): the per-organization selector.
+Built, not yet observed (#6817): `standard` is unconditionally the default
+runtime for all organizations whenever the deployment sets
+`default_profile: "standard"` (Dev and Production), and per-organization
+checkbox gating is retired.
 
-- **Entry points:** a global admin's `SetOrganizationStandardRuntime` and
-  `ListStandardRuntimeOrganizations`, or the "Standard runtime" checkbox on the
-  admin organization page; `cw --cloud create` in a moved and in an unmoved
-  organization.
+- **Entry points:** `cw --cloud create` in any existing or newly created
+  organization; the admin organization page (`/admin/organizations/<id>/`);
+  the deprecated `SetOrganizationStandardRuntime` and
+  `ListStandardRuntimeOrganizations` AdminService RPCs.
 - **States to exercise:**
-  - the flag turned on while the deployment offers `standard`, and again while
-    it doesn't, which is refused;
-  - a create in each organization;
-  - a sandbox created before the move, stopped and started after it;
-  - the flag turned off again;
-  - an organization admin or an API key trying to set the flag, which is refused.
-- **Driving it:** as the global admin, set the flag for the walking
-  organization and list the moved organizations. Then:
-  1. `cw --cloud create --name std-m` in it, and `--name std-u` in an unmoved
-     organization; the operator reads each Pod's RuntimeClass.
-  2. Stop and start a sandbox that existed before the move; the operator reads
-     its RuntimeClass.
-  3. Turn the flag off and start `std-m` again.
-  4. On a surface whose deployment has no `standard` settings (Kind with
-     both `SANDBOX_STANDARD_*` unset), the global admin's set of the flag is
-     refused, and the organization's flag reads unchanged.
+  - a create in an existing organization and in a newly created organization,
+    without any per-org toggle;
+  - the admin organization page shows no "Standard runtime" checkbox;
+  - a legacy `commodity` sandbox still lists, inspects, stops, starts and
+    destroys on `commodity`;
+  - a global admin calling the deprecated `SetOrganizationStandardRuntime` RPC
+    is refused with `failed_precondition` (`standard_runtime_org_toggle_retired`),
+    and an organization admin or API key is refused with `permission_denied`.
+- **Driving it:**
+  1. `cw --cloud create --name std-default` in a fresh organization with no
+     admin opt-in; the operator reads its Pod's RuntimeClass.
+  2. Open `/admin/organizations/<id>/` as a global admin and confirm no
+     "Standard runtime" checkbox is rendered.
+  3. Stop, inspect and start (or destroy) a legacy `commodity` sandbox; the
+     operator confirms its RuntimeClass stays `commodity`.
+  4. Call `SetOrganizationStandardRuntime` as a global admin and confirm
+     `failed_precondition`; call it as a non-global-admin or API key and
+     confirm `permission_denied`.
 - **Proof:**
-  - `std-m` is `standard` and `std-u` is the default;
-  - the older sandbox keeps its profile across the move;
-  - `std-m` still starts on `standard` after the flag is turned off;
-  - on the surface without `standard`, the set is refused and the flag is
-    unchanged;
-  - each flag change has its audit entry, naming the admin, the organization
-    and the new value;
-  - the refused attempts change nothing and leave no change-audit entry,
-    but each emits the auth layer's denial log line, naming the caller, the
-    method and the reason.
+  - `std-default` runs on RuntimeClass `standard` with no org-level opt-in;
+  - the admin organization page renders no Standard runtime checkbox;
+  - the legacy `commodity` sandbox stays on `commodity` and completes lifecycle
+    operations cleanly;
+  - `SetOrganizationStandardRuntime` rejects global-admin mutations with
+    `failed_precondition` and non-admin/API-key callers with `permission_denied`.
 - **Observed:** not yet observed.
 
 ## `standard-suspend`: an idle sandbox's VM pauses in its Pod and any use resumes it

@@ -217,7 +217,7 @@ all three.
 
 | Placement | Create | Runs on | Isolation | Daemon |
 | --- | --- | --- | --- | --- |
-| Hosted sandbox | `cw create --name app --image workspace` | the platform, on Kubernetes | one VM per environment (Kata Containers) | `cw __hosted-daemon` in the workspace container |
+| Hosted sandbox | `cw create --name app --image workspace` | the platform, on Kubernetes | one VM per environment (`standard` Cloud Hypervisor VM; legacy `commodity` Kata) | `cw __hosted-daemon` in the workspace container |
 | Local VM | `cw create --local --name app --path .` | an x86_64 Linux machine (Cloud Hypervisor on KVM) or an Apple Silicon Mac (Virtualization.framework) | one VM per environment | the same guest daemon from the pinned runtime |
 | Trusted host | `cw create --local --type host --name app --path .` | the user's machine, as their own user | none: process ownership only | a host daemon owned by the user |
 
@@ -499,10 +499,13 @@ detail; this section states the contract.
   `workspace` container running the user's image and a guest-local `dind`
   container. The node's container runtime socket is never mounted or proxied
   into a sandbox.
-- **A runtime profile** selects the RuntimeClass: `commodity` is Kata
-  Containers with Cloud Hypervisor and the normal profile; `confidential` is
-  Kata with QEMU-SNP on eligible nodes; `runc` and `none` are diagnostic only
-  and refused for managed creation unless
+- **A runtime profile** selects the RuntimeClass: `standard` (Codewire's own
+  Cloud Hypervisor VM runtime inside the Pod, no Kata) is the default runtime
+  profile for all organizations in Dev and Production (#6817); legacy
+  `commodity` (Kata Containers with Cloud Hypervisor) remains supported for
+  existing Sandboxes and custom user images whose disk is not yet built for
+  `standard`; `confidential` is Kata with QEMU-SNP on eligible nodes; `runc`
+  and `none` are diagnostic only and refused for managed creation unless
   `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`
   ([docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md](docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md)).
 - **The daemon binds before it listens.** The workspace Pod carries no
@@ -568,7 +571,7 @@ detail; this section states the contract.
   port; ports 2222, 5901 and 9222 are reserved
   ([docs/dev/SANDBOX-PREVIEWS.md](docs/dev/SANDBOX-PREVIEWS.md)).
 
-Target, not shipped (#5602): a third managed runtime profile, `standard`,
+The default managed runtime profile, `standard` (#5602, #6817),
 runs the environment in a VM that Codewire's own runtime starts inside the
 Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
 ([section 5](#5-local-vms-and-trusted-hosts)). Kata is not involved.
@@ -672,30 +675,30 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
   workspace. Docker's data has a disk of its own on the volume, half the room
   the VM's disks share; a missing one is made afresh, since its data is
   disposable. The disks together never exceed the volume.
-- **Beside the other profiles.** `commodity` and `confidential` do not
-  change. A profile is chosen for an organization, an environment keeps the
-  profile it was created on, and nothing is converted. Until `standard` can
-  run a user's own image, an environment that names one is created on
-  `commodity`.
-- **Moving one organization** (target, not built). The deployment's
-  `standard` settings make the profile available, and `SANDBOX_RUNTIME_PROFILE`
-  stays the default for every organization that is not moved. A global admin
-  moves an organization with its `standard_runtime_enabled` flag, set only
-  from a global admin's signed-in session and never from an API key, whoever
-  owns it; the method itself enforces that. The flag
-  refuses to turn on while the deployment has no `standard`, and each change
-  commits together with its audit entry. A create decides its profile once,
-  in this order:
+- **Beside the other profiles.** Legacy `commodity` and `confidential`
+  Sandboxes do not change. An environment keeps the profile it was created on,
+  and nothing is converted. Until `standard` can run a user's own image, an
+  environment that names one is created on `commodity`.
+- **Deployment-wide default (all organizations, #6817).** When a deployment's
+  `default_profile` (`SANDBOX_RUNTIME_CONFIG_JSON` or legacy
+  `SANDBOX_RUNTIME_PROFILE`) is `standard`, every organization — existing and
+  new — defaults to `standard` unconditionally, with no per-organization opt-in
+  checkbox or flag. Per-organization `standard` runtime gating is retired: the
+  admin organization page carries no Standard runtime toggle, and the
+  deprecated `SetOrganizationStandardRuntime` RPC refuses mutations with
+  `failed_precondition`. A create decides its profile once, in this order:
   1. the confidential tier is `confidential`;
-  2. a moved organization's create from the workspace image is `standard`;
-  3. anything else gets the default.
+  2. any other create from the workspace image gets the deployment's
+     `default_profile` (`standard` in Dev and Production);
+  3. an image not booted by the `standard` disk falls back to `commodity`.
 
   The environment records that profile, and a database trigger keeps the
-  record from changing. Every later render, start, restore and warm-pool
-  claim reads the record, never the flag or the current disk.
-  - Turning the flag on or off changes only new creates.
+  record from changing. Every later render, start, stop, destroy, restore and
+  warm-pool claim reads the record, never the current default or disk.
+  - Existing legacy `commodity` Sandboxes continue to list, inspect, stop,
+    start and destroy on `commodity`.
   - Clone, fork and restore into a new environment decide again under the
-    destination organization's flag.
+    deployment's current default profile.
   - An environment whose recorded profile the deployment no longer offers is
     refused at start, never moved.
 - **Suspend and hibernate** (`standard` only):
@@ -1587,7 +1590,7 @@ pin.
 
 | Boundary | Enforced by | What it means |
 | --- | --- | --- |
-| VM per environment | Kata RuntimeClass (hosted); Cloud Hypervisor or Virtualization.framework (local) | A workload's kernel is its own. Docker runs inside the same VM. The node's or host's container runtime never reaches an environment. |
+| VM per environment | `standard` Cloud Hypervisor VM RuntimeClass (hosted default; legacy Kata RuntimeClass for `commodity`/`confidential`); Cloud Hypervisor or Virtualization.framework (local) | A workload's kernel is its own. Docker runs inside the same VM. The node's or host's container runtime never reaches an environment. |
 | Daemon admission | NetworkPolicy and the daemon credential (hosted); the owner-only socket (local) | Only orchestration reaches 7777 and 2222 in a hosted Pod; outside broker mode only the world reaches UDP 31000, and in broker mode nothing outside the platform reaches the Pod. Every daemon RPC carries the bound Pod's credential. |
 | Identity-free Pod | The template renderer and the `identity-free-workspace` policy guard | A workspace Pod carries no daemon token, environment ID or secret, only a Pod-bound binding token (600 s) that grants its own binding and nothing else; `automountServiceAccountToken` is false. |
 | Credential non-disclosure | The credential service's broker (hosted), the host authority (local) | Provider material stays outside the environment behind a transparent HTTP proxy that injects and redacts the credential, an SSH signer that returns only signatures, and a repository executor. The relay legs carry typed requests and ciphertext. |

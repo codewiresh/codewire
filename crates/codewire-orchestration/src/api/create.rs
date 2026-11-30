@@ -383,10 +383,10 @@ fn validate_environment_repository_mounts(
 }
 
 /// A repository at /workspace itself needs a workspace that starts empty
-/// (#4027): a standard commodity workspace, whose `/workspace` is its disk's
-/// `workspace/` folder (#4026). Anywhere else /workspace holds the home's
-/// files, and the setup worker never cleans it; a confidential workspace gets
-/// the layout with #4093.
+/// (#4027): a standard-tier `standard` or `commodity` workspace, whose
+/// `/workspace` is its disk's empty `workspace/` folder (#4026, #5602).
+/// Anywhere else /workspace holds the home's files, and the setup worker never
+/// cleans it; a confidential workspace gets the layout with #4093.
 fn validate_workspace_root_repository(
     repositories: &[codewire_project::RepositorySpec],
     isolation_tier: &str,
@@ -396,7 +396,11 @@ fn validate_workspace_root_repository(
         .iter()
         .any(|repository| repository.destination == codewire_project::WORKSPACE_ROOT);
     let empty_workspace = isolation_tier == "standard"
-        && runtime_profile.trim() == crate::sandbox::template::RUNTIME_PROFILE_COMMODITY;
+        && matches!(
+            runtime_profile.trim(),
+            crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+                | crate::sandbox::template::RUNTIME_PROFILE_COMMODITY
+        );
     if !at_root || empty_workspace {
         return Ok(());
     }
@@ -486,14 +490,14 @@ fn create_isolation_tier(
 pub(super) struct RecordedRuntime {
     /// A systemd workspace (docs/dev/SYSTEMD-WORKSPACE.md).
     pub(super) systemd_workspace: bool,
-    /// The profile its create chose under its organization's move
+    /// The profile its create chose under the deployment's default profile
     /// ([`crate::sandbox::standard_move::create_profile`]).
     pub(super) profile: String,
 }
 
 /// Resolve the normalized image a create stores: on a hosted, non-fork,
-/// standard-tier create whose wanted profile is `standard` over a systemd
-/// disk, the canonical default workspace image resolves to that disk's
+/// standard-tier create whose deployment default profile is `standard` over a
+/// systemd disk, the canonical default workspace image resolves to that disk's
 /// systemd workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the
 /// `standard` profile").
 pub(crate) fn resolve_create_workspace_image(
@@ -502,7 +506,6 @@ pub(crate) fn resolve_create_workspace_image(
     isolation_tier: &str,
     placed_on_host: bool,
     from_snapshot: bool,
-    organization_moved: bool,
 ) -> String {
     let normalized = normalize_image_ref(image_ref);
     if isolation_tier == "standard"
@@ -510,7 +513,7 @@ pub(crate) fn resolve_create_workspace_image(
         && !from_snapshot
         && crate::sandbox::is_canonical_workspace_runtime_image(&normalized)
     {
-        let wanted = crate::sandbox::standard_move::wanted_profile(cfg, organization_moved);
+        let wanted = crate::sandbox::standard_move::wanted_profile(cfg);
         return crate::sandbox::template::default_workspace_image(
             wanted,
             cfg.standard_runtime.as_ref(),
@@ -521,8 +524,8 @@ pub(crate) fn resolve_create_workspace_image(
     normalized
 }
 
-/// The profile the create records, under its organization's move onto
-/// `standard`, and whether it makes a systemd workspace on it, admitted
+/// The profile the create records, under the deployment's default profile,
+/// and whether it makes a systemd workspace on it, admitted
 /// ([`crate::sandbox::systemd_workspace::admit_create`]).
 async fn admit_runtime_create(
     state: &ApiState,
@@ -531,7 +534,6 @@ async fn admit_runtime_create(
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
 ) -> AppResult<RecordedRuntime> {
-    let moved = crate::sandbox::standard_move::organization_moved(&state.pool, org_id).await?;
     if !body.project_spec.image.is_empty() {
         body.project_spec.image = resolve_create_workspace_image(
             &body.project_spec.image,
@@ -539,16 +541,11 @@ async fn admit_runtime_create(
             isolation_tier,
             body.placement_host.is_some(),
             body.source_snapshot_id.is_some(),
-            moved,
         );
     }
     let image = &body.project_spec.image;
-    let profile = crate::sandbox::standard_move::create_profile(
-        &state.sandbox_cfg,
-        isolation_tier,
-        image,
-        moved,
-    );
+    let profile =
+        crate::sandbox::standard_move::create_profile(&state.sandbox_cfg, isolation_tier, image);
     let create = crate::sandbox::systemd_workspace::CreateKind {
         image,
         isolation_tier,
@@ -1417,9 +1414,9 @@ mod tests {
     use super::*;
     use crate::api::environments::get_org_quota;
 
-    /// #4027: a repository at /workspace only where /workspace starts empty.
+    /// #4027, #6817: a repository at /workspace only where /workspace starts empty.
     #[test]
-    fn a_repository_at_the_workspace_root_needs_a_standard_commodity_workspace() {
+    fn a_repository_at_the_workspace_root_needs_a_standard_or_commodity_workspace() {
         let repository = |destination: &str| codewire_project::RepositorySpec {
             source: "https://example.test/org/app.git".into(),
             destination: destination.into(),
@@ -1434,8 +1431,13 @@ mod tests {
         };
         let root = [repository("/workspace"), repository("/workspace/lib")];
         let below = [repository("/workspace/app")];
+        assert_eq!(code(&root, "standard", "standard"), "ok");
         assert_eq!(code(&root, "standard", "commodity"), "ok");
-        for (tier, profile) in [("standard", "runc"), ("confidential", "commodity")] {
+        for (tier, profile) in [
+            ("standard", "runc"),
+            ("confidential", "standard"),
+            ("confidential", "commodity"),
+        ] {
             assert_eq!(
                 code(&root, tier, profile),
                 "workspace_root_repository_unavailable",
@@ -2586,107 +2588,36 @@ credentials: {profile: user/work}
             canonical,
         ] {
             assert_eq!(
-                resolve_create_workspace_image(
-                    input,
-                    &standard_cfg,
-                    "standard",
-                    false,
-                    false,
-                    false
-                ),
+                resolve_create_workspace_image(input, &standard_cfg, "standard", false, false),
                 SYSTEMD_IMAGE
             );
         }
         // Custom images, confidential, host placement, and snapshot forks never rewrite.
         assert_eq!(
-            resolve_create_workspace_image(
-                "python:3.12",
-                &standard_cfg,
-                "standard",
-                false,
-                false,
-                false
-            ),
+            resolve_create_workspace_image("python:3.12", &standard_cfg, "standard", false, false),
             "python:3.12"
         );
         assert_eq!(
-            resolve_create_workspace_image(
-                canonical,
-                &standard_cfg,
-                "confidential",
-                false,
-                false,
-                false
-            ),
+            resolve_create_workspace_image(canonical, &standard_cfg, "confidential", false, false),
             canonical
         );
         assert_eq!(
-            resolve_create_workspace_image(
-                canonical,
-                &standard_cfg,
-                "standard",
-                true,
-                false,
-                false
-            ),
+            resolve_create_workspace_image(canonical, &standard_cfg, "standard", true, false),
             canonical
         );
         assert_eq!(
-            resolve_create_workspace_image(
-                canonical,
-                &standard_cfg,
-                "standard",
-                false,
-                true,
-                false
-            ),
+            resolve_create_workspace_image(canonical, &standard_cfg, "standard", false, true),
             canonical
         );
-        // On a `commodity` deployment, only a moved org (with hosted egress on) resolves to systemd.
-        let mut commodity_cfg = SandboxWorkerCfg {
+        // On a `commodity` deployment, canonical creates keep the canonical image (no per-org move).
+        let commodity_cfg = SandboxWorkerCfg {
             runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
             standard_runtime: systemd_rt,
             ..SandboxWorkerCfg::default()
         };
         assert_eq!(
-            resolve_create_workspace_image(
-                canonical,
-                &commodity_cfg,
-                "standard",
-                false,
-                false,
-                false
-            ),
+            resolve_create_workspace_image(canonical, &commodity_cfg, "standard", false, false),
             canonical
-        );
-        commodity_cfg.hosted_egress = crate::egress::own_mode::HostedEgress::on(
-            crate::sandbox::template::HostedEgressTemplate {
-                stream_addr: "198.51.100.10:8089".into(),
-                binding_addr: "198.51.100.11:8443".into(),
-                fence_revision: "1".into(),
-                gateway: crate::sandbox::template::GatewayPeer {
-                    namespace: "envoy-gateway-system".into(),
-                    gateway_name: "codewire".into(),
-                    gateway_namespace: "codewire".into(),
-                    port: 443,
-                },
-                derp_tls_port: 443,
-                gateway_addr: "198.51.100.12:443".into(),
-                derp_addr: "derp.example.invalid=198.51.100.13:443".into(),
-                cluster_dns_ip: "198.51.100.53".into(),
-                udp_relay_peers: Vec::new(),
-            },
-        );
-        assert_eq!(
-            resolve_create_workspace_image(
-                canonical,
-                &commodity_cfg,
-                "standard",
-                false,
-                false,
-                true
-            ),
-            SYSTEMD_IMAGE
         );
     }
 

@@ -77,45 +77,30 @@ fn standard_is_available_only_with_its_runtime_its_disk_and_hosted_egress() {
 }
 
 #[test]
-fn a_create_records_its_profile_from_the_tier_the_move_and_the_image() {
+fn a_create_records_its_profile_from_the_deployment_default_the_tier_and_the_image() {
     let canonical = crate::sandbox::canonical_workspace_runtime_image();
-    let commodity = cfg(RUNTIME_PROFILE_COMMODITY, true, true);
-    for (cfg, tier, image, moved, expected) in [
-        // A moved organization's canonical create runs on `standard`.
-        (&commodity, "standard", canonical, true, "standard"),
-        // Any other image is `commodity`: the VM boots only its disk's image.
-        (&commodity, "standard", OTHER_IMAGE, true, "commodity"),
-        // An organization that is not moved keeps the deployment's default.
-        (&commodity, "standard", canonical, false, "commodity"),
-        // Confidential stays confidential in a moved organization.
-        (&commodity, "confidential", canonical, true, "confidential"),
-    ] {
-        assert_eq!(
-            create_profile(cfg, tier, image, moved),
-            expected,
-            "{tier} {image} {moved}"
-        );
-    }
-    // A moved organization on a deployment without `standard` stays on the
-    // default.
-    let unavailable = cfg(RUNTIME_PROFILE_COMMODITY, true, false);
-    assert_eq!(
-        create_profile(&unavailable, "standard", canonical, true),
-        "commodity"
-    );
-    // `standard` as the default is every organization's.
     let standard = cfg(RUNTIME_PROFILE_STANDARD, true, true);
-    assert_eq!(
-        create_profile(&standard, "standard", canonical, false),
-        "standard"
-    );
+    let commodity = cfg(RUNTIME_PROFILE_COMMODITY, true, true);
+    for (cfg, tier, image, expected) in [
+        // When default_profile is `standard`, every organization's canonical create runs on `standard`.
+        (&standard, "standard", canonical, "standard"),
+        // Any other image falls back to `commodity`: the VM boots only its disk's image.
+        (&standard, "standard", OTHER_IMAGE, "commodity"),
+        // Confidential stays confidential on a `standard` deployment.
+        (&standard, "confidential", canonical, "confidential"),
+        // On a `commodity` deployment, creates use `commodity` (no per-org standard override).
+        (&commodity, "standard", canonical, "commodity"),
+        (&commodity, "confidential", canonical, "confidential"),
+    ] {
+        assert_eq!(create_profile(cfg, tier, image), expected, "{tier} {image}");
+    }
     // A local Kind deployment records its diagnostic profile.
     let kind = cfg("none", false, false);
-    assert_eq!(create_profile(&kind, "standard", canonical, true), "none");
+    assert_eq!(create_profile(&kind, "standard", canonical), "none");
     // A deployment that names no profile records none, and its starts are
     // refused as before: the create itself still reaches its own checks.
     let unprofiled = cfg("", false, false);
-    assert_eq!(create_profile(&unprofiled, "standard", canonical, true), "");
+    assert_eq!(create_profile(&unprofiled, "standard", canonical), "");
 }
 
 #[test]
@@ -154,42 +139,35 @@ fn lazy_pool() -> sqlx::PgPool {
 }
 
 #[tokio::test]
-async fn only_a_global_administrator_moves_or_lists_an_organization() {
+async fn only_a_global_administrator_may_call_retired_standard_admin_rpcs() {
     let pool = lazy_pool();
-    let available = cfg(RUNTIME_PROFILE_COMMODITY, true, true);
+    let standard = cfg(RUNTIME_PROFILE_STANDARD, true, true);
     // An organization administrator, and an API key even of a global
     // administrator, are refused before the database is read.
     for caller in [user(false, false), user(true, true)] {
-        let refused = set_core(&pool, &available, &caller, "org", true)
-            .await
-            .expect_err("a move by a caller who is not a global administrator");
+        let refused = set_retired(&caller);
         assert!(
             matches!(refused, AppError::Forbidden | AppError::Coded { .. }),
             "{refused:?}"
         );
-        assert!(list_core(&pool, &caller).await.is_err());
+        assert!(list_core(&pool, &standard, &caller).await.is_err());
     }
 }
 
-#[tokio::test]
-async fn no_organization_is_moved_onto_standard_while_the_deployment_lacks_it() {
-    let pool = lazy_pool();
-    for unavailable in [
-        cfg(RUNTIME_PROFILE_COMMODITY, false, true),
-        cfg(RUNTIME_PROFILE_COMMODITY, true, false),
-    ] {
-        let refused = set_core(&pool, &unavailable, &user(true, false), "org", true)
-            .await
-            .expect_err("a move onto an unavailable standard");
-        assert!(
-            matches!(
-                &refused,
-                AppError::Coded {
-                    code: "standard_runtime_unavailable",
-                    ..
-                }
-            ),
-            "{refused:?}"
-        );
-    }
+#[test]
+fn per_organization_standard_runtime_toggle_is_retired_for_global_admins() {
+    let refused = set_retired(&user(true, false));
+    assert!(
+        matches!(
+            &refused,
+            AppError::Coded {
+                status: StatusCode::PRECONDITION_FAILED,
+                code: "standard_runtime_org_toggle_retired",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let wire = codewire_server_core::connect::app_error_to_wire(&refused, None);
+    assert_eq!(wire.code, connectrpc::ErrorCode::FailedPrecondition);
 }

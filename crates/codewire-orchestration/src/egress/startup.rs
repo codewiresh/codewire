@@ -27,13 +27,13 @@ pub async fn configure(
         enabled: startup.settings.enabled,
         broker: startup.template,
     };
-    // The standard runtime (#5602), read and validated whenever it is set,
-    // on any profile: a moved organization uses it on a `commodity`
-    // deployment. When SANDBOX_RUNTIME_CONFIG_JSON is set, `cfg.standard_runtime`
-    // was already populated from it; otherwise fall back to the legacy env vars.
-    // As the default it needs its runtime, its image disk and hosted egress,
-    // its VM's only network, and every environment's record must agree with
-    // its live Sandbox.
+    // The standard runtime (#5602, #6817), read and validated whenever it is
+    // set, on any profile so existing `standard` Sandboxes remain servable even
+    // across rollbacks. When SANDBOX_RUNTIME_CONFIG_JSON is set,
+    // `cfg.standard_runtime` was already populated from it; otherwise fall back
+    // to the legacy env vars. As the default it needs its runtime, its image
+    // disk and hosted egress, its VM's only network, and every environment's
+    // record must agree with its live Sandbox.
     if cfg.runtime_config.is_none() {
         cfg.standard_runtime = StandardRuntime::from_env()
             .map_err(anyhow::Error::msg)

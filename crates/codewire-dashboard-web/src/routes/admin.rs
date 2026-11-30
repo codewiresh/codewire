@@ -1260,10 +1260,6 @@ fn quota_error(value: &str) -> &'static str {
         }
         "confidential-unavailable" => "Confidential environments are temporarily unavailable.",
         "systemd-unavailable" => "Systemd workspaces are temporarily unavailable.",
-        "standard-unavailable" => "The standard runtime setting is temporarily unavailable.",
-        "standard-not-offered" => {
-            "This deployment doesn't offer the standard runtime, so no organization can use it."
-        }
         _ => "",
     }
 }

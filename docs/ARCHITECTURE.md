@@ -32,9 +32,9 @@ orchestration, which this document describes for the hosted platform.
    agent-sandbox controller (kubernetes-sigs) -> Pod
             |
    RuntimeClass from the runtime profile
-     commodity: Kata + Cloud Hypervisor     confidential: Kata + QEMU-SNP
+     standard: Codewire VM (Cloud Hypervisor)   legacy commodity: Kata + CLH   confidential: Kata + QEMU-SNP
             |
-   Pod: workspace container (cw __hosted-daemon) + dind container
+   Pod: workspace container (standard: pod-runtime VM; legacy commodity: workspace + dind)
 ```
 
 Services, all in `crates/` (see `crates/README.md` for the full map):
@@ -96,10 +96,15 @@ start is cold. Confidential environments are never pooled.
 ### Runtime profiles
 
 A product-level runtime profile selects the RuntimeClass and capability
-defaults (`SANDBOX_RUNTIME_PROFILE`):
+defaults (`SANDBOX_RUNTIME_CONFIG_JSON` `default_profile`, or legacy
+`SANDBOX_RUNTIME_PROFILE`):
 
-- `commodity`: Kata Containers with Cloud Hypervisor (`kata-clh`); the normal
-  profile.
+- `standard`: Codewire's own Cloud Hypervisor VM runtime inside a non-root
+  container; the default profile for all organizations in Dev and Production
+  (#6817).
+- `commodity`: legacy Kata Containers with Cloud Hypervisor (`kata-clh`), kept
+  for existing `commodity` Sandboxes and custom images without a `standard`
+  disk.
 - `confidential`: Kata with QEMU-SNP on SNP-capable nodes; attestation and
   secret release are separate gates.
 - `runc` / `none`: diagnostics only; managed creation refuses them unless

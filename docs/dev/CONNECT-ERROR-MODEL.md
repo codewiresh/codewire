@@ -45,6 +45,7 @@ it.
 | 403 (including non-member organization access and the admin check) | `permission_denied` | `ErrorInfo` |
 | 404 | `not_found` | none |
 | 409 conflict | `already_exists` for a create collision; `failed_precondition` for a lifecycle-state conflict (for example, stop on a deleting environment) | `ErrorInfo.reason` |
+| 412 precondition failed | `failed_precondition` | `ErrorInfo.reason` |
 | 429 | `resource_exhausted` | `RetryInfo.retry_delay` |
 | 502 or 503, upstream or daemon unavailable | `unavailable` | `RetryInfo` where a retry is sane |
 | 504 server-enforced deadline | `deadline_exceeded` | none |

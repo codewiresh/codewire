@@ -262,6 +262,7 @@ fn connect_code_for(status: StatusCode, reason: Option<&str>) -> ConnectCode {
                 ConnectCode::AlreadyExists
             }
         }
+        StatusCode::PRECONDITION_FAILED => ConnectCode::FailedPrecondition,
         StatusCode::TOO_MANY_REQUESTS => ConnectCode::ResourceExhausted,
         StatusCode::GATEWAY_TIMEOUT => ConnectCode::DeadlineExceeded,
         // Upstream/daemon unavailable (502 today) and explicit 503.
@@ -504,6 +505,15 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                     "last_owner",
                     "you are the organization's only owner; make someone else an owner first, or delete the organization",
+                ),
+                ConnectCode::FailedPrecondition,
+            ),
+            // 412 precondition failed → failed_precondition.
+            (
+                coded(
+                    StatusCode::PRECONDITION_FAILED,
+                    "standard_runtime_org_toggle_retired",
+                    "per-organization standard runtime gating has been retired",
                 ),
                 ConnectCode::FailedPrecondition,
             ),

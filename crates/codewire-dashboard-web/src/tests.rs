@@ -895,7 +895,6 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         has_explicit_quota,
         confidential_environments: Some(false),
         systemd_environments: Some(false),
-        standard_runtime: Some(false),
         effective_quota: QuotaView {
             environments: limit(-1, "Unlimited"),
             sandboxes: limit(200, "200"),
@@ -1129,9 +1128,9 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
 }
 
 /// The organization's switches are one list of checkboxes saved together
-/// (#5602): each box starts at its setting and carries the value the page
-/// showed, the standard runtime says what it does, and a switch whose state
-/// can't be read shows that and posts nothing.
+/// (#5602, #6817): each box starts at its setting and carries the value the
+/// page showed, standard runtime has no per-organization checkbox, and a
+/// switch whose state can't be read shows that and posts nothing.
 #[test]
 fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting() {
     let view = admin_view();
@@ -1167,7 +1166,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
         let html = form(&render(AdminOrganizationView {
             confidential_environments: Some(on),
             systemd_environments: Some(!on),
-            standard_runtime: Some(on),
             dedicated_cpu: !on,
             agent_chat: on,
             ..unsafe_organization(false)
@@ -1182,7 +1180,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
         for (name, label, value) in [
             ("confidential", "Confidential environments", on),
             ("systemd", "Systemd workspaces", !on),
-            ("standard", "Standard runtime", on),
             ("dedicated_cpu", "Dedicated CPU", !on),
             ("agent_chat", "Agent chat", on),
         ] {
@@ -1192,9 +1189,9 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
             );
             assert!(html.contains(&was(name, value)), "{name} was {value}");
         }
-        assert!(html.contains(
-            "<p class=\"cw-muted\">New sandboxes run on Codewire's own VM runtime instead of Kata.</p>"
-        ));
+        assert!(!html.contains("Standard runtime"));
+        assert!(!html.contains(r#"name="standard""#));
+        assert!(!html.contains(r#"name="standard_was""#));
         assert!(html.contains(r#"<button class="cw-button" type="submit">Save settings</button>"#));
     }
 
@@ -1203,13 +1200,11 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
     let html = form(&render(AdminOrganizationView {
         confidential_environments: None,
         systemd_environments: None,
-        standard_runtime: None,
         ..unsafe_organization(false)
     }));
     for (name, label) in [
         ("confidential", "Confidential environments"),
         ("systemd", "Systemd workspaces"),
-        ("standard", "Standard runtime"),
     ] {
         assert!(html.contains(&format!(
             r#"<p>{label} <span class="cw-muted">cannot be read right now</span></p>"#

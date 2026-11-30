@@ -13,16 +13,11 @@ itself a runtime or a CRI handler.
 |---|---|---|---|---|
 | `none` | none | Kubernetes default runtime | local diagnostics only | whatever isolation the disposable test cluster provides |
 | `runc` | `runc` | containerd runc | diagnostic/bootstrap only | baseline Kubernetes container isolation only |
-| `commodity` | `commodity` | Kata + Cloud Hypervisor through `kata-clh` | normal commodity runtime | VM boundary and defense in depth; no CoCo/SNP/TDX host-root secrecy |
+| `standard` | `standard` | Codewire's own VM runtime (Cloud Hypervisor inside a non-root container) | default hosted runtime (Dev and Production, #6817) | VM boundary whose VM process is itself confined to a container with no capabilities; claims no secrecy from the host's root |
+| `commodity` | `commodity` | Kata + Cloud Hypervisor through `kata-clh` | legacy compatibility (existing Sandboxes and custom images) | VM boundary and defense in depth; no CoCo/SNP/TDX host-root secrecy |
 | `confidential` | `confidential` | Kata + QEMU-SNP through `kata-qemu-snp` for the first dev proof | host/SNP proof in progress | hardware TEE boundary; attestation and Trustee secret-release gates are later proof work |
 
-Target, not shipped (#5602): a third managed profile, `standard`, with RuntimeClass
-`standard` on the node's ordinary handler. Its backend is Codewire's own VM
-runtime, Cloud Hypervisor started inside the Pod by a non-root container. Its
-security claim is a VM boundary whose VM process is itself confined to a
-container with no capabilities; like `commodity`, it claims no secrecy from
-the host's root. ["The `standard` profile"](#the-standard-profile) below has
-its rules.
+["The `standard` profile"](#the-standard-profile) below has `standard`'s rules.
 
 There are no accepted alias profile names. Backend choices such as Cloud
 Hypervisor, SNP, TDX, CoCo guest-components, Trustee, and KBS are
@@ -31,22 +26,23 @@ implementation details under `commodity` or `confidential`, not
 
 ## Configuration
 
-Use `SANDBOX_RUNTIME_PROFILE` for new configuration:
+Hosted Dev and Production configure `default_profile: "standard"` via
+`SANDBOX_RUNTIME_CONFIG_JSON` (or legacy `SANDBOX_RUNTIME_PROFILE=standard`):
 
 ```text
-SANDBOX_RUNTIME_PROFILE=commodity
+SANDBOX_RUNTIME_PROFILE=standard
 SANDBOX_DOCKER_MODE=profile-default
 ```
 
-Managed environment creation accepts `commodity`, `confidential` or `standard`.
+Managed environment creation accepts `standard`, `commodity` or `confidential`.
 It accepts `none` or `runc` only with `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`.
-`standard` (#5602, not yet observed working) also needs
-`SANDBOX_STANDARD_RUNTIME_IMAGE`, `SANDBOX_STANDARD_IMAGE_DISK` and hosted
+`standard` (#5602, #6817) also needs its runtime image, workspace image disk(s)
+(via `SANDBOX_RUNTIME_CONFIG_JSON` or legacy `SANDBOX_STANDARD_*`), and hosted
 egress on; without them orchestration stops at startup
 ([docs/CONFIGURATION.md](../CONFIGURATION.md)). On `standard`, an environment
 whose image does not have the digest of the workspace image the disk was
 built from (a user's own image, or a workspace image whose disk has not been
-published) is created on `commodity`, and no warm pool is rendered yet. Empty and
+published) is created on `commodity`. Empty and
 unknown profiles are always rejected. The diagnostic override flag is for
 local-kind and explicit diagnostics only; it must not be enabled in the normal
 managed sandbox path.
@@ -476,39 +472,31 @@ cold on the current release's digests, reporting that processes were lost.
 the runtime's container, outside the VM. The container's log carries the
 daemon's log.
 
-### Moving an organization
+### Deployment-wide default for all organizations
 
-A deployment can make `standard` available without making it every
-organization's default (#5602, `private-docs: designs/standard-per-organization.md`).
-`standard` is available when `SANDBOX_STANDARD_RUNTIME_IMAGE` and
-`SANDBOX_STANDARD_IMAGE_DISK` are set and hosted egress is on; orchestration
-reads and validates the two settings whenever they are set, on any profile.
-`SANDBOX_RUNTIME_PROFILE` stays the default for every organization that is not
-moved, and `SANDBOX_RUNTIME_PROFILE=standard` still means every organization.
+When `default_profile` in `SANDBOX_RUNTIME_CONFIG_JSON` (or legacy
+`SANDBOX_RUNTIME_PROFILE`) is `standard`, every organization — existing and new
+— defaults to `standard` unconditionally (#6817). Per-organization
+`standard_runtime_enabled` gating and the admin organization page's "Standard
+runtime" checkbox are retired. The deprecated `SetOrganizationStandardRuntime`
+RPC refuses mutations with `failed_precondition`
+(`standard_runtime_org_toggle_retired`), and the deprecated
+`ListStandardRuntimeOrganizations` RPC returns all organizations when the
+deployment default is `standard` (or an empty list otherwise).
 
-- **Moving one.** A global administrator sets
-  `organizations.standard_runtime_enabled` with the AdminService call
-  `SetOrganizationStandardRuntime`, or the "Standard runtime" checkbox on the
-  admin organization page. The change and its audit entry
-  (`admin.organization.standard_runtime`: the actor, the organization, the
-  previous and new values) commit together. A move onto `standard` is refused
-  while the deployment doesn't make it available; a move back is always
-  allowed. `ListStandardRuntimeOrganizations` lists the moved ones.
 - **What a create records.** Each create records its profile once
   (`environments.runtime_profile`): `confidential` on the confidential tier;
-  `standard` when the organization is moved and `standard` is available;
-  otherwise the deployment's default; and `commodity` whenever a `standard` VM
-  would not boot the image. A fork decides afresh under its own
-  organization's move.
-- **Every later render reads the record**, never the organization's flag,
-  the deployment's default or its current disk. So a move, or a republished
-  disk, changes only new creates: an existing environment starts on the
-  profile it was created on. One created on `standard` whose deployment no
-  longer has it is refused at start, never rendered onto another profile.
-  Before this record, a plain environment's profile was derived again on
-  every start, so a republished disk could move it.
-- **Warm pools** serve only the deployment default's profile. A moved
-  organization's creates start cold until pools are kept per profile.
+  otherwise the deployment's `default_profile` (`standard` in Dev and
+  Production); and `commodity` whenever a `standard` VM would not boot the
+  requested custom image. A fork decides afresh under the deployment's current
+  default profile.
+- **Every later render reads the record**, never the deployment's current
+  default or disk. Existing legacy `commodity` Sandboxes keep `commodity` and
+  continue to list, inspect, stop, start and destroy cleanly. One created on
+  `standard` whose deployment no longer has it is refused at start, never
+  rendered onto another profile.
+- **Warm pools** serve the configured pool profile (inheriting
+  `default_profile`, i.e. `standard` in Dev and Production).
 - **A `standard` default** is refused at startup while any plain environment
   recorded `commodity` runs on another runtime class in its live Sandbox, and
   when the Sandboxes can't be read.
