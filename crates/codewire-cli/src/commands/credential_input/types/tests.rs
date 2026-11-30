@@ -211,13 +211,13 @@ fn the_alias_stays_adds_alone() {
 }
 
 /// Without a terminal, an SSH key with no key file is refused, naming both
-/// ways to add one. Tests never run at a terminal.
+/// ways to add one.
 #[test]
 fn an_ssh_key_without_a_file_or_a_terminal_names_both_ways() {
     for verb in ["add", "connect"] {
         let mut command =
             routed(&["cw", "credentials", "--local", verb, "ssh", "--name", "w"]).unwrap();
-        let error = ssh_source(&mut command).unwrap_err();
+        let error = ssh_source_with(&mut command, false).unwrap_err();
         assert_eq!(
             error.root_cause().to_string(),
             "SSH key needs a key file without a terminal"
@@ -239,7 +239,7 @@ fn an_ssh_key_without_a_file_or_a_terminal_names_both_ways() {
         "/k",
     ])
     .unwrap();
-    assert!(!ssh_source(&mut command).unwrap());
+    assert!(!ssh_source_with(&mut command, false).unwrap());
 }
 
 /// The verbs' one help line names what each flow in the registry does.

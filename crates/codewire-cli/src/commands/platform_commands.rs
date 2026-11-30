@@ -585,18 +585,20 @@ fn validate_browser_url(url: &str) -> anyhow::Result<()> {
 /// changes nothing.
 pub(crate) fn open_browser(url: &str) -> anyhow::Result<()> {
     validate_browser_url(url)?;
-    #[cfg(windows)]
+    #[cfg(test)]
+    return tests::record_browser_open(url);
+    #[cfg(all(not(test), windows))]
     {
         open_browser_windows(url)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(test), not(windows)))]
     {
         browser_command(url).spawn().context("open browser")?;
         Ok(())
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn open_browser_windows(url: &str) -> anyhow::Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
@@ -2845,5 +2847,47 @@ mod tests {
                 "expected rejected URL: {rejected:?}"
             );
         }
+    }
+
+    std::thread_local! {
+        static RECORDED_BROWSER_OPENS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_browser_open(url: &str) -> anyhow::Result<()> {
+        RECORDED_BROWSER_OPENS.with(|urls| urls.borrow_mut().push(url.to_owned()));
+        Ok(())
+    }
+
+    fn take_recorded_browser_opens() -> Vec<String> {
+        RECORDED_BROWSER_OPENS.with(|urls| std::mem::take(&mut *urls.borrow_mut()))
+    }
+
+    #[test]
+    fn open_browser_validates_url_and_stubs_launch_under_test() {
+        drop(take_recorded_browser_opens());
+        let url = "https://codewire.sh/login?code=1234";
+        open_browser(url).expect("valid URL succeeds through the test stub");
+        assert_eq!(take_recorded_browser_opens(), vec![url]);
+
+        assert!(open_browser("javascript:alert(1)").is_err());
+        assert!(take_recorded_browser_opens().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn browser_command_passes_url_as_single_argument() {
+        let url = "https://codewire.sh/login?code=1234";
+        let command = browser_command(url);
+        let program = command.get_program().to_string_lossy();
+        assert!(
+            matches!(program.as_ref(), "open" | "xdg-open"),
+            "unexpected browser opener: {program}"
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec![url]);
     }
 }

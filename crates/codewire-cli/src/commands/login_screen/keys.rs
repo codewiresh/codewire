@@ -74,7 +74,15 @@ impl KeyWatch {
     /// above the waiting line the "Press c to copy the link" hint sits, so
     /// pressing `c` updates it in place instead of scrolling new lines (#6555).
     pub(in crate::commands) fn watch(&self, url: &str, hint_rows_above: u8) {
-        if !super::screen_caps().keys {
+        self.watch_if(
+            url,
+            hint_rows_above,
+            !cfg!(test) && super::screen_caps().keys,
+        );
+    }
+
+    fn watch_if(&self, url: &str, hint_rows_above: u8, interactive: bool) {
+        if !interactive {
             return;
         }
         let Ok(mut thread) = self.thread.lock() else {
@@ -292,8 +300,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_off_a_terminal_reads_nothing_and_drops_cleanly() {
-        // The test's stdin is not an interactive terminal.
         let watch = KeyWatch::new();
+        watch.watch_if("https://example.test/a", 2, false);
+        assert!(watch.thread.lock().unwrap().is_none());
+        // `watch` itself must also never touch the controlling terminal in unit tests.
         watch.watch("https://example.test/a", 2);
         assert!(watch.thread.lock().unwrap().is_none());
         drop(watch);

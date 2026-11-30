@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::*;
 use crate::commands::progress::terminal_text;
 use info_text::format_native_environment;
+use mesh_attachment::{MeshJoinConsent, resolve_native_mesh_attachment};
 use policy_view::{network_policy_text, print_network_policy_update};
 use unsupported_options::{
     reject_unsupported_native_create_options, reject_unsupported_native_update_options,
@@ -40,6 +41,7 @@ mod identity;
 mod info_text;
 mod lifecycle;
 mod local_https;
+mod mesh_attachment;
 mod policy_view;
 mod ports;
 mod profile;
@@ -394,140 +396,6 @@ pub(crate) fn native_create_selected(args: &EnvCreateArgs) -> anyhow::Result<boo
     }
 }
 
-/// The Mesh attachment of a new local VM. VM location and Mesh location are
-/// independent: `--network cloud:NAME` joins the hosted Mesh even while a
-/// local Mesh service runs, and `local:NAME` the local service. A bare name
-/// and `CODEWIRE_MESH_NETWORK` resolve against the selected Mesh; with
-/// neither, the saved selection applies, asking first unless it connects
-/// automatically.
-fn resolve_native_mesh_attachment(
-    paths: &ResolvePaths,
-    env: &impl config::Env,
-    name: &str,
-    project: &NativeProjectPlan,
-    requested_network: Option<&str>,
-    disable_network: bool,
-    assume_yes: bool,
-) -> anyhow::Result<Option<v1::MeshAttachment>> {
-    let requested = requested_network
-        .and_then(trimmed_str)
-        .map(NetworkReference::parse)
-        .transpose()?;
-    if disable_network && requested.is_some() {
-        anyhow::bail!("--network and --no-network cannot be used together");
-    }
-    if disable_network {
-        return Ok(None);
-    }
-
-    // Credential-free records only: the selection and owner projection.
-    let selection = load_network_selection(&paths.mesh_data_dir)?;
-    let environment_network = env
-        .var(config::CODEWIRE_MESH_NETWORK_ENV)
-        .and_then(|network| trimmed_str(&network).map(str::to_owned));
-    let (kind, network_id, explicit, from_selection) = match requested {
-        Some(NetworkReference {
-            mesh: Some(kind),
-            network,
-        }) => (kind, network, true, false),
-        Some(NetworkReference {
-            mesh: None,
-            network,
-        }) => (
-            native_default_mesh(paths, selection.as_ref(), &network)?,
-            network,
-            true,
-            false,
-        ),
-        None => match (environment_network, selection.as_ref()) {
-            (Some(network), _) => (
-                native_default_mesh(paths, selection.as_ref(), &network)?,
-                network,
-                false,
-                false,
-            ),
-            (None, Some(selection)) => (selection.mesh, selection.network_id.clone(), false, true),
-            (None, None) => {
-                if let Some(legacy) = load_local_mesh_owner_context(&paths.mesh_data_dir)
-                    .ok()
-                    .flatten()
-                    .and_then(|owner| owner.selected_network)
-                {
-                    eprintln!(
-                        "{}",
-                        mesh_commands::selection::legacy_selection_notice(&terminal_text(&legacy))
-                    );
-                }
-                return Ok(None);
-            }
-        },
-    };
-
-    let auto_connect = from_selection && selection.as_ref().is_some_and(|s| s.auto_connect);
-    if !explicit && !assume_yes && !auto_connect && !stdin_is_interactive() {
-        return Ok(None);
-    }
-    let owner = native_mesh_owner(paths, kind, &network_id)?;
-    if from_selection
-        && let Some(selection) = selection.as_ref()
-        && !selection.is_for(&owner.mesh_url, &owner.organization_id)
-    {
-        anyhow::bail!(
-            "the selected network {} is for {} in organization {}, but {} is now {} in organization {}; select it again with `cw {} network use {}`",
-            selection.reference(),
-            terminal_text(&selection.mesh_url),
-            terminal_text(&selection.organization_id),
-            kind.label(),
-            terminal_text(&owner.mesh_url),
-            terminal_text(&owner.organization_id),
-            kind.flag(),
-            terminal_text(&network_id),
-        );
-    }
-    if !explicit
-        && !assume_yes
-        && !auto_connect
-        && !prompt_confirm_default_no(&format!(
-            "Join {} network {}:{} at {} (organization {}) for remote access. Continue",
-            kind.label(),
-            kind.prefix(),
-            terminal_text(&network_id),
-            terminal_text(&owner.mesh_url),
-            terminal_text(&owner.organization_id),
-        ))?
-    {
-        return Ok(None);
-    }
-
-    let (auth_source, proto_auth_source) = match owner.kind {
-        MeshKind::Local => (
-            codewire_local_vmm::mesh_ingress::MeshEnrollmentAuthSource::StandaloneLocal,
-            v1::MeshEnrollmentAuthSource::StandaloneLocal,
-        ),
-        MeshKind::Cloud => (
-            codewire_local_vmm::mesh_ingress::MeshEnrollmentAuthSource::HostedCurrent,
-            v1::MeshEnrollmentAuthSource::HostedCurrent,
-        ),
-    };
-    let attachment = codewire_local_vmm::mesh_ingress::MeshAttachment::new_with_auth_source(
-        auth_source,
-        &owner.mesh_url,
-        &owner.organization_id,
-        &network_id,
-        name,
-        project.spec.application_ports.iter().map(|port| port.port),
-    )
-    .context("validate native local Mesh attachment")?;
-    Ok(Some(v1::MeshAttachment {
-        mesh_url: attachment.mesh_url,
-        organization_id: attachment.organization_id,
-        network_id: attachment.network_id,
-        node_name: attachment.node_name,
-        guest_ports: attachment.guest_ports.into_iter().map(u32::from).collect(),
-        auth_source: proto_auth_source as i32,
-    }))
-}
-
 /// `Ok(None)` when the person declined the reviewed settings.
 pub(crate) async fn create_native_environment(
     globals: &Globals,
@@ -649,7 +517,7 @@ pub(crate) async fn create_native_environment(
         &project,
         args.network.as_deref(),
         args.no_network,
-        args.yes,
+        MeshJoinConsent::from_process(args.yes),
     )?;
     let confirm_sources = native_project_requires_credential_authority(&project.spec);
     let mut credentials = connect_native_credential_authority_if_required(
@@ -985,7 +853,7 @@ async fn create_from_snapshot(globals: &Globals, args: EnvCreateArgs) -> anyhow:
             &mesh_project,
             args.network.as_deref(),
             args.no_network,
-            args.yes,
+            MeshJoinConsent::from_process(args.yes),
         )?;
         requests.push(v1::CreateEnvironmentRequest {
             name: name.clone(),
@@ -4898,7 +4766,11 @@ mod tests {
                 &project,
                 requested,
                 false,
-                yes,
+                if yes {
+                    MeshJoinConsent::AssumeYes
+                } else {
+                    MeshJoinConsent::NonInteractive
+                },
             )
         };
 
@@ -4978,7 +4850,7 @@ mod tests {
                 &project,
                 requested,
                 disable,
-                true,
+                MeshJoinConsent::AssumeYes,
             )
         };
         assert!(attach(None, true).unwrap().is_none());
@@ -5026,7 +4898,7 @@ mod tests {
             &NativeProjectPlan::default(),
             None,
             false,
-            false,
+            MeshJoinConsent::NonInteractive,
         )
         .unwrap()
         .unwrap();

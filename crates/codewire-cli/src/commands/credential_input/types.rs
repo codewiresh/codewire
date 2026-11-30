@@ -210,6 +210,10 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
 /// generate a key, which is `generate ssh`'s, or import a file; without one,
 /// a refusal naming both. Whether it asked.
 pub(in crate::commands) fn ssh_source(command: &mut CredentialsCommand) -> anyhow::Result<bool> {
+    ssh_source_with(command, guided::available(OutputFormat::Text))
+}
+
+fn ssh_source_with(command: &mut CredentialsCommand, interactive: bool) -> anyhow::Result<bool> {
     let CredentialsCommand::Add(add) = command else {
         return Ok(false);
     };
@@ -221,7 +225,7 @@ pub(in crate::commands) fn ssh_source(command: &mut CredentialsCommand) -> anyho
     if !ssh || add.key_file.is_some() {
         return Ok(false);
     }
-    if !guided::available(OutputFormat::Text) {
+    if !interactive {
         return Err(crate::error_report::with_next_step(
             anyhow::anyhow!("SSH key needs a key file without a terminal"),
             "`cw credentials generate ssh --name NAME`, or pass `--key-file PATH`",
