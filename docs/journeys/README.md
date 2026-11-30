@@ -14,6 +14,7 @@ runs the same commands and holds the result to the same standard.
 | [agent-quickstart.md](agent-quickstart.md) | Copy a setup prompt or follow the human walkthrough with the public TanStack Router and Vite example |
 | [public-controls.md](public-controls.md) | Public-site pill buttons and rounded segmented controls on the homepage and pricing page |
 | [homepage-safety.md](homepage-safety.md) | The homepage Safety section: the credential proxy and network egress control panels, their animation, reduced motion, no JavaScript, themes and widths |
+| [homepage-speed-previews.md](homepage-speed-previews.md) | The homepage Speed and Live previews sections: the startup stopwatch, the suspend and fork drawings, the preview URL picture beside the commands that publish the port, reduced motion, no JavaScript, themes and widths. Written first, not yet observed |
 | [rex-server.md](rex-server.md) | A Rex server inside a cloud environment or a local VM: Rex's own install over the `cw setup ssh` host, the computer's Rex reaching the server over a Unix-socket forward, and what happens after a stop |
 | [launch.md](launch.md) | The public-launch walk (#4370), step by step: what the launch asks of each step, which journey below holds it, and where the walk stands |
 | [nix-install.md](nix-install.md) | Installing `cw` with Nix (#5399): `nix run` and `nix profile install` from the public flake, the released bytes, `cw upgrade` deferring to Nix, and a release moving the flake. Written first; only the local half of a wrong hash's refusal is observed |

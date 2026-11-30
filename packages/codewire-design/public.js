@@ -292,10 +292,10 @@ void main() {
     const clamp = (n) => Math.max(0, Math.min(1, n)), seg = (t, a, b) => clamp((t - a) / (b - a)), mod = (n, m) => ((n % m) + m) % m;
     // the egress timeline runs twice: an allowed destination, then one refused at the check. With reduced motion the
     // panels hold one picture, the allowed run finished
-    const ALLOWED_RUN = 13500, REFUSED_RUN = 9000, TOTAL = ALLOWED_RUN + REFUSED_RUN, STILL = ALLOWED_RUN - 200;
+    const ALLOWED_RUN = 12000, REFUSED_RUN = 9000, TOTAL = ALLOWED_RUN + REFUSED_RUN, STILL = ALLOWED_RUN - 200;
     // milliseconds into a run: when each step's wire draws. A step stays current until the next one starts, so the check's
-    // verdict gets a beat of its own. The refused run ends at the check; its last three steps never start.
-    const TIMES = [[300, 2400], [2600, 4500], [5500, 8000], [8200, 10200], [10400, 12200]];
+    // verdict gets a beat of its own. The refused run ends at the check; its last two steps never start.
+    const TIMES = [[300, 2400], [2600, 4500], [5500, 8000], [8200, 10700]];
     const REQUEST_EVERY = 3000, AGENT_EVERY = 3000;
     const REQUESTS = ['POST /v1/responses', 'GET /v1/models', 'POST /v1/embeddings', 'POST /v1/files'];
     let elapsed = 0, flow = 0, last = 0, frame = 0, visible = false, focused = -1, agent = 0, agentTime = 0, geo = null;
@@ -347,7 +347,7 @@ void main() {
     const paint = () => {
       const second = elapsed >= ALLOWED_RUN, at = second ? elapsed - ALLOWED_RUN : elapsed, judged = at >= TIMES[1][1];
       const tone = judged ? (second ? 'no' : 'ok') : '';
-      const step = Math.max(0, Math.min(second ? 1 : 4, TIMES.filter(([start]) => at >= start).length - 1));
+      const step = Math.max(0, Math.min(second ? 1 : events.length - 1, TIMES.filter(([start]) => at >= start).length - 1));
       figure.dataset.proxyPhase = (second ? 'b' : 'a') + (judged ? 1 : 0);
       figure.dataset.proxyTone = tone;
       if (step !== focused) {
@@ -369,11 +369,12 @@ void main() {
       });
       stream();
     };
-    // each wire is drawn in its own pixels. The lanes are the participants' centres: a sixth, a half and five sixths across
+    // each wire is drawn in its own pixels. The lanes are the participants' centres: a sixth, a half and five sixths across.
+    // The response comes back in one stroke, from the destination through the proxy's lane to the agent
     const layout = () => {
       events.forEach((e) => {
         const w = e.wire.clientWidth, h = e.wire.clientHeight, self = e.kind === 'check';
-        const from = e.kind === 'receive' ? w * 5 / 6 : e.kind === 'ask' ? w / 6 : w / 2, to = e.kind === 'open' ? w * 5 / 6 : e.kind === 'relay' ? w / 6 : w / 2;
+        const from = e.kind === 'relay' ? w * 5 / 6 : e.kind === 'ask' ? w / 6 : w / 2, to = e.kind === 'open' ? w * 5 / 6 : e.kind === 'relay' ? w / 6 : w / 2;
         const d = self ? `M${w / 2} 5H${w / 2 + 35}Q${w / 2 + 43} 5 ${w / 2 + 43} 13V${h - 13}Q${w / 2 + 43} ${h - 5} ${w / 2 + 35} ${h - 5}H${w / 2}` : `M${from} ${h / 2}H${to}`;
         const x = self ? w / 2 : to, y = self ? h - 5 : h / 2, arrow = self || to < from ? `M${x + 7} ${y - 4}l-7 4 7 4` : `M${x - 7} ${y - 4}l7 4-7 4`;
         e.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
@@ -416,6 +417,56 @@ void main() {
     document.fonts.ready.then(layout);
     layout(); sync();
   });
+  /* ---------- speed: the warm start's bar sweeping left to right with its clock, and two drawings revealed in time ---------- */
+  $$('[data-speed-trio]').forEach((sec) => {
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const clock = $('[data-start-clock]', sec), startFigure = clock && clock.closest('figure'), rungs = startFigure ? $$('[data-at]', startFigure) : [];
+    const what = startFigure && $('.cw-start-what', startFigure), restLabel = what ? what.textContent : '';
+    // a drawing is revealed by widening the clip over it; the events beside it light up as the edge passes their tick
+    const drawings = $$('[data-reveal-clip]', sec).map((rect) => {
+      const svg = rect.closest('svg'), figure = svg.closest('figure'), box = svg.getAttribute('viewBox').split(/\s+/).map(Number);
+      return { rect, figure, width: box[2], run: parseInt(svg.dataset.revealMs, 10) || 6000, cursor: $('[data-reveal-cursor]', svg), events: $$('[data-at]', figure) };
+    });
+    if (!clock || !what || !rungs.length || !drawings.length) return;
+    // the bar fills at one pace from its left end to its right, one segment after another as if it were one line, and
+    // the clock counts each stage's time as its segment fills; it holds the last time, then starts over empty. Each
+    // drawing reveals over its own span and holds
+    const PER_STAGE = 800, READY = 600, HOLD = 2600, ats = rungs.map((rung) => parseFloat(rung.dataset.at)), RUN = rungs.length * PER_STAGE, LOOP = READY + RUN + HOLD;
+    const show = (ms) => (ms >= 100 ? String(Math.round(ms)) : ms.toFixed(1));
+    let elapsed = 0, last = 0, frame = 0, visible = false;
+    const paint = (still) => {
+      const at = still ? LOOP : elapsed % LOOP, sweep = Math.min(rungs.length, Math.max(0, (at - READY) / PER_STAGE)), timing = !still && sweep < rungs.length;
+      let time = ats[ats.length - 1];
+      rungs.forEach((rung, i) => {
+        const from = i ? ats[i - 1] : 0, p = still ? 1 : Math.min(1, Math.max(0, sweep - i));
+        if (timing && i === Math.floor(sweep)) time = from + p * (ats[i] - from);
+        rung.style.setProperty('--start-fill', (p * 100).toFixed(1) + '%');
+        rung.dataset.state = p >= 1 ? 'done' : p > 0 || (timing && i === Math.floor(sweep)) ? 'current' : 'pending';
+      });
+      clock.textContent = show(time);
+      startFigure.dataset.startState = timing ? 'running' : 'done';
+      what.textContent = timing ? what.dataset.startLive : restLabel;
+      drawings.forEach((d) => {
+        const p = still ? 1 : Math.min(1, (elapsed % (d.run + HOLD)) / d.run), x = (p * d.width).toFixed(2);
+        d.rect.setAttribute('width', x);
+        if (d.cursor) { d.cursor.setAttribute('x1', x); d.cursor.setAttribute('x2', x); }
+        if (p < 1) d.figure.dataset.revealLive = ''; else delete d.figure.dataset.revealLive;
+        d.events.forEach((li) => { li.dataset.state = p * d.width >= parseFloat(li.dataset.at) ? 'done' : 'pending'; });
+      });
+    };
+    const tick = (now) => { elapsed += last ? Math.min(100, now - last) : 0; last = now; paint(false); frame = requestAnimationFrame(tick); };
+    // drawn only while the panels are on screen
+    const sync = () => {
+      cancelAnimationFrame(frame); frame = 0; last = 0;
+      if (motion.matches) paint(true);
+      else if (visible && !document.hidden) frame = requestAnimationFrame(tick);
+    };
+    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe($('.cw-speed-trio', sec));
+    document.addEventListener('visibilitychange', sync);
+    motion.addEventListener('change', sync);
+    paint(motion.matches); sync();
+  });
+
   // whole-pixel grid: integer column width and gutter, the spare pixels go to the margins (left gets the smaller half); N columns from --cols
   const fitGrid = () => {
     root.style.removeProperty('--col'); root.style.removeProperty('--ml'); root.style.removeProperty('--mr');
@@ -1380,6 +1431,11 @@ void main() {
   const ST = {
     top:      { cam: [0.0, 0.0, 8.6],  tgt: [0.0, -0.9, 0],  roll: -0.03,  spread: 1.0, twist: 1.0, fade: 0.0,  fov: 40, ws: 1.0 },
     sessions: { cam: [5.2, 1.2, 4.6],  tgt: [-0.6, 0.0, 0],   roll: 0.42,  spread: 1.9, twist: 0.45, fade: 0.55, fov: 42, ws: 1.0 },
+    // the rope keeps turning through Speed, Safety, Live previews and Your tools, and stands upright at Local + cloud
+    speed:    { cam: [4.16, 0.96, 5.48],  tgt: [-0.48, 0.0, 0.0],   roll: 0.65,  spread: 1.72, twist: 0.56, fade: 0.49, fov: 42, ws: 1.0 },
+    safety:   { cam: [3.12, 0.72, 6.36],  tgt: [-0.36, 0.0, 0.0],   roll: 0.88,  spread: 1.54, twist: 0.67, fade: 0.43, fov: 43, ws: 1.0 },
+    previews: { cam: [2.08, 0.48, 7.24],  tgt: [-0.24, 0.0, 0.0],   roll: 1.11,  spread: 1.36, twist: 0.78, fade: 0.37, fov: 43, ws: 1.0 },
+    tools:    { cam: [1.04, 0.24, 8.12],  tgt: [-0.12, 0.0, 0.0],   roll: 1.34,  spread: 1.18, twist: 0.89, fade: 0.31, fov: 44, ws: 1.0 },   // Local + cloud finishes the turn
     ends:     { cam: [0.0, 0.0, 9.0],  tgt: [0.0, 0.0, 0],    roll: 1.5708, spread: 1.0, twist: 1.0, fade: 0.25, fov: 44, ws: 1.0 },
     mesh:     { cam: [-1.0, 1.2, 15],  tgt: [0.6, -0.4, 0],   roll: 0.32,  spread: 5.2, twist: 0.32, fade: 0.42, fov: 44, ws: 2.6 },   // pulled apart: strands far out, wires spaced
     iso:      { cam: [3.0, 1.4, 5.0],  tgt: [-1.4, -0.2, 0],  roll: -0.55, spread: 1.0, twist: 1.0, fade: 0.55, fov: 42, ws: 1.0 },

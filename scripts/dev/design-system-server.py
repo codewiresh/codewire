@@ -30,6 +30,12 @@ NOVNC_ASSET = REPOSITORY_ROOT / "crates" / "codewire-dashboard-web" / "assets" /
 class DesignSystemHandler(SimpleHTTPRequestHandler):
     """Keep the production font URLs valid in the static authoring preview."""
 
+    def end_headers(self) -> None:
+        # A reviewer reloads after every edit. Without this, a normal reload keeps a
+        # script or stylesheet the browser still counts as fresh from Last-Modified.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def translate_path(self, path: str) -> str:
         if urlsplit(path).path == "/assets/codewire/htmx-2.0.10.min.js":
             return str(HTMX_ASSET)

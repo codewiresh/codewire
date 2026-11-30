@@ -63,8 +63,9 @@
   <section class="sec plans" aria-labelledby="plans-title">
     <h2 class="vh" id="plans-title">Local, cloud and custom</h2>
     <ul class="grid body">
-      <li class="plan panel">
+      <li class="plan plan--local panel">
         <article aria-labelledby="plan-local-title">
+          <div class="plan-intro">
           <header class="plan-title"><h3 id="plan-local-title">Local sandboxes</h3><p class="plan-price">Free forever</p></header>
           <p class="copy">Run sandboxes as VMs on your own machine. No account needed.</p>
           <div class="getbox">
@@ -72,6 +73,7 @@
             <div class="install"><code>curl -fsSL https://get.codewire.sh | sh</code><button type="button" class="cw-site-copy" data-umami-event="cta-copy-install-command" data-umami-event-location="pricing-local" aria-label="Copy install command"><svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><svg class="ok" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg></button></div>
           </div>
           <p class="agent">Or hand it to your agent: <button type="button" class="cw-site-link" data-umami-event="cta-copy-install-prompt" data-umami-event-location="pricing-local" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then run `cw setup --local` to install the local VM runtime. Create a local VM for this project with `cw create --local --name app --path .`. If a host requirement is missing, cw names it and its fix. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
+          </div>
           <ul class="feats">
             <li>Open source</li>
             <li>Unlimited VMs, as many as your machine can run</li>

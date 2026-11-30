@@ -87,11 +87,24 @@ the private-preview redirect: only its title and one fixed context line differ.
 
 ## Homepage opening
 
-The opening headline reads “Sandboxes for agents and humans.” The line break
-after “for” holds at phone and desktop widths. The subhead follows one
+The opening headline reads “Personal computers for AI agents and their
+humans.” Its line breaks after “for” and after “and” hold at phone and
+desktop widths. The subhead follows one
 subhead em below. The install prompt verifies the CLI, then lets the reader
 choose a local or hosted sandbox. The homepage labels hosted signup “Request
 cloud access”. The acceptance journey is `docs/journeys/agent-quickstart.md`.
+
+## Pricing plans
+
+The pricing page's plans are one list in the twelve-column grid. Local
+sandboxes, free forever, spans the row: its title, copy, install command and
+agent prompt on the left, its feature list on the right, six columns each; the
+list's top rule is the card's own top line, not a second line below it. The
+three cloud plans sit side by side below it, four columns each and the same
+height. Custom spans the row with its feature list in two columns. At 900
+pixels and below every plan spans the row and the Local plan's two halves
+stack, text first, and the list's top rule sits under the text. The page lede
+runs from the fourth column to the grid's right edge.
 
 ## Compatible tools
 
@@ -107,7 +120,7 @@ The acceptance journey is `docs/journeys/tool-compatibility.md`.
 ## Safety panels
 
 The homepage's Safety section, "Choose what your agent can access.",
-sits between the install prompt and Compatible tools. Two frosted panels share one row grid, so they are the
+follows the Speed section and comes before Live previews. Two frosted panels share one row grid, so they are the
 same height side by side, and stack at 900 pixels and below. All values shown
 are made up.
 
@@ -115,9 +128,11 @@ are made up.
   across the VM boundary, to the destination. Each request is drawn twice, one
   copy clipped above the boundary and one below it, so its `Authorization`
   value changes from a stand-in to the API key exactly on the line.
-- **Network egress control.** Five steps run twice: a destination the example
+- **Network egress control.** Four steps run twice: a destination the example
   policy allows, then one it refuses at the check, in the words
-  `cw policy check` prints. One band steps down the rows and the steps not yet
+  `cw policy check` prints. Each step is one sentence over its wire; the last
+  wire carries the response back from the destination through the proxy's
+  lane to the agent. One band steps down the rows and the steps not yet
   reached stay dim. Allowed is green and refused is red (`--ok` and `--no`,
   the code samples' green and red). The refused run stops at the check.
 - The example agent's mark changes every three seconds in both panels, and a
@@ -125,7 +140,7 @@ are made up.
 - The panels draw only while they are on screen. With reduced motion they
   hold one picture: three requests at rest and the allowed run finished.
   Without JavaScript the same markup is a still picture: one request before
-  and after the boundary, and the five steps as a list.
+  and after the boundary, and the four steps as a list.
 - The copy follows the documentation: a local VM enforces its network policy,
   a hosted sandbox reports its enforcement status in `cw info`, and keeping a key
   outside the VM is a different guarantee from egress control.
@@ -133,3 +148,79 @@ are made up.
 `public.js` reads the section's markup; `cargo test -p codewire-dashboard-web`
 pins what it reads. The acceptance journey is
 `docs/journeys/homepage-safety.md`.
+
+## Speed panels
+
+The homepage's Speed section, "Start in seconds. Sleep and fork live.",
+follows the Sessions section, "Size each sandbox for the task.", and comes
+before Safety. Three frosted panels share one row grid, so they
+are the same height side by side, and stack at 1023 pixels and below. The
+figures are measured values, named in each caption, not illustrations of a
+target.
+
+- **Instant startup.** One display-size number and three warm starts under
+  it, left to right, each a segment of a bar with its time and name: a
+  paused 2 GiB VM unpaused in 1.4 ms, a live TCP connection woken by its
+  first packet in 5.6 ms, and the first heartbeat 13.5 ms after waking with
+  its RAM paged out to swap. The bar under the number fills at one pace from its left end
+  to its right, one segment after another as if it were one line, about
+  0.8 seconds a segment; the segment being filled is in the signal colour,
+  filled ones are ink, and a stage not reached stays dim. The clock counts
+  each stage's time as its segment fills, 0.0 to 1.4, 1.4 to 5.6, 5.6 to
+  13.5, in the signal colour and labelled "Slow motion". It holds on
+  13.5 ms, labelled "Warm start · awake from swap", with the bar full, for
+  about 2.6 seconds, then starts over from an empty bar. The caption names
+  all three numbers. The times are the
+  medians of the suspend and hibernate measurements at the hypervisor on a
+  loaded Linux host.
+- **Suspend and resume.** Three traces, CPU, memory and disk, on one time
+  axis, revealed left to right over nine seconds. The VM runs, is suspended
+  (CPU to idle, memory held in RAM, the span shaded), resumes, is hibernated
+  (memory moves from RAM to disk) and starts again. The events are named
+  above the plot on their own ticks and light up as the edge passes them;
+  the suspend and resume times are the ones observed in the local VM sleep
+  journey.
+- **Live forks.** One line that keeps going, a checkpoint mark, and three
+  lines that branch from it, each ending in a live mark, revealed over five
+  seconds.
+- The panels run only while they are on screen. With reduced motion, and
+  without JavaScript, every panel is a still picture of its finished state,
+  which the markup holds: the clock at 1.4 ms, every row done, both drawings
+  complete.
+- Each caption says where its figure was measured; the section makes no
+  claim about hosted create times.
+
+## Live previews
+
+The homepage's Live previews section, "Give your app a preview URL.",
+follows the Safety section: one line of copy, then, six columns each, a
+frosted figure on the left and a padded terminal box on the right. The figure
+is a browser window at the preview URL: a tab bar with the window's dots and
+one tab, a toolbar with back and forward arrows and the address with its
+lock, and the page, which is the quickstart's example app as the docs
+describe it, a nav with "How it works", the heading "Hello from Codewire."
+and a counter button, with a placeholder paragraph between them. The
+terminal shows the three commands that got there and what they print:
+`cw create` with the example repository, `cw run --detach` starting the dev
+server, `cw ports` publishing port 3000 and printing the URL. A command
+longer than the box is cut off at its edge; nothing scrolls. It is a still picture: nothing
+moves and the script reads nothing in it. The figure and the terminal stack
+at 900 pixels and below.
+
+The values shown are made up; the URL shape is the documented one
+(`https://{label}-{sandbox}-{organization}.cwpreview.sh`) and the commands
+and their output follow the quickstart and the preview environments guide.
+
+`public.js` reads the Speed section's markup; `cargo test -p codewire-dashboard-web`
+pins what it reads and that the previews section needs none. The acceptance journey is
+`docs/journeys/homepage-speed-previews.md`.
+
+## The wire through the story
+
+The rope behind the homepage takes one pose per section marked `data-st`, and
+turns from one pose to the next over the last part of each section. It lies
+along the hero, tilts at Sessions, and from there turns a step steeper at
+Speed, Safety, Live previews and Your tools, so that it stands upright exactly
+at Local + cloud. A section between two keyframes would hold the earlier pose
+for its whole height, so every section from Sessions to Local + cloud is a
+keyframe. The poses are the `ST` table in `public.js`.

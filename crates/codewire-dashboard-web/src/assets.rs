@@ -619,15 +619,49 @@ mod tests {
             .and_then(|rest| rest.split('"').next())
             .unwrap();
         assert_eq!(marks.matches("<li>").count(), names.split(',').count());
-        // It times the egress steps by position: these five, in this order.
+        // It times the egress steps by position: these four, in this order.
         let kinds: Vec<_> = home
             .split("class=\"cw-proxy-event\" data-kind=\"")
             .skip(1)
             .map(|rest| rest.split('"').next().unwrap())
             .collect();
-        assert_eq!(kinds, ["ask", "check", "open", "receive", "relay"]);
+        assert_eq!(kinds, ["ask", "check", "open", "relay"]);
         // Each request is drawn in both halves of the VM boundary.
         assert_eq!(home.matches("class=\"cw-cross-req\"").count(), 2);
+    }
+
+    #[test]
+    fn homepage_speed_and_preview_panels_keep_the_markup_their_script_reads() {
+        let home = include_str!("../templates/home.html");
+        // public.js counts the warm starts up by their data-at values, in
+        // order, and reveals each drawing by widening its clip rect to the
+        // cursor beside it.
+        let rungs: Vec<_> = home
+            .split("<ol class=\"cw-start-stages\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</ol>").next())
+            .unwrap()
+            .split("data-at=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(rungs, ["1.4", "5.6", "13.5"]);
+        assert_eq!(home.matches("data-start-clock").count(), 1);
+        assert_eq!(home.matches("data-reveal-clip").count(), 2);
+        assert_eq!(home.matches("data-reveal-cursor").count(), 2);
+        assert_eq!(home.matches("data-reveal-ms=\"").count(), 2);
+        // Every event beside the sleep plot has a tick time, and the markup
+        // holds the finished state the script falls back to.
+        let events = home
+            .split("<ol class=\"cw-sleep-events\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</ol>").next())
+            .unwrap();
+        assert_eq!(events.matches("<li ").count(), 4);
+        assert_eq!(events.matches("data-at=\"").count(), 4);
+        assert_eq!(events.matches("data-state=\"done\"").count(), 4);
+        // The preview section is a still picture: the script reads nothing in it.
+        assert!(!home.contains("data-preview-"));
     }
 
     #[test]
