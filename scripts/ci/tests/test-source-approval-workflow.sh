@@ -51,12 +51,12 @@ grep -Fq 'base="$(git merge-base HEAD refs/remotes/origin/main)"' "$WORKFLOW" ||
 [[ "$(grep -cF 'ref: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 1 ]] ||
   fail "the protected policy base is not a merge-queue batch's main commit"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
-[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 2 ]] ||
-  fail "the content and sealed scans do not check the batch's protected policy base"
-# The private-content scan runs for a batch too, over its merge base to its
-# head, with the squash messages the queue made as the message to check.
-[[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 2 ]] ||
-  fail "a merge-queue batch lands without the private-content scan"
+[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 3 ]] ||
+  fail "the content, stamp-verification and sealed scans do not check the batch's protected policy base"
+# The private-content scan and stamp verification run for a batch too, over its
+# merge base to its head, with the squash messages the queue made.
+[[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 3 ]] ||
+  fail "a merge-queue batch lands without the private-content scan or policy stamp check"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
 grep -Fq 'git log --format=%B "$BASE_SHA..$HEAD_SHA" >"$text"' "$WORKFLOW" ||
   fail "a merge-queue batch's squash messages are not scanned for private content"
@@ -403,6 +403,581 @@ nix_tree "$ws/candidate"
 ln -sf /bin/true "$ws/.source-approval-base/scripts/ci/release/nix_release_pin.py"
 [[ "$(nix_proof "$ws")" == 65 ]] || fail 'a base tool that is not a regular file was run'
 
+# #6802: source-approval.yml evaluates the candidate's .supplychain/source-policy.json
+# ONLY when the candidate head (or every squash in an mq/ batch that changes it)
+# carries a verified cw-security --workflow review stamp from codewire-review-bot=109.
+# Unstamped PRs/batches must always evaluate strictly against main's policy, and
+# the sealed supplychain scan step must never receive any Forgejo token.
+grep -Fq 'WORKFLOW_REVIEWERS: codewire-review-bot=109' "$WORKFLOW" ||
+  fail 'the policy-stamp check does not pin codewire-review-bot=109'
+grep -Fxq '.supplychain/source-policy.json' "$ROOT/.forgejo/merge-queue-solo" ||
+  fail '.supplychain/source-policy.json is not listed in .forgejo/merge-queue-solo'
+# shellcheck disable=SC2016 # Match the workflow expression literally.
+grep -Fq 'USE_CANDIDATE_SOURCE_POLICY: ${{ steps.policy_stamp.outputs.use_candidate_policy }}' "$WORKFLOW" ||
+  fail 'the sealed scan step is not wired to steps.policy_stamp.outputs.use_candidate_policy'
+scan_step="$FIXTURE/sealed-scan-step.yml"
+awk '/^      - name: Run the sealed supply-chain scan$/ { capture = 1 }
+     capture { print }' "$WORKFLOW" >"$scan_step"
+if grep -Eq 'GITEA_TOKEN|GITHUB_TOKEN|github\.token|forgejo\.token|secrets\.' "$scan_step"; then
+  fail 'the sealed supply-chain scan step must not receive any Forgejo token or secret'
+fi
+
+stamp_verifier="$FIXTURE/policy-stamp-verifier.py"
+awk '/^      - name: Verify source-policy workflow review stamp$/ { found = 1; next }
+     found && /^          python3 -I - <<'\''PY'\''$/ { capture = 1; next }
+     capture && /^          PY$/ { exit }
+     capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$stamp_verifier"
+[[ "$(grep -c . "$stamp_verifier")" -gt 50 ]] ||
+  fail 'source-policy stamp verifier Python block could not be extracted from source-approval.yml'
+
+python3 -I - "$stamp_verifier" "$WORKFLOW" "$FIXTURE/stamp-tests" <<'PY' ||
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+
+verifier_path = Path(sys.argv[1])
+workflow_path = Path(sys.argv[2])
+root = Path(sys.argv[3])
+root.mkdir(parents=True, exist_ok=True)
+
+BASE_POLICY = json.dumps({"schema_version": 1, "exceptions": []}, indent=2) + "\n"
+CAND_POLICY = json.dumps({
+    "schema_version": 1,
+    "exceptions": [{
+        "kind": "osv",
+        "advisory_id": "RUSTSEC-2021-0003",
+        "package": "smallvec",
+        "reason": "mechanically unreached test fixture",
+        "owner": "noel",
+        "expires": "2099-01-01",
+    }],
+}, indent=2) + "\n"
+BASE_GITLEAKS = 'title = "base-gitleaks"\n'
+CAND_GITLEAKS = 'title = "candidate-gitleaks"\n'
+BASE_BUN = '{"base": true}\n'
+CAND_BUN = '{"candidate": true}\n'
+
+HEAD = "a" * 40
+BASE = "b" * 40
+OTHER = "c" * 40
+TOKEN = "synthetic-job-token-for-unit-test"
+
+
+class FakeForgejo:
+    def __init__(self):
+        self.pulls = {}
+        self.reviews = {}
+        self.status_override = None
+        self.requests = []
+        self.expected_token = TOKEN
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                outer.requests.append((self.path, self.headers.get("Authorization")))
+                if outer.expected_token and self.headers.get("Authorization") != f"token {outer.expected_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":"unauthorized"}')
+                    return
+                if outer.status_override is not None:
+                    self.send_response(outer.status_override)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":"forced error"}')
+                    return
+                prefix = "/api/v1/repos/codewire/codewire/pulls/"
+                if not self.path.startswith(prefix):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                rest = self.path[len(prefix):]
+                path_part, _, query = rest.partition("?")
+                segments = path_part.split("/")
+                if len(segments) == 1 and segments[0].isdigit():
+                    num = int(segments[0])
+                    if num not in outer.pulls:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    payload = json.dumps(outer.pulls[num]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if len(segments) == 2 and segments[0].isdigit() and segments[1] == "reviews":
+                    num = int(segments[0])
+                    params = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+                    page = int(params.get("page", "1"))
+                    limit = int(params.get("limit", "50"))
+                    all_reviews = outer.reviews.get(num, [])
+                    start = (page - 1) * limit
+                    chunk = all_reviews[start:start + limit]
+                    if page > 1 and not chunk:
+                        # Forgejo 17 returns null on a page past the end.
+                        payload = b"null"
+                    else:
+                        payload = json.dumps(chunk).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class Server(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def reset(self):
+        self.pulls.clear()
+        self.reviews.clear()
+        self.status_override = None
+        self.requests.clear()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def make_pr(number, head_sha, *, state="open", merged=False, base_ref="main", author_login="noel", author_id=36):
+    return {
+        "number": number,
+        "state": state,
+        "merged": merged,
+        "user": {"login": author_login, "id": author_id},
+        "head": {"sha": head_sha, "ref": f"feat/pr-{number}"},
+        "base": {"sha": BASE, "ref": base_ref},
+    }
+
+
+def make_review(
+    rid,
+    body,
+    *,
+    state="COMMENT",
+    login="codewire-review-bot",
+    uid=109,
+    commit_id=HEAD,
+    dismissed=False,
+    stale=False,
+    submitted_at="2026-11-30T10:00:00Z",
+    updated_at="2026-11-30T10:00:00Z",
+):
+    return {
+        "id": rid,
+        "state": state,
+        "body": body,
+        "user": {"login": login, "id": uid},
+        "commit_id": commit_id,
+        "dismissed": dismissed,
+        "stale": stale,
+        "submitted_at": submitted_at,
+        "updated_at": updated_at,
+    }
+
+
+def make_workspace(name, *, base_policy=BASE_POLICY, cand_policy=CAND_POLICY, symlink_cand=False, symlink_parent=False):
+    ws = root / f"ws-{name}"
+    if ws.exists():
+        shutil.rmtree(ws)
+    (ws / ".source-approval-base/.supplychain").mkdir(parents=True, exist_ok=True)
+    (ws / "candidate").mkdir(parents=True, exist_ok=True)
+    (ws / ".source-approval-base/.supplychain/source-policy.json").write_text(base_policy, encoding="utf-8")
+    (ws / ".source-approval-base/.gitleaks.toml").write_text(BASE_GITLEAKS, encoding="utf-8")
+    (ws / ".source-approval-base/.supplychain/bun-baseline.json").write_text(BASE_BUN, encoding="utf-8")
+    (ws / "candidate/.gitleaks.toml").write_text(CAND_GITLEAKS, encoding="utf-8")
+    if symlink_parent:
+        outside = ws / "outside-supplychain"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "source-policy.json").write_text(cand_policy or CAND_POLICY, encoding="utf-8")
+        (outside / "bun-baseline.json").write_text(CAND_BUN, encoding="utf-8")
+        os.symlink(str(outside), ws / "candidate/.supplychain")
+    else:
+        (ws / "candidate/.supplychain").mkdir(parents=True, exist_ok=True)
+        (ws / "candidate/.supplychain/bun-baseline.json").write_text(CAND_BUN, encoding="utf-8")
+        cand_path = ws / "candidate/.supplychain/source-policy.json"
+        if symlink_cand:
+            os.symlink("../.gitleaks.toml", cand_path)
+        elif cand_policy is not None:
+            cand_path.write_text(cand_policy, encoding="utf-8")
+    return ws
+
+
+def run_verifier(ws, fake, *, event_name="pull_request_target", batch=False, head_sha=HEAD, base_sha=BASE,
+                 pr_number=7, token=TOKEN, reviewers="codewire-review-bot=109"):
+    out_file = ws / "forgejo.out"
+    if out_file.exists():
+        out_file.unlink()
+    event_file = ws / "event.json"
+    event_file.write_text(json.dumps({
+        "pull_request": {"number": pr_number, "head": {"sha": head_sha}, "base": {"sha": base_sha}}
+    }), encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_WORKSPACE": str(ws),
+        "GITHUB_SERVER_URL": fake.url,
+        "GITHUB_REPOSITORY": "codewire/codewire",
+        "GITEA_TOKEN": token,
+        "EVENT_NAME": event_name,
+        "EVENT_PATH": str(event_file),
+        "BATCH": "true" if batch else "false",
+        "HEAD_SHA": head_sha,
+        "BASE_SHA": base_sha,
+        "WORKFLOW_REVIEWERS": reviewers,
+        "FORGEJO_OUTPUT": str(out_file),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-I", str(verifier_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"verifier exited {proc.returncode}: {proc.stderr}\n{proc.stdout}"
+    lines = out_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and lines[0] in ("use_candidate_policy=true", "use_candidate_policy=false"), lines
+    return lines[0] == "use_candidate_policy=true", proc.stdout.strip()
+
+
+def run_scan_policy_install(ws, use_candidate):
+    """Run the workflow's own input-installation block and return the CompletedProcess."""
+    wf_lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, l in enumerate(wf_lines) if l.strip() == "source_policy=.supplychain/source-policy.json")
+    end = next(i for i, l in enumerate(wf_lines) if "# BEGIN scanner-configuration guard" in l)
+    snippet = "\n".join(line[10:] if line.startswith("          ") else line for line in wf_lines[start:end])
+    cand = ws / "candidate"
+    subprocess.run(["git", "-C", str(cand), "init", "-q"], check=True)
+    script = ws / "install-policy.sh"
+    script.write_text("set -euo pipefail\n" + snippet + "\n", encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_WORKSPACE": str(ws),
+        "EVENT_NAME": "pull_request_target",
+        "BATCH": "false",
+        "USE_CANDIDATE_SOURCE_POLICY": "true" if use_candidate else "false",
+    }
+    return subprocess.run(["bash", str(script)], cwd=str(cand), env=env, capture_output=True, text=True, check=False)
+
+
+def assert_scan_policy_selection(ws, use_candidate, expected_policy):
+    proc = run_scan_policy_install(ws, use_candidate)
+    assert proc.returncode == 0, f"install block failed: {proc.stderr}\n{proc.stdout}"
+    cand = ws / "candidate"
+    assert (cand / ".trusted-base-source-policy.json").read_text(encoding="utf-8") == expected_policy
+    # Gitleaks and Bun baseline ALWAYS come from protected base, never candidate.
+    assert (cand / ".trusted-base-gitleaks.toml").read_text(encoding="utf-8") == BASE_GITLEAKS
+    assert (cand / ".trusted-base-bun-baseline.json").read_text(encoding="utf-8") == BASE_BUN
+
+
+fake = FakeForgejo()
+try:
+    # 1. Unchanged policy: short-circuits with zero API calls.
+    ws = make_workspace("unchanged", cand_policy=BASE_POLICY)
+    used, msg = run_verifier(ws, fake)
+    assert used is False and not fake.requests, (used, msg, fake.requests)
+    assert_scan_policy_selection(ws, used, BASE_POLICY)
+
+    # 2. Negative: unstamped PR (no reviews) evaluates strictly against main's policy.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = []
+    ws = make_workspace("pr-unstamped")
+    used, msg = run_verifier(ws, fake)
+    assert used is False, msg
+    assert_scan_policy_selection(ws, used, BASE_POLICY)
+
+    # 3. Negative: cw-review and cw-ci stamps do not count, even if line 2+
+    # quotes a cw-security approval line (shared codewire-review-bot account).
+    for session in ("cw-review", "cw-ci"):
+        fake.reset()
+        fake.pulls[7] = make_pr(7, HEAD)
+        fake.reviews[7] = [make_review(1, f"Review ({session}), head {HEAD}: approve", state="APPROVED")]
+        ws = make_workspace(f"pr-wrong-session-{session}")
+        used, msg = run_verifier(ws, fake)
+        assert used is False, (session, msg)
+
+    for label, body in (
+        ("quoted-by-cw-review", f"Review (cw-review), head {HEAD}: approve\n\nNeeds:\nReview (cw-security), head {HEAD}: approve"),
+        ("leading-blank-line", f"\nReview (cw-security), head {HEAD}: approve"),
+    ):
+        fake.reset()
+        fake.pulls[7] = make_pr(7, HEAD)
+        fake.reviews[7] = [make_review(1, body, state="APPROVED")]
+        ws = make_workspace(f"pr-line2-{label}")
+        used, msg = run_verifier(ws, fake)
+        assert used is False, (label, msg)
+
+    # 4. Negative: wrong account login or numeric id.
+    for login, uid in (("noel", 36), ("codewire-review-bot", 999), ("someone-else", 109)):
+        fake.reset()
+        fake.pulls[7] = make_pr(7, HEAD)
+        fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve", login=login, uid=uid)]
+        ws = make_workspace(f"pr-wrong-account-{login}-{uid}")
+        used, msg = run_verifier(ws, fake)
+        assert used is False, (login, uid, msg)
+
+    # 5. Negative: PR author cannot self-approve.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD, author_login="codewire-review-bot", author_id=109)
+    fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve")]
+    ws = make_workspace("pr-self-approve")
+    used, msg = run_verifier(ws, fake)
+    assert used is False, msg
+
+    # 6. Negative: stamp for a different head SHA or a too-short prefix (<16 hex).
+    for named in (OTHER, HEAD[:15], HEAD[:9]):
+        fake.reset()
+        fake.pulls[7] = make_pr(7, HEAD)
+        fake.reviews[7] = [make_review(1, f"Review (cw-security), head {named}: approve")]
+        ws = make_workspace(f"pr-bad-head-{len(named)}")
+        used, msg = run_verifier(ws, fake)
+        assert used is False, (named, msg)
+
+    # 7. Negative: cw-security withdrew workflow approval.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [
+        make_review(1, f"Review (cw-security), head {HEAD}: approve"),
+        make_review(2, f"Review (cw-security), head {HEAD}: changes requested"),
+    ]
+    ws = make_workspace("pr-withdrawn")
+    used, msg = run_verifier(ws, fake)
+    assert used is False, msg
+
+    # 8. Negative: standing REQUEST_CHANGES blocks even with cw-security stamp.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [
+        make_review(1, f"Review (cw-security), head {HEAD}: approve", state="COMMENT"),
+        make_review(2, f"Review (cw-review), head {HEAD}: changes requested", state="REQUEST_CHANGES"),
+    ]
+    ws = make_workspace("pr-changes-requested")
+    used, msg = run_verifier(ws, fake)
+    assert used is False, msg
+
+    # 9. Negative: manual dismissal stays dismissed.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [
+        make_review(1, f"Review (cw-security), head {HEAD}: approve", dismissed=True,
+                    submitted_at="2026-11-30T10:00:00Z", updated_at="2026-11-30T11:00:00Z"),
+        make_review(2, f"Review (cw-review), head {HEAD}: approve", state="APPROVED",
+                    submitted_at="2026-11-30T10:05:00Z", updated_at="2026-11-30T10:05:00Z"),
+    ]
+    ws = make_workspace("pr-manually-dismissed")
+    used, msg = run_verifier(ws, fake)
+    assert used is False, msg
+
+    # 10. Negative: closed PR, non-main base, API 500, missing token, symlinked candidate policy.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD, state="closed")
+    fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve")]
+    assert run_verifier(make_workspace("pr-closed"), fake)[0] is False
+
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD, base_ref="feature-branch")
+    fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve")]
+    assert run_verifier(make_workspace("pr-non-main"), fake)[0] is False
+
+    fake.reset()
+    fake.status_override = 500
+    assert run_verifier(make_workspace("pr-api-500"), fake)[0] is False
+
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve")]
+    assert run_verifier(make_workspace("pr-no-token"), fake, token="")[0] is False
+    assert run_verifier(make_workspace("pr-symlink", symlink_cand=True), fake)[0] is False
+    assert not fake.requests, f"symlinked leaf file triggered API calls: {fake.requests}"
+    ws_sym_parent = make_workspace("pr-symlink-parent", symlink_parent=True)
+    assert run_verifier(ws_sym_parent, fake)[0] is False
+    assert not fake.requests, f"symlinked .supplychain parent triggered API calls: {fake.requests}"
+    # Even if forced, install_trusted_input refuses a symlinked .supplychain parent directory.
+    proc_sym_parent = run_scan_policy_install(ws_sym_parent, True)
+    assert proc_sym_parent.returncode == 65, (proc_sym_parent.returncode, proc_sym_parent.stderr)
+
+    # 11. Positive: verified cw-security --workflow COMMENT stamp selects candidate policy,
+    # while .gitleaks.toml and bun-baseline.json still come from protected base.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [make_review(1, f"Review (cw-security), head {HEAD}: approve", state="COMMENT")]
+    ws = make_workspace("pr-stamped")
+    used, msg = run_verifier(ws, fake)
+    assert used is True, msg
+    assert_scan_policy_selection(ws, used, CAND_POLICY)
+
+    # 12. Positive: Forgejo 17 auto-dismissal by a later cw-review APPROVED review on the same commit.
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [
+        make_review(1, f"Review (cw-security), head {HEAD}: approve", state="COMMENT", dismissed=True,
+                    submitted_at="2026-11-30T10:00:00Z", updated_at="2026-11-30T10:05:00Z"),
+        make_review(2, f"Review (cw-review), head {HEAD}: approve", state="APPROVED",
+                    submitted_at="2026-11-30T10:05:00Z", updated_at="2026-11-30T10:05:00Z"),
+    ]
+    ws = make_workspace("pr-superseded-dismissal")
+    used, msg = run_verifier(ws, fake)
+    assert used is True, msg
+
+    # 13. Positive: re-approved after earlier withdrawal, and paginated across 2 pages (> 50 reviews).
+    fake.reset()
+    fake.pulls[7] = make_pr(7, HEAD)
+    fake.reviews[7] = [make_review(i, f"Review (cw-review), head {OTHER}: approve", state="COMMENT", commit_id=OTHER)
+                       for i in range(1, 52)]
+    fake.reviews[7].append(make_review(52, f"Review (cw-security), head {HEAD}: changes requested"))
+    fake.reviews[7].append(make_review(53, f"Re-review (cw-security), head {HEAD}: approve"))
+    ws = make_workspace("pr-paginated-reapproved")
+    used, msg = run_verifier(ws, fake)
+    assert used is True, msg
+
+    # 14. Merge-queue batch (push on mq/**) end-to-end tests with real Git + merge-tree.
+    def git(repo, *args):
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            env={
+                "PATH": os.environ["PATH"],
+                "GIT_AUTHOR_NAME": "Fixture",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "Fixture",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    origin = root / "origin.git"
+    git(root, "init", "--bare", "-q", str(origin))
+    work = root / "work"
+    git(root, "clone", "-q", str(origin), str(work))
+    git(work, "checkout", "-q", "-b", "main")
+    (work / ".supplychain").mkdir(parents=True)
+    (work / ".supplychain/source-policy.json").write_text(BASE_POLICY, encoding="utf-8")
+    (work / ".supplychain/bun-baseline.json").write_text(BASE_BUN, encoding="utf-8")
+    (work / ".gitleaks.toml").write_text(BASE_GITLEAKS, encoding="utf-8")
+    (work / "README.md").write_text("base\n", encoding="utf-8")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "--no-gpg-sign", "-m", "init")
+    main_sha = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", "main")
+
+    # PR #41: regular change (does not touch source-policy.json)
+    git(work, "checkout", "-q", "-b", "pr-41", main_sha)
+    (work / "README.md").write_text("base\npr41\n", encoding="utf-8")
+    git(work, "commit", "-q", "--no-gpg-sign", "-am", "docs: pr41")
+    pr41_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", f"{pr41_head}:refs/pull/41/head")
+
+    # PR #42: stamped source-policy.json exception
+    git(work, "checkout", "-q", "-b", "pr-42", main_sha)
+    (work / ".supplychain/source-policy.json").write_text(CAND_POLICY, encoding="utf-8")
+    git(work, "commit", "-q", "--no-gpg-sign", "-am", "supply-chain: except RUSTSEC-2021-0003")
+    pr42_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", f"{pr42_head}:refs/pull/42/head")
+
+    # PR #43: unstamped source-policy.json exception
+    git(work, "checkout", "-q", "-b", "pr-43", main_sha)
+    cand_policy_43 = CAND_POLICY.replace("RUSTSEC-2021-0003", "RUSTSEC-2021-9999")
+    (work / ".supplychain/source-policy.json").write_text(cand_policy_43, encoding="utf-8")
+    git(work, "commit", "-q", "--no-gpg-sign", "-am", "supply-chain: unstamped")
+    pr43_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", f"{pr43_head}:refs/pull/43/head")
+
+    def make_batch_ws(name, squashes, *, cand_policy_override=None):
+        """squashes: list of (pr_head_or_none, commit_msg, extra_policy_tamper_or_none)"""
+        branch = f"mq/{name}"
+        git(work, "checkout", "-q", "-B", branch, main_sha)
+        for pr_head, msg, tamper in squashes:
+            if pr_head is not None:
+                git(work, "merge", "--squash", "-q", pr_head)
+            if tamper is not None:
+                (work / ".supplychain/source-policy.json").write_text(tamper, encoding="utf-8")
+                git(work, "add", ".supplychain/source-policy.json")
+            git(work, "commit", "-q", "--no-gpg-sign", "-m", msg)
+        batch_tip = git(work, "rev-parse", "HEAD")
+        git(work, "push", "-q", "origin", f"{batch_tip}:refs/heads/{branch}")
+
+        final_policy = cand_policy_override if cand_policy_override is not None else (
+            work / ".supplychain/source-policy.json"
+        ).read_text(encoding="utf-8")
+        ws = make_workspace(f"batch-{name}", base_policy=BASE_POLICY, cand_policy=final_policy)
+        git(root, "clone", "-q", str(origin), str(ws / ".batch-history"))
+        git(ws / ".batch-history", "checkout", "-q", "--detach", batch_tip)
+        return ws, batch_tip
+
+    fake.reset()
+    fake.pulls[41] = make_pr(41, pr41_head)
+    fake.reviews[41] = []
+    fake.pulls[42] = make_pr(42, pr42_head)
+    fake.reviews[42] = [make_review(10, f"Review (cw-security), head {pr42_head}: approve", commit_id=pr42_head)]
+    fake.pulls[43] = make_pr(43, pr43_head)
+    fake.reviews[43] = []
+
+    # 14a. Positive: solo single-PR stamped batch.
+    ws, tip = make_batch_ws("single-stamped", [(pr42_head, "supply-chain: except (#42)\n\nReviewed-on: #42", None)])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is True, msg
+
+    # 14b. Negative: multi-PR batch (unrelated PR #41 + stamped policy PR #42) must not
+    # adopt candidate source-policy.json so unrelated PRs are never evaluated under a relaxed policy.
+    ws, tip = make_batch_ws("multi-stamped", [
+        (pr41_head, "docs: pr41 (#41)\n\nReviewed-on: #41", None),
+        (pr42_head, "supply-chain: except (#42)\n\nReviewed-on: #42", None),
+    ])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is False, msg
+
+    # 14c. Negative: unstamped policy PR #43 in batch.
+    ws, tip = make_batch_ws("single-unstamped", [(pr43_head, "supply-chain: unstamped (#43)\n\nReviewed-on: #43", None)])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is False, msg
+
+    # 14d. Negative: tampered batch commit masquerading as stamped PR #42 (merge-tree mismatch).
+    ws, tip = make_batch_ws("tampered-42", [
+        (pr42_head, "supply-chain: except (#42)\n\nReviewed-on: #42", cand_policy_43),
+    ])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is False, msg
+
+    # 14e. Negative: missing Reviewed-on trailer in batch commit.
+    ws, tip = make_batch_ws("missing-trailer", [(pr42_head, "supply-chain: except (#42)", None)])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is False, msg
+
+    # 14f. Negative: multi-PR batch with one stamped policy PR (#42) and one unstamped policy PR (#43).
+    ws, tip = make_batch_ws("mixed-stamped-unstamped", [
+        (pr42_head, "supply-chain: except (#42)\n\nReviewed-on: #42", None),
+        (None, "supply-chain: unstamped (#43)\n\nReviewed-on: #43", cand_policy_43),
+    ])
+    used, msg = run_verifier(ws, fake, event_name="push", batch=True, head_sha=tip, base_sha=main_sha)
+    assert used is False, msg
+finally:
+    fake.close()
+PY
+  fail 'source-policy workflow review stamp verification tests failed'
+
 expected_supplychain="$(sed -n 's/^ *EXPECTED_SUPPLYCHAIN: \([0-9a-f]\{40\}\)$/\1/p' "$WORKFLOW")"
 [[ "$expected_supplychain" =~ ^[0-9a-f]{40}$ ]] || fail 'the workflow names no sealed Supplychain revision'
 sealed() { # supplychain arguments, run as the sealed revision
@@ -540,5 +1115,72 @@ gitleaks_exit() { # TREE
 status="$(secrets_exit "$marked")"
 [[ "$status" == 1 ]] ||
   fail "the sealed secrets scan exited $status, not 1, for a token beside an allow marker (#3991)"
+
+# #6802: end-to-end sealed scan policy selection proof. A candidate with
+# smallvec 1.6.0 (RUSTSEC-2021-0003) and a candidate source-policy exception
+# fails when evaluated against main's policy (unstamped PR) and passes when
+# evaluated against its own policy (verified cw-security --workflow stamp).
+policy_cand="$(candidate_repository policy-exception)"
+cat >"$policy_cand/Cargo.lock" <<'LOCK'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture"
+version = "0.1.0"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
+name = "smallvec"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a55ca5f3b68e41c979bf8c46a6f1da892ca4db8f94023ce0bd32407573b1ac0"
+LOCK
+mkdir -p "$policy_cand/.supplychain"
+cat >"$FIXTURE/base-source-policy.json" <<'JSON'
+{
+  "schema_version": 1,
+  "advisories": {
+    "minimum_severity": "any",
+    "only_fixed": false
+  },
+  "exceptions": []
+}
+JSON
+cat >"$policy_cand/.supplychain/source-policy.json" <<'JSON'
+{
+  "schema_version": 1,
+  "advisories": {
+    "minimum_severity": "any",
+    "only_fixed": false
+  },
+  "exceptions": [
+    {
+      "kind": "osv",
+      "advisory_id": "RUSTSEC-2021-0003",
+      "package": "smallvec",
+      "reason": "test fixture exception",
+      "owner": "noel",
+      "expires": "2099-01-01"
+    }
+  ]
+}
+JSON
+track "$policy_cand"
+unstamped_status=0
+(cd "$policy_cand" && sealed --no-update --osv-offline --source-policy="$FIXTURE/base-source-policy.json" \
+  ci --policy=strict . >/dev/null 2>"$FIXTURE/unstamped-scan.log") || unstamped_status=$?
+[[ "$unstamped_status" != 0 ]] ||
+  fail 'an unstamped candidate carrying its own source-policy.json exception passed against main policy'
+stamped_status=0
+(cd "$policy_cand" && sealed --no-update --osv-offline --source-policy="$policy_cand/.supplychain/source-policy.json" \
+  ci --policy=strict . >/dev/null 2>"$FIXTURE/stamped-scan.log") || stamped_status=$?
+[[ "$stamped_status" == 0 ]] || {
+  cat "$FIXTURE/stamped-scan.log" >&2
+  fail 'a stamped candidate evaluated against its own source-policy.json exception failed'
+}
 
 printf '[test-source-approval-workflow] PASS\n'

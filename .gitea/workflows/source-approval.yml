@@ -13,8 +13,10 @@ on:
   # mq/ branches are the merge queue's batches (infra#2599). A batch's push runs
   # the batch's own copy of this file, so the queue lands a squash that changes
   # this file (or any MQ_CI_PATHS path) only with a workflow review at its head
-  # (tools/merge-queue/README.md, "How CI is proven"). Every policy is loaded
-  # from the main commit the batch was built on, as a pull request's scan does.
+  # (tools/merge-queue/README.md, "How CI is proven"). Policies are loaded from
+  # the main commit the batch was built on by default; .supplychain/source-policy.json
+  # alone may come from the candidate when its head carries a verified
+  # cw-security --workflow review stamp (#6802).
   push:
     branches: [main, 'mq/**']
 
@@ -264,6 +266,462 @@ jobs:
           PY
           echo "data_dir=$data_dir" >> "$FORGEJO_OUTPUT"
 
+      - name: Verify source-policy workflow review stamp
+        id: policy_stamp
+        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
+          BATCH: ${{ steps.selection.outputs.batch }}
+          EVENT_NAME: ${{ forgejo.event_name }}
+          EVENT_PATH: ${{ forgejo.event_path }}
+          GITEA_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
+          WORKFLOW_REVIEWERS: codewire-review-bot=109
+        run: |
+          set -euo pipefail
+          # Only .supplychain/source-policy.json may be read from the candidate,
+          # and only when its exact head (or a solo mq/ batch squash that
+          # changes it) carries a verified cw-security --workflow review stamp
+          # from the Forgejo API (#6802). Any doubt fails closed to main's policy.
+          python3 -I - <<'PY'
+          import base64
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+
+          POLICY_REL = ".supplychain/source-policy.json"
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          SERVER_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+$")
+          REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+          # Anchored strictly to line 1 of a review body (never multiline) so a
+          # review by another session sharing codewire-review-bot cannot satisfy
+          # it by quoting a cw-security approval line on line 2+.
+          WORKFLOW_REVIEW_RE = re.compile(
+              r"^(?:Re-)?[Rr]eview \(cw-security\), head `?(?P<head>[0-9a-f]{16,64})`?: (?:content )?(?P<verdict>approved?|changes)\b"
+          )
+          PAGE_LIMIT = 50
+          MAX_PAGES = 100
+
+
+          def parse_reviewers(raw):
+              reviewers = []
+              for line in raw.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  if "=" not in line:
+                      return []
+                  login, raw_id = line.split("=", 1)
+                  login = login.strip()
+                  try:
+                      account_id = int(raw_id.strip())
+                  except ValueError:
+                      return []
+                  if not login or account_id <= 0 or login == "codewire-merge-queue-bot" or account_id == 108:
+                      return []
+                  reviewers.append((login, account_id))
+              return reviewers
+
+
+          def parse_timestamp(value):
+              if not isinstance(value, str) or not value:
+                  return None
+              try:
+                  parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              return parsed if parsed.tzinfo is not None else None
+
+
+          def user_tuple(obj):
+              user = obj.get("user") if isinstance(obj, dict) else None
+              if not isinstance(user, dict):
+                  return None
+              login = user.get("login")
+              uid = user.get("id")
+              if not isinstance(login, str) or not login or not isinstance(uid, int) or isinstance(uid, bool):
+                  return None
+              return (login, uid)
+
+
+          def same_author(reviewer, author):
+              return reviewer[0] == author[0] or (reviewer[1] != 0 and reviewer[1] == author[1])
+
+
+          def review_session_label(body):
+              first = (body or "").splitlines()[0] if body else ""
+              for prefix in ("Review (", "Re-review ("):
+                  if first.startswith(prefix):
+                      rest = first[len(prefix):]
+                      if ")" in rest:
+                          return rest.split(")", 1)[0]
+              return ""
+
+
+          def undo_superseded_dismissals(reviews):
+              # Forgejo 17 auto-dismisses an account's earlier review when the same
+              # account reviews the same commit again (infra#2599); restore only
+              # those dismissals whose updated_at matches a newer review's submitted_at.
+              restored = [dict(r) for r in reviews if isinstance(r, dict)]
+              for r in restored:
+                  if r.get("dismissed") is not True or r.get("stale") is True:
+                      continue
+                  r_user = user_tuple(r)
+                  r_id = r.get("id")
+                  r_commit = r.get("commit_id")
+                  r_updated = parse_timestamp(r.get("updated_at"))
+                  if (
+                      r_user is None
+                      or not isinstance(r_id, int)
+                      or isinstance(r_id, bool)
+                      or not isinstance(r_commit, str)
+                      or not r_commit
+                      or r_updated is None
+                  ):
+                      continue
+                  for o in restored:
+                      o_id = o.get("id")
+                      o_submitted = parse_timestamp(o.get("submitted_at"))
+                      if (
+                          isinstance(o_id, int)
+                          and not isinstance(o_id, bool)
+                          and o_id > r_id
+                          and o.get("commit_id") == r_commit
+                          and user_tuple(o) == r_user
+                          and o_submitted is not None
+                          and abs((r_updated - o_submitted).total_seconds()) <= 2
+                      ):
+                          r["dismissed"] = False
+                          break
+              return restored
+
+
+          def changes_requested(reviews):
+              newest = {}
+              for r in reviews:
+                  state = r.get("state")
+                  if state not in ("APPROVED", "REQUEST_CHANGES"):
+                      continue
+                  who = user_tuple(r)
+                  rid = r.get("id")
+                  if who is None or not isinstance(rid, int) or isinstance(rid, bool):
+                      continue
+                  label = review_session_label(r.get("body") or "")
+                  if state == "REQUEST_CHANGES" and not r.get("dismissed", False) and not label:
+                      return True
+                  key = (who[0], label)
+                  prev = newest.get(key)
+                  if prev is None or rid > prev[0]:
+                      newest[key] = (rid, r)
+              return any(
+                  r.get("state") == "REQUEST_CHANGES" and not r.get("dismissed", False)
+                  for _, r in newest.values()
+              )
+
+
+          def workflow_stamp_valid(reviews, pr_author, head_sha, reviewers):
+              cleaned = undo_superseded_dismissals(reviews)
+              if changes_requested(cleaned):
+                  return False, "a request for changes stands on the pull request"
+              reviewer_set = set(reviewers)
+              active = [
+                  r for r in cleaned
+                  if not r.get("dismissed", False)
+                  and r.get("state") != "PENDING"
+                  and isinstance(r.get("id"), int)
+                  and not isinstance(r.get("id"), bool)
+              ]
+              active.sort(key=lambda r: r["id"])
+              verdict = None
+              for r in active:
+                  who = user_tuple(r)
+                  if who is None or who not in reviewer_set or same_author(who, pr_author):
+                      continue
+                  body = r.get("body")
+                  if not isinstance(body, str) or not body:
+                      continue
+                  first_line = body.splitlines()[0]
+                  match = WORKFLOW_REVIEW_RE.match(first_line)
+                  if match is None:
+                      continue
+                  named = match.group("head").lower()
+                  if 16 <= len(named) <= len(head_sha) and head_sha.startswith(named):
+                      verdict = not match.group("verdict").lower().startswith("change")
+              if verdict is True:
+                  return True, "verified cw-security --workflow approval"
+              if verdict is False:
+                  return False, "cw-security --workflow review withdrew approval"
+              return False, f"no verified cw-security --workflow stamp for {head_sha}"
+
+
+          class ForgejoClient:
+              def __init__(self, server_url, repository, token):
+                  server_url = server_url.rstrip("/")
+                  if not SERVER_URL_RE.fullmatch(server_url):
+                      raise RuntimeError("invalid GITHUB_SERVER_URL")
+                  if not REPOSITORY_RE.fullmatch(repository):
+                      raise RuntimeError("invalid GITHUB_REPOSITORY")
+                  if not token or any(ord(c) < 0x21 or ord(c) > 0x7E or c in '"\\' for c in token):
+                      raise RuntimeError("GITEA_TOKEN unavailable")
+                  self.server_url = server_url
+                  self.repository = repository
+                  self.token = token
+                  self.api_base = f"{server_url}/api/v1/repos/{repository}"
+
+              def get_json(self, path):
+                  url = f"{self.api_base}{path}"
+                  with tempfile.TemporaryDirectory(prefix="source-policy-stamp-") as tmp:
+                      cfg = Path(tmp) / "curl.cfg"
+                      body = Path(tmp) / "body.json"
+                      fd = os.open(cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                      with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                          handle.write(f'header = "Authorization: token {self.token}"\n')
+                      proc = subprocess.run(
+                          [
+                              "curl", "--disable", "--silent", "--show-error",
+                              "--proto", "=https,http", "--max-redirs", "0",
+                              "--connect-timeout", "10", "--max-time", "30",
+                              "--max-filesize", "16777216",
+                              "--request", "GET",
+                              "--header", "Accept: application/json",
+                              "--config", str(cfg),
+                              "--output", str(body),
+                              "--write-out", "%{http_code}",
+                              "--url", url,
+                          ],
+                          stdin=subprocess.DEVNULL,
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                          timeout=60,
+                      )
+                      if proc.returncode != 0 or proc.stdout.strip() != "200":
+                          raise RuntimeError(f"Forgejo API GET failed ({proc.stdout.strip() or proc.returncode})")
+                      return json.loads(body.read_text(encoding="utf-8"))
+
+              def pull(self, number):
+                  data = self.get_json(f"/pulls/{number}")
+                  if not isinstance(data, dict):
+                      raise RuntimeError("malformed pull response")
+                  return data
+
+              def reviews(self, number):
+                  all_reviews = []
+                  for page in range(1, MAX_PAGES + 1):
+                      batch = self.get_json(f"/pulls/{number}/reviews?limit={PAGE_LIMIT}&page={page}")
+                      if page == 1 and not isinstance(batch, list):
+                          raise RuntimeError("malformed reviews listing")
+                      if page > 1 and batch is None:
+                          return all_reviews
+                      if not isinstance(batch, list):
+                          raise RuntimeError("malformed reviews page")
+                      all_reviews.extend(batch)
+                      if len(batch) < PAGE_LIMIT:
+                          return all_reviews
+                  raise RuntimeError("reviews listing exceeded page bound")
+
+
+          def run_git(repo, args, *, auth_server=None, auth_token=None, timeout=60):
+              env = dict(os.environ)
+              env.pop("GITEA_TOKEN", None)
+              env["GIT_CONFIG_NOSYSTEM"] = "1"
+              env["GIT_TERMINAL_PROMPT"] = "0"
+              env["GIT_OPTIONAL_LOCKS"] = "0"
+              env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
+              env["GIT_CONFIG_VALUE_0"] = "/dev/null"
+              count = 1
+              if auth_server and auth_token:
+                  basic = base64.b64encode(f"x-access-token:{auth_token}".encode("utf-8")).decode("ascii")
+                  env["GIT_CONFIG_KEY_1"] = f"http.{auth_server}/.extraheader"
+                  env["GIT_CONFIG_VALUE_1"] = f"AUTHORIZATION: basic {basic}"
+                  count = 2
+              env["GIT_CONFIG_COUNT"] = str(count)
+              return subprocess.run(
+                  ["git", "-C", str(repo), *args],
+                  env=env,
+                  stdin=subprocess.DEVNULL,
+                  capture_output=True,
+                  text=True,
+                  check=False,
+                  timeout=timeout,
+              )
+
+
+          def parse_squash_pr(commit_text):
+              if "\n\n" not in commit_text:
+                  return None
+              message = commit_text.split("\n\n", 1)[1]
+              lines = message.splitlines()
+              if not lines:
+                  return None
+              subject = lines[0]
+              if not subject.endswith(")"):
+                  return None
+              idx = subject.rfind(" (#")
+              if idx < 0:
+                  return None
+              raw_num = subject[idx + 3:-1]
+              if not raw_num.isdigit() or raw_num.startswith("0"):
+                  return None
+              number = int(raw_num)
+              trailer = f"Reviewed-on: #{number}"
+              if not any(line.strip() == trailer for line in lines[1:]):
+                  return None
+              return number
+
+
+          def verify_pr(client, number, reviewers, *, expected_head=None):
+              pr = client.pull(number)
+              if pr.get("state") != "open" or pr.get("merged") is True:
+                  return False, None, f"#{number} is not an open pull request"
+              base = pr.get("base")
+              head = pr.get("head")
+              if not isinstance(base, dict) or base.get("ref") != "main":
+                  return False, None, f"#{number} does not target main"
+              pr_head = head.get("sha") if isinstance(head, dict) else None
+              if not isinstance(pr_head, str) or not SHA_RE.fullmatch(pr_head):
+                  return False, None, f"#{number} has an invalid head sha"
+              if expected_head is not None and pr_head != expected_head:
+                  return False, None, f"#{number} head {pr_head} does not match scanned head {expected_head}"
+              author = user_tuple(pr)
+              if author is None:
+                  return False, None, f"#{number} author is unreadable"
+              reviews = client.reviews(number)
+              ok, reason = workflow_stamp_valid(reviews, author, pr_head, reviewers)
+              return ok, pr_head, reason
+
+
+          def regular_policy_path(root_dir, rel_path):
+              if root_dir.is_symlink() or not root_dir.is_dir():
+                  return None
+              root_real = root_dir.resolve()
+              current = root_real
+              parts = Path(rel_path).parts
+              for idx, part in enumerate(parts):
+                  current = current / part
+                  if current.is_symlink():
+                      return None
+                  if idx < len(parts) - 1:
+                      if not current.is_dir():
+                          return None
+                  elif not current.is_file():
+                      return None
+              resolved = current.resolve()
+              expected_parent = (root_real / Path(rel_path).parent).resolve()
+              if resolved.parent != expected_parent or not resolved.is_relative_to(root_real):
+                  return None
+              return resolved
+
+
+          def decide():
+              workspace = Path(os.environ.get("GITHUB_WORKSPACE", "")).resolve()
+              base_policy = regular_policy_path(workspace / ".source-approval-base", POLICY_REL)
+              cand_policy = regular_policy_path(workspace / "candidate", POLICY_REL)
+              if base_policy is None:
+                  return False, "protected-base source policy or its parent directory is not a regular path"
+              if cand_policy is None:
+                  return False, "candidate source policy or its parent directory is not a regular path"
+              if cand_policy.read_bytes() == base_policy.read_bytes():
+                  return False, "source policy unchanged from protected base"
+
+              head_sha = os.environ.get("HEAD_SHA", "")
+              base_sha = os.environ.get("BASE_SHA", "")
+              if not SHA_RE.fullmatch(head_sha) or not SHA_RE.fullmatch(base_sha):
+                  return False, "invalid head or base sha"
+
+              reviewers = parse_reviewers(os.environ.get("WORKFLOW_REVIEWERS", ""))
+              if not reviewers:
+                  return False, "no valid workflow reviewers configured"
+
+              client = ForgejoClient(
+                  os.environ.get("GITHUB_SERVER_URL", ""),
+                  os.environ.get("GITHUB_REPOSITORY", ""),
+                  os.environ.get("GITEA_TOKEN", ""),
+              )
+              event_name = os.environ.get("EVENT_NAME", "")
+              batch = os.environ.get("BATCH", "") == "true"
+
+              if event_name == "pull_request_target":
+                  event_path = os.environ.get("EVENT_PATH", "")
+                  event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+                  number = event.get("pull_request", {}).get("number")
+                  if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+                      return False, "event carries no valid pull request number"
+                  ok, _, reason = verify_pr(client, number, reviewers, expected_head=head_sha)
+                  return ok, f"PR #{number}: {reason}"
+
+              if event_name == "push" and batch:
+                  repo = workspace / ".batch-history"
+                  if run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip() != head_sha:
+                      return False, "batch history HEAD mismatch"
+                  if run_git(repo, ["rev-parse", "--verify", f"{base_sha}^{{commit}}"]).stdout.strip() != base_sha:
+                      return False, "batch history base mismatch"
+                  rev_list = run_git(repo, ["rev-list", "--reverse", "--parents", f"{base_sha}..{head_sha}"])
+                  if rev_list.returncode != 0:
+                      return False, "cannot read batch commit chain"
+                  lines = [line for line in rev_list.stdout.splitlines() if line]
+                  # Candidate source-policy.json is only adopted for a solo mq/
+                  # batch so unrelated PRs can never be evaluated under a
+                  # relaxed candidate policy (#6802).
+                  if len(lines) != 1:
+                      return False, "candidate source policy is only admitted on a solo mq/ batch"
+                  parts = lines[0].split()
+                  if len(parts) != 2 or parts[1] != base_sha:
+                      return False, "batch is not a single commit directly on main"
+                  commit, parent = parts
+                  diff = run_git(repo, ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", parent, commit, "--", POLICY_REL])
+                  if diff.returncode != 0 or not diff.stdout:
+                      return False, "solo batch commit does not explain source policy change"
+                  raw_commit = run_git(repo, ["cat-file", "commit", commit])
+                  if raw_commit.returncode != 0:
+                      return False, f"cannot read commit {commit[:9]}"
+                  number = parse_squash_pr(raw_commit.stdout)
+                  if number is None:
+                      return False, f"commit {commit[:9]} is not a pull request squash"
+                  ok, pr_head, reason = verify_pr(client, number, reviewers)
+                  if not ok or pr_head is None:
+                      return False, f"batch PR #{number}: {reason}"
+                  verify_ref = f"refs/verify/pr-{number}"
+                  fetched = run_git(
+                      repo,
+                      ["fetch", "--quiet", "--no-tags", "--force", "origin", f"+refs/pull/{number}/head:{verify_ref}"],
+                      auth_server=client.server_url,
+                      auth_token=client.token,
+                  )
+                  if fetched.returncode != 0:
+                      return False, f"cannot fetch refs/pull/{number}/head"
+                  if run_git(repo, ["rev-parse", "--verify", f"{verify_ref}^{{commit}}"]).stdout.strip() != pr_head:
+                      return False, f"fetched refs/pull/{number}/head does not match PR head {pr_head[:9]}"
+                  merged = run_git(repo, ["merge-tree", "--write-tree", "--no-messages", parent, pr_head])
+                  if merged.returncode != 0:
+                      return False, f"batch commit {commit[:9]} does not cleanly reproduce #{number}"
+                  merged_tree = merged.stdout.splitlines()[0].strip() if merged.stdout else ""
+                  commit_tree = run_git(repo, ["rev-parse", f"{commit}^{{tree}}"]).stdout.strip()
+                  if not merged_tree or merged_tree != commit_tree:
+                      return False, f"batch commit {commit[:9]} tree does not match stamped #{number} head"
+                  return True, f"verified cw-security --workflow stamp for solo batch #{number}"
+
+              return False, f"unsupported event for candidate policy: {event_name}"
+
+
+          try:
+              use_candidate, reason = decide()
+          except Exception as exc:
+              use_candidate, reason = False, f"fail-closed ({type(exc).__name__})"
+
+          mode = "candidate" if use_candidate else "protected-base"
+          print(f"source-policy selection: {mode} ({reason})")
+          output_path = os.environ.get("FORGEJO_OUTPUT", "")
+          if output_path:
+              with open(output_path, "a", encoding="utf-8") as stream:
+                  stream.write(f"use_candidate_policy={'true' if use_candidate else 'false'}\n")
+          PY
+
       - name: Run the sealed supply-chain scan
         shell: bash
         working-directory: candidate
@@ -274,6 +732,7 @@ jobs:
           EXPECTED_SUPPLYCHAIN: 47a53e3035dbbd040f3249bd2ac858617a7c8fd7
           HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
           SUPPLYCHAIN_DATA_DIR: ${{ steps.advisories.outputs.data_dir }}
+          USE_CANDIDATE_SOURCE_POLICY: ${{ steps.policy_stamp.outputs.use_candidate_policy }}
         run: |
           set -euo pipefail
           export GIT_CONFIG_NOSYSTEM=1
@@ -291,11 +750,38 @@ jobs:
           bun_baseline=.supplychain/bun-baseline.json
           if [[ "$EVENT_NAME" == pull_request_target || "$BATCH" == true ]]; then
             install_trusted_input() {
-              local source="$1"
-              local destination="$2"
-              local description="$3"
+              local root="$1"
+              local source="$2"
+              local destination="$3"
+              local description="$4"
+              local rel="${source#"$root"/}"
+              [[ "$rel" != "$source" && "$rel" != /* ]] || {
+                echo "protected-base $description path escapes $root" >&2
+                exit 65
+              }
+              [[ -d "$root" && ! -L "$root" ]] || {
+                echo "protected-base $description root is not a regular directory" >&2
+                exit 65
+              }
+              local walk="$root" i
+              local -a parts=()
+              IFS=/ read -r -a parts <<<"$rel"
+              for ((i = 0; i < ${#parts[@]} - 1; i++)); do
+                walk="$walk/${parts[i]}"
+                [[ -d "$walk" && ! -L "$walk" ]] || {
+                  echo "protected-base $description parent directory is not a regular directory" >&2
+                  exit 65
+                }
+              done
               [[ -f "$source" && ! -L "$source" ]] || {
                 echo "protected-base $description is not a regular file" >&2
+                exit 65
+              }
+              local resolved_root resolved_source
+              resolved_root="$(realpath -e -- "$root")"
+              resolved_source="$(realpath -e -- "$source")"
+              [[ "$resolved_source" == "$resolved_root/$rel" ]] || {
+                echo "protected-base $description resolves outside $root" >&2
                 exit 65
               }
               rm -f -- "$destination"
@@ -306,19 +792,35 @@ jobs:
             source_policy=.trusted-base-source-policy.json
             gitleaks_config=.trusted-base-gitleaks.toml
             bun_baseline=.trusted-base-bun-baseline.json
+            source_policy_root="$GITHUB_WORKSPACE/.source-approval-base"
+            source_policy_input="$GITHUB_WORKSPACE/.source-approval-base/.supplychain/source-policy.json"
+            source_policy_desc='source policy'
+            if [[ "${USE_CANDIDATE_SOURCE_POLICY:-false}" == true ]]; then
+              source_policy_root="$GITHUB_WORKSPACE/candidate"
+              source_policy_input="$GITHUB_WORKSPACE/candidate/.supplychain/source-policy.json"
+              source_policy_desc='stamped candidate source policy'
+              echo 'supply-chain scan: using candidate .supplychain/source-policy.json (verified cw-security --workflow stamp)'
+            fi
             install_trusted_input \
-              "$GITHUB_WORKSPACE/.source-approval-base/.supplychain/source-policy.json" \
+              "$source_policy_root" \
+              "$source_policy_input" \
               "$source_policy" \
-              'source policy'
+              "$source_policy_desc"
             install_trusted_input \
+              "$GITHUB_WORKSPACE/.source-approval-base" \
               "$GITHUB_WORKSPACE/.source-approval-base/.gitleaks.toml" \
               "$gitleaks_config" \
               'Gitleaks policy'
             install_trusted_input \
+              "$GITHUB_WORKSPACE/.source-approval-base" \
               "$GITHUB_WORKSPACE/.source-approval-base/.supplychain/bun-baseline.json" \
               "$bun_baseline" \
               'Bun review baseline'
           else
+            [[ -d .supplychain && ! -L .supplychain ]] || {
+              echo 'canonical .supplychain directory is not a regular directory' >&2
+              exit 65
+            }
             for input in "$source_policy" "$gitleaks_config" "$bun_baseline"; do
               [[ -f "$input" && ! -L "$input" ]] || {
                 echo "canonical source-approval input is not a regular file: $input" >&2

@@ -4,7 +4,10 @@
 #
 # A migration takes the next free number at its own merge, and two in one
 # batch could collide; a descriptor or proto change regenerates clients every
-# other change builds on. The codewire-ci skill keeps one of each in flight.
+# other change builds on; a stamped .supplychain/source-policy.json change
+# must never be batched with unrelated PRs so they are not evaluated under a
+# relaxed policy (#6802). The codewire-ci skill keeps one of each in flight.
+.supplychain/source-policy.json
 crates/*/migrations/**
 proto/**
 crates/*/proto/**
