@@ -8,10 +8,14 @@ code is right and this document is the bug.
 ## Product model
 
 - **Application secrets** are named application values, such as `DATABASE_URL`.
-  Selecting a source injects its values into managed processes under their
-  original names. Those processes and environment root can read the values.
+  Selecting a source injects plain secrets into managed processes under their
+  original names; those processes and environment root can read the values.
+  When a user explicitly binds a secret to hosts (#4003), it is projected as a
+  per-environment placeholder under its own name and swapped for the real value
+  only at the TLS front door on those hosts.
 - **Provider credentials** are named Codex/OpenAI, GitHub, Anthropic (API key,
-  Claude subscription token or Claude sign-in) and SSH identities. Private material remains
+  Claude subscription token or Claude sign-in), Google (Gemini API key or
+  Antigravity sign-in) and SSH identities. Private material remains
   outside the sandbox behind a credential proxy, signer or repository executor,
   except where a [direct delivery exception](#direct-delivery-exceptions) is
   listed.
@@ -23,10 +27,12 @@ code is right and this document is the bug.
   environment rejects local selections. Origin is independent of execution
   placement. Never copy provider material between stores or silently fall back.
 
-Application secrets are not proxied: there is no `cw secrets run`, no
-exposure flag and no per-key mapping. The approved direction (#4003, not yet
-built) proxies a secret only when its user binds it to hosts; see
-[Host-bound application secrets](#host-bound-application-secrets-not-yet-built-4003). macOS stores local values and its local
+Plain application secrets are not proxied: there is no `cw secrets run`, no
+exposure flag and no per-key mapping. A secret is proxied only when its user
+explicitly binds it to hosts (#4003; enabled by default in the CLI and local
+store, and per hosted deployment via `CODEWIRE_HOST_BOUND_SECRETS_ENABLED`,
+on in Dev and off by default); see
+[Host-bound application secrets](#host-bound-application-secrets-4003). macOS stores local values and its local
 VMs consume local sources and profiles; see
 [macOS local storage](#macos-local-storage). Docker and Compose inside
 environments are supported.
@@ -45,16 +51,17 @@ is now their one home, and `AGENTS.md` points here.
 - Application secrets and provider credentials are separate product concepts.
   Storing either does not attach it to an environment. Selecting an application
   secret source authorizes ordinary child-visible environment projection under
-  the original names; selecting a credential profile authorizes its typed
-  proxy, signer, or executor, never raw provider material except the listed
-  direct delivery exceptions. Never infer the category from a key name or
-  value. Profiles contain provider identities only, not secret mappings or
-  exposure policies. Reuse the owning environment operation identity; do not
-  create a separate secret generation.
+  the original names for plain secrets, and placeholder projection with
+  front-door swapping on bound hosts for host-bound secrets (#4003); selecting a
+  credential profile authorizes its typed proxy, signer, or executor, never raw
+  provider material except the listed direct delivery exceptions. Never infer
+  the category from a key name or value. Profiles contain provider identities
+  only, not secret mappings or exposure policies. Reuse the owning environment
+  operation identity; do not create a separate secret generation.
 - Provider credential delivery keeps private material outside the sandbox. A
   sandbox may receive endpoints, public trust material, placeholders, and a
   bounded runtime capability, but not a provider credential or general
-  secret-read API, except a listed direct delivery exception. Application
+  secret-read API, except a listed direct delivery exception. Plain application
   secrets are intentionally visible to their receiving workload and root; do
   not promise secrecy from those processes. Keep resolved launch values out of
   durable configuration, control events and session metadata. Credential
@@ -63,36 +70,48 @@ is now their one home, and `AGENTS.md` points here.
 - Direct delivery of provider material into a sandbox is allowed only where the
   proxy cannot work, with owner approval, listed with its reason under
   [Direct delivery exceptions](#direct-delivery-exceptions) and cited at the
-  delivering code. The only exceptions are the environment creator's own
-  personal sign-ins for Codex and Claude Code, in a hosted Sandbox and in the
-  creator's own local VM: the Codex ChatGPT access token and ID token, written
-  as Codex's `auth.json`, and the Claude access token, written as Claude
-  Code's `~/.claude/.credentials.json` (`claudeAiOauth`), each with a
-  non-empty placeholder refresh token, because each agent enables `/usage` and
-  its plan and account features only with its own login. The Claude token
-  carries exactly the six scopes Claude Code's own login has (`user:inference`,
-  `user:profile`, `user:sessions:claude_code`, `user:mcp_servers`,
-  `user:file_upload`, `user:plugins`) and never a scope beyond them; the owner
-  accepted that on 2026-10-14 so Claude Code in a Sandbox behaves like their
-  own login. Refresh tokens, API keys, Claude setup tokens, GitHub and SSH
-  material and organization-owned credentials are never delivered. A delivered
-  token is a bearer token for the creator's account, usable from anywhere, and
-  stays valid at the provider until it expires (about 8 hours for Claude); every
-  process in the Sandbox or VM, and anyone who can open its terminal, can read
-  it, and a stopped local VM keeps it on its state disk until its next boot's
-  check removes it or it expires.
-- **Approved direction, not yet shipped** (owner, 2026-11-10 and 2026-11-15;
-  Program #3997). Agents will reach the real provider hosts through a TLS
-  front door outside the environment, holding only placeholders. The base-URL
-  routes for agents (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, Codex's managed
-  provider) are retired with it, and so are the direct delivery exceptions
-  above; retiring the base-URL routes is required, not optional, because an
-  agent's plan display, `/usage` and account features depend on the agent
-  talking to its real host with its own login. Until #3999 (local VMs) and
-  #4000 to #4002 (hosted Sandboxes) turn each behaviour on, the rules above
-  describe what ships. The change that turns a behaviour on rewrites the rule
-  it replaces in the same change; never describe the front door as on before
-  that.
+  delivering code. It applies only when TLS front-door interception is off:
+  hosted Sandboxes whose deployment keeps `CODEWIRE_HOSTED_INTERCEPTION_ENABLED`
+  off (the default in base manifests, and on Production until its rollout), and
+  local VMs started with the temporary `egress-intercept` `off` rollback (until
+  #4002 removes it). On every intercepted environment (local VMs by default,
+  and hosted Sandboxes where hosted interception is on, including Dev), no real
+  provider token enters the environment. Where direct delivery applies, the
+  only exceptions are the environment creator's own personal sign-ins for Codex
+  and Claude Code, in a hosted Sandbox and in the creator's own local VM: the
+  Codex ChatGPT access token and ID token, written as Codex's `auth.json`, and
+  the Claude access token, written as Claude Code's `~/.claude/.credentials.json`
+  (`claudeAiOauth`), each with a non-empty placeholder refresh token, because
+  each agent enables `/usage` and its plan and account features only with its
+  own login. The Claude token carries exactly the six scopes Claude Code's own
+  login has (`user:inference`, `user:profile`, `user:sessions:claude_code`,
+  `user:mcp_servers`, `user:file_upload`, `user:plugins`) and never a scope
+  beyond them; the owner accepted that on 2026-10-14 so Claude Code in a Sandbox
+  behaves like their own login. Refresh tokens, API keys, Claude setup tokens,
+  Gemini API keys, Antigravity sign-ins, GitHub and SSH material and
+  organization-owned credentials are never delivered. A delivered token is a
+  bearer token for the creator's account, usable from anywhere, and stays valid
+  at the provider until it expires (about 8 hours for Claude); every process in
+  the Sandbox or VM, and anyone who can open its terminal, can read it, and a
+  stopped local VM keeps it on its state disk until its next boot's check
+  removes it or it expires.
+- **TLS front-door interception** (owner, 2026-11-10 and 2026-11-15; Program
+  #3997). Agents reach the real provider hosts through a TLS front door outside
+  the environment, holding only placeholders. The base-URL routes for
+  intercepted agents (`ANTHROPIC_BASE_URL`, Codex's managed provider) and the
+  direct delivery exceptions above are retired whenever interception is on;
+  retiring the base-URL routes is required, not optional, because an agent's
+  plan display, `/usage` and account features depend on the agent talking to its
+  real host with its own login.
+  - **Local VMs (#3999):** on by default for every local VM boot that can
+    intercept (`crates/codewire-local-vmm/src/supervisor/egress_intercept.rs`);
+    the `egress-intercept` file containing `off` is a temporary one-release
+    rollback until #4002 removes it.
+  - **Hosted Sandboxes (#4000–#4002):** built and shipped behind
+    `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` on orchestration paired with
+    `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` on the credential service (both
+    `false` by default in the binaries and base manifests; `true` on Dev;
+    still `false` on Production pending its rollout).
   - **The agent's own token refresh** (#3999 plan change 7). When the
     environment's Anthropic slot holds a Claude sign-in, the front door also
     terminates Claude's token host, `platform.claude.com`. On it, only
@@ -144,21 +163,21 @@ is now their one home, and `AGENTS.md` points here.
     old, or after its provider answers 401;
     `scripts/ci/verify/codex-login-compat.py` runs it against a stand-in and
     fails if it refreshes anywhere else or with another grant.
-- **Approved direction, not yet shipped: host-bound application secrets**
-  (owner, 2026-11-19, 2026-11-21 and 2026-11-24; #4003, D4). An application
-  secret its user binds to hosts reaches the environment as a per-environment
-  placeholder under its own name, and its value leaves the credential
-  service only on a request to one of those hosts, through the front door,
-  in the header its binding names. It never enters the environment, and the
-  environment's processes and root can't read it. A secret with no hosts
-  stays plain: selecting its source authorizes ordinary child-visible
-  projection, as above. The user declares the binding; it is never inferred
-  from a key's name or value, and never adopted from what a request sends.
-  Adding a host, changing how the value is presented, and making a bound
-  secret plain each need the value entered again. The rules are in
-  [Host-bound application secrets](#host-bound-application-secrets-not-yet-built-4003).
-  Until #4003 turns it on, the selection rule above describes what ships, and
-  the change that turns it on rewrites that rule in the same change.
+- **Host-bound application secrets** (owner, 2026-11-19, 2026-11-21 and
+  2026-11-24; #4003, D4). An application secret its user binds to hosts reaches
+  the environment as a per-environment placeholder under its own name, and its
+  value leaves the credential service only on a request to one of those hosts,
+  through the front door, in the header its binding names. It never enters the
+  environment, and the environment's processes and root can't read it. A secret
+  with no hosts stays plain: selecting its source authorizes ordinary
+  child-visible projection, as above. The user declares the binding; it is
+  never inferred from a key's name or value, and never adopted from what a
+  request sends. Adding a host, changing how the value is presented, and making
+  a bound secret plain each need the value entered again. Enabled by default in
+  the CLI and local store (`codewire_access::HOST_BOUND_SECRETS = true`, #6794)
+  and gated per hosted deployment by `CODEWIRE_HOST_BOUND_SECRETS_ENABLED`
+  (off by default in orchestration, on in Dev, off in Production). The rules
+  are in [Host-bound application secrets](#host-bound-application-secrets-4003).
 - A hosted platform broker bridge epoch may reuse one authority decision (its
   runtime session and derived grants, never material) for at most 60 seconds,
   and releases nothing under an older one. Only epoch admission creates it, and
@@ -215,14 +234,13 @@ storage is unsupported. No saved project default, YAML-derived write target or
 retargeting through `cw use` is permitted. Validate placement/scope/authority
 before reading a value. Values use a protected prompt or stdin, never argv.
 
-Binding a secret to hosts (#4003, not yet built) adds flags to `set`:
+Binding a secret to hosts (#4003) adds flags to `set`:
 `--host` (repeatable), `--header`, `--scheme`, `--prefix`, `--basic`,
 `--basic-user`, `--username`, `--preset`, `--remove-host` and `--plain`. The
-rules are in
-[Host-bound application secrets](#host-bound-application-secrets-not-yet-built-4003);
+rules and exact output are in
+[Host-bound application secrets](#host-bound-application-secrets-4003);
 `list` shows each bound secret's hosts beside its key, and `plain` for
-the rest. The commands' exact output comes with the CLI design and is added
-here with the code.
+the rest.
 
 Keep key set/list/delete/rename separate from `projects create/list/delete`.
 Missing, empty or whitespace-only keys cannot mean project deletion. Collection
@@ -376,11 +394,11 @@ rows to its command's accepted set in each placement, so a type or slot can't
 be added to a command without its row (#5446):
 
 - `add` and `connect` ask "Which credential?", with one row per type from the
-  registry below, in its order, as the owner approved them on #6286: Codex,
-  GitHub, Claude (sign-in), Claude (token), Anthropic API key, OpenAI API key
-  and SSH key.
+  registry below, in its order (#6286, #6555): Codex, GitHub, Claude
+  (sign-in), Claude (token), Anthropic API key, OpenAI API key, Gemini API
+  key, Antigravity and SSH key.
 - `set` asks "Which provider should this profile use?": codex, openai,
-  anthropic and ssh, every slot but GitHub's.
+  anthropic, gemini, antigravity and ssh, every slot but GitHub's.
 
 #### Credential types (#6286)
 
@@ -427,6 +445,8 @@ One test fails when:
 | `claude-token` | Claude (token) | anthropic | OAuth | anthropic | paste | the `CLAUDE_CODE_OAUTH_TOKEN` placeholder |
 | `anthropic` | Anthropic API key | anthropic | API key | anthropic | paste | the `ANTHROPIC_AUTH_TOKEN` placeholder |
 | `openai` | OpenAI API key | openai | API key | codex, openai | paste | an `OPENAI_API_KEY` stand-in |
+| `gemini` | Gemini API key | google | API key | gemini | paste | the `GEMINI_API_KEY` placeholder |
+| `antigravity` | Antigravity | google | OAuth | antigravity | sign-in | a placeholder in the delivered login |
 | `ssh` | SSH key | ssh | SSH key | ssh | generate or import | the SSH agent socket |
 
 The first profile `set` creates the profile if absent. Enrollment does not
@@ -488,7 +508,7 @@ asking for the key. A stale identity revision or renamed record cannot be
 silently overwritten. OAuth reconnect and automatic refresh remain separate
 operations; automatic refresh never reactivates a revoked identity.
 
-#### Credential names (in progress, #4928)
+#### Credential names (#4928)
 
 People label credentials by account, often their email address, and use the
 same label for each provider they sign in with. A credential's name is unique
@@ -497,8 +517,9 @@ on #4928, 2026-11-17, with cw-security's conditions):
 
 - The provider is the stored provider id: `anthropic` (Claude sign-in, Claude
   setup token and Anthropic API key), `openai` (Codex and OpenAI API key),
-  `github` and `ssh`. A Claude sign-in and a Codex sign-in can both be
-  `n@example.com`; a Claude sign-in and a Claude token can't share a name.
+  `github`, `ssh` and `google` (Gemini API key and Antigravity sign-in). A
+  Claude sign-in and a Codex sign-in can both be `n@example.com`; a Claude
+  sign-in and a Claude token can't share a name.
 - The owner is the signed-in user, or for a cloud credential an organization
   holds, that organization. Local and cloud credentials are separate stores,
   so the same name in each is never ambiguous: `--local` and `--cloud` pick
@@ -520,8 +541,8 @@ on #4928, 2026-11-17, with cw-security's conditions):
   credential commands are personal today, so the CLI names a holder only
   when its own lookup by name and provider found it.
 - A new or renamed credential's name may not start with a provider id
-  followed by `/` (`anthropic/`, `openai/`, `github/`, `ssh/`), in either
-  store: `A credential's name can't start with github/, which reads as a
+  followed by `/` (`anthropic/`, `openai/`, `github/`, `ssh/`, `google/`), in
+  either store: `A credential's name can't start with github/, which reads as a
   provider; choose another name`. The CLI checks it before any sign-in or
   prompt; the stores refuse it too, with reason
   `CREDENTIAL_NAME_RESERVES_PROVIDER`, which the CLI words the same way. A
@@ -532,7 +553,7 @@ Every command that takes a credential name (`get`, `rename`, `rotate`,
 `revoke`, `delete`, and `connect --name` when it reconnects) also accepts
 `PROVIDER/NAME`:
 
-- A prefix is read as a provider only when it is one of the four ids,
+- A prefix is read as a provider only when it is one of the five ids,
   exactly as stored (lowercase); any other name containing `/` is a whole
   name. `name:NAME` is always the literal name, never `PROVIDER/NAME`.
 - `connect PROVIDER --name NAME` looks only in that provider, so another
@@ -988,9 +1009,9 @@ Codewire placeholder or marker is refused before it is sent. The credential
 service's separate sign-in transport admits only that endpoint and the one
 profile read. Claude itself (`claude.com`) is reached only by your browser.
 
-### Gemini API keys and Antigravity sign-in (proposed, not yet built, #6555)
+### Gemini API keys and Antigravity sign-in (#6555)
 
-Two Google-backed credential types join `codewire_access::CREDENTIAL_TYPES`
+Two Google-backed credential types are in `codewire_access::CREDENTIAL_TYPES`
 (#6286) under provider ID `google`, matching how `openai` holds both `Codex`
 (`OAuth`) and `OpenAI API key` (`ApiKey`) without adding a new
 `CredentialAuthenticationKind` proto enum variant:
@@ -998,7 +1019,7 @@ Two Google-backed credential types join `codewire_access::CREDENTIAL_TYPES`
 | Word | Label | Short | Provider | Form | Slots | Flow | Agent holds | Hosts |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `gemini` | Gemini API key | Gemini | `google` | `ApiKey` | `gemini` | paste | the `GEMINI_API_KEY` placeholder | `generativelanguage.googleapis.com` |
-| `antigravity` | Antigravity | Antigravity | `google` | `OAuth` | `antigravity` | sign-in | a placeholder in the delivered login (`~/.gemini/antigravity-cli/antigravity-oauth-token`) | `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com` |
+| `antigravity` | Antigravity | Antigravity | `google` | `OAuth` | `antigravity` | sign-in | a placeholder in the delivered login (`~/.gemini/antigravity-cli/antigravity-oauth-token`) | `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, `www.googleapis.com` |
 
 Separate profile slots (`gemini` and `antigravity`) allow a single profile to
 bind both a personal Antigravity sign-in (for `agy`) and a Gemini API key (for
@@ -1018,9 +1039,10 @@ behind TLS front-door interception.
 Both `gemini` and `antigravity` are **front-door-only** — matching the loopback
 retirement direction above (#6280) and closing the loopback egress-policy bypass:
 
-- Neither type defines a `/_codewire/...` loopback prefix. All four hosts
-  (`generativelanguage.googleapis.com` in PR 1; `daily-cloudcode-pa.googleapis.com`,
-  `cloudcode-pa.googleapis.com`, and `oauth2.googleapis.com` in PR 2) are routed
+- Neither type defines a `/_codewire/...` loopback prefix. All five hosts
+  (`generativelanguage.googleapis.com` for Gemini; `daily-cloudcode-pa.googleapis.com`,
+  `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, and `www.googleapis.com`
+  for Antigravity) are routed
   strictly by intercepted host via `HostRoute::by_host`
   (`crates/codewire-egress-front-door-bridge/src/lib.rs`) and
   `intercepted_host_route` (`crates/codewire-credential-bridge/src/http_ingress.rs`).
@@ -1034,16 +1056,7 @@ retirement direction above (#6280) and closing the loopback egress-policy bypass
   environment variables absent/refused), and any non-intercepted or loopback
   request for either slot is refused before a lease.
 
-#### Delivery split
-
-1. **PR 1 — Gemini API key (`gemini`):** self-contained API-key credential with
-   no OAuth client secret or shared-host ambiguity; boundary security-cleared
-   by `cw-security`.
-2. **PR 2 — Antigravity sign-in (`antigravity`):** implements the owner-approved
-   plan (2026-11-25, #6555), with the narrow `.gitleaks.toml` allowlist landed
-   on `main` first as specified below.
-
-#### Gemini API key (`gemini`, PR 1)
+#### Gemini API key (`gemini`)
 
 - **Ownership and lifecycle:** Personal or organization-owned (`Owner::may_hold`
   permits `ApiKey` for both). Enrolled via `cw credentials --local|--cloud
@@ -1153,12 +1166,12 @@ retirement direction above (#6280) and closing the loopback egress-policy bypass
   (`AIza[A-Za-z0-9_-]{35}`, already in `SHAPES`) into `BOUND_SHAPES`, so no
   baseline can ever excuse a real Gemini API key at rest.
 
-#### Antigravity sign-in (`antigravity`, PR 2)
+#### Antigravity sign-in (`antigravity`)
 
-Owner approved the plan (2026-11-25T21:33Z and 2026-11-25T21:35Z, #6555):
-built-in public installed-app OAuth client constants (zero OpenBao dependency
-for `--cloud` or `--local`) and never injecting the real `cloud-platform` token
-onto `www.googleapis.com`.
+Shipped under the owner-approved plan (2026-11-25T21:33Z and 2026-11-25T21:35Z,
+#6555; #6580, #6765, #6791): built-in public installed-app OAuth client
+constants (zero OpenBao dependency for `--cloud` or `--local`) and never
+injecting the real `cloud-platform` token onto `www.googleapis.com`.
 
 - **Ownership and lifecycle:** Personal sign-in only (`CredentialAuthKind::OAuth`;
   organizations cannot hold or bind it). Enrolled via `cw credentials
@@ -1182,20 +1195,19 @@ onto `www.googleapis.com`.
     `https://antigravity.google/oauth-callback`
   - Parameters: `response_type=code`, `access_type=offline`, `prompt=consent`,
     `code_challenge=<S256>`, `code_challenge_method=S256`, `state=<random>`.
-  - Scopes requested by `agy` 1.5.17:
-    `https://www.googleapis.com/auth/cloud-platform`,
+  - Scopes requested (`ANTIGRAVITY_ALLOWED_SCOPES` in
+    `crates/codewire-credential-broker/src/antigravity_oauth.rs`):
+    `https://www.googleapis.com/auth/cloud-platform` (required for Cloud Code
+    inference, `ANTIGRAVITY_REQUIRED_SCOPES`),
     `https://www.googleapis.com/auth/userinfo.email`,
     `https://www.googleapis.com/auth/userinfo.profile`,
     `https://www.googleapis.com/auth/cclog`,
-    `https://www.googleapis.com/auth/experimentsandconfigs`,
-    `https://www.googleapis.com/auth/aicode`, and `openid`.
-  - **Granted-scope allow-list:** Enrollment and every refresh enforce an exact
-    granted-scope allow-list (matching `claude_oauth::within_sign_in_scopes` in
+    `https://www.googleapis.com/auth/experimentsandconfigs`, and `openid`.
+  - **Granted-scope allow-list:** Enrollment and every refresh enforce this exact
+    six-scope allow-list (matching `claude_oauth::within_sign_in_scopes` in
     `crates/codewire-credential-broker/src/runtime/claude_token.rs`), refusing
     any token whose granted scopes include anything outside the allow-listed
-    set. Before PR 2 merges, verify empirically whether `cloud-platform` is
-    strictly required by `cloudcode-pa` or can be omitted from the requested
-    and allowed scopes.
+    set or omit `cloud-platform`.
   - **`id_token` handling:** If `id_token_email` is read from `id_token` at
     enrollment or reconnect, validate `iss` (`https://accounts.google.com` or
     `accounts.google.com`) and `aud` (our exact Antigravity `client_id`) and
@@ -1320,16 +1332,14 @@ onto `www.googleapis.com`.
     The runtime still keeps `client_secret` zeroized/redacted in logs and
     errors, and sends it **only** to `POST https://oauth2.googleapis.com/token`
     (never to `/revoke` or any other host/path).
-  - **Narrow `.gitleaks.toml` allowlist and two-PR landing order:** Because
+  - **Narrow `.gitleaks.toml` allowlist:** Because
     `.gitea/workflows/source-approval.yml` scans PRs using `main`'s copy of
-    `.gitleaks.toml`, PR 2 lands in two ordered PRs:
-    1. First, a reviewed `.gitleaks.toml` PR on `main` adding a narrow
-       allowlist entry (`condition = "AND"`, exact `targetRules`, single exact
-       source file path, tightly anchored `regexTarget = "line"` / `"secret"`,
-       and no inline Gitleaks allow marker).
-    2. Second, the Antigravity OAuth implementation PR introducing the
-       constant in that single file. String obfuscation or splitting to evade
-       scanners is forbidden.
+    `.gitleaks.toml`, the narrow allowlist entry (`condition = "AND"`, exact
+    `targetRules`, single exact source file path, tightly anchored
+    `regexTarget = "line"` / `"secret"`, and no inline Gitleaks allow marker)
+    landed in `.gitleaks.toml` (#6576) before the Antigravity OAuth
+    implementation (#6580). String obfuscation or splitting to evade scanners is
+    forbidden.
   - **GitHub mirror push protection:** GitHub Secret Scanning Push Protection
     on the public mirror (`codewiresh/codewire`) ignores `.gitleaks.toml` and
     will reject a `GOCSPX-...` literal in `scripts/ci/release/mirror-github.sh`
@@ -1705,7 +1715,7 @@ commands; `gh api user`, `gh auth status` (the API root) and `gh repo view`
 the issue and pull request REST calls; and `gh run list`, `gh run view` and
 `gh run view --log`, which read a repository's workflow runs, jobs and job
 logs ([the Actions reads below](#actions-reads-and-the-one-redirect-the-broker-follows),
-#5737; not yet observed). Anything else, such as a re-run, release uploads
+#5737). Anything else, such as a re-run, release uploads
 or `gh api` for another REST path, fails with HTTP 403 and
 `request_not_forwarded` ([Refusals](#refusals-an-agent-or-a-person-can-read-5057)). `gh` finds the repository from an SSH origin (`git@github.com:owner/repo`). In a
 checkout whose origin is `https://github.com/...`, Git reports the rewritten
@@ -1998,20 +2008,20 @@ report where the edit applied, and write audit records:
   per-Sandbox `sandbox_audit_events` (`credentials` `detached` / `attached`) on
   each running Sandbox where the edit applied live.
 
-Design notes retained for reference:
+Design notes retained for reference (implemented across #6736, #6339/#6786 and #6798):
 
-- **An environment selects a profile, not a revision.** Today a bind records
-  the profile revision it was made from, and the environment keeps that
-  revision until it is rebound. Instead, the bind records the profile, and
-  every lease reads that profile's current revision. Revisions are still
-  written and listed (`profile-revisions`) as the profile's history, but no
-  environment holds an old one.
+- **An environment follows its personal profile's current revision.** Saving a
+  new revision of a personal profile atomically advances its environment
+  bindings to that revision (revisions are still written and listed in
+  `profile-revisions` as history), and live-unset provider hosts remain
+  intercepted for the Pod's lifetime (#6798) so stale placeholders continue to
+  be refused cleanly with `no_credential_selected`.
 - **One placeholder per provider slot per environment.** For a provider
   slot of a personal profile, the placeholder's derivation (`cwp1_`, below) drops its profile
   revision and credential inputs. It is an HMAC over the environment and the
   slot only, under the same key. A host-bound secret's slot is not a profile
   slot and keeps its own derivation: the credential, its `binding_id` and
-  its `binding_generation` (see [Host-bound application secrets](#host-bound-application-secrets-not-yet-built-4003)). A running
+  its `binding_generation` (see [Host-bound application secrets](#host-bound-application-secrets-4003)). A running
   process therefore keeps a valid placeholder across any edit. The front
   door's swap resolves the slot's credential from the profile's current
   revision when each request arrives, not when the process launched.
@@ -2080,14 +2090,14 @@ Design notes retained for reference:
   derivation it uses. A new bind, or a restart, moves it to the slot-only
   derivation and the profile's current revision. The old derivation is
   removed once no binding uses it.
-- **What users see.** The CLI and the dashboard say where an edit applied,
-  for example "Applied to 3 running Sandboxes" and "2 stopped Sandboxes pick
-  it up when they start". The final wording is the owner's, and goes to them
-  before it ships.
+- **What users see.** The CLI and the dashboard report where an edit applied,
+  using the line above (`"Applied to N running environments. M stopped ones
+  get it when they start, and K at their next restart."`).
 
 A local VM does the same through its owner-local authority and its own front
-door. Its seed carries the slot-only placeholder, and its broker resolves the
-profile's current revision per request (local passages to follow).
+door: its seed carries the slot-only placeholder, and updating a local profile
+advances its `environment_access_bindings` to the new revision in the same
+transaction (#6736).
 
 ### Who may bind a personal profile
 
@@ -2117,11 +2127,12 @@ confirmation:
   profiles when it signs in with one. A program signed in with an API key
   gets no managed credential.
 
-**Approved, not yet shipped** (owner, 2026-11-21; #5687, #5688): an API key's
-refusal names the user token as the way, under the rules in
+**Approved, not yet shipped** (owner, 2026-11-21; #5687, #5688): server-side
+user tokens and user-token profile bindings (#5688, above) have shipped, while
+an API key's refusal naming the user token as the way and SDK single-call
+profile binding are not yet shipped, under the rules in
 [AUTH-POLICY.md](AUTH-POLICY.md#user-tokens-and-the-cli-approved-not-yet-shipped).
-Organization-owned credentials for keys are #5685. The change that ships it
-rewrites the list above.
+Organization-owned credentials for keys are #5685.
 
 ## Runtime boundaries
 
@@ -2256,7 +2267,7 @@ What applies when, for a running hosted Sandbox:
 | Organization membership or role, organization deletion, rebinding the running environment, personal-credential confirmation, environment state, Pod lineage | Within 60 seconds |
 | The creator leaves or is removed from the organization, or their account is disabled | Within 60 seconds for every request (`credential_owner_departed`, `credential_owner_disabled`); a delivered Codex or Claude login is removed within 2 minutes |
 | Switch to a different profile | Through the restart it already triggers |
-| Edit the selected profile: change, add or clear a slot (approved, not yet shipped; #6339) | The next request; a slot added or a form changed reaches each process at its next launch |
+| Edit the selected personal profile: change, add or clear a slot (#6736, #6339, #6798) | The next request; a slot added or a form changed reaches each process at its next launch |
 | SSH key change or revocation | The next signature |
 | Codex or Claude login direct delivery | Unchanged: every delivery runs full checks |
 
@@ -2447,9 +2458,13 @@ provider, and every request under its managed base path is forwarded:
 | OpenAI API key slot (`OPENAI_BASE_URL`) | `/_codewire/openai/v1` | `https://api.openai.com/v1` |
 | Codex (its managed provider) | `/v1` | `https://api.openai.com/v1`, or `https://chatgpt.com/backend-api/codex` for a ChatGPT login |
 
-These base-URL routes are what ships today. For agents they are being retired
-(owner, 2026-11-15, #3997): #3999 and #4000 to #4002 replace them with the TLS
-front door, so an agent keeps its provider's real host. See
+These base-URL routes remain active on non-intercepted environments (hosted
+Sandboxes where `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` is off, such as
+Production today, and local VMs started with the temporary `egress-intercept`
+`off` rollback) and for OpenAI API keys. On every intercepted environment
+(local VMs by default under #3999, and hosted Sandboxes where hosted
+interception is on under #4001, including Dev), the TLS front door replaces
+the agent base-URL routes so an agent talks to its provider's real host. See
 [Invariants](#invariants).
 
 Any `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`, any path below the base
@@ -2530,11 +2545,14 @@ above.
   names it; every other host is ordinary traffic under the network policy,
   never through the front door. Today's credential kinds name fixed hosts:
   an Anthropic credential `api.anthropic.com`, and a Claude sign-in Claude's
-  token host as well; an OpenAI API key `api.openai.com`; a Codex sign-in
-  `chatgpt.com`, the Codex names under it, and Codex's token host
-  `auth.openai.com`; a GitHub connection GitHub's
-  two hosts, once they are intercepted. A later kind, or a secret selected
-  for proxying, names its own hosts under the same rule. The set is the
+  token host `platform.claude.com` as well; an OpenAI API key `api.openai.com`;
+  a Codex sign-in `chatgpt.com`, the Codex names under it, and Codex's token
+  host `auth.openai.com`; a GitHub connection GitHub's two hosts (`github.com`
+  and `api.github.com`); a Gemini API key `generativelanguage.googleapis.com`;
+  and an Antigravity sign-in `daily-cloudcode-pa.googleapis.com`,
+  `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com` and
+  `www.googleapis.com`. A host-bound application secret (#4003) names its own
+  hosts under the same rule. The provider set is the
   union of the hosts the environment's managed-client selection names,
   `codewire_access::front_door_hosts` (#5463), which a local boot and a
   hosted Sandbox both read. "Your own key" is anything that is not a
@@ -2720,14 +2738,16 @@ above.
 
 ### Per-environment placeholders
 
-When a local VM's agent hosts go through the TLS front door, which is off by
-default, the guest holds a per-environment placeholder for each credential in
-place of the fixed `codewire-managed`. Before such a boot starts, the
-supervisor asks the authority for the placeholder of the selected Anthropic
-form (an API key or a subscription token; the sign-in form's comes with its
-login) and, when GitHub's hosts are bound, of the `github` slot. The runner
-carries them to the guest in the seed beside the CA, one entry per slot.
-GitHub's entry needs seed format 12. A format 11 guest init refuses a slot
+When a local VM's agent hosts go through the TLS front door, which is on by
+default (see [Agent host interception](#agent-host-interception-3999)), the
+guest holds a per-environment placeholder for each credential in place of the
+fixed `codewire-managed`. Before such a boot starts, the supervisor asks the
+authority for the placeholder of the selected Anthropic form (an API key or a
+subscription token; the sign-in form's comes with its login), of the `github`
+slot when GitHub's hosts are bound, and of the `gemini` slot when a Gemini API
+key is selected. The runner carries them to the guest in the seed beside the
+CA, one entry per slot. GitHub's entry needs seed format 12, and Gemini's entry
+needs seed format 13. A format 11 guest init refuses a slot
 it doesn't know, so this is a guest ABI change: a stopped VM on older boot
 assets moves onto the installed runtime at its next start, and its earlier VM
 checkpoints become unrestorable, as `CLI-ORCHESTRATION.md` describes for any
@@ -2849,13 +2869,15 @@ below).
     (`NotFound`, `ProviderUnavailable` or `CorruptRecord`), and labels the
     request's timing line (`placeholder`), never with the row or a provider's
     error.
-  - Off by default: until the credential service's optional
-    `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` is `true` (it accepts only `true`
-    or `false`), hosted leases carry none, and no key is created or read. With
-    it on, the service refuses to start unless its login holds `SELECT` and
-    `INSERT` on the table. An owner-local epoch's leases carry one only when
-    its delegation declared a front door, under the owner-local key below,
-    whatever this switch says.
+  - Off by default in the credential service binary (`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`
+    is optional and defaults to `false`, accepting only `true` or `false`;
+    enabled on Dev paired with `CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true`,
+    still off on Production): while it is `false`, hosted leases carry no
+    placeholders, and no key is created or read. With it on, the service refuses
+    to start unless its login holds `SELECT` and `INSERT` on the table and
+    `CREDENTIAL_SANDBOX_NAMESPACE` is set. An owner-local epoch's leases carry
+    one only when its delegation declared a front door, under the owner-local
+    key below, whatever this switch says.
 
 - **A local VM on a platform profile (#4909, #6191).** It has no row in
   `environments`, so it has no hosted key. Its leases derive under a key
@@ -2977,7 +2999,7 @@ below).
     the platform no longer admits refuses the seed call, and so the start,
     as above, and the delegation, as it does today.
 
-### Host-bound application secrets (not yet built, #4003)
+### Host-bound application secrets (#4003)
 
 An application secret can be bound to the hosts it is sent to. A bound
 secret reaches the environment as a per-environment placeholder under its
@@ -2985,9 +3007,11 @@ own name. The app sends it as it would send the value, and the front door
 swaps in the real value only on a request to one of the secret's hosts, in
 the header the binding names. A secret with no hosts is plain and is
 projected exactly as [Application secrets](#application-secrets) describes.
-This section is the target; nothing in it ships until #4003 turns it on,
-and the change that does rewrites the
-[Invariants](#invariants) rule it replaces. The journey is
+Host-bound secrets are enabled by default in the CLI and local store
+(`codewire_access::HOST_BOUND_SECRETS = true`, #6794, along with the dashboard
+binding UI), and enabled per hosted deployment via
+`CODEWIRE_HOST_BOUND_SECRETS_ENABLED=true` (off by default in orchestration, on
+in Dev, off in Production). The journey is
 [`docs/journeys/host-bound-secrets.md`](../journeys/host-bound-secrets.md).
 
 It reuses the `bound` credential kind's binding, swap, refusals and
@@ -3071,9 +3095,10 @@ a stable code and a sentence that names what the person gave:
 `bound_host_reserved` (one of the deployment's own names),
 `secret_binding_invalid` (any other host, header, scheme, prefix, preset or
 value rule), and `secret_bound_rename`. An empty value for a plain secret
-is refused as it always has been. Until projection and the swap ship, a
-deployment refuses every binding with `secret_binding_unavailable`, unless
-`CODEWIRE_HOST_BOUND_SECRETS_ENABLED` turns it on (docs/CONFIGURATION.md,
+is refused as it always has been. A hosted deployment refuses bindings with
+`secret_binding_unavailable` unless `CODEWIRE_HOST_BOUND_SECRETS_ENABLED=true`
+turns it on (with `CODEWIRE_BOUND_HOST_RESERVED_NAMES` set; off by default in
+orchestration, on in Dev, off in Production; docs/CONFIGURATION.md,
 "Host-bound secrets"); plain secrets behave exactly as before.
 
 **The record.** A bound secret's record gains a `binding_id`, made when it
@@ -3430,10 +3455,11 @@ send the placeholder there on purpose to produce that advice. A hint never
 names a value, and never applies a binding.
 
 **Presets.** `--preset NAME` fills the hosts, presentation, header, scheme
-and prefix from a closed table checked into `codewire-access`; a flag the
+and prefix from a closed table checked into `codewire-access`
+(`BINDING_PRESETS` in `crates/codewire-access/src/presets.rs`: currently
+`huggingface`, `linear`, and `stripe`); a flag the
 user also gives overrides its field. Each row is checked against the
-vendor's own documentation when it is added. The table and the first rows
-come with the CLI design. An MCP server's header token that a user
+vendor's own documentation when it is added. An MCP server's header token that a user
 configures is bound like any secret, and named by its variable in the MCP
 configuration (`${FANCY_TOKEN}`); Codewire doesn't write MCP configuration
 in this slice.
@@ -3500,18 +3526,15 @@ one list of those refusals: what the agent receives, the `Codewire-Refusal`
 reason, and what the guest's refusal list (#4015) and the owner's
 `cw policy log` (#5058) show. A new refusal is added here first.
 
-**Not yet built** (#5057 builds it): the guest's bridge, the TLS front door,
+The guest's bridge, the TLS front door,
 the local VM's credential forwarder and the broker answer with this
-rendering, and the bridge protocol carries the reason
+rendering (#5057), and the bridge protocol carries the reason
 (`CredentialBridgeRefusal`). The broker sends `credential_revoked`,
 `credential_expired`, `credential_needs_reconnect` and
 `no_credential_selected` from the credential's lifecycle and the bound
 profile, and `credential_owner_departed` and `credential_owner_disabled` from
 the Sandbox's creator; any other denial stays `denied` (403) and names no
-cause. The local
-CLI's own refusals (#4717) and an unserved `chatgpt.com` path (#4898), still
-refused as the broker's denial (403) and not yet as `path_not_served` (404),
-come next.
+cause.
 
 **Two kinds.** Only a request the TLS front door has taken (an intercepted
 host, its connection handed off) can be answered in HTTP. Everything refused
@@ -3551,17 +3574,17 @@ with #4971.
 | `websocket_not_served` | 403 | a WebSocket the route doesn't carry yet (#3999 changes 9 and 10) | "Codewire: WebSockets to HOST aren't carried yet." |
 | `route_not_served` | 403 | an intercepted host the front door has no route for at all: a host whose route isn't built, or one whose route the Pod's current cw-egress no longer has after the first bind (#6421). The host stays bound, so the request is refused here and never reaches the provider. A front door whose every bound host is unrouted still starts and refuses each. It logs a warning per host at most once a minute, with the count since | For a route the Pod's cw-egress lost: "Codewire: requests to HOST can't use this environment's credentials until it restarts." For a route that isn't built: "Codewire: requests to HOST can't use this environment's credentials yet." |
 | `request_not_forwarded` | 400, 403, 408 or 421, as today | a request the front door or bridge won't forward as it is: CONNECT, a malformed target, a host that isn't this connection's (421), a bad upgrade, an unsafe path, a method outside GET, HEAD, POST, PUT, PATCH and DELETE, an oversized query, a header it can't carry, or a streamed body the client broke off (400) or stopped sending (408) | "Codewire: this request to HOST isn't one Codewire forwards." |
-| `placeholder_outside_route` | 403 | a request to `github.com` or `api.github.com` carries a placeholder-shaped value and is not one the GitHub route serves with the managed credential: anything but Git fetch and push and the API operations the route grants (Git LFS, for one). Until #5057 renders it, the API host answers JSON with `message` and `code`, which `gh` shows, and the Git host plain text, as `network_policy_refuses_github` does | "Codewire's GitHub connection serves Git fetch and push and a fixed set of GitHub API operations. This request is not one of them, so it was not sent. Git LFS is not served." Fix: use your own GitHub token for this request |
+| `placeholder_outside_route` | 403 | a request to `github.com` or `api.github.com` carries a placeholder-shaped value and is not one the GitHub route serves with the managed credential: anything but Git fetch and push and the API operations the route grants (Git LFS, for one). The API host answers JSON with `message` and `code`, which `gh` shows, and the Git host plain text, as `network_policy_refuses_github` does | "Codewire's GitHub connection serves Git fetch and push and a fixed set of GitHub API operations. This request is not one of them, so it was not sent. Git LFS is not served." Fix: use your own GitHub token for this request |
 | `body_too_large` | 413 | a body over 4 MiB on a host that doesn't stream, or a GitHub API request over 4 MiB that carries the placeholder | "Codewire: this request's body is over the 4 MiB Codewire forwards to HOST." |
 | `busy` | 503 | the bridge's limits on requests or WebSockets in flight | "Codewire: too many requests are in flight; try again." |
 | `upstream_failed` | 502, or 504 when no answer came in time | PROVIDER couldn't be reached, or answered in a way Codewire won't pass on. In a local VM that includes a provider whose name did not resolve when the VM's credential broker started (#5286) | "Codewire: PROVIDER couldn't be reached; try again." |
 | `name_not_allowed` | 403 | a request on an intercepted host without a Codewire value, which the network policy refuses (design 3a) | "Codewire: this environment's network policy doesn't allow this request to HOST." Fix: to send it, select a network policy with a rule that allows HOST on port 443; for a Codex workspace host one label under `chatgpt.com`, the rule it names is `*.chatgpt.com`, since a rule for one such name doesn't count until #4931's signed decision. A local VM's owner sees it in `cw --local policy log` (#5058) |
 | `selected_credential_only` | 403 | where the platform's credential service serves the request, a hosted Sandbox or a local VM on a platform profile: a request on an intercepted host that carries none of the environment's placeholders, such as the user's own key, another environment's placeholder, or no credential. The credential service forwards nothing untouched, so it is never sent, whatever the network policy, until such a request can leave through the environment's own egress (#5555). A local VM on a local profile follows its network policy instead | "Codewire: requests to HOST from this environment must carry its Codewire credential." No fix line |
-| `placeholder_outside_binding` | 403 | (#4003, not yet built) on a bound secret's host, this environment's placeholder for it is in another header, the query string or the body | "Codewire: KEY is bound to HEADER on HOST; this request sent it elsewhere, so it was not sent." Fix: the exact `cw secrets … set KEY --host HOST --header NAME` that binds it there (it asks for the value again); for the query string or body, no command: Codewire can't protect a value sent there, and a plain secret is readable by every process in the environment |
-| `secret_not_bound_to_host` | 403 | (#4003, not yet built) a bound secret's placeholder on an intercepted host its binding no longer names, or never named for this environment | "Codewire: KEY is not bound to HOST." Fix: bind it with `cw secrets … set KEY --host HOST`, then restart the environment |
-| `secret_binding_changed` | 403 | (#4003, not yet built) a bound secret's placeholder from before its binding changed (another header, scheme, prefix or presentation) | "Codewire: KEY's binding changed since this environment started." Fix: restart the environment |
-| `secret_deleted` | 403 | (#4003, not yet built) a bound secret's placeholder after the secret was deleted | "Codewire: KEY was deleted." No fix line |
-| `bound_secret_record_stale` | none: a launch is refused, not a request | (#4003, not yet built) a local VM's delegated projection, for a platform secret plain now that its boot's sealed record recorded plain at another `binding_generation`, or one missing from the record and ever bound | No body; the refused launch names the key. Fix: restart the environment so its boot records the secret again |
+| `placeholder_outside_binding` | 403 | (#4003) on a bound secret's host, this environment's placeholder for it is in another header, the query string or the body | "Codewire: KEY is bound to HEADER on HOST; this request sent it elsewhere, so it was not sent." Fix: the exact `cw secrets … set KEY --host HOST --header NAME` that binds it there (it asks for the value again); for the query string or body, no command: Codewire can't protect a value sent there, and a plain secret is readable by every process in the environment |
+| `secret_not_bound_to_host` | 403 | (#4003) a bound secret's placeholder on an intercepted host its binding no longer names, or never named for this environment | "Codewire: KEY is not bound to HOST." Fix: bind it with `cw secrets … set KEY --host HOST`, then restart the environment |
+| `secret_binding_changed` | 403 | (#4003) a bound secret's placeholder from before its binding changed (another header, scheme, prefix or presentation) | "Codewire: KEY's binding changed since this environment started." Fix: restart the environment |
+| `secret_deleted` | 403 | (#4003) a bound secret's placeholder after the secret was deleted | "Codewire: KEY was deleted." No fix line |
+| `bound_secret_record_stale` | none: a launch is refused, not a request | (#4003) a local VM's delegated projection, for a platform secret plain now that its boot's sealed record recorded plain at another `binding_generation`, or one missing from the record and ever bound | No body; the refused launch names the key. Fix: restart the environment so its boot records the secret again |
 | `credential_refresh_rate_limited` | 429 | a sign-in that waits out its provider's rate limit on a refresh, for a request whose access token has expired; it carries `Retry-After` with the wait left, 60 to 600 seconds, and is never Reconnect needed (#4975) | "Codewire: the provider is rate-limiting the refresh of the PROVIDER credential; try again in N seconds." No fix line |
 | `unavailable` | 503 | the request can't be checked against the network policy now: the signed policy decision is missing or doesn't match | "Codewire: this request to HOST can't be checked against the network policy right now; try again." |
 
@@ -3574,9 +3597,6 @@ passes through unchanged and isn't a Codewire refusal. That includes a 401
 the provider gives a managed credential after Codewire's one forced refresh
 failed (#4972); "never 401" below is about Codewire's own refusals, and the
 next request gets `credential_needs_reconnect`.
-
-**Rows still owed.** #4971 (the token host's answers and refusals) and
-#4947 (a routed origin's refusals) each add their rows here when they land.
 
 **Refused at the connection** (no answer; the agent sees a failed lookup or
 a reset): `name_not_allowed`, `port_not_allowed`, `address_not_allowed`,
@@ -3598,7 +3618,8 @@ request errors keep the status they have today (400, 404, 413, 421).
 
 **What a body may say** (cw-security's ruling of 2026-11-16, recorded on
 #5057):
-- always: the provider (PROVIDER: Anthropic, OpenAI or GitHub), HOST, PORT,
+- always: the provider (PROVIDER: Anthropic, OpenAI, GitHub, Gemini or
+  Antigravity), HOST, PORT,
   the kind of failure and the kind of fix. HOST is the canonical bound name
   from the interceptable-host table that took the connection (for a suffix
   binding, the suffix itself), never the request's Host, SNI or `:authority`,
@@ -4057,13 +4078,16 @@ routes, across epochs as well. It does so as follows:
   the bridge's frame limit, an envelope that can't be parsed, or a second
   `Ready`, which has no id to answer. Every other refusal is per id.
 
-### Hosted interception (not yet built, #4001)
+### Hosted interception (#4001)
 
 With hosted interception on, a hosted Sandbox's agent credentials go through
 the proxy as a local VM's do with its front door, and the Sandbox holds no
 real token (owner, 2026-11-19, #4001). It is a deployment switch,
-`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` on orchestration, off by default, and it
-takes effect at a Sandbox's next start, never during its life. Each Pod first
+`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` on orchestration (paired with
+`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` on the credential service): `false` by
+default in the binaries and base manifests (`deployments/k8s/base/config.env`,
+`deployments/helm/codewire/values.yaml`), `true` on Dev, and still `false` on
+Production pending its rollout. It takes effect at a Sandbox's next start, never during its life. Each Pod first
 gets a trust record, written once by whichever comes first, its first egress
 admission or its first bind: whether its guest trusts an interception CA,
 which is the switch at that moment and the Pod being a broker-mode Sandbox.
@@ -4133,6 +4157,7 @@ admission and the bind accept a Pod, so a live Pod is always on it.
 - **Every connected agent credential.** The Claude sign-in, with `/usage` and
   the plan display working; a Claude subscription token; an Anthropic API
   key; the Codex sign-in, with Codex's account routing; an OpenAI API key;
+  a Gemini API key and an Antigravity sign-in (both front-door-only, #6555);
   and GitHub's App login, for Git over HTTPS and `gh` (the GitHub provider
   takes an OAuth login only; a personal access token is not a GitHub
   connection). A credential the Sandbox's profile does not select is not
@@ -4218,12 +4243,12 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   from one path, whatever started it: a session (`cw run`), `cw exec`, a
   PTY, and the shell SSH serves (#6179; observed on Dev, 2026-11-25). A launch waits for an active epoch, the first or the next after
   one was lost, as long as it waits for its host, so a launch in that gap
-  is delayed, never started without its placeholder. Every epoch of one binding gives the same placeholder,
-  since no epoch is a derivation input; a rebind to another credential or
-  profile revision gives a new one, and a process started before it
-  carries the old one. Once the rebind reaches the running epoch, within
-  60 seconds, the front door answers that old placeholder with 403 and
-  refusal `selected_credential_only` until the process restarts.
+  is delayed, never started without its placeholder. Every epoch of one
+  environment gives the same slot-only placeholder (#6736), since neither the
+  epoch, the profile revision nor the credential ID is a derivation input:
+  swapping one credential for another in the same slot keeps already-running
+  processes working on their next request, while unsetting a slot leaves its
+  placeholder refused with 403 `no_credential_selected`.
   With no placeholder (none granted, or hosted
   placeholders off), it projects no Anthropic bearer at all, never the
   loopback routes. Before it serves, the daemon installs
@@ -4307,36 +4332,41 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   are in no table a report could list, so the report also says, as
   `bound_routes`, whether the front door serves bound-secret routes at all;
   a first bind whose selection binds a secret's host is refused
-  `front_door_hosts_unserved`, naming that host, unless it does. No
-  `cw-egress` says so until the swap ships. Not covered yet: only the first
-  bind is checked, so a later admission that reports fewer names for an
-  already-intercepted Pod isn't handled (#6421); and a host the `bound`
-  credential kind names (#5043) isn't checked against the report.
-- **Off is today.** With the switch off, every hosted path is exactly as
-  before.
+  `front_door_hosts_unserved`, naming that host, unless it does. Current
+  `cw-egress` reports `bound_routes: true`
+  (`crates/codewire-egress-node/src/orchestration.rs`). After first bind, a
+  later `cw-egress` that lacks a bound host's route refuses requests to that
+  host with `route_not_served` (#6421); a host the `bound` credential kind
+  names (#5043) isn't checked against the report yet.
+- **Off is the base default.** With the switch off (the default in base
+  manifests and on Production until its rollout), every hosted path uses the
+  loopback routes and direct delivery exceptions as before.
 
-**Not yet built.** Merged: the front-door stream joining an admitted epoch
-(#4934), `EgressService.FrontDoorSession` (#4906), the per-Pod CA and its
-admission to the guest's trust frame (#5051, #5603), the placeholder keys
-and their failed-read refusal (#5017, #5087), the bindings, the switch and
-the stored decision with delivery following the front door (#5013, #5023,
-#5496), the relay session and its router (#5021, #5439, #5056), the
-credential service's CA ensure, leaf signing and sweep (#5170, #5071), the
-idle end (#5125), `cw-egress` asking for its front doors' leaves (#5669), and
-the Open's placeholders with the daemon's projection of them (#5530), one
-per-client host selection for local and hosted (#5463), and orchestration's
-egress service reading each binding's stored decision, and orchestration
-asking for those leaves through the Pod's relay epoch, and the Anthropic
-placeholder in `cw exec` and every PTY as in a session (#6179). Still
-open: the placeholder's form (#5159). `cw-egress` keeps each front door's session open
-and reopens it (**The client** above). The switch's gates are #4001's
-switch-on checklist. The journey is `agent-hosted` in
-`docs/journeys/network-and-egress.md`.
+**Shipped status.** Hosted interception (#4001) is built and running on Dev
+(`CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true` paired with
+`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED=true`), while Production keeps both
+switches at their `false` base defaults pending rollout: the front-door stream
+joining an admitted epoch (#4934), `EgressService.FrontDoorSession` (#4906),
+the per-Pod CA and its admission to the guest's trust frame (#5051, #5603), the
+placeholder keys and their failed-read refusal (#5017, #5087), the bindings,
+the switch and the stored decision with delivery following the front door
+(#5013, #5023, #5496), the relay session and its router (#5021, #5439, #5056),
+the credential service's CA ensure, leaf signing and sweep (#5170, #5071), the
+idle end (#5125), `cw-egress` asking for its front doors' leaves (#5669), the
+Open's placeholders with the daemon's projection of them (#5530), one
+per-client host selection for local and hosted (#5463), orchestration's egress
+service reading each binding's stored decision and asking for leaves through
+the Pod's relay epoch, the Anthropic placeholder in `cw exec` and every PTY as
+in a session (#6179), GitHub interception (#6237, #6245), Gemini and
+Antigravity (#6555), and host-bound secrets (#4003, #6794). Still open: the
+provider-prefix placeholder form (#5159). `cw-egress` keeps each front door's
+session open and reopens it (**The client** above). The journey is
+`agent-hosted` in `docs/journeys/network-and-egress.md`.
 
-### Hosted interception CA (not yet served)
+### Hosted interception CA
 
 With hosted interception on (#4001), each Sandbox Pod has one interception
-CA, and only the credential service holds its key. Nothing creates one yet.
+CA, and only the credential service holds its key.
 These rules, ruled by cw-security on #4001, hold from the start. The
 `agent-hosted` journey walks them: a rollout, a restart, a warm claim and a
 signer outage (#5032).
@@ -4397,7 +4427,7 @@ signer outage (#5032).
   none.
 - **Never logged:** no key, envelope or leaf key appears in a log or an error.
 
-### Hosted interception leaves (not yet served)
+### Hosted interception leaves
 
 How the CA above reaches `cw-egress`, and how its front door gets leaves
 (#4001 N2). `cw-egress` holds only leaves and their keys, never a CA key or a
@@ -4411,9 +4441,8 @@ credential, and never serves under a CA it made itself.
   as the stream's trust frame, so a later bind changes nothing the guest
   sees. The frame carries the CA exactly when the Pod's trust record says
   so, written once by its first admission or its first bind (#6200); a bound
-  Pod intercepts only when its binding recorded that at its first bind (C5),
-  which follows the same record. Until the binding stores that decision (#5496), a bound Pod
-  is decided by the switch too. The field is empty only for a Pod that does
+  Pod intercepts only when its binding recorded that at its first bind (#5496),
+  which follows the same record. The field is empty only for a Pod that does
   not intercept. An
   intercepting Pod whose CA can't be had is refused `UNAVAILABLE`, never
   admitted with an empty frame: the guest keeps its first session's trust
@@ -4483,6 +4512,7 @@ credential, and never serves under a CA it made itself.
 | Codex/OpenAI | ChatGPT OAuth and OpenAI API key, the transparent route: every API request, streaming, account header, serialized refresh/recovery and bounded early-401 retry |
 | GitHub | OAuth enrollment, protected HTTPS clone/fetch/push, stock gh API/repository/issue/PR workflows through admitted routes |
 | Anthropic | API key, Claude subscription token or Claude sign-in (refreshed by the broker), the transparent route: every Claude Code API request, including enterprise accounts using the same API |
+| Google | Gemini API key and Antigravity sign-in (front-door-only, #6555): Gemini API requests, Antigravity Cloud Code `POST /v1internal:` calls, local userinfo and managed refresh |
 | SSH | Ed25519 generation, standard Ed25519/RSA OpenSSH import, initial private checkout, ssh/scp/sftp/Git-over-SSH |
 
 A Codex sign-in's request, or its WebSocket handshake through the front door,
@@ -4500,8 +4530,10 @@ policy); Codewire owns the transparent routes and authorization, storage,
 refresh, transport and lifecycle. Unsupported hosts and protocols fail closed. The Claude
 subscription token is Claude Code's documented `CLAUDE_CODE_OAUTH_TOKEN` login,
 proxied like an API key, and the Claude sign-in is Claude Code's own claude.ai
-login, refreshed by the broker and delivered as a
-[direct delivery exception](#direct-delivery-exceptions). The sign-in token the
+login, refreshed by the broker (delivered as a
+[direct delivery exception](#direct-delivery-exceptions) only when front-door
+interception is off; under interception, the environment holds placeholders
+only). The sign-in token the
 route injects carries every scope the sign-in granted (`user:profile`,
 `user:sessions:claude_code`, `user:mcp_servers`, `user:file_upload` and
 `user:plugins` besides `user:inference`), and the route admits any
@@ -4515,7 +4547,14 @@ subscription-OAuth workaround or raw provider fallback.
 Provider material stays behind the proxy, signer or executor wherever they
 work. Delivering provider material into a Sandbox is allowed only where the
 proxy cannot work, with owner approval, listed here with its reason, and cited
-at the delivering code. This table is the complete list.
+at the delivering code. These exceptions apply **only when TLS front-door
+interception is off** (hosted Sandboxes where
+`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` is `false`, such as Production pending
+its rollout, and local VMs started with the temporary `egress-intercept` `off`
+rollback until #4002 removes it); on every intercepted environment (local VMs
+by default, and hosted Sandboxes where hosted interception is on, including
+Dev), Codex and Claude sign-ins deliver placeholders only and no real sign-in
+token enters the environment. This table is the complete list.
 
 | Delivered | Where | Why | Readable by | Revocation | Never delivered |
 |---|---|---|---|---|---|
@@ -4864,9 +4903,9 @@ the host never parses the state. Three things differ from Linux:
   on Spotlight's own indexing or after `mdimport`, and found the one under a
   plain folder in the home folder both ways. A disk image attached
   `nobrowse` had indexing off, so that run shows nothing about external
-  volumes. Until #5900, Time Machine still backs up each VM's disks,
-  delivered sign-ins on the state disk included; then it skips the whole
-  `vms/` tree, as it skips `checkpoints/` and the snapshot store now. A
+  volumes. Time Machine excludes the whole `vms/` tree (#5900), as it excludes
+  `checkpoints/` and the snapshot store (an older root from before #5900 gets
+  the exclusion on its next start). A
   capture is refused when the local VM state root is inside a folder a sync service copies (iCloud Drive,
   `~/Library/CloudStorage`), and warned about under `~/Desktop` or
   `~/Documents`, which iCloud may sync.
@@ -5072,11 +5111,8 @@ writes.
   from the host. A hosted credential service needs egress that names those
   hosts, since Azure's address ranges move.
 - **The App permission:** `actions`: read, accepted once by each
-  installation's owner, as above. The daily permission check expects it from
-  the change that asks for it.
-- **The rollout:** this spec and journey, then the broker code with its
-  tests, then the daily check's new set, then the App's new permission at
-  GitHub, then the walk on a local VM and a hosted Sandbox.
+  installation's owner, as above. The daily permission check expects it.
+  Shipped and observed on Linux, macOS and Dev (#5737).
 
 ### A refresh the provider rate-limited
 
@@ -5167,7 +5203,11 @@ Optional credential-service inputs, absent by default:
   default 2592000.
 - `CREDENTIAL_OAUTH_KEEPALIVE_CLAUDE_AGE_SECONDS`: 60 to 691200 (8 days);
   default 604800.
-- `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`: `true` or `false` (default); see
+- `CREDENTIAL_OAUTH_KEEPALIVE_ANTIGRAVITY_AGE_SECONDS`: 60 to 7776000 (90 days);
+  default 2592000.
+- `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`: `true` or `false` (default in the
+  binary; `true` on Dev paired with `CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true`,
+  still `false` on Production); see
   [Per-environment placeholders](#per-environment-placeholders).
 
 A present value must be a plain decimal in range, even when disabled; anything
@@ -5715,18 +5755,21 @@ The dashboard uses the same platform services as `cw --cloud`, and its forms
 are write-only: a stored value is never shown again. It never reads local
 stores.
 
-- **Settings → Secrets** and the organization's secrets pages list, set,
-  rename and delete application secrets in the personal and organization
-  scopes and in secret projects, and manage the organization's secret
-  projects. Only key names and update times are readable.
+- **Settings → Secrets** and the organization's secrets pages list, set
+  (plain or host-bound, #4003), rename and delete application secrets in the
+  personal and organization scopes and in secret projects and their
+  environments (#6314), and manage the organization's secret projects. Only key
+  names, delivery bindings and update times are readable.
 - **Settings → Credentials** adds credentials (**Connect Codex**,
-  **Connect GitHub**, OpenAI and Anthropic API keys, a
-  [Claude sign-in](#claude-sign-in), a Claude subscription token, and a
+  **Connect GitHub**, OpenAI, Anthropic and Gemini API keys, a
+  [Claude sign-in](#claude-sign-in), a Claude subscription token, an
+  [Antigravity sign-in](#gemini-api-keys-and-antigravity-sign-in-6555), and a
   generated or imported SSH key) and shows each one's status.
   A credential's menu renames, rotates an API key, replaces a token,
   reconnects, revokes and deletes it; an SSH key offers **Copy public key**.
   **Profiles** creates, renames and deletes identity-only profiles and edits
-  their identities.
+  their identities (live-syncing personal profile edits with direct-delivery
+  confirmation and reach counts, #6736, #6339).
 - **Create Sandbox** and **Edit Sandbox sources** select and clear the
   application-secret sources and the credential profile at an exact revision.
   The Sandbox list shows its sources, the bound profile revision and any
