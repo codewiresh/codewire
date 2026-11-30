@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Dashboard Updates fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/updates.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-route="updates">
+  <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+    <aside class="cw-sidebar-slot">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+        <header class="cw-console-brand-row">
+          <a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a>
+          <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+          <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+        </header>
+        <div class="cw-console-org-switcher">
+          <details class="cw-menu cw-org-switcher">
+            <summary class="cw-button cw-button--outline cw-button--pill"><span class="cw-org-initial" aria-hidden="true">E</span><span class="cw-org-switcher-label">Example organization</span><svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu"><h2 class="cw-menu-heading">Organizations</h2><ul><li><a href="sandboxes.html" aria-current="true">Example organization<span class="cw-menu-meta">Owner</span></a></li></ul></section>
+          </details>
+        </div>
+        <section class="cw-console-sandboxes" aria-label="Sandboxes">
+          <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+          <header class="cw-console-rail-heading"><button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button><h2>Sandboxes</h2><a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a></header>
+          <div class="cw-console-rail"><ul class="cw-rail-list"><li><a class="cw-rail-row" href="terminal-tabs.html"><span class="cw-rail-dot" data-tone="success"></span><span class="cw-rail-name">api-server</span><span class="cw-rail-state">running</span></a></li></ul></div>
+        </section>
+        <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg>Get Started</a></li>
+          <li><a class="cw-nav-link" href="dashboard-updates.html" aria-current="page"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg>Updates</a></li>
+          <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg>Documentation</a></li>
+        </ul>
+        <div class="cw-console-footer">
+          <details class="cw-menu cw-account-menu">
+            <summary class="cw-button cw-button--ghost"><span class="cw-org-initial" aria-hidden="true">A</span><span class="cw-account-name">Ada Lovelace</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+            <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up"><div class="cw-user-menu-identity"><strong>Ada Lovelace</strong><span>Authenticated account</span></div><a href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg>Settings</a></div>
+          </details>
+        </div>
+      </nav>
+    </aside>
+    <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+    <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+    <aside class="cw-mobile-drawer">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Mobile navigation">
+        <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="dashboard-updates.html" aria-current="page"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg>Updates</a></li>
+        </ul>
+      </nav>
+    </aside>
+    <main class="cw-main">
+      <header class="cw-console-header"><div class="cw-console-breadcrumb"><strong>updates</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header>
+      <div class="cw-main-inner"><div class="cw-page cw-updates-page">
+        <header class="cw-page-header">
+          <div><h1 id="updates-title" class="cw-page-title">Updates</h1><p class="cw-page-description">What’s new in Codewire, newest first.</p></div>
+        </header>
+        <div class="cw-updates-feed">
+          <article class="cw-update-post" aria-labelledby="update-snapshots-and-forks">
+            <header class="cw-update-header">
+              <h2 id="update-snapshots-and-forks" class="cw-update-title">Snapshots and forks</h2>
+              <p class="cw-update-date"><time datetime="2026-11-18">Nov 18, 2026</time></p>
+            </header>
+            <div class="cw-update-body">
+              <p>Capture a sandbox’s disk as a snapshot, then create new sandboxes from it, in the cloud and on a local VM.</p>
+              <ul>
+                <li>A snapshot lists its size and the sandbox it came from.</li>
+                <li>Removing a snapshot leaves its forks running.</li>
+              </ul>
+            </div>
+          </article>
+          <article class="cw-update-post" aria-labelledby="update-local-vms-on-a-mac">
+            <header class="cw-update-header">
+              <h2 id="update-local-vms-on-a-mac" class="cw-update-title">Local VMs on a Mac</h2>
+              <p class="cw-update-date"><time datetime="2026-11-04">Nov 4, 2026</time></p>
+            </header>
+            <div class="cw-update-body">
+              <p>Local VMs now run on macOS 26 and 27. <a href="https://codewire.sh/docs/install" rel="noopener noreferrer">Install the CLI</a> and create one with <code>cw create --local</code>.</p>
+            </div>
+          </article>
+        </div>
+      </div></div>
+    </main>
+  </div>
+</body>
+</html>

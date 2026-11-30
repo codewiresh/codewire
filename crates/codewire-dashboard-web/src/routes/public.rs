@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse as _, Response},
 };
 use serde::Deserialize;
@@ -10,11 +10,18 @@ use crate::{
     security::HOME_CACHE_CONTROL,
     state::AppState,
     templates::{
-        AuthStatusTemplate, HomeTemplate, PricingTemplate, PrivacyTemplate, TermsTemplate,
-        UpdatesTemplate,
+        AuthStatusTemplate, DashboardUpdatesTemplate, HomeTemplate, PricingTemplate,
+        PrivacyTemplate, TermsTemplate, UpdatesTemplate,
     },
     view::AuthQuery,
 };
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct UpdatesQuery {
+    /// The remembered organization, added by `remember_organization`.
+    #[serde(default)]
+    org: String,
+}
 
 #[derive(Deserialize)]
 struct VerifyEmailResponse {
@@ -59,20 +66,36 @@ pub(super) async fn terms(State(state): State<AppState>) -> Response {
     })
 }
 
-/// What's new: the configured Liminal site's posts, the same signed in or
-/// out. Not found where no site is configured; unavailable while Liminal has
+/// What's new: the configured Liminal site's posts. Signed-in browsers with a
+/// valid session see the feed inside the dashboard shell (with sidebar and
+/// active Updates nav state); signed-out visitors see the standalone public
+/// page. Not found where no site is configured; unavailable while Liminal has
 /// never answered. Like every page but the homepage it is never shared by a
 /// cache (#5054); `updates_connect` keeps the posts for five minutes instead.
-pub(super) async fn updates(State(state): State<AppState>) -> Response {
+pub(super) async fn updates(
+    State(state): State<AppState>,
+    Query(query): Query<UpdatesQuery>,
+    headers: HeaderMap,
+) -> Response {
     let Some(updates) = state.updates.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let posts = crate::updates_connect::posts(&state).await;
+    let (posts, dashboard_view) = tokio::join!(
+        crate::updates_connect::posts(&state),
+        super::dashboard::optional_updates_shell_view(&state, &headers, &query.org),
+    );
     let status = if posts.is_some() {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    if let Some(view) = dashboard_view {
+        return render_updates_page(
+            status,
+            DashboardUpdatesTemplate { view: &view, posts },
+            updates.site().media_origin(),
+        );
+    }
     render_updates_page(
         status,
         UpdatesTemplate {

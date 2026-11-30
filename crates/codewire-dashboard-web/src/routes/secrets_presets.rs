@@ -4,8 +4,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
-use codewire_project::ResourceSpec;
-use codewire_proto::codewire::v1::UpdatePresetRequest;
 use codewire_workload_secrets::{
     MAX_WORKLOAD_SECRET_KEY_BYTES, MAX_WORKLOAD_SECRET_VALUE_BYTES, validate_workload_secret_key,
     validate_workload_secret_value,
@@ -15,7 +13,7 @@ use serde::Deserialize;
 
 use crate::{
     environment_drafts::DraftReturn,
-    response::{HTMX_REQUEST, error_page, login_redirect, render_page, render_template},
+    response::{HTMX_REQUEST, login_redirect, render_page, render_template},
     routes::organization_governance::{
         action_context, connect_page_error, get_context, mutation_redirect, valid_identifier,
     },
@@ -23,12 +21,10 @@ use crate::{
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
     templates::{
-        OrganizationPresetsContentTemplate, OrganizationPresetsTemplate,
         OrganizationSecretBucketContentTemplate, OrganizationSecretBucketTemplate,
         OrganizationSecretsContentTemplate, OrganizationSecretsTemplate,
     },
     view::{
-        PresetDeleteSubmission, PresetFormView, PresetUpdateSubmission, PresetsPageView,
         SecretBucketPageView, SecretFormView, SecretKeySubmission, SecretProjectCreateSubmission,
         SecretProjectDeleteSubmission, SecretProjectFormView, SecretProjectsPageView,
         SecretRenameSubmission, SecretSetSubmission, bad_request_fields,
@@ -67,7 +63,6 @@ pub(super) async fn secrets_page(
     let token = page_csrf_token(&headers);
     let page = SecretProjectsPageView {
         creation_draft_query: draft.query(),
-        creation_return_url: secret_creation_return(&organization.slug, &draft),
         projects,
         form: SecretProjectFormView::default(),
         csrf_token: token.clone(),
@@ -605,199 +600,6 @@ pub(super) async fn rename_secret(
     }
 }
 
-pub(super) async fn presets_page(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    Query(query): Query<FeedbackQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let continuation = presets_path(&slug);
-    let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
-    let presets = match secrets_presets_connect::presets(&state, cookie, &organization.id).await {
-        Ok(presets) => presets,
-        Err(error) => return connect_page_error(error, &continuation, &headers),
-    };
-    let token = page_csrf_token(&headers);
-    let page = PresetsPageView {
-        presets,
-        csrf_token: token.clone(),
-        message: presets_message(&query.message).to_owned(),
-        error: presets_error(&query.error).to_owned(),
-    };
-    with_csrf_cookie(
-        render_page(OrganizationPresetsTemplate {
-            view: &dashboard,
-            organization: &organization,
-            page: &page,
-            active_tab: "presets",
-        }),
-        csrf_cookie(&state.public_origin, &token),
-    )
-}
-
-pub(super) async fn update_preset(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    headers: HeaderMap,
-    Form(submission): Form<PresetUpdateSubmission>,
-) -> Response {
-    let continuation = presets_path(&slug);
-    let (dashboard, organization, cookie) = match action_context(
-        &state,
-        &headers,
-        &slug,
-        &submission.csrf,
-        continuation.clone(),
-    )
-    .await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    if !organization.can_admin || !valid_identifier(&submission.preset_id) {
-        return mutation_redirect(continuation, "", "not-authorized", &headers);
-    }
-    let mut form = preset_form(&submission);
-    let cpu = parse_positive_i32(&form.cpu, "CPU", &mut form.cpu_error);
-    let memory = parse_positive_i32(&form.memory, "Memory", &mut form.memory_error);
-    let disk = parse_positive_i32(&form.disk, "Disk", &mut form.disk_error);
-    let ttl = if form.ttl.trim().is_empty() {
-        None
-    } else {
-        parse_positive_i32(&form.ttl, "TTL", &mut form.ttl_error)
-    };
-    if form.name.trim().is_empty() || form.name.len() > 128 {
-        form.name_error = "Name is required and must be at most 128 characters".to_owned();
-    }
-    if preset_form_has_errors(&form) {
-        return render_preset_form_error(
-            &state,
-            &headers,
-            (dashboard, organization, cookie),
-            &submission.preset_id,
-            form,
-            &submission.csrf,
-        )
-        .await;
-    }
-    let mut project_spec = match secrets_presets_connect::preset_project_spec(
-        &state,
-        cookie.clone(),
-        organization.id.clone(),
-        submission.preset_id.clone(),
-    )
-    .await
-    {
-        Ok(project_spec) => project_spec,
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            return login_redirect(&continuation, &headers);
-        }
-        Err(error) => {
-            apply_preset_error(&mut form, &error);
-            return render_preset_form_error(
-                &state,
-                &headers,
-                (dashboard, organization, cookie),
-                &submission.preset_id,
-                form,
-                &submission.csrf,
-            )
-            .await;
-        }
-    };
-    if apply_preset_project_updates(&mut project_spec, &form, cpu, memory, disk).is_err() {
-        form.form_error = "The preset project configuration is invalid.".to_owned();
-        return render_preset_form_error(
-            &state,
-            &headers,
-            (dashboard, organization, cookie),
-            &submission.preset_id,
-            form,
-            &submission.csrf,
-        )
-        .await;
-    }
-    let request = UpdatePresetRequest {
-        org_id: organization.id.clone(),
-        preset_id: submission.preset_id.clone(),
-        name: Some(form.name.trim().to_owned()),
-        description: Some(form.description.clone()),
-        slug: Some(form.slug.trim().to_owned()),
-        default_ttl_seconds: ttl,
-        project_spec: Some(codewire_project_proto::to_proto(project_spec)).into(),
-        ..Default::default()
-    };
-    match secrets_presets_connect::update_preset(&state, cookie.clone(), request).await {
-        Ok(()) => mutation_redirect(continuation, "preset-updated", "", &headers),
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, &headers)
-        }
-        Err(error) => {
-            apply_preset_error(&mut form, &error);
-            render_preset_form_error(
-                &state,
-                &headers,
-                (dashboard, organization, cookie),
-                &submission.preset_id,
-                form,
-                &submission.csrf,
-            )
-            .await
-        }
-    }
-}
-
-pub(super) async fn delete_preset(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    headers: HeaderMap,
-    Form(submission): Form<PresetDeleteSubmission>,
-) -> Response {
-    let continuation = presets_path(&slug);
-    let (_, organization, cookie) = match action_context(
-        &state,
-        &headers,
-        &slug,
-        &submission.csrf,
-        continuation.clone(),
-    )
-    .await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    if !organization.can_admin || !valid_identifier(&submission.preset_id) {
-        return mutation_redirect(continuation, "", "not-authorized", &headers);
-    }
-    let result = secrets_presets_connect::delete_preset(
-        &state,
-        cookie,
-        organization.id,
-        submission.preset_id,
-    )
-    .await;
-    match result {
-        Ok(()) => mutation_redirect(continuation, "preset-deleted", "", &headers),
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, &headers)
-        }
-        Err(error) => mutation_redirect(
-            continuation,
-            "",
-            if error.code == ErrorCode::FailedPrecondition || error.code == ErrorCode::Aborted {
-                "preset-in-use"
-            } else {
-                mutation_error_code(&error)
-            },
-            &headers,
-        ),
-    }
-}
-
 async fn bucket_page(
     state: &AppState,
     cookie: HeaderValue,
@@ -836,7 +638,6 @@ async fn bucket_page(
             let key_list_heading = format!("Configured Keys ({})", secrets.len());
             Ok(SecretBucketPageView {
                 creation_draft_query: draft.query(),
-                creation_return_url: secret_creation_return(&organization.slug, draft),
                 title,
                 description,
                 bucket: bucket.to_owned(),
@@ -881,7 +682,6 @@ async fn bucket_page(
             .await?;
             Ok(SecretBucketPageView {
                 creation_draft_query: draft.query(),
-                creation_return_url: secret_creation_return(&organization.slug, draft),
                 title: enriched.title,
                 description: enriched.description,
                 bucket: bucket.to_owned(),
@@ -933,7 +733,6 @@ async fn render_project_form_error(
         };
     let page = SecretProjectsPageView {
         creation_draft_query: draft.query(),
-        creation_return_url: secret_creation_return(&organization.slug, draft),
         projects,
         form,
         csrf_token: csrf.to_owned(),
@@ -1018,56 +817,6 @@ async fn render_secret_form_error(
     }
 }
 
-async fn render_preset_form_error(
-    state: &AppState,
-    headers: &HeaderMap,
-    context: (
-        crate::view::DashboardView,
-        crate::view::OrganizationContext,
-        HeaderValue,
-    ),
-    preset_id: &str,
-    form: PresetFormView,
-    csrf: &str,
-) -> Response {
-    let (dashboard, organization, cookie) = context;
-    let mut presets = match secrets_presets_connect::presets(state, cookie, &organization.id).await
-    {
-        Ok(presets) => presets,
-        Err(error) => return connect_page_error(error, &organization.presets_url, headers),
-    };
-    let Some(preset) = presets.iter_mut().find(|preset| preset.id == preset_id) else {
-        return error_page(crate::error::WebError::NotFound);
-    };
-    preset.form = form;
-    preset.form.expanded = true;
-    let page = PresetsPageView {
-        presets,
-        csrf_token: csrf.to_owned(),
-        message: String::new(),
-        error: String::new(),
-    };
-    if headers.contains_key(HTMX_REQUEST) {
-        render_template(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            OrganizationPresetsContentTemplate {
-                organization: &organization,
-                page: &page,
-            },
-        )
-    } else {
-        render_template(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            OrganizationPresetsTemplate {
-                view: &dashboard,
-                organization: &organization,
-                page: &page,
-                active_tab: "presets",
-            },
-        )
-    }
-}
-
 #[cfg(test)]
 fn validate_secret_form(form: &mut SecretFormView, value: &str) {
     if !valid_secret_key(&form.key) {
@@ -1145,77 +894,6 @@ fn apply_secret_error(form: &mut SecretFormView, error: &ConnectError) {
     crate::secret_binding::apply_connect_secret_error(form, error);
 }
 
-fn preset_form(submission: &PresetUpdateSubmission) -> PresetFormView {
-    PresetFormView {
-        name: submission.name.clone(),
-        slug: submission.slug.clone(),
-        description: submission.description.clone(),
-        image: submission.image.clone(),
-        cpu: submission.cpu.clone(),
-        memory: submission.memory.clone(),
-        disk: submission.disk.clone(),
-        ttl: submission.ttl.clone(),
-        install_command: submission.install_command.clone(),
-        startup_script: submission.startup_script.clone(),
-        expanded: true,
-        ..Default::default()
-    }
-}
-
-fn apply_preset_project_updates(
-    project_spec: &mut codewire_project::ProjectSpec,
-    form: &PresetFormView,
-    cpu: Option<i32>,
-    memory: Option<i32>,
-    disk: Option<i32>,
-) -> Result<(), codewire_project::ProjectError> {
-    project_spec.image = form.image.trim().to_owned();
-    project_spec.install_command = form.install_command.clone();
-    project_spec.startup_script = form.startup_script.clone();
-    project_spec.resources = ResourceSpec {
-        cpu_millicores: cpu.and_then(|value| u32::try_from(value).ok()),
-        memory_mib: memory.and_then(|value| u64::try_from(value).ok()),
-        disk_gib: disk.and_then(|value| u64::try_from(value).ok()),
-    };
-    project_spec.validate()
-}
-
-fn parse_positive_i32(value: &str, label: &str, error: &mut String) -> Option<i32> {
-    match value.trim().parse::<i32>() {
-        Ok(value) if value > 0 => Some(value),
-        _ => {
-            *error = format!("{label} must be a positive whole number");
-            None
-        }
-    }
-}
-
-fn preset_form_has_errors(form: &PresetFormView) -> bool {
-    !form.name_error.is_empty()
-        || !form.cpu_error.is_empty()
-        || !form.memory_error.is_empty()
-        || !form.disk_error.is_empty()
-        || !form.ttl_error.is_empty()
-        || !form.form_error.is_empty()
-}
-
-fn apply_preset_error(form: &mut PresetFormView, error: &ConnectError) {
-    for (field, description) in bad_request_fields(error) {
-        match field.trim_start_matches('/') {
-            "name" => form.name_error = description,
-            "project_spec.resources.cpu_millicores" => form.cpu_error = description,
-            "project_spec.resources.memory_mib" => form.memory_error = description,
-            "project_spec.resources.disk_gib" => form.disk_error = description,
-            "default_ttl_seconds" => form.ttl_error = description,
-            _ => {}
-        }
-    }
-    if !preset_form_has_errors(form) {
-        form.form_error =
-            "The preset could not be updated. Please reload and try again.".to_owned();
-    }
-}
-
 fn secret_mutation_result(
     headers: &HeaderMap,
     path: String,
@@ -1245,14 +923,6 @@ pub(super) fn secret_draft(raw: Option<&str>) -> DraftReturn {
 
 pub(super) fn secret_navigation_path(path: String, draft: &DraftReturn) -> String {
     format!("{path}{}", draft.query())
-}
-
-fn secret_creation_return(slug: &str, draft: &DraftReturn) -> String {
-    if matches!(draft, DraftReturn::Exact(_)) {
-        secret_navigation_path(format!("/{slug}/new/"), draft)
-    } else {
-        String::new()
-    }
 }
 
 fn secret_feedback_target(path: String, draft: &DraftReturn, message: &str, error: &str) -> String {
@@ -1308,10 +978,6 @@ pub(super) fn secret_bucket_path(slug: &str, bucket: &str) -> String {
     format!("/{slug}/secrets/{bucket}/")
 }
 
-fn presets_path(slug: &str) -> String {
-    format!("/{slug}/presets/")
-}
-
 fn secrets_message(value: &str) -> &'static str {
     match value {
         "project-created" => "Secret project created.",
@@ -1353,26 +1019,6 @@ fn secrets_error(value: &str) -> &'static str {
     }
 }
 
-fn presets_message(value: &str) -> &'static str {
-    match value {
-        "preset-updated" => "Preset updated.",
-        "preset-deleted" => "Preset deleted.",
-        _ => "",
-    }
-}
-
-fn presets_error(value: &str) -> &'static str {
-    match value {
-        "not-authorized" => "You do not have permission to change presets.",
-        "invalid" => "The requested preset change was invalid.",
-        "not-found" => "The preset no longer exists.",
-        "preset-in-use" => "This preset is still used by an active Sandbox.",
-        "conflict" => "A preset with that slug already exists.",
-        "unavailable" => "The preset service is temporarily unavailable.",
-        _ => "",
-    }
-}
-
 #[cfg(test)]
 #[path = "secrets_presets_navigation_tests.rs"]
 mod navigation_tests;
@@ -1381,7 +1027,6 @@ mod navigation_tests;
 mod tests {
     use super::*;
     use askama::Template as _;
-    use codewire_proto::google::rpc::BadRequest;
 
     #[test]
     fn bucket_scope_with_env_fails_closed_on_invalid_or_unexpected_env_id() {
@@ -1453,77 +1098,12 @@ mod tests {
     }
 
     #[test]
-    fn preset_bad_request_details_attach_to_exact_fields() {
-        let detail = BadRequest {
-            field_violations: vec![codewire_proto::google::rpc::bad_request::FieldViolation {
-                field: "/project_spec.resources.memory_mib".into(),
-                description: "Choose more memory".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let error = ConnectError::invalid_argument("validation failed").with_detail(
-            connectrpc::ErrorDetail::from_message("google.rpc.BadRequest", &detail),
-        );
-        let mut form = PresetFormView::default();
-        apply_preset_error(&mut form, &error);
-        assert_eq!(form.memory_error, "Choose more memory");
-        assert!(form.form_error.is_empty());
-    }
-
-    #[test]
-    fn preset_edits_preserve_unexposed_canonical_project_fields() {
-        let mut project_spec = codewire_project::ProjectSpec {
-            repositories: vec![codewire_project::RepositorySpec {
-                source: "https://example.test/org/app.git".to_owned(),
-                destination: "/workspace/app".to_owned(),
-                ..Default::default()
-            }],
-            working_directory: "/workspace/app".to_owned(),
-            environment: [("RUST_LOG".to_owned(), "info".to_owned())]
-                .into_iter()
-                .collect(),
-            application_ports: vec![codewire_project::ApplicationPort {
-                port: 3_000,
-                label: "web".to_owned(),
-                access: "creator".to_owned(),
-            }],
-            secrets: codewire_project::SecretBindings {
-                project: "development".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let repositories = project_spec.repositories.clone();
-        let environment = project_spec.environment.clone();
-        let application_ports = project_spec.application_ports.clone();
-        let secrets = project_spec.secrets.clone();
-        let form = PresetFormView {
-            image: "example.test/workspace@sha256:def".to_owned(),
-            install_command: "cargo build".to_owned(),
-            startup_script: "cargo run".to_owned(),
-            ..Default::default()
-        };
-
-        apply_preset_project_updates(&mut project_spec, &form, Some(2_000), Some(4_096), Some(40))
-            .expect("valid preset edit");
-
-        assert_eq!(project_spec.repositories, repositories);
-        assert_eq!(project_spec.environment, environment);
-        assert_eq!(project_spec.application_ports, application_ports);
-        assert_eq!(project_spec.secrets, secrets);
-        assert_eq!(project_spec.resources.cpu_millicores, Some(2_000));
-        assert_eq!(project_spec.image, "example.test/workspace@sha256:def");
-    }
-
-    #[test]
     fn feedback_queries_are_allowlisted() {
         assert_eq!(
             secrets_message("secret-saved"),
             "Secret saved. Its value will not be shown."
         );
         assert_eq!(secrets_message("<script>"), "");
-        assert_eq!(presets_error("raw-upstream-detail"), "");
     }
 
     #[test]
@@ -1553,7 +1133,6 @@ mod tests {
         };
         let secret_page = SecretBucketPageView {
             creation_draft_query: String::new(),
-            creation_return_url: String::new(),
             title: "Organization Secrets".into(),
             description: "Write-only application secrets.".into(),
             bucket: "organization".into(),
@@ -1619,38 +1198,5 @@ mod tests {
         assert!(bound_body.contains(">Hosts</summary>"));
         assert!(bound_body.contains("Make plain"));
         assert!(!bound_body.contains(">Rename</summary>"));
-
-        let preset_page = PresetsPageView {
-            presets: vec![crate::view::PresetRow {
-                id: "preset-safe".into(),
-                name: "<script>preset-name</script>".into(),
-                slug: "safe".into(),
-                description: "<b>unsafe-description</b>".into(),
-                image: "rust:latest<unsafe>".into(),
-                cpu: "1 vCPU".into(),
-                memory: "1 GiB".into(),
-                disk: "5 GB".into(),
-                ttl: "1h TTL".into(),
-                official: false,
-                organization_owned: true,
-                form: PresetFormView {
-                    name: "<script>preset-name</script>".into(),
-                    description: "<unsafe>".into(),
-                    ..Default::default()
-                },
-            }],
-            csrf_token: "csrf-token".into(),
-            message: String::new(),
-            error: String::new(),
-        };
-        let preset_body = OrganizationPresetsContentTemplate {
-            organization: &organization,
-            page: &preset_page,
-        }
-        .render()
-        .expect("render presets");
-        assert!(!preset_body.contains("<script>preset-name</script>"));
-        assert!(!preset_body.contains("<b>unsafe-description</b>"));
-        assert!(!preset_body.contains("rust:latest<unsafe>"));
     }
 }

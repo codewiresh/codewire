@@ -23,7 +23,7 @@
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "automations" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
         <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
-          <p><a class="cw-text-action" href="/{{ organization.slug }}/automations/{{ page.automation.id }}/">← {{ page.automation.name }}</a></p>
+          <a class="cw-back-link" href="/{{ organization.slug }}/automations/{{ page.automation.id }}/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
               <h1 class="cw-page-title">Run details</h1>

@@ -946,6 +946,8 @@ pub(crate) struct DashboardView {
     pub(crate) support_mailto: String,
     /// This deployment serves the public Updates page, so the sidebar links it.
     pub(crate) updates_enabled: bool,
+    /// Currently viewing the signed-in Updates page, so the sidebar marks it active.
+    pub(crate) updates_active: bool,
 }
 
 impl DashboardView {
@@ -2754,7 +2756,6 @@ pub(crate) struct SecretProjectFormView {
 #[derive(Debug)]
 pub(crate) struct SecretProjectsPageView {
     pub(crate) creation_draft_query: String,
-    pub(crate) creation_return_url: String,
     pub(crate) projects: Vec<SecretProjectRow>,
     pub(crate) form: SecretProjectFormView,
     pub(crate) csrf_token: String,
@@ -2843,7 +2844,6 @@ impl fmt::Debug for PersonalSecretsPageView {
 #[derive(Debug)]
 pub(crate) struct SecretBucketPageView {
     pub(crate) creation_draft_query: String,
-    pub(crate) creation_return_url: String,
     pub(crate) title: String,
     pub(crate) description: String,
     pub(crate) bucket: String,
@@ -2967,6 +2967,7 @@ pub(crate) struct PresetFormView {
     pub(crate) install_command: String,
     pub(crate) startup_script: String,
     pub(crate) name_error: String,
+    pub(crate) slug_error: String,
     pub(crate) cpu_error: String,
     pub(crate) memory_error: String,
     pub(crate) disk_error: String,
@@ -2994,9 +2995,32 @@ pub(crate) struct PresetRow {
 #[derive(Debug)]
 pub(crate) struct PresetsPageView {
     pub(crate) presets: Vec<PresetRow>,
+    pub(crate) create_form: PresetFormView,
     pub(crate) csrf_token: String,
     pub(crate) message: String,
     pub(crate) error: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PresetCreateSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) slug: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) image: String,
+    pub(crate) cpu: String,
+    pub(crate) memory: String,
+    pub(crate) disk: String,
+    #[serde(default)]
+    pub(crate) ttl: String,
+    #[serde(default)]
+    pub(crate) install_command: String,
+    #[serde(default)]
+    pub(crate) startup_script: String,
 }
 
 #[derive(Deserialize)]

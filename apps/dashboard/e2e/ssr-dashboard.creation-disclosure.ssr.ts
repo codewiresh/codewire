@@ -681,18 +681,13 @@ test("native reload warns about dirty Create input and Cancel keeps the form", a
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("keep-on-reload");
 });
 
-test("secret settings fixture provides an explicit metadata-only Return link", async ({ page }) => {
+test("secret settings fixture keeps secret inputs write-only without a Return to Sandbox creation link", async ({ page }) => {
   await page.goto(fixtureUrl().replace("create-sandbox.html", `application-secrets.html?creation_draft=${draftId}`));
-  const returnLink = page.getByRole("link", { name: "Return to Sandbox creation", exact: true });
-  await expect(returnLink).toBeVisible();
-  await expect(returnLink).toHaveAttribute("href", `create-sandbox.html?creation_draft=${draftId}`);
+  await expect(page.getByRole("link", { name: "Return to Sandbox creation", exact: true })).toHaveCount(0);
   const marker = "synthetic-private-input-not-navigation";
   await page.getByLabel("Key", { exact: true }).fill("SYNTHETIC_KEY");
   await page.getByLabel("Value", { exact: true }).fill(marker);
   await expect(page.getByLabel("Value", { exact: true })).toHaveAttribute("type", "password");
-  const destination = new URL(await returnLink.getAttribute("href") || "", page.url());
-  expect([...destination.searchParams.entries()]).toEqual([["creation_draft", draftId]]);
-  expect(destination.href).not.toContain(marker);
   // This fixture proves native presentation only. Real registered-route tests
   // own mutation/422/auth behavior; the later managed flow owns exact recovery.
 });

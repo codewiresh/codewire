@@ -199,6 +199,7 @@ fn build_dashboard_view(
         sidebar_collapsed: sidebar_collapsed(headers),
         support_mailto: state.support_mailto.clone(),
         updates_enabled: state.updates.is_some(),
+        updates_active: false,
     }
 }
 
@@ -298,7 +299,40 @@ fn shell_from_organizations(
         sidebar_collapsed: sidebar_collapsed(headers),
         support_mailto: state.support_mailto.clone(),
         updates_enabled: state.updates.is_some(),
+        updates_active: false,
     }
+}
+
+/// Build the dashboard shell for `/updates` when the browser holds a valid,
+/// two-factor-verified session. Signed-out visitors, expired sessions, or
+/// unreachable identity fall back to `None` so `/updates` always renders its
+/// public standalone page cleanly.
+pub(super) async fn optional_updates_shell_view(
+    state: &AppState,
+    headers: &HeaderMap,
+    selected_slug: &str,
+) -> Option<DashboardView> {
+    let cookie = canonical_cookie(headers).ok()?;
+    let (identity, organizations) = identity_and_organizations(state, headers, cookie).await;
+    let identity = identity.ok()?;
+    enforce_two_factor(&identity).ok()?;
+    let (organizations, unavailable) = match organizations {
+        Ok(rows) => (rows, false),
+        Err(_) => (Vec::new(), true),
+    };
+    let mut view = shell_from_organizations(state, headers, &identity, organizations, unavailable);
+    let current = view
+        .organizations
+        .iter()
+        .find(|organization| !selected_slug.is_empty() && organization.slug == selected_slug)
+        .or_else(|| view.organizations.first())
+        .map(OrganizationContext::from_row);
+    if let Some(organization) = current {
+        view.select_organization(&organization, Vec::new(), false);
+        view.sandbox_rail_loading = true;
+    }
+    view.updates_active = true;
+    Some(view)
 }
 
 /// Whether this browser collapsed the desktop sidebar. The cookie holds only

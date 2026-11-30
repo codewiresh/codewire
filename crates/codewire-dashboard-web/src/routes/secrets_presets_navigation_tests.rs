@@ -279,10 +279,6 @@ fn navigation_is_exact_and_feedback_has_one_query_without_private_input() {
     let draft = secret_draft(Some(&valid));
     assert_eq!(draft, DraftReturn::Exact(DRAFT.into()));
     assert_eq!(
-        secret_creation_return("fresh-org", &draft),
-        format!("/fresh-org/new/?{valid}")
-    );
-    assert_eq!(
         secret_feedback_target("/fresh-org/secrets/".into(), &draft, "project-created", ""),
         format!("/fresh-org/secrets/?{valid}&message=project-created")
     );
@@ -296,7 +292,6 @@ fn navigation_is_exact_and_feedback_has_one_query_without_private_input() {
     ] {
         let draft = secret_draft(Some(&raw));
         assert_eq!(draft, DraftReturn::NoRequest);
-        assert!(secret_creation_return("fresh-org", &draft).is_empty());
         assert_eq!(
             secret_feedback_target("/fresh-org/secrets/".into(), &draft, "", "invalid"),
             "/fresh-org/secrets/?error=invalid"
@@ -346,12 +341,26 @@ async fn registered_secret_pages_keep_context_only_in_own_links_and_actions() {
             assert_eq!(response.status(), StatusCode::OK);
             let html = response.text().await.unwrap();
             let exact = query == format!("creation_draft={DRAFT}");
-            assert_eq!(html.contains("Return to Sandbox creation"), exact);
+            assert!(!html.contains("Return to Sandbox creation"));
+            assert!(!html.contains("Back to secrets"));
+            let content = html.split_once("id=\"organization-content\"").unwrap().1;
+            if path == "/synthetic/secrets/" {
+                assert_eq!(content.matches("class=\"cw-back-link\"").count(), 0);
+            } else {
+                let expected_href = if exact {
+                    format!("/synthetic/secrets/?creation_draft={DRAFT}")
+                } else {
+                    "/synthetic/secrets/".to_owned()
+                };
+                assert_eq!(content.matches("class=\"cw-back-link\"").count(), 1);
+                assert!(content.contains(&format!(
+                    r#"<a class="cw-back-link" href="{expected_href}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg"#
+                )));
+                assert!(content.contains(r#"#icon-chevron-left"/></svg><span>Back</span></a>"#));
+            }
             if exact {
-                assert!(html.contains(&format!("href=\"/synthetic/new/?creation_draft={DRAFT}\"")));
                 // Scope to the page-owned content; the shared Settings nav
                 // intentionally does not carry a Create draft.
-                let content = html.split_once("id=\"organization-content\"").unwrap().1;
                 for field in content
                     .split('"')
                     .filter(|field| field.starts_with("/synthetic/secrets/"))
@@ -405,9 +414,10 @@ async fn native_and_htmx_validation_errors_preserve_return_errors_and_csrf_not_v
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             let html = response.text().await.unwrap();
-            assert!(html.contains("Return to Sandbox creation") && html.contains("role=\"alert\""));
+            assert!(!html.contains("Return to Sandbox creation"));
+            assert!(html.contains("role=\"alert\""));
             assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
-            assert!(html.contains(&format!("href=\"/synthetic/new/?creation_draft={DRAFT}\"")));
+            assert!(html.contains(&format!("?creation_draft={DRAFT}")));
             assert!(!html.contains(PRIVATE_MARKER) && !html.contains("synthetic-session"));
             assert_eq!(
                 html.contains("<!DOCTYPE") || html.contains("<!doctype"),
@@ -654,7 +664,7 @@ async fn every_secret_mutation_preserves_navigation_without_changing_connect_pay
                     }
                     let html = response.text().await.unwrap();
                     if validation_error {
-                        assert_eq!(html.contains("Return to Sandbox creation"), exact);
+                        assert!(!html.contains("Return to Sandbox creation"));
                         assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
                     }
                     assert!(!html.contains(PRIVATE_MARKER) && !html.contains("synthetic-session"));

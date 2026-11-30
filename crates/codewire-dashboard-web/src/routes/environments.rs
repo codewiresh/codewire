@@ -3409,6 +3409,7 @@ mod tests {
             sidebar_collapsed: false,
             support_mailto: String::new(),
             updates_enabled: false,
+            updates_active: false,
         };
         let terminal_page = crate::view::TerminalPageView {
             account_id: "account".into(),

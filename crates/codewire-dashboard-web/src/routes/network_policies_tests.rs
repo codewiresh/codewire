@@ -234,5 +234,9 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
     assert!(html.contains(r#"name="revision" value="3""#));
     assert!(html.contains("ports 22, 80, 443"));
     assert!(html.contains("Used by 1 Sandbox"));
+    assert_eq!(html.matches("class=\"cw-back-link\"").count(), 1);
+    assert!(html.contains(
+        r#"<a class="cw-back-link" href="/acme/network-policies/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>"#
+    ));
     assert!(!html.contains(NOT_ENFORCED_SHOWN));
 }

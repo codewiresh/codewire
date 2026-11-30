@@ -101,6 +101,7 @@ fn admin_audit_template_escapes_sensitive_upstream_fields() {
         sidebar_collapsed: false,
         support_mailto: String::new(),
         updates_enabled: false,
+        updates_active: false,
     };
     let logs = vec![AuditLogRow {
         occurred: "Just now".into(),
@@ -337,6 +338,7 @@ fn the_shell_renders_the_collapsed_sidebar_and_both_sidebar_buttons() {
             sidebar_collapsed: collapsed,
             support_mailto: String::new(),
             updates_enabled: false,
+            updates_active: false,
             ..Default::default()
         };
         let body = AdminAuditTemplate {
@@ -390,6 +392,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
         sidebar_collapsed: false,
         support_mailto: String::new(),
         updates_enabled: false,
+        updates_active: false,
     };
     let accounts = vec![AccountAccessView {
         id: "user-safe".into(),
@@ -463,6 +466,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         sidebar_collapsed: false,
         support_mailto: String::new(),
         updates_enabled: false,
+        updates_active: false,
     };
     let account = |id: &str, email_verified: bool| AccountAccessView {
         id: id.into(),
@@ -550,6 +554,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         sidebar_collapsed: false,
         support_mailto: String::new(),
         updates_enabled: false,
+        updates_active: false,
     };
     let account = |id: &str, suspended: bool, own: bool| AccountAccessView {
         id: id.into(),

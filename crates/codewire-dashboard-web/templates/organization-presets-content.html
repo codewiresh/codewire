@@ -1,10 +1,43 @@
 <section id="organization-content" class="cw-org-content" aria-live="polite">
   {% if !page.message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ page.message }}</div>{% endif %}
   {% if !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
-  <div class="cw-org-toolbar"><div><h2 class="cw-card-title">Presets</h2><p>Reusable Sandbox configurations created from your workflows</p></div></div>
+  <div class="cw-org-toolbar">
+    <div><h2 class="cw-card-title">Presets</h2><p>Reusable Sandbox configurations for your organization</p></div>
+    {% if organization.can_admin %}
+    <details class="cw-menu cw-org-details"{% if page.create_form.expanded %} open{% endif %}>
+      <summary class="cw-button cw-button--pill"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add Preset</span></summary>
+      <section class="cw-drawer" aria-labelledby="add-preset-title">
+        <header class="cw-drawer-header"><h3 id="add-preset-title" class="cw-section-title">Create Preset</h3><p class="cw-section-description">Define reusable Sandbox resources, image, and startup behavior.</p></header>
+        <div class="cw-drawer-body">
+          {% if !page.create_form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.create_form.form_error }}</div>{% endif %}
+          <form class="cw-org-form" method="post" action="/{{ organization.slug }}/presets/_actions/create" hx-post="/{{ organization.slug }}/presets/_actions/create" hx-target="#organization-content" hx-swap="outerHTML">
+            <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+            <div class="cw-preset-grid">
+              <div class="cw-field"><label class="cw-label" for="create-preset-name">Name</label><input class="cw-input" id="create-preset-name" name="name" value="{{ page.create_form.name }}" maxlength="128" placeholder="Rust workspace" required>{% if !page.create_form.name_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.name_error }}</p>{% endif %}</div>
+              <div class="cw-field"><label class="cw-label" for="create-preset-slug">Slug</label><input class="cw-input cw-mono" id="create-preset-slug" name="slug" value="{{ page.create_form.slug }}" placeholder="rust-workspace">{% if !page.create_form.slug_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.slug_error }}</p>{% endif %}</div>
+            </div>
+            <div class="cw-field"><label class="cw-label" for="create-preset-description">Description</label><input class="cw-input" id="create-preset-description" name="description" value="{{ page.create_form.description }}" placeholder="Toolchain and default resources"></div>
+            <div class="cw-field"><label class="cw-label" for="create-preset-image">Image</label><input class="cw-input cw-mono" id="create-preset-image" name="image" value="{{ page.create_form.image }}" placeholder="ghcr.io/codewire-sh/workspace:latest"></div>
+            <div class="cw-preset-grid">
+              <div class="cw-field"><label class="cw-label" for="create-preset-cpu">CPU (millicores)</label><input class="cw-input" id="create-preset-cpu" name="cpu" type="number" min="1" value="{{ page.create_form.cpu }}" required>{% if !page.create_form.cpu_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.cpu_error }}</p>{% endif %}</div>
+              <div class="cw-field"><label class="cw-label" for="create-preset-memory">Memory (MB)</label><input class="cw-input" id="create-preset-memory" name="memory" type="number" min="1" value="{{ page.create_form.memory }}" required>{% if !page.create_form.memory_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.memory_error }}</p>{% endif %}</div>
+            </div>
+            <div class="cw-preset-grid">
+              <div class="cw-field"><label class="cw-label" for="create-preset-disk">Disk (GB)</label><input class="cw-input" id="create-preset-disk" name="disk" type="number" min="1" value="{{ page.create_form.disk }}" required>{% if !page.create_form.disk_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.disk_error }}</p>{% endif %}</div>
+              <div class="cw-field"><label class="cw-label" for="create-preset-ttl">TTL (seconds)</label><input class="cw-input" id="create-preset-ttl" name="ttl" type="number" min="1" value="{{ page.create_form.ttl }}" placeholder="none">{% if !page.create_form.ttl_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.create_form.ttl_error }}</p>{% endif %}</div>
+            </div>
+            <div class="cw-field"><label class="cw-label" for="create-preset-install">Install command</label><textarea class="cw-textarea cw-code-input" id="create-preset-install" name="install_command" rows="2">{{ page.create_form.install_command }}</textarea></div>
+            <div class="cw-field"><label class="cw-label" for="create-preset-startup">Startup script</label><textarea class="cw-textarea cw-code-input" id="create-preset-startup" name="startup_script" rows="2">{{ page.create_form.startup_script }}</textarea></div>
+            <div class="cw-form-actions"><button class="cw-button" type="submit">Create Preset</button></div>
+          </form>
+        </div>
+      </section>
+    </details>
+    {% endif %}
+  </div>
 
   {% if page.presets.is_empty() %}
-  <div class="cw-state"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-grid"/></svg><p>No presets yet. Presets are created when you save a Sandbox configuration.</p></div>
+  <div class="cw-state"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-grid"/></svg><p>No presets yet.{% if organization.can_admin %} Use Add Preset above or save a Sandbox configuration to create one.{% else %} Presets are created by organization admins.{% endif %}</p></div>
   {% else %}
   <div class="cw-preset-list">
     {% for preset in page.presets %}
@@ -15,7 +48,7 @@
         <div class="cw-row-actions">
           <details class="cw-menu cw-preset-editor"{% if preset.form.expanded %} open{% endif %}><summary class="cw-text-action">Edit</summary><div class="cw-preset-editor-panel"><form class="cw-org-form" method="post" action="/{{ organization.slug }}/presets/_actions/update" hx-post="/{{ organization.slug }}/presets/_actions/update" hx-target="#organization-content" hx-swap="outerHTML"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="preset_id" value="{{ preset.id }}">
             {% if !preset.form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ preset.form.form_error }}</div>{% endif %}
-            <div class="cw-preset-grid"><div class="cw-field"><label class="cw-label" for="preset-name-{{ loop.index }}">Name</label><input class="cw-input" id="preset-name-{{ loop.index }}" name="name" value="{{ preset.form.name }}" maxlength="128" required>{% if !preset.form.name_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.name_error }}</p>{% endif %}</div><div class="cw-field"><label class="cw-label" for="preset-slug-{{ loop.index }}">Slug</label><input class="cw-input cw-mono" id="preset-slug-{{ loop.index }}" name="slug" value="{{ preset.form.slug }}"></div></div>
+            <div class="cw-preset-grid"><div class="cw-field"><label class="cw-label" for="preset-name-{{ loop.index }}">Name</label><input class="cw-input" id="preset-name-{{ loop.index }}" name="name" value="{{ preset.form.name }}" maxlength="128" required>{% if !preset.form.name_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.name_error }}</p>{% endif %}</div><div class="cw-field"><label class="cw-label" for="preset-slug-{{ loop.index }}">Slug</label><input class="cw-input cw-mono" id="preset-slug-{{ loop.index }}" name="slug" value="{{ preset.form.slug }}">{% if !preset.form.slug_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.slug_error }}</p>{% endif %}</div></div>
             <div class="cw-field"><label class="cw-label" for="preset-description-{{ loop.index }}">Description</label><input class="cw-input" id="preset-description-{{ loop.index }}" name="description" value="{{ preset.form.description }}"></div>
             <div class="cw-field"><label class="cw-label" for="preset-image-{{ loop.index }}">Image</label><input class="cw-input cw-mono" id="preset-image-{{ loop.index }}" name="image" value="{{ preset.form.image }}"></div>
             <div class="cw-preset-grid cw-preset-grid--resources"><div class="cw-field"><label class="cw-label" for="preset-cpu-{{ loop.index }}">CPU (millicores)</label><input class="cw-input" id="preset-cpu-{{ loop.index }}" name="cpu" type="number" min="1" value="{{ preset.form.cpu }}" required>{% if !preset.form.cpu_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.cpu_error }}</p>{% endif %}</div><div class="cw-field"><label class="cw-label" for="preset-memory-{{ loop.index }}">Memory (MB)</label><input class="cw-input" id="preset-memory-{{ loop.index }}" name="memory" type="number" min="1" value="{{ preset.form.memory }}" required>{% if !preset.form.memory_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.memory_error }}</p>{% endif %}</div><div class="cw-field"><label class="cw-label" for="preset-disk-{{ loop.index }}">Disk (GB)</label><input class="cw-input" id="preset-disk-{{ loop.index }}" name="disk" type="number" min="1" value="{{ preset.form.disk }}" required>{% if !preset.form.disk_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.disk_error }}</p>{% endif %}</div><div class="cw-field"><label class="cw-label" for="preset-ttl-{{ loop.index }}">TTL (seconds)</label><input class="cw-input" id="preset-ttl-{{ loop.index }}" name="ttl" type="number" min="1" value="{{ preset.form.ttl }}" placeholder="none">{% if !preset.form.ttl_error.is_empty() %}<p class="cw-field-error" role="alert">{{ preset.form.ttl_error }}</p>{% endif %}</div></div>

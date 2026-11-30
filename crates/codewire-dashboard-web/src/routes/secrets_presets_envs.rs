@@ -549,7 +549,6 @@ mod tests {
         // State 1: project with no environments -> "Project keys (1)" (not "Configured Keys") + "+ New environment"
         let no_envs = SecretBucketPageView {
             creation_draft_query: String::new(),
-            creation_return_url: String::new(),
             title: "other".into(),
             description: "A project of application secrets.".into(),
             bucket: "proj-1".into(),

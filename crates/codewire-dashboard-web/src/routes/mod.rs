@@ -32,6 +32,7 @@ mod organization_governance;
 mod organizations;
 mod personal_api_keys;
 mod personal_secrets;
+mod presets;
 mod public;
 pub(crate) mod sandbox_audit;
 mod sandbox_lifecycle;
@@ -683,14 +684,18 @@ fn organization_resource_routes() -> Router<AppState> {
             post(secrets_presets_envs::delete_project_environment),
         )
         .route("/{slug}/presets", get(slash_redirect))
-        .route("/{slug}/presets/", get(secrets_presets::presets_page))
+        .route("/{slug}/presets/", get(presets::presets_page))
+        .route(
+            "/{slug}/presets/_actions/create",
+            post(presets::create_preset),
+        )
         .route(
             "/{slug}/presets/_actions/update",
-            post(secrets_presets::update_preset),
+            post(presets::update_preset),
         )
         .route(
             "/{slug}/presets/_actions/delete",
-            post(secrets_presets::delete_preset),
+            post(presets::delete_preset),
         )
         .route("/{slug}/network-policies", get(slash_redirect))
         .route(

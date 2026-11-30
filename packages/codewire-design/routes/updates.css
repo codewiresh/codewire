@@ -1,0 +1,24 @@
+/* Signed-in Updates feed inside the dashboard shell (#6842). Every value is a design token. */
+.cw-updates-page { max-width: var(--content-default); }
+.cw-updates-feed { display: grid; border-top: var(--border-width) solid var(--border-subtle); }
+.cw-update-post { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); align-items: baseline; gap: var(--space-4) var(--space-8); padding-block: var(--space-6); border-bottom: var(--border-width) solid var(--border-subtle); }
+.cw-update-header { display: grid; gap: var(--space-1-5); min-width: 0; }
+.cw-update-title { margin: 0; color: var(--fg-primary); font-size: var(--text-title); font-weight: var(--weight-semibold); line-height: var(--leading-tight); }
+.cw-update-date { margin: 0; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-ui); }
+.cw-update-body { min-width: 0; max-width: var(--measure); color: var(--fg-secondary); font-size: var(--text-body); line-height: var(--leading-body); }
+.cw-update-body > * { margin: 0; }
+.cw-update-body > * + * { margin-top: var(--space-3); }
+.cw-update-body a { color: var(--accent-text); text-decoration: underline; }
+.cw-update-body ul, .cw-update-body ol { padding-left: var(--space-5); }
+.cw-update-body li + li, .cw-update-body li > ul, .cw-update-body li > ol { margin-top: var(--space-1-5); }
+.cw-update-body code { padding: var(--space-0-5) var(--space-1); border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-code); }
+.cw-update-body pre { overflow-x: auto; padding: var(--space-3) var(--space-4); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-surface); font-family: var(--font-mono); font-size: var(--text-code); }
+.cw-update-body pre code { padding: 0; background: transparent; }
+.cw-update-body img { display: block; max-width: 100%; height: auto; border-radius: var(--radius-md); }
+.cw-update-body figure { display: grid; gap: var(--space-2); }
+.cw-update-body figcaption { color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-update-body hr { border: 0; border-top: var(--border-width) solid var(--border-subtle); }
+
+@media (max-width: 48rem) {
+  .cw-update-post { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); padding-block: var(--space-5); }
+}

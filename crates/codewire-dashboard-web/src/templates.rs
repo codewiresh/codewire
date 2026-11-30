@@ -61,6 +61,14 @@ pub(crate) struct UpdatesTemplate {
     pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
 }
 
+/// The Updates feed rendered inside the signed-in dashboard chrome (#6842).
+#[derive(Template)]
+#[template(path = "dashboard-updates.html")]
+pub(crate) struct DashboardUpdatesTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
+}
+
 #[derive(Template)]
 #[template(path = "settings-secrets.html")]
 pub(crate) struct SettingsSecretsTemplate<'a> {

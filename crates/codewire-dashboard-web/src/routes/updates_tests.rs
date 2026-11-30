@@ -391,3 +391,204 @@ async fn each_read_records_its_outcome_on_an_exported_span_and_a_failure_in_the_
         "one warning per failed read, carrying only its outcome and Liminal's status"
     );
 }
+
+#[tokio::test]
+async fn signed_in_updates_renders_inside_dashboard_chrome_while_signed_out_stays_public() {
+    use buffa::Message as _;
+    use codewire_proto::codewire::v1::{
+        ListOrganizationsResponse, OrgRole, Organization, OrganizationMembership,
+    };
+
+    let liminal_state = Liminal::default();
+    let liminal_server = liminal(liminal_state.clone()).await;
+
+    let identity_and_api = serve(Router::new().fallback(axum::routing::any(
+        move |request: axum::extract::Request| async move {
+            let path = request.uri().path().to_owned();
+            if path == "/api/auth/get-session" {
+                let has_session = request
+                    .headers()
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|c| c.contains("codewire.session_token=valid-session"));
+                if !has_session {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                return Json(serde_json::json!({
+                    "user": {
+                        "id": "account-updates",
+                        "name": "Ada Lovelace",
+                        "email": "ada@example.test",
+                        "two_factor_enabled": true,
+                        "onboarding_completed": true
+                    }
+                }))
+                .into_response();
+            }
+            if path.ends_with("/ListOrganizations") {
+                let bytes = ListOrganizationsResponse {
+                    organizations: vec![
+                        OrganizationMembership {
+                            organization: Some(Organization {
+                                id: "00000000-0000-4000-8000-000000000010".into(),
+                                name: "Acme Labs".into(),
+                                slug: "acme".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Owner.into(),
+                            ..Default::default()
+                        },
+                        OrganizationMembership {
+                            organization: Some(Organization {
+                                id: "00000000-0000-4000-8000-000000000011".into(),
+                                name: "Beta Team".into(),
+                                slug: "beta".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Member.into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return ([(header::CONTENT_TYPE, "application/proto")], bytes).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        },
+    )))
+    .await;
+
+    let mut cfg = config(
+        Some(&liminal_server.origin),
+        Some("https://media.synthetic.test"),
+    );
+    cfg.api_origin = identity_and_api.origin.parse().unwrap();
+    cfg.identity_origin_string = identity_and_api.origin.clone();
+    let dashboard = serve(crate::app(cfg)).await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap();
+
+    // 1. Signed-out visitor sees the standalone public Updates page.
+    let public_res = client
+        .get(format!("{}/updates", dashboard.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public_res.status(), StatusCode::OK);
+    let public_html = public_res.text().await.unwrap();
+    assert!(public_html.contains("routes/public-v2.css"));
+    assert!(public_html.contains(r#"<a class="login" href="/login">Log in</a>"#));
+    assert!(!public_html.contains("data-dashboard-app"));
+    assert!(public_html.contains("Fork a sandbox."));
+
+    // 2. Signed-in user sees Updates inside the logged-in dashboard chrome with active nav state.
+    let signed_in_res = client
+        .get(format!("{}/updates", dashboard.origin))
+        .header(
+            header::COOKIE,
+            format!(
+                "{}=valid-session; codewire_current_org=beta",
+                codewire_server_core::auth::SESSION_COOKIE_NAME
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in_res.status(), StatusCode::OK);
+    let policy = signed_in_res.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        policy.contains("img-src 'self' data: https://media.synthetic.test;"),
+        "{policy}"
+    );
+    let dash_html = signed_in_res.text().await.unwrap();
+    assert!(dash_html.contains("data-dashboard-app"));
+    assert!(dash_html.contains("routes/updates-v1.css"));
+    assert!(dash_html.contains("routes/dashboard-v1.css"));
+    assert!(dash_html.contains("cw-console-header"));
+    assert!(dash_html.contains("<strong>updates</strong>"));
+    assert!(dash_html.contains(r#"<a class="cw-nav-link" href="/updates" aria-current="page">"#));
+    assert!(dash_html.contains("Beta Team"));
+    assert!(dash_html.contains("Ada Lovelace"));
+    assert!(dash_html.contains("Fork a sandbox."));
+    assert!(!dash_html.contains("alert(1)"));
+    assert!(!dash_html.contains(r#"<a class="login" href="/login">Log in</a>"#));
+
+    // 3. Switching organization from /updates updates cookie and redirects back to /updates.
+    let switch_res = client
+        .get(format!("{}/updates?org=acme", dashboard.origin))
+        .header(
+            header::COOKIE,
+            format!(
+                "{}=valid-session",
+                codewire_server_core::auth::SESSION_COOKIE_NAME
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(switch_res.headers()[header::LOCATION], "/updates");
+}
+
+#[tokio::test]
+async fn signed_in_updates_renders_unavailable_state_inside_dashboard_chrome() {
+    let liminal_state = Liminal::default();
+    liminal_state.failing.store(true, Ordering::SeqCst);
+    let liminal_server = liminal(liminal_state).await;
+
+    let identity_and_api = serve(Router::new().fallback(axum::routing::any(
+        move |request: axum::extract::Request| async move {
+            let path = request.uri().path().to_owned();
+            if path == "/api/auth/get-session" {
+                return Json(serde_json::json!({
+                    "user": {
+                        "id": "account-updates",
+                        "name": "Ada Lovelace",
+                        "email": "ada@example.test",
+                        "two_factor_enabled": true,
+                        "onboarding_completed": true
+                    }
+                }))
+                .into_response();
+            }
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        },
+    )))
+    .await;
+
+    let mut cfg = config(Some(&liminal_server.origin), None);
+    cfg.api_origin = identity_and_api.origin.parse().unwrap();
+    cfg.identity_origin_string = identity_and_api.origin.clone();
+    let dashboard = serve(crate::app(cfg)).await;
+
+    let res = reqwest::Client::builder()
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap()
+        .get(format!("{}/updates", dashboard.origin))
+        .header(
+            header::COOKIE,
+            format!(
+                "{}=valid-session",
+                codewire_server_core::auth::SESSION_COOKIE_NAME
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("data-dashboard-app"));
+    assert!(html.contains(r#"<a class="cw-nav-link" href="/updates" aria-current="page">"#));
+    assert!(html.contains("Updates can’t be loaded right now."));
+}

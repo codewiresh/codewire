@@ -138,8 +138,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     await page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true })
       .getByRole("button", { name: "Save draft and leave", exact: true }).click();
     await expect(page).toHaveURL(`${ssrUrl}/${slug}/secrets/?creation_draft=${requestedDraft}`);
-    const returnLink = page.getByRole("link", { name: "Return to Sandbox creation", exact: true });
-    await expect(returnLink).toHaveAttribute("href", `/${slug}/new/?creation_draft=${requestedDraft}`);
+    await expect(page.getByRole("link", { name: "Return to Sandbox creation", exact: true })).toHaveCount(0);
     await page.getByText("New Project", { exact: true }).click();
     const secretCsrf = await page.locator('input[name="_csrf"]').first().inputValue();
     await page.getByLabel("Project name", { exact: true }).fill(" ");
@@ -147,7 +146,6 @@ async function assertExplicitCreateRecovery(page: Page) {
     await page.getByRole("button", { name: "Create Project", exact: true }).click();
     expect((await validationResponse).status()).toBe(422);
     await expect(page.getByRole("alert")).toContainText("Name is required");
-    await expect(returnLink).toHaveAttribute("href", `/${slug}/new/?creation_draft=${requestedDraft}`);
     await expect(page.locator('input[name="_csrf"]').first()).toHaveValue(secretCsrf);
     const detourProjectName = `return-project-${crypto.randomUUID()}`;
     await page.getByLabel("Project name", { exact: true }).fill(detourProjectName);
@@ -157,7 +155,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     ]);
     const [createdProject] = await sql`SELECT id FROM secret_projects WHERE org_id = ${journey.orgId} AND name = ${detourProjectName}`;
     expect(createdProject?.id).toBeTruthy();
-    await returnLink.click();
+    await page.goto(`/${slug}/new/?creation_draft=${requestedDraft}`);
     await expect(page).toHaveURL(`${ssrUrl}/${slug}/new/?creation_draft=${requestedDraft}`);
     await expect(form).toHaveAttribute("data-create-draft-id", requestedDraft!);
     await expect(form).toHaveAttribute("data-create-draft-actor", journey.ownerId);

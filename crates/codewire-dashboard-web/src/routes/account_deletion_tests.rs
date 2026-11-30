@@ -239,6 +239,8 @@ async fn the_page_lists_what_goes_and_asks_for_the_typed_email() {
         "Deleting your account permanently removes it, the organizations under &quot;Deleted with your account&quot; and all their resources. This can't be undone.",
         "pattern=\"synthetic\\.owner@example\\.test\"",
         "action=\"/settings/_actions/delete-account\"",
+        "<a class=\"cw-back-link\" href=\"/settings/\"><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg",
+        "#icon-chevron-left\"/></svg><span>Back</span></a>",
     ] {
         assert!(page.body.contains(text), "missing {text}");
     }

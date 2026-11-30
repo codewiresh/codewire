@@ -400,6 +400,11 @@ async fn enabled_org_shows_owner_only_controls_and_refuses_non_owner_mutations()
     let detail_html = detail_res.text().await.unwrap();
     assert!(detail_html.contains("Run now"));
     assert!(detail_html.contains("Edit automation"));
+    assert_eq!(detail_html.matches("class=\"cw-back-link\"").count(), 1);
+    assert!(detail_html.contains(
+        r#"<a class="cw-back-link" href="/org-on/automations/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg"#
+    ));
+    assert!(detail_html.contains(r#"#icon-chevron-left"/></svg><span>Back</span></a>"#));
 
     let run_res = client
         .get(format!(
@@ -413,6 +418,11 @@ async fn enabled_org_shows_owner_only_controls_and_refuses_non_owner_mutations()
     assert_eq!(run_res.status(), StatusCode::OK);
     let run_html = run_res.text().await.unwrap();
     assert!(run_html.contains("automation-smoke"));
+    assert_eq!(run_html.matches("class=\"cw-back-link\"").count(), 1);
+    assert!(run_html.contains(
+        r#"<a class="cw-back-link" href="/org-on/automations/auto-1/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg"#
+    ));
+    assert!(run_html.contains(r#"#icon-chevron-left"/></svg><span>Back</span></a>"#));
 
     // 2. Non-owner view hides Run now & Edit and refuses direct POST mutations.
     let (peer_upstream, _) = fake_upstream(UpstreamScenario {

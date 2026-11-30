@@ -1771,6 +1771,7 @@ mod tests {
             sidebar_collapsed: false,
             support_mailto: String::new(),
             updates_enabled: false,
+            updates_active: false,
         };
         CredentialSettingsTemplate {
             view: &view,

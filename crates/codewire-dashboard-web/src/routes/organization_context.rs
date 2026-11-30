@@ -106,10 +106,11 @@ fn remembered(headers: &HeaderMap) -> Option<&str> {
     cookie_value(headers, COOKIE).filter(|slug| valid_organization_slug(slug))
 }
 
-/// Personal settings, admin pages and the account home carry no organization
-/// in their URLs.
+/// Personal settings, admin pages, the account home and signed-in Updates
+/// carry no organization in their URLs.
 fn is_account_page(path: &str) -> bool {
     path == "/dashboard/"
+        || path == "/updates"
         || ["/settings", "/admin"].iter().any(|prefix| {
             path.strip_prefix(prefix)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -191,6 +192,7 @@ mod tests {
             ("/settings/api-keys/", "acme", "", "/settings/api-keys/"),
             ("/settings/", "acme", "cursor=a", "/settings/?cursor=a"),
             ("/admin/audit/", "acme", "", "/admin/audit/"),
+            ("/updates", "acme", "", "/updates"),
             ("/dashboard/", "acme", "", "/acme/"),
             ("/noel/members/", "acme", "", "/acme/members/"),
             ("/noel/secrets/project-1/", "acme", "", "/acme/secrets/"),
@@ -237,6 +239,7 @@ mod tests {
             "/settings/api-keys/",
             "/admin/",
             "/dashboard/",
+            "/updates",
         ] {
             assert!(is_account_page(path), "{path}");
             assert_eq!(organization_of(path), None, "{path}");
