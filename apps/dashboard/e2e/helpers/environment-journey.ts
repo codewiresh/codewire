@@ -164,14 +164,31 @@ export async function seedPinnedPreset(journey: EnvironmentJourney) {
   `;
 }
 
+export async function openSandboxSection(page: Page, section: string) {
+  await page.getByRole("button", { name: new RegExp(`^${section}`) }).click();
+}
+
+export async function returnToSandboxOverview(page: Page) {
+  await page.getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
+}
+
+export async function addSandboxRepository(page: Page, url: string) {
+  await page.getByRole("button", { name: "Add repository", exact: true }).click();
+  await page.locator("[data-sandbox-pasted-repository]").fill(url);
+  await page.getByRole("button", { name: "Add URL", exact: true }).click();
+}
+
 export async function openConfiguredImageForm(page: Page, journey: EnvironmentJourney) {
   await page.goto(`/${journey.slug}/new/`);
-  await page.getByLabel("Workspace image").fill(workspaceRuntimeImage);
-  await page.locator("[data-create-runtime] > summary").click();
+  await openSandboxSection(page, "Workspace image");
+  await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill(workspaceRuntimeImage);
+  await returnToSandboxOverview(page);
+  await openSandboxSection(page, "Runtime commands");
   // An organization with no Sandboxes also shows the start panel's "Install
   // command" copy section (#4065), so name the form's textbox by role.
   await page.getByRole("textbox", { name: "Install command" }).fill("printf 'configured-explicitly\\n'");
   await page.getByLabel("Startup Script").fill("printf 'started-explicitly\\n'");
+  await returnToSandboxOverview(page);
   await page.getByLabel("Delete after").fill("3600s");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await page.getByLabel("Internal port", { exact: true }).fill("3000");

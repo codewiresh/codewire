@@ -6,15 +6,18 @@
 // covers: templates/environment-resize-fields.html templates/environment-source-fields.html
 // covers: templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/organization-secrets-content.html
-// covers: templates/organization-secrets.html templates/settings-secrets.html
+// covers: templates/organization-secrets.html templates/sandbox-network-policy-options.html templates/settings-secrets.html
 import { expect, test } from "./helpers/test";
 import type { Page } from "@playwright/test";
 import { waitForEnvironmentState } from "./helpers/environment";
 import {
+  addSandboxRepository,
   environmentJourney,
   keepEnvironmentJourneyEvidence,
   openConfiguredImageForm as openJourneyImageForm,
   openRowActions,
+  openSandboxSection,
+  returnToSandboxOverview,
   presetName,
   serverUrl,
   setUpEnvironmentJourney,
@@ -57,7 +60,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("2000");
     await page.getByLabel("Delete after").fill("8h");
     await page.getByLabel("Name", { exact: true }).fill("draft-name-restored");
-    await page.getByLabel("Repository URL", { exact: true }).fill("https://draft-canary.invalid/private-repository");
+    await addSandboxRepository(page, "https://draft-canary.invalid/private-repository");
     await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
     const requestedDraft = await form.getAttribute("data-create-draft-id");
     expect(requestedDraft).toMatch(/^[0-9a-f-]{36}$/);
@@ -129,6 +132,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     // return URL: validation, mutation, and explicit Return retain this exact
     // older draft while the new source remains available but unattached.
     // Leaving restored authored fields asks first; saving keeps the handle.
+    await page.getByText("Manage secrets", { exact: true }).click();
     await page.getByRole("link", { name: "Manage secret projects", exact: true }).click();
     await page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true })
       .getByRole("button", { name: "Save draft and leave", exact: true }).click();
@@ -167,6 +171,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     // through cancellation, server validation and a real native secret write.
     // Owning tests disable trace/video/failure screenshots around these inputs.
     const personalPath = `/settings/secrets/?creation_draft=${requestedDraft}`;
+    await page.getByText("Manage secrets", { exact: true }).click();
     await page.getByRole("link", { name: "Manage personal secrets", exact: true }).click();
     await page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true })
       .getByRole("button", { name: "Save draft and leave", exact: true }).click();
@@ -219,7 +224,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     await expect(page.getByLabel("Secret project", { exact: true })).toHaveValue("");
     await expect(page.getByLabel("Secret project", { exact: true }).locator(`option[value="${createdProject.id}"]`)).toHaveText(detourProjectName);
     await expect(page.getByLabel("Name", { exact: true })).toHaveValue("draft-name-restored");
-    await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue("https://draft-canary.invalid/private-repository");
+    await expect(page.locator("[data-repository-row]").getByLabel("Repository URL", { exact: true })).toHaveValue("https://draft-canary.invalid/private-repository");
     await expect(form.locator('[name="_csrf"]')).toHaveValue(csrf);
     await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
     await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
@@ -265,17 +270,21 @@ test.describe.serial("server-rendered environments", () => {
     test.skip(!!isMobile, "desktop repository-entry contract");
     const response = await page.goto(`/${slug}/new/`);
     expect(response?.status()).toBe(200);
-    await expect(page.getByLabel("Repository URL", { exact: true })).toBeVisible();
-    await expect(page.getByLabel("Branch", { exact: true })).toBeVisible();
-    await expect(page.getByLabel("Mount path", { exact: true })).toBeVisible();
+    await expect(page.getByText("No repositories selected.", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Add repository", exact: true }).click();
+    await expect(page.locator("[data-sandbox-pasted-repository]")).toBeVisible();
     await expect(page.locator("[data-github-browser]")).toBeVisible();
     // One account-level connection: there is no account selector to choose.
     await expect(page.locator("[data-github-browser]")).toHaveAttribute("data-github-state", "not-configured");
-    await expect(page.getByRole("searchbox", { name: "Find a repository" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add custom Git URL" })).toBeVisible();
+    await expect(page.getByRole("searchbox", { name: "Search GitHub" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add URL" })).toBeVisible();
     const draft = await page.locator("[data-environment-form]").getAttribute("data-create-draft-id");
     await expect(page.getByRole("link", { name: "Connect GitHub", exact: true })).toHaveAttribute("href", `/settings/credentials/?creation_draft=${draft}&dialog=connect-github#connect-github`);
     await expect(page.locator('a[href*="/api/v1/github/"]')).toHaveCount(0);
+    await page.locator("[data-sandbox-pasted-repository]").fill(repositoryUrl);
+    await page.getByRole("button", { name: "Add URL", exact: true }).click();
+    await expect(page.getByLabel("Branch", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Mount path", { exact: true })).toBeVisible();
   });
 
   test("renders server-owned create options and resources with no browser service caller", { tag: "@smoke" }, async ({ page, isMobile }) => {
@@ -322,14 +331,12 @@ test.describe.serial("server-rendered environments", () => {
     await expect(page.getByRole("button", { name: "Analyze and generate from repo" })).toHaveCount(0);
     await expect(page.locator('[action$="/_actions/sandboxes/prepare"]')).toHaveCount(0);
     await expect(page.locator('[data-event-action$="/_events/sandboxes/prepare"]')).toHaveCount(0);
-    // The drawer slides in (cw-drawer-in); measure where it settles.
-    const drawerGeometry = await drawer.evaluate(async (element) => {
-      await Promise.all(element.getAnimations().map((animation) => animation.finished));
+    const modalGeometry = await drawer.evaluate((element) => {
       const box = element.getBoundingClientRect();
-      return { width: box.width, height: box.height, right: box.right, viewportWidth: innerWidth, viewportHeight: innerHeight };
+      return { x: box.x + box.width / 2 - innerWidth / 2, y: box.y + box.height / 2 - innerHeight / 2 };
     });
-    expect(Math.abs(drawerGeometry.height - drawerGeometry.viewportHeight)).toBeLessThanOrEqual(1);
-    expect(Math.abs(drawerGeometry.right - drawerGeometry.viewportWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(modalGeometry.x)).toBeLessThanOrEqual(1);
+    expect(Math.abs(modalGeometry.y)).toBeLessThanOrEqual(1);
     expect(disallowedBrowserCalls).toEqual([]);
     expect(staleAssetRequests).toEqual([]);
     await assertExplicitCreateRecovery(page);
@@ -387,18 +394,19 @@ test.describe.serial("server-rendered environments", () => {
     expect(dimensions.clientWidth).toBeGreaterThan(0);
     expect(dimensions.clientWidth).toBeLessThanOrEqual(page.viewportSize()!.width);
     expect(dimensions.scrollWidth - dimensions.clientWidth).toBeLessThanOrEqual(1);
-    await expect(page.getByLabel("Workspace image")).toHaveValue(
+    await openSandboxSection(page, "Workspace image");
+    await expect(page.getByRole("textbox", { name: "Workspace image", exact: true })).toHaveValue(
       workspaceImage,
     );
-    await page.getByLabel("Workspace image").fill("registry.example.test/team/workspace:v1");
-    await page.getByLabel("Repository URL", { exact: true }).fill(repositoryUrl);
+    await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill("registry.example.test/team/workspace:v1");
+    await returnToSandboxOverview(page);
+    await addSandboxRepository(page, repositoryUrl);
     await page.getByLabel("Mount path", { exact: true }).fill("codewire");
-    await page.getByRole("button", { name: "Add another URL" }).click();
-    await page.getByLabel("Repository URL").nth(1).fill("https://example.test/codewire/secondary");
+    await addSandboxRepository(page, "https://example.test/codewire/secondary");
     await page.getByLabel("Mount path").nth(1).fill("secondary");
-    await expect(page.getByLabel("Repository URL", { exact: true }).first()).toHaveValue(repositoryUrl);
+    await expect(page.locator("[data-repository-row]").getByLabel("Repository URL", { exact: true }).first()).toHaveValue(repositoryUrl);
     await expect(page.getByLabel("Mount path", { exact: true }).first()).toHaveValue("codewire");
-    await expect(page.getByLabel("Repository URL").nth(1)).toHaveValue(
+    await expect(page.locator("[data-repository-row]").nth(1).getByLabel("Repository URL")).toHaveValue(
       "https://example.test/codewire/secondary",
     );
     await expect(page.getByLabel("Mount path").nth(1)).toHaveValue("secondary");
@@ -408,13 +416,20 @@ test.describe.serial("server-rendered environments", () => {
     await page.getByRole("button", { name: "Add", exact: true }).click();
     await page.getByLabel("Internal port", { exact: true }).fill("3000");
     await page.getByLabel("Preview label", { exact: true }).fill("web");
-    await page.locator("[data-create-runtime] > summary").click();
+    await openSandboxSection(page, "Runtime commands");
+    await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
     await page.getByRole("textbox", { name: "Install command" }).fill("bun install");
-    await page.getByLabel("Startup Script").fill("bun run dev");
+    await page.locator("[data-bash-editor-file]").setInputFiles({
+      name: "startup.sh", mimeType: "text/plain", buffer: Buffer.from("bun run dev"),
+    });
+    await expect(page.getByRole("button", { name: "Copy startup script" })).toBeEnabled();
+    await expect(page.getByRole("textbox", { name: "Install command" })).toHaveValue("bun install");
+    await expect(page.getByLabel("Startup Script")).toHaveValue("bun run dev");
+    await returnToSandboxOverview(page);
     await expect(page.getByLabel("Internal port", { exact: true })).toHaveValue("3000");
     await expect(page.getByLabel("Preview label", { exact: true })).toHaveValue("web");
     await expect(page.getByRole("heading", { name: "Application secrets", exact: true })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Provider credentials", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Credentials", exact: true })).toBeVisible();
     await expect(page.getByLabel("Personal secrets", { exact: false })).toBeEnabled();
     await expect(page.getByLabel("Organization secrets", { exact: false })).toBeEnabled();
     await expect(page.getByLabel("Secret project", { exact: true })).toBeEnabled();
@@ -423,15 +438,34 @@ test.describe.serial("server-rendered environments", () => {
       'input[name^="agent_secret_"]',
       'input[name^="exposure"]',
     ].join(","))).toHaveCount(0);
-    await expect(page.getByRole("textbox", { name: "Install command" })).toHaveValue("bun install");
-    await expect(page.getByLabel("Startup Script")).toHaveValue("bun run dev");
     await expect(page.locator("#environment-create-card").getByLabel("CPU", { exact: true })).toHaveValue("2000");
     await expect(page.locator("#environment-create-card").getByLabel("Memory", { exact: true })).toHaveValue("8192");
     await expect(page.locator("#environment-create-card").getByLabel("Disk", { exact: true })).toHaveValue("120");
     await expect(page.getByLabel("Delete after")).toHaveValue("");
-    await expect(page.getByLabel("Workspace image")).toHaveValue(
+    await openSandboxSection(page, "Workspace image");
+    await expect(page.getByRole("textbox", { name: "Workspace image", exact: true })).toHaveValue(
       "registry.example.test/team/workspace:v1",
     );
+  });
+
+  test("saves the current Sandbox settings as a preset and selects it", async ({ page, isMobile }) => {
+    test.skip(!!isMobile, "desktop preset authoring contract");
+    await openConfiguredImageForm(page);
+    const preset = page.getByLabel("Preset", { exact: true });
+    const name = `sandbox-modal-${runId}`;
+    await preset.selectOption({ label: presetName });
+    await expect(page.getByLabel("CPU", { exact: true })).toBeHidden();
+    await preset.selectOption("");
+    await expect(page.getByLabel("Internal port")).toHaveValue("3000");
+    await page.getByRole("button", { name: "Save as preset", exact: true }).click();
+    await expect(page.getByLabel("CPU", { exact: true })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
+    await page.getByLabel("Preset name").fill(name);
+    await page.getByRole("button", { name: "Save preset", exact: true }).click();
+    await expect(preset.locator("option:checked")).toHaveText(name);
+    await expect(page.getByLabel("Name", { exact: true })).not.toHaveValue("");
+    await expect(page.getByText("Preset saved.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeVisible();
   });
 
   test("fails closed when repository-only create has no saved configuration", async ({ page, isMobile }) => {
@@ -441,8 +475,10 @@ test.describe.serial("server-rendered environments", () => {
 
     await page.goto(`/${slug}/new/`);
     await page.getByLabel("Name").fill(name);
-    await page.getByLabel("Workspace image").fill("");
-    await page.getByLabel("Repository URL", { exact: true }).fill(unknownRepository);
+    await openSandboxSection(page, "Workspace image");
+    await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill("");
+    await returnToSandboxOverview(page);
+    await addSandboxRepository(page, unknownRepository);
     const response = page.waitForResponse((candidate) => (
       candidate.url().endsWith(`/${slug}/_actions/sandboxes/create`)
       && candidate.request().method() === "POST"
@@ -453,7 +489,7 @@ test.describe.serial("server-rendered environments", () => {
       "This repository has no saved Sandbox configuration. Enter a workspace image or use a configured repository.",
     );
     await expect(page.getByLabel("Name")).toHaveValue(name);
-    await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue(unknownRepository);
+    await expect(page.locator("[data-repository-row]").getByLabel("Repository URL", { exact: true })).toHaveValue(unknownRepository);
     await page.evaluate(() => new Promise<void>((resolve) => {
       const onSwap = (event: Event) => {
         if (!(event.target instanceof Element) || event.target.id !== "environment-list") return;
@@ -482,12 +518,12 @@ test.describe.serial("server-rendered environments", () => {
     await expect(page.getByLabel("Delete after")).toHaveValue("");
     await expect(page.getByRole("button", { name: "Analyze and generate from repo" })).toHaveCount(0);
     await page.locator(".cw-drawer-body").evaluate((element) => { element.scrollTop = 0; });
-    expect(await page.locator("#environment-create-card").evaluate((element) => Math.abs(element.getBoundingClientRect().top))).toBeLessThanOrEqual(1);
-    await page.getByLabel("Repository URL", { exact: true }).fill(repositoryUrl);
+    expect(await page.locator("#environment-create-card").evaluate((element) => element.getBoundingClientRect().top)).toBeGreaterThanOrEqual(0);
+    await addSandboxRepository(page, repositoryUrl);
     await page.getByLabel("Branch", { exact: true }).fill("main");
     await page.getByLabel("Mount path", { exact: true }).fill("codewire");
-    await expect(page.locator("[data-create-runtime] > summary")).toHaveText("Runtime commands");
-    await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue(repositoryUrl);
+    await expect(page.getByRole("button", { name: /^Runtime commands/ })).toBeVisible();
+    await expect(page.locator("[data-repository-row]").getByLabel("Repository URL", { exact: true })).toHaveValue(repositoryUrl);
     await expect(page.getByLabel("Branch", { exact: true })).toHaveValue("main");
     await expect(page.getByLabel("Mount path", { exact: true })).toHaveValue("codewire");
     const mobileCard = page.locator("#environment-create-card");
@@ -526,6 +562,7 @@ test.describe.serial("server-rendered environments", () => {
     await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
     await expect(page.locator('[name="confirm_personal_credentials"]')).toHaveCount(0);
     const draft = await page.locator("[data-environment-form]").getAttribute("data-create-draft-id");
+    await page.getByText("Manage secrets", { exact: true }).click();
     await expect(page.getByRole("link", { name: "Manage personal secrets" })).toHaveAttribute("href", `/settings/secrets/?creation_draft=${draft}`);
     await expect(page.getByRole("link", { name: "Manage organization secrets" })).toHaveAttribute("href", `/${slug}/secrets/organization/?creation_draft=${draft}`);
     await expect(page.getByRole("link", { name: "Manage secret projects" })).toHaveAttribute("href", `/${slug}/secrets/?creation_draft=${draft}`);

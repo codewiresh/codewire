@@ -138,6 +138,11 @@ const THEME_SCRIPT: &str = include_str!("../../../packages/codewire-design/theme
 const ORGANIZATIONS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/organizations.js");
 const ENVIRONMENTS_SCRIPT: &str = include_str!("../../../packages/codewire-design/environments.js");
+const SANDBOX_SETTINGS_SCRIPT: &str = concat!(
+    include_str!("../../../packages/codewire-design/bash-editor.js"),
+    "\n",
+    include_str!("../../../packages/codewire-design/sandbox-settings.js"),
+);
 const TERMINAL_SCRIPT: &str = include_str!("../../../packages/codewire-design/terminal.js");
 const DURABLE_TERMINAL_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/durable-terminal.js");
@@ -263,6 +268,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         ORGANIZATIONS_SCRIPT.as_bytes(),
     ),
     (ENVIRONMENTS_SCRIPT_PATH, JS, ENVIRONMENTS_SCRIPT.as_bytes()),
+    (
+        "/assets/codewire/sandbox-settings-v1.js",
+        JS,
+        SANDBOX_SETTINGS_SCRIPT.as_bytes(),
+    ),
     (TERMINAL_SCRIPT_PATH, JS, TERMINAL_SCRIPT.as_bytes()),
     (
         DURABLE_TERMINAL_SCRIPT_PATH,

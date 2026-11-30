@@ -8,6 +8,7 @@ runs the same commands and holds the result to the same standard.
 
 | File | Journey |
 | --- | --- |
+| [sandbox-settings.md](sandbox-settings.md) | Create and edit a hosted Sandbox through the dashboard settings modals |
 | [automations.md](automations.md) | Create and run a Sandbox automation, switch organizations, and disable scheduling before a launch (#6750). Observed on Dev (`044826180a`, 2026-11-29), except live provider-backed Agent prompt; Kind and Production not yet observed |
 | [tool-compatibility.md](tool-compatibility.md) | Homepage compatibility cards and the Rex/Orca plugin setup guides: branding, links, agent rotation, themes and mobile layout |
 | [agent-quickstart.md](agent-quickstart.md) | Copy a setup prompt or follow the human walkthrough with the public TanStack Router and Vite example |

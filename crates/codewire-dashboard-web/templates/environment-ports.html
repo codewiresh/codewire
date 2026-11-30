@@ -1,6 +1,6 @@
 {% if !message.is_empty() %}<p class="cw-alert" role="status">{{ message }}</p>{% endif %}
 {% if !panel.form_error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ panel.form_error }}</p>{% endif %}
-{% if panel.ports.is_empty() %}<p>No preview ports yet. Add the port your application listens on.</p>{% endif %}
+{% if panel.ports.is_empty() %}<p class="cw-empty-inline cw-sandbox-port-empty">No preview ports configured</p>{% endif %}
 <ul class="cw-port-list">
   {% for port in panel.ports %}
   <li class="cw-port-row">

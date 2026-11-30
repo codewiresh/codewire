@@ -711,6 +711,22 @@ pub(crate) async fn preset_project_spec(
     })
 }
 
+pub(crate) async fn create_preset(
+    state: &AppState,
+    cookie: HeaderValue,
+    request: codewire_proto::codewire::v1::CreatePresetRequest,
+) -> Result<String, ConnectError> {
+    preset_client(state, cookie)
+        .create_preset(request)
+        .await?
+        .into_owned()
+        .preset
+        .into_option()
+        .map(|preset| preset.id)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ConnectError::internal("created preset omitted its ID"))
+}
+
 pub(crate) async fn update_preset(
     state: &AppState,
     cookie: HeaderValue,

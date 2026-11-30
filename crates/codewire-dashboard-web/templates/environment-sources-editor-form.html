@@ -1,0 +1,23 @@
+  <form class="cw-environment-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/sources" aria-label="Edit Sandbox sources">
+    <input type="hidden" name="_csrf" value="{{ source_csrf_token }}">
+    {% if sources_in_workspace %}<input type="hidden" name="return_to" value="detail">{% endif %}
+    <input type="hidden" name="environment_id" value="{{ editor.environment_id }}">
+    <input type="hidden" name="expected_operation_generation" value="{{ editor.expected.operation_generation }}">
+    <input type="hidden" name="expected_secret_project" value="{{ editor.expected.project_id() }}">
+    <input type="hidden" name="expected_secret_project_environment" value="{{ editor.expected.environment_id() }}">
+    {% if editor.expected.organization %}<input type="hidden" name="expected_include_org_secrets" value="platform">{% endif %}
+    {% if editor.expected.personal %}<input type="hidden" name="expected_include_user_secrets" value="platform">{% endif %}
+    <input type="hidden" name="expected_credential_profile" value="{% if !editor.expected.profile.is_empty() %}{{ editor.expected.profile_id() }}@{{ editor.expected.profile_revision }}{% endif %}">
+    <div class="{% if sources_in_workspace %}cw-sandbox-inline{% else %}cw-drawer-body{% endif %}">
+      {% if !sources_in_workspace %}<dl class="cw-source-summary"><dt>Sandbox operation</dt><dd>{{ editor.expected.operation_generation }}</dd><dt>Current credential profile</dt><dd>{% if editor.expected.profile.is_empty() %}None{% else %}{{ editor.expected.profile }} · revision {{ editor.expected.profile_revision }}{% endif %}</dd></dl>{% endif %}
+      <p class="cw-field-help">{% if !sources_in_workspace %}{{ editor.environment_name }}. {% endif %}Changing selections restarts a running Sandbox and retains its workspace data. A stopped Sandbox remains stopped.</p>
+      {% let source_fields_id = "environment-edit" %}
+      {% let sources = editor.fields %}
+      {% let source_creation_draft_parameter = "" %}
+      {% include "environment-source-fields.html" %}
+      <label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_restart" value="true"><span>I confirm the managed restart and interruption of current sessions.</span></label>
+      {% if !sources_in_workspace %}<p class="cw-field-help">Clear both application-source checkboxes and choose no project to remove application secrets. Choose no provider credentials to clear the profile.</p>{% endif %}
+      {% if !editor.fields.ready_for_edit() %}<p class="cw-field-error" role="alert">Valid source selections and complete source metadata are required before saving. Reload this page.</p>{% endif %}
+    </div>
+    <footer class="{% if sources_in_workspace %}cw-sandbox-inline-actions{% else %}cw-drawer-footer{% endif %}"><button class="cw-button cw-button--accent cw-button--pill" type="submit"{% if !editor.fields.ready_for_edit() %} disabled{% endif %}>Save sources</button></footer>
+  </form>

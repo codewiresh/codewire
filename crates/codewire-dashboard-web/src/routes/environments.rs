@@ -49,7 +49,7 @@ use crate::{
     },
     view::{
         EnvironmentAppPortFormRow, EnvironmentCreateFormView, EnvironmentPortPanelView,
-        EnvironmentRepositoryFormRow, EnvironmentsPageView, OrganizationContext,
+        EnvironmentRepositoryFormRow, EnvironmentRow, EnvironmentsPageView, OrganizationContext,
         SandboxListContext, bad_request_fields, connect_error_reason,
     },
 };
@@ -164,6 +164,9 @@ pub(super) struct ResizeApplySubmission {
 struct EnvironmentSubmission {
     csrf: String,
     input: CreateInput,
+    network_policy: String,
+    preset_name: String,
+    save_preset: bool,
     agent_secret_supplied: bool,
     sources: Result<crate::environment_source_forms::SourceSubmission, ()>,
 }
@@ -176,11 +179,17 @@ impl EnvironmentSubmission {
         let mut agent_secret_supplied = false;
 
         for (key, value) in url::form_urlencoded::parse(bytes) {
+            // Browsers serialize textarea line breaks as CRLF. Bash needs LF,
+            // and the size limit applies to the script that will run.
+            let value = if key == "startup_script" && value.contains("\r\n") {
+                value.replace("\r\n", "\n")
+            } else {
+                value.into_owned()
+            };
             if key.len() > 128 || value.len() > MAX_FIELD {
                 return Err(());
             }
             let key = key.into_owned();
-            let value = value.into_owned();
             if let Some(index) = indexed_key(&key, "repo_url_") {
                 if index >= MAX_REPOSITORIES {
                     return Err(());
@@ -227,6 +236,9 @@ impl EnvironmentSubmission {
 
         Ok(Self {
             csrf: take(&mut values, "_csrf"),
+            network_policy: take(&mut values, "network_policy"),
+            preset_name: take(&mut values, "preset_name"),
+            save_preset: take(&mut values, "save_preset") == "true",
             input: CreateInput {
                 name: take(&mut values, "name"),
                 preset_id: take(&mut values, "preset_id"),
@@ -266,6 +278,11 @@ impl EnvironmentSubmission {
             expanded: true,
             name: input.name.trim().to_owned(),
             preset_id: input.preset_id.trim().to_owned(),
+            preset_name: self.preset_name.trim().to_owned(),
+            preset_error: String::new(),
+            preset_saved: false,
+            network_policy: self.network_policy.trim().to_owned(),
+            network_policies: None,
             image: input.image.trim().to_owned(),
             repositories: repository_rows(&input.repositories),
             install_command: input.install_command.clone(),
@@ -331,9 +348,33 @@ impl EnvironmentSubmission {
         org_id: &str,
         form: &mut EnvironmentCreateFormView,
     ) -> Option<CreateEnvironmentRequest> {
+        self.validate_and_draft_inner(org_id, form, true)
+    }
+
+    fn validate_and_draft_preset(
+        &self,
+        org_id: &str,
+        form: &mut EnvironmentCreateFormView,
+    ) -> Option<CreateEnvironmentRequest> {
+        self.validate_and_draft_inner(org_id, form, false)
+    }
+
+    fn validate_and_draft_inner(
+        &self,
+        org_id: &str,
+        form: &mut EnvironmentCreateFormView,
+        require_sources: bool,
+    ) -> Option<CreateEnvironmentRequest> {
         let mut project_invalid = false;
         let draft = match self.input.draft(form.confidential_available) {
-            Ok(draft) => Some(draft),
+            Ok(mut draft) => {
+                if !self.network_policy.trim().is_empty() {
+                    draft.project_spec.network = Some(codewire_project::NetworkBinding {
+                        policy: self.network_policy.trim().to_owned(),
+                    });
+                }
+                Some(draft)
+            }
             Err(errors) => {
                 for error in errors {
                     if error.reason == CreateReason::ProjectInvalid {
@@ -345,10 +386,15 @@ impl EnvironmentSubmission {
                 None
             }
         };
-        if self.agent_secret_supplied || self.sources.is_err() {
+        if require_sources && (self.agent_secret_supplied || self.sources.is_err()) {
             form.form_error = PROTECTED_SECRET_ACCESS_UNAVAILABLE.to_owned();
         }
-        if form.has_errors() {
+        let has_errors = if require_sources {
+            form.has_errors()
+        } else {
+            form.has_non_source_errors()
+        };
+        if has_errors {
             return None;
         }
         // Reported only when nothing else is wrong, as the project is built
@@ -360,11 +406,14 @@ impl EnvironmentSubmission {
             }
             .to_string();
         }
-        let sources = self.sources.as_ref().ok()?;
+        let default_selection = Default::default();
+        let selection = if require_sources {
+            &self.sources.as_ref().ok()?.selection
+        } else {
+            &default_selection
+        };
         Some(codewire_project_proto::create_request(
-            org_id,
-            draft?,
-            &sources.selection,
+            org_id, draft?, selection,
         ))
     }
 }
@@ -392,14 +441,7 @@ fn validated_dashboard_project_spec(
     draft: &CreateEnvironmentRequest,
     presets: &[crate::view::EnvironmentPresetOption],
 ) -> Result<ProjectSpec, &'static str> {
-    let project_spec = draft
-        .project_spec
-        .as_option()
-        .cloned()
-        .ok_or(PROJECT_SPEC_INVALID)
-        .and_then(|project_spec| {
-            codewire_project_proto::from_proto(project_spec).map_err(|_| PROJECT_SPEC_INVALID)
-        })?;
+    let project_spec = dashboard_project_spec(draft)?;
     let preset_is_safe = match draft
         .preset_id
         .as_deref()
@@ -424,6 +466,17 @@ fn validated_dashboard_project_spec(
     }
     ensure_dashboard_project_support(&project_spec)?;
     Ok(project_spec)
+}
+
+fn dashboard_project_spec(draft: &CreateEnvironmentRequest) -> Result<ProjectSpec, &'static str> {
+    draft
+        .project_spec
+        .as_option()
+        .cloned()
+        .ok_or(PROJECT_SPEC_INVALID)
+        .and_then(|project_spec| {
+            codewire_project_proto::from_proto(project_spec).map_err(|_| PROJECT_SPEC_INVALID)
+        })
 }
 
 fn ensure_dashboard_project_support(project_spec: &ProjectSpec) -> Result<(), &'static str> {
@@ -861,6 +914,26 @@ pub(super) async fn create(
     submission.apply_selected_preset_defaults(&options);
     let mut form = submission.form_view(submission.csrf.clone());
     hydrate_options(&mut form, options);
+    if submission.save_preset {
+        let Some(draft) = submission.validate_and_draft_preset(&organization.id, &mut form) else {
+            return render_create_action_page(
+                &state,
+                &headers,
+                dashboard,
+                organization,
+                form,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            );
+        };
+        save_create_preset(&state, cookie, &organization, draft, &mut form).await;
+        let status = if form.preset_saved {
+            StatusCode::OK
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        return render_create_action_page(&state, &headers, dashboard, organization, form, status);
+    }
+
     let Some(draft) = submission.validate_and_draft(&organization.id, &mut form) else {
         return render_create_action_page(
             &state,
@@ -913,6 +986,60 @@ pub(super) async fn create(
     }
 }
 
+async fn save_create_preset(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization: &OrganizationContext,
+    draft: CreateEnvironmentRequest,
+    form: &mut EnvironmentCreateFormView,
+) {
+    let name = form.preset_name.trim();
+    if !organization.can_admin || !form.preset_id.is_empty() {
+        form.preset_error =
+            "Choose No preset and ask an organization admin to save these settings.".into();
+        return;
+    }
+    if name.is_empty() || name.chars().count() > 80 {
+        form.preset_error = "Enter a name of up to 80 characters.".into();
+        return;
+    }
+    let mut project = match dashboard_project_spec(&draft).and_then(|project| {
+        ensure_dashboard_project_support(&project)?;
+        Ok(project)
+    }) {
+        Ok(project) => project,
+        Err(message) => {
+            form.preset_error = message.to_owned();
+            return;
+        }
+    };
+    // Organization presets share workspace settings. Source access is chosen
+    // for each Sandbox and confirmed under that Sandbox's creator identity.
+    project.secrets = Default::default();
+    project.credentials = None;
+    let request = codewire_proto::codewire::v1::CreatePresetRequest {
+        org_id: organization.id.clone(),
+        name: name.to_owned(),
+        project_spec: Some(codewire_project_proto::to_proto(project)).into(),
+        default_ttl_seconds: draft.ttl_seconds,
+        ..Default::default()
+    };
+    match crate::secrets_presets_connect::create_preset(state, cookie.clone(), request).await {
+        Ok(preset_id) => {
+            form.preset_name.clear();
+            form.preset_saved = true;
+            match environment_connect::create_options(state, cookie, &organization.id).await {
+                Ok(options) => {
+                    form.preset_id = preset_id;
+                    hydrate_options(form, options);
+                }
+                Err(_) => form.form_error = "Preset saved. Open Manage presets to verify it.".into(),
+            }
+        }
+        Err(_) => form.preset_error = "The preset could not be saved. Review the settings or check Manage presets before retrying.".into(),
+    }
+}
+
 pub(super) async fn start(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -945,7 +1072,7 @@ pub(super) async fn update_sources(
 ) -> Response {
     let mut identity = HashMap::new();
     for (key, value) in url::form_urlencoded::parse(&bytes) {
-        if matches!(key.as_ref(), "_csrf" | "environment_id")
+        if matches!(key.as_ref(), "_csrf" | "environment_id" | "return_to")
             && (value.len() > MAX_FIELD
                 || identity
                     .insert(key.into_owned(), value.into_owned())
@@ -959,8 +1086,17 @@ pub(super) async fn update_sources(
     if !valid_identifier(&environment) {
         return error_page(WebError::CsrfRejected);
     }
+    if !codewire_server_core::organization_slug::valid_organization_slug(&slug) {
+        return error_page(WebError::NotFound);
+    }
+    let detail = take(&mut identity, "return_to") == "detail";
+    let target = if detail {
+        super::terminal::terminal_path(&slug, &environment)
+    } else {
+        environments_path(&slug)
+    };
     let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &csrf, environments_path(&slug)).await {
+        match action_context(&state, &headers, &slug, &csrf, target.clone()).await {
             Ok(context) => context,
             Err(response) => return response,
         };
@@ -971,35 +1107,20 @@ pub(super) async fn update_sources(
     ) {
         Ok(request) => request,
         Err(()) => {
-            return mutation_redirect(
-                environments_path(&slug),
-                "",
-                "The source selection changed or is invalid. Reload and review it again.",
-                &headers,
-            );
+            return mutation_redirect(target, "", "source-selection-invalid", &headers);
         }
     };
     match environment_connect::update_environment_sources(&state, cookie, request).await {
-        Ok(outcome) => mutation_redirect(environments_path(&slug), outcome, "", &headers),
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&environments_path(&slug), &headers)
-        }
+        Ok(outcome) => mutation_redirect(target, outcome, "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&target, &headers),
         Err(error) => mutation_redirect(
-            environments_path(&slug),
+            target,
             "",
             match error.code {
-                ErrorCode::Aborted | ErrorCode::AlreadyExists => {
-                    "The Sandbox operation or sources changed. Reload before trying again."
-                }
-                ErrorCode::FailedPrecondition => {
-                    "Review the selected profile revision, personal-access confirmations and restart confirmation, then try again."
-                }
-                ErrorCode::PermissionDenied => {
-                    "You do not have permission to change this Sandbox's sources."
-                }
-                _ => {
-                    "The source change could not be confirmed. Reload to check the current selection before trying again."
-                }
+                ErrorCode::Aborted | ErrorCode::AlreadyExists => "source-selection-stale",
+                ErrorCode::FailedPrecondition => "source-confirmation-required",
+                ErrorCode::PermissionDenied => "not-authorized",
+                _ => "source-change-unconfirmed",
             },
             &headers,
         ),
@@ -1683,20 +1804,7 @@ async fn build_page(
                     && environment.can_destroy
                     && environment.confidential_actions_allowed
             })
-            .and_then(|environment| {
-                environment.sources.as_ref().map(|expected| {
-                    let mut fields = form.sources.clone();
-                    fields.select_bound(&expected.selection);
-                    fields.personal_secrets_confirmed = false;
-                    fields.personal_credentials_confirmed = false;
-                    crate::view::EnvironmentSourcesEditView {
-                        environment_id: environment.id.clone(),
-                        environment_name: environment.name.clone(),
-                        expected: expected.clone(),
-                        fields,
-                    }
-                })
-            })
+            .and_then(|environment| edit_sources_view(environment, form.sources.clone()))
     } else {
         None
     };
@@ -1962,6 +2070,11 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         expanded,
         name: String::new(),
         preset_id: String::new(),
+        preset_name: String::new(),
+        preset_error: String::new(),
+        preset_saved: false,
+        network_policy: String::new(),
+        network_policies: None,
         image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
         repositories: vec![EnvironmentRepositoryFormRow {
             index: 100,
@@ -2003,6 +2116,7 @@ pub(super) fn hydrate_options(
 ) {
     form.preview_base_domain = options.preview_base_domain;
     form.presets = options.presets;
+    form.network_policies = options.network_policies;
     form.confidential_available = options.confidential_available;
     form.credit_refusal = options.credit_refusal;
     let mut sources = options.sources;
@@ -2012,6 +2126,22 @@ pub(super) fn hydrate_options(
         sources.select_default_profile();
     }
     form.sources = sources;
+}
+
+pub(super) fn edit_sources_view(
+    environment: &EnvironmentRow,
+    mut fields: crate::view::EnvironmentSourceFieldsView,
+) -> Option<crate::view::EnvironmentSourcesEditView> {
+    let expected = environment.sources.as_ref()?;
+    fields.select_bound(&expected.selection);
+    fields.personal_secrets_confirmed = false;
+    fields.personal_credentials_confirmed = false;
+    Some(crate::view::EnvironmentSourcesEditView {
+        environment_id: environment.id.clone(),
+        environment_name: environment.name.clone(),
+        expected: expected.clone(),
+        fields,
+    })
 }
 
 fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError) {
@@ -2146,6 +2276,7 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "environment-sources-restarting" => "Sandbox sources saved; managed restart requested.",
         "port-created" => "Port created.",
         "port-deleted" => "Port deleted.",
+        "network-policy-updated" => "Network policy saved.",
         _ => "",
     }
 }
@@ -2227,6 +2358,21 @@ pub(super) fn page_error(value: &str) -> &'static str {
             "The Sandbox change could not be confirmed. Check its current state before trying again."
         }
         "unavailable" => "The Sandbox service is temporarily unavailable.",
+        "source-selection-invalid" => {
+            "The source selection is invalid. Open Edit again to review it."
+        }
+        "source-selection-stale" => {
+            "The Sandbox operation or sources changed. Open Edit again to review them."
+        }
+        "source-confirmation-required" => {
+            "Review the profile revision, personal-access confirmations and restart confirmation, then try again."
+        }
+        "source-change-unconfirmed" => {
+            "The source change could not be confirmed. Check the current selection before trying again."
+        }
+        "network-policy-change-failed" => {
+            "The network policy could not be saved. Open Edit again to review the current policy."
+        }
         _ => "",
     }
 }
@@ -2300,6 +2446,7 @@ mod tests {
             hydrate_options(
                 &mut form,
                 EnvironmentCreateOptions {
+                    network_policies: None,
                     presets: vec![],
                     sources: Default::default(),
                     preview_base_domain: String::new(),
@@ -2459,15 +2606,11 @@ mod tests {
         .render()
         .unwrap();
         let hrefs = setup_hrefs(&html);
-        // Each secret source's manage link follows its own choice.
         assert_eq!(hrefs.len(), 4);
-        assert_eq!(
-            hrefs[0],
-            format!("/{}/secrets/organization/", organization.slug)
-        );
-        assert_eq!(hrefs[1], "/settings/secrets/");
-        assert_eq!(hrefs[2], organization.secrets_url);
-        assert_eq!(hrefs[3], "/settings/credentials/");
+        assert!(hrefs.contains(&format!("/{}/secrets/organization/", organization.slug).as_str()));
+        assert!(hrefs.contains(&"/settings/secrets/"));
+        assert!(hrefs.contains(&organization.secrets_url.as_str()));
+        assert!(hrefs.contains(&"/settings/credentials/"));
     }
 
     #[test]
@@ -2592,6 +2735,18 @@ mod tests {
     }
 
     #[test]
+    fn browser_startup_script_uses_bash_line_endings_at_the_size_limit() {
+        let script = "echo test\r\n".to_owned() + &" ".repeat(MAX_FIELD - "echo test\n".len());
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("startup_script", &script)
+            .finish();
+        let submission = EnvironmentSubmission::parse(form.as_bytes()).unwrap();
+        assert_eq!(submission.input.startup_script.len(), MAX_FIELD);
+        assert!(submission.input.startup_script.starts_with("echo test\n"));
+        assert!(!submission.input.startup_script.contains('\r'));
+    }
+
+    #[test]
     fn advanced_creation_disclosures_open_for_errors_and_preserve_exact_values() {
         let organization = test_organization();
         let render = |form: &EnvironmentCreateFormView| {
@@ -2605,7 +2760,7 @@ mod tests {
         let mut form = default_create_form("synthetic-csrf".into(), true);
         let html = render(&form);
         assert!(html.contains("data-create-resources aria-labelledby=\"create-resources-title\">"));
-        assert!(html.contains("data-create-runtime>"));
+        assert!(html.contains("data-create-runtime data-sandbox-detail=\"runtime\">"));
         assert!(html.contains("1 vCPU</option>"));
         assert!(html.contains("2 GiB</option>"));
         assert!(html.contains("not an idle timeout"));
@@ -2615,7 +2770,7 @@ mod tests {
         form.cpu_error = "Choose a valid resource value".into();
         form.install_command = "printf '<preserved-command>'".into();
         let html = render(&form);
-        assert!(html.contains("data-create-runtime open>"));
+        assert!(html.contains("data-create-runtime data-sandbox-detail=\"runtime\" open>"));
         assert!(html.contains("value=\"750\" selected>750 millicores"));
         assert!(!html.contains("<preserved-command>"));
         assert!(html.contains("preserved-command"));
@@ -4140,6 +4295,7 @@ mod tests {
         ).as_bytes()).unwrap();
         let mut form = submission.form_view("token".into());
         let options = || EnvironmentCreateOptions {
+            network_policies: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4189,6 +4345,7 @@ mod tests {
     fn create_rejects_stale_sources_before_dispatch_and_accepts_explicit_recovery() {
         let id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let options = || EnvironmentCreateOptions {
+            network_policies: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4266,6 +4423,7 @@ mod tests {
         let default_id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let other_id = "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76";
         let options = || EnvironmentCreateOptions {
+            network_policies: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4531,6 +4689,7 @@ mod tests {
                 official: false,
             }],
             sources: Default::default(),
+            network_policies: None,
         };
 
         submission.apply_selected_preset_defaults(&options);
@@ -4894,7 +5053,7 @@ mod tests {
         assert!(html.contains("Branch"));
         assert!(html.contains("Mount path"));
         assert!(html.contains("data-manual-repositories"));
-        assert!(html.contains("Add custom Git URL"));
+        assert!(html.contains("Add repository by URL"));
         let index = form.repositories[0].index;
         for (name_prefix, id_prefix) in [
             ("repo_url", "repo-url"),
@@ -4955,6 +5114,210 @@ mod tests {
         .expect("loading environment form");
         assert!(html.contains("data-github-results aria-busy=\"true\"></section><ul class=\"cw-github-repository-list\" aria-hidden=\"true\" data-github-placeholder>"));
         assert!(html.contains("<span class=\"cw-spinner\" aria-hidden=\"true\" data-github-spinner></span><p class=\"cw-field-help\" role=\"status\" data-github-status>Loading GitHub account…</p>"));
+    }
+
+    #[test]
+    fn create_form_places_optional_options_outside_manual_fieldset_as_primary() {
+        let form = default_create_form("csrf-token".to_owned(), true);
+        let organization = OrganizationContext {
+            id: "organization-id".to_owned(),
+            name: "Organization".to_owned(),
+            slug: "organization".to_owned(),
+            can_admin: true,
+            agent_chat: false,
+            automations: false,
+            environments_url: "/organization/".to_owned(),
+            presets_url: "/organization/presets/".to_owned(),
+            secrets_url: "/organization/secrets/".to_owned(),
+            api_keys_url: "/organization/api-keys/".to_owned(),
+            members_url: "/organization/members/".to_owned(),
+            billing_url: "/organization/billing/".to_owned(),
+        };
+
+        let html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .expect("environment form");
+
+        let manual_open = html
+            .find("<fieldset class=\"cw-sandbox-manual\" data-sandbox-manual")
+            .expect("manual fieldset open");
+        let previews_input = html
+            .find("name=\"application_previews_explicit\"")
+            .expect("application_previews_explicit inside manual fieldset");
+        let manual_close = html[manual_open..]
+            .find("</fieldset>")
+            .map(|offset| manual_open + offset)
+            .expect("manual fieldset close");
+        let optional = html
+            .find(
+                "<div class=\"cw-create-stack\" data-create-optional-options data-sandbox-primary>",
+            )
+            .expect("optional options block outside manual fieldset");
+        assert!(
+            manual_open < previews_input && previews_input < manual_close,
+            "application_previews_explicit must stay inside data-sandbox-manual"
+        );
+        assert!(
+            manual_close < optional,
+            "data-create-optional-options must sit outside data-sandbox-manual so presets keep source and isolation controls active"
+        );
+    }
+
+    #[test]
+    fn save_preset_draft_ignores_stale_source_selection_errors() {
+        let submission = EnvironmentSubmission::parse(
+            b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3Aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&save_preset=true&preset_name=Team",
+        )
+        .expect("submission");
+        let mut form = submission.form_view("csrf".into());
+        form.sources.profile_selection_error =
+            "The selected profile revision is unavailable.".into();
+
+        assert!(submission.validate_and_draft("org-id", &mut form).is_none());
+        let preset_draft = submission
+            .validate_and_draft_preset("org-id", &mut form)
+            .expect("save preset should ignore source selection errors");
+        let project = dashboard_project_spec(&preset_draft).expect("project spec");
+        assert!(project.credentials.is_none());
+        assert_eq!(project.secrets, Default::default());
+    }
+
+    #[tokio::test]
+    async fn update_sources_detail_redirects_back_to_sandbox_on_relogin() {
+        use axum::{Json, Router, http::header, response::IntoResponse as _, routing::any};
+        use buffa::Message as _;
+        use codewire_proto::codewire::v1::{
+            ListEnvironmentsResponse, ListOrganizationsResponse, OrgRole, Organization,
+            OrganizationMembership,
+        };
+
+        const ORIGIN: &str = "https://dashboard.synthetic.invalid";
+        const ORG: &str = "00000000-0000-4000-8000-000000000002";
+        const ENV_ID: &str = "00000000-0000-4000-8000-000000000005";
+        const CSRF: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        async fn serve_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            (origin, task)
+        }
+
+        let (upstream_origin, upstream_task) = serve_router(Router::new().fallback(any(
+            |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_owned();
+                let cookie = request
+                    .headers()
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path == "/api/auth/get-session" {
+                    if cookie.contains("expired-before-action") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    return Json(serde_json::json!({"user": {"id": "synthetic-account", "email": "synthetic@example.test", "two_factor_enabled": true}})).into_response();
+                }
+                if path.ends_with("/UpdateEnvironmentSources") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"code":"unauthenticated","message":"session expired"}"#,
+                    )
+                        .into_response();
+                }
+                let bytes = if path.ends_with("/ListOrganizations") {
+                    ListOrganizationsResponse {
+                        organizations: vec![OrganizationMembership {
+                            organization: Some(Organization {
+                                id: ORG.into(),
+                                name: "Synthetic".into(),
+                                slug: "synthetic".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Admin.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                } else if path.ends_with("/ListEnvironments") {
+                    ListEnvironmentsResponse::default().encode_to_vec()
+                } else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response()
+            },
+        )))
+        .await;
+
+        let config = crate::Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            runtime_mode: crate::RuntimeMode::CurrentThread,
+            public_origin: ORIGIN.into(),
+            api_origin: upstream_origin.parse().unwrap(),
+            credential_origin: upstream_origin.parse().unwrap(),
+            identity_origin_string: upstream_origin.clone(),
+            browser_api_origin: ORIGIN.into(),
+            billing_origin: upstream_origin.parse().unwrap(),
+            docs_root: std::path::PathBuf::new(),
+            confidential_storage_enabled: false,
+            turnstile_site_key: String::new(),
+            github_app_slug: String::new(),
+            github_app_client_id: String::new(),
+            support_email: None,
+            updates_site: None,
+            analytics: None,
+        };
+        let (dashboard_origin, dashboard_task) = serve_router(crate::app(config)).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        let expected_login = format!("/login?return_to=%2Fsynthetic%2F{ENV_ID}%2F");
+
+        for session_token in ["expired-before-action", "expired-on-rpc"] {
+            let response = client
+                .post(format!(
+                    "{dashboard_origin}/synthetic/_actions/sandboxes/sources"
+                ))
+                .header(header::ORIGIN, ORIGIN)
+                .header(
+                    header::COOKIE,
+                    format!("codewire.session_token={session_token}; codewire_ssr_csrf={CSRF}"),
+                )
+                .form(&[
+                    ("_csrf", CSRF),
+                    ("environment_id", ENV_ID),
+                    ("return_to", "detail"),
+                    ("expected_operation_generation", "1"),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_login.as_str()),
+                "session scenario `{session_token}` must continue back to the Sandbox detail page"
+            );
+        }
+
+        dashboard_task.abort();
+        upstream_task.abort();
     }
 
     #[test]

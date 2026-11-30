@@ -724,6 +724,24 @@ The Guard rules for this profile are in
 and its walk is
 [docs/journeys/standard-runtime.md](docs/journeys/standard-runtime.md).
 
+### Sandbox settings in the dashboard
+
+Target, not shipped (#6799): Create Sandbox opens a centered modal. Name is editable
+and can be regenerated. A user can choose a preset or enter settings and
+save them as a named preset. Resources, repositories, credentials,
+application secrets, and ports are on the main screen. Workspace image,
+network policy, and runtime commands open their own screens. Back returns
+to the main screen and preserves entries. The startup script editor accepts a
+Bash file and can copy the script.
+
+Edit in the Sandbox workspace opens one modal with credential and secret
+sources, preview ports, and network policy. The modal uses current settings
+and the existing permissions for each action. A source change that
+interrupts sessions requires confirmation.
+
+The [Sandbox settings journey](docs/journeys/sandbox-settings.md) walks both
+flows with a real Sandbox.
+
 ## 5. Local VMs and trusted hosts
 
 ### Runtime

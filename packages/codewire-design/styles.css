@@ -1027,6 +1027,12 @@ fieldset.cw-field > legend {
 
 /* Large fields for short, focused forms such as sign-in. 17px text also keeps
    mobile browsers from zooming on focus. */
+.cw-input--small {
+  min-height: var(--control-height-sm);
+  padding-block: var(--space-1);
+  font-size: var(--text-secondary);
+}
+
 .cw-input--large {
   min-height: var(--control-height-lg);
   padding: var(--space-3) var(--space-4);

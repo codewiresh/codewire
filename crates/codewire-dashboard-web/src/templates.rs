@@ -556,6 +556,29 @@ pub(crate) struct EnvironmentPortsTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-settings.html")]
+pub(crate) struct SandboxSettingsTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) environment_id: &'a str,
+    pub(crate) editor: Option<crate::view::EnvironmentSourcesEditView>,
+    pub(crate) network_selection: &'a str,
+    pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) csrf_token: &'a str,
+}
+
+impl SandboxSettingsTemplate<'_> {
+    pub(crate) fn network_selection_label(&self) -> &str {
+        match self.network_selection {
+            "" | "hosted-default" => "Hosted default",
+            "open" => "Open",
+            "web" => "Web",
+            "locked" => "Locked",
+            other => other,
+        }
+    }
+}
+
+#[derive(Template)]
 #[template(path = "error.html")]
 pub(crate) struct ErrorTemplate<'a> {
     pub(crate) message: &'a str,

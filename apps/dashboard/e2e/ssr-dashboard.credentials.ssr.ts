@@ -4,6 +4,7 @@
 // covers: templates/environment-source-fields.html templates/github-repositories.html
 // covers: templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/settings-credentials.html
+import { openSandboxSection, returnToSandboxOverview } from "./helpers/environment-journey";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { bypassTwoFactor, cleanupUser, createAuthenticatedSession, getUserId, seedSyntheticUser } from "./helpers/db";
@@ -386,6 +387,7 @@ test.describe("managed provider credential browser journey", () => {
 
       // Repository browsing uses the account's connection directly, with no
       // profile selected and nothing to choose.
+      await page.getByRole("button", { name: "Add repository", exact: true }).click();
       const browser = page.locator("[data-github-browser]");
       await expect(browser).toHaveAttribute("data-github-state", "connected");
       const choices = browser.locator("[data-select-github-repository]");
@@ -393,10 +395,10 @@ test.describe("managed provider credential browser journey", () => {
       const afterPicker = await githubGitCounters();
       expect(afterPicker.appRefresh).toBe(beforePicker.appRefresh + 1);
       await expect(browser.getByRole("button", { name: /synthetic-user\/repository-50/ })).toBeDisabled();
-      await browser.getByRole("searchbox", { name: "Find a repository" }).fill("repository-51");
+      await browser.getByRole("searchbox", { name: "Search GitHub" }).fill("repository-51");
       await expect(choices).toHaveCount(1);
       await expect(choices.first()).toContainText("synthetic-user/repository-51");
-      await browser.getByRole("searchbox", { name: "Find a repository" }).clear();
+      await browser.getByRole("searchbox", { name: "Search GitHub" }).clear();
       await expect(choices).toHaveCount(50);
       await browser.getByRole("button", { name: "Load more", exact: true }).click();
       await expect(choices).toHaveCount(51);
@@ -421,10 +423,13 @@ test.describe("managed provider credential browser journey", () => {
       expect(rendered?.includes("oauth_token")).toBe(false);
 
       await source.getByRole("textbox", { name: "Branch", exact: true }).fill("main");
-      await page.getByLabel("Workspace image").fill(githubCheckoutImage);
-      await page.locator("[data-create-runtime] > summary").click();
+      await openSandboxSection(page, "Workspace image");
+      await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill(githubCheckoutImage);
+      await returnToSandboxOverview(page);
+      await openSandboxSection(page, "Runtime commands");
       await page.getByRole("textbox", { name: "Install command" }).fill(githubCheckoutInstall);
       await expect(page.getByRole("textbox", { name: "Install command" })).toHaveValue(githubCheckoutInstall);
+      await returnToSandboxOverview(page);
       await page.getByLabel("Delete after").fill("3600s");
       const before = await githubGitCounters();
       expect(setupDispatches).toEqual([]);

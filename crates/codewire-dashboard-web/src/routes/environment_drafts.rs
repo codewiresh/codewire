@@ -342,8 +342,9 @@ mod tests {
         use codewire_proto::codewire::{
             console::v1::GetEnvironmentCreateOptionsResponse,
             v1::{
-                ListAccessProfilesResponse, ListCredentialsResponse, ListOrganizationsResponse,
-                ListSecretProjectsResponse, Organization, OrganizationMembership,
+                ListAccessProfilesResponse, ListCredentialsResponse, ListNetworkPoliciesResponse,
+                ListOrganizationsResponse, ListSecretProjectsResponse, Organization,
+                OrganizationMembership,
             },
         };
         let calls = Calls::default();
@@ -377,6 +378,8 @@ mod tests {
                 } else if path.ends_with("/GetEnvironmentCreateOptions") {
                     if mode == "catalog unavailable" { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
                     GetEnvironmentCreateOptionsResponse { preview_base_domain: "cwpreview.sh".into(), ..Default::default() }.encode_to_vec()
+                } else if path.ends_with("/ListNetworkPolicies") {
+                    ListNetworkPoliciesResponse::default().encode_to_vec()
                 } else if path.ends_with("/ListSecretProjects") {
                     if mode == "source catalogs unavailable" { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
                     ListSecretProjectsResponse::default().encode_to_vec()
@@ -479,6 +482,7 @@ mod tests {
                         "/ListSecretProjects",
                         "/ListAccessProfiles",
                         "/ListCredentials",
+                        "/ListNetworkPolicies",
                         // Credit, read with the choices for Create's refusal.
                         "/GetBillingOverview"
                     ]

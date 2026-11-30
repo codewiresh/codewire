@@ -379,6 +379,8 @@
       // Credit arrives with the choices: when billing refuses cloud Sandboxes
       // the alert fills its slot and billing replaces Create in the footer.
       const regions = ["[data-create-credit]", "[data-create-image-options]", "[data-create-preview-hint]", "[data-create-optional-options]", "[data-github-browser]", "[data-create-footer]"];
+      if (form.querySelector("[data-create-preset]")) regions.push("[data-create-preset]");
+      if (form.querySelector("[data-sandbox-network-options]")) regions.push("[data-sandbox-network-options]");
       const updates = regions.map((selector) => {
         const current = form.querySelectorAll(selector);
         const next = replacement.querySelectorAll(selector);
@@ -390,6 +392,7 @@
       form.dataset.createOptionsLoading = "false";
       form.querySelector('[type="submit"]')?.removeAttribute("disabled");
       wireGithubBrowsers();
+      form.dispatchEvent(new Event("codewire:sandbox-choices-loaded"));
     } catch (error) {
       if (state.sequence !== sequence || state.suspended || !form.isConnected) return;
       // The same transient failures as repositories retry twice on their own.
@@ -499,6 +502,11 @@
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
+    if (form.dataset.sandboxDetailActive && event.submitter?.name !== "save_preset") {
+      event.preventDefault();
+      return;
+    }
+    if (event.submitter?.name === "save_preset") return;
     try {
       const action = new URL(form.action, window.location.origin);
       const match = action.origin === window.location.origin && action.pathname.match(/^\/([a-z0-9][a-z0-9-]{0,62})\/_actions\/sandboxes\/create$/);
@@ -519,7 +527,7 @@
     if (event.target.closest("[data-retry-create-options]")) { void loadCreateOptions(form, optionStates.get(form)); return; }
     const restore = event.target.closest("[data-restore-create-draft]");
     if (restore) { if (restore.getAttribute("aria-disabled") !== "true") void restoreDraft(form, draftStates.get(form)); return; }
-    if (event.target.closest("[data-field-help-trigger], [data-github-browser]")) return;
+    if (event.target.closest("[data-field-help-trigger], [data-github-browser], [data-sandbox-open], [data-sandbox-repository-open], [data-sandbox-preset-open]")) return;
     if (event.target.closest("button")) editDraft(form);
   }, true);
   document.addEventListener("htmx:beforeSwap", (event) => {
@@ -804,7 +812,8 @@
   const updateConnectionStatus = (browser) => {
     const message = browser.querySelector("[data-github-connection-status]");
     if (!message) return;
-    const profileHint = " Every credential profile includes it for private repository checkout.";
+    const inline = browser.closest("[data-sandbox-repository-picker]");
+    const profileHint = inline ? "" : " Every credential profile includes it for private repository checkout.";
     const account = browser.dataset.githubAccount;
     if (browserForm(browser)?.dataset.createOptionsLoading === "true") message.textContent = "Loading GitHub account…";
     else message.textContent = `${githubStateMessage(browser, account ? `Connected as @${account}.` : "GitHub connected.")}${profileHint}`;
@@ -813,6 +822,7 @@
       // Until choices load the connection is unknown; never offer Connect early.
       setup.hidden = browserForm(browser)?.dataset.createOptionsLoading === "true";
       setup.textContent = { connected: "Manage GitHub connection", inactive: "Reconnect GitHub" }[connectionState(browser)] || "Connect GitHub";
+      if (inline && account && connectionState(browser) === "connected") setup.textContent = `Connected as @${account}`;
     }
   };
   // While repositories or the account load, the list is busy: a spinner sits
@@ -1145,10 +1155,31 @@
     if (!(event.target instanceof Element)) return;
     const form = event.target.closest("[data-environment-form]");
     if (!(form instanceof HTMLFormElement)) return;
-    if (event.target.closest("[data-add-repository]")) {
+    const addRepository = event.target.closest("[data-add-repository]");
+    if (addRepository) {
+      const picker = addRepository.closest("[data-sandbox-repository-picker]");
+      const pasted = picker?.querySelector("[data-sandbox-pasted-repository]");
+      const status = picker?.querySelector("[data-sandbox-repository-status]");
+      const value = pasted?.value.trim() || "";
+      if (pasted) {
+        let url = null;
+        try { url = new URL(value); } catch {}
+        if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
+          status.textContent = "Enter an HTTP or HTTPS repository URL without a username or token.";
+          pasted.focus();
+          return;
+        }
+      }
       const row = appendTemplateRow(form, "[data-repository-template]", "[data-repository-rows]", "[data-repository-row]");
+      const urlField = row?.querySelector('[name^="repo_url_"]');
+      if (pasted && urlField) {
+        urlField.value = value;
+        pasted.value = "";
+        status.textContent = "";
+        picker.hidePopover();
+      }
       form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
-      row?.querySelector('[name^="repo_url_"]')?.focus();
+      urlField?.focus();
     } else if (event.target.closest("[data-remove-repository]")) {
       event.target.closest("[data-repository-row]")?.remove();
       form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
@@ -1163,23 +1194,26 @@
       restoreEmptyAppPorts(form);
     } else if (event.target.closest("[data-reset-workspace-image]")) {
       const image = form.querySelector('[name="image"]');
-      if (image instanceof HTMLInputElement) image.value = image.placeholder;
+      if (image instanceof HTMLInputElement) {
+        image.value = image.placeholder;
+        image.dispatchEvent(new Event("input", { bubbles: true }));
+      }
     }
   });
 
   const resetCreateSubmission = (form) => {
     form.removeAttribute("data-create-submitting");
-    form.querySelector('[type="submit"]')?.removeAttribute("aria-busy");
+    form.querySelectorAll('[type="submit"][aria-busy]').forEach((button) => button.removeAttribute("aria-busy"));
   };
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
-    if (form.dataset.createSubmitting === "true") {
+    if ((form.dataset.sandboxDetailActive && event.submitter?.name !== "save_preset") || form.dataset.createSubmitting === "true") {
       event.preventDefault();
       return;
     }
     form.dataset.createSubmitting = "true";
-    form.querySelector('[type="submit"]')?.setAttribute("aria-busy", "true");
+    (event.submitter || form.querySelector('[type="submit"]'))?.setAttribute("aria-busy", "true");
   }, true);
   window.addEventListener("pageshow", () => {
     document.querySelectorAll("[data-environment-form]").forEach(resetCreateSubmission);

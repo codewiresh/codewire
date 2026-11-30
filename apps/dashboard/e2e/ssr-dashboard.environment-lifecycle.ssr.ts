@@ -1,10 +1,11 @@
 // covers: src/environment_source_forms.rs src/environment_sources.rs src/routes/environments.rs
-// covers: src/routes/sandbox_resize.rs src/routes/setup_progress.rs
+// covers: src/routes/sandbox_resize.rs src/routes/sandbox_settings.rs src/routes/setup_progress.rs
 // covers: src/routes/terminal_readiness.rs src/routes/terminal_sessions.rs
 // covers: templates/environment-create-form.html templates/environment-lifetime.html
 // covers: templates/environment-list.html templates/environment-ports.html
 // covers: templates/environment-resize-fields.html templates/environment-source-fields.html
-// covers: templates/environment-sources-edit.html templates/organization-environments-content.html
+// covers: templates/environment-sources-edit.html templates/environment-sources-editor-form.html
+// covers: templates/organization-environments-content.html templates/sandbox-settings.html
 // covers: templates/organization-environments.html templates/sandbox-rail.html
 // covers: templates/terminal.html templates/terminal_resize.html
 import { expect, test } from "./helpers/test";
@@ -448,9 +449,16 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     const detailUrlBeforePorts = page.url();
     const terminalBeforePorts = await terminalRoot.elementHandle();
     const csrfBeforePorts = (await page.context().cookies()).find((cookie) => cookie.name === "codewire_ssr_csrf")?.value;
-    await page.getByRole("button", { name: "Ports", exact: true }).click();
-    const portPanel = page.getByRole("dialog", { name: `Ports · ${environmentName}`, exact: true });
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    const portPanel = page.getByRole("dialog", { name: "Edit Sandbox", exact: true });
     await expect(portPanel).toBeVisible();
+    await expect(portPanel.getByRole("heading", { name: "Credentials", exact: true })).toBeVisible();
+    await expect(portPanel.getByRole("heading", { name: "Application secrets", exact: true })).toBeVisible();
+    await expect(portPanel.getByRole("checkbox", { name: /I confirm the managed restart/ })).not.toBeChecked();
+    await portPanel.getByRole("button", { name: /^Network policy/ }).click();
+    await expect(portPanel.getByRole("heading", { name: "Network policy", exact: true })).toBeVisible();
+    await expect(portPanel.getByRole("button", { name: "Done", exact: true })).toBeHidden();
+    await portPanel.getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
     const configuredPort = portPanel.locator(".cw-port-row", {
       has: page.getByText("web", { exact: true }),
     });
@@ -651,6 +659,7 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await expect(sourceEditor.locator('[name="expected_secret_project"]')).toHaveValue(secretProjectId);
     await expect(sourceEditor.locator('[name="confirm_personal_secrets"]')).toHaveCount(0);
     await expect(sourceEditor.locator('[name="confirm_personal_credentials"]')).toHaveCount(0);
+    await sourceEditor.getByText("Manage secrets", { exact: true }).click();
     await expect(sourceEditor.getByRole("link", { name: "Manage personal secrets" })).toHaveAttribute("href", "/settings/secrets/");
     await expect(sourceEditor.getByRole("link", { name: "Manage organization secrets" })).toHaveAttribute("href", `/${slug}/secrets/organization/`);
     await expect(sourceEditor.locator(`a[href="/settings/credentials/"]`)).toBeVisible();

@@ -1,0 +1,15 @@
+<div data-sandbox-network-options>
+  {% if let Some(policy_list) = network_policies %}
+  <ul class="cw-sandbox-option-list" aria-label="Available network policies">
+    <li><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Hosted default</span><small>Use the default network access for this Sandbox.</small></span><input class="cw-radio" type="radio" name="network_policy"{% if !network_form_id.is_empty() %} form="{{ network_form_id }}"{% endif %} value="{{ network_default }}"{% if network_selection.is_empty() || network_selection == network_default %} checked{% endif %}></label></li>
+    <li><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Open</span><small>Allow outbound traffic to public destinations.</small></span><input class="cw-radio" type="radio" name="network_policy"{% if !network_form_id.is_empty() %} form="{{ network_form_id }}"{% endif %} value="open"{% if network_selection == "open" %} checked{% endif %}></label></li>
+    <li><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Web</span><small>Allow HTTP and HTTPS to public destinations.</small></span><input class="cw-radio" type="radio" name="network_policy"{% if !network_form_id.is_empty() %} form="{{ network_form_id }}"{% endif %} value="web"{% if network_selection == "web" %} checked{% endif %}></label></li>
+    <li><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Locked</span><small>Block outbound traffic to public destinations.</small></span><input class="cw-radio" type="radio" name="network_policy"{% if !network_form_id.is_empty() %} form="{{ network_form_id }}"{% endif %} value="locked"{% if network_selection == "locked" %} checked{% endif %}></label></li>
+    {% for policy in policy_list.policies %}
+    <li><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>{{ policy.name }}</span><small>{% for rule in policy.rules %}{% if loop.index <= 3 %}{% if !loop.first %}, {% endif %}{{ rule.summary() }}{% endif %}{% endfor %}{% if policy.rules.len() > 3 %} and more{% endif %}</small></span><input class="cw-radio" type="radio" name="network_policy"{% if !network_form_id.is_empty() %} form="{{ network_form_id }}"{% endif %} value="{{ policy.name }}"{% if network_selection == policy.name.as_str() %} checked{% endif %}></label></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="cw-field-help">Network policy choices are unavailable.</p>
+  {% endif %}
+</div>

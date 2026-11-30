@@ -36,6 +36,7 @@ mod public;
 pub(crate) mod sandbox_audit;
 mod sandbox_resize;
 mod sandbox_rows;
+mod sandbox_settings;
 mod secrets_presets;
 mod secrets_presets_envs;
 mod settings;
@@ -903,6 +904,14 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/ports/",
             get(environments::port_fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/sandbox-settings",
+            get(sandbox_settings::fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/network-policy",
+            post(sandbox_settings::update_network_policy).layer(DefaultBodyLimit::max(2048)),
         )
 }
 

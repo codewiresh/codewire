@@ -12,7 +12,8 @@ use codewire_proto::codewire::v1::__buffa::oneof::{network_policy_selector, netw
 use codewire_proto::codewire::v1::{
     CreateNetworkPolicyRequest, DeleteNetworkPolicyRequest, GetNetworkPolicyRequest,
     ListNetworkPoliciesRequest, NetworkPolicy, NetworkPolicyRule, NetworkPolicySelector,
-    NetworkPolicyServiceClient, NetworkPolicyUsage, UpdateNetworkPolicyRequest,
+    NetworkPolicyServiceClient, NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest,
+    UpdateNetworkPolicyRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -168,6 +169,17 @@ fn usage_of(usage: &NetworkPolicyUsage) -> Usage {
         sandboxes: usage.environments,
         names: usage.names.clone(),
     }
+}
+
+pub(crate) async fn update_sandbox(
+    state: &AppState,
+    cookie: HeaderValue,
+    request: UpdateEnvironmentNetworkPolicyRequest,
+) -> Result<(), ConnectError> {
+    client(state, cookie)
+        .update_environment_network_policy(request)
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn list(

@@ -1906,6 +1906,11 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) expanded: bool,
     pub(crate) name: String,
     pub(crate) preset_id: String,
+    pub(crate) preset_name: String,
+    pub(crate) preset_error: String,
+    pub(crate) preset_saved: bool,
+    pub(crate) network_policy: String,
+    pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) image: String,
     pub(crate) repositories: Vec<EnvironmentRepositoryFormRow>,
     pub(crate) install_command: String,
@@ -2021,7 +2026,7 @@ impl EnvironmentCreateFormView {
         self.isolation_tier == value
     }
 
-    pub(crate) fn has_errors(&self) -> bool {
+    pub(crate) fn has_non_source_errors(&self) -> bool {
         !self.repo_error.is_empty()
             || !self.image_error.is_empty()
             || !self.name_error.is_empty()
@@ -2030,15 +2035,19 @@ impl EnvironmentCreateFormView {
             || !self.disk_error.is_empty()
             || !self.ttl_error.is_empty()
             || !self.form_error.is_empty()
-            || !self.sources.project_error.is_empty()
-            || !self.sources.profile_error.is_empty()
-            || !self.sources.project_selection_error.is_empty()
-            || !self.sources.profile_selection_error.is_empty()
             || self.app_ports.iter().any(|row| {
                 !row.port_error.is_empty()
                     || !row.label_error.is_empty()
                     || !row.access_error.is_empty()
             })
+    }
+
+    pub(crate) fn has_errors(&self) -> bool {
+        self.has_non_source_errors()
+            || !self.sources.project_error.is_empty()
+            || !self.sources.profile_error.is_empty()
+            || !self.sources.project_selection_error.is_empty()
+            || !self.sources.profile_selection_error.is_empty()
     }
 }
 

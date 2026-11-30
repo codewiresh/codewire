@@ -244,6 +244,17 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   animation: cw-drawer-in 160ms ease;
 }
 
+.cw-drawer--centered {
+  inset: 0;
+  margin: auto;
+  width: min(var(--drawer-width-sm), calc(100vw - var(--space-4)));
+  height: fit-content;
+  max-height: calc(100dvh - var(--space-8));
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-lg);
+  animation: none;
+}
+
 .cw-drawer-header {
   flex: none;
   padding: var(--space-5) var(--space-5) var(--space-4);

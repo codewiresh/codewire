@@ -86,6 +86,7 @@
       <form class="cw-form-grid" action="#" aria-label="Select states">
         <div class="cw-field"><label class="cw-label" for="g-select">Memory</label><select class="cw-select" id="g-select"><option>1 GiB</option><option selected>2 GiB</option><option>4 GiB</option><option>8 GiB</option><option disabled>16 GiB (plan limit)</option></select></div>
         <div class="cw-field"><label class="cw-label" for="g-group">Credential profile</label><select class="cw-select" id="g-group"><option>None</option><optgroup label="Personal"><option>work</option><option>personal</option></optgroup><optgroup label="Organization"><option>ci</option></optgroup></select></div>
+        <div class="cw-field"><label class="cw-label" for="g-small-input">Small text field</label><input class="cw-input cw-input--small" id="g-small-input" placeholder="8h"></div>
         <div class="cw-field"><label class="cw-label" for="g-small">Small</label><select class="cw-select cw-select--small" id="g-small"><option>Member</option><option>Admin</option></select></div>
         <div class="cw-field"><label class="cw-label" for="g-select-disabled">Disabled</label><select class="cw-select" id="g-select-disabled" disabled><option>Snapshot (soon)</option></select></div>
       </form>
@@ -424,7 +425,7 @@
     <div class="cw-card-content">
       <div class="gallery-stage gallery-drawer-stage">
         <div class="cw-drawer-layer"><span class="cw-drawer-backdrop" aria-hidden="true"></span>
-          <section class="cw-drawer" aria-labelledby="g-drawer-title">
+          <section class="cw-drawer cw-drawer--centered" aria-labelledby="g-drawer-title">
             <header class="cw-drawer-header"><h3 id="g-drawer-title" class="cw-card-title">Invite Member</h3><p class="cw-card-description">Send an invitation to join this organization.</p></header>
             <div class="cw-drawer-body"><form class="cw-form" id="g-drawer-form" action="#"><div class="cw-field"><label class="cw-label" for="g-drawer-email">Email</label><input class="cw-input" id="g-drawer-email" type="email" placeholder="colleague@example.com"></div></form></div>
             <footer class="cw-drawer-footer"><button class="cw-button" type="submit" form="g-drawer-form">Send Invite</button></footer>

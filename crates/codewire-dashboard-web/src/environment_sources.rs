@@ -842,7 +842,9 @@ mod tests {
             assert!(body.contains("href=\"/test-org/secrets/organization/\""));
             assert!(body.contains("href=\"/test-org/secrets/\""));
             assert!(body.contains("href=\"/settings/credentials/\""));
-            assert!(body.contains("<nav aria-label=\"Manage provider credentials\">"));
+            assert!(body.contains(
+                "<nav class=\"cw-source-settings-menu\" aria-label=\"Manage application secrets\">"
+            ));
             assert!(!body.contains("No secret projects are available"));
             assert!(!body.contains("You have no credential profiles yet"));
             for forbidden in [
@@ -884,7 +886,7 @@ mod tests {
         assert!(!body.contains("No secret projects are available"));
         assert!(!body.contains("You have no credential profiles yet"));
         assert!(body.contains("href=\"/settings/secrets/\""));
-        assert!(body.contains("Manage personal credentials and profiles</a>"));
+        assert!(body.contains("Manage credentials</a>"));
     }
 
     #[test]
@@ -904,16 +906,14 @@ mod tests {
         .expect("empty source options");
         assert!(body.contains("No secret projects are available in this organization."));
         assert!(body.contains("You have no credential profiles yet."));
-        assert!(body.contains("<nav aria-label=\"Manage provider credentials\">"));
+        assert!(body.contains(
+            "<nav class=\"cw-source-settings-menu\" aria-label=\"Manage application secrets\">"
+        ));
         assert!(body.contains("Create a profile in Settings, then select it here.</p>"));
         assert!(body.contains("href=\"/settings/secrets/\""));
         assert!(body.contains("href=\"/test-org/secrets/organization/\""));
         assert!(body.contains("href=\"/test-org/secrets/\""));
-        assert!(
-            body.contains(
-                "href=\"/settings/credentials/\">Add credentials and create a profile</a>"
-            )
-        );
+        assert!(body.contains("href=\"/settings/credentials/\">Manage credentials</a>"));
         assert!(!body.contains("No personal secrets"));
         assert!(!body.contains("No organization secrets"));
         assert!(!body.contains(" checked"));

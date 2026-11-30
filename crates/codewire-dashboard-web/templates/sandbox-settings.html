@@ -1,0 +1,31 @@
+<div class="cw-sandbox-overview" data-workspace-settings-overview>
+  {% if let Some(editor) = editor %}
+    {% let source_csrf_token = csrf_token %}
+    {% let sources_in_workspace = true %}
+    {% include "environment-sources-editor-form.html" %}
+  {% endif %}
+  <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports">
+    <header class="cw-create-section-label"><h3 id="sandbox-edit-ports">Ports</h3></header>
+    <div class="cw-sandbox-inline" id="sandbox-ports-content" hx-get="/{{ organization.slug }}/{{ environment_id }}/ports/" hx-trigger="load" hx-target="this">
+      <p role="status">Loading preview ports…</p>
+    </div>
+  </section>
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-network-open>
+    <span class="cw-sandbox-section-name">Network policy</span>
+    <span class="cw-sandbox-section-value" data-workspace-network-summary>{{ self.network_selection_label() }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
+  <form class="cw-sandbox-inline-actions" id="workspace-network-policy" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/network-policy">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-network-save>Save network policy</button>
+  </form>
+</div>
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-network-detail hidden>
+  <header class="cw-create-section-label">
+    <button class="cw-icon-button" type="button" data-workspace-network-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-network" tabindex="-1">Network policy</h3>
+  </header>
+  {% let network_default = "hosted-default" %}
+  {% let network_form_id = "workspace-network-policy" %}
+  {% include "sandbox-network-policy-options.html" %}
+</section>
