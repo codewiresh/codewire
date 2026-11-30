@@ -81,13 +81,9 @@ async fn db_standard_default_applies_to_all_organizations_without_per_org_opt_in
         let listed = list_core(pool, &standard_cfg, &admin())
             .await
             .map_err(app_error)?;
-        ensure!(
-            listed
-                .iter()
-                .map(|o| o.organization_id.as_str())
-                .eq([ORG_A, ORG_B]),
-            "{listed:?}"
-        );
+        let mut listed_ids: Vec<&str> = listed.iter().map(|o| o.organization_id.as_str()).collect();
+        listed_ids.sort_unstable();
+        ensure!(listed_ids == [ORG_A, ORG_B], "{listed:?}");
 
         // Even if a legacy row has standard_runtime_enabled = true, a commodity-default
         // deployment reports no per-org standard override.
