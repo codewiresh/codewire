@@ -11,7 +11,9 @@ use super::activity_authority::{ActivityAuthority, AuthorityLost, await_external
 use super::env_data::{
     BackendRow, EnvironmentRow, load_backend_row, load_environment, load_environment_in,
 };
-use super::env_log::emit_authoritative_environment_log_for_states;
+use super::env_log::{
+    emit_authoritative_environment_log_for_states, emit_environment_log_in_transaction,
+};
 use super::start_timing::{
     POD_STAGE_PHASES, bind_stage_path, create_milestone_path, duration_ms, pod_stage_timings,
     record_create_milestone, since_accepted, start_profile, with_since_accepted,
@@ -1927,11 +1929,36 @@ async fn run_environment_create(
                     if result.rows_affected() != 1 {
                         anyhow::bail!("sandbox backend row missing during claim bookkeeping");
                     }
+                    let claim_elapsed = started.elapsed();
+                    if claim_path == StartPath::Warm {
+                        // #6790: warm claims defer `ensure_access` until after
+                        // `early_bind`, so batch the two phase logs into this
+                        // fenced transaction instead of spending two extra
+                        // Postgres round trips before opening the adoption watch.
+                        emit_environment_log_in_transaction(
+                            guard.transaction(),
+                            env_id,
+                            "create_claim",
+                            "completed",
+                            "",
+                            elapsed_meta(claim_elapsed),
+                        )
+                        .await?;
+                        emit_environment_log_in_transaction(
+                            guard.transaction(),
+                            env_id,
+                            "access_ready",
+                            "started",
+                            ACCESS_READY_STARTED_MESSAGE,
+                            None,
+                        )
+                        .await?;
+                    }
                     guard.commit().await?;
-                    Ok::<_, anyhow::Error>((created_claim_name, claim_uid))
+                    Ok::<_, anyhow::Error>((created_claim_name, claim_uid, claim_elapsed))
                 }
                 .await;
-                let (created_claim_name, claim_uid) = match claim_result {
+                let (created_claim_name, claim_uid, warm_claim_elapsed) = match claim_result {
                     Ok(v) => v,
                     Err(e) => {
                         // The Kubernetes create may already have succeeded even when
@@ -2010,15 +2037,20 @@ async fn run_environment_create(
                     record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}")).await?;
                     return Err(e);
                 }
-                let claim_elapsed = started.elapsed();
-                emit_create_log(
-                    authority,
-                    "create_claim",
-                    "completed",
-                    "",
-                    elapsed_meta(claim_elapsed),
-                )
-                .await?;
+                let claim_elapsed = if claim_path == StartPath::Warm {
+                    warm_claim_elapsed
+                } else {
+                    let elapsed = started.elapsed();
+                    emit_create_log(
+                        authority,
+                        "create_claim",
+                        "completed",
+                        "",
+                        elapsed_meta(elapsed),
+                    )
+                    .await?;
+                    elapsed
+                };
                 observe_create_stage(StartStage::CreateClaim, claim_path, profile, claim_elapsed);
 
                 // The gateway serves readiness only after it reaches the
@@ -2033,14 +2065,16 @@ async fn run_environment_create(
                 // records once a probe sees it.
                 let gateway_started = std::time::Instant::now();
                 let mut early_bind_path = None;
-                emit_create_log(
-                    authority,
-                    "access_ready",
-                    "started",
-                    ACCESS_READY_STARTED_MESSAGE,
-                    None,
-                )
-                .await?;
+                if claim_path != StartPath::Warm {
+                    emit_create_log(
+                        authority,
+                        "access_ready",
+                        "started",
+                        ACCESS_READY_STARTED_MESSAGE,
+                        None,
+                    )
+                    .await?;
+                }
                 // #6790: the early bind watches the new Claim's adoption from
                 // its creation revision and tells the access probe the bound
                 // Pod's address, so neither waits on a poll.

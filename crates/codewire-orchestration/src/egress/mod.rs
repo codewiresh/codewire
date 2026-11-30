@@ -115,6 +115,8 @@ pub fn service_state(
         reapplied: reapply::PoliciesReapplied::finished(),
         // No drain unless the caller gives one ([`mount`]).
         draining: tokio_util::sync::CancellationToken::new(),
+        // No interception wakeup hub unless the caller gives one ([`mount`]).
+        interception_notifications: None,
     }))
 }
 
@@ -130,6 +132,7 @@ pub fn mount(
     settings: settings::EgressSettings,
     front_doors: Option<Arc<crate::front_door::FrontDoorEpochs>>,
     reapplied: Arc<reapply::PoliciesReapplied>,
+    interception_notifications: Option<Arc<crate::workspace_binding::InterceptionNotifications>>,
 ) -> anyhow::Result<axum::Router> {
     let state = service_state(
         api.sandbox_cfg
@@ -157,6 +160,7 @@ pub fn mount(
             let state = Arc::new(service::EgressServiceState {
                 reapplied,
                 draining: api.drain.begun(),
+                interception_notifications,
                 ..state
             });
             spawn_report_sweep(state.pool.clone());

@@ -101,6 +101,130 @@ impl SandboxClient {
             .await
     }
 
+    /// Read Claim, Sandbox and Pod in a single parallel round trip when the
+    /// adopted Sandbox name is already known (#6790). Every object is read
+    /// live and verified; if the Claim now names another Sandbox or the
+    /// Sandbox names another Pod, this falls back to reading that live object.
+    pub async fn read_bindable_runtime_with_hint(
+        &self,
+        opts: &ClaimOpts,
+        expected_claim_name: &str,
+        expected_claim_uid: &str,
+        expected_sandbox_name: &str,
+    ) -> anyhow::Result<BindableRuntime> {
+        if expected_sandbox_name.is_empty() {
+            return self
+                .read_bindable_runtime(opts, expected_claim_name, expected_claim_uid)
+                .await;
+        }
+        let sandboxes = self.sandboxes();
+        let pods = self.pods();
+        let (claim_res, sandbox_res, pod_res) = tokio::join!(
+            self.claims.get(expected_claim_name),
+            sandboxes.get_opt(expected_sandbox_name),
+            pods.get_opt(expected_sandbox_name),
+        );
+        let claim =
+            claim_res.map_err(|_| anyhow::anyhow!("runtime identity Claim is unavailable"))?;
+        let sandbox_name = claim
+            .data
+            .pointer("/status/sandbox/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        if sandbox_name != Some(expected_sandbox_name) {
+            return self
+                .read_bindable_runtime_from_claim(
+                    claim,
+                    opts,
+                    expected_claim_name,
+                    expected_claim_uid,
+                )
+                .await;
+        }
+        let Ok(Some(sandbox)) = sandbox_res else {
+            return self
+                .read_bindable_runtime_from_claim(
+                    claim,
+                    opts,
+                    expected_claim_name,
+                    expected_claim_uid,
+                )
+                .await;
+        };
+        require_runtime_claim(
+            &claim,
+            &self.namespace,
+            opts,
+            expected_claim_name,
+            expected_claim_uid,
+        )?;
+        anyhow::ensure!(
+            sandbox.types.as_ref().is_some_and(
+                |types| types.api_version == SANDBOX_API_VERSION && types.kind == "Sandbox"
+            ),
+            "runtime identity Sandbox type does not match"
+        );
+        let sandbox_uid =
+            runtime_object_uid(&sandbox.metadata, &self.namespace, expected_sandbox_name)?
+                .to_owned();
+        require_runtime_controller(
+            &sandbox.metadata,
+            super::super::EXTENSIONS_API_VERSION,
+            "SandboxClaim",
+            expected_claim_name,
+            expected_claim_uid,
+        )?;
+        let pod_name = sandbox
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("agents.x-k8s.io/pod-name"))
+            .map(String::as_str)
+            .unwrap_or(expected_sandbox_name)
+            .to_owned();
+        let pod = if pod_name == expected_sandbox_name {
+            pod_res
+                .map_err(|_| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+                .ok_or_else(|| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+        } else {
+            pods.get(&pod_name)
+                .await
+                .map_err(|_| anyhow::anyhow!("runtime identity Pod is unavailable"))?
+        };
+        let pod_uid = runtime_object_uid(&pod.metadata, &self.namespace, &pod_name)?.to_owned();
+        require_runtime_controller(
+            &pod.metadata,
+            SANDBOX_API_VERSION,
+            "Sandbox",
+            expected_sandbox_name,
+            &sandbox_uid,
+        )?;
+        let converged = runtime_identity_converged(&claim, &sandbox, &pod, opts);
+        let bind_ready = runtime_bind_ready(&claim, &sandbox, &pod, opts);
+        let warm_pool_ref = claim
+            .data
+            .pointer("/spec/warmPoolRef/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let observation = RuntimeIdentityObservation {
+            sandbox_uid,
+            pod: WorkspacePodIdentity {
+                name: pod_name,
+                uid: pod_uid,
+            },
+        };
+        Ok(BindableRuntime {
+            claim,
+            sandbox,
+            pod,
+            observation,
+            converged,
+            bind_ready,
+            warm_pool_ref,
+        })
+    }
+
     /// Read Sandbox and Pod in parallel for an already-fetched `SandboxClaim`.
     /// When the Pod name equals the Sandbox name (the standard agent-sandbox
     /// convention), both GETs complete in one round trip.

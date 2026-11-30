@@ -777,16 +777,21 @@ async fn main() -> anyhow::Result<()> {
         .interception
         .then(Arc::<codewire_orchestration::front_door::FrontDoorEpochs>::default);
     // One process-wide hub each: a binding this process records wakes its own
-    // parked `BindWorkspace` at once, and a host key it records wakes its own
-    // access probe; the LISTEN loop carries both from other replicas (#6790).
+    // parked `BindWorkspace` at once, a host key it records wakes its own
+    // access probe, and an interception decision it stores wakes any
+    // concurrent `EgressService.Admit`; the LISTEN loop carries all three from
+    // other replicas (#6790).
     let workspace_binding_notifications =
         Arc::new(codewire_orchestration::workspace_binding::BindingNotifications::default());
     let host_key_notifications =
         Arc::new(codewire_orchestration::workspace_binding::HostKeyNotifications::default());
-    codewire_orchestration::workspace_binding::spawn_binding_and_host_key_notification_listener(
+    let interception_notifications =
+        Arc::new(codewire_orchestration::workspace_binding::InterceptionNotifications::default());
+    codewire_orchestration::workspace_binding::spawn_workspace_binding_notification_listeners(
         pool.clone(),
         workspace_binding_notifications.clone(),
         host_key_notifications.clone(),
+        interception_notifications.clone(),
     );
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool.clone(),
@@ -996,6 +1001,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_disco_admission(disco_admission()?)
         .with_host_key_notifications(host_key_notifications)
+        .with_interception_notifications(interception_notifications.clone())
         .with_egress(egress_settings)
         .with_reserved_hosts(secrets.reserved_hosts().clone())
         .with_server_url(&api_state.frontend_url)
@@ -1034,6 +1040,7 @@ async fn main() -> anyhow::Result<()> {
         egress_settings,
         front_doors,
         policies_reapplied,
+        Some(interception_notifications),
     )?;
 
     // The Transit canary costs OpenBao round trips, so a background loop

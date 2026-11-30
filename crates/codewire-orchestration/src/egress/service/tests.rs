@@ -421,6 +421,7 @@ fn state(
         interception_cas: None,
         reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
         draining: tokio_util::sync::CancellationToken::new(),
+        interception_notifications: None,
     }
 }
 
@@ -932,6 +933,7 @@ rules:
         interception_cas: None,
         reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
         draining: tokio_util::sync::CancellationToken::new(),
+        interception_notifications: None,
     };
     let bound = Assignment::Bound {
         environment_id: "env".into(),
@@ -983,6 +985,7 @@ async fn interception_reaches_only_a_bound_sandbox_and_only_when_switched_on() {
             interception_cas: None,
             reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
             draining: tokio_util::sync::CancellationToken::new(),
+            interception_notifications: None,
         }
     };
     let bound = |interception| Assignment::Bound {
@@ -1147,6 +1150,7 @@ fn watch(cluster: &Arc<Cluster>, expires_in: Duration) -> Watch {
             interception_cas: None,
             reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
             draining: tokio_util::sync::CancellationToken::new(),
+            interception_notifications: None,
         }),
         caller: Caller {
             namespace: SERVER.into(),
@@ -2627,4 +2631,83 @@ async fn while_the_sweep_runs_admit_is_unavailable_not_a_refusal() {
     reapplied.finish();
     let (status, _) = call_app(app(), "Admit", admit_body()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// #6790: when a newly bound Pod calls `Admit` before its concurrent first
+/// `BindWorkspace` has stored its interception decision, `Admit` wakes as soon
+/// as `InterceptionNotifications` fires instead of failing with a transient
+/// 503; if no decision arrives within the budget, it still fails closed.
+#[tokio::test]
+async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_closed_on_timeout() {
+    struct PendingDecision {
+        decision: std::sync::Mutex<Option<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BindingStore for PendingDecision {
+        async fn live_binding(
+            &self,
+            pod_uid: &str,
+            namespace: &str,
+            pod_name: &str,
+        ) -> Result<Option<LiveBinding>, BindingStoreUnavailable> {
+            let mut binding = decided(*self.decision.lock().unwrap());
+            binding.pod_uid = pod_uid.to_owned();
+            binding.namespace = namespace.to_owned();
+            binding.pod_name = pod_name.to_owned();
+            Ok(Some(binding))
+        }
+
+        async fn record_trust(
+            &self,
+            _pod_uid: &str,
+            ca_given: bool,
+        ) -> Result<bool, BindingStoreUnavailable> {
+            Ok(ca_given)
+        }
+    }
+
+    let cluster = Cluster::healthy();
+    let hub = Arc::new(crate::workspace_binding::InterceptionNotifications::default());
+    let store = Arc::new(PendingDecision {
+        decision: std::sync::Mutex::new(None),
+    });
+    let mut svc = state(&cluster, store.clone(), None);
+    svc.interception = true;
+    svc.interception_notifications = Some(hub.clone());
+    let guest = svc.named_guest(GUEST, GUEST_UID);
+
+    // Timeout with no decision stored: returns the undecided binding so
+    // `intercepts` still fails closed with 503 unavailable.
+    let initial = svc.live_binding(&guest).await.unwrap();
+    let timed_out = svc
+        .wait_for_interception_decision(&guest, initial, Duration::from_millis(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.intercepts(timed_out.as_ref()).unwrap_err().code,
+        connectrpc::ErrorCode::Unavailable
+    );
+
+    // Concurrent first bind stores the decision and notifies the hub:
+    // `wait_for_interception_decision` wakes immediately and resolves `true`.
+    let store_writer = store.clone();
+    let hub_writer = hub.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        *store_writer.decision.lock().unwrap() = Some(true);
+        hub_writer.notify_all(GUEST_UID);
+    });
+    let initial = svc.live_binding(&guest).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let resolved = svc
+        .wait_for_interception_decision(&guest, initial, Duration::from_secs(2))
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "wait should wake on notification, not poll/timeout"
+    );
+    assert!(svc.intercepts(resolved.as_ref()).unwrap());
 }

@@ -27,6 +27,10 @@ pub const WORKSPACE_BINDINGS_CHANNEL: &str = "workspace_bindings";
 /// Notification channel host-key recording publishes environment IDs on so
 /// `prove_workspace_access` wakes immediately instead of polling.
 pub const WORKSPACE_HOST_KEYS_CHANNEL: &str = "workspace_host_keys";
+/// Notification channel first-bind interception recording publishes Pod UIDs on
+/// so a concurrent `EgressService.Admit` wakes immediately instead of returning
+/// a transient `503 unavailable` (#6790).
+pub const WORKSPACE_INTERCEPTION_CHANNEL: &str = "workspace_binding_interception";
 
 /// The listener's own pool: tenant-driven traffic can never exhaust
 /// orchestration's main pool.
@@ -498,6 +502,13 @@ impl BindingStore for PgBindingStore {
         .await
         .map_err(unavailable)?;
         if let Some(stored) = set {
+            // Wake any concurrent `EgressService.Admit` waiting for this Pod's
+            // first-bind interception decision across replicas (#6790).
+            let _ = sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(WORKSPACE_INTERCEPTION_CHANNEL)
+                .bind(pod_uid)
+                .execute(&self.pool)
+                .await;
             return Ok(stored);
         }
         let stored: Option<Option<bool>> = sqlx::query_scalar(
@@ -865,6 +876,9 @@ pub struct BindingNotifications {
 /// In-process wakeup hub for host-key recording, keyed by environment ID.
 pub type HostKeyNotifications = BindingNotifications;
 
+/// In-process wakeup hub for first-bind interception decisions, keyed by Pod UID.
+pub type InterceptionNotifications = BindingNotifications;
+
 impl BindingNotifications {
     pub(crate) fn subscribe(self: &Arc<Self>, pod_uid: &str) -> BindingSubscription {
         let notify = self
@@ -893,6 +907,18 @@ impl BindingNotifications {
         }
     }
 
+    /// Wakes all waiters registered on `key`, if any.
+    pub fn notify_all(&self, key: &str) {
+        if let Some(notify) = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+        {
+            notify.notify_waiters();
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
         self.waiters.lock().unwrap().len()
@@ -908,6 +934,12 @@ pub(crate) struct BindingSubscription {
 impl BindingSubscription {
     pub(crate) async fn notified(&self) {
         self.notify.notified().await;
+    }
+
+    /// Returns a `Notified` future that can be `enable()`-d before a database
+    /// check so `notify_all` never misses a concurrent wakeup.
+    pub(crate) fn notified_future(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 }
 
@@ -948,9 +980,25 @@ pub fn spawn_binding_and_host_key_notification_listener(
     notifications: Arc<BindingNotifications>,
     host_keys: Arc<HostKeyNotifications>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_workspace_binding_notification_listeners(
+        pool,
+        notifications,
+        host_keys,
+        Arc::new(InterceptionNotifications::default()),
+    )
+}
+
+/// Runs the single process-wide PostgreSQL `LISTEN` loop for workspace
+/// bindings, host keys, and first-bind interception decisions.
+pub fn spawn_workspace_binding_notification_listeners(
+    pool: PgPool,
+    notifications: Arc<BindingNotifications>,
+    host_keys: Arc<HostKeyNotifications>,
+    interception: Arc<InterceptionNotifications>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(error) = listen(&pool, &notifications, &host_keys).await {
+            if let Err(error) = listen(&pool, &notifications, &host_keys, &interception).await {
                 tracing::warn!(error = %error, "workspace binding notification listener failed");
             }
             tokio::time::sleep(LISTENER_RETRY).await;
@@ -962,10 +1010,12 @@ async fn listen(
     pool: &PgPool,
     notifications: &BindingNotifications,
     host_keys: &HostKeyNotifications,
+    interception: &InterceptionNotifications,
 ) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.listen(WORKSPACE_BINDINGS_CHANNEL).await?;
     listener.listen(WORKSPACE_HOST_KEYS_CHANNEL).await?;
+    listener.listen(WORKSPACE_INTERCEPTION_CHANNEL).await?;
     loop {
         let notification = listener.recv().await?;
         let payload = notification.payload();
@@ -973,6 +1023,7 @@ async fn listen(
             match notification.channel() {
                 WORKSPACE_BINDINGS_CHANNEL => notifications.notify(payload),
                 WORKSPACE_HOST_KEYS_CHANNEL => host_keys.notify(payload),
+                WORKSPACE_INTERCEPTION_CHANNEL => interception.notify_all(payload),
                 _ => {}
             }
         }

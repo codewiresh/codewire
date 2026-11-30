@@ -49,6 +49,13 @@ use crate::workspace_binding::store::LiveBinding;
 /// NOTIFY channels, and a per-node Pod watch.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long `Admit` waits for a freshly bound Pod's first `BindWorkspace` to
+/// store its interception decision (#6790) before failing closed with 503.
+const FIRST_BIND_DECISION_WAIT: Duration = Duration::from_secs(2);
+/// Fallback re-check interval while waiting for a first-bind interception
+/// decision, in case a PostgreSQL notification was missed during reconnect.
+const FIRST_BIND_DECISION_REQUERY: Duration = Duration::from_millis(250);
+
 /// One destination every sandbox may reach whatever its policy: from the
 /// deployment's configuration only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +100,11 @@ pub struct EgressServiceState {
     /// are refused, and cw-egress opens them again where the epochs are
     /// (#6099).
     pub draining: CancellationToken,
+    /// Wakes `Admit` when a Pod's first `BindWorkspace` stores its
+    /// interception decision (#6790), eliminating the transient 503 race when
+    /// a resumed warm-pool Pod calls `Admit` concurrently with `BindWorkspace`.
+    pub interception_notifications:
+        Option<Arc<crate::workspace_binding::InterceptionNotifications>>,
 }
 
 mod front_door;
@@ -548,6 +560,49 @@ impl EgressServiceState {
             .map_err(|_| unavailable("read the binding", "binding store unavailable"))
     }
 
+    /// Waits briefly when a bound Pod has no stored interception decision yet
+    /// and interception is on (#6790): after a warm-pool Pod wakes from pause,
+    /// its egress reconnect (`Admit`) and its daemon's first `BindWorkspace`
+    /// race. `record_front_door_hosts` has already run before this wait, so
+    /// `BindWorkspace` is never blocked on `Admit`. If no decision arrives
+    /// within `budget`, returns the latest undecided binding so `intercepts`
+    /// still fails closed with 503.
+    async fn wait_for_interception_decision(
+        &self,
+        guest: &GuestPod,
+        binding: Option<LiveBinding>,
+        budget: Duration,
+    ) -> Result<Option<LiveBinding>, ConnectError> {
+        let Some(current) = binding else {
+            return Ok(None);
+        };
+        if !self.interception || current.interception.is_some() {
+            return Ok(Some(current));
+        }
+        let Some(hub) = &self.interception_notifications else {
+            return Ok(Some(current));
+        };
+        let subscription = hub.subscribe(&guest.uid);
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let notified = subscription.notified_future();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let latest = self.live_binding(guest).await?;
+            match &latest {
+                None => return Ok(None),
+                Some(b) if b.interception.is_some() => return Ok(latest),
+                Some(_) => {}
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(latest);
+            }
+            let _ =
+                tokio::time::timeout(remaining.min(FIRST_BIND_DECISION_REQUERY), notified).await;
+        }
+    }
+
     async fn assignment_of(
         &self,
         binding: Option<LiveBinding>,
@@ -855,6 +910,10 @@ impl EgressService for EgressConnectService {
             }
         }
         let binding = self.state.live_binding(&guest).await?;
+        let binding = self
+            .state
+            .wait_for_interception_decision(&guest, binding, FIRST_BIND_DECISION_WAIT)
+            .await?;
         // An unbound warm member has no environment policy yet: its lockdown
         // is the shared template's, and it is assigned nothing of an
         // environment's. Its watch checks the lockdown before its first

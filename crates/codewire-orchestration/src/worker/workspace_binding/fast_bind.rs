@@ -76,6 +76,7 @@ pub(crate) async fn bind_before_ready_with(
     let mut pending_claim_rv = fast.initial_claim_rv.take();
     let mut cached_env = fast.seed_env.take();
     let mut cached_backend = fast.seed_backend.take();
+    let mut known_runtime_name: Option<String> = None;
     loop {
         let mut observed = None;
         let env = match cached_env.as_ref() {
@@ -107,19 +108,31 @@ pub(crate) async fn bind_before_ready_with(
         if let Some(backend) = backend {
             let claim = claim_of(&env, &backend, authority.operation_generation());
             // For a freshly created Claim, watch from its POST resourceVersion
-            // first so adoption wakes in milliseconds with zero 404/unadopted
-            // GETs and zero EARLY_BIND_FAST_POLL sleep.
+            // for up to EARLY_BIND_FAST_WINDOW (2 s) so adoption wakes the
+            // millisecond status.sandbox.name lands instead of timing out early
+            // and falling into a 100 ms sleep (#6790).
             let read = if let Some(rv) = pending_claim_rv.take() {
                 match runtime
-                    .observe_after_adoption(&claim, Some(&rv), EARLY_BIND_FAST_POLL)
+                    .observe_after_adoption(&claim, Some(&rv), EARLY_BIND_FAST_WINDOW)
                     .await
                 {
                     Ok(Some(observation)) => Ok(observation),
                     _ => runtime.observe(&claim).await,
                 }
+            } else if let Some(runtime_name) = known_runtime_name.as_deref() {
+                runtime.observe_known(&claim, runtime_name).await
             } else {
                 runtime.observe(&claim).await
             };
+            if let Ok(observation) = &read
+                && let Some(name) = observation
+                    .runtime
+                    .name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+            {
+                known_runtime_name = Some(name.to_owned());
+            }
 
             if let Ok(observation) = &read
                 && observation.bind_ready
@@ -200,20 +213,20 @@ pub(crate) async fn bind_before_ready_with(
             }
             Some((placement, observation)) => {
                 // After adoption sets `status.sandbox.name`, the Sandbox
-                // controller patches Pod labels within ~3-10 ms while
-                // SandboxClaim Ready=True lands ~50-70 ms later. Race the
-                // Claim watch against a short 5 ms Pod revision check during
-                // the initial 200 ms window (using only existing GET Pod +
-                // WATCH Claim RBAC) so warm binds catch label convergence at
+                // controller patches Pod labels and Sandbox status within tens
+                // of milliseconds while SandboxClaim Ready=True lands later.
+                // Race the Claim watch against a short Pod revision check
+                // during the initial 500 ms window (using only existing GET
+                // Pod + WATCH Claim RBAC) so warm binds catch convergence at
                 // once instead of sleeping on Claim Ready.
-                if waited < std::time::Duration::from_millis(200) {
-                    let window = std::time::Duration::from_millis(20);
+                if waited < std::time::Duration::from_millis(500) {
+                    let window = std::time::Duration::from_millis(25);
                     tokio::select! {
                         () = runtime.wait_claim_change(&placement, &observation, window) => {}
                         () = runtime.wait_member_change(
                             &placement,
                             &observation,
-                            std::time::Duration::from_millis(3),
+                            std::time::Duration::from_millis(10),
                             window,
                         ) => {}
                     }
@@ -223,7 +236,14 @@ pub(crate) async fn bind_before_ready_with(
                         .await;
                 }
             }
-            None => tokio::time::sleep(early_bind_poll(waited)).await,
+            None => {
+                let sleep = if waited < std::time::Duration::from_millis(500) {
+                    std::time::Duration::from_millis(20)
+                } else {
+                    early_bind_poll(waited)
+                };
+                tokio::time::sleep(sleep).await;
+            }
         }
     }
 }

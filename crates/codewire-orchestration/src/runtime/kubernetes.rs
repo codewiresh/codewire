@@ -623,6 +623,25 @@ impl RuntimeObservations for KubernetesDriver {
         Ok(obs)
     }
 
+    async fn observe_known(
+        &self,
+        claim: &ClaimRef,
+        runtime_name: &str,
+    ) -> anyhow::Result<RuntimeObservation> {
+        let runtime = self
+            .sandbox_client(&claim.placement)
+            .read_bindable_runtime_with_hint(
+                &suspension::claim_opts(claim),
+                &claim.name,
+                &claim.uid,
+                runtime_name,
+            )
+            .await?;
+        let mut obs = observation::observation(&claim.uid, runtime)?;
+        self.attach_cached_pvc(&claim.placement.namespace, &mut obs);
+        Ok(obs)
+    }
+
     async fn observe_after_adoption(
         &self,
         claim: &ClaimRef,

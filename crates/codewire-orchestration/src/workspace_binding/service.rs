@@ -42,8 +42,8 @@ use super::metrics;
 use super::self_check;
 use super::store::{
     BindDefaults, BindingNotifications, BindingStore, BindingStoreUnavailable,
-    HostKeyNotifications, HostKeyRecord, LiveBinding, MeshAttachment, MeshAttachmentReport,
-    MeshIssueOutcome,
+    HostKeyNotifications, HostKeyRecord, InterceptionNotifications, LiveBinding, MeshAttachment,
+    MeshAttachmentReport, MeshIssueOutcome,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_mesh::{
@@ -148,6 +148,9 @@ pub struct WorkspaceBindingState {
     reserved: codewire_access::ReservedHosts,
     /// Wakes this process's access probe once a key is recorded (#6790).
     host_key_notifications: Option<Arc<HostKeyNotifications>>,
+    /// Wakes any concurrent `EgressService.Admit` once a first-bind
+    /// interception decision is stored (#6790).
+    interception_notifications: Option<Arc<InterceptionNotifications>>,
 }
 
 /// A host key a daemon sent with its `BindWorkspace` (#6790), recorded in
@@ -199,6 +202,7 @@ impl WorkspaceBindingState {
             hosted_egress: false,
             reserved: codewire_access::ReservedHosts::default(),
             host_key_notifications: None,
+            interception_notifications: None,
         }
     }
 
@@ -208,9 +212,22 @@ impl WorkspaceBindingState {
         self
     }
 
+    /// The hub this process's `EgressService.Admit` waits on for a first-bind
+    /// interception decision.
+    pub fn with_interception_notifications(mut self, hub: Arc<InterceptionNotifications>) -> Self {
+        self.interception_notifications = Some(hub);
+        self
+    }
+
     fn host_key_recorded(&self, environment_id: &str) {
         if let Some(hub) = &self.host_key_notifications {
             hub.notify(environment_id);
+        }
+    }
+
+    fn interception_recorded(&self, pod_uid: &str) {
+        if let Some(hub) = &self.interception_notifications {
+            hub.notify_all(pod_uid);
         }
     }
 
@@ -512,12 +529,19 @@ impl WorkspaceBindingState {
         let sandbox = self.confirm(&caller, &member, &binding).await?;
         // #5602: a daemon that asks has booted its VM, whose runtime has
         // made the disks on the volume, so no later Pod may make them afresh.
-        // The daemon is answered only once that is written.
-        self.runtime()?
-            .mark_vm_state_existing(&Placement::new(&binding.namespace), &sandbox)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
-        let access = self.access_grant(&member, &binding).await?;
+        // The daemon is answered only once that is written. Run it alongside
+        // the independent access-grant reads (#6790).
+        let runtime = self.runtime()?;
+        let placement = Placement::new(&binding.namespace);
+        let ((), access) = tokio::try_join!(
+            async {
+                runtime
+                    .mark_vm_state_existing(&placement, &sandbox)
+                    .await
+                    .map_err(|_| BindError::Unavailable)
+            },
+            self.access_grant(&member, &binding),
+        )?;
 
         // §4.7: respond only while the reviewed token is still valid.
         still_valid(&caller.identity)?;
@@ -561,6 +585,7 @@ impl WorkspaceBindingState {
             )
             .await
             .map_err(|_| BindError::Unavailable)?;
+        self.interception_recorded(caller.identity.pod_uid());
         let host_key_recorded = match host_key {
             Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
             None => false,

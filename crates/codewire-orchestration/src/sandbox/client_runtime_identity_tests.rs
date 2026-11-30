@@ -738,3 +738,103 @@ async fn the_probe_resolves_the_pod_through_the_sandbox_without_a_name_fallback(
         "the probe guessed a Pod name"
     );
 }
+
+/// #6790: when the adopted Sandbox name is already known, Claim, Sandbox and
+/// Pod are read in parallel in one round trip and still verified live; a stale
+/// hint falls back cleanly to the Claim's actual Sandbox.
+#[tokio::test]
+async fn hinted_bindable_runtime_reads_chain_in_parallel_and_falls_back_on_mismatch() {
+    let routed_client = |claim_val: Value, sandbox_val: Value, pod_val: Value| {
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = requests.clone();
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            let claim_val = claim_val.clone();
+            let sandbox_val = sandbox_val.clone();
+            let pod_val = pod_val.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                recorded.lock().unwrap().push(path.clone());
+                let (status, body) = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                    (StatusCode::OK, claim_val)
+                } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                    (StatusCode::OK, sandbox_val)
+                } else if path.ends_with(&format!("/pods/{POD}")) {
+                    (StatusCode::OK, pod_val)
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({"kind": "Status", "status": "Failure", "code": 404}),
+                    )
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+        (
+            SandboxClient::new(Client::new(service, "default"), NS),
+            requests,
+        )
+    };
+
+    // Pod named identically to Sandbox (the warm-pool convention): 3 parallel GETs.
+    let mut same_name_sandbox = sandbox(7);
+    same_name_sandbox["metadata"]["annotations"]["agents.x-k8s.io/pod-name"] = json!(SANDBOX);
+    let mut same_name_pod = pod(7);
+    same_name_pod["metadata"]["name"] = json!(SANDBOX);
+    same_name_pod["spec"] = json!({"containers": [{"name": "workspace"}]});
+    same_name_pod["status"]["containerStatuses"] = json!([{"name": "workspace", "started": true, "imageID": "docker-pullable://ws@sha256:00"}]);
+
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = requests.clone();
+    let claim_val = claim(7);
+    let sb_val = same_name_sandbox.clone();
+    let pod_val = same_name_pod.clone();
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let recorded = recorded.clone();
+        let claim_val = claim_val.clone();
+        let sb_val = sb_val.clone();
+        let pod_val = pod_val.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            recorded.lock().unwrap().push(path.clone());
+            let body = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                claim_val
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                sb_val
+            } else if path.ends_with(&format!("/pods/{SANDBOX}")) {
+                pod_val
+            } else {
+                panic!("unexpected path {path}");
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let read = sandboxes
+        .read_bindable_runtime_with_hint(&opts(), CLAIM, CLAIM_UID, SANDBOX)
+        .await
+        .unwrap();
+    assert!(read.bind_ready);
+    assert_eq!(read.observation.pod.name, SANDBOX);
+    assert_eq!(requests.lock().unwrap().len(), 3);
+
+    // Mismatched hint falls back to reading the Claim's actual Sandbox and Pod.
+    let mut ready_pod = pod(7);
+    ready_pod["spec"] = json!({"containers": [{"name": "workspace"}]});
+    ready_pod["status"]["containerStatuses"] = json!([{"name": "workspace", "started": true, "imageID": "docker-pullable://ws@sha256:00"}]);
+    let (sandboxes, _) = routed_client(claim(7), sandbox(7), ready_pod);
+    let read = sandboxes
+        .read_bindable_runtime_with_hint(&opts(), CLAIM, CLAIM_UID, "stale-sandbox")
+        .await
+        .unwrap();
+    assert!(read.bind_ready);
+    assert_eq!(read.observation.pod.name, POD);
+}

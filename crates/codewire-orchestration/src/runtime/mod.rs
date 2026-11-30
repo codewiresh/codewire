@@ -637,6 +637,17 @@ pub trait RuntimeObservations: Send + Sync {
     /// reference is verified, or this fails.
     async fn observe(&self, claim: &ClaimRef) -> anyhow::Result<RuntimeObservation>;
 
+    /// Like [`Self::observe`], when the adopted runtime's name is already known
+    /// so the driver can read Claim, Sandbox and Pod in a single parallel
+    /// round trip (#6790). Every link is still read live and verified.
+    async fn observe_known(
+        &self,
+        claim: &ClaimRef,
+        _runtime_name: &str,
+    ) -> anyhow::Result<RuntimeObservation> {
+        self.observe(claim).await
+    }
+
     /// Read again the incarnation holding this name; `None` when it is gone.
     async fn observe_member(
         &self,

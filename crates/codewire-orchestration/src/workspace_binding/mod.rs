@@ -48,10 +48,11 @@ pub use disco_admission::{
 };
 pub use service::{WorkspaceBindingState, workspace_binding_router};
 pub use store::{
-    BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord, PgBindingStore,
-    WORKSPACE_BINDINGS_CHANNEL, WORKSPACE_HOST_KEYS_CHANNEL, current_host_key,
+    BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord,
+    InterceptionNotifications, PgBindingStore, WORKSPACE_BINDINGS_CHANNEL,
+    WORKSPACE_HOST_KEYS_CHANNEL, WORKSPACE_INTERCEPTION_CHANNEL, current_host_key,
     current_host_key_with_pod, exposed_app_ports, spawn_binding_and_host_key_notification_listener,
-    spawn_binding_notification_listener,
+    spawn_binding_notification_listener, spawn_workspace_binding_notification_listeners,
 };
 
 /// Environment variable selecting the listener port; the default is

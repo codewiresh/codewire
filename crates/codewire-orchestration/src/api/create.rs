@@ -1022,6 +1022,19 @@ async fn insert_environment(
     Ok(environment)
 }
 
+async fn load_api_environment(
+    pool: &PgPool,
+    environment_id: &str,
+) -> AppResult<Option<Environment>> {
+    let sql =
+        format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1");
+    let row = sqlx::query(&sql)
+        .bind(environment_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.as_ref().map(scan_environment).transpose()?)
+}
+
 /// A network on create must be a hosted Mesh network name, and this platform
 /// must hand its daemons a hosted Mesh. A chosen environment name must also
 /// be usable as the node's name. Checked before anything is written.
@@ -1429,9 +1442,13 @@ pub(crate) async fn create_environment_core(
                 // environment's workflow.
                 let inline =
                     crate::worker::create::inline_warm::try_inline_warm_create(state, &env).await;
-                if inline != crate::worker::create::inline_warm::InlineWarmOutcome::Completed
-                    && trigger_environment(state, &env.id, "create").await.is_err()
-                {
+                if inline == crate::worker::create::inline_warm::InlineWarmOutcome::Completed {
+                    if let Ok(Some(updated)) = load_api_environment(pool, &env.id).await {
+                        return Ok(updated);
+                    }
+                    return Ok(env);
+                }
+                if trigger_environment(state, &env.id, "create").await.is_err() {
                     dispatch_ambiguous.store(true, Ordering::Release);
                     return Err(coded(
                         StatusCode::INTERNAL_SERVER_ERROR,
