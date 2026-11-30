@@ -99,17 +99,28 @@ pub enum ImageBuildError {
     InvalidWork,
 }
 
-/// The builder's own files: `image-builds/<uuid>/` with its seed and setup
-/// pack, and sockets under the short socket directory (`ib/<uuid>/`) so
-/// Darwin's 103-byte `sun_path` limit always holds. The supervisor creates it
-/// and removes it when the build ends, whatever its end; the builder process
-/// only opens it.
+/// Where a build's Unix sockets live: directly inside `BuildWork::root` when
+/// their paths fit `socket_dir::MAXIMUM_SOCKET_PATH_BYTES`, or in a per-build
+/// directory under `socket_dir` (`ib/<uuid>/`) when `root` would exceed the
+/// kernel's `sun_path` limit.
+enum BuildSocketRoot {
+    InWorkRoot,
+    External {
+        parent: PrivateRoot,
+        root: PrivateRoot,
+    },
+}
+
+/// The builder's own files: `image-builds/<uuid>/` with its seed, setup pack,
+/// and sockets when their paths fit `socket_dir::MAXIMUM_SOCKET_PATH_BYTES`;
+/// otherwise the sockets live under `socket_dir` (`ib/<uuid>/`) so the kernel's
+/// `sun_path` limit always holds. The supervisor creates it and removes it when
+/// the build ends, whatever its end; the builder process only opens it.
 struct BuildWork {
     parent: PrivateRoot,
     name: String,
     root: PrivateRoot,
-    socket_parent: PrivateRoot,
-    socket_root: PrivateRoot,
+    sockets: BuildSocketRoot,
     seed: PathBuf,
     #[cfg(target_os = "linux")]
     api_socket: PathBuf,
@@ -123,16 +134,34 @@ const SETUP_NAME: &str = "setup.raw";
 const API_SOCKET_NAME: &str = "a";
 const VSOCK_SOCKET_NAME: &str = "v";
 
+fn sockets_fit_in(root: &Path) -> bool {
+    let vsock_fits = socket_dir::check_length(&root.join(VSOCK_SOCKET_NAME)).is_ok();
+    #[cfg(target_os = "linux")]
+    let api_fits = socket_dir::check_length(&root.join(API_SOCKET_NAME)).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let api_fits = true;
+    vsock_fits && api_fits
+}
+
 impl BuildWork {
     fn create(state_root: &PrivateRoot) -> Result<Self, ImageBuildError> {
         let parent = PrivateRoot::open(&state_root.ensure_dir(Path::new(WORK_DIRECTORY), 0o700)?)?;
         let name = Uuid::new_v4().simple().to_string();
         let root = PrivateRoot::open(&parent.create_dir(Path::new(&name), 0o700)?)?;
-        let sockets = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
-        let socket_parent =
-            PrivateRoot::open(&sockets.ensure_dir(Path::new(SOCKET_PARENT_DIRECTORY), 0o700)?)?;
-        let socket_root = PrivateRoot::open(&socket_parent.create_dir(Path::new(&name), 0o700)?)?;
-        Self::with(parent, name, root, socket_parent, socket_root, true)
+        let sockets = if sockets_fit_in(root.path()) {
+            BuildSocketRoot::InWorkRoot
+        } else {
+            let dir = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
+            let socket_parent =
+                PrivateRoot::open(&dir.ensure_dir(Path::new(SOCKET_PARENT_DIRECTORY), 0o700)?)?;
+            let socket_root =
+                PrivateRoot::open(&socket_parent.create_dir(Path::new(&name), 0o700)?)?;
+            BuildSocketRoot::External {
+                parent: socket_parent,
+                root: socket_root,
+            }
+        };
+        Self::with(parent, name, root, sockets, true)
     }
 
     /// The builder process's view of a work directory the supervisor made.
@@ -147,32 +176,36 @@ impl BuildWork {
         }
         let parent = PrivateRoot::open(&state_root.path().join(WORK_DIRECTORY))?;
         let root = PrivateRoot::open(&parent.path().join(name))?;
-        let sockets = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
-        let socket_parent = PrivateRoot::open(&sockets.path().join(SOCKET_PARENT_DIRECTORY))?;
-        let socket_root = PrivateRoot::open(&socket_parent.path().join(name))?;
-        Self::with(
-            parent,
-            name.to_owned(),
-            root,
-            socket_parent,
-            socket_root,
-            false,
-        )
+        let sockets = if sockets_fit_in(root.path()) {
+            BuildSocketRoot::InWorkRoot
+        } else {
+            let dir = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
+            let socket_parent = PrivateRoot::open(&dir.path().join(SOCKET_PARENT_DIRECTORY))?;
+            let socket_root = PrivateRoot::open(&socket_parent.path().join(name))?;
+            BuildSocketRoot::External {
+                parent: socket_parent,
+                root: socket_root,
+            }
+        };
+        Self::with(parent, name.to_owned(), root, sockets, false)
     }
 
     fn with(
         parent: PrivateRoot,
         name: String,
         root: PrivateRoot,
-        socket_parent: PrivateRoot,
-        socket_root: PrivateRoot,
+        sockets: BuildSocketRoot,
         owner: bool,
     ) -> Result<Self, ImageBuildError> {
-        let vsock_socket = socket_root.path().join(VSOCK_SOCKET_NAME);
+        let socket_dir_path = match &sockets {
+            BuildSocketRoot::InWorkRoot => root.path(),
+            BuildSocketRoot::External { root, .. } => root.path(),
+        };
+        let vsock_socket = socket_dir_path.join(VSOCK_SOCKET_NAME);
         socket_dir::check_length(&vsock_socket)?;
         #[cfg(target_os = "linux")]
         let api_socket = {
-            let api_socket = socket_root.path().join(API_SOCKET_NAME);
+            let api_socket = socket_dir_path.join(API_SOCKET_NAME);
             socket_dir::check_length(&api_socket)?;
             api_socket
         };
@@ -184,22 +217,27 @@ impl BuildWork {
             parent,
             name,
             root,
-            socket_parent,
-            socket_root,
+            sockets,
             owner,
         })
+    }
+
+    fn socket_root(&self) -> &PrivateRoot {
+        match &self.sockets {
+            BuildSocketRoot::InWorkRoot => &self.root,
+            BuildSocketRoot::External { root, .. } => root,
+        }
     }
 }
 
 impl Drop for BuildWork {
     fn drop(&mut self) {
+        let socket_root = self.socket_root();
+        // Best-effort drop cleanup: sockets may never have been bound or may
+        // already have been unlinked by the other process.
         #[cfg(target_os = "linux")]
-        let _ = self
-            .socket_root
-            .remove_private_socket(Path::new(API_SOCKET_NAME));
-        let _ = self
-            .socket_root
-            .remove_private_socket(Path::new(VSOCK_SOCKET_NAME));
+        let _ = socket_root.remove_private_socket(Path::new(API_SOCKET_NAME));
+        let _ = socket_root.remove_private_socket(Path::new(VSOCK_SOCKET_NAME));
         if !self.owner {
             return;
         }
@@ -207,14 +245,17 @@ impl Drop for BuildWork {
         for name in files {
             if let Ok(metadata) = std::fs::symlink_metadata(self.root.path().join(name)) {
                 use std::os::unix::fs::MetadataExt as _;
+                // Best-effort drop cleanup: files may already be absent.
                 let _ = self
                     .root
                     .remove_private_regular(Path::new(name), metadata.mode() & 0o777);
             }
         }
-        let _ = self
-            .socket_parent
-            .remove_empty_private_directory(Path::new(&self.name));
+        if let BuildSocketRoot::External { parent, .. } = &self.sockets {
+            // Best-effort drop cleanup: external socket dir may already be gone.
+            let _ = parent.remove_empty_private_directory(Path::new(&self.name));
+        }
+        // Best-effort drop cleanup: work dir may already be gone.
         let _ = self
             .parent
             .remove_empty_private_directory(Path::new(&self.name));
@@ -486,3 +527,6 @@ async fn await_build(
         Err(_) => Err(ImageBuildError::Timeout),
     }
 }
+
+#[cfg(test)]
+mod tests;
