@@ -124,6 +124,8 @@ impl SnapshotState {
 pub(crate) struct Retained {
     pub(crate) artifact_generations: BTreeSet<String>,
     pub(crate) content: BTreeMap<Sha256Digest, u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) image_disks: BTreeSet<String>,
 }
 
 /// A disk snapshot, or a VM checkpoint of one environment.
@@ -405,6 +407,7 @@ impl SnapshotStore {
         for row in self.list()? {
             all.artifact_generations
                 .extend(row.retained.artifact_generations);
+            all.image_disks.extend(row.retained.image_disks);
             for (digest, size) in row.retained.content {
                 match all.content.get(&digest) {
                     Some(existing) if *existing != size => {
@@ -443,6 +446,7 @@ fn valid_row(row: &SnapshotRow) -> bool {
             .artifact_generations
             .iter()
             .all(|generation| valid_sha256(generation))
+        && row.retained.image_disks.iter().all(|id| valid_sha256(id))
 }
 
 /// Every row, with its VM checkpoint source when it is one.
@@ -535,6 +539,7 @@ mod tests {
                     Sha256Digest::parse(&format!("sha256:{}", "c".repeat(64))).unwrap(),
                     7,
                 )]),
+                image_disks: BTreeSet::new(),
             },
         }
     }

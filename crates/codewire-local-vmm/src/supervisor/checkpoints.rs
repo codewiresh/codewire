@@ -72,6 +72,10 @@ pub(in crate::supervisor) struct BootBindings {
     /// taken before the record, or of a boot with none, has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::supervisor) platform_bound_secrets: Option<codewire_access::PlatformBootRecord>,
+    /// The shared read-only image disk and build id this boot's overlay sat on
+    /// (#4646). Absent for combined-root boots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::supervisor) image_disk: Option<crate::workspace_generation::WorkspaceImageDisk>,
 }
 
 impl BootBindings {
@@ -488,6 +492,18 @@ pub(super) fn attach_boot(
             platform_bound_secrets: crate::runner::BootRecords::platform_to_proto(
                 checkpoint.boot.platform_bound_secrets.clone(),
             ),
+            image_disk_id: checkpoint
+                .boot
+                .image_disk
+                .as_ref()
+                .map(|disk| disk.image_disk_id.clone())
+                .unwrap_or_default(),
+            image_disk_build_id: checkpoint
+                .boot
+                .image_disk
+                .as_ref()
+                .map(|disk| disk.build_id.clone())
+                .unwrap_or_default(),
         }),
         source_generation: checkpoint.source_generation,
         state_identity: placed_state_identity(supervisor, &request.environment_id),
@@ -723,6 +739,7 @@ mod boot_binding_tests {
             state_disk_cleared: Some(true),
             bound_secrets: Some(Vec::new()),
             platform_bound_secrets: Some(record),
+            image_disk: None,
         };
         let json = serde_json::to_string(&bindings).unwrap();
         assert_eq!(

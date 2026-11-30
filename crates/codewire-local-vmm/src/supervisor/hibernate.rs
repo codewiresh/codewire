@@ -72,6 +72,8 @@ pub(in crate::supervisor) struct LocalHibernateRecord {
     pub bound_secrets: Option<Vec<codewire_access::FirstBindSecret>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_bound_secrets: Option<codewire_access::PlatformBootRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_disk: Option<crate::workspace_generation::WorkspaceImageDisk>,
     pub host_cpu: String,
     pub hibernated_at_unix_ms: i64,
     pub hibernate_reason: String,
@@ -105,6 +107,16 @@ impl LocalHibernateRecord {
                 platform_bound_secrets: crate::runner::BootRecords::platform_to_proto(
                     self.platform_bound_secrets.clone(),
                 ),
+                image_disk_id: self
+                    .image_disk
+                    .as_ref()
+                    .map(|disk| disk.image_disk_id.clone())
+                    .unwrap_or_default(),
+                image_disk_build_id: self
+                    .image_disk
+                    .as_ref()
+                    .map(|disk| disk.build_id.clone())
+                    .unwrap_or_default(),
             }),
             source_generation: self.restore_generation,
             state_identity: None,
@@ -677,6 +689,7 @@ mod tests {
             intercept: false,
             bound_secrets: None,
             platform_bound_secrets: None,
+            image_disk: None,
             host_cpu: host_cpu.to_owned(),
             hibernated_at_unix_ms: 1_764_300_000_000,
             hibernate_reason: "user".to_owned(),

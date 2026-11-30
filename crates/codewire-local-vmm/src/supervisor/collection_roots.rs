@@ -55,6 +55,8 @@ impl SupervisorCore {
     pub(super) fn collection_retained(&self) -> Result<CollectionRetained, SupervisorError> {
         let mut retained = self.collection_retained_without_images()?;
         self.retained_images.retain(&mut retained.content);
+        self.retained_images
+            .retain_image_disks(&mut retained.image_disks);
         Ok(retained)
     }
 
@@ -78,8 +80,32 @@ impl SupervisorCore {
             content.entry(digest.clone()).or_insert(*size);
         }
         let mut artifacts = referenced_artifact_generations(&self.state)?;
+        let mut image_disks = referenced_image_disks(&self.state);
         // Local disk snapshots are retention roots (#3046).
-        snapshots::retain(&self.config, &mut content, &mut artifacts)?;
-        Ok(CollectionRetained { content, artifacts })
+        snapshots::retain(&self.config, &mut content, &mut artifacts, &mut image_disks)?;
+        Ok(CollectionRetained {
+            content,
+            artifacts,
+            image_disks,
+        })
     }
+}
+
+fn referenced_image_disks(state: &SupervisorState) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for environment in state.environments.values() {
+        for generation in [
+            environment.active_workspace_generation.as_ref(),
+            environment.staging_workspace_generation.as_ref(),
+            environment.rollback_workspace_generation.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(disk) = &generation.image_disk {
+                ids.insert(disk.image_disk_id.clone());
+            }
+        }
+    }
+    ids
 }

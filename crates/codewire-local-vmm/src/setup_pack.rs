@@ -88,7 +88,14 @@ fn ensure_pack(
     request: SetupPackRequest<'_>,
     image_disk_build: Option<BuildId>,
 ) -> Result<SetupPack, SetupPackError> {
-    request.image.verify_cached(store)?;
+    if image_disk_build.is_some() {
+        // Attached packs carry no layers — only the project and config JSON —
+        // so re-hashing every compressed layer blob in the content store is
+        // redundant work.
+        request.image.verify_cached_metadata(store)?;
+    } else {
+        request.image.verify_cached(store)?;
+    }
     let project_sha256 = Sha256Value::parse_hex(request.project_sha256)?;
     if Sha256Value::calculate(request.project_json) != project_sha256 {
         return Err(SetupPackError::ProjectDigestMismatch);

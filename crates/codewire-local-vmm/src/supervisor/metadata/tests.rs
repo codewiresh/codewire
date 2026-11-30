@@ -74,6 +74,7 @@ fn workspace_generation(root: char, artifact: char) -> WorkspaceGenerationRecord
         },
         root_disk_bytes: 8 * 1024 * 1024 * 1024,
         skill_snapshot: None,
+        image_disk: None,
     }
 }
 

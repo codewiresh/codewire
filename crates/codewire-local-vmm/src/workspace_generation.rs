@@ -6,16 +6,27 @@
 //! define the guest generation.
 
 use codewire_project::{MAX_PROJECT_DOCUMENT_BYTES, ProjectSpec};
+use codewire_vmm_guest_probe::image_disk::image_root_generation;
 use codewire_vmm_guest_probe::{
     SetupArchitecture, Sha256Value, SkillSnapshotPlan, oci_root_generation,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::image_disk;
 use crate::oci::{OciArchitecture, ResolvedImage};
 use crate::supervisor_metadata::legacy::valid_root_disk_bytes;
 
 const WORKSPACE_GENERATION_SCHEMA_VERSION: u32 = 4;
 const MAXIMUM_WORKSPACE_GENERATION_BYTES: usize = 512 * 1024;
+
+/// The shared read-only image disk and exact build a workspace root
+/// generation's overlay sits on (#4646).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceImageDisk {
+    pub(crate) image_disk_id: String,
+    pub(crate) build_id: String,
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +40,8 @@ pub(crate) struct WorkspaceGenerationRecord {
     pub(crate) root_disk_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skill_snapshot: Option<SkillSnapshotPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_disk: Option<WorkspaceImageDisk>,
 }
 
 impl std::fmt::Debug for WorkspaceGenerationRecord {
@@ -74,6 +87,7 @@ impl WorkspaceGenerationRecord {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_skill_snapshot(
         project_spec_json: &[u8],
         project_sha256: String,
@@ -82,12 +96,33 @@ impl WorkspaceGenerationRecord {
         root_disk_bytes: u64,
         skill_snapshot: Option<SkillSnapshotPlan>,
     ) -> Result<Self, WorkspaceGenerationError> {
+        Self::new_with_image_disk(
+            project_spec_json,
+            project_sha256,
+            artifact_generation,
+            image,
+            root_disk_bytes,
+            skill_snapshot,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_image_disk(
+        project_spec_json: &[u8],
+        project_sha256: String,
+        artifact_generation: String,
+        image: ResolvedImage,
+        root_disk_bytes: u64,
+        skill_snapshot: Option<SkillSnapshotPlan>,
+        image_disk: Option<WorkspaceImageDisk>,
+    ) -> Result<Self, WorkspaceGenerationError> {
         let project = validate_project_spec(project_spec_json, &project_sha256)?;
         if project.image != image.source_reference {
             return Err(WorkspaceGenerationError);
         }
         validate_artifact_generation(&artifact_generation)?;
-        let root_generation = calculated_root_generation(&project_sha256, &image)?;
+        let root_generation =
+            calculated_root_generation(&project_sha256, &image, image_disk.as_ref())?;
         let record = Self {
             schema_version: WORKSPACE_GENERATION_SCHEMA_VERSION,
             root_generation,
@@ -99,6 +134,7 @@ impl WorkspaceGenerationRecord {
             image,
             root_disk_bytes,
             skill_snapshot,
+            image_disk,
         };
         record.validate()?;
         Ok(record)
@@ -136,7 +172,21 @@ impl WorkspaceGenerationRecord {
         self.image
             .validate_metadata()
             .map_err(|_| WorkspaceGenerationError)?;
-        if calculated_root_generation(&self.project_sha256, &self.image)? != self.root_generation {
+        if let Some(disk) = &self.image_disk {
+            let architecture = match self.image.architecture {
+                OciArchitecture::Amd64 => "amd64",
+                OciArchitecture::Arm64 => "arm64",
+            };
+            let expected =
+                image_disk::image_disk_id(architecture, self.image.manifest.digest.hex())
+                    .map_err(|_| WorkspaceGenerationError)?;
+            if disk.image_disk_id != expected || !image_disk::valid_build_id(&disk.build_id) {
+                return Err(WorkspaceGenerationError);
+            }
+        }
+        if calculated_root_generation(&self.project_sha256, &self.image, self.image_disk.as_ref())?
+            != self.root_generation
+        {
             return Err(WorkspaceGenerationError);
         }
         Ok(())
@@ -265,6 +315,7 @@ fn validate_project_spec(
 fn calculated_root_generation(
     project_sha256: &str,
     image: &ResolvedImage,
+    image_disk: Option<&WorkspaceImageDisk>,
 ) -> Result<String, WorkspaceGenerationError> {
     let project_sha256 =
         Sha256Value::parse_hex(project_sha256).map_err(|_| WorkspaceGenerationError)?;
@@ -274,6 +325,13 @@ fn calculated_root_generation(
         OciArchitecture::Amd64 => SetupArchitecture::Amd64,
         OciArchitecture::Arm64 => SetupArchitecture::Arm64,
     };
+    if let Some(disk) = image_disk {
+        let disk_id =
+            Sha256Value::parse_hex(&disk.image_disk_id).map_err(|_| WorkspaceGenerationError)?;
+        let build_id =
+            image_disk::build_id_bytes(&disk.build_id).ok_or(WorkspaceGenerationError)?;
+        return Ok(image_root_generation(project_sha256, disk_id, build_id).to_string());
+    }
     Ok(oci_root_generation(project_sha256, manifest_sha256, architecture).to_string())
 }
 
@@ -337,7 +395,7 @@ mod tests {
         };
         let project_spec_json = project.canonical_json().unwrap();
         let project_sha256 = format!("{:x}", Sha256::digest(&project_spec_json));
-        let root_generation = calculated_root_generation(&project_sha256, &image).unwrap();
+        let root_generation = calculated_root_generation(&project_sha256, &image, None).unwrap();
         WorkspaceGenerationRecord {
             schema_version: WORKSPACE_GENERATION_SCHEMA_VERSION,
             root_generation,
@@ -347,7 +405,54 @@ mod tests {
             image,
             root_disk_bytes: crate::supervisor_metadata::legacy::MINIMUM_ROOT_DISK_BYTES,
             skill_snapshot: None,
+            image_disk: None,
         }
+    }
+
+    #[test]
+    fn image_disk_generation_binds_disk_and_build_id_and_rejects_mismatch() {
+        let base = record();
+        let arch = match base.image.architecture {
+            OciArchitecture::Amd64 => "amd64",
+            OciArchitecture::Arm64 => "arm64",
+        };
+        let disk_id = image_disk::image_disk_id(arch, base.image.manifest.digest.hex()).unwrap();
+        let build_id = image_disk::new_build_id();
+        let attached = WorkspaceGenerationRecord::new_with_image_disk(
+            base.project_spec_json.as_bytes(),
+            base.project_sha256.clone(),
+            base.artifact_generation.clone(),
+            base.image.clone(),
+            base.root_disk_bytes,
+            None,
+            Some(WorkspaceImageDisk {
+                image_disk_id: disk_id.clone(),
+                build_id: build_id.clone(),
+            }),
+        )
+        .unwrap();
+        assert_ne!(attached.root_generation, base.root_generation);
+        let bytes = attached.encode_canonical().unwrap();
+        assert_eq!(
+            WorkspaceGenerationRecord::decode_canonical(&bytes).unwrap(),
+            attached
+        );
+
+        // Wrong image_disk_id for the image manifest is rejected.
+        let mut bad_disk = attached.clone();
+        bad_disk.image_disk = Some(WorkspaceImageDisk {
+            image_disk_id: "0".repeat(64),
+            build_id: build_id.clone(),
+        });
+        assert!(bad_disk.validate().is_err());
+
+        // Malformed build_id is rejected.
+        let mut bad_build = attached;
+        bad_build.image_disk = Some(WorkspaceImageDisk {
+            image_disk_id: disk_id,
+            build_id: "not-hex".to_owned(),
+        });
+        assert!(bad_build.validate().is_err());
     }
 
     #[test]

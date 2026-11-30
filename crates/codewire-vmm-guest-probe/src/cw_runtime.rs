@@ -41,6 +41,15 @@ pub const CW_RUNTIME_ELF_MACHINE: u16 = 183;
 pub fn decode_runtime_pack(
     bytes: &[u8],
 ) -> Result<(CwRuntimeProvenance, Cow<'_, [u8]>), &'static str> {
+    decode_runtime_pack_with_sha256(bytes, |payload| format!("{:x}", Sha256::digest(payload)))
+}
+
+/// Like [`decode_runtime_pack`], letting callers with a hardware-accelerated
+/// SHA-256 implementation (such as `ring` on Apple Silicon) hash the payload.
+pub fn decode_runtime_pack_with_sha256(
+    bytes: &[u8],
+    sha256_hex: impl FnOnce(&[u8]) -> String,
+) -> Result<(CwRuntimeProvenance, Cow<'_, [u8]>), &'static str> {
     if !(CW_RUNTIME_PACK_HEADER_BYTES..=CW_RUNTIME_MAX_PACK).contains(&bytes.len())
         || bytes.get(..8) != Some(CW_RUNTIME_PACK_MAGIC.as_slice())
     {
@@ -77,7 +86,7 @@ pub fn decode_runtime_pack(
         }
         Cow::Owned(decompressed)
     };
-    provenance.validate_payload(&payload)?;
+    provenance.validate_payload_with_sha256(&payload, sha256_hex)?;
     Ok((provenance, payload))
 }
 
@@ -252,10 +261,16 @@ impl CwRuntimeProvenance {
     }
 
     pub fn validate_payload(&self, cw: &[u8]) -> Result<(), &'static str> {
+        self.validate_payload_with_sha256(cw, |bytes| format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub fn validate_payload_with_sha256(
+        &self,
+        cw: &[u8],
+        sha256_hex: impl FnOnce(&[u8]) -> String,
+    ) -> Result<(), &'static str> {
         self.validate()?;
-        if cw.len() as u64 != self.payload.size
-            || format!("{:x}", Sha256::digest(cw)) != self.payload.sha256
-        {
+        if cw.len() as u64 != self.payload.size || sha256_hex(cw) != self.payload.sha256 {
             return Err("cw boot payload identity changed");
         }
         validate_static_cw(cw)

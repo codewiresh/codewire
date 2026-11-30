@@ -101,6 +101,18 @@ impl RuntimeArtifactStore {
         Ok(crate::artifact::declared_guest_abi(&initramfs)?)
     }
 
+    /// Whether `generation`'s guest init supports shared read-only image disks
+    /// (#4646), read from its initramfs alone without probing executables.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn guest_supports_image_disk(
+        &self,
+        generation: &str,
+    ) -> Result<bool, RuntimeArtifactStoreError> {
+        let lock = cached_lock(&self.read_generation(generation)?);
+        let initramfs = crate::artifact::admit_data_file(&self.blobs, &lock.initramfs)?;
+        Ok(crate::artifact::initramfs_supports_image_disk(&initramfs)?)
+    }
+
     /// Removes only generation manifests absent from the complete durable
     /// supervisor reachability set, then removes blobs no retained manifest
     /// references. The supervisor runs this only with no artifact writer in

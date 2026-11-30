@@ -16,12 +16,16 @@ use codewire_vmm_guest_probe::{GUEST_PROGRESS_VSOCK_PORT, GuestBootStage, Seed, 
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+use super::spawn_cloud_hypervisor;
 use super::{
     NetworkProgressAttemptError, NetworkProgressGoal, boot_seed::generate_auth_token,
-    spawn_cloud_hypervisor, wait_for_network_progress_attempt,
+    wait_for_network_progress_attempt,
 };
 use crate::CloudHypervisorRunner;
 use crate::artifact::AdmittedArtifacts;
+use crate::artifact_store::RuntimeArtifactStore;
+#[cfg(target_os = "linux")]
 use crate::cloud_hypervisor::{CloudHypervisorConfigError, ImageBuildVmConfig};
 use crate::host::path::{PathError, PrivateRoot, set_socket_private};
 use crate::hybrid_vsock::{HybridVsockError, HybridVsockTarget};
@@ -31,15 +35,25 @@ use crate::image_disk::{
 };
 use crate::oci::{ContentStore, OciArchitecture, ResolvedImage};
 use crate::setup_pack::{SetupPackError, write_image_build_pack};
+use crate::socket_dir::{self, SocketDirError};
 use crate::state::{StateError, publish_seed};
 
+/// Arguments for the isolated `cw __native-image-builder` child process (#4646).
+#[derive(Debug, Clone)]
+pub struct ImageBuilderEntrypointConfig {
+    pub engine_state_root: PathBuf,
+    pub artifact_generation: String,
+    pub work_name: String,
+    pub staged_name: String,
+}
+
 /// The builder's shape: more vCPUs than a workspace so decompression can run
-/// ahead of the writer (design section 3); not yet measured.
+/// ahead of the writer (design section 3); clamped to host CPU count.
 const BUILDER_VCPUS: u8 = 4;
 const BUILDER_MEMORY_MIB: u32 = 2_048;
 /// The longest a build may take. The guest's own limits bound the work; this
 /// bounds a stuck guest.
-const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub(crate) const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// After "ready" the guest only syncs, waits for its report to be flushed and
 /// powers off.
 const EXIT_AFTER_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,6 +61,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 /// A builder runs no daemon; its seed still names a port.
 const BUILDER_DAEMON_PORT: u32 = 7_777;
 const WORK_DIRECTORY: &str = "image-builds";
+const SOCKET_PARENT_DIRECTORY: &str = "ib";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImageBuildError {
@@ -59,7 +74,15 @@ pub enum ImageBuildError {
     #[error(transparent)]
     State(#[from] StateError),
     #[error(transparent)]
+    SocketDir(#[from] SocketDirError),
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
     Config(#[from] CloudHypervisorConfigError),
+    #[cfg(target_os = "macos")]
+    #[error("the image disk builder's VMM configuration is invalid")]
+    Config,
+    #[error("the image disk builder's runtime artifacts are unavailable")]
+    ArtifactStore,
     #[error(transparent)]
     Vsock(#[from] HybridVsockError),
     #[error("the image disk builder could not start")]
@@ -76,16 +99,19 @@ pub enum ImageBuildError {
     InvalidWork,
 }
 
-/// The builder's own files: `image-builds/<uuid>/` with its seed, setup
-/// pack and the two sockets. The supervisor creates it and removes it when
-/// the build ends, whatever its end; the builder process only opens it.
+/// The builder's own files: `image-builds/<uuid>/` with its seed and setup
+/// pack, and sockets under the short socket directory (`ib/<uuid>/`) so
+/// Darwin's 103-byte `sun_path` limit always holds. The supervisor creates it
+/// and removes it when the build ends, whatever its end; the builder process
+/// only opens it.
 struct BuildWork {
     parent: PrivateRoot,
     name: String,
     root: PrivateRoot,
-    api: PrivateRoot,
-    vsock: PrivateRoot,
+    socket_parent: PrivateRoot,
+    socket_root: PrivateRoot,
     seed: PathBuf,
+    #[cfg(target_os = "linux")]
     api_socket: PathBuf,
     vsock_socket: PathBuf,
     owner: bool,
@@ -93,18 +119,20 @@ struct BuildWork {
 
 const SEED_NAME: &str = "seed.raw";
 const SETUP_NAME: &str = "setup.raw";
-const API_SOCKET_NAME: &str = "api.sock";
-const VSOCK_SOCKET_NAME: &str = "vsock.sock";
+#[cfg(target_os = "linux")]
+const API_SOCKET_NAME: &str = "a";
+const VSOCK_SOCKET_NAME: &str = "v";
 
 impl BuildWork {
     fn create(state_root: &PrivateRoot) -> Result<Self, ImageBuildError> {
         let parent = PrivateRoot::open(&state_root.ensure_dir(Path::new(WORK_DIRECTORY), 0o700)?)?;
         let name = Uuid::new_v4().simple().to_string();
         let root = PrivateRoot::open(&parent.create_dir(Path::new(&name), 0o700)?)?;
-        // The API and vsock sockets sit in separate directories, as a VM's do.
-        root.create_dir(Path::new("api"), 0o700)?;
-        root.create_dir(Path::new("vsock"), 0o700)?;
-        Self::with(parent, name, root, true)
+        let sockets = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
+        let socket_parent =
+            PrivateRoot::open(&sockets.ensure_dir(Path::new(SOCKET_PARENT_DIRECTORY), 0o700)?)?;
+        let socket_root = PrivateRoot::open(&socket_parent.create_dir(Path::new(&name), 0o700)?)?;
+        Self::with(parent, name, root, socket_parent, socket_root, true)
     }
 
     /// The builder process's view of a work directory the supervisor made.
@@ -119,26 +147,45 @@ impl BuildWork {
         }
         let parent = PrivateRoot::open(&state_root.path().join(WORK_DIRECTORY))?;
         let root = PrivateRoot::open(&parent.path().join(name))?;
-        Self::with(parent, name.to_owned(), root, false)
+        let sockets = PrivateRoot::open(&socket_dir::prepare(state_root.path())?)?;
+        let socket_parent = PrivateRoot::open(&sockets.path().join(SOCKET_PARENT_DIRECTORY))?;
+        let socket_root = PrivateRoot::open(&socket_parent.path().join(name))?;
+        Self::with(
+            parent,
+            name.to_owned(),
+            root,
+            socket_parent,
+            socket_root,
+            false,
+        )
     }
 
     fn with(
         parent: PrivateRoot,
         name: String,
         root: PrivateRoot,
+        socket_parent: PrivateRoot,
+        socket_root: PrivateRoot,
         owner: bool,
     ) -> Result<Self, ImageBuildError> {
-        let api = PrivateRoot::open(&root.path().join("api"))?;
-        let vsock = PrivateRoot::open(&root.path().join("vsock"))?;
+        let vsock_socket = socket_root.path().join(VSOCK_SOCKET_NAME);
+        socket_dir::check_length(&vsock_socket)?;
+        #[cfg(target_os = "linux")]
+        let api_socket = {
+            let api_socket = socket_root.path().join(API_SOCKET_NAME);
+            socket_dir::check_length(&api_socket)?;
+            api_socket
+        };
         Ok(Self {
             seed: root.path().join(SEED_NAME),
-            api_socket: api.path().join(API_SOCKET_NAME),
-            vsock_socket: vsock.path().join(VSOCK_SOCKET_NAME),
+            #[cfg(target_os = "linux")]
+            api_socket,
+            vsock_socket,
             parent,
             name,
             root,
-            api,
-            vsock,
+            socket_parent,
+            socket_root,
             owner,
         })
     }
@@ -146,14 +193,18 @@ impl BuildWork {
 
 impl Drop for BuildWork {
     fn drop(&mut self) {
-        let _ = self.api.remove_private_socket(Path::new(API_SOCKET_NAME));
+        #[cfg(target_os = "linux")]
         let _ = self
-            .vsock
+            .socket_root
+            .remove_private_socket(Path::new(API_SOCKET_NAME));
+        let _ = self
+            .socket_root
             .remove_private_socket(Path::new(VSOCK_SOCKET_NAME));
         if !self.owner {
             return;
         }
-        for name in [SEED_NAME, SETUP_NAME] {
+        let files: &[&str] = &[SEED_NAME, SETUP_NAME, "vz.json", "vm.lock"];
+        for name in files {
             if let Ok(metadata) = std::fs::symlink_metadata(self.root.path().join(name)) {
                 use std::os::unix::fs::MetadataExt as _;
                 let _ = self
@@ -161,8 +212,9 @@ impl Drop for BuildWork {
                     .remove_private_regular(Path::new(name), metadata.mode() & 0o777);
             }
         }
-        let _ = self.root.remove_empty_private_directory(Path::new("api"));
-        let _ = self.root.remove_empty_private_directory(Path::new("vsock"));
+        let _ = self
+            .socket_parent
+            .remove_empty_private_directory(Path::new(&self.name));
         let _ = self
             .parent
             .remove_empty_private_directory(Path::new(&self.name));
@@ -172,12 +224,12 @@ impl Drop for BuildWork {
 /// A build the supervisor prepared under the image's lock: the staged disk
 /// and the builder's seed and setup pack. Dropped without
 /// [`finish_image_build`], both are removed and the store holds nothing.
-pub struct PreparedImageBuild<'a> {
-    staged: StagedImageDisk<'a>,
+pub struct PreparedImageBuild {
+    staged: StagedImageDisk,
     work: BuildWork,
 }
 
-impl PreparedImageBuild<'_> {
+impl PreparedImageBuild {
     /// The work directory's name, which the builder process is given.
     pub fn work_name(&self) -> &str {
         &self.work.name
@@ -192,13 +244,13 @@ impl PreparedImageBuild<'_> {
 /// The supervisor's half before the builder runs: stage an empty disk with
 /// a new build id, and write the builder's setup pack (the layers and the
 /// build id only) and its seed.
-pub fn prepare_image_build<'a>(
+pub fn prepare_image_build(
     state_root: &PrivateRoot,
-    store: &'a ImageDiskStore,
+    store: &ImageDiskStore,
     lock: &ImageDiskLock,
     content: &ContentStore,
     image: &ResolvedImage,
-) -> Result<PreparedImageBuild<'a>, ImageBuildError> {
+) -> Result<PreparedImageBuild, ImageBuildError> {
     let architecture = match image.architecture {
         OciArchitecture::Amd64 => "amd64",
         OciArchitecture::Arm64 => "arm64",
@@ -231,11 +283,31 @@ pub fn prepare_image_build<'a>(
 pub fn finish_image_build(
     store: &ImageDiskStore,
     lock: &ImageDiskLock,
-    prepared: PreparedImageBuild<'_>,
+    prepared: PreparedImageBuild,
 ) -> Result<AdmittedImageDisk, ImageBuildError> {
     let PreparedImageBuild { staged, work } = prepared;
     drop(work);
     Ok(store.promote(lock, staged)?)
+}
+
+/// Entrypoint for the isolated `cw __native-image-builder` child process
+/// (#4646): opens the admitted runtime artifacts and staged disk, runs only
+/// the builder guest, and exits 0 only once the guest reported
+/// `RootLayersReady` and its VMM exited cleanly. It promotes nothing.
+pub async fn serve_image_builder(
+    config: ImageBuilderEntrypointConfig,
+) -> Result<(), ImageBuildError> {
+    #[cfg(target_os = "macos")]
+    crate::host::process::exit_with_parent().map_err(|_| ImageBuildError::Spawn)?;
+    let engine = PrivateRoot::open(&config.engine_state_root)?;
+    let artifacts = RuntimeArtifactStore::create(&engine)
+        .map_err(|_| ImageBuildError::ArtifactStore)?
+        .open_generation(&config.artifact_generation)
+        .await
+        .map_err(|_| ImageBuildError::ArtifactStore)?;
+    let store = ImageDiskStore::create(&engine)?;
+    let staged_disk = store.staged_disk_path(&config.staged_name)?;
+    run_image_build_vm(&artifacts, &engine, &config.work_name, &staged_disk).await
 }
 
 /// The builder process's whole job (`cw __native-image-builder`): run only
@@ -255,20 +327,52 @@ pub async fn run_image_build_vm(
     if !seed.image_build() || seed.setup().is_none() {
         return Err(ImageBuildError::InvalidWork);
     }
-    let command = ImageBuildVmConfig::new(
-        artifacts,
-        work.seed.clone(),
-        work.root.path().join(SETUP_NAME),
-        staged_disk.to_owned(),
-        work.api_socket.clone(),
-        work.vsock_socket.clone(),
-        builder_cid(seed.vm_id()),
-        BUILDER_VCPUS,
-        BUILDER_MEMORY_MIB,
-    )
-    .command()?;
-    let mut child =
-        spawn_cloud_hypervisor(&command, work.root.path()).map_err(|_| ImageBuildError::Spawn)?;
+    let vcpus = builder_vcpus();
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let command = ImageBuildVmConfig::new(
+            artifacts,
+            work.seed.clone(),
+            work.root.path().join(SETUP_NAME),
+            staged_disk.to_owned(),
+            work.api_socket.clone(),
+            work.vsock_socket.clone(),
+            builder_cid(seed.vm_id()),
+            vcpus,
+            BUILDER_MEMORY_MIB,
+        )
+        .command()?;
+        spawn_cloud_hypervisor(&command, work.root.path()).map_err(|_| ImageBuildError::Spawn)?
+    };
+    #[cfg(target_os = "macos")]
+    let (_lock, mut child) = {
+        let lock = crate::state::VmLock::acquire_in(&work.root)?;
+        let setup_path = work.root.path().join(SETUP_NAME);
+        let config = crate::vz::VzConfiguration::for_image_build(
+            artifacts.kernel.path(),
+            artifacts.initramfs.path(),
+            vcpus,
+            BUILDER_MEMORY_MIB,
+            crate::vz::VzImageBuildDisks {
+                seed: &work.seed,
+                setup: &setup_path,
+                staging_disk: staged_disk,
+            },
+            &work.vsock_socket,
+        );
+        let encoded = config.encode().map_err(|_| ImageBuildError::Config)?;
+        work.root
+            .atomic_replace(Path::new(crate::vz::CONFIG_NAME), &encoded, 0o600)?;
+        let child = crate::vz::spawn(
+            artifacts.vz_runner.path(),
+            &work.root.path().join(crate::vz::CONFIG_NAME),
+            work.root.path(),
+            &lock,
+            None,
+        )
+        .map_err(|_| ImageBuildError::Spawn)?;
+        (lock, child)
+    };
     let outcome = await_build(
         &mut child,
         &work.vsock_socket,
@@ -281,6 +385,13 @@ pub async fn run_image_build_vm(
         let _ = child.wait().await;
     }
     outcome
+}
+
+fn builder_vcpus() -> u8 {
+    let available = std::thread::available_parallelism()
+        .map(|count| u8::try_from(count.get()).unwrap_or(u8::MAX))
+        .unwrap_or(1);
+    BUILDER_VCPUS.min(available).max(1)
 }
 
 impl CloudHypervisorRunner {
@@ -310,6 +421,7 @@ impl CloudHypervisorRunner {
 /// A CID derived from the build's VM id, as the supervisor derives a VM's.
 /// A hybrid vsock reaches the guest through its own socket, so two VMs with
 /// the same CID never meet.
+#[cfg(target_os = "linux")]
 fn builder_cid(build_vm: Uuid) -> u32 {
     let bytes = build_vm.as_bytes();
     3 + u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % (u32::MAX - 4)

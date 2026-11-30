@@ -40,7 +40,13 @@ const BLOB_ATTEMPTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ResolvedImage {
-    pub fn verify_cached(&self, store: &ContentStore) -> Result<(), RegistryResolverError> {
+    /// Verifies the cached source index, manifest, config, and diff_id list
+    /// without re-hashing every compressed layer blob. Used when the layers
+    /// already live on an admitted shared image disk and will not be read.
+    pub fn verify_cached_metadata(
+        &self,
+        store: &ContentStore,
+    ) -> Result<(), RegistryResolverError> {
         self.validate_metadata()?;
         let source_bytes = store.read_blob(
             &self.source.digest,
@@ -86,6 +92,13 @@ impl ResolvedImage {
             if layer.diff_id != diff_id {
                 return Err(RegistryResolverError::InvalidConfiguration);
             }
+        }
+        Ok(())
+    }
+
+    pub fn verify_cached(&self, store: &ContentStore) -> Result<(), RegistryResolverError> {
+        self.verify_cached_metadata(store)?;
+        for layer in &self.layers {
             store.open_blob(&layer.descriptor.digest, layer.descriptor.size)?;
         }
         Ok(())

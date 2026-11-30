@@ -104,6 +104,26 @@ pub(super) fn parse_interception(
     }
 }
 
+pub(super) fn parse_image_disk(
+    image_disk_id: &str,
+    image_disk_build_id: &str,
+) -> Result<Option<crate::image_disk::ImageDiskAttachment>, Status> {
+    match (image_disk_id, image_disk_build_id) {
+        ("", "") => Ok(None),
+        (id, build_id) if !id.is_empty() && !build_id.is_empty() => {
+            let attachment = crate::image_disk::ImageDiskAttachment::Stored {
+                image_disk_id: id.to_owned(),
+                build_id: build_id.to_owned(),
+            };
+            if !attachment.is_valid() {
+                return Err(Status::invalid_argument("invalid image disk attachment"));
+            }
+            Ok(Some(attachment))
+        }
+        _ => Err(Status::invalid_argument("incomplete image disk attachment")),
+    }
+}
+
 pub(super) fn parse_setup_binding(
     request: &v1::StartVmRequest,
 ) -> Result<Option<SetupBinding>, Status> {

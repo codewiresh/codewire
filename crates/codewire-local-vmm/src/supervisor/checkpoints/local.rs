@@ -39,6 +39,18 @@ fn boot_bindings(
         platform_bound_secrets: crate::runner::BootRecords::platform_from_proto(
             boot.platform_bound_secrets.clone(),
         ),
+        image_disk: match (
+            optional(&boot.image_disk_id),
+            optional(&boot.image_disk_build_id),
+        ) {
+            (Some(image_disk_id), Some(build_id)) => {
+                Some(crate::workspace_generation::WorkspaceImageDisk {
+                    image_disk_id,
+                    build_id,
+                })
+            }
+            _ => None,
+        },
     }
 }
 

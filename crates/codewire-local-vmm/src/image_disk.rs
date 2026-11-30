@@ -326,8 +326,8 @@ impl ImageDiskLock {
 /// An empty, formatted disk in staging, waiting for its builder guest.
 /// Dropped without [`ImageDiskStore::promote`], it is removed.
 #[derive(Debug)]
-pub struct StagedImageDisk<'a> {
-    store: &'a ImageDiskStore,
+pub struct StagedImageDisk {
+    staging_root: PathBuf,
     name: String,
     pub record: ImageDiskRecord,
     pub path: PathBuf,
@@ -336,17 +336,19 @@ pub struct StagedImageDisk<'a> {
     staged: (u64, u64),
 }
 
-impl StagedImageDisk<'_> {
+impl StagedImageDisk {
     /// Its directory's name under `staging/`.
     pub fn name(&self) -> &str {
         &self.name
     }
 }
 
-impl Drop for StagedImageDisk<'_> {
+impl Drop for StagedImageDisk {
     fn drop(&mut self) {
-        if !self.name.is_empty() {
-            let _ = self.store.remove_staged(&self.name);
+        if !self.name.is_empty()
+            && let Ok(staging) = PrivateRoot::open(&self.staging_root)
+        {
+            let _ = remove_staged_in(&staging, &self.name);
         }
     }
 }
@@ -466,7 +468,7 @@ impl ImageDiskStore {
         lock: &ImageDiskLock,
         architecture: &str,
         manifest_sha256: &str,
-    ) -> Result<StagedImageDisk<'_>, ImageDiskError> {
+    ) -> Result<StagedImageDisk, ImageDiskError> {
         let image_disk_id = lock.image_disk_id();
         if self::image_disk_id(architecture, manifest_sha256)? != image_disk_id {
             return Err(ImageDiskError::InvalidRecord(image_disk_id.to_owned()));
@@ -479,7 +481,7 @@ impl ImageDiskStore {
             .into_file();
         let created = disk.metadata()?;
         let staged = StagedImageDisk {
-            store: self,
+            staging_root: self.staging.path().to_owned(),
             name,
             record: ImageDiskRecord {
                 schema_version: 1,
@@ -539,7 +541,7 @@ impl ImageDiskStore {
     pub fn promote(
         &self,
         lock: &ImageDiskLock,
-        mut staged: StagedImageDisk<'_>,
+        mut staged: StagedImageDisk,
     ) -> Result<AdmittedImageDisk, ImageDiskError> {
         let image_disk_id = lock.image_disk_id();
         if staged.record.image_disk_id != image_disk_id {
@@ -665,12 +667,7 @@ impl ImageDiskStore {
     }
 
     fn remove_staged(&self, name: &str) -> Result<(), ImageDiskError> {
-        let directory = PrivateRoot::open(&self.staging.path().join(name))?;
-        remove_present(&directory, DISK_NAME)?;
-        remove_present(&directory, RECORD_NAME)?;
-        self.staging
-            .remove_empty_private_directory(Path::new(name))?;
-        Ok(())
+        remove_staged_in(&self.staging, name)
     }
 
     fn remove_abandoned(&self, image_disk_id: &str) -> Result<(), ImageDiskError> {
@@ -683,6 +680,14 @@ impl ImageDiskStore {
         }
         Ok(())
     }
+}
+
+fn remove_staged_in(staging: &PrivateRoot, name: &str) -> Result<(), ImageDiskError> {
+    let directory = PrivateRoot::open(&staging.path().join(name))?;
+    remove_present(&directory, DISK_NAME)?;
+    remove_present(&directory, RECORD_NAME)?;
+    staging.remove_empty_private_directory(Path::new(name))?;
+    Ok(())
 }
 
 fn remove_present(directory: &PrivateRoot, name: &str) -> Result<(), ImageDiskError> {

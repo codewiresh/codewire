@@ -403,7 +403,7 @@ async fn the_manifest_round_trips_and_a_changed_one_is_refused() {
     // The pinned artifact generation and the image are retention roots.
     let mut content = BTreeMap::new();
     let mut artifacts = BTreeSet::new();
-    retain(&config, &mut content, &mut artifacts).unwrap();
+    retain(&config, &mut content, &mut artifacts, &mut BTreeSet::new()).unwrap();
     assert!(artifacts.contains(&"b".repeat(64)));
     assert!(content.contains_key(&manifest.root_generation.image.config.digest));
 
@@ -1071,7 +1071,7 @@ async fn snapshots_survive_the_loss_of_their_store_and_are_listed_again() {
     forget_store(&config);
     let mut content = BTreeMap::new();
     let mut artifacts = BTreeSet::new();
-    retain(&config, &mut content, &mut artifacts).unwrap();
+    retain(&config, &mut content, &mut artifacts, &mut BTreeSet::new()).unwrap();
     assert!(artifacts.contains(manifest.root_generation.artifact_generation().unwrap()));
 }
 
@@ -1352,7 +1352,7 @@ async fn retention_comes_from_the_manifests_and_fails_closed() {
     }
     let mut content = BTreeMap::new();
     let mut artifacts = BTreeSet::new();
-    retain(&config, &mut content, &mut artifacts).unwrap();
+    retain(&config, &mut content, &mut artifacts, &mut BTreeSet::new()).unwrap();
     assert!(artifacts.contains(&artifact));
     assert!(
         !config
@@ -1380,7 +1380,7 @@ async fn retention_comes_from_the_manifests_and_fails_closed() {
     fs::write(blobs.join(&blob), b"blob").unwrap();
     let mut content = BTreeMap::new();
     let mut artifacts = BTreeSet::new();
-    retain(&config, &mut content, &mut artifacts).unwrap();
+    retain(&config, &mut content, &mut artifacts, &mut BTreeSet::new()).unwrap();
     assert!(artifacts.contains(&other));
     assert_eq!(
         content.get(&Sha256Digest::parse(&format!("sha256:{blob}")).unwrap()),
@@ -1394,7 +1394,13 @@ async fn retention_comes_from_the_manifests_and_fails_closed() {
     fs::write(&path, b"{").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
     let mut artifacts = BTreeSet::new();
-    retain(&config, &mut BTreeMap::new(), &mut artifacts).unwrap();
+    retain(
+        &config,
+        &mut BTreeMap::new(),
+        &mut artifacts,
+        &mut BTreeSet::new(),
+    )
+    .unwrap();
     assert!(artifacts.contains(&other));
 }
 
@@ -1802,7 +1808,13 @@ async fn an_adoption_publishes_retention_again() {
     publish_retention(&config, &store, None).unwrap();
     let retained = |config: &NativeRuntimeConfig| {
         let mut artifacts = BTreeSet::new();
-        retain(config, &mut BTreeMap::new(), &mut artifacts).unwrap();
+        retain(
+            config,
+            &mut BTreeMap::new(),
+            &mut artifacts,
+            &mut BTreeSet::new(),
+        )
+        .unwrap();
         artifacts.contains(&artifact)
     };
     assert!(!retained(&config));
@@ -1830,13 +1842,24 @@ async fn keeping_everything_fails_when_it_cannot_list_what_is_on_disk() {
     .unwrap();
     let blobs = config.engine_root().join("content/blobs");
     fs::create_dir_all(&blobs).unwrap();
-    retain(&config, &mut BTreeMap::new(), &mut BTreeSet::new()).unwrap();
+    retain(
+        &config,
+        &mut BTreeMap::new(),
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    )
+    .unwrap();
     // A listing it cannot read fails it, so collection skips the round. A
     // file in the directory's place fails the listing for any user, root
     // included, where permission bits would not.
     fs::remove_dir_all(&blobs).unwrap();
     fs::write(&blobs, b"").unwrap();
-    let result = retain(&config, &mut BTreeMap::new(), &mut BTreeSet::new());
+    let result = retain(
+        &config,
+        &mut BTreeMap::new(),
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    );
     assert!(result.is_err());
 }
 
@@ -1928,6 +1951,7 @@ async fn publish_checkpoint_with_catalog(
             state_disk_cleared: None,
             bound_secrets: None,
             platform_bound_secrets: None,
+            image_disk: None,
         },
         timings: crate::supervisor::checkpoints::Timings::default(),
     });
@@ -2246,6 +2270,7 @@ fn a_checkpoint_manifest_must_name_its_own_kind_and_memory() {
             state_disk_cleared: None,
             bound_secrets: None,
             platform_bound_secrets: None,
+            image_disk: None,
         },
         timings: crate::supervisor::checkpoints::Timings::default(),
     };

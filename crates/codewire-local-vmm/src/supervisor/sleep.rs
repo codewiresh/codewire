@@ -221,6 +221,15 @@ impl Supervisor {
             platform_bound_secrets: crate::runner::BootRecords::platform_from_proto(
                 boot.platform_bound_secrets.clone(),
             ),
+            image_disk: match (opt(&boot.image_disk_id), opt(&boot.image_disk_build_id)) {
+                (Some(image_disk_id), Some(build_id)) => {
+                    Some(crate::workspace_generation::WorkspaceImageDisk {
+                        image_disk_id,
+                        build_id,
+                    })
+                }
+                _ => None,
+            },
             host_cpu: checkpoints::local::host_identity().cpu,
             hibernated_at_unix_ms: hibernate::now_unix_ms(),
             hibernate_reason: reason.to_owned(),

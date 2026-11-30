@@ -161,6 +161,13 @@ pub(crate) struct VzDisks<'a> {
     pub(crate) image: Option<&'a Path>,
 }
 
+/// Strictly the three disks attached to an image disk builder VM (#4646).
+pub(crate) struct VzImageBuildDisks<'a> {
+    pub seed: &'a Path,
+    pub setup: &'a Path,
+    pub staging_disk: &'a Path,
+}
+
 impl VzConfiguration {
     pub(crate) fn new(
         kernel: &Path,
@@ -201,6 +208,47 @@ impl VzConfiguration {
             memory_mib,
             disks: attached,
             shares,
+            vsock_socket: vsock_socket.to_owned(),
+        }
+    }
+
+    /// A builder guest's configuration (#4646, cw-security condition 2):
+    /// strictly three disks (seed ro, setup pack ro, staging image disk rw),
+    /// zero shares, and no checkpointing.
+    pub(crate) fn for_image_build(
+        kernel: &Path,
+        initramfs: &Path,
+        vcpus: u8,
+        memory_mib: u32,
+        disks: VzImageBuildDisks<'_>,
+        vsock_socket: &Path,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            checkpointing: None,
+            kernel: kernel.to_owned(),
+            initial_ramdisk: initramfs.to_owned(),
+            command_line: GUEST_KERNEL_CMDLINE,
+            cpu_count: vcpus,
+            memory_mib,
+            disks: vec![
+                VzDisk {
+                    path: disks.seed.to_owned(),
+                    serial: SEED_DISK_SERIAL,
+                    read_only: true,
+                },
+                VzDisk {
+                    path: disks.setup.to_owned(),
+                    serial: SETUP_DISK_SERIAL,
+                    read_only: true,
+                },
+                VzDisk {
+                    path: disks.staging_disk.to_owned(),
+                    serial: IMAGE_DISK_SERIAL,
+                    read_only: false,
+                },
+            ],
+            shares: Vec::new(),
             vsock_socket: vsock_socket.to_owned(),
         }
     }
@@ -671,5 +719,39 @@ mod tests {
             read_machine_identifier(&vm),
             Err(RunnerError::VzMachineIdentifier)
         ));
+    }
+
+    /// #4646 cw-security condition 2: the macOS image disk builder gets
+    /// strictly its seed (ro), setup pack (ro) and staging disk (rw), with
+    /// zero shares and no checkpointing.
+    #[test]
+    fn image_build_configuration_carries_only_three_disks_and_no_shares() {
+        let config = VzConfiguration::for_image_build(
+            Path::new("/runtime/kernel"),
+            Path::new("/runtime/initramfs"),
+            4,
+            2048,
+            VzImageBuildDisks {
+                seed: Path::new("/work/seed.raw"),
+                setup: Path::new("/work/setup.raw"),
+                staging_disk: Path::new("/staging/image.raw"),
+            },
+            Path::new("/tmp/cw/ib/v"),
+        );
+        let value: serde_json::Value = serde_json::from_slice(&config.encode().unwrap()).unwrap();
+        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(value["shares"], serde_json::json!([]));
+        assert!(value.get("machineIdentifier").is_none());
+        assert!(value.get("saveState").is_none());
+        assert!(value.get("restoreState").is_none());
+        assert!(value.get("controlDescriptor").is_none());
+        assert_eq!(
+            value["disks"],
+            serde_json::json!([
+                {"path": "/work/seed.raw", "serial": SEED_DISK_SERIAL, "readOnly": true},
+                {"path": "/work/setup.raw", "serial": SETUP_DISK_SERIAL, "readOnly": true},
+                {"path": "/staging/image.raw", "serial": IMAGE_DISK_SERIAL, "readOnly": false},
+            ])
+        );
     }
 }

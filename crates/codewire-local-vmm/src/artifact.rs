@@ -961,6 +961,17 @@ pub(crate) fn current_guest_abi() -> &'static str {
         .expect("the guest ABI marker is ASCII")
 }
 
+/// Whether an initramfs's guest init embeds the shared image disk domain
+/// (`codewire-local-image-disk-v1\0`), which arrived with image build and
+/// attachment support (#4646).
+pub(crate) fn initramfs_supports_image_disk(
+    initramfs: &AdmittedArtifact,
+) -> Result<bool, ArtifactError> {
+    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
+    let marker = b"codewire-local-image-disk-v1\0";
+    Ok(init.windows(marker.len()).any(|bytes| bytes == marker))
+}
+
 /// One stored data file, admitted alone: no executable is probed.
 // For VM checkpoints.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

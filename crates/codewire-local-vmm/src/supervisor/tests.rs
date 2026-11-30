@@ -5732,7 +5732,10 @@ async fn staging_boundary_collects_only_unreferenced_root_and_content_storage() 
     // A staged environment stages nothing more; beginning a stage still
     // collects.
     let writer = core.begin_staging("dev").await.unwrap();
-    assert_eq!(core.stage_workspace_generation("dev").await.unwrap(), None);
+    assert_eq!(
+        core.stage_workspace_generation("dev").await.unwrap().0,
+        None
+    );
     drop(writer);
     assert!(paths.generations_dir.join(active_storage).is_dir());
     assert!(!paths.generations_dir.join(stale_storage).exists());

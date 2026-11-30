@@ -2100,6 +2100,7 @@ mod tests {
             image,
             root_disk_bytes: crate::state::MINIMUM_ROOT_DISK_BYTES,
             skill_snapshot: None,
+            image_disk: None,
         }
     }
 

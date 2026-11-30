@@ -416,6 +416,16 @@ impl RunnerRpc {
                         platform_bound_secrets: crate::runner::BootRecords::platform_to_proto(
                             boot.bound_secrets.platform.clone(),
                         ),
+                        image_disk_id: boot
+                            .image_disk
+                            .as_ref()
+                            .map(|disk| disk.image_disk_id().to_owned())
+                            .unwrap_or_default(),
+                        image_disk_build_id: boot
+                            .image_disk
+                            .as_ref()
+                            .map(|disk| disk.build_id().to_owned())
+                            .unwrap_or_default(),
                     }),
                 })
             })

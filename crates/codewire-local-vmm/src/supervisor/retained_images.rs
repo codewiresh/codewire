@@ -46,6 +46,8 @@ struct RetainedImage {
     /// `registry/repository`, without a tag or digest.
     repository: String,
     blobs: BTreeMap<Sha256Digest, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_disk_id: Option<String>,
 }
 
 impl RetainedImages {
@@ -90,9 +92,44 @@ impl RetainedImages {
             return false;
         }
         self.images.retain(|image| image.repository != repository);
-        self.images.insert(0, RetainedImage { repository, blobs });
+        self.images.insert(
+            0,
+            RetainedImage {
+                repository,
+                blobs,
+                image_disk_id: None,
+            },
+        );
         self.images.truncate(MAXIMUM_RETAINED_REPOSITORIES);
         true
+    }
+
+    fn record_image_disk(&mut self, repository: &str, image_disk_id: String) -> bool {
+        let Some(entry) = self
+            .images
+            .iter_mut()
+            .find(|image| image.repository == repository)
+        else {
+            return false;
+        };
+        if entry.image_disk_id.as_deref() == Some(image_disk_id.as_str()) {
+            return false;
+        }
+        entry.image_disk_id = Some(image_disk_id);
+        true
+    }
+
+    /// Add every recorded image disk id to what a collection keeps.
+    pub(crate) fn retain_image_disks(&self, image_disks: &mut BTreeSet<String>) {
+        for id in self
+            .images
+            .iter()
+            .filter_map(|image| image.image_disk_id.as_ref())
+        {
+            if valid_sha256(id) {
+                image_disks.insert(id.clone());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -172,6 +209,29 @@ impl SupervisorCore {
         }
         let Ok(encoded) = next.encode() else {
             diagnostic_log::record(self.log.as_deref(), "retained_images_too_large", &[]);
+            return Ok(());
+        };
+        self.store.put_retained_images(Some(&encoded))?;
+        self.retained_images = next;
+        Ok(())
+    }
+
+    /// Pin `image_disk_id` beside `reference`'s retained image blobs so
+    /// removing the last VM of that image keeps its built image disk until
+    /// `cw prune --local` or replacement (#4262, #4646).
+    pub(super) fn record_retained_image_disk(
+        &mut self,
+        reference: &RegistryReference,
+        image_disk_id: &str,
+    ) -> Result<(), SupervisorError> {
+        if !valid_sha256(image_disk_id) {
+            return Ok(());
+        }
+        let mut next = self.retained_images.clone();
+        if !next.record_image_disk(&repository_key(reference), image_disk_id.to_owned()) {
+            return Ok(());
+        }
+        let Ok(encoded) = next.encode() else {
             return Ok(());
         };
         self.store.put_retained_images(Some(&encoded))?;

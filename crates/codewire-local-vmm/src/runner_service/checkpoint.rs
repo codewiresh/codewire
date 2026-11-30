@@ -116,6 +116,16 @@ impl RunnerRpc {
                     platform_bound_secrets: crate::runner::BootRecords::platform_to_proto(
                         boot.bound_secrets.platform.clone(),
                     ),
+                    image_disk_id: boot
+                        .image_disk
+                        .as_ref()
+                        .map(|disk| disk.image_disk_id().to_owned())
+                        .unwrap_or_default(),
+                    image_disk_build_id: boot
+                        .image_disk
+                        .as_ref()
+                        .map(|disk| disk.build_id().to_owned())
+                        .unwrap_or_default(),
                 }),
                 resume_failed: capture.resume_failed,
             };
@@ -204,7 +214,11 @@ pub(super) fn parse_checkpoint_boot(
             .transpose()?,
         daemon_vsock_port: bindings.daemon_vsock_port,
         intercept: bindings.intercept,
-        image_disk: None,
+        image_disk: start_request::parse_image_disk(
+            &bindings.image_disk_id,
+            &bindings.image_disk_build_id,
+        )?
+        .map(|disk| crate::runner::CheckpointImageDisk::from(&disk)),
         bound_secrets: crate::runner::BootRecords {
             local: crate::runner::records_from_proto(bindings.bound_secrets.clone()),
             platform: crate::runner::BootRecords::platform_from_proto(

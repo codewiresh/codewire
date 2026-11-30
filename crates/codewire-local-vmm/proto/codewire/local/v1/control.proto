@@ -723,6 +723,10 @@ message CheckpointBootBindings {
   // The captured boot's sealed record of its platform sources' bound
   // secrets (#4003), which a restore keeps and its delegation carries back.
   PlatformBootRecord platform_bound_secrets = 9;
+  // The shared read-only image disk this boot's overlay sits on (#4646).
+  // Both empty for a combined-root boot; both set together otherwise.
+  string image_disk_id = 10;
+  string image_disk_build_id = 11;
 }
 
 message CheckpointVmResponse {
@@ -1528,6 +1532,11 @@ message StartVmRequest {
   // holds it, unchanged, for the boot's brokers and its VM checkpoints.
   // Absent for a boot that has none.
   PlatformBootRecord platform_bound_secrets = 34;
+  // Shared read-only image disk identity and build id (#4646; runner
+  // protocol 19). Both empty for a combined-root boot; both set together
+  // otherwise, and the runner admits the stored disk itself.
+  string image_disk_id = 35;
+  string image_disk_build_id = 36;
 }
 
 // A boot's sealed record of its platform sources' secrets

@@ -21,7 +21,7 @@ Updated 2026-11-25.
 | `local-vm-git-mounted` | not yet observed ([local-vm-git.md](local-vm-git.md), #5478) | not yet observed |
 | `mac-vm-indexed-root` | the warning observed on a development build of #5831 (84a45bb16); a completed create not yet observed | not yet observed |
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
-| `mac-vm-image-disk` | not yet observed (#4646 trial branch) | not yet observed |
+| `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
 
 ## Before the walk
 
@@ -478,12 +478,11 @@ Issues: #5900.
   - The same after a VM that completes its create, and after
     `cw --local start` of a VM made before #5900: not yet observed.
 
-## 9. `mac-vm-image-disk`: one shared image disk per image (#4646)
+## 9. `mac-vm-image-disk`: one shared image disk per image (#4646, #6825)
 
-On the #4646 trial branch only: a built `cw` from `feat/image-disk-4646`.
 The design is `private-docs: designs/2026-11-14-local-shared-image-disk.md`.
 The Linux twin is `linux-vm-image-disk` in [local-vm-linux.md](local-vm-linux.md);
-on the Mac the builder runs under the VZ helper.
+on the Mac the builder runs under the VZ helper (`cw __native-image-builder`).
 
 - **Entry points:** `cw create --local`.
 - **States to exercise:**
@@ -500,4 +499,26 @@ on the Mac the builder runs under the VZ helper.
   - the second create's time is recorded with no build;
   - a file written under `/usr` in A is absent in B;
   - S0's `guest_stages` and `vm_started` lines give the times.
-- **Observed:** not yet observed.
+- **Observed:**
+  - macOS 27.2.1 (Apple M3 Max), a development build of #6825 with the
+    released `v0.4.43` local runtime, 2026-11-30, in isolated `.noindex`
+    scratch roots (#6825):
+    - First create of the default workspace image built the shared image disk
+      once (`image_disk_built elapsed_ms=61779–62593`, sealed mode `0400`,
+      6.0 GB) and booted over `CWIMAGE1` (`start_vm` 6.2 s).
+    - Subsequent creates from the cached default workspace image reused the
+      shared disk (`image_disk_cached`) with no build in **7.99–8.19 s**
+      (down from **71.1–71.4 s** on `cw v0.4.43`; `setup_header_ready` to
+      `root_layers_ready` dropped from 57.9 s to 38–43 ms; per-VM disk
+      footprint 681 MB).
+    - Two concurrent VMs sharing the image disk verified `/usr` overlay
+      isolation (`sudo touch /usr/share/cw-bench-isolation-probe` in VM 1
+      absent in VM 2).
+    - After removing all VMs, the image disk remained retained and the next
+      create reused it in 9.3 s; `cw prune --local --yes` removed the
+      unreferenced image disks cleanly.
+    - Removing a stopped VM's image disk by hand caused `cw --local start` to
+      fail closed with `start_image_disk` (exit 1, VM stayed `stopped`).
+    - A CombinedRoot VM created with `cw v0.4.43` started and ran commands
+      cleanly under the new `cw`.
+    - Not yet observed: killing a builder mid-build and verifying retry.

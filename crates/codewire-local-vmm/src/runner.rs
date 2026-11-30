@@ -108,8 +108,8 @@ mod front_door;
 mod hosted;
 #[cfg(target_os = "linux")]
 pub use hosted::{HostedSendError, SuspendControl};
-#[cfg(target_os = "linux")]
-mod image_builder;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod image_builder;
 mod intercept;
 mod mesh_processes;
 use mesh_processes::{spawn_mesh_enrollment_process, spawn_mesh_transport_process};
@@ -3734,11 +3734,6 @@ fn validate_request(request: &CreateVmRequest) -> Result<(), RunnerError> {
     {
         return Err(RunnerError::InvalidRequest);
     }
-    // An image disk boots on Linux only until the Mac's is built (#4646).
-    #[cfg(target_os = "macos")]
-    if request.image_disk.is_some() {
-        return Err(RunnerError::InvalidRequest);
-    }
     Ok(())
 }
 
@@ -4867,16 +4862,8 @@ mod tests {
             image_disk_id: "d".repeat(64),
             build_id: "e".repeat(32),
         });
-        #[cfg(target_os = "linux")]
-        {
-            assert!(validate_request(&valid).is_ok());
-            assert!(seed(&valid).image_disk());
-        }
-        #[cfg(target_os = "macos")]
-        assert!(matches!(
-            validate_request(&valid),
-            Err(RunnerError::InvalidRequest)
-        ));
+        assert!(validate_request(&valid).is_ok());
+        assert!(seed(&valid).image_disk());
         for (image_disk_id, build_id) in [
             ("D".repeat(64), "e".repeat(32)),
             ("../disk".to_owned(), "e".repeat(32)),

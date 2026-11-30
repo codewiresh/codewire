@@ -147,13 +147,7 @@ impl VmPaths {
 
     pub fn lock(&self) -> Result<VmLock, StateError> {
         let root = self.open_vm_root()?;
-        let opened = root
-            .create_regular(Path::new("vm.lock"), 0o600, false)
-            .map_err(StateError::from)?;
-        let held =
-            HeldFlock::try_lock(opened.into_file(), FlockOperation::NonBlockingLockExclusive)
-                .map_err(|_| StateError::AlreadyLocked)?;
-        Ok(VmLock(held))
+        VmLock::acquire_in(&root)
     }
 
     /// Removes endpoints a previous run left; the caller holds the VM lock,
@@ -282,6 +276,16 @@ impl std::fmt::Debug for VmLock {
 }
 
 impl VmLock {
+    pub(crate) fn acquire_in(root: &PrivateRoot) -> Result<Self, StateError> {
+        let opened = root
+            .create_regular(Path::new("vm.lock"), 0o600, false)
+            .map_err(StateError::from)?;
+        let held =
+            HeldFlock::try_lock(opened.into_file(), FlockOperation::NonBlockingLockExclusive)
+                .map_err(|_| StateError::AlreadyLocked)?;
+        Ok(Self(held))
+    }
+
     pub fn file(&self) -> &File {
         self.0.file()
     }

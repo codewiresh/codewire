@@ -38,6 +38,31 @@ pub(crate) struct NativeRunnerArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct NativeImageBuilderArgs {
+    #[arg(long)]
+    pub(crate) engine_state_root: PathBuf,
+    #[arg(long)]
+    pub(crate) artifact_generation: String,
+    #[arg(long)]
+    pub(crate) work_name: String,
+    #[arg(long)]
+    pub(crate) staged_name: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn run_native_image_builder(args: NativeImageBuilderArgs) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    codewire_local_vmm::serve_image_builder(codewire_local_vmm::ImageBuilderEntrypointConfig {
+        engine_state_root: args.engine_state_root,
+        artifact_generation: args.artifact_generation,
+        work_name: args.work_name,
+        staged_name: args.staged_name,
+    })
+    .await
+    .context("run native image disk builder")
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct NativeNetworkWorkerArgs {
     #[arg(long)]
     pub(crate) environment_id: String,

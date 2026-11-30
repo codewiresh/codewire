@@ -641,6 +641,9 @@ enum Command {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__native-runner", hide = true)]
     NativeRunner(NativeRunnerArgs),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(name = "__native-image-builder", hide = true)]
+    NativeImageBuilder(NativeImageBuilderArgs),
     /// The one container of a `standard` sandbox Pod: boots its VM (#5602).
     /// It takes no arguments; admission pins the image and its entrypoint.
     #[cfg(target_os = "linux")]
@@ -1176,6 +1179,8 @@ where
         Command::NativeSupervisor(args) => run_native_supervisor(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::NativeRunner(args) => run_native_runner(args).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::NativeImageBuilder(args) => run_native_image_builder(args).await,
         #[cfg(target_os = "linux")]
         Command::PodRuntime => run_pod_runtime().await,
         #[cfg(target_os = "linux")]

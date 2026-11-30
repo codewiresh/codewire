@@ -302,12 +302,17 @@ impl Manifest {
         let mut content = BTreeMap::new();
         retain_image_content(&mut content, &self.root_generation.image)?;
         retain_workspace_plan_content(&mut content, &self.workspace_plan)?;
+        let mut image_disks = BTreeSet::new();
+        if let Some(disk) = &self.root_generation.image_disk {
+            image_disks.insert(disk.image_disk_id.clone());
+        }
         Ok(Retained {
             artifact_generations: BTreeSet::from([self
                 .root_generation
                 .artifact_generation()?
                 .to_owned()]),
             content,
+            image_disks,
         })
     }
 }
@@ -746,6 +751,7 @@ pub(super) fn retain(
     config: &NativeRuntimeConfig,
     content: &mut BTreeMap<Sha256Digest, u64>,
     artifacts: &mut BTreeSet<String>,
+    image_disks: &mut BTreeSet<String>,
 ) -> Result<(), SupervisorError> {
     // The guard is released before a miss reads the record, which may
     // publish it again.
@@ -757,7 +763,9 @@ pub(super) fn retain(
                 retained_cache().insert(config.root.clone(), retained.clone());
                 retained
             }
-            Retention::Everything => return retain_everything(config, content, artifacts),
+            Retention::Everything => {
+                return retain_everything(config, content, artifacts, image_disks);
+            }
         },
     };
     for (digest, size) in retained.content {
@@ -765,6 +773,11 @@ pub(super) fn retain(
     }
     for generation in retained.artifact_generations {
         retain_artifact_generation(artifacts, &generation)?;
+    }
+    for id in retained.image_disks {
+        if valid_sha256(&id) {
+            image_disks.insert(id);
+        }
     }
     Ok(())
 }
@@ -855,6 +868,7 @@ fn retention_from_manifests(engine_root: &Path) -> Result<Retained, SupervisorEr
         let retained = manifest.retained()?;
         all.artifact_generations
             .extend(retained.artifact_generations);
+        all.image_disks.extend(retained.image_disks);
         for (digest, size) in retained.content {
             all.content.entry(digest).or_insert(size);
         }
@@ -870,6 +884,7 @@ fn retain_everything(
     config: &NativeRuntimeConfig,
     content: &mut BTreeMap<Sha256Digest, u64>,
     artifacts: &mut BTreeSet<String>,
+    image_disks: &mut BTreeSet<String>,
 ) -> Result<(), SupervisorError> {
     let engine = config.engine_root();
     let generations = engine.join("runtime-artifacts").join("generations");
@@ -898,6 +913,12 @@ fn retain_everything(
             source,
         })?;
         content.entry(digest).or_insert(metadata.len());
+    }
+    let disks = engine.join("image-disks").join("disks");
+    for entry in listing(&disks)? {
+        if let Some(id) = entry.file_name().to_str().filter(|name| valid_sha256(name)) {
+            image_disks.insert(id.to_owned());
+        }
     }
     Ok(())
 }
@@ -994,6 +1015,11 @@ pub(super) async fn place_disks(
     })
     .await
     .map_err(|_| SupervisorError::WorkspaceProvisionTask)??;
+    // Hold the per-image lock while recording the restored workspace generation
+    // so collection cannot remove the disk in between (#4646 condition 5).
+    let _image_disk_lock =
+        super::image_disks::admit_restored(&supervisor.config.engine_root(), &root_generation)
+            .await?;
     // ProvisionWorkspace is an idempotent external effect: the tree is
     // published, then its root generation recorded (again, identically,
     // on a replay), then the ordinary checkpoint taken.

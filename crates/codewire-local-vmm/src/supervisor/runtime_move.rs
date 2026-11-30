@@ -230,11 +230,10 @@ impl Supervisor {
     pub(super) async fn stage_start_generation(
         &self,
         name: &str,
-    ) -> Result<StagedStart, SupervisorError> {
+    ) -> Result<(StagedStart, Option<crate::image_disk::ImageDiskLock>), SupervisorError> {
         let Some(installed) = self.installed_runtime_generation(name).await? else {
-            return Ok(StagedStart::Generation(
-                self.stage_workspace_generation(name).await?,
-            ));
+            let (generation, lock) = self.stage_workspace_generation(name).await?;
+            return Ok((StagedStart::Generation(generation), lock));
         };
         let InstalledRuntime {
             artifact_generation,
@@ -242,11 +241,14 @@ impl Supervisor {
             generation,
         } = installed;
         if let Some(generation) = generation {
-            return Ok(StagedStart::Moved {
-                artifact_generation,
-                catalog_generation,
-                generation,
-            });
+            return Ok((
+                StagedStart::Moved {
+                    artifact_generation,
+                    catalog_generation,
+                    generation,
+                },
+                None,
+            ));
         }
         self.update_environment(name, |environment| {
             environment.active_artifact_generation = Some(artifact_generation);
@@ -257,9 +259,8 @@ impl Supervisor {
             }
             Ok(())
         })?;
-        Ok(StagedStart::Generation(
-            self.stage_workspace_generation(name).await?,
-        ))
+        let (generation, lock) = self.stage_workspace_generation(name).await?;
+        Ok((StagedStart::Generation(generation), lock))
     }
 
     /// A restart of a running `name` whose assets speak an earlier ABI
@@ -378,13 +379,14 @@ pub(super) fn moved_generation(
     active: &WorkspaceGenerationRecord,
     artifact_generation: &str,
 ) -> Result<WorkspaceGenerationRecord, SupervisorError> {
-    Ok(WorkspaceGenerationRecord::new_with_skill_snapshot(
+    Ok(WorkspaceGenerationRecord::new_with_image_disk(
         active.project_spec_json.as_bytes(),
         active.project_sha256.clone(),
         artifact_generation.to_owned(),
         active.image.clone(),
         active.root_disk_bytes,
         active.skill_snapshot.clone(),
+        active.image_disk.clone(),
     )?)
 }
 

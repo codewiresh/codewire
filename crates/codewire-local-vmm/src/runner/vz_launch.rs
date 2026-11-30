@@ -165,7 +165,7 @@ impl CloudHypervisorRunner {
                     .cw_runtime_disk
                     .as_ref()
                     .map(|disk| disk.path.as_path()),
-                image: None,
+                image: prepared.image_disk.as_ref().map(|disk| disk.path.as_path()),
             },
             admitted_shares(&prepared.direct_shares)?,
             &prepared.paths.vsock_socket,

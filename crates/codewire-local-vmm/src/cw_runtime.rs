@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use codewire_cw_release::sha256::Sha256;
 use codewire_vmm_guest_probe::cw_runtime::{
     CW_RUNTIME_MAX_CATALOG, CW_RUNTIME_MAX_PACK, CW_RUNTIME_MAX_VERSIONS, CwRuntimeCatalog,
-    CwRuntimeProvenance, decode_runtime_pack,
+    CwRuntimeProvenance, decode_runtime_pack_with_sha256,
 };
 pub use codewire_vmm_guest_probe::cw_runtime_live::{RuntimeSelection, SelectionOutcome};
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ impl AdmittedCwRuntimeAsset {
     /// `pack_sha256` is the hash of `bytes`, computed once by the caller.
     fn decode(bytes: Vec<u8>, pack_sha256: String) -> Result<Self, CwRuntimeError> {
         let (provenance, decoded) =
-            decode_runtime_pack(&bytes).map_err(CwRuntimeError::InvalidCatalog)?;
+            decode_runtime_pack_with_sha256(&bytes, sha).map_err(CwRuntimeError::InvalidCatalog)?;
         let (payload, payload_offset) = match decoded {
             std::borrow::Cow::Borrowed(slice) => (None, bytes.len() - slice.len()),
             std::borrow::Cow::Owned(owned) => (Some(owned), 0),
@@ -298,12 +298,26 @@ impl CwRuntimeStore {
         check_deadline(deadline)?;
         if !present {
             publish_exact(&self.assets, Path::new(&name), &asset.bytes)?;
+            let stored = self.read_asset(&asset.provenance.payload.sha256)?;
+            if stored.pack_sha256 != asset.pack_sha256 || stored.provenance != asset.provenance {
+                return Err(CwRuntimeError::AssetCollision);
+            }
+            return Ok(stored);
         }
-        let stored = self.read_asset(&asset.provenance.payload.sha256)?;
-        if stored.pack_sha256 != asset.pack_sha256 || stored.provenance != asset.provenance {
+        // The source pack was already decoded and verified above; matching the
+        // stored file's exact size and SHA-256 proves byte-for-byte identity
+        // without allocating or decoding the 200+ MB pack a second time.
+        let expected_size =
+            u64::try_from(asset.bytes.len()).map_err(|_| CwRuntimeError::InvalidAsset)?;
+        let opened = self
+            .assets
+            .open_regular(Path::new(&name), false, None, false, Some(0o400))?;
+        if opened.identity().size != expected_size
+            || hash_file(opened.into_file(), expected_size, deadline)? != asset.pack_sha256
+        {
             return Err(CwRuntimeError::AssetCollision);
         }
-        Ok(stored)
+        Ok(asset)
     }
 
     pub(crate) fn read_asset(
@@ -325,6 +339,34 @@ impl CwRuntimeStore {
             return Err(CwRuntimeError::InvalidAsset);
         }
         Ok(asset)
+    }
+
+    /// Fast path when the caller just admitted `active` with no retained
+    /// history: checks whether its catalog disk already exists before falling
+    /// back to [`Self::prepare_catalog`], avoiding a redundant read of the
+    /// stored pack.
+    pub fn prepare_catalog_for_admitted(
+        &self,
+        active: &AdmittedCwRuntimeAsset,
+    ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
+        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        let _publication = self.acquire_publication_until(deadline)?;
+        self.recover_abandoned(deadline)?;
+        let catalog = CwRuntimeCatalog {
+            schema_version: 1,
+            active_sha256: active.provenance.payload.sha256.clone(),
+            runtimes: vec![active.provenance.clone()],
+        };
+        let catalog_bytes = catalog.encode().map_err(CwRuntimeError::InvalidCatalog)?;
+        let generation = sha(&catalog_bytes);
+        match self.open_catalog_until(&generation, deadline) {
+            Ok(disk) => Ok(disk),
+            Err(error) if error.is_not_found() => {
+                drop(_publication);
+                self.prepare_catalog(&active.provenance, &BTreeMap::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Admission and catalog construction occur before a lifecycle disruption.

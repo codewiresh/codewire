@@ -77,10 +77,12 @@ const RUNNER_WATCH_BUFFER: usize = 8;
 //     last_wake_duration_ms.
 // 17: HibernateVm writes guest memory and device state into checkpoints/in and
 //     ends the VMM (Linux only, #5529).
+// 19: StartVmRequest and CheckpointBootBindings carry image_disk_id and
+//     image_disk_build_id for shared read-only image disks (#4646, #6825).
 /// The protocol a runner speaks, and the only one [`RunnerClient`] admits.
 /// A local credential authority reports it for the brokers it starts, which
 /// connect as that client (#5238).
-pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 18;
+pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 19;
 const RUNNER_PROTOCOL_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const RUNNER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) const RUNNER_SERVER_DRAIN_TIMEOUT: std::time::Duration =
@@ -129,8 +131,9 @@ use start_error::{network_start_error_code, prepare_error_code};
 use start_request::{
     map_host_port_error, parse_cw_runtime_catalog_generation,
     parse_cw_runtime_moved_from_generation, parse_direct_shares, parse_environment_id,
-    parse_environment_projection, parse_host_ports, parse_managed_credential_clients,
-    parse_mesh_attachment, parse_setup_binding, parse_skill_snapshot, start_network_policy,
+    parse_environment_projection, parse_host_ports, parse_image_disk,
+    parse_managed_credential_clients, parse_mesh_attachment, parse_setup_binding,
+    parse_skill_snapshot, start_network_policy,
 };
 
 #[derive(Clone)]
@@ -918,6 +921,7 @@ impl EnvironmentRunnerService for RunnerRpc {
         let environment_projection_sha256 = parse_environment_projection(&request)?;
         let cw_runtime_catalog_generation = parse_cw_runtime_catalog_generation(&request)?;
         let cw_runtime_moved_from_generation = parse_cw_runtime_moved_from_generation(&request)?;
+        let image_disk = parse_image_disk(&request.image_disk_id, &request.image_disk_build_id)?;
         let managed_credential_clients = parse_managed_credential_clients(&request)?;
         let interception = start_request::parse_interception(&request)?;
         let checkpoint = checkpoint::parse_checkpoint_boot(&request)?;
@@ -971,7 +975,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                 managed_credential_clients,
                 cw_runtime_catalog_generation,
                 cw_runtime_moved_from_generation,
-                image_disk: None,
+                image_disk,
                 network_policy,
                 udp_peers: Vec::new(),
                 intercepts,

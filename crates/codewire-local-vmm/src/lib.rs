@@ -397,6 +397,10 @@ pub use direct_share::{DirectShareRequest, workspace_source_refusal};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use host::process::{LiveProcess, ProcessIdentity, RecoveryError};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use runner::image_builder::{
+    ImageBuildError, ImageBuilderEntrypointConfig, serve_image_builder,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use runner::{
     CloudHypervisorRunner, CreateVmRequest, ExitClass, PreparedVm, RecoveredVm, RunnerConfig,
     RunnerError, RunningVm,

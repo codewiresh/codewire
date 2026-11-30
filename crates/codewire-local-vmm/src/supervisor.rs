@@ -25,6 +25,7 @@ mod hibernate;
 mod hibernate_ports;
 pub mod identity;
 mod idle_sleep;
+mod image_disks;
 mod local_https;
 mod managed_runtime;
 mod metadata;
@@ -105,7 +106,7 @@ use crate::oci::{
     RegistryResolverError, ResolvedDescriptor, ResolvedImage, Sha256Digest,
 };
 use crate::runner_service::{RunnerClient, RunnerServiceError};
-use crate::setup_pack::{SetupPackError, SetupPackRequest, ensure_setup_pack};
+use crate::setup_pack::SetupPackError;
 use crate::skill_snapshot::{
     SkillSnapshotPreparationError, SkillSnapshotRequest, cleanup_interrupted_skill_snapshot,
     prepare_skill_snapshot,
@@ -220,6 +221,8 @@ struct PreparedWorkspaceBoot {
     setup_total_bytes: u64,
     setup_header_sha256: String,
     skill_snapshot_sha256: String,
+    image_disk_id: String,
+    image_disk_build_id: String,
 }
 
 #[derive(Clone)]
@@ -833,6 +836,7 @@ struct SupervisorCore {
 struct CollectionRetained {
     content: BTreeMap<Sha256Digest, u64>,
     artifacts: BTreeSet<String>,
+    image_disks: BTreeSet<String>,
 }
 
 /// Remove from the content and runtime-artifact stores what `retained` does
@@ -848,6 +852,7 @@ fn collect_stores(
     let _collected = artifacts
         .collect_unreferenced(&retained.artifacts)
         .map_err(artifact_store_error)?;
+    image_disks::collect_unreferenced(&engine, &retained.image_disks)?;
     Ok(())
 }
 
@@ -2261,17 +2266,23 @@ impl Supervisor {
 
     /// The workspace generation a first boot stages, or `None` when one is
     /// already active or staged. [`record_staged_workspace_generation`]
-    /// records it.
+    /// records it while holding the returned per-image lock, if any.
     async fn stage_workspace_generation(
         &self,
         name: &str,
-    ) -> Result<Option<WorkspaceGenerationRecord>, SupervisorError> {
+    ) -> Result<
+        (
+            Option<WorkspaceGenerationRecord>,
+            Option<crate::image_disk::ImageDiskLock>,
+        ),
+        SupervisorError,
+    > {
         let (project_json, project_sha256, artifact_generation) = {
             let environment = self.environment(name)?;
             if environment.active_workspace_generation.is_some()
                 || environment.staging_workspace_generation.is_some()
             {
-                return Ok(None);
+                return Ok((None, None));
             }
             (
                 environment
@@ -2308,6 +2319,16 @@ impl Supervisor {
         let image = self
             .resolve_workspace_image(name, &reference, &content, pinned)
             .await?;
+        let resolved_disk =
+            image_disks::resolve_or_build(self, &artifact_generation, &image).await?;
+        let (image_disk, lock) = match resolved_disk {
+            Some((disk, lock)) => {
+                self.core()
+                    .record_retained_image_disk(&reference, &disk.image_disk_id)?;
+                (Some(disk), Some(lock))
+            }
+            None => (None, None),
+        };
         let resolution = self.core().spawn_skill_snapshot_resolution(
             name,
             &project,
@@ -2318,26 +2339,32 @@ impl Supervisor {
         let skill_snapshot = resolution
             .await
             .map_err(|_| SupervisorError::WorkspaceGenerationProvisionTask)??;
-        WorkspaceGenerationRecord::new_with_skill_snapshot(
+        let record = WorkspaceGenerationRecord::new_with_image_disk(
             &project_json,
             project_sha256.to_owned(),
             artifact_generation,
             image,
             DEFAULT_OCI_ROOT_DISK_BYTES,
             skill_snapshot,
-        )
-        .map(Some)
-        .map_err(Into::into)
+            image_disk,
+        )?;
+        Ok((Some(record), lock))
     }
 
     /// The runtime artifacts and workspace generation an update stages, or
     /// `None` when they are already staged. [`record_staged_workspace_update`]
-    /// records them.
+    /// records them while holding the returned per-image lock, if any.
     async fn stage_workspace_update(
         &self,
         name: &str,
         parameters: &WorkspaceTransitionParameters,
-    ) -> Result<Option<(String, WorkspaceGenerationRecord)>, SupervisorError> {
+    ) -> Result<
+        (
+            Option<(String, WorkspaceGenerationRecord)>,
+            Option<crate::image_disk::ImageDiskLock>,
+        ),
+        SupervisorError,
+    > {
         let WorkspaceTransitionIntent::Update {
             project_spec_json,
             project_spec_sha256,
@@ -2355,16 +2382,20 @@ impl Supervisor {
         }
         if environment.staging_workspace_generation.is_some() {
             workspace_transition_requires_boot(&environment, parameters)?;
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let project: codewire_project::ProjectSpec =
             serde_json::from_slice(project_spec_json).map_err(|_| SupervisorError::InvalidState)?;
-        let (artifact_generation, image, root_disk_bytes) = if parameters.refresh_skills {
+        let (artifact_generation, image, root_disk_bytes, image_disk, lock) = if parameters
+            .refresh_skills
+        {
             (
                 active.artifact_generation.clone(),
                 active.image.clone(),
                 active.root_disk_bytes,
+                active.image_disk.clone(),
+                None,
             )
         } else {
             let reference = RegistryReference::parse(&project.image)?;
@@ -2375,7 +2406,22 @@ impl Supervisor {
             let image = self
                 .resolve_workspace_image(name, &reference, &content, pinned)
                 .await?;
-            (artifact_generation, image, DEFAULT_OCI_ROOT_DISK_BYTES)
+            let (image_disk, lock) =
+                match image_disks::resolve_or_build(self, &artifact_generation, &image).await? {
+                    Some((disk, lock)) => {
+                        self.core()
+                            .record_retained_image_disk(&reference, &disk.image_disk_id)?;
+                        (Some(disk), Some(lock))
+                    }
+                    None => (None, None),
+                };
+            (
+                artifact_generation,
+                image,
+                DEFAULT_OCI_ROOT_DISK_BYTES,
+                image_disk,
+                lock,
+            )
         };
         let plan_generation = match active.skill_snapshot.as_ref() {
             Some(snapshot) => snapshot
@@ -2394,15 +2440,16 @@ impl Supervisor {
         let skill_snapshot = resolution
             .await
             .map_err(|_| SupervisorError::WorkspaceGenerationProvisionTask)??;
-        let generation = WorkspaceGenerationRecord::new_with_skill_snapshot(
+        let generation = WorkspaceGenerationRecord::new_with_image_disk(
             project_spec_json,
             project_spec_sha256.clone(),
             artifact_generation.clone(),
             image,
             root_disk_bytes,
             skill_snapshot,
+            image_disk,
         )?;
-        Ok(Some((artifact_generation, generation)))
+        Ok((Some((artifact_generation, generation)), lock))
     }
 }
 
@@ -2893,7 +2940,8 @@ impl Supervisor {
                 }
                 LifecycleEffect::StageWorkspaceGeneration => {
                     let _writer = self.begin_staging(&request.name).await?;
-                    let staged = self.stage_start_generation(&request.name).await?;
+                    let (staged, _image_disk_lock) =
+                        self.stage_start_generation(&request.name).await?;
                     operation = self.commit_operation(&operation, |next_state| {
                         staged.record(next_state, &request.name)
                     })?;
@@ -4393,7 +4441,7 @@ impl Supervisor {
             let store = CwRuntimeStore::create(&engine)?;
             let asset = store.admit_source(&source)?;
             store
-                .prepare_catalog(&asset.provenance, &BTreeMap::new())
+                .prepare_catalog_for_admitted(&asset)
                 .map(|disk| Some(disk.generation))
         })
         .await
@@ -4535,6 +4583,8 @@ impl Supervisor {
             environment_projection_sha256,
             managed_credential_clients: managed_credential_clients.encode().to_owned(),
             checkpoint: None,
+            image_disk_id: workspace.image_disk_id,
+            image_disk_build_id: workspace.image_disk_build_id,
             ..egress.start_request(credential_placeholders)
         };
         let mut start_request = checkpoints::attach_boot(self, operation_id, start_request)?;
@@ -4961,16 +5011,27 @@ impl Supervisor {
                         .map(checkpoints::start_payload_checkpoint)
                         .transpose()?
                         .flatten();
-                    let staged = match restore {
-                        Some(checkpoint) => runtime_move::StagedStart::Generation(
-                            checkpoints::place_in_place(
+                    let (staged, _image_disk_lock) = match restore {
+                        Some(checkpoint) => {
+                            let placed = checkpoints::place_in_place(
                                 self,
                                 name,
                                 checkpoint,
                                 operation.operation_id,
                             )
-                            .await?,
-                        ),
+                            .await?;
+                            let lock = match placed.as_ref() {
+                                Some(generation) => {
+                                    image_disks::admit_restored(
+                                        &self.config.engine_root(),
+                                        generation,
+                                    )
+                                    .await?
+                                }
+                                None => None,
+                            };
+                            (runtime_move::StagedStart::Generation(placed), lock)
+                        }
                         None => self.stage_start_generation(name).await?,
                     };
                     operation = self.commit_operation(&operation, |next_state| {
@@ -5666,7 +5727,8 @@ impl Supervisor {
                 {
                     validate_workspace_transition_start(&self.environment(name)?, &parameters)?;
                     let _writer = self.begin_staging(name).await?;
-                    let staged = self.stage_workspace_update(name, &parameters).await?;
+                    let (staged, _image_disk_lock) =
+                        self.stage_workspace_update(name, &parameters).await?;
                     operation = self.commit_operation(&operation, |next_state| {
                         record_staged_workspace_update(next_state, name, &parameters, staged)
                     })?;
@@ -8974,25 +9036,13 @@ fn prepare_workspace_boot(
         }
         Err(error) => return Err(error.into()),
     };
-    let setup = if staging || root.created {
-        let project_json = workspace.project_spec_json()?;
-        let engine = PrivateRoot::open(engine_state_root)?;
-        let content = ContentStore::create(&engine)?;
-        Some(ensure_setup_pack(
-            engine_state_root,
-            environment.id,
-            &content,
-            SetupPackRequest {
-                project_json,
-                project_sha256: &workspace.project_sha256,
-                storage_generation: &root_generation,
-                root_generation: &workspace.root_generation,
-                image: &workspace.image,
-            },
-        )?)
-    } else {
-        None
-    };
+    let (setup, image_disk_id, image_disk_build_id) = image_disks::prepare_boot_setup(
+        engine_state_root,
+        environment.id,
+        workspace,
+        &root_generation,
+        staging || root.created,
+    )?;
     let setup_root_generation = setup
         .as_ref()
         .map(|_| setup_root_generation)
@@ -9007,6 +9057,8 @@ fn prepare_workspace_boot(
             .map(|pack| pack.header_sha256.to_string())
             .unwrap_or_default(),
         skill_snapshot_sha256,
+        image_disk_id,
+        image_disk_build_id,
     })
 }
 
@@ -10256,6 +10308,10 @@ pub enum SupervisorError {
     SkillSnapshot(#[from] SkillSnapshotPreparationError),
     #[error("workspace generation identity is invalid")]
     WorkspaceGeneration,
+    #[error(transparent)]
+    ImageDisk(#[from] crate::image_disk::ImageDiskError),
+    #[error(transparent)]
+    ImageBuild(#[from] crate::ImageBuildError),
     #[error(transparent)]
     Generation(#[from] GenerationError),
     #[error(transparent)]

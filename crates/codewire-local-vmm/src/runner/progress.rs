@@ -13,9 +13,7 @@ pub(super) enum NetworkProgressAttemptError {
 pub(super) enum NetworkProgressGoal {
     NetworkReady,
     Terminal,
-    /// An image disk builder's layers are ready (#4646). Linux builds image
-    /// disks first.
-    #[cfg(target_os = "linux")]
+    /// An image disk builder's layers are ready (#4646).
     LayersReady,
 }
 
@@ -89,7 +87,6 @@ pub(super) async fn wait_for_network_progress_attempt(
                     frame.stage >= GuestBootStage::RootGenerationReady
                 }
                 NetworkProgressGoal::Terminal => frame.stage.is_terminal(),
-                #[cfg(target_os = "linux")]
                 NetworkProgressGoal::LayersReady => frame.stage >= GuestBootStage::RootLayersReady,
             }
         {
