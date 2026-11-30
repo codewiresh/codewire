@@ -88,6 +88,7 @@ fn attachment_reconnect_budget_is_bounded_and_resets_on_output_progress() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_session_default_working_dir_uses_the_recorded_project_intent() {
+    use super::sessions::target::native_environment_session_working_dir;
     let environment = codewire_local_vmm::control::v1::Environment {
         name: "native".to_owned(),
         working_directory: "/workspace/github".to_owned(),
@@ -111,6 +112,7 @@ fn native_session_default_working_dir_uses_the_recorded_project_intent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn selected_native_session_target_accepts_only_its_name_or_exact_id() {
+    use super::sessions::target::native_session_request_matches;
     let environment = codewire_local_vmm::control::v1::Environment {
         id: "8fc6e44a-047a-4e65-8e56-26df709fee44".to_owned(),
         name: "native".to_owned(),
@@ -128,6 +130,7 @@ fn selected_native_session_target_accepts_only_its_name_or_exact_id() {
 #[cfg(target_os = "linux")]
 #[test]
 fn selected_native_session_target_refuses_a_replacement_named_as_the_deleted_uuid() {
+    use super::sessions::target::native_session_request_matches;
     let old = "8fc6e44a-047a-4e65-8e56-26df709fee44";
     let replacement = codewire_local_vmm::control::v1::Environment {
         id: "d52a6f57-0f19-4b8c-b89b-b941abfc90b3".to_owned(),

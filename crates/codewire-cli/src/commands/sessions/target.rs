@@ -1,0 +1,542 @@
+//! Session environment target resolution. With an explicit `--local` or
+//! `--cloud`, lookups stay strictly inside that placement and `--cloud` never
+//! touches the local VM store (`dev_store::state_root`).
+
+use super::*;
+
+/// The environment a session operation addresses. With an explicit
+/// `--local` or `--cloud` a named environment is looked up only there and
+/// the selected environment must be there; it never falls back elsewhere.
+/// Commands that do not read a placement reach here with none.
+pub(super) async fn resolve_environment_session_target(
+    globals: &Globals,
+    environment: Option<&str>,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    resolve_environment_session_target_with(globals, &paths, &env, environment).await
+}
+
+pub(super) async fn resolve_environment_session_target_with(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    environment: Option<&str>,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    let Some(placement) = globals.placement else {
+        return resolve_unplaced_session_target(globals, paths, env, environment).await;
+    };
+    let target = match environment.and_then(trimmed_str) {
+        Some(requested) => {
+            let target =
+                resolve_named_execution_target(globals, paths, env, requested, Some(placement))
+                    .await?;
+            environment_session_target_from_current(globals, paths, env, target).await?
+        }
+        None => {
+            let selected = select_current_for_placement(paths, placement)?;
+            environment_session_target_from_current(globals, paths, env, selected).await?
+        }
+    };
+    let cloud = matches!(target, EnvironmentSessionTarget::Platform { .. });
+    match placement {
+        EnvironmentPlacement::Platform if !cloud => anyhow::bail!(
+            "the selected environment {} is not a cloud environment; name one with ENV or `--in ENV`, or drop --cloud",
+            target.current_target().name
+        ),
+        EnvironmentPlacement::Local if cloud => anyhow::bail!(
+            "the selected environment {} is a cloud environment; name a local one with ENV or `--in ENV`, or drop --local",
+            target.current_target().name
+        ),
+        _ => Ok(target),
+    }
+}
+
+/// Validates the saved `current_target` against an explicit `--local` or
+/// `--cloud` placement before any lookup runs, so `--cloud` never inspects the
+/// local VM store (`dev_store::state_root`) when nothing or a non-cloud
+/// environment is selected.
+pub(super) fn select_current_for_placement(
+    paths: &ResolvePaths,
+    placement: EnvironmentPlacement,
+) -> anyhow::Result<config::CurrentTargetConfig> {
+    let current = config::current_target(&paths.mesh_data_dir)?;
+    if is_unselected_target(&current) {
+        return Err(no_environment_selected());
+    }
+    let name = trimmed_str(&current.name).unwrap_or(&current.target_ref);
+    match (placement, current.kind.as_str()) {
+        (EnvironmentPlacement::Platform, "env") => Ok(current),
+        (EnvironmentPlacement::Platform, _) => anyhow::bail!(
+            "the selected environment {name} is not a cloud environment; name one with ENV or `--in ENV`, or drop --cloud"
+        ),
+        (EnvironmentPlacement::Local, "env") => anyhow::bail!(
+            "the selected environment {name} is a cloud environment; name a local one with ENV or `--in ENV`, or drop --local"
+        ),
+        (EnvironmentPlacement::Local, _) => Ok(current),
+    }
+}
+
+fn is_unselected_target(target: &config::CurrentTargetConfig) -> bool {
+    (target.kind == "local" && target.target_ref == "local")
+        || trimmed_str(&target.target_ref).is_none()
+}
+
+async fn resolve_unplaced_session_target(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    environment: Option<&str>,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    #[cfg(unix)]
+    if let Some(requested) = environment.and_then(trimmed_str) {
+        if let Some(environment) = resolve_host_reference(globals, requested, None).await? {
+            return Ok(EnvironmentSessionTarget::Host {
+                target: environment.current_target(),
+                environment,
+            });
+        }
+    } else if let Some(environment) = selected_host_environment()? {
+        return Ok(EnvironmentSessionTarget::Host {
+            target: environment.current_target(),
+            environment,
+        });
+    }
+    // The selected local VM, named again, is answered without asking the
+    // cloud. A local supervisor that cannot be asked only skips this: the
+    // lookup below still finds a cloud environment (#3560).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(requested) = environment.and_then(trimmed_str)
+        && let Ok(target) = config::current_target(&paths.mesh_data_dir)
+        && target.kind == "local"
+        && target.target_ref != "local"
+        && let Ok(Some(environment)) = native_environment(&target.target_ref).await
+        && native_session_request_matches(&environment, requested)
+    {
+        return Ok(native_session_target(environment));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if environment.and_then(trimmed_str).is_none()
+        && let Ok(target) = config::current_target(&paths.mesh_data_dir)
+        && !is_unselected_target(&target)
+    {
+        if target.kind != "local" {
+            return environment_session_target_from_current(globals, paths, env, target).await;
+        }
+        if let Some(environment) = native_environment(&target.target_ref).await? {
+            return Ok(native_session_target(environment));
+        }
+    }
+    let target = match environment.and_then(trimmed_str) {
+        Some(environment) => {
+            resolve_named_execution_target(globals, paths, env, environment, None).await?
+        }
+        None => config::current_target(&paths.mesh_data_dir)?,
+    };
+    environment_session_target_from_current(globals, paths, env, target).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn native_session_request_matches(
+    environment: &codewire_local_vmm::control::v1::Environment,
+    requested: &str,
+) -> bool {
+    if uuid::Uuid::parse_str(requested).is_ok() {
+        environment.id == requested
+    } else {
+        environment.name == requested || environment.id == requested
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn native_session_target(
+    environment: codewire_local_vmm::control::v1::Environment,
+) -> EnvironmentSessionTarget {
+    let working_dir = native_environment_session_working_dir(&environment);
+    let name = environment.name;
+    let environment_id = environment.id;
+    EnvironmentSessionTarget::NativeLocal {
+        target: config::CurrentTargetConfig {
+            kind: "local".to_string(),
+            target_ref: name.clone(),
+            name: name.clone(),
+        },
+        environment_id,
+        working_dir,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn native_environment_session_working_dir(
+    environment: &codewire_local_vmm::control::v1::Environment,
+) -> String {
+    trimmed_str(&environment.working_directory)
+        .unwrap_or(LOCAL_WORKSPACE_PATH)
+        .to_owned()
+}
+
+pub(super) async fn environment_session_target_from_current(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    target: config::CurrentTargetConfig,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    if is_unselected_target(&target) {
+        return Err(no_environment_selected());
+    }
+    match target.kind.as_str() {
+        #[cfg(unix)]
+        "host" => {
+            let environment = host_environment(&target.target_ref)?
+                .context("selected host environment no longer exists")?;
+            Ok(EnvironmentSessionTarget::Host {
+                target,
+                environment,
+            })
+        }
+        "local" => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let environment = native_environment(&target.target_ref)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the selected local VM {} no longer exists: select another with `cw use ENV`, or name one with `--in ENV`",
+                        target.name
+                    )
+                })?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            return Ok(native_session_target(environment));
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            anyhow::bail!("native local environments currently require Linux or macOS")
+        }
+        "env" => {
+            let platform = resolve_platform(globals, paths, env)?;
+            let orgs = organization_client(&platform)?.list_orgs().await?;
+            let environment_id = target.target_ref.clone();
+            let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
+            let client = codewire_client(&platform)?;
+            let host = place::environment_host(&client, &org_id, &environment_id).await;
+            Ok(EnvironmentSessionTarget::Platform {
+                target,
+                org_id,
+                environment_id,
+                host,
+                client: Box::new(client),
+            })
+        }
+        _ => Err(no_environment_selected()),
+    }
+}
+
+/// The repair for a session command with no environment named or selected.
+pub(super) fn no_environment_selected() -> anyhow::Error {
+    anyhow::anyhow!(
+        "no environment selected: select one with `cw use ENV`, or name it with `--in ENV`"
+    )
+}
+
+/// Every accessible environment within `globals.placement`, sorted, with whether
+/// it is running. `--cloud` never queries local VMs or host environments.
+pub(super) async fn attachment_environment_targets(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+) -> anyhow::Result<Vec<(config::CurrentTargetConfig, bool)>> {
+    let mut targets = Vec::new();
+    if globals.placement != Some(EnvironmentPlacement::Platform) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        targets.extend(native_environments().await?.into_iter().map(|environment| {
+            let running = environment.state
+                == codewire_local_vmm::control::v1::EnvironmentState::Running as i32;
+            let target = config::CurrentTargetConfig {
+                kind: "local".to_string(),
+                target_ref: environment.name.clone(),
+                name: environment.name,
+            };
+            (target, running)
+        }));
+        #[cfg(unix)]
+        targets.extend(
+            host_environments()?
+                .into_iter()
+                .map(|e| (e.current_target(), e.state == "running")),
+        );
+    }
+
+    if globals.placement != Some(EnvironmentPlacement::Local) {
+        match resolve_platform(globals, paths, env) {
+            Ok(platform) => {
+                let orgs = organization_client(&platform)?.list_orgs().await?;
+                let org_id = current_org_id(&platform, &orgs)?;
+                let environments = codewire_client(&platform)?
+                    .list_environments(codewire_client::ListEnvironmentsRequest {
+                        org_id,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(display_client_error)?
+                    .environments;
+                targets.extend(environments.into_iter().map(|environment| {
+                    let running = environment.state.as_known()
+                        == Some(codewire_client::EnvironmentState::Running);
+                    let target = config::CurrentTargetConfig {
+                        kind: "env".to_string(),
+                        target_ref: environment.id.clone(),
+                        name: trimmed_str(&environment.name)
+                            .unwrap_or(&environment.id)
+                            .to_string(),
+                    };
+                    (target, running)
+                }));
+            }
+            Err(error) if targets.is_empty() => return Err(error),
+            Err(_) => {}
+        }
+    }
+
+    targets.sort_by(|(left, _), (right, _)| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.target_ref.cmp(&right.target_ref))
+    });
+    Ok(targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::selection::{EnvironmentSelection, SelectionLocation};
+
+    fn scratch_paths() -> (tempfile::TempDir, ResolvePaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh_data_dir = dir.path().join("mesh");
+        let platform_config_dir = dir.path().join("platform");
+        std::fs::create_dir_all(&mesh_data_dir).unwrap();
+        std::fs::create_dir_all(&platform_config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&mesh_data_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let paths = ResolvePaths {
+            mesh_data_dir,
+            platform_config_dir,
+        };
+        (dir, paths)
+    }
+
+    fn cloud_globals() -> Globals {
+        Globals {
+            server: None,
+            member: None,
+            placement: Some(EnvironmentPlacement::Platform),
+            org: None,
+        }
+    }
+
+    fn local_globals() -> Globals {
+        Globals {
+            server: None,
+            member: None,
+            placement: Some(EnvironmentPlacement::Local),
+            org: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_session_target_without_name_never_touches_dev_store() {
+        let (_dir, paths) = scratch_paths();
+        let env = config::MapEnv::default();
+
+        // 1. Nothing selected: returns `no environment selected` without
+        // calling `dev_store::state_root` (which would fail on a dev build).
+        let error = resolve_environment_session_target_with(&cloud_globals(), &paths, &env, None)
+            .await
+            .err()
+            .expect("expected unselected error")
+            .to_string();
+        assert!(error.contains("no environment selected"), "{error}");
+        assert!(!error.contains("development build"), "{error}");
+        assert!(!error.contains("native-v1"), "{error}");
+
+        // 2. Local VM selected: refuses placement mismatch directly without
+        // touching `dev_store::state_root`.
+        config::selection::save(
+            &paths.mesh_data_dir,
+            &EnvironmentSelection {
+                location: SelectionLocation::Local,
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                name: "dev-vm".into(),
+                organization_id: None,
+            },
+        )
+        .unwrap();
+        let error = resolve_environment_session_target_with(&cloud_globals(), &paths, &env, None)
+            .await
+            .err()
+            .expect("expected placement mismatch error")
+            .to_string();
+        assert!(
+            error.contains("the selected environment dev-vm is not a cloud environment"),
+            "{error}"
+        );
+        assert!(!error.contains("development build"), "{error}");
+        assert!(!error.contains("native-v1"), "{error}");
+
+        // 3. Host environment selected: refuses placement mismatch directly.
+        config::selection::save(
+            &paths.mesh_data_dir,
+            &EnvironmentSelection {
+                location: SelectionLocation::Host,
+                id: "host-1".into(),
+                name: "workstation".into(),
+                organization_id: None,
+            },
+        )
+        .unwrap();
+        let error = resolve_environment_session_target_with(&cloud_globals(), &paths, &env, None)
+            .await
+            .err()
+            .expect("expected host placement mismatch error")
+            .to_string();
+        assert!(
+            error.contains("the selected environment workstation is not a cloud environment"),
+            "{error}"
+        );
+        assert!(!error.contains("development build"), "{error}");
+
+        // 4. Cloud environment selected: proceeds to cloud config resolution
+        // (fails as signed out here), never touching `dev_store::state_root`.
+        config::selection::save(
+            &paths.mesh_data_dir,
+            &EnvironmentSelection {
+                location: SelectionLocation::Cloud,
+                id: "env-cloud-1".into(),
+                name: "prod".into(),
+                organization_id: Some("org-1".into()),
+            },
+        )
+        .unwrap();
+        let error = resolve_environment_session_target_with(&cloud_globals(), &paths, &env, None)
+            .await
+            .err()
+            .expect("expected signed-out platform error")
+            .to_string();
+        assert!(!error.contains("development build"), "{error}");
+        assert!(!error.contains("native-v1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cloud_session_target_with_name_never_touches_dev_store() {
+        let (_dir, paths) = scratch_paths();
+        let env = config::MapEnv::default();
+        let error = resolve_environment_session_target_with(
+            &cloud_globals(),
+            &paths,
+            &env,
+            Some("my-cloud-env"),
+        )
+        .await
+        .err()
+        .expect("expected signed-out platform error")
+        .to_string();
+        assert!(!error.contains("development build"), "{error}");
+        assert!(!error.contains("native-v1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cloud_attachment_targets_never_touches_dev_store() {
+        let (_dir, paths) = scratch_paths();
+        let env = config::MapEnv::default();
+        let error = attachment_environment_targets(&cloud_globals(), &paths, &env)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("development build"), "{error}");
+        assert!(!error.contains("native-v1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cloud_lifecycle_and_named_lookups_never_touch_dev_store() {
+        let (_dir, paths) = scratch_paths();
+        let env = config::MapEnv::default();
+        let globals = cloud_globals();
+
+        let error = resolve_named_execution_target(
+            &globals,
+            &paths,
+            &env,
+            "missing-cloud-env",
+            Some(EnvironmentPlacement::Platform),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(!text.contains("development build"), "{text}");
+        assert!(!text.contains("native-v1"), "{text}");
+
+        for command in [
+            "info", "start", "stop", "rm", "resize", "update", "cp", "export", "retry", "audit",
+        ] {
+            let error = environment::resolve_unified_environment_target_with(
+                &globals,
+                &paths,
+                &env,
+                Some(EnvironmentPlacement::Platform),
+                "missing-cloud-env",
+                command,
+            )
+            .await
+            .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(!text.contains("development build"), "{command}: {text}");
+            assert!(!text.contains("native-v1"), "{command}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_and_unplaced_unselected_targets_return_no_environment_selected() {
+        let (_dir, paths) = scratch_paths();
+        let env = config::MapEnv::default();
+        for globals in [
+            local_globals(),
+            Globals {
+                server: None,
+                member: None,
+                placement: None,
+                org: None,
+            },
+        ] {
+            let error = resolve_environment_session_target_with(&globals, &paths, &env, None)
+                .await
+                .err()
+                .expect("expected unselected error")
+                .to_string();
+            assert!(error.contains("no environment selected"), "{error}");
+            assert!(!error.contains("development build"), "{error}");
+        }
+
+        // Local placement with a selected cloud environment reports the mismatch.
+        config::selection::save(
+            &paths.mesh_data_dir,
+            &EnvironmentSelection {
+                location: SelectionLocation::Cloud,
+                id: "env-cloud-1".into(),
+                name: "prod".into(),
+                organization_id: Some("org-1".into()),
+            },
+        )
+        .unwrap();
+        let error = resolve_environment_session_target_with(&local_globals(), &paths, &env, None)
+            .await
+            .err()
+            .expect("expected local placement mismatch error")
+            .to_string();
+        assert!(
+            error.contains("the selected environment prod is a cloud environment"),
+            "{error}"
+        );
+    }
+}

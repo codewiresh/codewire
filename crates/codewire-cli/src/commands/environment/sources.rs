@@ -288,21 +288,60 @@ pub(super) fn preview_rows(
     )
 }
 
+// Matches orchestration's cloud create defaults
+// (`crates/codewire-orchestration/src/api/create.rs`): 2 vCPU, 8 GiB RAM,
+// 120 GiB disk (16 GiB RAM, 50 GiB disk for confidential environments).
+pub(crate) const CLOUD_DEFAULT_CPU_MILLICORES: u32 = 2_000;
+pub(crate) const CLOUD_DEFAULT_MEMORY_MIB: u64 = 8_192;
+pub(crate) const CLOUD_DEFAULT_DISK_GIB: u64 = 120;
+const CLOUD_CONFIDENTIAL_DEFAULT_MEMORY_MIB: u64 = 16_384;
+const CLOUD_CONFIDENTIAL_DEFAULT_DISK_GIB: u64 = 50;
+
+pub(crate) fn cloud_default_resources(isolation_tier: &str) -> (u32, u64, u64) {
+    if isolation_tier == "confidential" {
+        (
+            CLOUD_DEFAULT_CPU_MILLICORES,
+            CLOUD_CONFIDENTIAL_DEFAULT_MEMORY_MIB,
+            CLOUD_CONFIDENTIAL_DEFAULT_DISK_GIB,
+        )
+    } else {
+        (
+            CLOUD_DEFAULT_CPU_MILLICORES,
+            CLOUD_DEFAULT_MEMORY_MIB,
+            CLOUD_DEFAULT_DISK_GIB,
+        )
+    }
+}
+
 fn request_allocation(request: &CreateEnvironmentRequest) -> crate::output::Allocation {
     let resources = &request.project_spec.resources;
     let default = request.preset_id.is_none() && request.project_spec.preset.is_empty();
+    let (default_cpu, default_memory, default_disk) =
+        cloud_default_resources(&request.isolation_tier);
     let cpu = resources
         .cpu_millicores
         .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(if default { 2000 } else { 0 });
+        .unwrap_or(if default {
+            i32::try_from(default_cpu).unwrap_or(0)
+        } else {
+            0
+        });
     let memory = resources
         .memory_mib
         .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(if default { 8192 } else { 0 });
+        .unwrap_or(if default {
+            i32::try_from(default_memory).unwrap_or(0)
+        } else {
+            0
+        });
     let disk = resources
         .disk_gib
         .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(if default { 120 } else { 0 });
+        .unwrap_or(if default {
+            i32::try_from(default_disk).unwrap_or(0)
+        } else {
+            0
+        });
     crate::output::Allocation::cloud(cpu, memory, disk)
 }
 

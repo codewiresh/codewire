@@ -464,7 +464,9 @@ pub(crate) async fn explain_not_running(
     error: anyhow::Error,
 ) -> anyhow::Error {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if refusal::is_local_refusal(&error) {
+    if globals.placement != Some(EnvironmentPlacement::Platform)
+        && refusal::is_local_refusal(&error)
+    {
         return explain_local_not_running(environment, error).await;
     }
     if !refusal::is_refusal(&error) {

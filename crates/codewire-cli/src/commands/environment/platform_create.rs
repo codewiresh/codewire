@@ -84,10 +84,20 @@ pub(super) async fn handle_platform_env_create(
     )
     .await?;
     // Only the guided create reviews, and it already knows its organization.
-    if guided_flow
-        && !super::super::launch_setup::review_cloud_create(&args, &request, org.id().await?)?
-    {
-        return Ok(None);
+    if guided_flow {
+        let org_label = org.display_label().await?;
+        let preset_resources =
+            resolve_preset_resources_for_review(organization_client, org.id().await?, &request)
+                .await;
+        if !super::super::launch_setup::review_cloud_create(
+            &args,
+            &request,
+            &names,
+            &org_label,
+            preset_resources.as_ref(),
+        )? {
+            return Ok(None);
+        }
     }
     let began = Instant::now();
     let environment = create_in_organization(environment_client, &org, &request).await?;
@@ -176,6 +186,39 @@ pub(super) async fn handle_platform_env_create(
     }
     super::idle_stop::note_after_create(&environment, args.output);
     Ok(Some(environment))
+}
+
+/// Best-effort lookup of preset-defined resource defaults for the guided review
+/// card when a preset is selected and the create request leaves resources unset.
+async fn resolve_preset_resources_for_review(
+    client: &OrganizationClient,
+    org_id: &str,
+    request: &CreateEnvironmentRequest,
+) -> Option<codewire_project::ResourceSpec> {
+    let resources = &request.project_spec.resources;
+    if resources.cpu_millicores.is_some()
+        && resources.memory_mib.is_some()
+        && resources.disk_gib.is_some()
+    {
+        return None;
+    }
+    let preset_id = request.preset_id.as_deref().and_then(trimmed_str);
+    let preset_ref = trimmed_str(&request.project_spec.preset);
+    if preset_id.is_none() && preset_ref.is_none() {
+        return None;
+    }
+    let presets = client.list_presets(org_id).await.ok()?;
+    presets
+        .into_iter()
+        .find(|preset| {
+            preset_id.is_some_and(|id| preset.id == id)
+                || preset_ref.is_some_and(|selector| {
+                    preset.slug.as_deref() == Some(selector)
+                        || preset.name == selector
+                        || preset.id == selector
+                })
+        })
+        .map(|preset| preset.project_spec.resources)
 }
 
 /// The outcome after progress, then the credentials its agents can't use,

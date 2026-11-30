@@ -848,6 +848,9 @@ pub(super) async fn wait(
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
+    if globals.placement == Some(EnvironmentPlacement::Platform) {
+        return Ok(false);
+    }
     let location = read_optional::<MessageLocation>(&location_path(message_id)?)?;
     let Some(location) = location else {
         return Ok(false);
@@ -887,6 +890,9 @@ pub(super) async fn recover_and_wait(
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
+    if globals.placement == Some(EnvironmentPlacement::Platform) {
+        return Ok(false);
+    }
     let paths = ResolvePaths::from_env(&OsEnv)?;
     if selected_host_environment()?.is_some() {
         return Ok(false);

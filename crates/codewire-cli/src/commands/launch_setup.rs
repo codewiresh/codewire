@@ -28,12 +28,12 @@ pub(crate) async fn edit_cloud_create(
     args: &mut EnvCreateArgs,
     resolved: &CreateEnvironmentRequest,
 ) -> anyhow::Result<()> {
+    let (default_cpu, default_memory, default_disk) =
+        environment::cloud_default_resources(&resolved.isolation_tier);
     let resources = &resolved.project_spec.resources;
-    let cpu = resources
-        .cpu_millicores
-        .map(|v| (f64::from(v) / 1000.0).to_string());
-    let memory = resources.memory_mib.map(|v| v.to_string());
-    let disk = resources.disk_gib.map(|v| v.to_string());
+    let cpu = (f64::from(resources.cpu_millicores.unwrap_or(default_cpu)) / 1000.0).to_string();
+    let memory = resources.memory_mib.unwrap_or(default_memory).to_string();
+    let disk = resources.disk_gib.unwrap_or(default_disk).to_string();
     loop {
         match guided::choose(
             "Environment settings",
@@ -56,12 +56,12 @@ pub(crate) async fn edit_cloud_create(
             1 => {
                 args.cpu = Some(guided::text(
                     "CPU cores",
-                    args.cpu.as_deref().or(cpu.as_deref()),
+                    args.cpu.as_deref().or(Some(cpu.as_str())),
                     |s| parse_resize_cpu(s).map(drop).map_err(|e| e.to_string()),
                 )?);
                 args.memory = Some(guided::text(
                     "Memory in MiB",
-                    args.memory.as_deref().or(memory.as_deref()),
+                    args.memory.as_deref().or(Some(memory.as_str())),
                     |s| {
                         environment::parse_create_memory(Some(s))
                             .map(drop)
@@ -70,7 +70,7 @@ pub(crate) async fn edit_cloud_create(
                 )?);
                 args.disk = Some(guided::text(
                     "Disk in GiB",
-                    args.disk.as_deref().or(disk.as_deref()),
+                    args.disk.as_deref().or(Some(disk.as_str())),
                     |s| {
                         let size = s
                             .parse::<i32>()
@@ -486,8 +486,26 @@ pub(crate) async fn organization_for_setup(
     orgs: &[OrgWithRole],
     can_ask: bool,
 ) -> anyhow::Result<String> {
+    organization_for_setup_with_label(globals, platform, client, orgs, can_ask)
+        .await
+        .map(|(id, _)| id)
+}
+
+pub(crate) async fn organization_for_setup_with_label(
+    globals: &Globals,
+    platform: &config::ResolvedPlatformConfig,
+    client: &OrganizationClient,
+    orgs: &[OrgWithRole],
+    can_ask: bool,
+) -> anyhow::Result<(String, Option<String>)> {
     match resolve_org_id(platform, orgs, globals.org.as_deref()) {
-        Ok(id) => return Ok(id),
+        Ok(id) => {
+            let label = orgs
+                .iter()
+                .find(|org| org.id == id)
+                .and_then(environment::organization_display_label);
+            return Ok((id, label));
+        }
         Err(error) if !can_ask || globals.org.is_some() => return Err(error),
         Err(_) => {}
     }
@@ -496,10 +514,11 @@ pub(crate) async fn organization_for_setup(
     let Command::Setup(args) = Cli::try_parse_from(["cw", "setup"])?.command else {
         unreachable!("static setup command");
     };
-    setup_select_org(client, &args)
+    let org = setup_select_org(client, &args)
         .await?
-        .map(|org| org.id)
-        .context("canceled; no organization selected")
+        .context("canceled; no organization selected")?;
+    let label = environment::organization_display_label(&org);
+    Ok((org.id, label))
 }
 
 pub(crate) async fn resolve_guided_platform(
@@ -539,46 +558,168 @@ pub(crate) async fn resolve_guided_platform(
 pub(crate) fn review_cloud_create(
     args: &EnvCreateArgs,
     request: &CreateEnvironmentRequest,
-    org_id: &str,
+    names: &super::environment::lifecycle::SourceNames,
+    organization: &str,
+    preset_resources: Option<&codewire_project::ResourceSpec>,
 ) -> anyhow::Result<bool> {
     if !args.guided || !guided::available(args.output) || args.yes {
         return Ok(true);
     }
     eprintln!(
         "{}",
-        configuration_summary("Create a cloud environment", request)
-    );
-    eprintln!("  Organization  {}", progress::terminal_text(org_id));
-    if request.project_spec.repositories.is_empty() {
-        eprintln!("  Workspace     Empty workspace; no local files are uploaded");
-    } else {
-        eprintln!("  Workspace     Repository clone; local uncommitted changes are excluded");
-    }
-    eprintln!(
-        "  Network       {}",
-        progress::terminal_text(request.network.as_deref().unwrap_or("none"))
+        format_cloud_create_review(request, names, organization, preset_resources)
     );
     guided::confirm("Create this environment?")
 }
 
+pub(crate) fn format_cloud_create_review(
+    request: &CreateEnvironmentRequest,
+    names: &super::environment::lifecycle::SourceNames,
+    organization: &str,
+    preset_resources: Option<&codewire_project::ResourceSpec>,
+) -> String {
+    let mut out = configuration_summary_with_details(
+        "Create a cloud environment",
+        request,
+        names,
+        preset_resources,
+    );
+    out.push_str(&format!(
+        "\n  Organization  {}",
+        progress::terminal_text(organization)
+    ));
+    if request.project_spec.repositories.is_empty() {
+        out.push_str("\n  Workspace     Empty workspace; no local files are uploaded");
+    } else {
+        out.push_str("\n  Workspace     Repository clone; local uncommitted changes are excluded");
+    }
+    out.push_str(&format!(
+        "\n  Network       {}",
+        progress::terminal_text(request.network.as_deref().unwrap_or("none"))
+    ));
+    out
+}
+
 pub(crate) fn configuration_summary(title: &str, request: &CreateEnvironmentRequest) -> String {
+    configuration_summary_with_details(
+        title,
+        request,
+        &super::environment::lifecycle::SourceNames::default(),
+        None,
+    )
+}
+
+pub(crate) fn configuration_summary_with_details(
+    title: &str,
+    request: &CreateEnvironmentRequest,
+    names: &super::environment::lifecycle::SourceNames,
+    preset_resources: Option<&codewire_project::ResourceSpec>,
+) -> String {
     let spec = &request.project_spec;
-    let resources = &spec.resources;
+    let image = format_review_image(&spec.image);
+    let resources = format_review_resources(request, preset_resources);
+    let credentials = format_review_credentials(request, names);
+    let secrets = format_review_secrets(request, names);
+    let name = request
+        .name
+        .as_deref()
+        .map(|name| format!("  Name          {}\n", progress::terminal_text(name)))
+        .unwrap_or_default();
+    format!(
+        "{title}\n{name}  Image         {}\n  Resources     {resources}\n  Credentials   {}\n  App secrets   {}",
+        progress::terminal_text(&image),
+        progress::terminal_text(&credentials),
+        progress::terminal_text(&secrets),
+    )
+}
+
+pub(crate) fn format_review_image(image: &str) -> String {
+    let image = image.trim();
+    if image.is_empty() {
+        return "Resolved by Codewire".to_owned();
+    }
+    if image == CANONICAL_WORKSPACE_IMAGE {
+        return "Codewire workspace (default)".to_owned();
+    }
+    if let Some((repo, digest_part)) = image.split_once('@')
+        && let Some((algo, hex)) = digest_part.split_once(':')
+        && hex.chars().count() > 12
+    {
+        let short: String = hex.chars().take(12).collect();
+        return format!("{repo}@{algo}:{short}…");
+    }
+    image.to_owned()
+}
+
+pub(crate) fn format_review_resources(
+    request: &CreateEnvironmentRequest,
+    preset_resources: Option<&codewire_project::ResourceSpec>,
+) -> String {
+    let (default_cpu, default_memory, default_disk) =
+        environment::cloud_default_resources(&request.isolation_tier);
+    let resources = &request.project_spec.resources;
     let cpu = resources
         .cpu_millicores
-        .map(|v| format!("{} CPU", f64::from(v) / 1000.0))
-        .unwrap_or_else(|| "default CPU".into());
+        .or_else(|| preset_resources.and_then(|preset| preset.cpu_millicores))
+        .unwrap_or(default_cpu);
     let memory = resources
         .memory_mib
-        .map(|v| format!("{v} MiB memory"))
-        .unwrap_or_else(|| "default memory".into());
+        .or_else(|| preset_resources.and_then(|preset| preset.memory_mib))
+        .unwrap_or(default_memory);
     let disk = resources
         .disk_gib
-        .map(|v| format!("{v} GiB disk"))
-        .unwrap_or_else(|| "default disk".into());
+        .or_else(|| preset_resources.and_then(|preset| preset.disk_gib))
+        .unwrap_or(default_disk);
+    let allocation = crate::output::Allocation::cloud(
+        i32::try_from(cpu).unwrap_or(i32::MAX),
+        i32::try_from(memory).unwrap_or(i32::MAX),
+        i32::try_from(disk).unwrap_or(i32::MAX),
+    );
+    allocation
+        .render(crate::output::Style::new(
+            false,
+            crate::output::Charset::Unicode,
+        ))
+        .unwrap_or_else(|| "2 vCPU · 8 GiB RAM · 120 GiB disk".to_owned())
+}
+
+fn format_review_credentials(
+    request: &CreateEnvironmentRequest,
+    names: &super::environment::lifecycle::SourceNames,
+) -> String {
+    let Some(binding) = request.project_spec.credentials.as_ref() else {
+        return "none".to_owned();
+    };
+    if let Some(name) = names.profile.as_deref().and_then(trimmed_str) {
+        return name.to_owned();
+    }
+    shorten_platform_id_ref(&binding.profile)
+}
+
+fn format_review_secrets(
+    request: &CreateEnvironmentRequest,
+    names: &super::environment::lifecycle::SourceNames,
+) -> String {
+    let spec = &request.project_spec;
     let mut secrets = Vec::new();
     if !spec.secrets.project.is_empty() {
-        secrets.push(spec.secrets.project.clone());
+        let project = names
+            .project
+            .as_deref()
+            .and_then(trimmed_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| shorten_platform_id_ref(&spec.secrets.project));
+        if spec.secrets.environment.is_empty() {
+            secrets.push(project);
+        } else {
+            let env = names
+                .project_environment
+                .as_deref()
+                .and_then(trimmed_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| shorten_platform_id_ref(&spec.secrets.environment));
+            secrets.push(format!("{project}/{env}"));
+        }
     }
     if spec.secrets.organization {
         secrets.push("organization secrets".into());
@@ -586,173 +727,23 @@ pub(crate) fn configuration_summary(title: &str, request: &CreateEnvironmentRequ
     if let Some(store) = spec.secrets.user {
         secrets.push(format!("{store:?} user secrets"));
     }
-    let name = request
-        .name
-        .as_deref()
-        .map(|name| format!("  Name          {}\n", progress::terminal_text(name)))
-        .unwrap_or_default();
-    format!(
-        "{title}\n{name}  Image         {}\n  Resources     {cpu} · {memory} · {disk}\n  Credentials   {}\n  App secrets   {}",
-        progress::terminal_text(if spec.image.is_empty() {
-            "Resolved by Codewire"
-        } else {
-            &spec.image
-        }),
-        progress::terminal_text(
-            spec.credentials
-                .as_ref()
-                .map(|p| p.profile.as_str())
-                .unwrap_or("none")
-        ),
-        progress::terminal_text(
-            if secrets.is_empty() {
-                "none".to_owned()
-            } else {
-                secrets.join(", ")
-            }
-            .as_str()
-        )
-    )
+    if secrets.is_empty() {
+        "none".to_owned()
+    } else {
+        secrets.join(", ")
+    }
+}
+
+fn shorten_platform_id_ref(reference: &str) -> String {
+    if let Some(id) = reference.strip_prefix("platform:id:") {
+        let short: String = id.chars().take(12).collect();
+        if id.chars().count() > 12 {
+            return format!("{short}…");
+        }
+        return short;
+    }
+    reference.to_owned()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn machine_run_never_asks_even_when_a_terminal_is_available() {
-        let facts = crate::output::TerminalFacts {
-            stdin_tty: true,
-            stdout_tty: true,
-            stderr_tty: true,
-            columns: Some(100),
-            rows: Some(24),
-        };
-        let caps = crate::output::Capabilities::detect(
-            crate::output::OutputMode::Text,
-            &facts,
-            &config::MapEnv::new([("TERM", "xterm")]),
-        );
-        let Command::Run(args) = Cli::try_parse_from(["cw", "run", "--output", "json"])
-            .unwrap()
-            .command
-        else {
-            panic!("run");
-        };
-        assert!(!sessions::run_can_ask(&args, &caps));
-        assert!(sessions::check_run_request(&args, sessions::run_can_ask(&args, &caps)).is_err());
-        let Command::Run(args) = Cli::try_parse_from(["cw", "run"]).unwrap().command else {
-            panic!("run");
-        };
-        assert!(sessions::run_can_ask(&args, &caps));
-        // --yes never asks, even on a terminal: a bare run names what to pass.
-        for argv in [vec!["cw", "run", "-y"], vec!["cw", "run", "--yes"]] {
-            let Command::Run(args) = Cli::try_parse_from(argv).unwrap().command else {
-                panic!("run");
-            };
-            assert!(!sessions::run_can_ask(&args, &caps));
-            let error = sessions::check_run_request(&args, sessions::run_can_ask(&args, &caps))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("needs a command or an agent"), "{error}");
-        }
-        for argv in [
-            vec!["cw", "run", "--in", "pr-42", "-y", "--", "npm", "test"],
-            vec!["cw", "run", "-y", "--in", "pr-42", "--", "npm", "test"],
-            vec!["cw", "run", "claude", "--in", "pr-42", "--yes"],
-        ] {
-            let Command::Run(args) = Cli::try_parse_from(argv.clone()).unwrap().command else {
-                panic!("run");
-            };
-            assert!(args.yes, "{argv:?}");
-            assert!(
-                sessions::check_run_request(&args, false).is_ok(),
-                "{argv:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_init_inputs_and_yes_skip_the_interview() {
-        for argv in [
-            vec!["cw", "init", "--image", "workspace"],
-            vec!["cw", "init", "--yes"],
-            vec!["cw", "init", "--preset", "rust"],
-        ] {
-            let Command::Init(mut args) = Cli::try_parse_from(argv).unwrap().command else {
-                panic!("init");
-            };
-            assert!(
-                !prepare_init(
-                    &Globals {
-                        server: None,
-                        member: None,
-                        placement: None,
-                        org: None
-                    },
-                    &mut args
-                )
-                .await
-                .unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn init_preserves_explicit_source_references_in_the_written_model() {
-        let Command::Init(args) = Cli::try_parse_from([
-            "cw",
-            "init",
-            "--image",
-            "workspace",
-            "--profile",
-            "local:work",
-            "--secrets",
-            "platform:app-dev",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!("init");
-        };
-        let request = env_create_request_from_init_args(&args).unwrap();
-        assert_eq!(
-            request.project_spec.credentials.unwrap().profile,
-            "local:work"
-        );
-        assert_eq!(request.project_spec.secrets.project, "platform:app-dev");
-        assert!(!init_needs_platform_resolution(&args));
-    }
-
-    #[test]
-    fn review_exposes_references_and_resources_without_environment_values() {
-        let mut request = CreateEnvironmentRequest {
-            name: Some("demo".into()),
-            ..Default::default()
-        };
-        request
-            .project_spec
-            .environment
-            .insert("TOKEN".into(), "synthetic-private-value".into());
-        request.project_spec.credentials = Some(codewire_project::CredentialBinding {
-            profile: "platform:work".into(),
-        });
-        request.project_spec.secrets.project = "platform:app-dev".into();
-        request.project_spec.resources.cpu_millicores = Some(2000);
-        let text = configuration_summary("Review", &request);
-        assert!(text.contains("platform:work"));
-        assert!(text.contains("platform:app-dev"));
-        assert!(text.contains("2 CPU"));
-        assert!(!text.contains("synthetic-private-value"));
-    }
-
-    #[test]
-    fn environment_names_reject_empty_paths_control_characters_and_oversize() {
-        for name in ["", "../app", "a\n", "-app", &"a".repeat(64)] {
-            assert!(environment_name(name).is_err(), "{name:?}");
-        }
-        for name in ["app", "my-app_2.0"] {
-            assert!(environment_name(name).is_ok());
-        }
-    }
-}
+mod tests;

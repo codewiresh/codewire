@@ -5,6 +5,7 @@ use crate::commands::progress::terminal_text;
 
 mod cp;
 pub(crate) mod cpu;
+mod create_org;
 mod create_request;
 mod host_placement;
 pub(crate) mod idle_hibernate;
@@ -26,6 +27,7 @@ mod update;
 
 use cp::handle_unified_environment_cp;
 pub(crate) use cpu::{local_vm_vcpus, local_vm_vcpus_from_millicores, parse_resize_cpu};
+pub(crate) use create_org::{CreateOrganization, organization_display_label};
 pub(crate) use create_request::{
     env_create_request_from_args, parse_create_memory, prepare_platform_env_create,
 };
@@ -43,6 +45,7 @@ pub(crate) use policy_notice::policy_selection_notice;
 pub(crate) use policy_notice::{open_widening_notice, report_policy_selection};
 pub(crate) use server_errors::map_env_delete_error;
 use shown::display_name_for;
+pub(crate) use sources::cloud_default_resources;
 pub(crate) use stop_start::wake_hibernated_if_needed;
 
 use progress::{FollowPolicy, StartProgress, format_environment_logs_plain};
@@ -461,9 +464,11 @@ async fn handle_unified_environment_share(
 pub(crate) async fn show_workspace_list(globals: &Globals) -> anyhow::Result<()> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let placement = resolve_platform(globals, &paths, &env)
-        .is_err()
-        .then_some(EnvironmentPlacement::Local);
+    let placement = globals.placement.or_else(|| {
+        resolve_platform(globals, &paths, &env)
+            .is_err()
+            .then_some(EnvironmentPlacement::Local)
+    });
     handle_unified_environment_list(
         globals,
         placement,
@@ -475,66 +480,6 @@ pub(crate) async fn show_workspace_list(globals: &Globals) -> anyhow::Result<()>
         },
     )
     .await
-}
-
-/// A create's organization: left to the server unless something needs it
-/// first, and then listed once, with the listing's own refusals (#3747).
-pub(crate) struct CreateOrganization<'a> {
-    platform: &'a config::ResolvedPlatformConfig,
-    client: &'a OrganizationClient,
-    /// `--org`, which wins over the saved default.
-    requested: Option<&'a str>,
-    id: tokio::sync::OnceCell<String>,
-}
-
-impl<'a> CreateOrganization<'a> {
-    pub(crate) fn new(
-        platform: &'a config::ResolvedPlatformConfig,
-        client: &'a OrganizationClient,
-        requested: Option<&'a str>,
-    ) -> Self {
-        let requested = requested.and_then(trimmed_str);
-        Self {
-            platform,
-            client,
-            requested,
-            // An `--org` ID is used as given, as every other command does.
-            id: tokio::sync::OnceCell::new_with(
-                requested
-                    .filter(|id| looks_like_org_id(id))
-                    .map(str::to_owned),
-            ),
-        }
-    }
-
-    pub(crate) async fn id(&self) -> anyhow::Result<&str> {
-        self.id
-            .get_or_try_init(|| async {
-                let orgs = self.client.list_orgs().await.context("list orgs")?;
-                resolve_org_id(self.platform, &orgs, self.requested)
-            })
-            .await
-            .map(String::as_str)
-    }
-
-    /// The guided create shows its organization, and asks for one when none
-    /// is chosen.
-    async fn for_setup(&self, globals: &Globals) -> anyhow::Result<&str> {
-        self.id
-            .get_or_try_init(|| async {
-                let orgs = self.client.list_orgs().await.context("list orgs")?;
-                super::launch_setup::organization_for_setup(
-                    globals,
-                    self.platform,
-                    self.client,
-                    &orgs,
-                    true,
-                )
-                .await
-            })
-            .await
-            .map(String::as_str)
-    }
 }
 
 /// Whether this create may join a Mesh network, which is chosen per
@@ -1868,6 +1813,18 @@ pub(crate) async fn resolve_unified_environment_target(
 ) -> anyhow::Result<UnifiedEnvironmentTarget> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
+    resolve_unified_environment_target_with(globals, &paths, &env, placement, target_ref, command)
+        .await
+}
+
+pub(crate) async fn resolve_unified_environment_target_with(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    placement: Option<EnvironmentPlacement>,
+    target_ref: &str,
+    command: &str,
+) -> anyhow::Result<UnifiedEnvironmentTarget> {
     let target_ref = trimmed_required(target_ref, "environment")?;
     #[cfg(unix)]
     if resolve_host_reference(globals, target_ref, placement)
@@ -1894,7 +1851,7 @@ pub(crate) async fn resolve_unified_environment_target(
         anyhow::bail!("local environments need Linux or macOS");
     }
 
-    let platform = match resolve_platform(globals, &paths, &env) {
+    let platform = match resolve_platform(globals, paths, env) {
         Ok(platform) => platform,
         Err(error) if placement.is_none() && command != "update" => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

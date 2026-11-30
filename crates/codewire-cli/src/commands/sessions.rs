@@ -18,6 +18,7 @@ use platform_attach::attach_platform_environment_session;
 pub(crate) mod setup;
 mod short_id;
 mod table;
+pub(crate) mod target;
 pub(crate) use desktop::{DesktopArgs, handle_desktop_command};
 use entry::stopped_environment_sessions;
 pub(crate) use entry::{handle_environment_run_command, handle_environment_shell_command};
@@ -26,6 +27,12 @@ pub(crate) use navigation::AttachNavigationDecoder;
 #[cfg(test)]
 pub(super) use table::format_environment_sessions;
 pub(super) use table::print_environment_sessions;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use target::native_session_target;
+use target::{
+    attachment_environment_targets, environment_session_target_from_current,
+    no_environment_selected, resolve_environment_session_target,
+};
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn run_host_agent_control(
@@ -515,42 +522,6 @@ impl EnvironmentSessionTarget {
     }
 }
 
-/// The environment a session operation addresses. With an explicit
-/// `--local` or `--cloud` a named environment is looked up only there and
-/// the selected environment must be there; it never falls back elsewhere.
-/// Commands that do not read a placement reach here with none.
-async fn resolve_environment_session_target(
-    globals: &Globals,
-    environment: Option<&str>,
-) -> anyhow::Result<EnvironmentSessionTarget> {
-    let Some(placement) = globals.placement else {
-        return resolve_unplaced_session_target(globals, environment).await;
-    };
-    let target = match environment.and_then(trimmed_str) {
-        Some(requested) => {
-            let env = OsEnv;
-            let paths = ResolvePaths::from_env(&env)?;
-            let target =
-                resolve_named_execution_target(globals, &paths, &env, requested, Some(placement))
-                    .await?;
-            environment_session_target_from_current(globals, &paths, &env, target).await?
-        }
-        None => resolve_unplaced_session_target(globals, None).await?,
-    };
-    let cloud = matches!(target, EnvironmentSessionTarget::Platform { .. });
-    match placement {
-        EnvironmentPlacement::Platform if !cloud => anyhow::bail!(
-            "the selected environment {} is not a cloud environment; name one with ENV or `--in ENV`, or drop --cloud",
-            target.current_target().name
-        ),
-        EnvironmentPlacement::Local if cloud => anyhow::bail!(
-            "the selected environment {} is a cloud environment; name a local one with ENV or `--in ENV`, or drop --local",
-            target.current_target().name
-        ),
-        _ => Ok(target),
-    }
-}
-
 /// Wakes a hibernated Sandbox or local VM before interactive access (`cw shell`,
 /// `cw exec`, `cw attach`, `cw run`) connects to it (#6647, #5529).
 async fn wake_hibernated_session_target(
@@ -622,160 +593,6 @@ pub(crate) fn globals_for_message_placement(
     let mut located = globals.clone();
     located.placement = Some(placement);
     located
-}
-
-async fn resolve_unplaced_session_target(
-    globals: &Globals,
-    environment: Option<&str>,
-) -> anyhow::Result<EnvironmentSessionTarget> {
-    let env = OsEnv;
-    let paths = ResolvePaths::from_env(&env)?;
-    #[cfg(unix)]
-    if let Some(requested) = environment.and_then(trimmed_str) {
-        if let Some(environment) = resolve_host_reference(globals, requested, None).await? {
-            return Ok(EnvironmentSessionTarget::Host {
-                target: environment.current_target(),
-                environment,
-            });
-        }
-    } else if let Some(environment) = selected_host_environment()? {
-        return Ok(EnvironmentSessionTarget::Host {
-            target: environment.current_target(),
-            environment,
-        });
-    }
-    // The selected local VM, named again, is answered without asking the
-    // cloud. A local supervisor that cannot be asked only skips this: the
-    // lookup below still finds a cloud environment (#3560).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(requested) = environment.and_then(trimmed_str)
-        && let Ok(target) = config::current_target(&paths.mesh_data_dir)
-        && target.kind == "local"
-        && target.target_ref != "local"
-        && let Ok(Some(environment)) = native_environment(&target.target_ref).await
-        && native_session_request_matches(&environment, requested)
-    {
-        return Ok(native_session_target(environment));
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if environment.and_then(trimmed_str).is_none()
-        && let Ok(target) = config::current_target(&paths.mesh_data_dir)
-        && !(target.kind == "local" && target.target_ref == "local")
-    {
-        if target.kind != "local" {
-            return environment_session_target_from_current(globals, &paths, &env, target).await;
-        }
-        if let Some(environment) = native_environment(&target.target_ref).await? {
-            return Ok(native_session_target(environment));
-        }
-    }
-    let target = match environment.and_then(trimmed_str) {
-        Some(environment) => {
-            resolve_named_execution_target(globals, &paths, &env, environment, None).await?
-        }
-        None => config::current_target(&paths.mesh_data_dir)?,
-    };
-    environment_session_target_from_current(globals, &paths, &env, target).await
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn native_session_request_matches(
-    environment: &codewire_local_vmm::control::v1::Environment,
-    requested: &str,
-) -> bool {
-    if uuid::Uuid::parse_str(requested).is_ok() {
-        environment.id == requested
-    } else {
-        environment.name == requested || environment.id == requested
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn native_session_target(
-    environment: codewire_local_vmm::control::v1::Environment,
-) -> EnvironmentSessionTarget {
-    let working_dir = native_environment_session_working_dir(&environment);
-    let name = environment.name;
-    let environment_id = environment.id;
-    EnvironmentSessionTarget::NativeLocal {
-        target: config::CurrentTargetConfig {
-            kind: "local".to_string(),
-            target_ref: name.clone(),
-            name: name.clone(),
-        },
-        environment_id,
-        working_dir,
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn native_environment_session_working_dir(
-    environment: &codewire_local_vmm::control::v1::Environment,
-) -> String {
-    trimmed_str(&environment.working_directory)
-        .unwrap_or(LOCAL_WORKSPACE_PATH)
-        .to_owned()
-}
-
-async fn environment_session_target_from_current(
-    globals: &Globals,
-    paths: &ResolvePaths,
-    env: &impl config::Env,
-    target: config::CurrentTargetConfig,
-) -> anyhow::Result<EnvironmentSessionTarget> {
-    match target.kind.as_str() {
-        #[cfg(unix)]
-        "host" => {
-            let environment = host_environment(&target.target_ref)?
-                .context("selected host environment no longer exists")?;
-            Ok(EnvironmentSessionTarget::Host {
-                target,
-                environment,
-            })
-        }
-        "local" => {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let environment = native_environment(&target.target_ref)
-                .await?
-                .ok_or_else(|| {
-                    if target.target_ref == "local" {
-                        no_environment_selected()
-                    } else {
-                        anyhow::anyhow!(
-                            "the selected local VM {} no longer exists: select another with `cw use ENV`, or name one with `--in ENV`",
-                            target.name
-                        )
-                    }
-                })?;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            return Ok(native_session_target(environment));
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            anyhow::bail!("native local environments currently require Linux or macOS")
-        }
-        "env" => {
-            let platform = resolve_platform(globals, paths, env)?;
-            let orgs = organization_client(&platform)?.list_orgs().await?;
-            let environment_id = target.target_ref.clone();
-            let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
-            let client = codewire_client(&platform)?;
-            let host = place::environment_host(&client, &org_id, &environment_id).await;
-            Ok(EnvironmentSessionTarget::Platform {
-                target,
-                org_id,
-                environment_id,
-                host,
-                client: Box::new(client),
-            })
-        }
-        _ => Err(no_environment_selected()),
-    }
-}
-
-/// The repair for a session command with no environment named or selected.
-fn no_environment_selected() -> anyhow::Error {
-    anyhow::anyhow!(
-        "no environment selected: select one with `cw use ENV`, or name it with `--in ENV`"
-    )
 }
 
 fn platform_environment_session_view(
@@ -1699,7 +1516,7 @@ async fn launch_run(
         .is_some_and(|selected| selected.kind == "local" && selected.target_ref == "local");
     if can_ask && let Some(selected) = &selected {
         if matches!(globals.placement, Some(EnvironmentPlacement::Platform))
-            && selected.kind == "local"
+            && selected.kind != "env"
             || matches!(globals.placement, Some(EnvironmentPlacement::Local))
                 && selected.kind == "env"
         {
@@ -2742,74 +2559,6 @@ async fn adjacent_environment_target(
     };
     environment_session_target_from_current(globals, &paths, &env, targets[next_index].clone())
         .await
-}
-
-/// Every accessible environment, sorted, with whether it is running.
-async fn attachment_environment_targets(
-    globals: &Globals,
-    paths: &ResolvePaths,
-    env: &impl config::Env,
-) -> anyhow::Result<Vec<(config::CurrentTargetConfig, bool)>> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut targets = native_environments()
-        .await?
-        .into_iter()
-        .map(|environment| {
-            let running = environment.state
-                == codewire_local_vmm::control::v1::EnvironmentState::Running as i32;
-            let target = config::CurrentTargetConfig {
-                kind: "local".to_string(),
-                target_ref: environment.name.clone(),
-                name: environment.name,
-            };
-            (target, running)
-        })
-        .collect::<Vec<_>>();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let mut targets = Vec::new();
-    #[cfg(unix)]
-    targets.extend(
-        host_environments()?
-            .into_iter()
-            .map(|e| (e.current_target(), e.state == "running")),
-    );
-
-    match resolve_platform(globals, paths, env) {
-        Ok(platform) => {
-            let orgs = organization_client(&platform)?.list_orgs().await?;
-            let org_id = current_org_id(&platform, &orgs)?;
-            let environments = codewire_client(&platform)?
-                .list_environments(codewire_client::ListEnvironmentsRequest {
-                    org_id,
-                    ..Default::default()
-                })
-                .await
-                .map_err(display_client_error)?
-                .environments;
-            targets.extend(environments.into_iter().map(|environment| {
-                let running = environment.state.as_known()
-                    == Some(codewire_client::EnvironmentState::Running);
-                let target = config::CurrentTargetConfig {
-                    kind: "env".to_string(),
-                    target_ref: environment.id.clone(),
-                    name: trimmed_str(&environment.name)
-                        .unwrap_or(&environment.id)
-                        .to_string(),
-                };
-                (target, running)
-            }));
-        }
-        Err(error) if targets.is_empty() => return Err(error),
-        Err(_) => {}
-    }
-
-    targets.sort_by(|(left, _), (right, _)| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.kind.cmp(&right.kind))
-            .then_with(|| left.target_ref.cmp(&right.target_ref))
-    });
-    Ok(targets)
 }
 
 pub(crate) fn platform_session_is_terminal(session: &codewire_client::EnvironmentSession) -> bool {
