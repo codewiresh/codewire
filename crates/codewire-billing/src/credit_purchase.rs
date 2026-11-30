@@ -138,7 +138,7 @@ pub async fn add_credit(
     }
     if !state
         .stripe
-        .org_has_payment_method(&state.pool, organization_id)
+        .org_ensure_default_payment_method(&state.pool, organization_id)
         .await
     {
         return checkout(state, organization_id, &top_up_id, &request).await;

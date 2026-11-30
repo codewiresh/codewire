@@ -400,134 +400,6 @@ impl StripeHandle {
             .map_err(stripe_err)?;
         Ok(())
     }
-
-    /// Mirrors `billing.OrgHasPaymentMethod`: false on any failure
-    /// (no client, no customer, Stripe error, deleted customer) —
-    /// the overview endpoint must not 500 because Stripe hiccuped.
-    pub async fn org_has_payment_method(&self, pool: &PgPool, org_id: &str) -> bool {
-        self.org_payment_method(pool, org_id, false).await.is_some()
-    }
-
-    /// The organization's default payment method, read with the same one
-    /// Customers retrieve as [`Self::org_has_payment_method`], which also
-    /// expands it to show the card. `None` on any failure, as there.
-    pub async fn org_default_payment_method(
-        &self,
-        pool: &PgPool,
-        org_id: &str,
-    ) -> Option<DefaultPaymentMethod> {
-        self.org_payment_method(pool, org_id, true).await
-    }
-
-    async fn org_payment_method(
-        &self,
-        pool: &PgPool,
-        org_id: &str,
-        expand: bool,
-    ) -> Option<DefaultPaymentMethod> {
-        self.try_org_payment_method(pool, org_id, expand)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// The organization's default card, for the admin credit question
-    /// (#5094). `Ok(None)` only when there truly is none: Stripe not set up,
-    /// no customer, no default method, or one that isn't a card. `Err` when
-    /// the database or Stripe couldn't answer, so a card that may be charged
-    /// is never reported as absent.
-    pub async fn org_default_card(
-        &self,
-        pool: &PgPool,
-        org_id: &str,
-    ) -> Result<Option<CardSummary>, PaymentMethodUnavailable> {
-        Ok(self
-            .try_org_payment_method(pool, org_id, true)
-            .await?
-            .and_then(|method| method.card))
-    }
-
-    async fn try_org_payment_method(
-        &self,
-        pool: &PgPool,
-        org_id: &str,
-        expand: bool,
-    ) -> Result<Option<DefaultPaymentMethod>, PaymentMethodUnavailable> {
-        if !self.is_configured() {
-            return Ok(None);
-        }
-        let Some(customer_id) = Self::org_customer_id(pool, org_id).await? else {
-            return Ok(None);
-        };
-        self.try_default_payment_method(&customer_id, expand).await
-    }
-
-    /// The organization's Stripe customer ID, if it has one.
-    async fn org_customer_id(
-        pool: &PgPool,
-        org_id: &str,
-    ) -> Result<Option<String>, PaymentMethodUnavailable> {
-        let customer_id: Option<Option<String>> =
-            sqlx::query_scalar(r#"SELECT stripe_customer_id FROM organizations WHERE id = $1"#)
-                .bind(org_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|_| PaymentMethodUnavailable)?;
-        Ok(customer_id.flatten().filter(|id| !id.is_empty()))
-    }
-
-    /// The customer's `invoice_settings.default_payment_method`, expanded
-    /// when `expand` is set. Nothing is logged: the expanded object carries
-    /// the card's fingerprint, which only [`CardSummary::from_stripe`] reads
-    /// past, keeping brand, last four digits and expiry.
-    #[cfg(test)]
-    pub(crate) async fn default_payment_method(
-        &self,
-        customer_id: &str,
-        expand: bool,
-    ) -> Option<DefaultPaymentMethod> {
-        self.try_default_payment_method(customer_id, expand)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// As [`Self::default_payment_method`], telling a customer Stripe has no
-    /// default for (or doesn't know, a 404) from a Stripe that couldn't
-    /// answer.
-    async fn try_default_payment_method(
-        &self,
-        customer_id: &str,
-        expand: bool,
-    ) -> Result<Option<DefaultPaymentMethod>, PaymentMethodUnavailable> {
-        let Some(client) = self.client.as_deref() else {
-            return Ok(None);
-        };
-        let mut request = RetrieveCustomer::new(customer_id);
-        if expand {
-            request = request.expand(["invoice_settings.default_payment_method".to_string()]);
-        }
-        let customer = match request.send(client).await {
-            Ok(stripe_core::customer::RetrieveCustomerReturned::Customer(customer)) => customer,
-            Ok(_) => return Ok(None),
-            Err(error) if stripe_not_found(&error) => return Ok(None),
-            Err(_) => return Err(PaymentMethodUnavailable),
-        };
-        let Some(method) = customer
-            .invoice_settings
-            .and_then(|settings| settings.default_payment_method)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(DefaultPaymentMethod {
-            card: match &method {
-                stripe_types::Expandable::Object(method) => {
-                    method.card.as_ref().and_then(CardSummary::from_stripe)
-                }
-                stripe_types::Expandable::Id(_) => None,
-            },
-        }))
-    }
 }
 
 /// Stripe or the database couldn't say whether an organization has a card.
@@ -1954,17 +1826,39 @@ mod default_payment_method_tests {
             "generated_from":null,"last4":"4242","networks":null,"regulated_status":"unregulated",
             "three_d_secure_usage":{"supported":true},"wallet":null}}}}"#;
 
-    /// Serves `body` for the synthetic customer and records each query.
+    const EMPTY_PAYMENT_METHODS: &str = r#"{"object":"list","data":[],"has_more":false,"url":"/v1/customers/cus_synthetic/payment_methods"}"#;
+
+    const VISA_PAYMENT_METHOD: &str = r#"{"id":"pm_synthetic_visa","object":"payment_method","created":1,
+      "livemode":false,"type":"card","customer":"cus_synthetic","metadata":{},
+      "allow_redisplay":"always",
+      "billing_details":{"address":null,"email":null,"name":null,"phone":null,"tax_id":null},
+      "card":{"brand":"visa","checks":null,"country":"US","display_brand":"visa",
+        "exp_month":11,"exp_year":2026,"fingerprint":"fp_synthetic_secret","funding":"credit",
+        "generated_from":null,"last4":"4242","networks":null,"regulated_status":"unregulated",
+        "three_d_secure_usage":{"supported":true},"wallet":null}}"#;
+
+    /// Serves `body` for the synthetic customer (with an empty payment-methods
+    /// list) and records each customer query.
     async fn fake_stripe(body: &'static str) -> (StripeHandle, Arc<Mutex<Vec<String>>>) {
         let queries = Arc::new(Mutex::new(Vec::new()));
         let seen = queries.clone();
-        let app = Router::new().route(
-            "/v1/customers/cus_synthetic",
-            get(move |RawQuery(query): RawQuery| {
-                seen.lock().unwrap().push(query.unwrap_or_default());
-                async move { ([("content-type", "application/json")], body) }
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/v1/customers/cus_synthetic",
+                get(move |RawQuery(query): RawQuery| {
+                    seen.lock().unwrap().push(query.unwrap_or_default());
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
+            .route(
+                "/v1/customers/cus_synthetic/payment_methods",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        EMPTY_PAYMENT_METHODS,
+                    )
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2018,12 +1912,23 @@ mod default_payment_method_tests {
         );
     }
 
-    /// Serves `body` with `status` for the synthetic customer.
+    /// Serves `body` with `status` for the synthetic customer and an empty list
+    /// for its payment methods.
     async fn stripe_answering(status: StatusCode, body: &'static str) -> StripeHandle {
-        let app = Router::new().route(
-            "/v1/customers/cus_synthetic",
-            get(move || async move { (status, [("content-type", "application/json")], body) }),
-        );
+        let app = Router::new()
+            .route(
+                "/v1/customers/cus_synthetic",
+                get(move || async move { (status, [("content-type", "application/json")], body) }),
+            )
+            .route(
+                "/v1/customers/cus_synthetic/payment_methods",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        EMPTY_PAYMENT_METHODS,
+                    )
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2155,5 +2060,260 @@ mod default_payment_method_tests {
                 "{brand} {last4} {month} {year}"
             );
         }
+    }
+
+    /// When `customer.invoice_settings.default_payment_method` is null (e.g.
+    /// after a plan subscription Checkout before #6824), reading the payment
+    /// method falls back to attached cards and fails closed on Stripe errors.
+    #[tokio::test]
+    async fn attached_card_fallback_resolves_when_customer_default_is_unset_and_fails_closed() {
+        let unset_customer = r#"{"id":"cus_synthetic","object":"customer","created":1,"livemode":false,
+          "invoice_settings":{"default_payment_method":null}}"#;
+        let card_list = format!(
+            r#"{{"object":"list","data":[{VISA_PAYMENT_METHOD}],"has_more":false,"url":"/v1/customers/cus_synthetic/payment_methods"}}"#
+        );
+        let pm_queries = Arc::new(Mutex::new(Vec::new()));
+        let seen = pm_queries.clone();
+        let app = Router::new()
+            .route(
+                "/v1/customers/cus_synthetic",
+                get(
+                    move || async move { ([("content-type", "application/json")], unset_customer) },
+                ),
+            )
+            .route(
+                "/v1/customers/cus_synthetic/payment_methods",
+                get(move |RawQuery(query): RawQuery| {
+                    seen.lock().unwrap().push(query.unwrap_or_default());
+                    let body = card_list.clone();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = StripeHandle::for_test(&format!("http://{addr}"));
+
+        let expanded = stripe
+            .try_default_payment_method("cus_synthetic", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            expanded,
+            Some(DefaultPaymentMethod {
+                card: Some(CardSummary {
+                    brand: "visa".into(),
+                    last4: "4242".into(),
+                    exp_month: 11,
+                    exp_year: 2026,
+                }),
+            })
+        );
+        assert!(!format!("{expanded:?}").contains("fp_synthetic"));
+        assert_eq!(
+            stripe
+                .try_default_payment_method("cus_synthetic", false)
+                .await
+                .unwrap(),
+            Some(DefaultPaymentMethod { card: None })
+        );
+        // `customer_invoice_default_payment_method` checks only invoice_settings
+        // and does not fall back to attached cards.
+        let calls_before = pm_queries.lock().unwrap().len();
+        assert_eq!(
+            stripe
+                .customer_invoice_default_payment_method("cus_synthetic")
+                .await,
+            Ok(None)
+        );
+        assert_eq!(pm_queries.lock().unwrap().len(), calls_before);
+        server.abort();
+
+        // Fail-closed: if the attached-card list fails, report Unavailable, not Ok(None).
+        let failing_app = Router::new()
+            .route(
+                "/v1/customers/cus_synthetic",
+                get(
+                    move || async move { ([("content-type", "application/json")], unset_customer) },
+                ),
+            )
+            .route(
+                "/v1/customers/cus_synthetic/payment_methods",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("content-type", "application/json")],
+                        r#"{"error":{"type":"api_error","message":"synthetic outage"}}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let failing_server =
+            tokio::spawn(async move { axum::serve(listener, failing_app).await.unwrap() });
+        let failing = StripeHandle::for_test(&format!("http://{addr}"));
+        assert_eq!(
+            failing
+                .try_default_payment_method("cus_synthetic", true)
+                .await,
+            Err(PaymentMethodUnavailable)
+        );
+        failing_server.abort();
+    }
+
+    #[tokio::test]
+    async fn subscription_default_payment_method_fallback_resolves_card_and_fails_closed() {
+        let sub_with_card = format!(
+            r#"{{
+                "id":"sub_synthetic","object":"subscription",
+                "automatic_tax":{{"enabled":false}},
+                "billing_cycle_anchor":1,"billing_mode":{{"type":"classic"}},
+                "cancel_at_period_end":false,"collection_method":"charge_automatically",
+                "created":1,"currency":"usd","customer":"cus_synthetic",
+                "default_payment_method":{VISA_PAYMENT_METHOD},
+                "discounts":[],"invoice_settings":{{"issuer":{{"type":"self"}}}},
+                "items":{{"object":"list","data":[],"has_more":false,"url":"/v1/subscription_items"}},
+                "livemode":false,"metadata":{{}},"start_date":1,"status":"active"
+            }}"#
+        );
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let seen = queries.clone();
+        let app = Router::new()
+            .route(
+                "/v1/subscriptions/sub_synthetic",
+                get(move |RawQuery(query): RawQuery| {
+                    seen.lock().unwrap().push(query.unwrap_or_default());
+                    let body = sub_with_card.clone();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
+            .route(
+                "/v1/subscriptions/sub_missing",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        [("content-type", "application/json")],
+                        r#"{"error":{"type":"invalid_request_error","message":"No such subscription"}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/subscriptions/sub_error",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("content-type", "application/json")],
+                        r#"{"error":{"type":"api_error","message":"synthetic outage"}}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = StripeHandle::for_test(&format!("http://{addr}"));
+
+        let resolved = stripe
+            .try_subscription_default_payment_method("cus_synthetic", "sub_synthetic", true)
+            .await
+            .unwrap()
+            .expect("subscription default payment method must resolve");
+        assert_eq!(resolved.id, "pm_synthetic_visa");
+        assert!(!resolved.from_customer_default);
+        assert_eq!(
+            resolved.card,
+            Some(CardSummary {
+                brand: "visa".into(),
+                last4: "4242".into(),
+                exp_month: 11,
+                exp_year: 2026,
+            })
+        );
+        assert_eq!(
+            *queries.lock().unwrap(),
+            ["expand[0]=default_payment_method"]
+        );
+
+        assert_eq!(
+            stripe
+                .try_subscription_default_payment_method("cus_synthetic", "sub_missing", true)
+                .await,
+            Ok(None)
+        );
+        assert_eq!(
+            stripe
+                .try_subscription_default_payment_method("cus_synthetic", "sub_error", true)
+                .await,
+            Err(PaymentMethodUnavailable)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn invoice_payment_method_checks_default_payments_and_legacy_payment_intent() {
+        let app = Router::new()
+            .route(
+                "/v1/invoices/in_direct",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"in_direct","default_payment_method":"pm_from_invoice"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/invoices/in_basil",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"in_basil","default_payment_method":null,"payments":{"data":[{"payment":{"payment_intent":"pi_basil"}}]}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/invoices/in_legacy",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"in_legacy","default_payment_method":null,"payment_intent":"pi_legacy"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/payment_intents/pi_basil",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"pi_basil","payment_method":"pm_from_basil_pi"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/payment_intents/pi_legacy",
+                get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"pi_legacy","payment_method":"pm_from_legacy_pi"}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = StripeHandle::for_test(&format!("http://{addr}"));
+
+        assert_eq!(
+            stripe.invoice_payment_method("in_direct").await.unwrap(),
+            Some("pm_from_invoice".to_owned())
+        );
+        assert_eq!(
+            stripe.invoice_payment_method("in_basil").await.unwrap(),
+            Some("pm_from_basil_pi".to_owned())
+        );
+        assert_eq!(
+            stripe.invoice_payment_method("in_legacy").await.unwrap(),
+            Some("pm_from_legacy_pi".to_owned())
+        );
+        assert!(stripe.invoice_payment_method("../bad").await.is_err());
+        server.abort();
     }
 }

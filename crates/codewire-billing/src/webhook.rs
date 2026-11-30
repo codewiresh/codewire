@@ -436,6 +436,14 @@ async fn handle_plan_subscription_checkout(
         )
         .await?;
     }
+    crate::plan_subscriptions::promote_subscription_default_payment_method(
+        state,
+        org_id,
+        &customer_id,
+        &subscription,
+        false,
+    )
+    .await;
     Ok(())
 }
 
@@ -456,7 +464,7 @@ async fn handle_subscription_event(
         return Ok(());
     }
     let created_at = DateTime::<Utc>::from_timestamp(event_created, 0);
-    crate::plan_subscriptions::sync_subscription_state(
+    let synced = crate::plan_subscriptions::sync_subscription_state(
         pool,
         &org_id,
         sub,
@@ -464,6 +472,24 @@ async fn handle_subscription_event(
         created_at,
     )
     .await?;
+    if synced.is_some()
+        && matches!(
+            sub.status,
+            stripe_shared::SubscriptionStatus::Active
+                | stripe_shared::SubscriptionStatus::Trialing
+                | stripe_shared::SubscriptionStatus::PastDue
+        )
+    {
+        let customer_id = expandable_id(&sub.customer);
+        crate::plan_subscriptions::promote_subscription_default_payment_method(
+            state,
+            &org_id,
+            &customer_id,
+            sub,
+            true,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -1613,5 +1639,394 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn db_handle_plan_subscription_checkout_sets_customer_default_payment_method() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("wh-plan-user-{suffix}");
+        let org_id = format!("wh-plan-org-{suffix}");
+        let cus_id = format!("cus_wh_plan_{suffix}");
+        let sub_id = format!("sub_wh_plan_{suffix}");
+        let sub_inv_id = format!("sub_wh_inv_{suffix}");
+        let pro_price = format!("price_wh_plan_pro_{suffix}");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("{user_id}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, stripe_customer_id) \
+             VALUES ($1, 'WH Plan Org', $2, $3, $4)",
+        )
+        .bind(&org_id)
+        .bind(format!("wh-plan-{suffix}"))
+        .bind(&user_id)
+        .bind(&cus_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        let start = now - 3600;
+        let end = now + 86400 * 29;
+        let make_sub = |sid: &str, pm: Option<&str>, inv_id: &str| {
+            let mut v = serde_json::json!({
+                "id": sid,
+                "object": "subscription",
+                "automatic_tax": { "enabled": false },
+                "billing_cycle_anchor": start,
+                "billing_mode": { "type": "classic" },
+                "cancel_at_period_end": false,
+                "collection_method": "charge_automatically",
+                "created": start,
+                "currency": "usd",
+                "customer": cus_id,
+                "discounts": [],
+                "invoice_settings": { "issuer": { "type": "self" } },
+                "items": {
+                    "object": "list",
+                    "data": [{
+                        "id": "si_wh_1",
+                        "object": "subscription_item",
+                        "created": start,
+                        "current_period_start": start,
+                        "current_period_end": end,
+                        "discounts": [],
+                        "metadata": {},
+                        "plan": {
+                            "id": pro_price, "object": "plan", "active": true,
+                            "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                            "interval": "month", "interval_count": 1, "livemode": false,
+                            "usage_type": "licensed"
+                        },
+                        "price": {
+                            "id": pro_price, "object": "price", "active": true,
+                            "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                            "livemode": false, "metadata": {}, "product": "prod_pro",
+                            "type": "recurring"
+                        },
+                        "quantity": 1,
+                        "subscription": sid
+                    }],
+                    "has_more": false,
+                    "url": "/v1/subscription_items"
+                },
+                "latest_invoice": inv_id,
+                "livemode": false,
+                "metadata": { "org_id": org_id, "plan_key": "pro" },
+                "start_date": start,
+                "status": "active"
+            });
+            if let Some(pm) = pm {
+                v["default_payment_method"] = serde_json::json!(pm);
+            }
+            v.to_string()
+        };
+
+        let updates =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let updates_post = updates.clone();
+        let sub_direct_body = make_sub(
+            &sub_id,
+            Some("pm_checkout_direct"),
+            &format!("in_d_{suffix}"),
+        );
+        let sub_inv_body = make_sub(&sub_inv_id, None, &format!("in_fb_{suffix}"));
+        let cus_for_post = cus_id.clone();
+
+        let app = axum::Router::new()
+            .route(
+                &format!("/v1/subscriptions/{sub_id}"),
+                axum::routing::get(move || {
+                    let body = sub_direct_body.clone();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
+            .route(
+                &format!("/v1/subscriptions/{sub_inv_id}"),
+                axum::routing::get(move || {
+                    let body = sub_inv_body.clone();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
+            .route(
+                &format!("/v1/invoices/in_fb_{suffix}"),
+                axum::routing::get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"in_fb","default_payment_method":null,"payments":{"data":[{"payment":{"payment_intent":"pi_wh_fb"}}]}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v1/payment_intents/pi_wh_fb",
+                axum::routing::get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"pi_wh_fb","payment_method":"pm_checkout_via_pi"}"#,
+                    )
+                }),
+            )
+            .route(
+                &format!("/v1/customers/{cus_id}"),
+                axum::routing::post(move |headers: HeaderMap, body: String| {
+                    let key = headers
+                        .get("idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let pm = url::form_urlencoded::parse(body.as_bytes())
+                        .find(|(k, _)| k == "invoice_settings[default_payment_method]")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    updates_post.lock().unwrap().push((pm, key));
+                    let resp = serde_json::json!({
+                        "id": cus_for_post, "object": "customer", "created": now, "livemode": false
+                    })
+                    .to_string();
+                    async move { ([("content-type", "application/json")], resp) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut billing = state(StripeHandle::for_test(&format!("http://{addr}")));
+        billing.pool = pool.clone();
+
+        let make_session = |cs_id: &str, sid: &str| {
+            let v = serde_json::json!({
+                "id": cs_id,
+                "object": "checkout.session",
+                "automatic_tax": {"enabled": false, "liability": null, "provider": null, "status": null},
+                "created": now,
+                "custom_fields": [],
+                "custom_text": {"after_submit": null, "shipping_address": null, "submit": null, "terms_of_service_acceptance": null},
+                "customer": cus_id,
+                "expires_at": now + 3600,
+                "livemode": false,
+                "metadata": {"kind": crate::stripe_client::PLAN_SUBSCRIPTION_KIND, "org_id": org_id, "plan_key": "pro"},
+                "mode": "subscription",
+                "payment_method_types": ["card"],
+                "payment_status": "paid",
+                "shipping_options": [],
+                "status": "complete",
+                "subscription": sid
+            });
+            miniserde::json::from_str::<stripe_shared::CheckoutSession>(&v.to_string()).unwrap()
+        };
+
+        // 1. subscription.default_payment_method sets customer default payment method.
+        let s1 = make_session(&format!("cs_wh_d_{suffix}"), &sub_id);
+        handle_plan_subscription_checkout(&billing, &s1)
+            .await
+            .unwrap();
+        // 2. When subscription.default_payment_method is absent, latest_invoice PI fallback sets it.
+        let s2 = make_session(&format!("cs_wh_fb_{suffix}"), &sub_inv_id);
+        handle_plan_subscription_checkout(&billing, &s2)
+            .await
+            .unwrap();
+
+        let recorded = updates.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0].0, "pm_checkout_direct");
+        assert!(recorded[0].1.is_some());
+        assert_eq!(recorded[1].0, "pm_checkout_via_pi");
+        assert!(recorded[1].1.is_some());
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn db_handle_subscription_event_backfills_default_pm_only_when_unset() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("wh-sub-user-{suffix}");
+        let org_id = format!("wh-sub-org-{suffix}");
+        let cus_id = format!("cus_wh_sub_{suffix}");
+        let sub_id = format!("sub_wh_ev_{suffix}");
+        let pro_price = format!("price_wh_sub_pro_{suffix}");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("{user_id}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, stripe_customer_id) \
+             VALUES ($1, 'WH Sub Org', $2, $3, $4)",
+        )
+        .bind(&org_id)
+        .bind(format!("wh-sub-{suffix}"))
+        .bind(&user_id)
+        .bind(&cus_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        let start = now - 3600;
+        let end = now + 86400 * 29;
+        let current_default = std::sync::Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let get_default = current_default.clone();
+        let post_default = current_default.clone();
+        let post_updates = updates.clone();
+        let cus_get = cus_id.clone();
+        let cus_post = cus_id.clone();
+
+        let app = axum::Router::new().route(
+            &format!("/v1/customers/{cus_id}"),
+            axum::routing::get(move || {
+                let pm = get_default.lock().unwrap().clone();
+                let body = serde_json::json!({
+                    "id": cus_get, "object": "customer", "created": now, "livemode": false,
+                    "invoice_settings": {"default_payment_method": pm}
+                })
+                .to_string();
+                async move { ([("content-type", "application/json")], body) }
+            })
+            .post(move |body: String| {
+                let pm = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "invoice_settings[default_payment_method]")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                post_updates.lock().unwrap().push(pm.clone());
+                *post_default.lock().unwrap() = Some(pm);
+                let resp = serde_json::json!({
+                    "id": cus_post, "object": "customer", "created": now, "livemode": false
+                })
+                .to_string();
+                async move { ([("content-type", "application/json")], resp) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut billing = state(StripeHandle::for_test(&format!("http://{addr}")));
+        billing.pool = pool.clone();
+
+        let make_sub = |status: &str, pm: &str| {
+            let v = serde_json::json!({
+                "id": sub_id,
+                "object": "subscription",
+                "automatic_tax": { "enabled": false },
+                "billing_cycle_anchor": start,
+                "billing_mode": { "type": "classic" },
+                "cancel_at_period_end": false,
+                "collection_method": "charge_automatically",
+                "created": start,
+                "currency": "usd",
+                "customer": cus_id,
+                "default_payment_method": pm,
+                "discounts": [],
+                "invoice_settings": { "issuer": { "type": "self" } },
+                "items": {
+                    "object": "list",
+                    "data": [{
+                        "id": "si_wh_ev_1",
+                        "object": "subscription_item",
+                        "created": start,
+                        "current_period_start": start,
+                        "current_period_end": end,
+                        "discounts": [],
+                        "metadata": {},
+                        "plan": {
+                            "id": pro_price, "object": "plan", "active": true,
+                            "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                            "interval": "month", "interval_count": 1, "livemode": false,
+                            "usage_type": "licensed"
+                        },
+                        "price": {
+                            "id": pro_price, "object": "price", "active": true,
+                            "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                            "livemode": false, "metadata": {}, "product": "prod_pro",
+                            "type": "recurring"
+                        },
+                        "quantity": 1,
+                        "subscription": sub_id
+                    }],
+                    "has_more": false,
+                    "url": "/v1/subscription_items"
+                },
+                "livemode": false,
+                "metadata": { "org_id": org_id, "plan_key": "pro" },
+                "start_date": start,
+                "status": status
+            });
+            miniserde::json::from_str::<stripe_shared::Subscription>(&v.to_string()).unwrap()
+        };
+
+        // 1. Customer default is null -> active subscription backfills it.
+        let active_sub = make_sub("active", "pm_sub_1");
+        handle_subscription_event(&billing, &active_sub, &format!("evt_1_{suffix}"), now)
+            .await
+            .unwrap();
+        assert_eq!(*updates.lock().unwrap(), vec!["pm_sub_1"]);
+
+        // 2. Customer already has a default -> later subscription update must NOT overwrite it.
+        *current_default.lock().unwrap() = Some("pm_user_chosen".to_owned());
+        let active_sub_other = make_sub("active", "pm_sub_other");
+        handle_subscription_event(
+            &billing,
+            &active_sub_other,
+            &format!("evt_2_{suffix}"),
+            now + 10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*updates.lock().unwrap(), vec!["pm_sub_1"]);
+
+        // 3. Canceled subscription must NOT set customer default even if unset.
+        *current_default.lock().unwrap() = None;
+        let canceled_sub = make_sub("canceled", "pm_canceled");
+        handle_subscription_event(
+            &billing,
+            &canceled_sub,
+            &format!("evt_3_{suffix}"),
+            now + 20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*updates.lock().unwrap(), vec!["pm_sub_1"]);
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        server.abort();
     }
 }

@@ -623,7 +623,9 @@ pub async fn settle_organization(
                 || !auto_top_up
                 || stripe.enabled().is_none()
                 || (recently_refused && !after_new_card)
-                || !stripe.org_has_payment_method(pool, organization_id).await
+                || !stripe
+                    .org_ensure_default_payment_method(pool, organization_id)
+                    .await
             {
                 mark_exhausted(pool, organization_id).await?;
                 return Ok(Settlement::Exhausted);

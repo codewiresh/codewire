@@ -346,12 +346,123 @@ pub async fn reconcile_plan_checkout(
         granted = def.included_compute_nano_usd;
     }
 
+    promote_subscription_default_payment_method(state, org_id, &customer_id, &subscription, false)
+        .await;
+
     Ok(ReconciledPlan {
         plan: synced.plan,
         status: synced.status,
         current_period_end: synced.current_period_end,
         allowance_granted_nano_usd: granted,
     })
+}
+
+/// Extracts the payment method ID from a Stripe Subscription, preferring
+/// `subscription.default_payment_method` and optionally falling back to
+/// `subscription.latest_invoice` when absent (#6824).
+pub(crate) async fn subscription_payment_method_id(
+    stripe: &StripeHandle,
+    sub: &stripe_shared::Subscription,
+    allow_invoice_fallback: bool,
+) -> Option<String> {
+    if let Some(pm) = sub.default_payment_method.as_ref() {
+        let pm_id = match pm {
+            stripe_types::Expandable::Id(id) => id.to_string(),
+            stripe_types::Expandable::Object(pm) => pm.id.to_string(),
+        };
+        if !pm_id.is_empty() {
+            return Some(pm_id);
+        }
+    }
+    if !allow_invoice_fallback {
+        return None;
+    }
+    let invoice_id = sub.latest_invoice.as_ref().and_then(|inv| match inv {
+        stripe_types::Expandable::Id(id) => id.as_ref().map(ToString::to_string),
+        stripe_types::Expandable::Object(inv) => inv.id.as_ref().map(ToString::to_string),
+    })?;
+    match stripe.invoice_payment_method(&invoice_id).await {
+        Ok(pm_id) => pm_id,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                invoice_id,
+                subscription_id = %sub.id,
+                "billing: failed to resolve payment method from subscription latest invoice"
+            );
+            None
+        }
+    }
+}
+
+/// Promotes a Stripe Subscription's payment method to the customer's
+/// `invoice_settings.default_payment_method` so billing overview, saved cards,
+/// and off-session credit top-ups see the card collected by subscription
+/// Checkout (#6824).
+///
+/// When `only_if_customer_unset` is true (used by async subscription events),
+/// an existing customer default payment method is preserved.
+pub(crate) async fn promote_subscription_default_payment_method(
+    state: &BillingState,
+    org_id: &str,
+    customer_id: &str,
+    sub: &stripe_shared::Subscription,
+    only_if_customer_unset: bool,
+) {
+    if org_id.is_empty() || customer_id.is_empty() {
+        return;
+    }
+    let Some(payment_method_id) =
+        subscription_payment_method_id(&state.stripe, sub, !only_if_customer_unset).await
+    else {
+        return;
+    };
+    if only_if_customer_unset {
+        match state
+            .stripe
+            .customer_invoice_default_payment_method(customer_id)
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(
+                    org_id,
+                    customer_id,
+                    subscription_id = %sub.id,
+                    "billing: skipping default payment method backfill because customer read failed"
+                );
+                return;
+            }
+        }
+    }
+    let idempotency_key = billing_idempotency_key(
+        "default-payment-method",
+        &[org_id, customer_id, &payment_method_id],
+    );
+    match run_organization_billing_mutation(&state.pool, org_id, async {
+        state
+            .stripe
+            .set_default_payment_method(customer_id, &payment_method_id, &idempotency_key)
+            .await
+            .map_err(OrganizationBillingMutationError::ambiguous)
+    })
+    .await
+    {
+        Ok(()) => tracing::info!(
+            org_id,
+            customer_id,
+            subscription_id = %sub.id,
+            "billing: set customer default payment method from plan subscription"
+        ),
+        Err(error) => tracing::error!(
+            ?error,
+            org_id,
+            customer_id,
+            subscription_id = %sub.id,
+            "billing: failed to set customer default payment method from plan subscription"
+        ),
+    }
 }
 
 /// Activates the Pay as you go ($0/mo) plan once the organization has a
@@ -1658,6 +1769,334 @@ mod tests {
 
         sqlx::query(
             "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key IN ('pro', 'max')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn subscription_payment_method_id_prefers_sub_default_and_falls_back_to_invoice() {
+        let now = Utc::now().timestamp();
+        let invoice_calls = Arc::new(Mutex::new(0usize));
+        let seen = invoice_calls.clone();
+        let app = Router::new()
+            .route(
+                "/v1/invoices/in_plan_1",
+                axum::routing::get(move || {
+                    *seen.lock().unwrap() += 1;
+                    async {
+                        (
+                            [("content-type", "application/json")],
+                            r#"{"id":"in_plan_1","default_payment_method":null,"payments":{"data":[{"payment":{"payment_intent":"pi_plan_1"}}]}}"#,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/payment_intents/pi_plan_1",
+                axum::routing::get(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"id":"pi_plan_1","payment_method":"pm_from_invoice_pi"}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = StripeHandle::for_test(&format!("http://{addr}"));
+
+        // 1. Direct subscription.default_payment_method wins with zero invoice calls.
+        let mut with_pm = synthetic_subscription_json(
+            "sub_with_pm",
+            "cus_test",
+            "price_pro",
+            "active",
+            false,
+            Some("pro"),
+            (now - 3600, now + 86400),
+        );
+        with_pm["default_payment_method"] = json!("pm_sub_direct");
+        with_pm["latest_invoice"] = json!("in_plan_1");
+        let sub: stripe_shared::Subscription =
+            miniserde::json::from_str(&with_pm.to_string()).unwrap();
+        assert_eq!(
+            subscription_payment_method_id(&stripe, &sub, true).await,
+            Some("pm_sub_direct".to_owned())
+        );
+        assert_eq!(*invoice_calls.lock().unwrap(), 0);
+
+        // 2. When subscription.default_payment_method is absent, latest_invoice fallback
+        // resolves via PaymentIntent only when allow_invoice_fallback is enabled.
+        let mut without_pm = synthetic_subscription_json(
+            "sub_without_pm",
+            "cus_test",
+            "price_pro",
+            "active",
+            false,
+            Some("pro"),
+            (now - 3600, now + 86400),
+        );
+        without_pm["latest_invoice"] = json!("in_plan_1");
+        let sub_no_pm: stripe_shared::Subscription =
+            miniserde::json::from_str(&without_pm.to_string()).unwrap();
+        assert_eq!(
+            subscription_payment_method_id(&stripe, &sub_no_pm, false).await,
+            None
+        );
+        assert_eq!(*invoice_calls.lock().unwrap(), 0);
+        assert_eq!(
+            subscription_payment_method_id(&stripe, &sub_no_pm, true).await,
+            Some("pm_from_invoice_pi".to_owned())
+        );
+        assert_eq!(*invoice_calls.lock().unwrap(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn db_reconcile_plan_checkout_promotes_default_pm_and_overview_reads_fallback_cards() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (user_id, org_id) = seed_org(&pool, &suffix).await;
+        let cus_id = format!("cus_rec_{suffix}");
+        let sub_id = format!("sub_rec_{suffix}");
+        let pro_price = format!("price_rec_pro_{suffix}");
+        sqlx::query("UPDATE organizations SET stripe_customer_id = $2 WHERE id = $1")
+            .bind(&org_id)
+            .bind(&cus_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        let period = (now - 3600, now + 86400 * 29);
+
+        #[derive(Default)]
+        struct FakeStripe {
+            customer_default_pm: Option<String>,
+            sub_default_pm: Option<String>,
+            attached_cards: Vec<serde_json::Value>,
+            customer_updates: Vec<(String, Option<String>)>,
+        }
+        let fake = Arc::new(Mutex::new(FakeStripe {
+            customer_default_pm: None,
+            sub_default_pm: Some("pm_rec_card".to_owned()),
+            attached_cards: Vec::new(),
+            customer_updates: Vec::new(),
+        }));
+
+        let visa_pm = json!({
+            "id": "pm_rec_card",
+            "object": "payment_method",
+            "created": now,
+            "livemode": false,
+            "type": "card",
+            "customer": cus_id,
+            "metadata": {},
+            "allow_redisplay": "always",
+            "billing_details": {"address": null, "email": null, "name": null, "phone": null, "tax_id": null},
+            "card": {
+                "brand": "visa", "checks": null, "country": "US", "display_brand": "visa",
+                "exp_month": 11, "exp_year": 2030, "fingerprint": "fp_secret", "funding": "credit",
+                "generated_from": null, "last4": "4242", "networks": null, "regulated_status": "unregulated",
+                "three_d_secure_usage": {"supported": true}, "wallet": null
+            }
+        });
+
+        let session_json = json!({
+            "id": format!("cs_test_{suffix}"),
+            "object": "checkout.session",
+            "automatic_tax": {"enabled": false, "liability": null, "provider": null, "status": null},
+            "created": now,
+            "custom_fields": [],
+            "custom_text": {"after_submit": null, "shipping_address": null, "submit": null, "terms_of_service_acceptance": null},
+            "customer": cus_id,
+            "expires_at": now + 3600,
+            "livemode": false,
+            "metadata": {"kind": PLAN_SUBSCRIPTION_KIND, "org_id": org_id, "plan_key": "pro"},
+            "mode": "subscription",
+            "payment_method_types": ["card"],
+            "payment_status": "paid",
+            "shipping_options": [],
+            "status": "complete",
+            "subscription": sub_id
+        });
+
+        let fake_sub = fake.clone();
+        let fake_cus_get = fake.clone();
+        let fake_cus_post = fake.clone();
+        let fake_pm_list = fake.clone();
+        let cus_id_sub = cus_id.clone();
+        let cus_id_get = cus_id.clone();
+        let cus_id_post = cus_id.clone();
+        let cus_id_pm = cus_id.clone();
+        let sub_id_route = sub_id.clone();
+        let pro_price_route = pro_price.clone();
+        let inv_id_route = format!("in_rec_{suffix}");
+        let visa_sub = visa_pm.clone();
+        let app = Router::new()
+            .route(
+                "/v1/checkout/sessions/{id}",
+                axum::routing::get({
+                    let body = session_json.to_string();
+                    move || {
+                        let body = body.clone();
+                        async move { ([("content-type", "application/json")], body) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/subscriptions/{id}",
+                axum::routing::get(
+                    move |axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                        let pm = fake_sub.lock().unwrap().sub_default_pm.clone();
+                        let mut sub = synthetic_subscription_json(
+                            &sub_id_route,
+                            &cus_id_sub,
+                            &pro_price_route,
+                            "active",
+                            false,
+                            Some("pro"),
+                            period,
+                        );
+                        sub["latest_invoice"] = json!(inv_id_route);
+                        if let Some(pm_id) = pm {
+                            let expanded = query
+                                .as_deref()
+                                .is_some_and(|q| q.contains("default_payment_method"));
+                            sub["default_payment_method"] = if expanded {
+                                visa_sub.clone()
+                            } else {
+                                json!(pm_id)
+                            };
+                        }
+                        let body = sub.to_string();
+                        async move { ([("content-type", "application/json")], body) }
+                    },
+                ),
+            )
+            .route(
+                "/v1/customers/{id}",
+                axum::routing::get(move || {
+                    let default_pm = fake_cus_get.lock().unwrap().customer_default_pm.clone();
+                    let body = json!({
+                        "id": cus_id_get,
+                        "object": "customer",
+                        "created": now,
+                        "livemode": false,
+                        "invoice_settings": {"default_payment_method": default_pm}
+                    })
+                    .to_string();
+                    async move { ([("content-type", "application/json")], body) }
+                })
+                .post(move |headers: axum::http::HeaderMap, body: String| {
+                    let key = headers
+                        .get("idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let pm = url::form_urlencoded::parse(body.as_bytes())
+                        .find(|(k, _)| k == "invoice_settings[default_payment_method]")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    {
+                        let mut guard = fake_cus_post.lock().unwrap();
+                        guard.customer_updates.push((pm.clone(), key));
+                        guard.customer_default_pm = Some(pm);
+                    }
+                    let body = json!({
+                        "id": cus_id_post,
+                        "object": "customer",
+                        "created": now,
+                        "livemode": false
+                    })
+                    .to_string();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
+            .route(
+                "/v1/customers/{id}/payment_methods",
+                axum::routing::get(move || {
+                    let cards = fake_pm_list.lock().unwrap().attached_cards.clone();
+                    let body = json!({
+                        "object": "list",
+                        "data": cards,
+                        "has_more": false,
+                        "url": format!("/v1/customers/{cus_id_pm}/payment_methods")
+                    })
+                    .to_string();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = test_billing_state(
+            pool.clone(),
+            StripeHandle::for_test(&format!("http://{addr}")),
+        );
+        let user = test_auth_user(&user_id);
+
+        // 1. Synchronous checkout return promotes subscription PM to customer default.
+        let reconciled =
+            reconcile_plan_checkout(&state, &user, &org_id, &format!("cs_test_{suffix}"))
+                .await
+                .unwrap();
+        assert_eq!(reconciled.plan, "pro");
+        assert_eq!(reconciled.status, "active");
+        {
+            let guard = fake.lock().unwrap();
+            assert_eq!(guard.customer_updates.len(), 1);
+            assert_eq!(guard.customer_updates[0].0, "pm_rec_card");
+            assert!(guard.customer_updates[0].1.is_some());
+        }
+
+        // 2. Simulate an existing org on Dev/Prod whose customer default PM is still null
+        // while the active subscription holds the card: overview + org_has_payment_method
+        // must both report has_card = true and card details.
+        fake.lock().unwrap().customer_default_pm = None;
+        assert!(state.stripe.org_has_payment_method(&pool, &org_id).await);
+        let overview = crate::overview::billing_overview(&state, &user, &org_id)
+            .await
+            .unwrap();
+        assert!(overview.has_payment_method);
+        assert_eq!(
+            overview.default_card.as_ref().map(|c| c.last4.as_str()),
+            Some("4242")
+        );
+
+        // 3. Even if subscription.default_payment_method is also null, an attached card
+        // visible in ListPaymentMethods makes overview report has_payment_method = true.
+        {
+            let mut guard = fake.lock().unwrap();
+            guard.sub_default_pm = None;
+            guard.attached_cards = vec![visa_pm];
+        }
+        let overview_attached = crate::overview::billing_overview(&state, &user, &org_id)
+            .await
+            .unwrap();
+        assert!(overview_attached.has_payment_method);
+        assert_eq!(
+            overview_attached
+                .default_card
+                .as_ref()
+                .map(|c| c.last4.as_str()),
+            Some("4242")
+        );
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
         )
         .execute(&pool)
         .await

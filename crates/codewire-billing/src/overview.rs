@@ -6,11 +6,15 @@
 //! The plan catalog lives in `billing_catalog_*`; these queries read it
 //! directly. Lookups do not filter `archived_at`; only the public listing does.
 //!
-//! Stripe `has_payment_method` is a read-only Customers retrieve
-//! checking `invoice_settings.default_payment_method`. The same retrieve
-//! expands that payment method, so `default_card` costs no second Stripe
-//! call; Codewire stores none of it. With no `STRIPE_SECRET_KEY` configured
-//! the service reports `billing_enabled:false, has_payment_method:false`.
+//! Stripe `has_payment_method` reads the customer's
+//! `invoice_settings.default_payment_method` (expanding it for `default_card`
+//! in the same request). When that field is unset — e.g. for an organization
+//! that subscribed via Checkout before default-method promotion — it falls
+//! back to the organization's active subscription default payment method and
+//! then the customer's attached cards so `GetBillingOverview` never disagrees
+//! with `ListPaymentMethods`. Codewire stores none of the card details. With
+//! no `STRIPE_SECRET_KEY` configured the service reports
+//! `billing_enabled:false, has_payment_method:false`.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Utc};
 use codewire_server_core::auth::AuthUser;

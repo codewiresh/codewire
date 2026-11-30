@@ -207,6 +207,77 @@ impl StripeHandle {
             .map_err(stripe_err)
     }
 
+    /// Resolves the payment method used on a subscription invoice when
+    /// `subscription.default_payment_method` is absent: checks the invoice's
+    /// `default_payment_method`, then any PaymentIntent referenced by
+    /// `payments` (basil+ API) or legacy `payment_intent`.
+    pub(crate) async fn invoice_payment_method(
+        &self,
+        invoice_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        #[derive(miniserde::Deserialize)]
+        struct InvoicePmProbe {
+            default_payment_method: Option<String>,
+            payment_intent: Option<String>,
+            payments: Option<InvoicePaymentsList>,
+        }
+        #[derive(miniserde::Deserialize)]
+        struct InvoicePaymentsList {
+            data: Vec<InvoicePaymentEntry>,
+        }
+        #[derive(miniserde::Deserialize)]
+        struct InvoicePaymentEntry {
+            payment: Option<InvoiceAssociatedPayment>,
+        }
+        #[derive(miniserde::Deserialize)]
+        struct InvoiceAssociatedPayment {
+            payment_intent: Option<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct ExpandPayments {
+            #[serde(rename = "expand[0]")]
+            expand0: &'static str,
+        }
+
+        if invoice_id.is_empty()
+            || !invoice_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(AppError::InternalMsg(
+                format!("not a Stripe invoice id: {invoice_id:?}").into(),
+            ));
+        }
+        let client = self.client()?;
+        let invoice: InvoicePmProbe =
+            RequestBuilder::new(StripeMethod::Get, format!("/invoices/{invoice_id}"))
+                .query(&ExpandPayments {
+                    expand0: "payments",
+                })
+                .customize()
+                .send(client)
+                .await
+                .map_err(stripe_err)?;
+        if let Some(pm) = invoice.default_payment_method.filter(|id| !id.is_empty()) {
+            return Ok(Some(pm));
+        }
+        let payment_intent_id = invoice
+            .payments
+            .and_then(|list| {
+                list.data.into_iter().find_map(|entry| {
+                    entry
+                        .payment
+                        .and_then(|payment| payment.payment_intent)
+                        .filter(|id| !id.is_empty())
+                })
+            })
+            .or_else(|| invoice.payment_intent.filter(|id| !id.is_empty()));
+        let Some(payment_intent_id) = payment_intent_id else {
+            return Ok(None);
+        };
+        self.payment_intent_payment_method(&payment_intent_id).await
+    }
+
     /// Sets or clears `cancel_at_period_end` on a Stripe Subscription.
     pub async fn set_subscription_cancel_at_period_end(
         &self,
