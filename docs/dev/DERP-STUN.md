@@ -388,9 +388,16 @@ does not guarantee arbitrary external peer packets will be DNATed back into the
 pod. Codewire therefore creates no per-sandbox UDP NodePort Service; the
 environment's `cw-tailnet-udp-<env>` LoadBalancer and the shared UDP relay
 carry the external paths.
-In broker mode (hosted egress on) there is no LoadBalancer and no world
-ingress to 31000: the tailnet runs over DERP and the shared UDP relay alone
-(#5002).
+In broker mode (hosted egress on), `commodity` and `confidential` keep no
+LoadBalancer and no world ingress to 31000, running over DERP and the shared
+UDP relay alone (#5002). On `standard` in broker mode (#6836), when
+`CODEWIRE_DIRECT_UDP_LB_ENABLED=true` and `CODEWIRE_DIRECT_UDP_LB_IP` are
+configured, orchestration renders `cw-udp-<env>` and world UDP 31000 ingress,
+and `pod-runtime` terminates the workspace tailnet outside the guest VM on an
+exclusively bound Pod `0.0.0.0:31000` socket (keeping WireGuard/disco keys in
+host memory, silently dropping unauthenticated UDP, exposing no raw guest UDP
+`:31000` bridge, and splicing authenticated tailnet TCP `:22` into guest SSH
+vsock `7782`).
 
 STUN is still required, for clients. The CLI uses public STUN to discover its
 own endpoint, and so does any client running inside a Sandbox, such as a nested

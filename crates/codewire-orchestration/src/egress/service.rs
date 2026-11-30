@@ -344,9 +344,18 @@ impl EgressServiceState {
         }
         let isolation = Isolation::of_tier(&binding.isolation_tier)
             .map_err(|error| unavailable("read the environment's isolation", error))?;
+        let runtime_class = facts
+            .spec_json
+            .get("runtimeClassName")
+            .and_then(serde_json::Value::as_str);
         let rendered = self
             .attestation
-            .rendered_workspace_network_policy(&guest.namespace, &binding.environment_id, isolation)
+            .rendered_workspace_network_policy(
+                &guest.namespace,
+                &binding.environment_id,
+                isolation,
+                runtime_class,
+            )
             .map_err(|error| unavailable("render the guest's NetworkPolicy", error))?;
         let rendered_bridge = self
             .attestation
@@ -355,6 +364,7 @@ impl EgressServiceState {
                 &binding.environment_id,
                 isolation,
                 &binding.sandbox_uid,
+                runtime_class,
             )
             .map_err(|error| unavailable("render the guest's warm member bridge", error))?;
         let rendered_template = match lockdown::template_ref_hash(facts) {

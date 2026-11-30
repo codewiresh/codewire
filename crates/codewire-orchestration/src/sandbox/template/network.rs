@@ -9,7 +9,7 @@ use super::naming::{
     direct_udp_service_name, warm_member_daemon_bridge_name, warm_member_selector,
     workspace_daemon_network_policy_name, workspace_selector,
 };
-use super::runtime_policy::RUNTIME_PROFILE_CONFIDENTIAL;
+use super::runtime_policy::{RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD};
 use super::{
     APP_PREVIEW_MAX_PORT, APP_PREVIEW_MIN_PORT, HostedEgressTemplate, TemplateOpts,
     WORKSPACE_DAEMON_PORT,
@@ -369,29 +369,42 @@ pub fn render_workspace_daemon_network_policy(namespace: &str, opts: &TemplateOp
     })
 }
 
-/// Whether the world may send to the daemon's tailnet UDP port. Never in
-/// broker mode (#5002, cw-security, 2026-11-25): world ingress is a reply
-/// channel, and the daemon doesn't hold that port for the Pod's whole life,
-/// so a workload could bind it. A broker-mode tailnet runs over DERP and the
-/// UDP relay, both broker peers.
+/// Whether the world may send to the daemon's tailnet UDP port. In broker mode
+/// (#5002, cw-security, 2026-11-25), `commodity` and `confidential` keep world
+/// ingress off so the tailnet runs over DERP and the UDP relay. On `standard`
+/// in broker mode (#6836), when direct-UDP LB is configured, `pod-runtime`
+/// terminates the tailnet outside the guest VM, holds Pod `0.0.0.0:31000`
+/// exclusively without `SO_REUSEADDR`/`SO_REUSEPORT`, keeps WireGuard and disco
+/// keys in host memory, silently drops unauthenticated UDP, passes
+/// `CODEWIRE_TAILNET_HOST_TERMINATED=true` with no guest UDP bridge, and
+/// splices authenticated tailnet TCP `:22` into guest SSH vsock `7782`.
 pub(super) fn tailnet_udp_listener_enabled(opts: &TemplateOpts) -> bool {
-    opts.hosted_egress.is_none()
-        && (direct_udp_ingress_enabled(opts)
-            || direct_udp_endpoint(opts).is_some()
-            || !opts.udp_relay_allocator_url.trim().is_empty()
-            || !opts.udp_relay_bind_addrs.trim().is_empty())
+    if opts.hosted_egress.is_some() {
+        return direct_udp_lb_configured(opts);
+    }
+    direct_udp_ingress_enabled(opts)
+        || direct_udp_endpoint(opts).is_some()
+        || !opts.udp_relay_allocator_url.trim().is_empty()
+        || !opts.udp_relay_bind_addrs.trim().is_empty()
 }
 
 fn direct_udp_ingress_enabled(opts: &TemplateOpts) -> bool {
     !opts.stun_host.trim().is_empty() || !opts.stun_servers.trim().is_empty()
 }
 
+fn direct_udp_lb_configured(opts: &TemplateOpts) -> bool {
+    opts.direct_udp_lb_enabled
+        && !opts.direct_udp_lb_ip.trim().is_empty()
+        && (opts.hosted_egress.is_none()
+            || opts.runtime_profile_spec().profile == RUNTIME_PROFILE_STANDARD)
+}
+
 fn direct_udp_endpoint(opts: &TemplateOpts) -> Option<String> {
-    if !opts.direct_udp_lb_enabled || opts.hosted_egress.is_some() {
+    if !direct_udp_lb_configured(opts) {
         return None;
     }
     let ip = opts.direct_udp_lb_ip.trim();
-    if ip.is_empty() || opts.direct_udp_lb_port <= 0 || opts.direct_udp_lb_port > 65535 {
+    if opts.direct_udp_lb_port <= 0 || opts.direct_udp_lb_port > 65535 {
         return None;
     }
     Some(format!("{ip}:{}", opts.direct_udp_lb_port))

@@ -73,6 +73,11 @@ pub const MESH_ADDR_ENV: &str = "CODEWIRE_MESH_ADDR";
 /// The deployment's own DERP relay as `hostname=address:port`: the DERP map
 /// node with that hostname is dialled at that address, under that name.
 pub const DERP_ADDR_ENV: &str = "CODEWIRE_DERP_ADDR";
+/// Set to `true` by `pod-runtime` when it terminates the workspace tailnet on
+/// the host side over Pod `0.0.0.0:31000`, instructing the guest hosted daemon
+/// to skip starting its own tailnet peer while continuing to serve SSH, Mesh,
+/// identity files, and hosted egress.
+pub const TAILNET_HOST_TERMINATED_ENV: &str = "CODEWIRE_TAILNET_HOST_TERMINATED";
 /// Where a hosted egress daemon installs the egress trust before it serves:
 /// the interception CA, or a comment-only file for none (#4001). The
 /// daemon's launches name it as `NODE_EXTRA_CA_CERTS` while there is a CA.

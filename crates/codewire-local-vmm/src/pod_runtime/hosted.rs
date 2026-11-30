@@ -64,10 +64,13 @@ impl Default for HostedPaths {
 }
 
 /// The daemon's settings, read afresh from this Pod: the fixed variable
-/// names only, and the roots ConfigMaps' files.
+/// names only, and the roots ConfigMaps' files. When `host_tailnet_enabled` is
+/// true, `pod-runtime` injects `CODEWIRE_TAILNET_HOST_TERMINATED=true` so the
+/// guest daemon skips starting its own tailnet peer.
 pub(super) fn read_settings(
     variable: impl Fn(&str) -> Option<String>,
     paths: &HostedPaths,
+    host_tailnet_enabled: bool,
 ) -> Result<HostedSettings, PodRuntimeError> {
     let mut environment: BTreeMap<String, String> = HOSTED_ENVIRONMENT_NAMES
         .iter()
@@ -78,6 +81,14 @@ pub(super) fn read_settings(
         SHIM_ADDRESS_NAME.to_owned(),
         format!("127.0.0.1:{HOSTED_DAEMON_GUEST_PORT}"),
     );
+    if host_tailnet_enabled {
+        environment.insert(
+            codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.to_owned(),
+            "true".to_owned(),
+        );
+    } else {
+        environment.remove(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV);
+    }
     let settings = HostedSettings {
         environment,
         binding_tls_roots: read_roots(&paths.binding_tls_roots)?,
@@ -283,6 +294,7 @@ pub(super) fn open_control_channels<V: PausableVm>(
 pub(super) async fn open_published_ports<V: PausableVm>(
     vsock_socket: &Path,
     suspender: Arc<Suspender<V>>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
     let mut tasks = Vec::new();
     for (published, ingress) in PUBLISHED_PORTS {
@@ -292,6 +304,7 @@ pub(super) async fn open_published_ports<V: PausableVm>(
             vsock_socket.to_owned(),
             ingress,
             Arc::clone(&suspender),
+            bound_notify.clone(),
         )));
     }
     Ok(tasks)
@@ -307,12 +320,16 @@ pub(super) async fn serve_published<V: PausableVm>(
     socket: PathBuf,
     ingress: u32,
     suspender: Arc<Suspender<V>>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) {
     let joins = Arc::new(tokio::sync::Semaphore::new(HOSTED_INGRESS_MAX_JOINS));
     loop {
         let Ok((inbound, _)) = listener.accept().await else {
             continue;
         };
+        if let Some(notify) = &bound_notify {
+            notify.notify_one();
+        }
         // Over the cap the connection is refused, never queued.
         let Ok(permit) = Arc::clone(&joins).try_acquire_owned() else {
             continue;
@@ -365,10 +382,32 @@ mod tests {
                 _ => None,
             },
             &paths,
+            false,
         )
         .unwrap();
         assert_eq!(settings.environment.len(), 2);
         assert_eq!(settings.environment[SHIM_ADDRESS_NAME], "127.0.0.1:17777");
+        assert!(
+            !settings
+                .environment
+                .contains_key(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+        );
+        let host_terminated = read_settings(
+            |name| match name {
+                "CODEWIRE_POD_UID" => Some("uid".to_owned()),
+                _ => None,
+            },
+            &paths,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            host_terminated
+                .environment
+                .get(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+                .map(String::as_str),
+            Some("true")
+        );
         assert_eq!(settings.binding_tls_roots.len(), 1);
         assert!(settings.coordinator_extra_roots.is_empty());
         let tokens = read_tokens(&paths, EgressMode::GuestCarried).unwrap();

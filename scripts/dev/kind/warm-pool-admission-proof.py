@@ -1312,7 +1312,7 @@ def network_policy_cases(cluster: "Cluster") -> list[bool]:
         ("on: an environment's broker policy", ON, env, None),
         ("on: a confidential environment's broker policy, with its KBS", ON, conf, None),
         ("on: an adopted warm member's bridge", ON, warm, None),
-        ("on: a direct-mode bridge, with the world's tailnet UDP", ON, direct_warm, POLICY_INGRESS),
+        ("on: a bridge with the world's tailnet UDP 31000 (standard direct-UDP)", ON, direct_warm, None),
         ("off: a direct-mode bridge, with the world's tailnet UDP", OFF, direct_warm, None),
         ("off: an environment's policy is not held to the broker shape", OFF,
          mutate(env, lambda p: p["spec"]["egress"].append(copy.deepcopy(WORLD))), None),
@@ -1337,8 +1337,14 @@ def network_policy_cases(cluster: "Cluster") -> list[bool]:
         ("on: a broker peer with no port", ON, mutate(env, lambda p: rule(p, "egress").pop("ports")), POLICY_EGRESS),
         ("on: the KBS on another port", ON, mutate(conf, lambda p: p["spec"]["egress"][-1]["ports"][0].__setitem__(
             "port", 443)), POLICY_EGRESS),
-        ("on: the world on the daemon's tailnet UDP port, which a direct-mode policy admits", ON, mutate(
-            env, lambda p: p["spec"]["ingress"].append(copy.deepcopy(world_udp))), POLICY_INGRESS),
+        ("on: the world on the daemon's tailnet UDP 31000 (standard direct-UDP)", ON, mutate(
+            env, lambda p: p["spec"]["ingress"].append(copy.deepcopy(world_udp))), None),
+        ("on: the world on UDP 31001", ON, mutate(env, lambda p: p["spec"]["ingress"].append(
+            mutate(world_udp, lambda r: r.__setitem__("ports", [{"protocol": "UDP", "port": 31001}])))), POLICY_INGRESS),
+        ("on: the world on UDP 31000 with an endPort range", ON, mutate(env, lambda p: p["spec"]["ingress"].append(
+            mutate(world_udp, lambda r: r.__setitem__("ports", [{"protocol": "UDP", "port": 31000, "endPort": 31001}])))), POLICY_INGRESS),
+        ("on: the world on UDP 31000 without non-world except ranges", ON, mutate(env, lambda p: p["spec"]["ingress"].append(
+            {"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "UDP", "port": 31000}]})), POLICY_INGRESS),
         ("on: the world on TCP 22", ON, mutate(env, lambda p: p["spec"]["ingress"].append(
             mutate(world_udp, lambda r: r.__setitem__("ports", [{"protocol": "TCP", "port": 22}])))), POLICY_INGRESS),
         ("on: a private range's ingress", ON, mutate(env, lambda p: p["spec"]["ingress"].append(

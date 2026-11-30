@@ -13,8 +13,9 @@
 # - with hosted egress on, those two policies admit only the broker shape:
 #   egress to the broker peers, each by its namespace and exact Pod labels on
 #   its own ports, and the KBS on its one port; ingress only from
-#   orchestration's identity, never from the world. Off, nothing about their
-#   shape changes.
+#   orchestration's identity, or (for `standard` Sandboxes with direct-UDP LB
+#   enabled, #6836) from the world outside every non-world range on UDP 31000
+#   only. Off, nothing about their shape changes.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -85,6 +86,12 @@ spec:
     # every preview port.
     - name: orchestrationPorts
       expression: "['TCP/7777', 'TCP/2222', 'TCP/1-65535']"
+    # The world rule's mandatory exceptions: every private, loopback,
+    # link-local and carrier-grade NAT range, copied from the template policy.
+    - name: nonWorldIPv4
+      expression: "['10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16']"
+    - name: nonWorldIPv6
+      expression: "['fc00::/7']"
   validations:
     # In every mode: only the environment's own two policies, by their
     # rendered names (sandbox/template/naming.rs). The default deny, a
@@ -119,17 +126,24 @@ spec:
         t.podSelector.matchLabels.all(k, (k + '=' + t.podSelector.matchLabels[k]) in variables.kbsPeer)) &&
         size(r.ports) == 1 && (r.ports[0].protocol + '/' + string(r.ports[0].port)) == variables.kbsPeer[1])))
       message: with hosted egress on, an environment's policy allows egress only to the broker peers, each by its namespace and exact Pod labels on its own ports, or to the KBS on its one port, never an address range
-    # Hosted egress on: exactly the ingress the renderer writes
+    # Hosted egress on: exactly the two ingress shapes the renderer writes
     # (sandbox/template/network.rs, workspace_daemon_ingress_rules):
-    # orchestration's identity in one peer, its namespace and exact labels, on
-    # the daemon, SSH and preview ports. No world ingress: it would be a reply
-    # channel, and the daemon doesn't hold its tailnet UDP port for the Pod's
-    # whole life (cw-security, 2026-11-25).
+    # - orchestration's identity in one peer, its namespace and exact labels,
+    #   on the daemon, SSH and preview ports;
+    # - the world outside every non-world range on UDP 31000 only, never a
+    #   range, another port or TCP (rendered only for `standard` Sandboxes with
+    #   direct-UDP LB enabled, #6836, where `pod-runtime` terminates the tailnet
+    #   outside the guest VM, holds Pod 0.0.0.0:31000 exclusively without
+    #   SO_REUSEADDR/SO_REUSEPORT, keeps WireGuard/disco keys in host memory,
+    #   silently drops unauthenticated UDP, passes
+    #   CODEWIRE_TAILNET_HOST_TERMINATED=true with no guest UDP bridge, and
+    #   splices authenticated tailnet TCP :22 into guest SSH vsock 7782).
     - expression: >-
         request.operation == 'DELETE' || !variables.hostedEgress ||
         !has(variables.policy.spec.ingress) ||
         variables.policy.spec.ingress.all(r,
-        dyn(r).all(k, k in ['from', 'ports']) && has(r.from) && size(r.from) == 1 && has(r.ports) && size(r.ports) > 0 &&
+        dyn(r).all(k, k in ['from', 'ports']) && has(r.from) && size(r.from) > 0 && has(r.ports) && size(r.ports) > 0 &&
+        ((size(r.from) == 1 &&
         r.ports.all(p, dyn(p).all(k, k in ['port', 'protocol', 'endPort']) && has(p.port) && has(p.protocol) && type(p.port) == int) &&
         dyn(r.from[0]).all(k, k in ['namespaceSelector', 'podSelector']) &&
         has(r.from[0].namespaceSelector) && dyn(r.from[0].namespaceSelector).all(k, k == 'matchLabels') &&
@@ -142,8 +156,16 @@ spec:
         r.from[0].podSelector.matchLabels['app.kubernetes.io/name'] == 'codewire' &&
         'app.kubernetes.io/component' in r.from[0].podSelector.matchLabels &&
         r.from[0].podSelector.matchLabels['app.kubernetes.io/component'] == 'orchestration' &&
-        r.ports.all(p, (p.protocol + '/' + string(p.port) + (has(p.endPort) ? '-' + string(p.endPort) : '')) in variables.orchestrationPorts))
-      message: with hosted egress on, an environment's policy admits ingress only from orchestration's identity, on the daemon, SSH and preview ports, never from the world
+        r.ports.all(p, (p.protocol + '/' + string(p.port) + (has(p.endPort) ? '-' + string(p.endPort) : '')) in variables.orchestrationPorts)) ||
+        (size(r.ports) == 1 &&
+        dyn(r.ports[0]).all(k, k in ['port', 'protocol']) &&
+        has(r.ports[0].port) && has(r.ports[0].protocol) && type(r.ports[0].port) == int &&
+        r.ports[0].protocol == 'UDP' && r.ports[0].port == 31000 &&
+        r.from.all(f, dyn(f).all(k, k == 'ipBlock') && has(f.ipBlock) &&
+        dyn(f.ipBlock).all(k, k in ['cidr', 'except']) && has(f.ipBlock.cidr) && has(f.ipBlock.except) &&
+        ((f.ipBlock.cidr == '0.0.0.0/0' && variables.nonWorldIPv4.all(c, c in f.ipBlock.except)) ||
+        (f.ipBlock.cidr == '::/0' && variables.nonWorldIPv6.all(c, c in f.ipBlock.except)))))))
+      message: with hosted egress on, an environment's policy admits ingress only from orchestration's identity on the daemon, SSH and preview ports, or from the world outside every non-world range on UDP 31000
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

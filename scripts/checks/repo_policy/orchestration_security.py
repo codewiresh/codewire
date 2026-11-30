@@ -984,7 +984,7 @@ NETWORK_POLICY_POLICY = "codewire-orchestration-network-policy"
 SANDBOX_CLAIM_POLICY = "codewire-orchestration-sandbox-claim"
 # codewire#5002: the peers an environment's own NetworkPolicy may name are the
 # template policy's, verbatim, so the two can't drift apart.
-NETWORK_POLICY_SHARED_VARIABLES = ("gatewayPeers", "brokerEgressPeers", "kbsPeer")
+NETWORK_POLICY_SHARED_VARIABLES = ("gatewayPeers", "brokerEgressPeers", "kbsPeer", "nonWorldIPv4", "nonWorldIPv6")
 NETWORK_POLICY_OWN_NAMES = (
     "request.name.matches('^cw-daemon-(net|warm)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')"
 )

@@ -238,32 +238,43 @@ pub(crate) async fn serve(
                 mesh_timing.connect_rejoin_wait,
                 shutdown.clone(),
             );
-            let tailnet = daemon_tailnet::run(
-                DaemonTailnetConfig {
-                    environment_id: bound.environment_id,
-                    udp_listen_addr: SocketAddr::from((
-                        Ipv4Addr::UNSPECIFIED,
-                        WORKSPACE_TAILNET_UDP_PORT,
-                    )),
-                    reserved_ports,
-                    platform: bound.platform.clone(),
-                    quiet: quiet.clone(),
-                },
-                grants.clone(),
-                plane.clone(),
-                Arc::new(tailnet_coordinator(bound.measured, bound.platform.as_ref())),
-                Arc::new(TailnetSsh {
-                    config: ssh_config,
-                    runners,
-                }),
-                app_ports.subscribe(),
-                shutdown.clone(),
-            );
-            tokio::spawn(async move {
-                if let Err(error) = tailnet.await {
-                    tracing::error!(error = %format!("{error:#}"), "workspace tailnet stopped");
-                }
-            });
+            if tailnet_host_terminated(
+                std::env::var(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+                    .ok()
+                    .as_deref(),
+            ) {
+                tracing::info!(
+                    "workspace tailnet is host-terminated in pod-runtime; skipping guest tailnet"
+                );
+            } else {
+                let tailnet = daemon_tailnet::run(
+                    DaemonTailnetConfig {
+                        environment_id: bound.environment_id,
+                        udp_listen_addr: SocketAddr::from((
+                            Ipv4Addr::UNSPECIFIED,
+                            WORKSPACE_TAILNET_UDP_PORT,
+                        )),
+                        inherited_udp_socket: None,
+                        reserved_ports,
+                        platform: bound.platform.clone(),
+                        quiet: quiet.clone(),
+                    },
+                    grants.clone(),
+                    plane.clone(),
+                    Arc::new(tailnet_coordinator(bound.measured, bound.platform.as_ref())),
+                    Arc::new(TailnetSsh {
+                        config: ssh_config,
+                        runners,
+                    }),
+                    app_ports.subscribe(),
+                    shutdown.clone(),
+                );
+                tokio::spawn(async move {
+                    if let Err(error) = tailnet.await {
+                        tracing::error!(error = %format!("{error:#}"), "workspace tailnet stopped");
+                    }
+                });
+            }
         }
         None => tracing::info!("binding carries no tailnet access; serving SSH only"),
     };
@@ -358,9 +369,15 @@ fn spawn_mesh_connect_socket(
     }
 }
 
+/// Whether `pod-runtime` terminates the workspace tailnet on the host side so
+/// the guest daemon skips starting its own tailnet peer.
+fn tailnet_host_terminated(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
 /// The tailnet's coordinator: web PKI roots only in a measured Sandbox, and
 /// through the platform's path when the binding names one.
-fn tailnet_coordinator(
+pub(crate) fn tailnet_coordinator(
     measured: bool,
     platform: Option<&codewire_workspace_access::platform::DaemonPlatform>,
 ) -> PublicCoordinator {
@@ -529,6 +546,15 @@ mod tests {
             record_then_start(vec![Err(ControlPlaneError::Refused)]).await,
             (false, vec!["record_host_key", "start"])
         );
+    }
+
+    #[test]
+    fn host_terminated_tailnet_opt_out_matches_exact_true() {
+        assert!(tailnet_host_terminated(Some("true")));
+        assert!(!tailnet_host_terminated(None));
+        assert!(!tailnet_host_terminated(Some("")));
+        assert!(!tailnet_host_terminated(Some("false")));
+        assert!(!tailnet_host_terminated(Some("1")));
     }
 
     #[test]

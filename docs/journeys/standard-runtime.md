@@ -32,6 +32,7 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
 | `standard-hibernate` | not yet observed | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
+| `standard-direct-udp` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -603,3 +604,15 @@ restore cannot happen (fallback)" (`#6647`).
     paths are additionally verified by unit tests in
     `codewire-local-vmm::pod_runtime::hibernate`. All scratch sandboxes were
     removed with `cw rm --yes`.
+
+## `standard-direct-udp`: a `standard` sandbox establishes a direct UDP WireGuard path in broker mode
+
+- **Entry points:** `cw --cloud create`, `cw doctor tailnet <env> --direct-wait 20s --expect direct_udp --output json`, and `cw exec`.
+- **States to exercise:** a fresh `standard` sandbox (warm-pool adoption and cold create) on a deployment with `CODEWIRE_DIRECT_UDP_LB_ENABLED=true`; client-initiated direct UDP WireGuard upgrade terminated in `pod-runtime` outside the guest VM; negative proof that unauthenticated UDP sent to `cw-udp-<env>` receives zero replies and guest-initiated UDP (even from privileged workload containers) cannot bypass `cw-egress`.
+- **Driving it:**
+  1. Create a `standard` sandbox (`cw --cloud create --name std-udp`).
+  2. Operator reads the namespace: `Service/cw-udp-<env>` (`type: LoadBalancer`, `targetPort: 31000`) exists with the deployment's direct-UDP VIP and allocated port; `cw-daemon-net-<env>` (and `cw-daemon-warm-<env>` for a warm-pool create) admits world UDP 31000 ingress while egress stays strictly broker peers.
+  3. Run `cw doctor tailnet std-udp --direct-wait 20s --expect direct_udp --output json`.
+  4. Verify `cw ssh std-udp -- true` succeeds over direct UDP (including after in-place suspend) and guest outbound UDP to an arbitrary public IP fails closed (no raw guest UDP `:31000` bridge exists).
+- **Proof:** `cw doctor tailnet` exits 0 with `transport=direct_udp` over the advertised `cw-udp-<env>` VIP:port; `cw ssh` splices cleanly into guest SSH vsock `7782`; guest UDP exfil fails closed; egress lockdown passes.
+- **Observed:** not yet observed (#6836).

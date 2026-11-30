@@ -870,6 +870,7 @@ pub trait RuntimeAttestation: Send + Sync {
         namespace: &str,
         environment_id: &str,
         isolation: Isolation,
+        runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>>;
 
     /// The bridge this runtime renders for an adopted warm member of
@@ -883,6 +884,7 @@ pub trait RuntimeAttestation: Send + Sync {
         environment_id: &str,
         isolation: Isolation,
         sandbox_uid: &str,
+        runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>>;
 
     /// The runtime of this name; `None` when there is none.

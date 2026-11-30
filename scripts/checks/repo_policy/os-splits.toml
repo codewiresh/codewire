@@ -163,10 +163,10 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/tests/core.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/tests/environment.rs" = { group = "linux-tests", count = 5 }
 "crates/codewire-cli/src/commands/tests/sessions.rs" = { group = "linux-tests", count = 5 }
-"crates/codewire-cli/src/hosted_binding.rs" = { group = "hosted", count = 25 }
+"crates/codewire-cli/src/hosted_binding.rs" = { group = "hosted", count = 26 }
 "crates/codewire-cli/src/hosted_binding/tests.rs" = { group = "hosted", count = 3 }
 "crates/codewire-cli/src/hosted_daemon.rs" = { group = "hosted", count = 61 }
-"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 55 }
+"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 56 }
 "crates/codewire-cli/src/process.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/public_fetch.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/public_fetch/http.rs" = { group = "linux-tests", count = 1 }

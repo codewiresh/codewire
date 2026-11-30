@@ -358,6 +358,7 @@ impl OnThisComputer {
                 environment_id: vm.environment_id,
                 // Its own port, found from outside with STUN.
                 udp_listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                inherited_udp_socket: None,
                 reserved_ports: BTreeSet::new(),
                 platform: None,
                 quiet: codewire_workspace_access::quiet::PlatformQuiet::new(),

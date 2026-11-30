@@ -561,9 +561,15 @@ impl RuntimeAttestation for KubernetesDriver {
         namespace: &str,
         environment_id: &str,
         isolation: Isolation,
+        runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
         self.rendering
-            .workspace_network_policy(namespace, environment_id, isolation)
+            .workspace_network_policy_for_runtime_class(
+                namespace,
+                environment_id,
+                isolation,
+                runtime_class,
+            )
             .map(attestation::rendered_network_policy)
             .transpose()
     }
@@ -574,9 +580,16 @@ impl RuntimeAttestation for KubernetesDriver {
         environment_id: &str,
         isolation: Isolation,
         sandbox_uid: &str,
+        runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
         self.rendering
-            .warm_member_bridge(namespace, environment_id, isolation, sandbox_uid)?
+            .warm_member_bridge_for_runtime_class(
+                namespace,
+                environment_id,
+                isolation,
+                sandbox_uid,
+                runtime_class,
+            )?
             .map(attestation::rendered_network_policy)
             .transpose()
     }

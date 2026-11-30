@@ -218,6 +218,7 @@ fn before_shape_template_opts(
                 runtime_spec.profile.as_str(),
                 crate::sandbox::template::RUNTIME_PROFILE_COMMODITY
                     | crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
+                    | crate::sandbox::template::RUNTIME_PROFILE_STANDARD
             ),
         direct_udp_lb_ip: cfg.direct_udp_lb_ip.clone(),
         direct_udp_lb_port: 0,

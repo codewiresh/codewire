@@ -39,9 +39,14 @@ mod guest_log;
 mod hibernate;
 mod hosted;
 mod suspend;
+mod tailnet;
 pub use baked_catalog::prepare_baked_catalog;
 use codewire_vmm_guest_probe::image_disk::BuildId;
 pub use hosted::HostedPaths;
+pub use tailnet::{
+    HostTailnetContext, HostTailnetFuture, HostTailnetLauncher, WakeVmFn,
+    bind_exclusive_tailnet_udp, bind_exclusive_udp_at, connect_guest_ssh,
+};
 
 /// The runtime image's own artifacts: Cloud Hypervisor, the guest kernel and
 /// the guest root, with the lock that pins them.
@@ -340,9 +345,21 @@ impl Default for PodPaths {
 /// The entrypoint: boot the VM, report it ready, and stop it when the Pod is
 /// deleted. Returns when the VM has ended, either way.
 pub async fn run_pod_runtime() -> Result<(), PodRuntimeError> {
+    run_pod_runtime_with_tailnet(None).await
+}
+
+/// [`run_pod_runtime`] with an optional host-terminated tailnet launcher.
+/// When `tailnet` is `Some`, `pod-runtime` binds Pod `0.0.0.0:31000`
+/// exclusively for the Pod's lifetime, injects
+/// `CODEWIRE_TAILNET_HOST_TERMINATED=true` into the guest daemon's settings,
+/// disables the guest UDP bridge, and terminates the workspace tailnet on the
+/// host side.
+pub async fn run_pod_runtime_with_tailnet(
+    tailnet: Option<Arc<dyn HostTailnetLauncher>>,
+) -> Result<(), PodRuntimeError> {
     let settings = PodSettings::from_environment(|name| std::env::var(name).ok())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    run(&settings, &PodPaths::default(), async move {
+    run_with_tailnet(&settings, &PodPaths::default(), tailnet, async move {
         terminate.recv().await;
     })
     .await
@@ -370,7 +387,32 @@ pub async fn run(
     paths: &PodPaths,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), PodRuntimeError> {
+    run_with_tailnet(settings, paths, None, stop).await
+}
+
+/// [`run`] with an optional host-terminated tailnet launcher.
+pub async fn run_with_tailnet(
+    settings: &PodSettings,
+    paths: &PodPaths,
+    tailnet: Option<Arc<dyn HostTailnetLauncher>>,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), PodRuntimeError> {
     let started = std::time::Instant::now();
+    // Bind Pod 0.0.0.0:31000 exclusively once at startup and hold the socket
+    // for the Pod's entire lifetime (across cold boot, restore fallback, and
+    // reconnects) so no other process in the Pod netns can bind or shadow it.
+    let tailnet_udp_socket = match &tailnet {
+        Some(_) => Some(tailnet::bind_exclusive_tailnet_udp()?),
+        None => None,
+    };
+    let host_tailnet =
+        tailnet
+            .as_ref()
+            .zip(tailnet_udp_socket.as_ref())
+            .map(|(launcher, udp_socket)| tailnet::HostTailnetRuntime {
+                launcher,
+                udp_socket,
+            });
     let engine_root = ensure_private_dir(&paths.state_volume.join("runtime"))?;
     let phase = std::time::Instant::now();
     let runner = CloudHypervisorRunner::new(RunnerConfig {
@@ -402,6 +444,7 @@ pub async fn run(
                     &image,
                     catalog.clone(),
                     Some(record.to_restore_boot()),
+                    host_tailnet.is_some(),
                 )?;
                 let request_ms = phase.elapsed().as_millis();
                 let timings = BootTimings {
@@ -419,6 +462,7 @@ pub async fn run(
                     settings,
                     paths,
                     timings,
+                    host_tailnet.as_ref(),
                     stop.as_mut(),
                 )
                 .await
@@ -451,7 +495,15 @@ pub async fn run(
             settings.docker_disk_bytes,
         )
         .await?;
-    let request = boot_request(settings, paths, &engine_root, &image, catalog, None)?;
+    let request = boot_request(
+        settings,
+        paths,
+        &engine_root,
+        &image,
+        catalog,
+        None,
+        host_tailnet.is_some(),
+    )?;
     let request_ms = phase.elapsed().as_millis();
     let timings = BootTimings {
         started,
@@ -467,6 +519,7 @@ pub async fn run(
         settings,
         paths,
         timings,
+        host_tailnet.as_ref(),
         stop,
     )
     .await
@@ -564,6 +617,7 @@ fn boot_request(
     image: &AdmittedImage,
     cw_runtime_catalog_generation: String,
     checkpoint: Option<crate::runner::RestoreBoot>,
+    host_tailnet_enabled: bool,
 ) -> Result<CreateVmRequest, PodRuntimeError> {
     admit_vm_state(engine_root, settings.vm_state)?;
     // The disks are sparse files on the sandbox's volume, so their sizes must
@@ -637,7 +691,13 @@ fn boot_request(
         // Closed at the host end in both modes, with the platform peers alone
         // open (cw-security, #5602); in broker mode `cw-egress` is one of them.
         network_policy: CompiledPolicy::locked_with_platform_peers(&settings.platform_peers)?,
-        udp_peers: settings.udp_peers.clone(),
+        // When `pod-runtime` terminates the tailnet on the host side, never
+        // expose a raw UDP `:31000` bridge into the guest VM.
+        udp_peers: if host_tailnet_enabled {
+            Vec::new()
+        } else {
+            settings.udp_peers.clone()
+        },
         intercepts: InterceptSet::default(),
         credential_placeholders: Default::default(),
         bound_secrets: Default::default(),
@@ -669,17 +729,21 @@ async fn restore_and_wait(
     settings: &PodSettings,
     paths: &PodPaths,
     timings: BootTimings,
+    host_tailnet: Option<&tailnet::HostTailnetRuntime<'_>>,
     mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> RestoreOutcome {
     eprintln!(
         "standard runtime: restoring hibernated VM (generation {restore_generation}) over image disk {}",
         settings.image_disk_id
     );
-    let hosted_settings =
-        match hosted::read_settings(|name| std::env::var(name).ok(), &paths.hosted) {
-            Ok(settings) => settings,
-            Err(error) => return RestoreOutcome::Finished(Err(error)),
-        };
+    let hosted_settings = match hosted::read_settings(
+        |name| std::env::var(name).ok(),
+        &paths.hosted,
+        host_tailnet.is_some(),
+    ) {
+        Ok(settings) => settings,
+        Err(error) => return RestoreOutcome::Finished(Err(error)),
+    };
     let tokens = match hosted::read_tokens(&paths.hosted, settings.egress_mode) {
         Ok(tokens) => tokens,
         Err(error) => return RestoreOutcome::Finished(Err(error)),
@@ -796,19 +860,23 @@ async fn restore_and_wait(
     // Re-bind succeeded: delete memory file & metadata BEFORE opening ports
     // and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore").
     hibernate::clear_hibernate_artifacts(engine_root);
-    let published_tasks =
-        match hosted::open_published_ports(&running.paths().vsock_socket, Arc::clone(&suspender))
-            .await
-        {
-            Ok(tasks) => tasks,
-            Err(error) => {
-                for task in control_tasks {
-                    task.abort();
-                }
-                let _ = running.stop().await;
-                return RestoreOutcome::Finished(Err(error));
+    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
+    let published_tasks = match hosted::open_published_ports(
+        &running.paths().vsock_socket,
+        Arc::clone(&suspender),
+        bound_notify.clone(),
+    )
+    .await
+    {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            for task in control_tasks {
+                task.abort();
             }
-        };
+            let _ = running.stop().await;
+            return RestoreOutcome::Finished(Err(error));
+        }
+    };
     if let Err(error) = mark_ready(&paths.run_directory) {
         for task in control_tasks.into_iter().chain(published_tasks) {
             task.abort();
@@ -816,6 +884,18 @@ async fn restore_and_wait(
         let _ = running.stop().await;
         return RestoreOutcome::Finished(Err(error.into()));
     }
+    let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
+        // The restored daemon already signalled `rebind-ok\n`, so the host
+        // tailnet can immediately query the post-restore binding and grant.
+        notify.notify_one();
+        tailnet::HostTailnetGuard::spawn(
+            runtime,
+            &running.paths().vsock_socket,
+            &paths.hosted,
+            Arc::clone(&suspender),
+            notify,
+        )
+    });
     eprintln!("{}", hibernate::format_restored_line(restore_generation));
     eprintln!(
         "standard runtime: restored VM is serving after {} ms (total_ms={})",
@@ -831,6 +911,7 @@ async fn restore_and_wait(
         hibernate_control,
         control_tasks,
         published_tasks,
+        host_tailnet_guard,
         settings,
         paths,
         stop,
@@ -841,6 +922,7 @@ async fn restore_and_wait(
 
 /// Boots the VM, reports it ready, and runs it until `stop` resolves or the
 /// VM ends; only a guest shutdown (or a clean hibernate on SIGTERM) is a clean end.
+#[allow(clippy::too_many_arguments)]
 async fn boot_and_wait(
     runner: &CloudHypervisorRunner,
     engine_root: &Path,
@@ -848,6 +930,7 @@ async fn boot_and_wait(
     settings: &PodSettings,
     paths: &PodPaths,
     timings: BootTimings,
+    host_tailnet: Option<&tailnet::HostTailnetRuntime<'_>>,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), PodRuntimeError> {
     eprintln!(
@@ -855,7 +938,11 @@ async fn boot_and_wait(
         settings.image_disk_id
     );
     // Read before the boot, so a Pod missing its settings fails at once.
-    let hosted_settings = hosted::read_settings(|name| std::env::var(name).ok(), &paths.hosted)?;
+    let hosted_settings = hosted::read_settings(
+        |name| std::env::var(name).ok(),
+        &paths.hosted,
+        host_tailnet.is_some(),
+    )?;
     let tokens = hosted::read_tokens(&paths.hosted, settings.egress_mode)?;
     let booting = std::time::Instant::now();
     let phase = std::time::Instant::now();
@@ -899,8 +986,13 @@ async fn boot_and_wait(
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
     )?;
-    let published_tasks =
-        hosted::open_published_ports(&running.paths().vsock_socket, Arc::clone(&suspender)).await?;
+    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
+    let published_tasks = hosted::open_published_ports(
+        &running.paths().vsock_socket,
+        Arc::clone(&suspender),
+        bound_notify.clone(),
+    )
+    .await?;
     let network_ms = phase.elapsed().as_millis();
     let phase = std::time::Instant::now();
     let stage = running
@@ -916,6 +1008,15 @@ async fn boot_and_wait(
         return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
     }
     mark_ready(&paths.run_directory)?;
+    let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
+        tailnet::HostTailnetGuard::spawn(
+            runtime,
+            &running.paths().vsock_socket,
+            &paths.hosted,
+            Arc::clone(&suspender),
+            notify,
+        )
+    });
     eprintln!(
         "standard runtime: the guest is up after {} ms (runner_ms={} image_ms={} cw_runtime_ms={} request_ms={} prepare_ms={} start_ms={} handover_ms={} network_ms={} guest_ms={} total_ms={})",
         booting.elapsed().as_millis(),
@@ -940,6 +1041,7 @@ async fn boot_and_wait(
         hibernate_control,
         control_tasks,
         published_tasks,
+        host_tailnet_guard,
         settings,
         paths,
         stop,
@@ -956,6 +1058,7 @@ async fn run_until_stop(
     hibernate_control: Arc<hibernate::HibernateControl>,
     control_tasks: Vec<tokio::task::JoinHandle<()>>,
     published_tasks: Vec<tokio::task::JoinHandle<()>>,
+    host_tailnet: Option<tailnet::HostTailnetGuard>,
     settings: &PodSettings,
     paths: &PodPaths,
     mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
@@ -964,6 +1067,9 @@ async fn run_until_stop(
         tokio::select! {
             () = &mut stop => {
                 if hibernate_control.is_armed() {
+                    if let Some(guard) = host_tailnet {
+                        guard.stop();
+                    }
                     return perform_hibernate(
                         runner,
                         engine_root,
@@ -995,6 +1101,9 @@ async fn run_until_stop(
             }
         }
     };
+    if let Some(guard) = host_tailnet {
+        guard.stop();
+    }
     for task in control_tasks.into_iter().chain(published_tasks) {
         task.abort();
     }

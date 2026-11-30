@@ -355,7 +355,20 @@ impl KubernetesRenderConfig {
         environment_id: &str,
         isolation: Isolation,
     ) -> Option<serde_json::Value> {
-        self.workspace_policy_opts(environment_id, isolation)
+        self.workspace_network_policy_for_runtime_class(namespace, environment_id, isolation, None)
+    }
+
+    /// [`Self::workspace_network_policy`] for a guest Pod whose `runtimeClassName`
+    /// is known (distinguishing `standard` from a custom-image `commodity`
+    /// fallback under `Isolation::Standard`, #6836).
+    pub fn workspace_network_policy_for_runtime_class(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        isolation: Isolation,
+        runtime_class: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        self.workspace_policy_opts(environment_id, isolation, runtime_class)
             .map(|opts| render_workspace_daemon_network_policy(namespace, &opts))
     }
 
@@ -372,10 +385,29 @@ impl KubernetesRenderConfig {
         isolation: Isolation,
         sandbox_uid: &str,
     ) -> anyhow::Result<Option<serde_json::Value>> {
+        self.warm_member_bridge_for_runtime_class(
+            namespace,
+            environment_id,
+            isolation,
+            sandbox_uid,
+            None,
+        )
+    }
+
+    /// [`Self::warm_member_bridge`] for a guest Pod whose `runtimeClassName` is
+    /// known (#6836).
+    pub fn warm_member_bridge_for_runtime_class(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        isolation: Isolation,
+        sandbox_uid: &str,
+        runtime_class: Option<&str>,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
         if sandbox_uid.is_empty() {
             return Ok(None);
         }
-        self.workspace_policy_opts(environment_id, isolation)
+        self.workspace_policy_opts(environment_id, isolation, runtime_class)
             .map(|opts| render_warm_member_bridge(namespace, &opts, sandbox_uid))
             .transpose()
     }
@@ -386,12 +418,13 @@ impl KubernetesRenderConfig {
         &self,
         environment_id: &str,
         isolation: Isolation,
+        runtime_class: Option<&str>,
     ) -> Option<TemplateOpts> {
         if !self.network_policy_management.is_empty() && self.network_policy_management != "Managed"
         {
             return None;
         }
-        let opts = self.broker_shape(isolation);
+        let opts = self.broker_shape(isolation, runtime_class);
         Some(TemplateOpts {
             environment_id: environment_id.to_owned(),
             // The policies read whether a direct UDP port is allocated, never
@@ -419,7 +452,7 @@ impl KubernetesRenderConfig {
             return None;
         }
         Some(render_template_network_policy(
-            &self.broker_shape(isolation),
+            &self.broker_shape(isolation, None),
             template_ref_hash,
         ))
     }
@@ -428,8 +461,26 @@ impl KubernetesRenderConfig {
     /// lockdown check expects them: broker mode from the broker settings,
     /// whatever the switch says (#6070), since only a guest whose Sandbox is
     /// whole broker is ever checked. No shape or environment is read.
-    fn broker_shape(&self, isolation: Isolation) -> TemplateOpts {
-        let runtime_spec = self.runtime_spec(isolation);
+    fn broker_shape(&self, isolation: Isolation, runtime_class: Option<&str>) -> TemplateOpts {
+        let runtime_spec = match (isolation, runtime_class) {
+            (Isolation::Standard, Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD)) => {
+                runtime_profile_spec(
+                    RUNTIME_PROFILE_STANDARD,
+                    &self.docker_mode,
+                    self.dind_enabled,
+                )
+            }
+            (Isolation::Standard, Some(class))
+                if crate::sandbox::template::is_commodity_runtime_class(class) =>
+            {
+                runtime_profile_spec(
+                    RUNTIME_PROFILE_COMMODITY,
+                    &self.docker_mode,
+                    self.dind_enabled,
+                )
+            }
+            _ => self.runtime_spec(isolation),
+        };
         let opts = self.shape(
             canonical_workspace_runtime_image(),
             &runtime_spec,
@@ -575,7 +626,9 @@ impl KubernetesRenderConfig {
             direct_udp_lb_enabled: self.direct_udp_lb_enabled
                 && matches!(
                     runtime_spec.profile.as_str(),
-                    RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL
+                    RUNTIME_PROFILE_COMMODITY
+                        | RUNTIME_PROFILE_CONFIDENTIAL
+                        | RUNTIME_PROFILE_STANDARD
                 ),
             direct_udp_lb_ip: self.direct_udp_lb_ip.clone(),
             direct_udp_lb_port: 0,

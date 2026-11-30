@@ -459,6 +459,7 @@ async fn a_connection_on_a_published_port_wakes_the_vm_before_it_reaches_the_gue
             socket,
             ingress,
             Arc::clone(&suspender),
+            None,
         ));
 
         let mut client = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(address))

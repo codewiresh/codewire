@@ -288,6 +288,7 @@ impl RuntimeAttestation for FakeRuntimeDriver {
         _namespace: &str,
         _environment_id: &str,
         _isolation: Isolation,
+        _runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
         anyhow::bail!("not scripted")
     }
@@ -298,6 +299,7 @@ impl RuntimeAttestation for FakeRuntimeDriver {
         _environment_id: &str,
         _isolation: Isolation,
         _sandbox_uid: &str,
+        _runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
         anyhow::bail!("not scripted")
     }

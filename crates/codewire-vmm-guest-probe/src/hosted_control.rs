@@ -354,10 +354,11 @@ pub const HOSTED_MAX_PAYLOAD: usize = 256 * 1024;
 const TAG_LEN: usize = 32;
 
 /// The hosted daemon's environment, by the Kata template's names and no
-/// other (cw-security's condition): the binding, the shim, the user, the Pod
-/// and, with hosted egress, the platform peers' addresses. Kind's test
-/// deployment alone sets the Codex sign-in check period.
-pub const HOSTED_ENVIRONMENT_NAMES: [&str; 12] = [
+/// other (cw-security's condition): the binding, the shim, the user, the Pod,
+/// the host-terminated tailnet flag, and, with hosted egress, the platform
+/// peers' addresses. Kind's test deployment alone sets the Codex sign-in check
+/// period.
+pub const HOSTED_ENVIRONMENT_NAMES: [&str; 13] = [
     "CODEWIRE_API_ADDR",
     "CODEWIRE_CLUSTER_DNS_IP",
     "CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS",
@@ -365,6 +366,7 @@ pub const HOSTED_ENVIRONMENT_NAMES: [&str; 12] = [
     "CODEWIRE_EGRESS_STREAM_ADDR",
     "CODEWIRE_MESH_ADDR",
     "CODEWIRE_POD_UID",
+    "CODEWIRE_TAILNET_HOST_TERMINATED",
     "CODEWIRE_WORKSPACE_BINDING_ADDR",
     "CODEWIRE_WORKSPACE_BINDING_URL",
     "CODEWIRE_WORKSPACE_SHIM_ADDR",
@@ -852,6 +854,16 @@ mod tests {
     #[test]
     fn only_the_fixed_names_files_and_tokens_cross() {
         let challenge = [3_u8; HOSTED_CHALLENGE_LEN];
+        let mut host_terminated = settings();
+        host_terminated.environment.insert(
+            "CODEWIRE_TAILNET_HOST_TERMINATED".to_owned(),
+            "true".to_owned(),
+        );
+        assert!(
+            HostedMessage::Settings(host_terminated)
+                .encode(&key(1), &challenge)
+                .is_ok()
+        );
         let mut unknown = settings();
         unknown
             .environment

@@ -788,3 +788,69 @@ fn may_have_standard_pods_includes_per_org_standard_on_commodity_default() {
     };
     assert!(default_standard.may_have_standard_pods());
 }
+
+#[test]
+fn standard_rendering_enables_direct_udp_lb_and_distinguishes_commodity_fallback_in_lockdown() {
+    let canonical = crate::sandbox::canonical_workspace_runtime_image();
+    let (_, digest) = canonical.rsplit_once('@').unwrap();
+    let cfg = KubernetesRenderConfig {
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        standard_runtime: crate::sandbox::template::StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 registry.example.invalid/codewire/workspace@{digest}"
+            ),
+        )
+        .unwrap(),
+        hosted_egress: HostedEgress::on(broker("2")),
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.36".into(),
+        ..config()
+    };
+    let std_intent = RenderingIntent {
+        image: format!("registry.example.invalid/codewire/workspace@{digest}"),
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        ..intent(Isolation::Standard)
+    };
+    let std_opts = cfg.environment(&std_intent).unwrap();
+    assert_eq!(std_opts.runtime_profile, RUNTIME_PROFILE_STANDARD);
+    assert!(std_opts.direct_udp_lb_enabled);
+
+    let has_world_ingress = |policy: &serde_json::Value| {
+        policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|peer| peer.get("ipBlock").is_some())
+            })
+    };
+
+    // Standard Pod lockdown check expects world UDP 31000 ingress; a custom-image
+    // commodity fallback Pod on the same standard deployment expects none.
+    let std_policy = cfg
+        .workspace_network_policy_for_runtime_class(
+            NAMESPACE,
+            ENVIRONMENT,
+            Isolation::Standard,
+            Some("standard"),
+        )
+        .unwrap();
+    assert!(has_world_ingress(&std_policy));
+    let commodity_policy = cfg
+        .workspace_network_policy_for_runtime_class(
+            NAMESPACE,
+            ENVIRONMENT,
+            Isolation::Standard,
+            Some("commodity"),
+        )
+        .unwrap();
+    assert!(!has_world_ingress(&commodity_policy));
+}

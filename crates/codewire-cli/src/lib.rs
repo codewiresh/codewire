@@ -44,6 +44,8 @@ mod organization_client;
 mod output;
 #[cfg(target_os = "linux")]
 mod platform_cw_runtime;
+#[cfg(target_os = "linux")]
+mod pod_tailnet;
 mod presentation;
 mod process;
 #[cfg_attr(
@@ -1002,10 +1004,7 @@ pub(crate) struct UnavailableMemberControlArgs {
 /// The one container of a `standard` sandbox Pod (#5602).
 #[cfg(target_os = "linux")]
 async fn run_pod_runtime() -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    codewire_local_vmm::pod_runtime::run_pod_runtime()
-        .await
-        .context("run the sandbox Pod's VM")
+    pod_tailnet::run_pod_runtime().await
 }
 
 /// `--member` runs only the commands a trusted host member serves, and only

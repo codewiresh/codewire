@@ -190,10 +190,16 @@ same process:
   pin that recorded key.
 - **Tailnet** on UDP 31000: the daemon joins the coordinator as the
   environment's node with the coordinate capability from its binding, and
-  serves the same SSH server over tailnet. Outside broker mode the world
-  reaches 31000 through the environment's direct-UDP LoadBalancer
-  `cw-tailnet-udp-<env>`; in broker mode nothing outside reaches it (#5002),
-  and clients fall back to the shared UDP relay (allocated through
+  serves the same SSH server over tailnet. Outside broker mode—and on
+  `standard` in broker mode when direct-UDP LB is configured (#6836), where
+  `pod-runtime` terminates the tailnet outside the guest VM on an exclusively
+  bound Pod `0.0.0.0:31000` socket, keeps WireGuard/disco keys in host memory,
+  passes `CODEWIRE_TAILNET_HOST_TERMINATED=true` so the guest daemon skips its
+  own tailnet peer, and splices authenticated tailnet TCP `:22` into guest SSH
+  vsock `7782`—the world reaches 31000 through the environment's direct-UDP
+  LoadBalancer `cw-udp-<env>`; on `commodity` and `confidential` in broker mode
+  nothing outside reaches it (#5002), and clients fall back to the shared UDP
+  relay (allocated through
   `AllocatePeerRelay`) and then DERP. The daemon keeps one peer per node
   key: when a client's coordinator session reconnects and the coordinator
   announces its node again under the new session's ID, that entry replaces

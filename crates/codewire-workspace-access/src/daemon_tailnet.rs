@@ -597,6 +597,10 @@ pub struct DaemonTailnetConfig {
     pub environment_id: Uuid,
     /// The workspace's tailnet UDP port, on all addresses.
     pub udp_listen_addr: SocketAddr,
+    /// Optional pre-bound exclusive UDP socket held by the host runtime
+    /// (`pod-runtime`); cloned on each tailnet start so the Pod never releases
+    /// UDP `:31000` across reconnects.
+    pub inherited_udp_socket: Option<Arc<std::net::UdpSocket>>,
     /// Local ports never served as application ports on the tailnet: the
     /// platform's own listeners in the workload (the credential bridge, the
     /// daemon's SSH and gRPC listeners; `codewire_daemon_proto::
@@ -663,18 +667,22 @@ pub async fn connect_daemon_tailnet(
         if stun.is_empty() && advertised.is_empty() && !relay_enabled {
             (fallback, Vec::new(), None)
         } else {
-            let (transport, handle) = direct_udp::wrap_transport(
-                fallback,
-                direct_udp::Options::new(
-                    config.udp_listen_addr,
-                    advertised,
-                    local_node_key,
-                    disco_private.clone(),
-                )
-                .with_stun_servers(stun),
+            let mut direct_options = direct_udp::Options::new(
+                config.udp_listen_addr,
+                advertised,
+                local_node_key,
+                disco_private.clone(),
             )
-            .await
-            .context("bind tailnet direct UDP")?;
+            .with_stun_servers(stun);
+            if let Some(socket) = &config.inherited_udp_socket {
+                let cloned = socket
+                    .try_clone()
+                    .context("clone inherited tailnet UDP socket")?;
+                direct_options = direct_options.with_bound_socket(cloned);
+            }
+            let (transport, handle) = direct_udp::wrap_transport(fallback, direct_options)
+                .await
+                .context("bind tailnet direct UDP")?;
             let endpoints = handle.advertised_endpoints();
             tracing::info!(
                 udp_addr = %handle.local_addr(),

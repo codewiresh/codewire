@@ -984,3 +984,78 @@ async fn conn_tunnel_uses_verified_peer_relay_path() {
     let _ = shutdown_tx.send(());
     relay_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn bound_socket_reuses_port_and_drops_unauthenticated_udp_without_reply() {
+    let a_secret = StaticSecret::random_from_rng(OsRng);
+    let b_secret = StaticSecret::random_from_rng(OsRng);
+    let a_node = NodePublic::from_raw(PublicKey::from(&a_secret).to_bytes());
+    let b_node = NodePublic::from_raw(PublicKey::from(&b_secret).to_bytes());
+    let a_disco = DiscoPrivate::generate(&mut OsRng);
+    let b_disco = DiscoPrivate::generate(&mut OsRng);
+
+    let prebound = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    prebound.set_nonblocking(true).unwrap();
+    let a_endpoint = prebound.local_addr().unwrap();
+    let b_endpoint = reserve_local_endpoint();
+    let (a_fallback, b_fallback) = fallback_pair(a_node, b_node);
+
+    let (a_transport, a_handle) = wrap_transport(
+        a_fallback,
+        Options::new(a_endpoint, vec![a_endpoint], a_node, a_disco.clone())
+            .with_bound_socket(prebound.try_clone().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(a_handle.local_addr(), a_endpoint);
+
+    let (b_transport, b_handle) = wrap_transport(
+        b_fallback,
+        Options::new(b_endpoint, vec![b_endpoint], b_node, b_disco.clone()),
+    )
+    .await
+    .unwrap();
+
+    let a = Conn::new(
+        conn_options(
+            &a_secret,
+            a_disco.clone(),
+            A_IP,
+            a_handle.advertised_endpoints(),
+        ),
+        a_transport,
+    )
+    .unwrap();
+    let b = Conn::new(
+        conn_options(
+            &b_secret,
+            b_disco.clone(),
+            B_IP,
+            b_handle.advertised_endpoints(),
+        ),
+        b_transport,
+    )
+    .unwrap();
+
+    // Unauthenticated UDP packets must never elicit any reply datagram.
+    let rogue = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    rogue.send_to(b"unauthenticated", a_endpoint).await.unwrap();
+    let mut buf = [0_u8; 256];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rogue.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "pre-bound direct_udp socket must silently drop unauthenticated UDP"
+    );
+
+    let b_peer = node(b_node, b_disco.public(), b_endpoint, B_IP);
+    let a_peer = node(a_node, a_disco.public(), a_endpoint, A_IP);
+    a.update_peers(std::slice::from_ref(&b_peer)).unwrap();
+    b.update_peers(std::slice::from_ref(&a_peer)).unwrap();
+    wait_verified(&a_handle, &b_node).await;
+    wait_verified(&b_handle, &a_node).await;
+    assert_eq!(
+        a.probe_peer_path(&b_peer).unwrap().transport,
+        PeerTransport::DirectUdp
+    );
+}

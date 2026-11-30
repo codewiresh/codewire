@@ -558,3 +558,80 @@ fn broker_mode_admits_no_world_ingress_and_no_direct_udp_service() {
     assert!(world(&direct));
     assert!(render_direct_udp_service(NAMESPACE, &direct).is_some());
 }
+
+/// On `standard` in broker mode (#6836), direct-UDP LB renders `cw-udp-<env>`
+/// and world UDP 31000 ingress on both `cw-daemon-net-<env>` and
+/// `cw-daemon-warm-<env>` (even before a port is allocated, so warm-member
+/// bridges match the egress lockdown check), while egress stays strictly
+/// broker peers. With direct-UDP LB off, neither renders.
+#[test]
+fn standard_broker_mode_renders_direct_udp_service_and_world_udp_31000_ingress() {
+    let base = TemplateOpts {
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.7".into(),
+        direct_udp_lb_port: 41700,
+        ..opts(RUNTIME_PROFILE_STANDARD, true, Some(egress_template()))
+    };
+    let has_world_udp_31000 = |policy: &Value| {
+        policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|peer| peer.get("ipBlock").is_some())
+                    && rule["ports"]
+                        == json!([{"protocol": "UDP", "port": i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT)}])
+            })
+    };
+    let netpol = network::render_workspace_daemon_network_policy(NAMESPACE, &base);
+    assert!(has_world_udp_31000(&netpol));
+    // Egress stays strictly broker peers (never an ipBlock).
+    assert!(
+        netpol["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| {
+                rule["to"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|peer| peer.get("ipBlock").is_none())
+            })
+    );
+    let service = render_direct_udp_service(NAMESPACE, &base).expect("cw-udp-* service");
+    assert_eq!(service["spec"]["type"], "LoadBalancer");
+    assert_eq!(service["spec"]["ports"][0]["port"], 41700);
+    assert_eq!(
+        service["spec"]["ports"][0]["targetPort"],
+        i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT)
+    );
+
+    // Warm-member bridge renders before port allocation (`direct_udp_lb_port == 0`)
+    // and still carries the exact same world UDP 31000 ingress rule.
+    let unallocated = TemplateOpts {
+        direct_udp_lb_port: 0,
+        ..base.clone()
+    };
+    let bridge = render_warm_member_bridge(
+        NAMESPACE,
+        &unallocated,
+        "0b6f4a52-5d1e-4c2a-9a4e-3f1d2c7b8e90",
+    )
+    .unwrap();
+    assert!(has_world_udp_31000(&bridge));
+
+    // When direct-UDP LB is disabled, neither world ingress nor Service renders.
+    let disabled = TemplateOpts {
+        direct_udp_lb_enabled: false,
+        ..base
+    };
+    assert!(!has_world_udp_31000(
+        &network::render_workspace_daemon_network_policy(NAMESPACE, &disabled)
+    ));
+    assert!(render_direct_udp_service(NAMESPACE, &disabled).is_none());
+}

@@ -42,12 +42,24 @@ pub async fn wrap_transport(
     fallback: Transport,
     mut options: Options,
 ) -> Result<(Transport, Handle), Error> {
-    let socket = UdpSocket::bind(options.bind_addr)
-        .await
-        .map_err(|source| Error::Bind {
-            addr: options.bind_addr,
-            source,
-        })?;
+    let socket = match options.bound_socket.take() {
+        Some(socket) => {
+            socket.set_nonblocking(true).map_err(|source| Error::Bind {
+                addr: options.bind_addr,
+                source,
+            })?;
+            UdpSocket::from_std(socket).map_err(|source| Error::Bind {
+                addr: options.bind_addr,
+                source,
+            })?
+        }
+        None => UdpSocket::bind(options.bind_addr)
+            .await
+            .map_err(|source| Error::Bind {
+                addr: options.bind_addr,
+                source,
+            })?,
+    };
     let local_addr = socket.local_addr().map_err(Error::LocalAddr)?;
     let static_endpoints = options.advertise_endpoints.clone();
     tracing::info!(

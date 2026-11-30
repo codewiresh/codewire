@@ -1591,7 +1591,7 @@ pin.
 | Boundary | Enforced by | What it means |
 | --- | --- | --- |
 | VM per environment | `standard` Cloud Hypervisor VM RuntimeClass (hosted default; legacy Kata RuntimeClass for `commodity`/`confidential`); Cloud Hypervisor or Virtualization.framework (local) | A workload's kernel is its own. Docker runs inside the same VM. The node's or host's container runtime never reaches an environment. |
-| Daemon admission | NetworkPolicy and the daemon credential (hosted); the owner-only socket (local) | Only orchestration reaches 7777 and 2222 in a hosted Pod; outside broker mode only the world reaches UDP 31000, and in broker mode nothing outside the platform reaches the Pod. Every daemon RPC carries the bound Pod's credential. |
+| Daemon admission | NetworkPolicy and the daemon credential (hosted); the owner-only socket (local) | Only orchestration reaches 7777 and 2222 in a hosted Pod; outside broker mode, and on `standard` broker-mode Sandboxes when direct-UDP LB is enabled (where `pod-runtime` terminates the tailnet outside the VM, binds Pod `0.0.0.0:31000` exclusively without `SO_REUSEADDR`/`SO_REUSEPORT`, keeps WireGuard/disco keys in host memory, silently drops unauthenticated UDP, and splices authenticated tailnet TCP `:22` into guest SSH vsock), only the world reaches UDP 31000; on `commodity` and `confidential` in broker mode nothing outside the platform reaches the Pod. Every daemon RPC carries the bound Pod's credential. |
 | Identity-free Pod | The template renderer and the `identity-free-workspace` policy guard | A workspace Pod carries no daemon token, environment ID or secret, only a Pod-bound binding token (600 s) that grants its own binding and nothing else; `automountServiceAccountToken` is false. |
 | Credential non-disclosure | The credential service's broker (hosted), the host authority (local) | Provider material stays outside the environment behind a transparent HTTP proxy that injects and redacts the credential, an SSH signer that returns only signatures, and a repository executor. The relay legs carry typed requests and ciphertext. |
 | Application secrets | The launch projection | Selected values reach the workload's processes for one launch, under their original names; they are not written to durable configuration, Temporal history, session metadata or VM seeds. |
@@ -1673,9 +1673,19 @@ orchestration renders one `NetworkPolicy` per environment. Ingress admits the
 orchestration Pods to the daemon's 7777 and 2222 and to every TCP port, so
 the preview proxy can reach a registered application port, and admits
 non-private addresses to UDP 31000 when the tailnet listener is enabled. In
-broker mode (hosted egress on) the listener is never enabled: no world
-ingress and no direct-UDP LoadBalancer, and the tailnet runs over DERP and
-the UDP relay (#5002). Admission holds every NetworkPolicy orchestration
+broker mode (hosted egress on), `commodity` and `confidential` keep the
+listener disabled—no world ingress and no direct-UDP LoadBalancer, running the
+tailnet over DERP and the UDP relay (#5002). On `standard` in broker mode,
+when direct-UDP LB is configured (#6836), `pod-runtime` terminates the
+workspace tailnet outside the guest VM: it holds Pod `0.0.0.0:31000`
+exclusively without `SO_REUSEADDR`/`SO_REUSEPORT` for the Pod's life, keeps
+WireGuard and disco private keys in host memory, silently drops unauthenticated
+UDP packets (leaving no Cilium conntrack reply channel for arbitrary senders),
+passes `CODEWIRE_TAILNET_HOST_TERMINATED=true` to the guest daemon with no raw
+guest UDP `:31000` bridge, and splices authenticated tailnet TCP `:22` into
+guest SSH ingress vsock `7782` (waking a suspended VM first); orchestration
+renders `cw-udp-<env>` and world UDP 31000 ingress on `cw-daemon-net-<env>`
+and `cw-daemon-warm-<env>`. Admission holds every NetworkPolicy orchestration
 writes to an environment's own two (`cw-daemon-net-<env>` and
 `cw-daemon-warm-<env>`), and in broker mode to the broker shape
 (`deployments/k8s/orchestration/network-policy-authz.yaml`), over a default

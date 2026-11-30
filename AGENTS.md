@@ -241,6 +241,9 @@ errors, unsafe and syscall wrappers, row structs. Lint levels live in
   `[dependencies]` without the owner (owner, 2026-10-12, #2588).
 - Product vocabulary (`snapshot`, `environment projection`, `VM checkpoint`)
   is defined in `docs/GLOSSARY.md`; use it in product language and public APIs.
+- Direct UDP must never be turned off in broker mode or on any default runtime;
+  security fixes keep direct UDP working at the host boundary rather than
+  downgrading to relay/DERP (owner, 2026-11-30, #6836).
 - Secrets and credentials: the product model, the runtime boundaries, the
   direct-delivery exceptions and the bridge-epoch reuse limits are specified in
   `docs/dev/SECRETS-AND-CREDENTIALS.md`, whose "Invariants" section is the one

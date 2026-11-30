@@ -65,6 +65,10 @@ pub(crate) fn derp_magic_addr(region_id: u16) -> SocketAddr {
 pub struct Options {
     /// Local UDP bind address. Gateways usually bind an ephemeral UDP port.
     pub bind_addr: SocketAddr,
+    /// Optional pre-bound nonblocking UDP socket to reuse instead of binding
+    /// `bind_addr` (e.g., an exclusive Pod `0.0.0.0:31000` socket held by
+    /// `pod-runtime` outside the guest VM on `standard`, #6836).
+    pub bound_socket: Option<std::net::UdpSocket>,
     /// Public/static endpoints to publish in our `Node` after the socket binds.
     pub advertise_endpoints: Vec<SocketAddr>,
     /// STUN servers to query from the same UDP socket before publishing our node.
@@ -103,6 +107,7 @@ impl Options {
     ) -> Self {
         Self {
             bind_addr,
+            bound_socket: None,
             advertise_endpoints,
             stun_servers: Vec::new(),
             stun_timeout: STUN_DISCOVERY_TIMEOUT,
@@ -113,6 +118,13 @@ impl Options {
             local_node_key,
             local_disco,
         }
+    }
+
+    /// Reuse an already-bound nonblocking UDP socket instead of binding
+    /// [`Self::bind_addr`].
+    pub fn with_bound_socket(mut self, socket: std::net::UdpSocket) -> Self {
+        self.bound_socket = Some(socket);
+        self
     }
 
     /// Add STUN servers used to discover the socket's public mapped endpoint.

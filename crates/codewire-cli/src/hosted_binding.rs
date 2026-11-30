@@ -334,6 +334,53 @@ impl BindingClient {
         })
     }
 
+    /// Non-blocking (`wait_seconds = 0`) binding lookup for `pod-runtime`'s
+    /// host-terminated tailnet: verifies the returned Pod UID matches
+    /// `expected_pod_uid`, wipes `daemon_credential` immediately so it is never
+    /// held outside the guest VM, and returns `(environment_id, access)`.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn fetch_bound_access(
+        &self,
+        expected_pod_uid: &str,
+    ) -> Result<(uuid::Uuid, Option<WorkspaceAccessGrant>), AttemptError> {
+        let _in_flight = self.in_flight.lock().await;
+        let options = self.authorized().await?;
+        let mut response: BindWorkspaceResponse = match self
+            .client
+            .bind_workspace_with_options(
+                BindWorkspaceRequest {
+                    wait_seconds: 0,
+                    ..Default::default()
+                },
+                options,
+            )
+            .await
+        {
+            Ok(response) => response.into_owned(),
+            Err(error) => return Err(classify(&error)),
+        };
+        drop(Zeroizing::new(std::mem::take(
+            &mut response.daemon_credential,
+        )));
+        let access = match response.access.as_option() {
+            None => Ok(None),
+            Some(access) => validate_access(access).map(Some),
+        };
+        if let Some(access) = response.access.as_option_mut() {
+            drop(Zeroizing::new(std::mem::take(&mut access.peer_token)));
+        }
+        let expected_uid = uuid::Uuid::parse_str(expected_pod_uid.trim())
+            .map_err(|_| AttemptError::InvalidResponse)?;
+        let returned_uid = uuid::Uuid::parse_str(response.pod_uid.trim())
+            .map_err(|_| AttemptError::InvalidResponse)?;
+        if returned_uid != expected_uid {
+            return Err(AttemptError::InvalidResponse);
+        }
+        let environment_id = uuid::Uuid::parse_str(response.environment_id.trim())
+            .map_err(|_| AttemptError::InvalidResponse)?;
+        Ok((environment_id, access?))
+    }
+
     /// A fresh access grant for the bound Pod.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn refresh_access(&self) -> Result<WorkspaceAccessGrant, AttemptError> {
