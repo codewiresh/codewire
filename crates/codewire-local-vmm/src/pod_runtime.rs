@@ -431,6 +431,7 @@ pub async fn run(
                 }
             }
             Err(reason) => {
+                hibernate::clear_hibernate_artifacts(&engine_root);
                 eprintln!("{}", hibernate::format_fallback_line(expected_gen, reason));
             }
         }
@@ -440,6 +441,16 @@ pub async fn run(
     }
 
     let phase = std::time::Instant::now();
+    admit_vm_state(&engine_root, settings.vm_state)?;
+    let volume = rustix::fs::statvfs(&engine_root).map_err(io::Error::from)?;
+    disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
+    runner
+        .grow_hosted_disks(
+            POD_VM_ID,
+            settings.state_disk_bytes,
+            settings.docker_disk_bytes,
+        )
+        .await?;
     let request = boot_request(settings, paths, &engine_root, &image, catalog, None)?;
     let request_ms = phase.elapsed().as_millis();
     let timings = BootTimings {

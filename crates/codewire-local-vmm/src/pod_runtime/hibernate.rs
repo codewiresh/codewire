@@ -496,6 +496,18 @@ fn admit_hibernate_restore_inner(
     {
         return Err(FallbackReason::VmConfigMismatch);
     }
+    let state_disk = crate::state::state_disk_path(engine_root, super::POD_VM_ID);
+    if let Ok(meta) = fs::symlink_metadata(&state_disk)
+        && meta.len() != settings.state_disk_bytes
+    {
+        return Err(FallbackReason::VmConfigMismatch);
+    }
+    if let Some(docker_bytes) = settings.docker_disk_bytes
+        && let Ok(meta) = fs::symlink_metadata(state_disk.with_file_name("docker.raw"))
+        && meta.len() != docker_bytes
+    {
+        return Err(FallbackReason::VmConfigMismatch);
+    }
 
     // Verify the VMM checkpoint files under checkpoints/in exist as regular
     // files (not symlinks), match recorded config/state SHA-256 and memory size.
@@ -999,5 +1011,41 @@ mod tests {
         let after = fs::symlink_metadata(&vm_checkpoints).unwrap();
         assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
         assert!(PrivateRoot::open(&vm_checkpoints).is_ok());
+    }
+
+    #[test]
+    fn admit_restore_falls_back_when_state_or_docker_disk_size_changed() {
+        let runtime_digest = format!("sha256:{}", "c".repeat(64));
+        let vmm_sha = "d".repeat(64);
+        let mut settings = sample_settings(Some(&runtime_digest));
+        settings.docker_disk_bytes = Some(2 * 1024 * 1024 * 1024);
+        let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
+
+        let state_disk = crate::state::state_disk_path(engine.path(), super::POD_VM_ID);
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        let file = fs::File::create(&state_disk).unwrap();
+        file.set_len(settings.state_disk_bytes - 1024 * 1024)
+            .unwrap();
+
+        assert_eq!(
+            admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha).unwrap_err(),
+            FallbackReason::VmConfigMismatch
+        );
+
+        let engine2 = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
+        let state_disk2 = crate::state::state_disk_path(engine2.path(), super::POD_VM_ID);
+        fs::create_dir_all(state_disk2.parent().unwrap()).unwrap();
+        let file2 = fs::File::create(&state_disk2).unwrap();
+        file2.set_len(settings.state_disk_bytes).unwrap();
+        let docker_disk2 = state_disk2.with_file_name("docker.raw");
+        let dfile = fs::File::create(&docker_disk2).unwrap();
+        dfile
+            .set_len(settings.docker_disk_bytes.unwrap() - 1024 * 1024)
+            .unwrap();
+
+        assert_eq!(
+            admit_hibernate_restore(engine2.path(), &settings, 5, &vmm_sha).unwrap_err(),
+            FallbackReason::VmConfigMismatch
+        );
     }
 }

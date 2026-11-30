@@ -270,27 +270,6 @@ struct AcceptedPodResize {
     generation: Option<i64>,
 }
 
-/// The workspace container's CPU and memory at one size. A resize keeps the
-/// CPU sharing the workspace already runs at, whatever the deployment or its
-/// organization would give a new one, so an existing sandbox keeps its request
-/// ratio until it is replaced (#3635).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkspaceCompute {
-    cpu_request: String,
-    cpu_limit: String,
-    memory: String,
-}
-
-impl WorkspaceCompute {
-    fn new(cpu_millicores: i32, memory_mb: i32, sharing: CpuSharingRatio) -> Self {
-        Self {
-            cpu_request: format!("{}m", sharing.request_millicores(i64::from(cpu_millicores))),
-            cpu_limit: format!("{cpu_millicores}m"),
-            memory: format!("{memory_mb}Mi"),
-        }
-    }
-}
-
 /// Bound on re-resolving the workspace Pod after the API server refuses a
 /// `/resize` request because the Pod changed since it was observed.
 const POD_RESIZE_SUBMIT_ATTEMPTS: usize = 5;
@@ -403,6 +382,12 @@ const DEFAULT_DIRECT_UDP_LB_PORT_END: u16 = 60999;
 
 #[path = "client/resize.rs"]
 mod resize;
+use resize::{WorkspaceCompute, observed_cpu_sharing};
+#[cfg(test)]
+use resize::{
+    runtime_object_cpu_sharing, set_docker_data_size, set_workspace_resources,
+    set_workspace_volume_request,
+};
 #[path = "client/snapshots.rs"]
 mod snapshots;
 #[path = "client/start_failure.rs"]
@@ -4742,24 +4727,37 @@ fn resources_match(resources: Option<&ResourceRequirements>, compute: &Workspace
         return false;
     };
     [
-        (resources.requests.as_ref(), &compute.cpu_request),
-        (resources.limits.as_ref(), &compute.cpu_limit),
+        (
+            resources.requests.as_ref(),
+            &compute.cpu_request,
+            &compute.memory_request,
+        ),
+        (
+            resources.limits.as_ref(),
+            &compute.cpu_limit,
+            &compute.memory_limit,
+        ),
     ]
     .into_iter()
-    .all(|(class, cpu)| {
+    .all(|(class, cpu, memory)| {
         class.is_some_and(|values| {
             values
                 .get("cpu")
                 .is_some_and(|value| quantities_equal(&value.0, cpu))
                 && values
                     .get("memory")
-                    .is_some_and(|value| quantities_equal(&value.0, &compute.memory))
+                    .is_some_and(|value| quantities_equal(&value.0, memory))
         })
     })
 }
 
 /// The CPU sharing a workspace Pod runs at, from its spec.
 fn workspace_pod_cpu_sharing(pod: &Pod) -> CpuSharingRatio {
+    let is_standard = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.runtime_class_name.as_deref())
+        == Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD);
     let resources = pod
         .spec
         .as_ref()
@@ -4778,36 +4776,8 @@ fn workspace_pod_cpu_sharing(pod: &Pod) -> CpuSharingRatio {
     observed_cpu_sharing(
         request.map(|quantity| quantity.0.as_str()),
         limit.map(|quantity| quantity.0.as_str()),
+        is_standard,
     )
-}
-
-/// The CPU sharing a Sandbox or SandboxTemplate renders its workspace at.
-fn runtime_object_cpu_sharing(data: &Value) -> CpuSharingRatio {
-    let workspace = data
-        .pointer("/spec/podTemplate/spec/containers")
-        .and_then(Value::as_array)
-        .and_then(|containers| {
-            containers.iter().find(|container| {
-                container.get("name").and_then(Value::as_str) == Some("workspace")
-            })
-        });
-    let cpu = |path| {
-        workspace
-            .and_then(|workspace| workspace.pointer(path))
-            .and_then(Value::as_str)
-    };
-    observed_cpu_sharing(cpu("/resources/requests/cpu"), cpu("/resources/limits/cpu"))
-}
-
-fn observed_cpu_sharing(request: Option<&str>, limit: Option<&str>) -> CpuSharingRatio {
-    let millicores = |quantity: Option<&str>| {
-        parse_quantity_ratio(quantity?)
-            .and_then(|(numerator, denominator)| i64::try_from(numerator * 1000 / denominator).ok())
-    };
-    match (millicores(request), millicores(limit)) {
-        (Some(request), Some(limit)) => CpuSharingRatio::observed(request, limit),
-        _ => CpuSharingRatio::NONE,
-    }
 }
 
 /// Compare Kubernetes quantities by value rather than serialized form.
@@ -4941,8 +4911,8 @@ fn pod_resize_patch(uid: &str, resource_version: &str, compute: &WorkspaceComput
             "containers": [{
                 "name": "workspace",
                 "resources": {
-                    "requests": { "cpu": compute.cpu_request, "memory": compute.memory },
-                    "limits": { "cpu": compute.cpu_limit, "memory": compute.memory },
+                    "requests": { "cpu": compute.cpu_request, "memory": compute.memory_request },
+                    "limits": { "cpu": compute.cpu_limit, "memory": compute.memory_limit },
                 },
             }],
         },
@@ -5011,126 +4981,6 @@ fn failed_live_resize_outcome(
     } else {
         None
     }
-}
-
-fn set_workspace_resources(data: &mut Value, compute: &WorkspaceCompute) -> anyhow::Result<()> {
-    let containers = data
-        .pointer_mut("/spec/podTemplate/spec/containers")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("runtime object has no PodTemplate containers"))?;
-    let workspace = containers
-        .iter_mut()
-        .find(|container| container.get("name").and_then(Value::as_str) == Some("workspace"))
-        .ok_or_else(|| anyhow::anyhow!("runtime object has no workspace container"))?;
-    for (class, cpu) in [
-        ("requests", &compute.cpu_request),
-        ("limits", &compute.cpu_limit),
-    ] {
-        let resources = workspace
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("workspace container is not an object"))?
-            .entry("resources")
-            .or_insert_with(|| serde_json::json!({}));
-        let class_values = resources
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("workspace resources are not an object"))?
-            .entry(class)
-            .or_insert_with(|| serde_json::json!({}));
-        let class_values = class_values
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("workspace resource {class} are not an object"))?;
-        class_values.insert("cpu".to_string(), Value::String(cpu.clone()));
-        class_values.insert("memory".to_string(), Value::String(compute.memory.clone()));
-    }
-    Ok(())
-}
-
-/// Size a loop-mounted DinD data image for `disk_gb`, so the next Pod's
-/// Docker data init (on a Block workspace, `mount-workspace`; or, in a
-/// Sandbox not yet re-rendered, its DinD bootstrap) grows the image with the
-/// workspace disk (#3554, #3208, #3718). DinD and the container that prepares
-/// the image carry the same size, and each only ever grows: a smaller
-/// rendering than one already carries is left alone, and so is a runtime
-/// without a loop-mounted image (no DinD, or the confidential profile, whose
-/// measured policy admits exactly what it was rendered with and whose volume
-/// never expands).
-fn set_docker_data_size(data: &mut Value, disk_gb: i32) -> anyhow::Result<()> {
-    let desired = docker_data_size_gib(i64::from(disk_gb));
-    for (array, name) in [
-        ("containers", "dind"),
-        ("initContainers", DOCKER_DATA_INIT_CONTAINER),
-        ("initContainers", MOUNT_WORKSPACE_CONTAINER),
-    ] {
-        let Some(containers) = data
-            .pointer_mut(&format!("/spec/podTemplate/spec/{array}"))
-            .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        let Some(container) = containers
-            .iter_mut()
-            .find(|container| container.get("name").and_then(Value::as_str) == Some(name))
-        else {
-            continue;
-        };
-        let Some(env) = container.get_mut("env").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        grow_docker_data_size(env, desired)?;
-    }
-    Ok(())
-}
-
-/// Raise one container's `CODEWIRE_DOCKER_DATA_SIZE` to `desired` GiB when it
-/// loop-mounts the image and carries less.
-fn grow_docker_data_size(env: &mut Vec<Value>, desired: i64) -> anyhow::Result<()> {
-    let value_of = |env: &[Value], name: &str| {
-        env.iter()
-            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
-            .and_then(|entry| entry.get("value"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    if value_of(env, "CODEWIRE_DOCKER_MOUNT_MODE").as_deref() != Some("loop") {
-        return Ok(());
-    }
-    let current = value_of(env, "CODEWIRE_DOCKER_DATA_SIZE")
-        .and_then(|size| size.strip_suffix('G')?.parse::<i64>().ok());
-    if current.is_some_and(|current| current >= desired) {
-        return Ok(());
-    }
-    let size = Value::String(format!("{desired}G"));
-    match env.iter_mut().find(|entry| {
-        entry.get("name").and_then(Value::as_str) == Some("CODEWIRE_DOCKER_DATA_SIZE")
-    }) {
-        Some(entry) => {
-            entry
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("Docker data environment entry is not an object"))?
-                .insert("value".into(), size);
-        }
-        None => env.push(serde_json::json!({ "name": "CODEWIRE_DOCKER_DATA_SIZE", "value": size })),
-    }
-    Ok(())
-}
-
-fn set_workspace_volume_request(data: &mut Value, storage: &str) -> anyhow::Result<()> {
-    let templates = data
-        .pointer_mut("/spec/volumeClaimTemplates")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("runtime object has no volumeClaimTemplates"))?;
-    let workspace = templates
-        .iter_mut()
-        .find(|template| {
-            template.pointer("/metadata/name").and_then(Value::as_str) == Some("workspace")
-        })
-        .ok_or_else(|| anyhow::anyhow!("runtime object has no workspace volumeClaimTemplate"))?;
-    let requests = workspace
-        .pointer_mut("/spec/resources/requests")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| anyhow::anyhow!("workspace volume has no resource requests"))?;
-    requests.insert("storage".to_string(), Value::String(storage.to_string()));
-    Ok(())
 }
 
 /// The Pod-template annotations a confidential workspace's measured runtime

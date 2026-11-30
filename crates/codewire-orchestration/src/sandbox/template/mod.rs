@@ -61,7 +61,9 @@ pub use runtime_policy::{
 };
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub(crate) use standard::{
-    KVM_DEVICE_RESOURCE, standard_pvc_gib, vm_restore_generation, vm_state_existing,
+    KVM_DEVICE_RESOURCE, StandardSizing, apply_sizing_to_runtime_object, grow_disk_gib_annotation,
+    is_standard_runtime_object, standard_pvc_gib, validate_sizing as validate_standard_sizing,
+    vm_restore_generation, vm_state_existing,
 };
 pub use standard::{
     STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV, StandardRuntime, StandardWorkspaceDisk,

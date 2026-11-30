@@ -483,6 +483,20 @@ async fn build_resize_plan(
         ));
     }
     refuse_disk_growth_over_limit(previous.disk_gb, params.desired_resources.disk_gb)?;
+    if runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
+        crate::sandbox::template::validate_standard_sizing(
+            i64::from(params.desired_resources.cpu_millicores),
+            i64::from(params.desired_resources.memory_mb),
+            i64::from(params.desired_resources.disk_gb),
+        )
+        .map_err(|error| {
+            coded(
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                error.to_string(),
+            )
+        })?;
+    }
 
     let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib(
         &runtime_profile,
@@ -1544,6 +1558,62 @@ mod tests {
                 EnvironmentResizeExecutionMode::InPlace
             );
         }
+    }
+
+    /// #6816: `standard` boots a Cloud Hypervisor VM sized from `CODEWIRE_VM_*`
+    /// env vars at Pod start, so every CPU, RAM, or Disk change on a running
+    /// environment requires Pod replacement.
+    #[test]
+    fn standard_runtime_class_replaces_pod_for_any_compute_or_disk_resize() {
+        let previous = EnvironmentResources {
+            cpu_millicores: 2_000,
+            memory_mb: 8_192,
+            disk_gb: 120,
+        };
+        let pod = pod_with_runtime_class(crate::sandbox::template::RUNTIME_CLASS_STANDARD);
+        for desired in [
+            EnvironmentResources {
+                cpu_millicores: 4_000,
+                ..previous
+            },
+            EnvironmentResources {
+                cpu_millicores: 1_000,
+                ..previous
+            },
+            EnvironmentResources {
+                memory_mb: 16_384,
+                ..previous
+            },
+            EnvironmentResources {
+                memory_mb: 4_096,
+                ..previous
+            },
+            EnvironmentResources {
+                disk_gb: 200,
+                ..previous
+            },
+        ] {
+            assert_eq!(
+                classify_execution_mode("running", previous, desired, Some(&pod))
+                    .unwrap()
+                    .0,
+                EnvironmentResizeExecutionMode::Restart,
+                "{desired:?}"
+            );
+            assert_eq!(
+                classify_execution_mode("stopped", previous, desired, None)
+                    .unwrap()
+                    .0,
+                EnvironmentResizeExecutionMode::ApplyOnStart,
+                "{desired:?}"
+            );
+        }
+        assert_eq!(
+            classify_execution_mode("running", previous, previous, Some(&pod))
+                .unwrap()
+                .0,
+            EnvironmentResizeExecutionMode::Noop
+        );
     }
 
     #[tokio::test]

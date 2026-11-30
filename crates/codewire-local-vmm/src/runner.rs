@@ -119,12 +119,15 @@ pub(crate) use intercept::{BootRecords, boot_interception, records_from_proto, r
 pub use intercept::{FrontDoorFailure, FrontDoorStop, InterceptRefusal};
 mod cw_runtime_disk;
 mod disk_admission;
+mod disk_growth;
 mod egress_spawn;
 mod host_port_forward;
 mod mesh_ingress_pass;
 use disk_admission::{
     admit_docker_disk, admit_root_disk, admit_state_disk, revalidate_persisted_cw_runtime_disk,
 };
+#[cfg(test)]
+use disk_growth::{StoppedDiskGrowthPlan, plan_stopped_disk_growth};
 use mesh_ingress_pass::take_mesh_ingress_receiver_exit;
 mod network_worker_spawn;
 mod stage_times;
@@ -944,167 +947,6 @@ impl CloudHypervisorRunner {
         terminate_exact_process(&process).await?;
         Ok(Some(generation))
     }
-
-    pub async fn grow_stopped_state_disk(
-        &self,
-        vm_id: Uuid,
-        target_bytes: u64,
-    ) -> Result<u64, RunnerError> {
-        if target_bytes < MINIMUM_STATE_DISK_BYTES || !target_bytes.is_multiple_of(1024 * 1024) {
-            return Err(RunnerError::InvalidDiskGrowth(target_bytes));
-        }
-        let paths = VmPaths::create(&self.state_root, vm_id)?;
-        let _lock = paths.lock()?;
-        let mut persisted = read_stopped_persisted_state(&paths, vm_id)?;
-        let current = StateDiskIdentity::capture(&paths.state_disk)?;
-        match plan_stopped_disk_growth(
-            persisted.as_ref().map(|state| &state.state_disk),
-            &current,
-            target_bytes,
-            &paths.state_disk,
-        )? {
-            StoppedDiskGrowthPlan::AlreadyComplete => return Ok(target_bytes),
-            StoppedDiskGrowthPlan::ResizeFilesystem => {}
-        }
-
-        let disk_root = PrivateRoot::open(&paths.disks_dir)?;
-        let disk = disk_root.open_regular(
-            Path::new("state.raw"),
-            true,
-            Some(current.file.size),
-            false,
-            Some(0o600),
-        )?;
-        if current.file.size < target_bytes {
-            disk.file()
-                .set_len(target_bytes)
-                .and_then(|()| disk.file().sync_all())
-                .map_err(|source| RunnerError::Io {
-                    path: paths.state_disk.clone(),
-                    source,
-                })?;
-        }
-        drop(disk);
-
-        run_e2fsck(&paths.state_disk).await?;
-        run_resize2fs(&paths.state_disk).await?;
-        let updated = StateDiskIdentity::capture(&paths.state_disk)?;
-        if updated.file.size != target_bytes || !same_disk_object_ignoring_size(&current, &updated)
-        {
-            return Err(RunnerError::StateDiskGrowthIdentityMismatch(
-                paths.state_disk.clone(),
-            ));
-        }
-        if let Some(state) = persisted.as_mut() {
-            state.state_disk = updated;
-            state.write_atomic(&paths.state_file)?;
-        }
-        Ok(target_bytes)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoppedDiskGrowthPlan {
-    AlreadyComplete,
-    ResizeFilesystem,
-}
-
-fn plan_stopped_disk_growth(
-    expected: Option<&StateDiskIdentity>,
-    current: &StateDiskIdentity,
-    target_bytes: u64,
-    disk: &Path,
-) -> Result<StoppedDiskGrowthPlan, RunnerError> {
-    if let Some(expected) = expected {
-        if !same_disk_object_ignoring_size(expected, current)
-            || !matches!(current.file.size, size if size == expected.file.size || size == target_bytes)
-        {
-            return Err(RunnerError::StateDiskGrowthIdentityMismatch(
-                disk.to_owned(),
-            ));
-        }
-        if expected.file.size == target_bytes && current.file.size == target_bytes {
-            return Ok(StoppedDiskGrowthPlan::AlreadyComplete);
-        }
-    }
-    if current.file.size > target_bytes {
-        return Err(RunnerError::DiskShrinkUnsupported {
-            current: current.file.size,
-            requested: target_bytes,
-        });
-    }
-    Ok(StoppedDiskGrowthPlan::ResizeFilesystem)
-}
-
-fn same_disk_object_ignoring_size(
-    expected: &StateDiskIdentity,
-    actual: &StateDiskIdentity,
-) -> bool {
-    expected.filesystem_uuid == actual.filesystem_uuid
-        && expected.file.device == actual.file.device
-        && expected.file.inode == actual.file.inode
-        && expected.file.uid == actual.file.uid
-        && expected.file.mode == actual.file.mode
-        && expected.file.links == actual.file.links
-}
-
-/// `program leading_args... disk`. e2fsck and resize2fs parse a filesystem
-/// the guest wrote, so they run confined to that one disk
-/// ([`crate::darwin::disk_tool`] on macOS, [`crate::linux::disk_tool`] on
-/// Linux), with none of the supervisor's environment: the C locale and an
-/// empty `TZ`, which libc takes as UTC without reading a zone file. A Mac's
-/// profile denies and logs each such read, and `TZ=UTC0` still makes one on
-/// macOS 27. The caller adds what its tool reads and sets the standard
-/// streams.
-fn disk_tool_command(
-    program: &Path,
-    leading_args: &[&str],
-    disk: &Path,
-) -> std::io::Result<tokio::process::Command> {
-    let mut command = crate::host::disk_tool::command(program, leading_args, disk)?;
-    command.env_clear().env("LC_ALL", "C").env("TZ", "");
-    Ok(command)
-}
-
-async fn run_e2fsck(disk: &Path) -> Result<(), RunnerError> {
-    let program = crate::host::e2fsprogs("e2fsck").ok_or(RunnerError::E2fsckUnavailable)?;
-    let confinement = |source| RunnerError::DiskToolConfinement {
-        program: "e2fsck",
-        source,
-    };
-    let status = disk_tool_command(&program, &["-p", "-f"], disk)
-        .map_err(confinement)?
-        .env("E2FSCK_CONFIG", "/dev/null")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(confinement)?;
-    if !matches!(status.code(), Some(0) | Some(1)) {
-        return Err(RunnerError::E2fsckFailed(status.code()));
-    }
-    Ok(())
-}
-
-async fn run_resize2fs(disk: &Path) -> Result<(), RunnerError> {
-    let program = crate::host::e2fsprogs("resize2fs").ok_or(RunnerError::Resize2fsUnavailable)?;
-    let confinement = |source| RunnerError::DiskToolConfinement {
-        program: "resize2fs",
-        source,
-    };
-    let status = disk_tool_command(&program, &[], disk)
-        .map_err(confinement)?
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(confinement)?;
-    if !status.success() {
-        return Err(RunnerError::Resize2fsFailed(status.code()));
-    }
-    Ok(())
 }
 
 /// Owns the just-spawned VMM until every fallible/cancellable startup step has
@@ -3911,7 +3753,7 @@ fn direct_share_plan(
         .map_err(|_| RunnerError::InvalidRequest)
 }
 
-fn read_stopped_persisted_state(
+pub(super) fn read_stopped_persisted_state(
     paths: &VmPaths,
     expected_vm_id: Uuid,
 ) -> Result<Option<PersistedVmState>, RunnerError> {

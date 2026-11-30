@@ -248,10 +248,8 @@ async fn complete_resize(
     authority
         .lock_transaction_for_states(&mut tx, RESIZE_MUTATION_STATES)
         .await?;
-    let compute_changed = operation.desired_resources.cpu_millicores
-        != operation.last_applied_resources.cpu_millicores
-        || operation.desired_resources.memory_mb != operation.last_applied_resources.memory_mb;
-    let clear_hibernate = operation.previous_state == "stopped" && compute_changed;
+    let resources_changed = operation.desired_resources != operation.last_applied_resources;
+    let clear_hibernate = operation.previous_state == "stopped" && resources_changed;
     sqlx::query(
         "UPDATE environments
             SET cpu_millicores = $1, memory_mb = $2, disk_gb = $3,

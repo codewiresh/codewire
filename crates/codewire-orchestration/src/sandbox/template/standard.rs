@@ -455,6 +455,181 @@ fn vcpus(cpu_millicores: i64) -> i64 {
     cpu_millicores.saturating_add(999) / 1_000
 }
 
+/// Whether `data` is a `standard` Sandbox or SandboxTemplate object.
+pub(crate) fn is_standard_runtime_object(data: &Value) -> bool {
+    data.pointer("/spec/podTemplate/spec/runtimeClassName")
+        .and_then(Value::as_str)
+        == Some(RUNTIME_CLASS_STANDARD)
+}
+
+/// Validate the VM sizing bounds `cw __pod-runtime` enforces. Shared by fresh
+/// template rendering and environment resize so neither can emit values the
+/// runtime container rejects at boot.
+pub(crate) fn validate_sizing(
+    cpu_millicores: i64,
+    memory_mib: i64,
+    disk_gib: i64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        disk_gib >= MIN_DISK_GIB,
+        "a standard workspace keeps its VM's disks on its own volume, so it needs a disk of at least {MIN_DISK_GIB} GiB"
+    );
+    anyhow::ensure!(
+        cpu_millicores > 0 && vcpus(cpu_millicores) <= MAX_VCPUS,
+        "a standard workspace takes from 1 to {MAX_VCPUS} vCPUs"
+    );
+    anyhow::ensure!(
+        MEMORY_MIB_RANGE.contains(&memory_mib),
+        "a standard workspace takes from {} to {} MiB of memory",
+        MEMORY_MIB_RANGE.start(),
+        MEMORY_MIB_RANGE.end()
+    );
+    Ok(())
+}
+
+/// Rendered Pod container resources and `CODEWIRE_VM_*` sizing settings for
+/// one `standard` workspace size. Both fresh rendering ([`pod_spec`]) and
+/// resize mutation ([`apply_sizing_to_runtime_object`]) derive from this
+/// single source of truth (#6816).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StandardSizing {
+    pub cpu_request: String,
+    pub cpu_limit: String,
+    pub memory_request: String,
+    pub memory_limit: String,
+    pub vcpus: i64,
+    pub memory_mib: i64,
+    pub state_disk_mib: i64,
+    pub docker_disk_mib: i64,
+    pub disk_gib: i64,
+}
+
+impl StandardSizing {
+    pub(crate) fn compute(
+        cpu_millicores: i64,
+        memory_mib: i64,
+        disk_gib: i64,
+        cpu_sharing: super::CpuSharingRatio,
+    ) -> Self {
+        Self {
+            cpu_request: format!("{}m", cpu_sharing.request_millicores(cpu_millicores)),
+            cpu_limit: format!(
+                "{}m",
+                cpu_millicores + i64::from(STANDARD_VMM_CPU_MILLICORES)
+            ),
+            memory_request: format!("{memory_mib}Mi"),
+            memory_limit: format!("{}Mi", memory_mib + i64::from(STANDARD_VMM_MEMORY_MIB)),
+            vcpus: vcpus(cpu_millicores),
+            memory_mib,
+            state_disk_mib: state_disk_mib(disk_gib),
+            docker_disk_mib: docker_disk_mib(disk_gib),
+            disk_gib,
+        }
+    }
+}
+
+/// Update a `standard` Sandbox or SandboxTemplate's `CODEWIRE_VM_*` sizing
+/// environment variables and `codewire.sh/disk-gib` annotation to match
+/// `sizing`. Disk sizes and the disk annotation only ever grow so an existing
+/// VM's sparse disk files are never asked to shrink.
+pub(crate) fn apply_sizing_to_runtime_object(
+    data: &mut Value,
+    sizing: &StandardSizing,
+) -> anyhow::Result<()> {
+    let containers = data
+        .pointer_mut("/spec/podTemplate/spec/containers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("standard runtime object has no PodTemplate containers"))?;
+    let workspace = containers
+        .iter_mut()
+        .find(|container| container.get("name").and_then(Value::as_str) == Some("workspace"))
+        .ok_or_else(|| anyhow::anyhow!("standard runtime object has no workspace container"))?;
+    let env = workspace
+        .get_mut("env")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("standard workspace container has no env array"))?;
+
+    set_required_env_value(env, POD_RUNTIME_VCPUS_ENV, &sizing.vcpus.to_string())?;
+    set_required_env_value(
+        env,
+        POD_RUNTIME_MEMORY_MIB_ENV,
+        &sizing.memory_mib.to_string(),
+    )?;
+    grow_env_i64(
+        env,
+        POD_RUNTIME_STATE_DISK_MIB_ENV,
+        sizing.state_disk_mib,
+        true,
+    )?;
+    grow_env_i64(
+        env,
+        POD_RUNTIME_DOCKER_DISK_MIB_ENV,
+        sizing.docker_disk_mib,
+        false,
+    )?;
+
+    grow_disk_gib_annotation(data, sizing.disk_gib);
+    Ok(())
+}
+
+/// Raise `codewire.sh/disk-gib` on a Sandbox or SandboxTemplate when the
+/// annotation map exists, never shrinking below its recorded value.
+pub(crate) fn grow_disk_gib_annotation(data: &mut Value, disk_gib: i64) {
+    let Some(annotations) = data
+        .pointer_mut("/spec/podTemplate/metadata/annotations")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(current_val) = annotations.get(super::WORKSPACE_DISK_GIB_ANNOTATION_KEY) else {
+        return;
+    };
+    let current = current_val
+        .as_str()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let target = disk_gib.max(current);
+    annotations.insert(
+        super::WORKSPACE_DISK_GIB_ANNOTATION_KEY.to_owned(),
+        Value::String(target.to_string()),
+    );
+}
+
+fn set_required_env_value(env: &mut [Value], name: &str, value: &str) -> anyhow::Result<()> {
+    let entry = env
+        .iter_mut()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| anyhow::anyhow!("standard workspace container has no {name}"))?;
+    entry
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("standard workspace env {name} is not an object"))?
+        .insert("value".into(), Value::String(value.to_owned()));
+    Ok(())
+}
+
+fn grow_env_i64(env: &mut [Value], name: &str, desired: i64, required: bool) -> anyhow::Result<()> {
+    let Some(entry) = env
+        .iter_mut()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+    else {
+        if required {
+            anyhow::bail!("standard workspace container has no {name}");
+        }
+        return Ok(());
+    };
+    let current = entry
+        .get("value")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let target = desired.max(current);
+    entry
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("standard workspace env {name} is not an object"))?
+        .insert("value".into(), Value::String(target.to_string()));
+    Ok(())
+}
+
 /// The platform peers the guest's daemon may reach: cw-egress, the binding
 /// Service, the public gateway and DERP. DERP's TLS name stays in
 /// `CODEWIRE_DERP_ADDR`, which the daemon reads as on `commodity`.
@@ -484,20 +659,7 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
         "the standard runtime profile needs {SANDBOX_RUNTIME_CONFIG_JSON_ENV} (standard section) \
          or {STANDARD_RUNTIME_IMAGE_ENV} and {STANDARD_IMAGE_DISK_ENV}; see docs/CONFIGURATION.md"
     );
-    anyhow::ensure!(
-        opts.disk_gib >= MIN_DISK_GIB,
-        "a standard workspace keeps its VM's disks on its own volume, so it needs a disk of at least {MIN_DISK_GIB} GiB"
-    );
-    anyhow::ensure!(
-        opts.cpu_millicores > 0 && vcpus(opts.cpu_millicores) <= MAX_VCPUS,
-        "a standard workspace takes from 1 to {MAX_VCPUS} vCPUs"
-    );
-    anyhow::ensure!(
-        MEMORY_MIB_RANGE.contains(&opts.memory_mib),
-        "a standard workspace takes from {} to {} MiB of memory",
-        MEMORY_MIB_RANGE.start(),
-        MEMORY_MIB_RANGE.end()
-    );
+    validate_sizing(opts.cpu_millicores, opts.memory_mib, opts.disk_gib)?;
     for peer in platform_peers(egress) {
         let literal = peer.parse::<SocketAddrV4>().ok().filter(|address| {
             let ip = address.ip();
@@ -534,6 +696,12 @@ pub(super) fn pod_spec(
     runtime: &StandardRuntime,
     egress: &HostedEgressTemplate,
 ) -> Value {
+    let sizing = StandardSizing::compute(
+        opts.cpu_millicores,
+        opts.memory_mib,
+        opts.disk_gib,
+        opts.cpu_sharing,
+    );
     let mut ws = json!({
         "name": "workspace",
         "image": runtime.runtime_image,
@@ -543,13 +711,13 @@ pub(super) fn pod_spec(
         ],
         "resources": {
             "requests": {
-                "cpu": format!("{}m", opts.cpu_sharing.request_millicores(opts.cpu_millicores)),
-                "memory": format!("{}Mi", opts.memory_mib),
+                "cpu": sizing.cpu_request,
+                "memory": sizing.memory_request,
                 "ephemeral-storage": format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi"),
             },
             "limits": {
-                "cpu": format!("{}m", opts.cpu_millicores + i64::from(STANDARD_VMM_CPU_MILLICORES)),
-                "memory": format!("{}Mi", opts.memory_mib + i64::from(STANDARD_VMM_MEMORY_MIB)),
+                "cpu": sizing.cpu_limit,
+                "memory": sizing.memory_limit,
                 "ephemeral-storage": format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi"),
                 KVM_DEVICE_RESOURCE: "1",
             },
@@ -574,7 +742,7 @@ pub(super) fn pod_spec(
     ws["env"]
         .as_array_mut()
         .expect("workspace env")
-        .extend(settings(opts, runtime, disk, egress));
+        .extend(settings(opts, &sizing, runtime, disk, egress));
     apply_daemon_ready_probes(&mut ws, &opts.runtime_profile_spec());
 
     let mut spec = Map::new();
@@ -619,23 +787,21 @@ fn egress_mode(_opts: &TemplateOpts) -> &'static str {
 /// What `cw __pod-runtime` reads, by its fixed names.
 fn settings(
     opts: &TemplateOpts,
+    sizing: &StandardSizing,
     runtime: &StandardRuntime,
     disk: &StandardWorkspaceDisk,
     egress: &HostedEgressTemplate,
 ) -> Vec<Value> {
     let mut entries = vec![
-        (
-            POD_RUNTIME_VCPUS_ENV,
-            vcpus(opts.cpu_millicores).to_string(),
-        ),
-        (POD_RUNTIME_MEMORY_MIB_ENV, opts.memory_mib.to_string()),
+        (POD_RUNTIME_VCPUS_ENV, sizing.vcpus.to_string()),
+        (POD_RUNTIME_MEMORY_MIB_ENV, sizing.memory_mib.to_string()),
         (
             POD_RUNTIME_STATE_DISK_MIB_ENV,
-            state_disk_mib(opts.disk_gib).to_string(),
+            sizing.state_disk_mib.to_string(),
         ),
         (
             POD_RUNTIME_DOCKER_DISK_MIB_ENV,
-            docker_disk_mib(opts.disk_gib).to_string(),
+            sizing.docker_disk_mib.to_string(),
         ),
         (
             POD_RUNTIME_VM_STATE_ENV,
