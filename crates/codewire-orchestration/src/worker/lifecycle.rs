@@ -220,8 +220,8 @@ async fn ensure_access_stack_for_env(
     authority: &ActivityAuthority,
 ) -> anyhow::Result<()> {
     let env = load_environment(&ctx.pool, env_id).await?;
-    let preset_id = env.preset_id.clone().unwrap_or_default();
-    let (image_ref, template_base) = load_sandbox_template_config(&ctx.pool, &preset_id).await?;
+    let (image_ref, template_base) =
+        super::create::load_environment_template_config(&ctx.pool, &env).await?;
     let intent = environment_rendering_intent(
         &image_ref,
         &template_base,
@@ -252,40 +252,29 @@ async fn ensure_access_stack_for_env(
         .await
 }
 
-/// Mirrors `loadSandboxTemplateConfig`.
-async fn load_sandbox_template_config(
-    pool: &PgPool,
-    preset_id: &str,
-) -> anyhow::Result<(String, String)> {
-    let row: (String, String) = sqlx::query_as(
-        "SELECT image_ref, sandbox_template_name FROM sandbox_template_config WHERE preset_id = $1",
-    )
-    .bind(preset_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| anyhow::anyhow!("load sandbox_template_config for {preset_id}: {e}"))?;
-    Ok(row)
-}
-
 /// Creation may fail before a preset or its runtime configuration exists.
 /// Keep any available deterministic name as a hint, but deletion must still
 /// discover environment-owned resources when that hint is unavailable.
 async fn destroy_template_hint(
     pool: &PgPool,
     preset_id: Option<&str>,
+    image: &str,
     env_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let Some(preset_id) = preset_id else {
-        return Ok(None);
-    };
-    let config: Option<(String, String)> = sqlx::query_as(
-        "SELECT image_ref, sandbox_template_name FROM sandbox_template_config WHERE preset_id = $1",
-    )
-    .bind(preset_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| anyhow::anyhow!("load destroy template hint: {error}"))?;
-    Ok(config.map(|(image, base)| environment_per_env_template_name(&image, &base, env_id)))
+    if let Some(preset_id) = preset_id.filter(|id| !id.is_empty()) {
+        let config: Option<(String, String)> = sqlx::query_as(
+            "SELECT image_ref, sandbox_template_name FROM sandbox_template_config WHERE preset_id = $1",
+        )
+        .bind(preset_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| anyhow::anyhow!("load destroy template hint: {error}"))?;
+        return Ok(
+            config.map(|(image, base)| environment_per_env_template_name(&image, &base, env_id))
+        );
+    }
+    Ok(super::create::image_template_config(image)
+        .map(|(image, base)| environment_per_env_template_name(&image, &base, env_id)))
 }
 
 /// Mirrors `HandleEnvironmentStop`.
@@ -1270,8 +1259,13 @@ pub async fn handle_environment_destroy(
     .map_err(|error| anyhow::anyhow!("load retained runtime namespaces: {error}"))?;
     namespaces.extend(retained_session_namespaces);
 
-    let per_environment_template =
-        destroy_template_hint(&ctx.pool, env.preset_id.as_deref(), env_id).await?;
+    let per_environment_template = destroy_template_hint(
+        &ctx.pool,
+        env.preset_id.as_deref(),
+        &env.project_spec.image,
+        env_id,
+    )
+    .await?;
     // The storage proof also counts the recorded workspace PVC UID (design
     // §12).
     let recorded_pvc_uid = backend
@@ -1572,9 +1566,20 @@ mod tests {
     -> anyhow::Result<()> {
         let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
         let preset = format!("destroy-hint-{}", uuid::Uuid::new_v4());
-        assert_eq!(destroy_template_hint(&pool, None, "env-test").await?, None);
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "env-test").await?,
+            destroy_template_hint(&pool, None, "", "env-test").await?,
+            None
+        );
+        assert_eq!(
+            destroy_template_hint(&pool, None, "example.test/workspace:test", "env-test").await?,
+            Some(environment_per_env_template_name(
+                "example.test/workspace:test",
+                "workspace-test",
+                "env-test"
+            ))
+        );
+        assert_eq!(
+            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
             None
         );
         sqlx::query(
@@ -1585,7 +1590,7 @@ mod tests {
         sqlx::query("INSERT INTO sandbox_template_config (preset_id, image_ref, sandbox_template_name) VALUES ($1, 'example.test/workspace:test', 'workspace-test')")
             .bind(&preset).execute(&pool).await?;
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "env-test").await?,
+            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
             Some(environment_per_env_template_name(
                 "example.test/workspace:test",
                 "workspace-test",
@@ -1597,7 +1602,7 @@ mod tests {
             .execute(&pool)
             .await?;
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "env-test").await?,
+            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
             None
         );
         sqlx::query("DELETE FROM environment_presets WHERE id = $1")
@@ -1606,7 +1611,7 @@ mod tests {
             .await?;
         pool.close().await;
         assert!(
-            destroy_template_hint(&pool, Some(&preset), "env-test")
+            destroy_template_hint(&pool, Some(&preset), "", "env-test")
                 .await
                 .is_err()
         );

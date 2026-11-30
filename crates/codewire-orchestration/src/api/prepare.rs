@@ -67,14 +67,15 @@ fn scan_preset(row: &sqlx::postgres::PgRow) -> anyhow::Result<PresetWire> {
     })
 }
 
-/// Mirrors `getPreset` (full wire shape).
+/// Mirrors `getPreset` (full wire shape), excluding historical auto-saved rows.
 pub(crate) async fn get_preset_wire(pool: &PgPool, preset_id: &str) -> anyhow::Result<PresetWire> {
-    let sql = format!("{PRESET_SELECT} WHERE et.id = $1");
+    let sql = format!("{PRESET_SELECT} WHERE et.id = $1 AND et.auto_image_ref IS NULL");
     let row = sqlx::query(&sql).bind(preset_id).fetch_one(pool).await?;
     scan_preset(&row)
 }
 
-/// Mirrors `getPresetBySlug` (org presets first, then official).
+/// Mirrors `getPresetBySlug` (org presets first, then official), excluding
+/// historical auto-saved rows.
 async fn get_preset_by_slug_wire(
     pool: &PgPool,
     org_id: &str,
@@ -82,7 +83,9 @@ async fn get_preset_by_slug_wire(
 ) -> anyhow::Result<PresetWire> {
     let sql = format!(
         r#"{PRESET_SELECT}
-           WHERE et.slug = $1 AND (et.org_id = $2 OR (et.official = true AND et.org_id IS NULL))
+           WHERE et.slug = $1
+             AND et.auto_image_ref IS NULL
+             AND (et.org_id = $2 OR (et.official = true AND et.org_id IS NULL))
            ORDER BY CASE WHEN et.org_id = $2 THEN 0 ELSE 1 END
            LIMIT 1"#
     );
@@ -116,11 +119,12 @@ fn require_preset_lookup(slug: &str, result: anyhow::Result<PresetWire>) -> AppR
     }
 }
 
-/// Mirrors `listPresets` (org-specific + official).
+/// Mirrors `listPresets` (deliberately saved org presets + system default official presets).
 pub(crate) async fn list_presets(pool: &PgPool, org_id: &str) -> anyhow::Result<Vec<PresetWire>> {
     let sql = format!(
         r#"{PRESET_SELECT}
-           WHERE (et.org_id = $1 OR (et.official = true AND et.org_id IS NULL))
+           WHERE et.auto_image_ref IS NULL
+             AND (et.org_id = $1 OR (et.official = true AND et.org_id IS NULL))
            ORDER BY et.official DESC, et.created_at DESC"#
     );
     sqlx::query(&sql)

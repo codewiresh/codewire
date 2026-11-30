@@ -60,6 +60,8 @@ mod render_config;
 mod rendering_intent;
 pub use rendering_intent::environment_rendering_intent;
 mod start_failure_text;
+mod template_config;
+pub(crate) use template_config::{image_template_config, load_environment_template_config};
 mod warm_bridge;
 
 #[cfg(test)]
@@ -1010,9 +1012,7 @@ pub(super) async fn load_environment_rendering_intent(
     env: &EnvironmentRow,
     operation_generation: i64,
 ) -> anyhow::Result<RenderingIntent> {
-    let (image, base) =
-        load_sandbox_template_config(&ctx.pool, env.preset_id.as_deref().unwrap_or_default())
-            .await?;
+    let (image, base) = load_environment_template_config(&ctx.pool, env).await?;
     let intent = environment_rendering_intent(&image, &base, env, operation_generation)?;
     ctx.require_runtime()?.check_rendering(&intent)?;
     Ok(intent)
@@ -1080,11 +1080,7 @@ pub(super) async fn confidential_rendering_intent(
         env.isolation_tier == "confidential",
         "environment is not confidential"
     );
-    let preset_id = env
-        .preset_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("confidential environment has no preset id"))?;
-    let (image_ref, template_base) = load_sandbox_template_config(&ctx.pool, preset_id).await?;
+    let (image_ref, template_base) = load_environment_template_config(&ctx.pool, env).await?;
     let mut intent =
         environment_rendering_intent(&image_ref, &template_base, env, operation_generation)?;
     intent.identity.confidential_storage_manifest_uri =
@@ -1728,9 +1724,8 @@ async fn run_environment_create(
                             Some(seed.pool_name),
                         )
                     } else {
-                        let preset_id = env.preset_id.clone().unwrap_or_default();
                         let (image_ref, template_base) =
-                            match load_sandbox_template_config(&ctx.pool, &preset_id).await {
+                            match load_environment_template_config(&ctx.pool, &env).await {
                                 Ok(v) => v,
                                 Err(e) => {
                                     emit_create_log(
@@ -2978,8 +2973,7 @@ async fn ensure_access_stack_for_environment(
     authority: &ActivityAuthority,
     states: &[&str],
 ) -> anyhow::Result<()> {
-    let preset_id = env.preset_id.clone().unwrap_or_default();
-    let (image_ref, template_base) = load_sandbox_template_config(&ctx.pool, &preset_id).await?;
+    let (image_ref, template_base) = load_environment_template_config(&ctx.pool, env).await?;
     let intent = environment_rendering_intent(
         &image_ref,
         &template_base,
@@ -3541,21 +3535,6 @@ async fn record_error(
         tracing::error!(environment_id = env_id, reason, error = %e, "environment lifecycle: failed to mark error");
     }
     Ok(())
-}
-
-/// Mirrors `loadSandboxTemplateConfig`.
-pub(crate) async fn load_sandbox_template_config(
-    pool: &PgPool,
-    preset_id: &str,
-) -> anyhow::Result<(String, String)> {
-    let row: (String, String) = sqlx::query_as(
-        "SELECT image_ref, sandbox_template_name FROM sandbox_template_config WHERE preset_id = $1",
-    )
-    .bind(preset_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| anyhow::anyhow!("load sandbox_template_config for {preset_id}: {e}"))?;
-    Ok(row)
 }
 
 /// `claim_name` re-exported check (the create path never recomputes it

@@ -471,12 +471,14 @@ pub(crate) async fn record_action(
 /// `Created`, with the preset's name when it had one.
 pub(crate) async fn created(pool: &PgPool, preset_id: Option<&str>) -> What {
     let preset = match preset_id {
-        Some(id) => sqlx::query_scalar("SELECT name FROM environment_presets WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten(),
+        Some(id) => sqlx::query_scalar(
+            "SELECT name FROM environment_presets WHERE id = $1 AND auto_image_ref IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten(),
         None => None,
     };
     What::Lifecycle(Lifecycle::Created {

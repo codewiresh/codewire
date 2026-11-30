@@ -66,7 +66,7 @@ async fn fork(db: &TestDatabase, actor: &str, snapshot_id: &str, name: &str) -> 
             credit_enforcement: Default::default(),
             org_id: "fork-org",
             user: &user,
-            preset_id: "fork-preset",
+            preset_id: Some("fork-preset"),
             env_type: "sandbox",
             name: body.name.clone(),
             cpu_millicores: 1_000,

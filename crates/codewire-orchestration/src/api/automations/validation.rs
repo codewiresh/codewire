@@ -236,7 +236,7 @@ pub(super) async fn compute_next_run_at_in(
     })
 }
 
-pub(super) async fn load_visible_preset_spec_in(
+pub(in crate::api) async fn load_visible_preset_spec_in(
     conn: &mut PgConnection,
     org_id: &str,
     preset_id: &str,
@@ -244,7 +244,7 @@ pub(super) async fn load_visible_preset_spec_in(
     let row = sqlx::query(
         r#"SELECT org_id, official, project_spec
            FROM environment_presets
-           WHERE id = $1"#,
+           WHERE id = $1 AND auto_image_ref IS NULL"#,
     )
     .bind(preset_id)
     .fetch_optional(conn)

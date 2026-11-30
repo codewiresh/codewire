@@ -5469,5 +5469,9 @@ mod tests {
 mod sandbox_credential_attention_tests;
 
 #[cfg(test)]
+#[path = "preset_visibility_tests.rs"]
+mod preset_visibility_tests;
+
+#[cfg(test)]
 #[path = "shell_first_tests.rs"]
 mod shell_first_tests;

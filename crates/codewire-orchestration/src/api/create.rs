@@ -621,7 +621,8 @@ async fn get_preset(pool: &PgPool, preset_id: &str) -> anyhow::Result<Preset> {
     let row = sqlx::query_as::<_, PresetRow>(
         r#"SELECT et.id, et.org_id, et.official,
                   et.default_ttl_seconds, et.project_spec
-           FROM environment_presets et WHERE et.id = $1"#,
+           FROM environment_presets et
+           WHERE et.id = $1 AND et.auto_image_ref IS NULL"#,
     )
     .bind(preset_id)
     .fetch_one(pool)
@@ -629,13 +630,16 @@ async fn get_preset(pool: &PgPool, preset_id: &str) -> anyhow::Result<Preset> {
     row.into_preset()
 }
 
-/// Mirrors `getPresetBySlug` (org presets first, then official).
+/// Mirrors `getPresetBySlug` (org presets first, then official), excluding
+/// historical auto-saved rows.
 async fn get_preset_by_slug(pool: &PgPool, org_id: &str, slug: &str) -> anyhow::Result<Preset> {
     let row = sqlx::query_as::<_, PresetRow>(
         r#"SELECT et.id, et.org_id, et.official,
                   et.default_ttl_seconds, et.project_spec
            FROM environment_presets et
-           WHERE et.slug = $1 AND (et.org_id = $2 OR (et.official = true AND et.org_id IS NULL))
+           WHERE et.slug = $1
+             AND et.auto_image_ref IS NULL
+             AND (et.org_id = $2 OR (et.official = true AND et.org_id IS NULL))
            ORDER BY CASE WHEN et.org_id = $2 THEN 0 ELSE 1 END
            LIMIT 1"#,
     )
@@ -698,77 +702,13 @@ async fn resolve_from_repo_config(
     Ok(Some((preset, project_spec)))
 }
 
-async fn find_or_create_preset_by_image(
-    pool: &PgPool,
-    org_id: &str,
-    image_ref: &str,
-) -> anyhow::Result<String> {
-    let image_ref = normalize_image_ref(image_ref);
-    let mut transaction = pool.begin().await?;
-
-    if let Some(id) = sqlx::query_scalar::<_, String>(
-        r#"SELECT et.id FROM environment_presets et
-           JOIN sandbox_template_config stc ON stc.preset_id = et.id
-           WHERE et.auto_image_ref = $1 AND stc.image_ref = $1 AND et.org_id = $2"#,
-    )
-    .bind(&image_ref)
-    .bind(org_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    {
-        transaction.commit().await?;
-        return Ok(id);
-    }
-
-    let sandbox_name = sanitize_image_name(&image_ref);
-    let project_spec = codewire_project::ProjectSpec {
-        image: image_ref.clone(),
-        ..Default::default()
-    };
-    project_spec.validate()?;
-    let project_spec = serde_json::to_value(project_spec)?;
-    let id: String = sqlx::query_scalar(
-        r#"INSERT INTO environment_presets
-              (org_id, name, slug, description, default_ttl_seconds, project_spec,
-               auto_image_ref)
-           VALUES ($1, $2, NULL, NULL, NULL, $3, $4)
-           ON CONFLICT (org_id, auto_image_ref) WHERE auto_image_ref IS NOT NULL
-           DO UPDATE SET auto_image_ref = EXCLUDED.auto_image_ref
-           RETURNING id"#,
-    )
-    .bind(org_id)
-    .bind(&sandbox_name)
-    .bind(project_spec)
-    .bind(&image_ref)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|e| anyhow::anyhow!("auto-create preset: {e}"))?;
-
-    sqlx::query(
-        r#"INSERT INTO sandbox_template_config (preset_id, image_ref, sandbox_template_name)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (preset_id) DO UPDATE
-           SET image_ref = EXCLUDED.image_ref,
-               sandbox_template_name = EXCLUDED.sandbox_template_name"#,
-    )
-    .bind(&id)
-    .bind(&image_ref)
-    .bind(&sandbox_name)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|e| anyhow::anyhow!("auto-create sandbox_template_config: {e}"))?;
-
-    transaction.commit().await?;
-    Ok(id)
-}
-
 // ── Insert (environment_db.go::insertEnvironment) ───────────────────────
 
 struct InsertEnvironmentParams<'a> {
     credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     org_id: &'a str,
     user: &'a AuthUser,
-    preset_id: &'a str,
+    preset_id: Option<&'a str>,
     env_type: &'a str,
     name: Option<String>,
     cpu_millicores: i32,
@@ -887,7 +827,7 @@ async fn insert_environment(
         )
     })?;
 
-    let preset_id = (!p.preset_id.is_empty()).then_some(p.preset_id);
+    let preset_id = p.preset_id.filter(|id| !id.is_empty());
     let source_snapshot_id = p.body.source_snapshot_id.as_deref();
 
     let sql = format!(
@@ -1208,12 +1148,13 @@ async fn resolve_project_preset(
     pool: &PgPool,
     org_id: &str,
     spec: &codewire_project::ProjectSpec,
-) -> AppResult<Preset> {
+) -> AppResult<Option<Preset>> {
     if !spec.preset.is_empty() {
         // `image` may explicitly override a resolved preset's image, but it
         // must never turn a missing preset into a different image-only path.
         return get_preset_by_slug(pool, org_id, &spec.preset)
             .await
+            .map(Some)
             .map_err(|_| {
                 super::environments::coded_owned(
                     StatusCode::BAD_REQUEST,
@@ -1229,24 +1170,7 @@ async fn resolve_project_preset(
             "project_spec must select a preset, image, or repository",
         ));
     }
-    let preset_id = find_or_create_preset_by_image(pool, org_id, &spec.image)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "find or create preset by image");
-            coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "failed to resolve preset for image",
-            )
-        })?;
-    get_preset(pool, &preset_id).await.map_err(|error| {
-        tracing::error!(%error, "load image preset");
-        coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "failed to load image preset",
-        )
-    })
+    Ok(None)
 }
 
 /// A create that names a network policy needs the deployment's platform
@@ -1398,7 +1322,9 @@ pub(crate) async fn create_environment_core(
                 let disk_gib = body.project_spec.resources.disk_gib.unwrap();
                 let ttl = match body.ttl_seconds {
                     Some(t) => Some(t),
-                    None => preset.default_ttl_seconds,
+                    None => preset
+                        .as_ref()
+                        .and_then(|preset| preset.default_ttl_seconds),
                 };
 
                 validate_environment_resources(Some(cpu), Some(memory_mib), Some(disk_gib), ttl)?;
@@ -1421,7 +1347,7 @@ pub(crate) async fn create_environment_core(
                         credit_enforcement: state.credit_enforcement,
                         org_id,
                         user,
-                        preset_id: &preset.id,
+                        preset_id: preset.as_ref().map(|preset| preset.id.as_str()),
                         env_type: "sandbox",
                         name: body.name.clone(),
                         cpu_millicores: cpu,
@@ -1615,15 +1541,6 @@ mod tests {
             },
             ..Default::default()
         }
-    }
-
-    fn materialize_image_caller(
-        mut caller: codewire_project::ProjectSpec,
-        preset: &Preset,
-    ) -> codewire_project::ProjectSpec {
-        merge_project_spec_defaults(&mut caller, &preset.project_spec).unwrap();
-        apply_environment_resource_defaults(&mut caller, "standard");
-        caller
     }
 
     #[test]
@@ -2283,7 +2200,7 @@ credentials: {profile: user/work}
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_auto_image_preset_is_resource_neutral_for_sequential_callers() {
+    async fn db_image_only_create_never_auto_saves_preset_and_inserts_null_preset_id() {
         let database_url =
             std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
         let pool = PgPoolOptions::new()
@@ -2292,9 +2209,9 @@ credentials: {profile: user/work}
             .await
             .unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user_id = format!("user_auto_preset_sequential_{suffix}");
-        let org_id = format!("org_auto_preset_sequential_{suffix}");
-        let image = format!("ghcr.io/example/sequential-{suffix}:1");
+        let user_id = format!("user_no_auto_preset_{suffix}");
+        let org_id = format!("org_no_auto_preset_{suffix}");
+        let image = format!("ghcr.io/example/manual-{suffix}:1");
 
         sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
             .bind(&user_id)
@@ -2306,58 +2223,112 @@ credentials: {profile: user/work}
             "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $2, $3, $4)",
         )
         .bind(&org_id)
-        .bind(format!("Sequential auto preset {suffix}"))
-        .bind(format!("preset-seq-{suffix}"))
+        .bind(format!("No auto preset {suffix}"))
+        .bind(format!("no-auto-preset-{suffix}"))
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO environment_quotas (org_id) VALUES ($1)")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+        )
+        .bind(format!("member_no_auto_preset_{suffix}"))
+        .bind(&org_id)
         .bind(&user_id)
         .execute(&pool)
         .await
         .unwrap();
 
-        let first_caller = image_project_spec(&image, Some(1_000), Some(2_048), Some(20));
-        let second_caller = image_project_spec(&image, Some(6_000), Some(8_192), Some(30));
-        let first_preset = resolve_project_preset(&pool, &org_id, &first_caller)
+        let user = AuthUser {
+            user_id: user_id.clone(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let mut body = CreateEnvironmentBody {
+            name: Some(format!("manual-{suffix}")),
+            isolation_tier: "standard".into(),
+            project_spec: image_project_spec(&image, Some(1_000), Some(2_048), Some(20)),
+            ..Default::default()
+        };
+
+        let resolved = resolve_create_defaults(&pool, &user, &org_id, &mut body, "standard")
             .await
             .unwrap();
-        let second_preset = resolve_project_preset(&pool, &org_id, &second_caller)
+        assert!(resolved.is_none());
+
+        let quota = get_org_quota(&pool, &org_id).await.unwrap();
+        let created = insert_environment(
+            &pool,
+            InsertEnvironmentParams {
+                credit_enforcement: Default::default(),
+                org_id: &org_id,
+                user: &user,
+                preset_id: None,
+                env_type: "sandbox",
+                name: body.name.clone(),
+                cpu_millicores: 1_000,
+                memory_mb: 2_048,
+                disk_gb: 20,
+                isolation_tier: "standard",
+                ttl_seconds: None,
+                body: &body,
+                runtime: RecordedRuntime {
+                    systemd_workspace: false,
+                    profile: "commodity".into(),
+                },
+                quota,
+            },
+        )
+        .await
+        .unwrap();
+
+        let preset_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM environment_presets WHERE org_id = $1")
+                .bind(&org_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let template_count: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*)
+               FROM sandbox_template_config stc
+               JOIN environment_presets ep ON ep.id = stc.preset_id
+               WHERE ep.org_id = $1"#,
+        )
+        .bind(&org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let stored_preset_id: Option<String> =
+            sqlx::query_scalar("SELECT preset_id FROM environments WHERE id = $1")
+                .bind(&created.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let worker_row = crate::worker::env_data::load_environment(&pool, &created.id)
             .await
             .unwrap();
+        let (worker_image, worker_base) =
+            crate::worker::create::load_environment_template_config(&pool, &worker_row)
+                .await
+                .unwrap();
 
-        assert_eq!(first_preset.id, second_preset.id);
-        assert_eq!(
-            first_preset.project_spec.resources,
-            codewire_project::ResourceSpec::default()
-        );
-        assert_eq!(
-            second_preset.project_spec.resources,
-            codewire_project::ResourceSpec::default()
-        );
-        assert_eq!(
-            materialize_image_caller(first_caller, &first_preset).resources,
-            codewire_project::ResourceSpec {
-                cpu_millicores: Some(1_000),
-                memory_mib: Some(2_048),
-                disk_gib: Some(20),
-            }
-        );
-        assert_eq!(
-            materialize_image_caller(second_caller, &second_preset).resources,
-            codewire_project::ResourceSpec {
-                cpu_millicores: Some(6_000),
-                memory_mib: Some(8_192),
-                disk_gib: Some(30),
-            }
-        );
-        assert_eq!(
-            materialize_image_caller(image_project_spec(&image, None, None, None), &first_preset,)
-                .resources,
-            codewire_project::ResourceSpec {
-                cpu_millicores: Some(DEFAULT_CPU_MILLICORES),
-                memory_mib: Some(DEFAULT_MEMORY_MIB),
-                disk_gib: Some(DEFAULT_DISK_GIB),
-            }
-        );
-
-        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(&created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM org_members WHERE org_id = $1")
             .bind(&org_id)
             .execute(&pool)
             .await
@@ -2372,25 +2343,33 @@ credentials: {profile: user/work}
             .execute(&pool)
             .await
             .unwrap();
+
+        assert_eq!(preset_count, 0);
+        assert_eq!(template_count, 0);
+        assert_eq!(stored_preset_id, None);
+        assert_eq!(created.preset_id, None);
+        assert_eq!(created.preset_name, None);
+        assert_eq!(worker_image, image);
+        assert_eq!(worker_base, sanitize_image_name(&image));
     }
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_auto_image_preset_is_resource_neutral_atomic_and_unique_under_concurrency() {
+    async fn db_historical_auto_preset_sandbox_stays_usable_while_hidden_from_create_and_read() {
         let database_url =
             std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(2)
             .connect(&database_url)
             .await
             .unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user_id = format!("user_auto_preset_{suffix}");
-        let org_id = format!("org_auto_preset_{suffix}");
-        let image = format!("ghcr.io/example/concurrent-{suffix}:1");
-        let failing_image = format!("ghcr.io/example/failing-{suffix}:1");
-        let function_name = format!("cw_fail_auto_projection_{suffix}");
-        let trigger_name = format!("cw_fail_auto_projection_{suffix}");
+        let user_id = format!("user_hist_auto_{suffix}");
+        let org_id = format!("org_hist_auto_{suffix}");
+        let auto_preset_id = format!("preset_hist_auto_{suffix}");
+        let env_id = format!("env_hist_auto_{suffix}");
+        let image = format!("ghcr.io/example/historical-{suffix}:1");
+        let template_name = sanitize_image_name(&image);
 
         sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
             .bind(&user_id)
@@ -2402,86 +2381,87 @@ credentials: {profile: user/work}
             "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $2, $3, $4)",
         )
         .bind(&org_id)
-        .bind(format!("Auto preset {suffix}"))
-        .bind(format!("auto-preset-{suffix}"))
+        .bind(format!("Historical auto preset {suffix}"))
+        .bind(format!("hist-auto-{suffix}"))
         .bind(&user_id)
         .execute(&pool)
         .await
         .unwrap();
-
-        let first_caller = image_project_spec(&image, Some(1_000), Some(2_048), Some(20));
-        let second_caller = image_project_spec(&image, Some(6_000), Some(8_192), Some(30));
-        let first = resolve_project_preset(&pool, &org_id, &first_caller);
-        let second = resolve_project_preset(&pool, &org_id, &second_caller);
-        let (first, second) = tokio::join!(first, second);
-        let first = first.unwrap();
-        let second = second.unwrap();
-        let canonical_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM environment_presets WHERE org_id = $1 AND auto_image_ref = $2",
+        let spec_json = serde_json::to_value(image_project_spec(&image, None, None, None)).unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets
+                  (id, org_id, name, slug, project_spec, auto_image_ref)
+               VALUES ($1, $2, $3, NULL, $4, $5)"#,
         )
+        .bind(&auto_preset_id)
         .bind(&org_id)
+        .bind(&template_name)
+        .bind(&spec_json)
         .bind(&image)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let projection_count: i64 = sqlx::query_scalar(
-            r#"SELECT COUNT(*)
-               FROM sandbox_template_config stc
-               JOIN environment_presets ep ON ep.id = stc.preset_id
-               WHERE ep.org_id = $1 AND stc.image_ref = $2"#,
-        )
-        .bind(&org_id)
-        .bind(&image)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(&format!(
-            r#"CREATE FUNCTION {function_name}() RETURNS trigger
-               LANGUAGE plpgsql AS $function$
-               BEGIN
-                   IF NEW.image_ref = '{failing_image}' THEN
-                       RAISE EXCEPTION 'synthetic auto projection failure';
-                   END IF;
-                   RETURN NEW;
-               END
-               $function$"#,
-        ))
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!(
-            r#"CREATE TRIGGER {trigger_name}
-               BEFORE INSERT OR UPDATE ON sandbox_template_config
-               FOR EACH ROW EXECUTE FUNCTION {function_name}()"#,
-        ))
+        sqlx::query(
+            r#"INSERT INTO sandbox_template_config (preset_id, image_ref, sandbox_template_name)
+               VALUES ($1, $2, $3)"#,
+        )
+        .bind(&auto_preset_id)
+        .bind(&image)
+        .bind(&template_name)
         .execute(&pool)
         .await
         .unwrap();
-        let failure = find_or_create_preset_by_image(&pool, &org_id, &failing_image)
+        sqlx::query(
+            r#"INSERT INTO environments
+                  (id, org_id, created_by, preset_id, type, name, state, desired_state, project_spec)
+               VALUES ($1, $2, $3, $4, 'sandbox', $5, 'stopped', 'stopped', $6)"#,
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(&auto_preset_id)
+        .bind(format!("hist-{suffix}"))
+        .bind(&spec_json)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let worker_row = crate::worker::env_data::load_environment(&pool, &env_id)
             .await
-            .expect_err("projection failure must roll back the auto-created preset");
-        let failed_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM environment_presets WHERE org_id = $1 AND auto_image_ref = $2",
-        )
-        .bind(&org_id)
-        .bind(&failing_image)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+            .unwrap();
+        let (worker_image, worker_base) =
+            crate::worker::create::load_environment_template_config(&pool, &worker_row)
+                .await
+                .unwrap();
+        let api_env = load_api_environment(&pool, &env_id)
+            .await
+            .unwrap()
+            .expect("existing sandbox should still load cleanly");
 
-        sqlx::query(&format!(
-            "DROP TRIGGER {trigger_name} ON sandbox_template_config",
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(&format!("DROP FUNCTION {function_name}()"))
+        let user = AuthUser {
+            user_id: user_id.clone(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let mut create_with_auto_id = CreateEnvironmentBody {
+            preset_id: Some(auto_preset_id.clone()),
+            isolation_tier: "standard".into(),
+            project_spec: codewire_project::ProjectSpec::default(),
+            ..Default::default()
+        };
+        let select_err =
+            resolve_create_defaults(&pool, &user, &org_id, &mut create_with_auto_id, "standard")
+                .await
+                .expect_err("historical auto-saved presets must not be selectable for new creates");
+
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(&env_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
-            .bind(&org_id)
+        sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+            .bind(&auto_preset_id)
             .execute(&pool)
             .await
             .unwrap();
@@ -2496,35 +2476,22 @@ credentials: {profile: user/work}
             .await
             .unwrap();
 
-        assert_eq!(first.id, second.id);
         assert_eq!(
-            first.project_spec.resources,
-            codewire_project::ResourceSpec::default()
+            worker_row.preset_id.as_deref(),
+            Some(auto_preset_id.as_str())
         );
-        assert_eq!(
-            second.project_spec.resources,
-            codewire_project::ResourceSpec::default()
-        );
-        assert_eq!(
-            materialize_image_caller(first_caller, &first)
-                .resources
-                .cpu_millicores,
-            Some(1_000)
-        );
-        assert_eq!(
-            materialize_image_caller(second_caller, &second)
-                .resources
-                .cpu_millicores,
-            Some(6_000)
-        );
-        assert_eq!(canonical_count, 1);
-        assert_eq!(projection_count, 1);
-        assert!(
-            failure
-                .to_string()
-                .contains("synthetic auto projection failure")
-        );
-        assert_eq!(failed_count, 0);
+        assert_eq!(worker_image, image);
+        assert_eq!(worker_base, template_name);
+        assert_eq!(api_env.preset_id, None);
+        assert_eq!(api_env.preset_name, None);
+        assert!(matches!(
+            select_err,
+            AppError::Coded {
+                status: StatusCode::BAD_REQUEST,
+                code: "preset_not_found",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3050,7 +3017,7 @@ credentials: {profile: user/work}
                     credit_enforcement: self.credit_enforcement,
                     org_id: &self.org_id,
                     user: &self.user,
-                    preset_id: &self.preset_id,
+                    preset_id: Some(&self.preset_id),
                     env_type: "sandbox",
                     name: body.name.clone(),
                     cpu_millicores: 1_000,

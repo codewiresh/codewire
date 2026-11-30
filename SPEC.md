@@ -111,6 +111,17 @@ settings; a cloud create never reads that file. Repeated `--file` merges the
 named files in order: mappings merge by key, a later value or list replaces the
 earlier one, and `null` removes a key.
 
+A **preset** is a reusable Sandbox configuration saved deliberately by an
+organization owner or admin (through Manage presets, Create Sandbox,
+Automations, or `cw preset create` / `--save-preset`) or provided as a system
+default (`official`) preset (#6815). Creating a Sandbox directly from an image
+or custom settings never auto-saves a preset. Every user-facing preset list and
+lookup (API `ListPresets` and `GetPreset`, the Create Sandbox Preset dropdown,
+Manage presets, the Automations preset picker, and `cw preset`) returns only
+deliberately saved organization presets and system default presets, excluding
+any historical auto-saved rows while keeping existing Sandboxes that reference
+those rows working across their full lifecycle.
+
 `cw update ENV --file codewire.yaml` (#5949) gives an
 existing cloud Sandbox the file's `startup_script`, added, changed or removed,
 without recreating it, so its ID and preview host names stay. Repeated `--file`

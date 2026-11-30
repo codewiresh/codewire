@@ -30,6 +30,8 @@ use crate::runtime::RuntimeBackend;
 pub(crate) mod runner;
 pub mod scheduler;
 mod validation;
+#[cfg(test)]
+pub(super) use validation::load_visible_preset_spec_in as load_visible_preset_spec_for_test;
 use validation::{
     compute_next_run_at_in, decode_project_spec_json, load_visible_preset_spec_in,
     parse_local_time, validate_action, validate_name, validate_sandbox_references_in,

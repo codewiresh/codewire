@@ -130,10 +130,10 @@ export async function seedPinnedPreset(journey: EnvironmentJourney) {
   const presetId = journey.presetId;
   await sql`
     INSERT INTO environment_presets
-      (id, org_id, name, slug, description, build_status, default_ttl_seconds, auto_image_ref, project_spec)
+      (id, org_id, name, slug, description, build_status, default_ttl_seconds, project_spec)
     VALUES
       (${presetId}, ${orgId}, ${presetName}, ${presetName},
-       'Pinned SSR environment lifecycle preset', 'ready', 3600, ${workspaceRuntimeImage},
+       'Pinned SSR environment lifecycle preset', 'ready', 3600,
        ${sql.json({
          schema_version: 1,
          image: workspaceRuntimeImage,

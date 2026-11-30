@@ -194,7 +194,9 @@ pub(crate) fn compute_preview_url(
 /// a host has no Sandbox row and nothing to set up, so its setup reads
 /// complete (#6397).
 pub(crate) const ENV_SELECT_COLS: &str = concat!(
-    r#"e.id, e.org_id, e.created_by, e.preset_id, e.type, e.name,
+    r#"e.id, e.org_id, e.created_by,
+    CASE WHEN t.auto_image_ref IS NULL THEN e.preset_id ELSE NULL END AS preset_id,
+    e.type, e.name,
     e.state, e.desired_state, e.error_reason, e.error_code, e.stop_reason,
     e.restarted_at, e.restart_cause, e.recoverable, e.state_changed_at, e.retry_count,
     e.host_id, h.name AS host_name,
@@ -211,7 +213,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
     e.protected, e.deletion_requested_at, e.deletion_grace_until,
-    t.name AS preset_name,
+    CASE WHEN t.auto_image_ref IS NULL THEN t.name ELSE NULL END AS preset_name,
     ma.network_id AS mesh_network_id,
     CASE WHEN ma.environment_id IS NULL THEN NULL
          WHEN ma.status = 'pending' OR ma.status_pod_uid IS DISTINCT FROM b.pod_uid THEN 'pending'

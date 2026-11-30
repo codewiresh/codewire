@@ -288,12 +288,6 @@ async fn update_preset_db(pool: &PgPool, id: &str, body: &UpdatePresetBody) -> a
         sets.push("project_spec".into());
         texts.push(None);
         jsons.push((sets.len() - 1, serde_json::to_value(project_spec)?));
-        // Once a user replaces the canonical specification, this is a manual
-        // preset rather than the internal identity for image-only resolution.
-        // Clear the identity in the same statement so it can never disagree
-        // with the canonical source.
-        sets.push("auto_image_ref".into());
-        texts.push(None);
     }
 
     if !sets.is_empty() {
@@ -671,5 +665,176 @@ mod tests {
         assert_eq!(stored.0, "Original");
         assert_eq!(stored.1, original_json);
         assert_eq!(stored.2, original_image);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_preset_listing_and_lookup_exclude_auto_saved_rows() {
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("user_preset_filter_{suffix}");
+        let org_id = format!("org_preset_filter_{suffix}");
+        let other_org_id = format!("org_preset_other_{suffix}");
+        let auto_id = format!("preset_auto_{suffix}");
+        let official_id = format!("preset_official_{suffix}");
+        let other_org_preset_id = format!("preset_other_{suffix}");
+        let auto_image = format!("ghcr.io/example/auto-{suffix}:1");
+        let deliberate_image = format!("ghcr.io/example/deliberate-{suffix}:1");
+        let official_image = format!("ghcr.io/example/official-{suffix}:1");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("{user_id}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, slug) in [
+            (&org_id, format!("preset-filter-{suffix}")),
+            (&other_org_id, format!("preset-other-{suffix}")),
+        ] {
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(format!("Preset filter {id}"))
+            .bind(slug)
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Deliberately saved org preset (auto_image_ref IS NULL).
+        let deliberate_spec = codewire_project::ProjectSpec {
+            image: deliberate_image,
+            ..Default::default()
+        };
+        let deliberate_body = CreatePresetBody {
+            name: "Deliberate Preset".to_owned(),
+            slug: format!("deliberate-{suffix}"),
+            project_spec: deliberate_spec.clone(),
+            ..Default::default()
+        };
+        let deliberate_id = insert_preset_db(
+            &pool,
+            &org_id,
+            &deliberate_body.name,
+            &deliberate_body,
+            &serde_json::to_value(&deliberate_spec).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // System default official preset (official = true, org_id IS NULL, auto_image_ref IS NULL).
+        let official_spec = serde_json::to_value(codewire_project::ProjectSpec {
+            image: official_image,
+            ..Default::default()
+        })
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets (id, org_id, name, slug, official, project_spec)
+               VALUES ($1, NULL, 'System Default', $2, true, $3)"#,
+        )
+        .bind(&official_id)
+        .bind(format!("official-{suffix}"))
+        .bind(&official_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Historical auto-saved org preset (auto_image_ref IS NOT NULL).
+        let auto_spec = serde_json::to_value(codewire_project::ProjectSpec {
+            image: auto_image.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets
+                  (id, org_id, name, slug, official, project_spec, auto_image_ref)
+               VALUES ($1, $2, 'auto-saved-img', $3, false, $4, $5)"#,
+        )
+        .bind(&auto_id)
+        .bind(&org_id)
+        .bind(format!("auto-{suffix}"))
+        .bind(&auto_spec)
+        .bind(&auto_image)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Another organization's deliberate preset must never leak into org_id's list.
+        sqlx::query(
+            r#"INSERT INTO environment_presets (id, org_id, name, slug, official, project_spec)
+               VALUES ($1, $2, 'Other Org Preset', $3, false, $4)"#,
+        )
+        .bind(&other_org_preset_id)
+        .bind(&other_org_id)
+        .bind(format!("other-{suffix}"))
+        .bind(&official_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let listed = list_presets(&pool, &org_id).await.unwrap();
+        let listed_ids: Vec<&str> = listed.iter().map(|preset| preset.id.as_str()).collect();
+        let wire_deliberate = get_preset_wire(&pool, &deliberate_id).await;
+        let wire_official = get_preset_wire(&pool, &official_id).await;
+        let wire_auto = get_preset_wire(&pool, &auto_id).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let automation_auto = super::super::automations::load_visible_preset_spec_for_test(
+            &mut conn, &org_id, &auto_id,
+        )
+        .await;
+        let automation_deliberate = super::super::automations::load_visible_preset_spec_for_test(
+            &mut conn,
+            &org_id,
+            &deliberate_id,
+        )
+        .await;
+        drop(conn);
+
+        for id in [&deliberate_id, &official_id, &auto_id, &other_org_preset_id] {
+            sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for id in [&org_id, &other_org_id] {
+            sqlx::query("DELETE FROM organizations WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(listed_ids.contains(&deliberate_id.as_str()));
+        assert!(listed_ids.contains(&official_id.as_str()));
+        assert!(!listed_ids.contains(&auto_id.as_str()));
+        assert!(!listed_ids.contains(&other_org_preset_id.as_str()));
+        assert!(wire_deliberate.is_ok());
+        assert!(wire_official.is_ok());
+        assert!(wire_auto.is_err());
+        assert!(automation_deliberate.is_ok());
+        assert!(matches!(
+            automation_auto,
+            Err(AppError::Coded {
+                status: StatusCode::NOT_FOUND,
+                code: "preset_not_found",
+                ..
+            })
+        ));
     }
 }

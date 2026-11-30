@@ -635,6 +635,10 @@ test.describe.serial("server-rendered environments", () => {
     const name = "ssr-no-preview-workspace";
     await openConfiguredImageForm(page);
     await page.getByLabel("Name").fill(name);
+    await openSandboxSection(page, "Workspace image");
+    await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill("");
+    await returnToSandboxOverview(page);
+    await addSandboxRepository(page, repositoryUrl);
     await openSandboxSection(page, "Ports");
     await page.getByRole("button", { name: "Remove preview port", exact: true }).click();
     await expect(page.locator("[data-app-port-row]")).toHaveCount(0);

@@ -11,9 +11,12 @@ the name, then type a custom name. Select a preset and clear it, and verify
 the manual settings are restored. Add and remove a repository. Open
 Workspace image, Network policy, and Runtime commands one at a time. Verify
 that Back preserves the selection and that the create action appears on the
-main screen. Upload a small Bash script and copy it. Save the settings as a
-new preset by entering its name and verify it is selected. Create the
-Sandbox and verify the saved settings on the resulting workspace.
+main screen. Upload a small Bash script and copy it. Create a Sandbox directly from manual
+settings without saving a preset, then reopen Create Sandbox and Manage presets
+and verify no auto-saved preset was added and only deliberately saved or system
+default presets appear (#6815). Next, save the settings as a new preset by
+entering its name and verify it is selected. Create the Sandbox and verify the
+saved settings on the resulting workspace.
 
 Repeat with a refused create and check that the error and entered values
 are still available in the modal.

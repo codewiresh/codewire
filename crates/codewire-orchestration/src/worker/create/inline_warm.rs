@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::{
     CreateHandover, InlineWarmSeed, environment_rendering_intent,
-    handle_environment_create_before_setup_inline, load_sandbox_template_config, pool_route,
+    handle_environment_create_before_setup_inline, load_environment_template_config, pool_route,
 };
 use crate::api::ApiState;
 use crate::api::environments::Environment;
@@ -122,9 +122,7 @@ async fn try_inline_warm_create_inner(
             return InlineWarmOutcome::NotCandidate;
         }
     };
-    let preset_id = row.preset_id.clone().unwrap_or_default();
-    let (image_ref, template_base) = match load_sandbox_template_config(&wctx.pool, &preset_id)
-        .await
+    let (image_ref, template_base) = match load_environment_template_config(&wctx.pool, &row).await
     {
         Ok(cfg) => cfg,
         Err(error) => {
