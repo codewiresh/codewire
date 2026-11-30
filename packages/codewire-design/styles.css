@@ -1031,6 +1031,7 @@ fieldset.cw-field > legend {
   min-height: var(--control-height-sm);
   padding-block: var(--space-1);
   font-size: var(--text-secondary);
+  line-height: var(--leading-none);
 }
 
 .cw-input--large {
@@ -1152,6 +1153,7 @@ fieldset.cw-field > legend {
   min-height: var(--control-height-sm);
   padding-block: var(--space-1);
   font-size: var(--text-secondary);
+  line-height: var(--leading-none);
 }
 
 @supports (appearance: base-select) {
@@ -1614,4 +1616,28 @@ fieldset.cw-field > legend {
   }
 
   .cw-button > span:not(.cw-sr-only, :has(> *)) { text-box: trim-both cap alphabetic; }
+
+  /* A small field's typed text centres its capitals. Its placeholder keeps
+     the untrimmed line, which carries no leading so it is not split unevenly. */
+  .cw-input--small { text-box: trim-both cap alphabetic; }
+}
+
+/* A small select's text is in its own box inside the control, which the trim
+   reaches only from a block container: the select becomes a one-line block
+   centred within its min-height, and the chevron leaves the flow. The select
+   paints only its content box, so the chevron stays inside it. */
+@supports (text-box: trim-both cap alphabetic) and (appearance: base-select) {
+  .cw-select--small {
+    display: block;
+    position: relative;
+    align-content: center;
+    text-box: trim-both cap alphabetic;
+  }
+
+  .cw-select--small::picker-icon {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: var(--control-padding-x);
+    margin-block: auto;
+  }
 }

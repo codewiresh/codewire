@@ -4,6 +4,7 @@
 // covers: templates/environment-source-fields.html templates/github-repositories.html
 // covers: templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/settings-credentials.html
+import { expectCreateDraftSaved } from "./helpers/create-draft";
 import { openSandboxSection, returnToSandboxOverview } from "./helpers/environment-journey";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
@@ -219,7 +220,7 @@ test.describe("managed provider credential browser journey", () => {
       await expect(ttl).toBeVisible();
       await ttl.fill("3600s");
       await page.getByRole("textbox", { name: "Name", exact: true }).fill("setup-name-not-persisted");
-      await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+      await expectCreateDraftSaved(page);
       const settingsPath = `/settings/credentials/?creation_draft=${draft}`;
       // #4905: the link names the dialog it means, so Settings opens on it.
       const arrivalPath = `${settingsPath}&dialog=connect-github#connect-github`;

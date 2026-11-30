@@ -459,6 +459,12 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await expect(portPanel.getByRole("heading", { name: "Network policy", exact: true })).toBeVisible();
     await expect(portPanel.getByRole("button", { name: "Done", exact: true })).toBeHidden();
     await portPanel.getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
+    // Ports follow Network policy and open their own screen with only Back.
+    const portsRow = portPanel.getByRole("button", { name: /^Ports/ });
+    await expect(portsRow).toContainText("1 preview port");
+    await portsRow.click();
+    await expect(portPanel.getByRole("heading", { name: "Ports", exact: true })).toBeVisible();
+    await expect(portPanel.getByRole("button", { name: "Done", exact: true })).toBeHidden();
     const configuredPort = portPanel.locator(".cw-port-row", {
       has: page.getByText("web", { exact: true }),
     });
@@ -485,6 +491,9 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await expect(port).toHaveCount(0);
     await expect(configuredPort).toHaveCount(1);
     await expect(configuredPort).toContainText("3000 · Sandbox creator");
+    await portPanel.getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
+    await expect(portsRow).toBeFocused();
+    await expect(portsRow).toContainText("1 preview port");
 
     await portPanel.getByRole("button", { name: "Done", exact: true }).click();
     await expect(portPanel).not.toBeVisible();

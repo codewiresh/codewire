@@ -273,7 +273,9 @@ async function credentialLink(page: Page, slug: string): Promise<void> {
   let label = "";
   if (await holds("sandbox-credential-links", [
     ["link-target", async () => {
-      label = (await link.innerText()).trim();
+      await openRepositoryPicker(page);
+      // A connected account names itself in the Create picker.
+      label = (await link.innerText()).trim().replace(/^Connected as @.+$/, "Manage GitHub connection");
       const href = (await link.getAttribute("href")) ?? "";
       expect(href).toMatch(/^\/settings\/credentials\/\?creation_draft=[0-9a-f-]{36}/);
       expect(href).toMatch(GITHUB_LINK_DIALOG[label] ?? /^$/);
@@ -553,9 +555,44 @@ async function settings(page: Page, slug: string, width: number): Promise<void> 
   }
 }
 
+// The Create Sandbox modal (docs/journeys/sandbox-settings.md): Name, Preset,
+// resources, Repositories, Credentials and Application secrets, then the
+// Workspace image, Runtime commands, Network policy and Ports rows, each of
+// which opens its own screen with only Back.
+const SANDBOX_SECTIONS = ["Workspace image", "Runtime commands", "Network policy", "Ports"] as const;
+const sandboxSection = (page: Page, name: string) => page.getByRole("button", { name: new RegExp(`^${name}`) });
+const sandboxBack = (page: Page) => button(page.locator("#environment-create-card"), "Back to Sandbox settings");
+async function openSandboxSection(page: Page, name: (typeof SANDBOX_SECTIONS)[number]): Promise<void> {
+  await sandboxSection(page, name).click();
+  await expect(page.getByRole("heading", { name, exact: true, level: 2 })).toBeVisible();
+}
+async function returnToSandboxOverview(page: Page, name: (typeof SANDBOX_SECTIONS)[number]): Promise<void> {
+  await sandboxBack(page).click();
+  await expect(sandboxSection(page, name)).toBeFocused();
+}
+// The tab's draft is saved silently; wait for it to hold what the form shows.
+async function createDraftSaved(page: Page): Promise<void> {
+  await expect.poll(() => page.evaluate(() => {
+    const form = document.querySelector<HTMLFormElement>("[data-environment-form]");
+    const { createDraftActor, createDraftOrganization, createDraftId } = form?.dataset ?? {};
+    const stored = sessionStorage.getItem(`codewire.create-selections.v1:${createDraftActor}:${createDraftOrganization}:${createDraftId}`);
+    const field = (name: string) => (form?.elements.namedItem(name) as HTMLInputElement | null)?.value ?? "";
+    const draft = stored ? JSON.parse(stored) : null;
+    return draft?.authored?.name === field("name") && draft?.authored?.ttl === field("ttl") && draft?.selections?.cpu === field("cpu");
+  }), { timeout: 5_000 }).toBe(true);
+  await expect(page.locator("[data-create-draft-status]")).not.toContainText("Draft saved");
+}
+async function openRepositoryPicker(page: Page): Promise<Locator> {
+  const picker = page.locator("[data-sandbox-repository-picker]");
+  if (!(await picker.evaluate((node) => node.matches(":popover-open")))) await button(page, "Add repository").click();
+  await expect(picker).toBeVisible();
+  return picker;
+}
+
 // Each step is its own fixed stage so a Dev failure names the failing step.
 async function createForm(page: Page, slug: string, userId: string, orgId: string, width: number): Promise<void> {
   const form = page.locator("[data-environment-form]");
+  const card = page.locator("#environment-create-card");
   const github = page.locator("[data-github-browser]");
   await stage(`create-editable-${width}`, async () => {
     await visit(page, `/${slug}/new/`);
@@ -565,20 +602,64 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   await stage(`create-options-${width}`, async () => {
     await expect(form).toHaveAttribute("data-create-options-loading", "false", { timeout: 30_000 });
     await expect(form.locator('[name="confirm_personal_credentials"], [name="confirm_personal_secrets"]')).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Manage personal secrets", exact: true })).toBeVisible();
-    await expect(page.getByRole("navigation", { name: "Manage provider credentials" }).getByRole("link")).toBeVisible();
+    await expect(card.getByRole("link", { name: "Manage credentials", exact: true })).toBeVisible();
+    const secrets = card.locator(".cw-source-settings-link", { has: page.getByText("Manage secrets", { exact: true }) });
+    await secrets.locator(":scope > summary").click();
+    await expect(secrets.getByRole("link", { name: "Manage personal secrets", exact: true })).toBeVisible();
+    await secrets.locator(":scope > summary").click();
+    await expect(secrets).toHaveJSProperty("open", false);
+  });
+  // The main screen's order, and the Name field kept from password managers.
+  await stage(`create-layout-${width}`, async () => {
+    const top = (locator: Locator) => locator.evaluate((node) => node.getBoundingClientRect().top);
+    const order = [
+      await top(page.getByLabel("Name", { exact: true })),
+      await top(page.getByLabel("Preset", { exact: true })),
+      await top(page.locator("#create-resources-title")),
+      await top(page.locator("#create-repositories-title")),
+      await top(card.getByRole("heading", { name: "Credentials", exact: true })),
+      await top(card.getByRole("heading", { name: "Application secrets", exact: true })),
+    ];
+    for (const name of SANDBOX_SECTIONS) {
+      await expect(sandboxSection(page, name)).toBeVisible();
+      order.push(await top(sandboxSection(page, name)));
+    }
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    await expect(sandboxSection(page, "Ports")).toContainText(/\b(No preview ports|\d+ preview ports?)\b/);
+    const name = page.getByLabel("Name", { exact: true });
+    for (const [attribute, value] of [["autocomplete", "off"], ["data-1p-ignore", ""], ["data-lpignore", "true"], ["data-bwignore", ""], ["data-form-type", "other"]]) {
+      await expect(name).toHaveAttribute(attribute, value);
+    }
+    await expect(page.locator("[data-create-draft-status]")).not.toContainText("Draft saved");
+  });
+  // Each row opens its own screen, with Back and no Create action, and Back
+  // returns to the row.
+  await stage(`create-sections-${width}`, async () => {
+    for (const name of SANDBOX_SECTIONS) {
+      await openSandboxSection(page, name);
+      await expect(button(page, "Create Sandbox")).toBeHidden();
+      await expect(card.getByRole("heading", { name: "Credentials", exact: true })).toBeHidden();
+      await fits(page, card);
+      await returnToSandboxOverview(page, name);
+    }
+    await expect(button(page, "Create Sandbox")).toBeVisible();
   });
   await stage(`create-github-${width}`, async () => {
+    const picker = await openRepositoryPicker(page);
     await expect(github.getByRole("heading", { name: "From GitHub", exact: true })).toBeVisible();
-    await expect(github.getByText("GitHub account", { exact: true })).toBeVisible();
     await expect(github.locator("[data-github-connection-status]")).toBeVisible();
-    await expect(github.getByRole("searchbox", { name: "Find a repository" })).toBeVisible();
-    await expect(github.locator("[data-github-setup-link]")).toHaveText(/^(Connect GitHub|Reconnect GitHub|Manage GitHub connection)$/);
+    await expect(github.getByRole("searchbox", { name: "Search GitHub" })).toBeVisible();
+    await expect(github.locator("[data-github-setup-link]")).toHaveText(/^(Connect GitHub|Reconnect GitHub|Manage GitHub connection|Connected as @.+)$/);
+    await expect(picker.getByLabel("Repository URL", { exact: true })).toBeVisible();
+    await fits(page, github);
+    await page.keyboard.press("Escape");
+    await expect(page.locator("[data-sandbox-repository-picker]")).toBeHidden();
   });
   await stage(`create-preview-${width}`, async () => {
-    await expect(page.getByLabel("Repository URL", { exact: true })).toBeVisible();
+    await openSandboxSection(page, "Ports");
     await expect(page.locator(".cw-preview-pattern")).toContainText("https://{label}-{sandbox-id-prefix}-");
     await expect(dialog(page, "Choose a GitHub repository")).toHaveCount(0);
+    await returnToSandboxOverview(page, "Ports");
   });
   // Typing as the drawer opens stays in the field it started in (#4378). The
   // drawer's focus waits for the first frame, which can come late on a busy
@@ -602,23 +683,22 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       });
       await visit(typing, `/${slug}/new/`);
       const name = typing.getByLabel("Name", { exact: true });
-      const repository = typing.getByLabel("Repository URL", { exact: true });
+      const lifetime = typing.getByLabel("Delete after", { exact: true });
       const named = await name.inputValue();
-      await repository.click();
-      await repository.press("ControlOrMeta+a");
-      await repository.pressSequentially("https://example.test/");
+      await lifetime.click();
+      await lifetime.press("ControlOrMeta+a");
+      await lifetime.pressSequentially("1");
       await typing.evaluate(() => (window as unknown as { releaseFrames: () => Promise<void> }).releaseFrames());
-      await repository.pressSequentially("owner/repo");
-      await expect(repository).toHaveValue("https://example.test/owner/repo");
-      await expect(repository).toBeFocused();
+      await lifetime.pressSequentially("2h");
+      await expect(lifetime).toHaveValue("12h");
+      await expect(lifetime).toBeFocused();
       await expect(name).toHaveValue(named);
     } finally {
       await typing.close();
     }
   });
   await stage(`create-fit-${width}`, async () => {
-    await fits(page, github);
-    await fits(page, page.locator("#environment-create-card"));
+    await fits(page, card);
     // CPU, Memory, Disk and Delete after share one row on desktop and two on a
     // phone, each with its own help beside its label.
     const resources = page.locator(".cw-create-resources");
@@ -636,15 +716,20 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       await expect(page.locator(`#environment-${help}-help`)).toContainText(text);
     }
     await expect(page.locator("#environment-ttl-help")).toContainText("Schedules automatic deletion of the Sandbox and workspace files; this is not an idle timeout.");
-    // The keyboard reaches the CPU help from Name; Escape closes only the help.
+    // The keyboard reaches the CPU help just before CPU; Escape closes only the help.
     const cpuHelp = page.locator("#environment-cpu-help");
-    await page.getByLabel("Name", { exact: true }).focus();
-    await page.keyboard.press("Tab");
+    await card.getByLabel("CPU", { exact: true }).focus();
+    await page.keyboard.press("Shift+Tab");
     await expect(button(resources, "About CPU")).toBeFocused();
     await expect(cpuHelp).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(cpuHelp).toBeHidden();
     await expect(form).toBeVisible();
+    // The text in CPU, Memory, Disk and Delete after sits at the centre of
+    // each control: their capitals are trimmed and centred.
+    for (const field of ["CPU", "Memory", "Disk", "Delete after"]) {
+      await expect(card.getByLabel(field, { exact: true })).toHaveCSS("text-box-trim", "trim-both");
+    }
     // Section headings read exactly like the field labels around them.
     const textStyle = (owner: Locator) => owner.evaluate((node) => {
       const style = getComputedStyle(node);
@@ -656,15 +741,18 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   // Read-only setup detours: do not create credentials or application secrets.
   for (const destination of ["secrets", "credentials"]) {
     await stage(`create-detour-${destination}-${width}`, async () => {
-      await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("2000");
+      await card.getByLabel("CPU", { exact: true }).selectOption("2000");
       await page.getByLabel("Delete after", { exact: true }).fill("8h");
       await page.getByLabel("Name", { exact: true }).fill(`dev-ux-draft-${destination}`);
-      await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+      await createDraftSaved(page);
       const draft = await form.getAttribute("data-create-draft-id");
       expect(draft).toMatch(/^[0-9a-f-]{36}$/);
-      const setup = destination === "secrets"
-        ? page.getByRole("link", { name: "Manage personal secrets", exact: true })
-        : page.getByRole("navigation", { name: "Manage provider credentials" }).getByRole("link");
+      let setup = card.getByRole("link", { name: "Manage credentials", exact: true });
+      if (destination === "secrets") {
+        const secrets = card.locator(".cw-source-settings-link", { has: page.getByText("Manage secrets", { exact: true }) });
+        await secrets.locator(":scope > summary").click();
+        setup = secrets.getByRole("link", { name: "Manage personal secrets", exact: true });
+      }
       await setup.click();
       // A dirty form asks before leaving; the saved draft is kept.
       // Personal Settings carry no organization; the draft handle alone returns.
@@ -684,8 +772,8 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       await expect(page.locator('[name="cpu"]')).toHaveValue("2000");
       await expect(page.locator('[name="ttl"]')).toHaveValue("8h");
       await expect(page.getByLabel("Name", { exact: true })).toHaveValue(`dev-ux-draft-${destination}`);
-      await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue("");
-      await fits(page, page.locator("#environment-create-card"));
+      await expect(form.locator("[data-repository-row]")).toHaveCount(0);
+      await fits(page, card);
     });
   }
   if (width === 1440) await credentialLink(page, slug);
@@ -790,18 +878,25 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
   await card.getByLabel("Memory", { exact: true }).selectOption("2048");
   await card.getByLabel("Disk", { exact: true }).selectOption("10");
   await page.getByLabel("Delete after", { exact: true }).fill("1h");
+  await openSandboxSection(page, "Workspace image");
   await page.locator("[data-reset-workspace-image]").click();
+  await returnToSandboxOverview(page, "Workspace image");
   await page.getByLabel("Credential profile", { exact: true }).selectOption("");
   await expect(page.getByLabel("Credential profile", { exact: true })).toHaveValue("");
   await expect(page.getByLabel("Secret project", { exact: true })).toHaveValue("");
   await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
   await expect(page.getByLabel("Organization secrets", { exact: false })).not.toBeChecked();
   if ("install" in setup) {
-    await page.locator("[data-create-runtime] > summary").click();
+    await openSandboxSection(page, "Runtime commands");
     await page.getByLabel("Install command", { exact: true }).fill(setup.install);
+    await returnToSandboxOverview(page, "Runtime commands");
   } else {
-    await page.getByLabel("Repository URL", { exact: true }).fill(setup.repository);
-    await page.getByLabel("Mount path", { exact: true }).fill("missing");
+    const picker = await openRepositoryPicker(page);
+    await picker.getByLabel("Repository URL", { exact: true }).fill(setup.repository);
+    await button(picker, "Add URL").click();
+    const row = page.locator("[data-repository-row]");
+    await expect(row.getByLabel("Repository URL", { exact: true })).toHaveValue(setup.repository);
+    await row.getByLabel("Mount path", { exact: true }).fill("missing");
   }
   owned.beforeCreate();
   await button(page, "Create Sandbox").click();
@@ -1031,7 +1126,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   let previewPattern = "";
   await stage("create-sandbox", async () => {
     await owned.admit(deadline);
-    previewPattern = (await page.locator(".cw-preview-pattern").innerText()).trim();
+    previewPattern = ((await page.locator(".cw-preview-pattern").textContent()) ?? "").trim();
     await page.getByLabel("Name", { exact: true }).fill(owned.name);
     await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("1000");
     await page.locator("#environment-create-card").getByLabel("Memory", { exact: true }).selectOption("2048");
@@ -1043,14 +1138,17 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await page.getByLabel("Delete after", { exact: true }).fill("1h");
     // Use the product's configured default image. Never inherit a saved source
     // selection or attach the dedicated account's existing secrets/providers.
+    await openSandboxSection(page, "Workspace image");
     await page.locator("[data-reset-workspace-image]").click();
-    expect(await page.getByLabel("Workspace image", { exact: true }).inputValue()).not.toBe("");
+    expect(await page.getByRole("textbox", { name: "Workspace image", exact: true }).inputValue()).not.toBe("");
+    await returnToSandboxOverview(page, "Workspace image");
     await page.getByLabel("Credential profile", { exact: true }).selectOption("");
     await expect(page.getByLabel("Credential profile", { exact: true })).toHaveValue("");
     await expect(page.getByLabel("Secret project", { exact: true })).toHaveValue("");
     await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
     await expect(page.getByLabel("Organization secrets", { exact: false })).not.toBeChecked();
-    await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue("");
+    await expect(page.locator("[data-repository-row]")).toHaveCount(0);
+    await expect(sandboxSection(page, "Ports")).toContainText("No preview ports");
   });
   // Time the backend start apart from the UI checks. The page opens its own
   // terminal once setup completes and the runtime is ready; New terminal is
@@ -1270,7 +1368,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   // attach provider credentials. Destroying this owned Sandbox cleans it up.
   const canary = "codewire-dev-ux-preview";
   const before = page.url();
-  const ports = dialog(page, `Ports · ${owned.name}`);
+  const ports = dialog(page, "Edit Sandbox");
   const port = ports.locator(".cw-port-row", { has: page.getByText("ux-preview", { exact: true }) });
   let preview = "";
   await stage("ports-preview-server", async () => {
@@ -1279,8 +1377,14 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(rows).toContainText("__UX_PREVIEW_ready__");
   });
   await stage("ports-preview-add", async () => {
-    await button(page, "Ports").click();
+    await button(page, "Edit").click();
     await expect(ports).toBeVisible();
+    // Ports follow Network policy and open their own screen with only Back.
+    const row = ports.getByRole("button", { name: /^Ports/ });
+    await expect(row).toContainText("No preview ports");
+    await row.click();
+    await expect(ports.getByRole("heading", { name: "Ports", exact: true })).toBeVisible();
+    await expect(button(ports, "Done")).toBeHidden();
     await expect(ports.getByLabel("Internal port", { exact: true })).toBeVisible();
     await ports.getByLabel("Internal port", { exact: true }).fill("8080");
     await ports.getByLabel("Preview label", { exact: true }).fill("ux-preview");
@@ -1346,6 +1450,8 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await anonymous.dispose();
   }
   await stage("ports-close", async () => {
+    await button(ports, "Back to Sandbox settings").click();
+    await expect(ports.getByRole("button", { name: /^Ports/ })).toContainText("No preview ports");
     await button(ports, "Done").click();
     expect(page.url()).toBe(before);
     // The dialog must leave the live terminal intact. Check its latest

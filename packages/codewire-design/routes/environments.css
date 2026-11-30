@@ -430,7 +430,7 @@
 .cw-sandbox-inline-actions { display: flex; justify-content: end; }
 .cw-sandbox-inline-actions:not(:has(> button:not([hidden]))) { display: none; }
 .cw-sandbox-workspace-settings .cw-dialog-body { overflow-y: auto; }
-.cw-sandbox-workspace-settings:has([data-workspace-network-detail]:not([hidden])) > .cw-dialog-actions { display: none; }
+.cw-sandbox-workspace-settings:has([data-workspace-detail]:not([hidden])) > .cw-dialog-actions { display: none; }
 .cw-sandbox-workspace-settings .cw-port-list:has(> li),
 .cw-sandbox-workspace-settings .cw-sandbox-port-empty {
   border: var(--border-width) solid var(--border);

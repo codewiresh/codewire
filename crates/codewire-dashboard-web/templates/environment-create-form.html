@@ -16,7 +16,7 @@
       {% if !form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ form.form_error }}</div>{% endif %}
       <div class="cw-field" data-sandbox-primary>
         <label class="cw-label" for="environment-name">Name</label>
-        <div class="cw-input-group"><input class="cw-input" id="environment-name" name="name" value="{{ form.name }}" maxlength="128" placeholder="Sandbox name"{% if !form.name_error.is_empty() %} aria-invalid="true" aria-describedby="environment-name-error"{% endif %}><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-refresh"/></svg></button></div>
+        <div class="cw-input-group"><input class="cw-input" id="environment-name" name="name" value="{{ form.name }}" maxlength="128" placeholder="Sandbox name" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"{% if !form.name_error.is_empty() %} aria-invalid="true" aria-describedby="environment-name-error"{% endif %}><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-refresh"/></svg></button></div>
         {% if !form.name_error.is_empty() %}<p class="cw-field-error" id="environment-name-error" role="alert">{{ form.name_error }}</p>{% endif %}
       </div>
 
@@ -29,8 +29,7 @@
         {% if form.preset_saved %}<p class="cw-field-help" role="status">Preset saved.</p>{% endif %}
       </div>
 
-      <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom Sandbox settings">
-        <input type="hidden" name="application_previews_explicit" value="true">
+      <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom resources and repositories">
         <div class="cw-sandbox-overview" data-sandbox-overview>
         <div class="cw-sandbox-preset-divider" aria-hidden="true">or</div>
       <section class="cw-sandbox-inline" data-create-resources aria-labelledby="create-resources-title">
@@ -75,18 +74,25 @@
         </div>
         {% if !form.repo_error.is_empty() %}<p class="cw-field-error" role="alert">{{ form.repo_error }}</p>{% endif %}
       </section>
+        </div>
+      </fieldset>
+      <div class="cw-create-stack" data-create-optional-options data-sandbox-primary>
+      {% if form.options_loading %}
+      <p role="status">Loading provider, secret, and isolation choices…</p>
+      <button class="cw-button cw-button--outline" type="button" data-retry-create-options hidden>Retry loading choices</button>
+      <input type="hidden" name="isolation_tier" value="standard">
+      {% else %}
+      {% let source_fields_id = "environment-create" %}
+      {% let sources = form.sources %}
+      {% let source_creation_draft_parameter = creation_draft_parameter.as_str() %}
+      {% include "environment-source-fields.html" %}
 
-      <section class="cw-sandbox-inline" aria-labelledby="ports-title">
-        <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title">Ports</h3>{% if !form.preview_base_domain.is_empty() %}<button class="cw-field-help-trigger" type="button" popovertarget="create-ports-help" popovertargetaction="show" aria-label="About preview access" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="create-ports-help" popover="auto" role="tooltip" data-field-help-popover>A preview URL is assigned after the Sandbox is created; the example is not an assigned URL. Preview access limits this HTTP route and does not block every other form of network access to the Sandbox.</p>{% endif %}<button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add</span></button></header>
-        <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows>{% if form.app_ports.is_empty() %}<li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li>{% endif %}{% for port in form.app_ports %}<li class="cw-field-row cw-app-port-row" data-app-port-row>
-          <div class="cw-field"><label class="cw-label" for="app-port-{{ port.index }}">Internal port</label><input class="cw-input cw-mono" id="app-port-{{ port.index }}" name="app_port_{{ port.index }}" type="number" min="1" max="65535" value="{{ port.port }}" placeholder="3000" required{% if !port.port_error.is_empty() %} aria-invalid="true" aria-describedby="app-port-error-{{ port.index }}"{% endif %}>{% if !port.port_error.is_empty() %}<p class="cw-field-error" id="app-port-error-{{ port.index }}" role="alert">{{ port.port_error }}</p>{% endif %}</div>
-          <div class="cw-field"><label class="cw-label" for="app-label-{{ port.index }}">Preview label</label><input class="cw-input cw-mono" id="app-label-{{ port.index }}" name="app_label_{{ port.index }}" value="{{ port.label }}" placeholder="web" pattern="[a-z0-9][a-z0-9-]{0,20}[a-z0-9]" maxlength="22" required{% if !port.label_error.is_empty() %} aria-invalid="true" aria-describedby="app-label-error-{{ port.index }}"{% endif %}>{% if !port.label_error.is_empty() %}<p class="cw-field-error" id="app-label-error-{{ port.index }}" role="alert">{{ port.label_error }}</p>{% endif %}</div>
-          <div class="cw-field"><label class="cw-label" for="app-access-{{ port.index }}">Who can open the preview?</label><select class="cw-select" id="app-access-{{ port.index }}" name="app_access_{{ port.index }}"{% if !port.access_error.is_empty() %} aria-invalid="true" aria-describedby="app-access-error-{{ port.index }}"{% endif %}><option value="creator"{% if port.access_selected("creator") %} selected{% endif %}>Sandbox creator</option><option value="org_members"{% if port.access_selected("org_members") %} selected{% endif %}>Organization members</option><option value="public"{% if port.access_selected("public") %} selected{% endif %}>Anyone with the URL (public)</option></select>{% if !port.access_error.is_empty() %}<p class="cw-field-error" id="app-access-error-{{ port.index }}" role="alert">{{ port.access_error }}</p>{% endif %}</div>
-          <button class="cw-icon-button" type="button" data-remove-app-port aria-label="Remove preview port"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
-        </li>{% endfor %}</ul>
-        <p class="cw-field-help" data-create-preview-hint>{% if form.options_loading %}Loading preview URL details…{% else if !form.preview_base_domain.is_empty() %}HTTP on each internal port opens at a preview URL like <code class="cw-preview-pattern">https://{label}-{sandbox-id-prefix}-{{ organization.slug }}.{{ form.preview_base_domain }}</code>, with the access selected above.{% else %}Preview URLs are unavailable on this deployment.{% endif %}</p>
-      </section>
-
+      {% if form.show_confidential_controls %}<section class="cw-create-panel" aria-labelledby="isolation-tier-title"><div class="cw-create-panel-heading"><h3 id="isolation-tier-title">Isolation</h3></div><div class="cw-field"><select class="cw-select" id="environment-isolation-tier" name="isolation_tier" aria-label="Isolation tier"><option value="standard"{% if form.isolation_selected("standard") %} selected{% endif %}>Standard</option><option value="confidential"{% if form.isolation_selected("confidential") %} selected{% endif %}{% if !form.confidential_available %} disabled{% endif %}>Confidential</option></select></div></section>{% else %}<input type="hidden" name="isolation_tier" value="standard">{% endif %}
+      {% endif %}
+      </div>
+      <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image, runtime, network and ports">
+        <input type="hidden" name="application_previews_explicit" value="true">
+        <div class="cw-sandbox-overview" data-sandbox-overview>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
             <span class="cw-sandbox-section-name">Workspace image</span><span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
@@ -97,6 +103,10 @@
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="network">
             <span class="cw-sandbox-section-name">Network policy</span><span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span>
+            <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+          </button>
+          <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports">
+            <span class="cw-sandbox-section-name">Ports</span><span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
         </div>
@@ -119,28 +129,24 @@
         {% let network_form_id = "" %}
         {% include "sandbox-network-policy-options.html" %}
       </section>
+      <section class="cw-sandbox-inline" data-sandbox-detail="ports" aria-labelledby="ports-title">
+        <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title" data-sandbox-detail-heading>Ports</h3>{% if !form.preview_base_domain.is_empty() %}<button class="cw-field-help-trigger" type="button" popovertarget="create-ports-help" popovertargetaction="show" aria-label="About preview access" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="create-ports-help" popover="auto" role="tooltip" data-field-help-popover>A preview URL is assigned after the Sandbox is created; the example is not an assigned URL. Preview access limits this HTTP route and does not block every other form of network access to the Sandbox.</p>{% endif %}<button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add</span></button></header>
+        <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows>{% if form.app_ports.is_empty() %}<li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li>{% endif %}{% for port in form.app_ports %}<li class="cw-field-row cw-app-port-row" data-app-port-row>
+          <div class="cw-field"><label class="cw-label" for="app-port-{{ port.index }}">Internal port</label><input class="cw-input cw-mono" id="app-port-{{ port.index }}" name="app_port_{{ port.index }}" type="number" min="1" max="65535" value="{{ port.port }}" placeholder="3000" required{% if !port.port_error.is_empty() %} aria-invalid="true" aria-describedby="app-port-error-{{ port.index }}"{% endif %}>{% if !port.port_error.is_empty() %}<p class="cw-field-error" id="app-port-error-{{ port.index }}" role="alert">{{ port.port_error }}</p>{% endif %}</div>
+          <div class="cw-field"><label class="cw-label" for="app-label-{{ port.index }}">Preview label</label><input class="cw-input cw-mono" id="app-label-{{ port.index }}" name="app_label_{{ port.index }}" value="{{ port.label }}" placeholder="web" pattern="[a-z0-9][a-z0-9-]{0,20}[a-z0-9]" maxlength="22" required{% if !port.label_error.is_empty() %} aria-invalid="true" aria-describedby="app-label-error-{{ port.index }}"{% endif %}>{% if !port.label_error.is_empty() %}<p class="cw-field-error" id="app-label-error-{{ port.index }}" role="alert">{{ port.label_error }}</p>{% endif %}</div>
+          <div class="cw-field"><label class="cw-label" for="app-access-{{ port.index }}">Who can open the preview?</label><select class="cw-select" id="app-access-{{ port.index }}" name="app_access_{{ port.index }}"{% if !port.access_error.is_empty() %} aria-invalid="true" aria-describedby="app-access-error-{{ port.index }}"{% endif %}><option value="creator"{% if port.access_selected("creator") %} selected{% endif %}>Sandbox creator</option><option value="org_members"{% if port.access_selected("org_members") %} selected{% endif %}>Organization members</option><option value="public"{% if port.access_selected("public") %} selected{% endif %}>Anyone with the URL (public)</option></select>{% if !port.access_error.is_empty() %}<p class="cw-field-error" id="app-access-error-{{ port.index }}" role="alert">{{ port.access_error }}</p>{% endif %}</div>
+          <button class="cw-icon-button" type="button" data-remove-app-port aria-label="Remove preview port"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+        </li>{% endfor %}</ul>
+        <p class="cw-field-help" data-create-preview-hint>{% if form.options_loading %}Loading preview URL details…{% else if !form.preview_base_domain.is_empty() %}HTTP on each internal port opens at a preview URL like <code class="cw-preview-pattern">https://{label}-{sandbox-id-prefix}-{{ organization.slug }}.{{ form.preview_base_domain }}</code>, with the access selected above.{% else %}Preview URLs are unavailable on this deployment.{% endif %}</p>
+      </section>
       </fieldset>
-      <div class="cw-create-stack" data-create-optional-options data-sandbox-primary>
-      {% if form.options_loading %}
-      <p role="status">Loading provider, secret, and isolation choices…</p>
-      <button class="cw-button cw-button--outline" type="button" data-retry-create-options hidden>Retry loading choices</button>
-      <input type="hidden" name="isolation_tier" value="standard">
-      {% else %}
-      {% let source_fields_id = "environment-create" %}
-      {% let sources = form.sources %}
-      {% let source_creation_draft_parameter = creation_draft_parameter.as_str() %}
-      {% include "environment-source-fields.html" %}
-
-      {% if form.show_confidential_controls %}<section class="cw-create-panel" aria-labelledby="isolation-tier-title"><div class="cw-create-panel-heading"><h3 id="isolation-tier-title">Isolation</h3></div><div class="cw-field"><select class="cw-select" id="environment-isolation-tier" name="isolation_tier" aria-label="Isolation tier"><option value="standard"{% if form.isolation_selected("standard") %} selected{% endif %}>Standard</option><option value="confidential"{% if form.isolation_selected("confidential") %} selected{% endif %}{% if !form.confidential_available %} disabled{% endif %}>Confidential</option></select></div></section>{% else %}<input type="hidden" name="isolation_tier" value="standard">{% endif %}
-      {% endif %}
-      </div>
       {% if organization.can_admin && form.credit_refusal.is_none() %}
       <details class="cw-create-disclosure cw-disclosure" data-sandbox-detail="preset" hidden{% if !form.preset_error.is_empty() %} open data-sandbox-show-on-load{% endif %}>
         <summary>Save as preset</summary>
         <div class="cw-sandbox-inline">
           <div class="cw-field">
             <label class="cw-label" for="new-sandbox-preset-name">Preset name</label>
-            <input class="cw-input" id="new-sandbox-preset-name" name="preset_name" maxlength="80" value="{{ form.preset_name }}">
+            <input class="cw-input" id="new-sandbox-preset-name" name="preset_name" maxlength="80" value="{{ form.preset_name }}" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">
             {% if !form.preset_error.is_empty() %}<p class="cw-field-error" role="alert">{{ form.preset_error }}</p>{% endif %}
           </div>
           <p class="cw-field-help">Choose credentials and application secrets separately for each Sandbox.</p>

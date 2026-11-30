@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 
-import { expect, test, type Locator, type Page } from "./helpers/fixture-test";
+import { artifactScreenshot, expect, test, type Locator, type Page } from "./helpers/fixture-test";
 
 test.use({ storageState: { cookies: [], origins: [] }, contextOptions: { reducedMotion: "reduce" } });
 
@@ -413,6 +413,59 @@ async function labelFonts(page: Page, control: Locator) {
     await cdp.detach();
   }
 }
+
+// Where the ink of a control's own text sits against the centre of its border
+// box, from a CSS-pixel screenshot: a select's label and a field's value are
+// drawn inside the control, out of reach of a Range. The text is set to
+// capitals only, so the ink spans exactly the cap height.
+async function textInkOffset(page: Page, control: Locator, name: string) {
+  const box = (await control.boundingBox())!;
+  const data = readFileSync(await artifactScreenshot(control, `${name}.png`)).toString("base64");
+  return page.evaluate(async ({ data, height }) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d")!;
+    context.drawImage(image, 0, 0);
+    const { data: pixels } = context.getImageData(0, 0, image.width, image.height);
+    const at = (x: number, y: number) => pixels.slice((y * image.width + x) * 4, (y * image.width + x) * 4 + 3);
+    // Inside the border, and left of a select's chevron.
+    const inset = 3;
+    const background = at(inset, Math.floor(image.height / 2));
+    let weight = 0;
+    let moment = 0;
+    for (let y = inset; y < image.height - inset; y += 1) {
+      let row = 0;
+      for (let x = inset * 2; x < Math.floor(image.width * 0.6); x += 1) {
+        const pixel = at(x, y);
+        row += Math.abs(pixel[0] - background[0]) + Math.abs(pixel[1] - background[1]) + Math.abs(pixel[2] - background[2]);
+      }
+      weight += row;
+      moment += row * (y + 0.5);
+    }
+    return (moment / weight) * (height / image.height) - height / 2;
+  }, { data, height: box.height });
+}
+
+// Small controls (Create Sandbox's CPU, Memory, Disk and Delete after) drew
+// their 13 px text 2 px above centre with the UI leading (#6799).
+test("small selects and fields centre their text", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/components.html`);
+  await page.evaluate(() => document.fonts.ready);
+  const select = page.locator("#g-small");
+  const field = page.locator("#g-small-input");
+  await select.evaluate((node: HTMLSelectElement) => { node.options[node.selectedIndex].text = "HHHH"; });
+  await field.fill("HHHH");
+  for (const [name, control] of [["small select", select], ["small field", field]] as const) {
+    await control.scrollIntoViewIfNeeded();
+    expect.soft(Math.abs(await textInkOffset(page, control, name.replace(" ", "-"))), name).toBeLessThanOrEqual(0.75);
+  }
+});
 
 // An icon beside a bare text node keeps the label off centre by up to 1.5 px
 // at 390; a span label is trimmed like a text-only button's.

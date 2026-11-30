@@ -7,6 +7,7 @@
 // covers: templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/organization-secrets-content.html
 // covers: templates/organization-secrets.html templates/sandbox-network-policy-options.html templates/settings-secrets.html
+import { expectCreateDraftSaved } from "./helpers/create-draft";
 import { expect, test } from "./helpers/test";
 import type { Page } from "@playwright/test";
 import { waitForEnvironmentState } from "./helpers/environment";
@@ -61,7 +62,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     await page.getByLabel("Delete after").fill("8h");
     await page.getByLabel("Name", { exact: true }).fill("draft-name-restored");
     await addSandboxRepository(page, "https://draft-canary.invalid/private-repository");
-    await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+    await expectCreateDraftSaved(page);
     const requestedDraft = await form.getAttribute("data-create-draft-id");
     expect(requestedDraft).toMatch(/^[0-9a-f-]{36}$/);
     // Reopening Create brings this tab's newest draft back by itself.
@@ -78,7 +79,7 @@ async function assertExplicitCreateRecovery(page: Page) {
     await expect(form).not.toHaveAttribute("data-create-draft-id", requestedDraft!);
     await expect(page.locator("[data-create-draft-status]")).toContainText("The requested draft is unavailable in this tab.");
     await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("4000");
-    await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+    await expectCreateDraftSaved(page);
     for (const suffix of [
       "creation_draft=unavailable",
       `creation_draft=${requestedDraft}&%63reation_draft=${requestedDraft}`,
@@ -413,9 +414,17 @@ test.describe.serial("server-rendered environments", () => {
     await expect(page.getByRole("button", { name: "Analyze and generate from repo" })).toHaveCount(0);
 
     await expect(page.locator('input[name="agent"]')).toHaveCount(0);
+    const ports = page.getByRole("button", { name: /^Ports/ });
+    await expect(ports).toContainText("No preview ports");
+    await openSandboxSection(page, "Ports");
+    await expect(page.getByRole("heading", { name: "Ports", exact: true, level: 2 })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
     await page.getByRole("button", { name: "Add", exact: true }).click();
     await page.getByLabel("Internal port", { exact: true }).fill("3000");
     await page.getByLabel("Preview label", { exact: true }).fill("web");
+    await returnToSandboxOverview(page);
+    await expect(ports).toContainText("1 preview port");
+    await expect(ports).toBeFocused();
     await openSandboxSection(page, "Runtime commands");
     await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
     await page.getByRole("textbox", { name: "Install command" }).fill("bun install");
@@ -626,8 +635,10 @@ test.describe.serial("server-rendered environments", () => {
     const name = "ssr-no-preview-workspace";
     await openConfiguredImageForm(page);
     await page.getByLabel("Name").fill(name);
+    await openSandboxSection(page, "Ports");
     await page.getByRole("button", { name: "Remove preview port", exact: true }).click();
     await expect(page.locator("[data-app-port-row]")).toHaveCount(0);
+    await returnToSandboxOverview(page);
     await expect(page.locator('[name="application_previews_explicit"]')).toHaveValue("true");
     await page.getByRole("button", { name: "Create Sandbox" }).click();
     // Create lands on the new Sandbox's page, where its setup stages stream.

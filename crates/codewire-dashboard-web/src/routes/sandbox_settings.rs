@@ -220,6 +220,26 @@ mod tests {
                 html.contains(&format!("data-workspace-network-summary>{expected}</span>")),
                 "wire value `{wire}` should render `{expected}`, got:\n{html}"
             );
+            // Network policy and then Ports follow the sources, and each
+            // opens its own hidden screen with only Back.
+            let at = |marker: &str| {
+                html.find(marker)
+                    .unwrap_or_else(|| panic!("missing {marker}"))
+            };
+            let order = [
+                at("data-workspace-detail-open=\"network\""),
+                at("data-workspace-detail-open=\"ports\""),
+                at("data-workspace-detail=\"network\" hidden"),
+                at("data-workspace-detail=\"ports\" hidden"),
+                at("id=\"sandbox-ports-content\""),
+            ];
+            assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+            assert_eq!(
+                html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
+                    .count(),
+                2
+            );
+            assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
     }
 

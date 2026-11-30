@@ -728,16 +728,21 @@ and its walk is
 
 Target, not shipped (#6799): Create Sandbox opens a centered modal. Name is editable
 and can be regenerated. A user can choose a preset or enter settings and
-save them as a named preset. Resources, repositories, credentials,
-application secrets, and ports are on the main screen. Workspace image,
-network policy, and runtime commands open their own screens. Back returns
-to the main screen and preserves entries. The startup script editor accepts a
+save them as a named preset. The main screen shows, in order, Name,
+Preset, resources, repositories, credentials and application secrets, then
+one summary row each for Workspace image, Runtime commands, Network policy
+and Ports. Each row opens its own screen with only a Back control; Back
+returns to the main screen and preserves entries. The Ports row says how
+many preview ports are configured, or that none are. Password managers do
+not offer to fill the Name field. The draft kept in the tab is saved
+silently, with no message saying so. The startup script editor accepts a
 Bash file and can copy the script.
 
 Edit in the Sandbox workspace opens one modal with credential and secret
-sources, preview ports, and network policy. The modal uses current settings
-and the existing permissions for each action. A source change that
-interrupts sessions requires confirmation.
+sources first, then Network policy and Ports summary rows that open their
+own screens the same way. The modal uses current settings and the existing
+permissions for each action. A source change that interrupts sessions
+requires confirmation.
 
 The [Sandbox settings journey](docs/journeys/sandbox-settings.md) walks both
 flows with a real Sandbox.

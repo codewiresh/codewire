@@ -190,7 +190,10 @@ export async function openConfiguredImageForm(page: Page, journey: EnvironmentJo
   await page.getByLabel("Startup Script").fill("printf 'started-explicitly\\n'");
   await returnToSandboxOverview(page);
   await page.getByLabel("Delete after").fill("3600s");
+  await openSandboxSection(page, "Ports");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await page.getByLabel("Internal port", { exact: true }).fill("3000");
   await page.getByLabel("Preview label", { exact: true }).fill("web");
+  await returnToSandboxOverview(page);
+  await expect(page.getByRole("button", { name: /^Ports/ })).toContainText("1 preview port");
 }

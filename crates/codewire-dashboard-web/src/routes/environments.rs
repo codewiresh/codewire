@@ -5141,29 +5141,106 @@ mod tests {
         .render()
         .expect("environment form");
 
-        let manual_open = html
-            .find("<fieldset class=\"cw-sandbox-manual\" data-sandbox-manual")
-            .expect("manual fieldset open");
-        let previews_input = html
-            .find("name=\"application_previews_explicit\"")
-            .expect("application_previews_explicit inside manual fieldset");
-        let manual_close = html[manual_open..]
-            .find("</fieldset>")
-            .map(|offset| manual_open + offset)
-            .expect("manual fieldset close");
-        let optional = html
-            .find(
-                "<div class=\"cw-create-stack\" data-create-optional-options data-sandbox-primary>",
-            )
-            .expect("optional options block outside manual fieldset");
+        // Main screen order (docs/journeys/sandbox-settings.md): Name, Preset,
+        // resources and repositories, Credentials, then the rows that open
+        // Workspace image, Runtime commands, Network policy and Ports.
+        let at = |marker: &str| {
+            html.find(marker)
+                .unwrap_or_else(|| panic!("missing {marker}"))
+        };
+        let manual = "<fieldset class=\"cw-sandbox-manual\" data-sandbox-manual";
+        let first_manual = at(manual);
+        let first_close = first_manual + html[first_manual..].find("</fieldset>").unwrap();
+        let optional =
+            at("<div class=\"cw-create-stack\" data-create-optional-options data-sandbox-primary>");
+        let second_manual = optional + html[optional..].find(manual).expect("second fieldset");
+        let second_close = second_manual + html[second_manual..].find("</fieldset>").unwrap();
+        let order = [
+            at("id=\"environment-name\""),
+            at("id=\"environment-preset\""),
+            first_manual,
+            at("id=\"create-resources-title\""),
+            at("id=\"create-repositories-title\""),
+            first_close,
+            optional,
+            at("id=\"environment-create-credentials-title\""),
+            second_manual,
+            at("data-sandbox-open=\"image\""),
+            at("data-sandbox-open=\"runtime\""),
+            at("data-sandbox-open=\"network\""),
+            at("data-sandbox-open=\"ports\""),
+            at("data-sandbox-detail=\"image\""),
+            at("data-sandbox-detail=\"ports\""),
+            second_close,
+        ];
         assert!(
-            manual_open < previews_input && previews_input < manual_close,
-            "application_previews_explicit must stay inside data-sandbox-manual"
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "create form order {order:?}"
         );
-        assert!(
-            manual_close < optional,
-            "data-create-optional-options must sit outside data-sandbox-manual so presets keep source and isolation controls active"
-        );
+        // Presets keep source and isolation controls active, so they sit
+        // outside both manual fieldsets; preview choices stay with Ports.
+        let previews = at("name=\"application_previews_explicit\"");
+        assert!(second_manual < previews && previews < second_close);
+        assert_eq!(html.matches(manual).count(), 2);
+        assert!(html.contains(
+            "<span class=\"cw-sandbox-section-name\">Ports</span><span class=\"cw-sandbox-section-value\" data-sandbox-summary>No preview ports</span>"
+        ));
+        assert!(html.contains("<h3 id=\"ports-title\" data-sandbox-detail-heading>Ports</h3>"));
+    }
+
+    #[test]
+    fn create_ports_row_counts_the_configured_preview_ports() {
+        let organization = test_organization();
+        for (ports, summary) in [(1, "1 preview port"), (2, "2 preview ports")] {
+            let mut form = default_create_form("csrf-token".to_owned(), true);
+            form.app_ports = (0..ports)
+                .map(|index| crate::view::EnvironmentAppPortFormRow {
+                    index,
+                    port: format!("{}", 3000 + index),
+                    label: format!("web{index}"),
+                    ..Default::default()
+                })
+                .collect();
+            let html = EnvironmentCreateFormTemplate {
+                organization: &organization,
+                form: &form,
+            }
+            .render()
+            .unwrap();
+            assert!(
+                html.contains(&format!("data-sandbox-summary>{summary}</span>")),
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_name_is_not_offered_to_password_managers_and_draft_saves_silently() {
+        let organization = test_organization();
+        let html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &default_create_form("csrf-token".to_owned(), true),
+        }
+        .render()
+        .unwrap();
+        let name = html
+            .split("<input class=\"cw-input\" id=\"environment-name\"")
+            .nth(1)
+            .and_then(|tail| tail.split('>').next())
+            .expect("name input");
+        for attribute in [
+            "autocomplete=\"off\"",
+            " data-1p-ignore",
+            "data-lpignore=\"true\"",
+            " data-bwignore",
+            "data-form-type=\"other\"",
+        ] {
+            assert!(name.contains(attribute), "Name lacks {attribute}");
+        }
+        assert!(!html.contains("Draft saved"));
+        let environments_script =
+            include_str!("../../../../packages/codewire-design/environments.js");
+        assert!(!environments_script.contains("Draft saved"));
     }
 
     #[test]

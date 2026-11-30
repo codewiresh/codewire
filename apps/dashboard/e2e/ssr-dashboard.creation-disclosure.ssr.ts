@@ -1,3 +1,4 @@
+import { expectCreateDraftSaved } from "./helpers/create-draft";
 import { expect, test, type Page } from "./helpers/fixture-test";
 
 // Native form/disclosure proof only; not real auth or managed-Sandbox proof.
@@ -441,7 +442,7 @@ test("dirty Create Close keeps inputs and saved draft until explicit Discard", a
   await page.getByLabel("Name", { exact: true }).fill("unsaved-name-canary");
   const form = page.locator("[data-environment-form]");
   const csrf = await form.locator('[name="_csrf"]').inputValue();
-  await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+  await expectCreateDraftSaved(page);
   const saved = await page.evaluate((key) => sessionStorage.getItem(key), keyForDraft(selectionsDraft()));
   expect(JSON.parse(saved!).authored.name).toBe("unsaved-name-canary");
   await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
@@ -469,7 +470,7 @@ test("dirty Create Close can save the draft and reopening Create restores it", {
   await page.goto(fixtureUrl());
   await page.getByLabel("CPU", { exact: true }).selectOption("2000");
   await page.getByLabel("Name", { exact: true }).fill("kept-after-close");
-  await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+  await expectCreateDraftSaved(page);
   await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
   // Closing is not a Settings detour, but the draft is already saved in this
   // tab: leaving keeps it unless the owner explicitly discards it.
@@ -835,7 +836,7 @@ test("Create drafts save bounded authored fields and restore them after reload",
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await page.getByLabel("Internal port", { exact: true }).fill("3000");
   await page.getByLabel("Preview label", { exact: true }).fill("saved-label");
-  await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+  await expectCreateDraftSaved(page);
   const bytes = await page.evaluate((prefix) => {
     const key = Object.keys(sessionStorage).find((key) => key.startsWith(prefix));
     return key ? sessionStorage.getItem(key)! : "";
@@ -877,7 +878,8 @@ test("Create drafts do not store credential-bearing repository URLs", async ({ p
     expect(JSON.stringify(stored)).not.toContain("private-canary");
   }
   await field.fill("https://git.example.test/team/repo.git");
-  await expect(page.locator("[data-create-draft-status]")).toHaveText("Draft saved in this tab.");
+  await expectCreateDraftSaved(page);
+  await expect(page.locator("[data-create-draft-status]")).toHaveText("");
   const stored = await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)!), keyForDraft(selectionsDraft()));
   expect(stored.authored.repositories[0].url).toBe("https://git.example.test/team/repo.git");
 });
@@ -886,7 +888,7 @@ test("Create drafts are removed after account change and sign-out", async ({ pag
   await page.goto(fixtureUrl());
   await page.getByLabel("Name", { exact: true }).fill("account-bound-canary");
   const key = keyForDraft(selectionsDraft());
-  await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+  await expectCreateDraftSaved(page);
   expect(await page.evaluate((draftKey) => sessionStorage.getItem(draftKey), key)).not.toBeNull();
   await page.route(fixtureUrl(), async (route) => {
     const response = await route.fetch();
@@ -1018,7 +1020,7 @@ test("Create draft retains in-progress preview and lifetime text", async ({ page
   await page.getByLabel("Delete after").fill("not-a-duration");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await page.getByLabel("Preview label").fill("web");
-  await expect(page.locator("[data-create-draft-status]")).toContainText("Draft saved");
+  await expectCreateDraftSaved(page);
   const stored = await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)!), keyForDraft(selectionsDraft()));
   expect(stored.authored.ttl).toBe("not-a-duration");
   expect(stored.authored.port_rows).toEqual([{ port: "", label: "web", access: "creator" }]);

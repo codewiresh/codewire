@@ -4,17 +4,19 @@
   const nouns = ["cedar", "creek", "fern", "meadow", "ridge", "willow", "wood"];
   const names = adjectives.flatMap((adjective) => nouns.map((noun) => `${adjective}-${noun}`));
 
+  const portsSummary = (count) => count === 0 ? "No preview ports" : `${count} preview port${count === 1 ? "" : "s"}`;
+
   function mount(panel) {
     if (mounted.has(panel)) return;
     const form = panel.querySelector("[data-environment-form]");
     const title = panel.querySelector("[data-sandbox-settings-title]");
     const back = panel.querySelector("[data-sandbox-back]");
-    const overview = form?.querySelector("[data-sandbox-overview]");
-    if (!form || !title || !back || !overview) return;
+    const overviews = [...(form?.querySelectorAll("[data-sandbox-overview]") || [])];
+    if (!form || !title || !back || !overviews.length) return;
     mounted.add(panel);
 
     const heading = title.textContent;
-    const custom = form.querySelector("[data-sandbox-manual]");
+    const customs = [...form.querySelectorAll("[data-sandbox-manual]")];
     const image = form.querySelector('[name="image"]');
     const script = form.querySelector("[data-sandbox-bash]");
     const install = form.querySelector('[name="install_command"]');
@@ -38,6 +40,9 @@
         if (opener.dataset.sandboxOpen === "runtime") {
           summary.textContent = [install.value && "Install command", script.value && "Startup script"].filter(Boolean).join(" · ") || "Not set";
         }
+        if (opener.dataset.sandboxOpen === "ports") {
+          summary.textContent = portsSummary(form.querySelectorAll("[data-app-port-row]").length);
+        }
         if (opener.dataset.sandboxOpen === "network") {
           const choice = form.querySelector('[name="network_policy"]:checked');
           summary.textContent = choice?.closest("label")?.querySelector(".cw-sandbox-policy-copy span")?.textContent || "Hosted default";
@@ -51,13 +56,17 @@
     function render() {
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
-      custom.disabled = chosen;
-      custom.hidden = chosen;
+      const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
+      for (const custom of customs) {
+        custom.disabled = chosen;
+        // A fieldset with only overview rows has nothing to show on a detail screen.
+        custom.hidden = chosen || Boolean(current && !custom.contains(active));
+      }
       form.dataset.sandboxDetailActive = current;
       for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
-      overview.hidden = Boolean(current);
+      for (const overview of overviews) overview.hidden = Boolean(current);
       back.hidden = !current;
-      for (const screen of screens) screen.hidden = screen.dataset.sandboxDetail !== current;
+      for (const screen of screens) screen.hidden = screen !== active;
       const footer = form.querySelector("[data-create-footer]");
       footer.toggleAttribute("data-sandbox-detail-active", Boolean(current));
       const save = footer.querySelector("[data-sandbox-preset-open]");
@@ -140,6 +149,9 @@
         screen.open = true;
         screen.querySelector("summary").hidden = true;
       }
+      // The modal title names the open screen, so its own heading would repeat it.
+      const own = screen.querySelector("[data-sandbox-detail-heading]");
+      if (own) own.hidden = true;
     }
 
     const repositoryPicker = form.querySelector("[data-sandbox-repository-picker]");
@@ -169,6 +181,7 @@
     mountBashEditor(script, { example: "#!/usr/bin/env bash\nnpm run dev", copyLabel: "Copy startup script", maxBytes: 16 * 1024 });
     panel.querySelector(".cw-bash-footer span").textContent = "Files up to 16 KB";
     form.addEventListener("input", refreshDescriptions);
+    form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
       if (event.target.name === "preset_id") render();
     });
@@ -183,34 +196,57 @@
     populateImages();
     render();
     if (form.querySelector("[data-sandbox-show-on-load]")) show("preset");
-    else if (image.hasAttribute("aria-invalid") && !custom.hidden) show("image");
+    else if (!form.querySelector("[data-sandbox-manual]:disabled")) {
+      const refused = screens.find((screen) => screen.dataset.sandboxDetail !== "preset" && screen.querySelector('[aria-invalid="true"]'));
+      if (refused) show(refused.dataset.sandboxDetail);
+    }
   }
 
   function mountWorkspace(content) {
     const overview = content.querySelector("[data-workspace-settings-overview]");
-    const detail = content.querySelector("[data-workspace-network-detail]");
-    if (!overview || !detail || mounted.has(overview)) return;
+    const details = [...content.querySelectorAll("[data-workspace-detail]")];
+    if (!overview || !details.length || mounted.has(overview)) return;
     mounted.add(overview);
-    const open = overview.querySelector("[data-workspace-network-open]");
-    const back = detail.querySelector("[data-workspace-network-back]");
     const save = overview.querySelector("[data-workspace-network-save]");
     const summary = overview.querySelector("[data-workspace-network-summary]");
-    const initial = detail.querySelector('[name="network_policy"]:checked')?.value;
-    open.addEventListener("click", () => {
-      overview.hidden = true;
-      detail.hidden = false;
-      detail.querySelector("h3").focus();
+    const network = details.find((detail) => detail.dataset.workspaceDetail === "network");
+    const initial = network?.querySelector('[name="network_policy"]:checked')?.value;
+    const opener = (key) => overview.querySelector(`[data-workspace-detail-open="${key}"]`);
+    const show = (key) => {
+      overview.hidden = Boolean(key);
+      for (const detail of details) detail.hidden = detail.dataset.workspaceDetail !== key;
+    };
+    overview.addEventListener("click", (event) => {
+      const open = event.target.closest("[data-workspace-detail-open]");
+      if (!open) return;
+      const key = open.dataset.workspaceDetailOpen;
+      show(key);
+      details.find((detail) => detail.dataset.workspaceDetail === key)?.querySelector("h3")?.focus();
     });
-    back.addEventListener("click", () => {
-      detail.hidden = true;
-      overview.hidden = false;
-      open.focus();
-    });
-    detail.addEventListener("change", (event) => {
+    for (const detail of details) {
+      detail.querySelector("[data-workspace-detail-back]")?.addEventListener("click", () => {
+        show("");
+        opener(detail.dataset.workspaceDetail)?.focus();
+      });
+    }
+    network?.addEventListener("change", (event) => {
       if (event.target.name !== "network_policy") return;
       save.hidden = event.target.value === initial;
       summary.textContent = event.target.closest("label").querySelector(".cw-sandbox-policy-copy span").textContent;
     });
+    const ports = content.querySelector("#sandbox-ports-content");
+    const portsValue = overview.querySelector("[data-workspace-ports-summary]");
+    const countPorts = () => {
+      // The fragment is still loading until its list arrives.
+      if (portsValue && ports?.querySelector(".cw-port-list")) portsValue.textContent = portsSummary(ports.querySelectorAll(".cw-port-row").length);
+    };
+    ports?.addEventListener("htmx:afterSwap", countPorts);
+    for (const failure of ["htmx:responseError", "htmx:sendError", "htmx:timeout"]) {
+      ports?.addEventListener(failure, (event) => {
+        if (portsValue && event.detail?.elt === ports) portsValue.textContent = "Preview ports could not be loaded";
+      });
+    }
+    countPorts();
   }
 
   const wire = () => {

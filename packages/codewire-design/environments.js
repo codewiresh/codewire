@@ -187,8 +187,8 @@
       storage.setItem(draftKey(draft), bytes);
       if (storage.getItem(draftKey(draft)) !== bytes) throw new Error("draft storage mismatch");
       storedDrafts(form);
-      const redacted = hasUnstoredRepositoryUrl(form);
-      draftStatus(form, redacted ? "Draft saved, but a repository URL containing credentials or query data was not saved. Re-enter it when you return." : "Draft saved in this tab.");
+      // The draft saves silently (#6799); only a URL it could not keep is said.
+      draftStatus(form, hasUnstoredRepositoryUrl(form) ? "A repository URL containing credentials or query data was not saved. Re-enter it when you return." : "");
       return true;
     } catch {
       state.storageFailed = true;
