@@ -415,7 +415,8 @@ fn verify_created_selection(
 ) -> Result<(), ConnectError> {
     if crate::environment_source_forms::exact_id(&environment.id).is_err()
         || environment.org_id != org_id
-        || environment.operation_generation != 0
+        // Async create returns generation 0; inline warm create claims generation 1 before returning.
+        || environment.operation_generation > 1
         || !same_selection(environment.source_selection.as_option(), Some(selection))
     {
         return Err(ConnectError::internal(
@@ -2094,7 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn create_response_requires_exact_admitted_sources_and_pre_lifecycle_generation() {
+    fn create_response_requires_exact_admitted_sources_and_initial_generation() {
         use codewire_proto::codewire::v1::{EnvironmentSourceSelection, ProjectSecretBindings};
         let requested = EnvironmentSourceSelection {
             secrets: Some(ProjectSecretBindings::default()).into(),
@@ -2107,7 +2108,10 @@ mod tests {
             ..Default::default()
         };
         assert!(verify_created_selection(&response, "org", &requested).is_ok());
+        // Inline warm create claims generation 1 before returning the running environment.
         response.operation_generation = 1;
+        assert!(verify_created_selection(&response, "org", &requested).is_ok());
+        response.operation_generation = 2;
         assert!(verify_created_selection(&response, "org", &requested).is_err());
         response.operation_generation = 0;
         assert!(verify_created_selection(&response, "other-org", &requested).is_err());
@@ -2117,6 +2121,8 @@ mod tests {
             b"secret_project=6bf8d155-e84c-4fc5-b479-b17022fe41dd&credential_profile=6bf8d155-e84c-4fc5-b479-b17022fe41dd%407"
         ).unwrap().selection;
         response.source_selection = Some(selected.clone()).into();
+        assert!(verify_created_selection(&response, "org", &selected).is_ok());
+        response.operation_generation = 1;
         assert!(verify_created_selection(&response, "org", &selected).is_ok());
         response
             .source_selection

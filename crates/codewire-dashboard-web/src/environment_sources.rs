@@ -843,8 +843,9 @@ mod tests {
             assert!(body.contains("href=\"/test-org/secrets/\""));
             assert!(body.contains("href=\"/settings/credentials/\""));
             assert!(body.contains(
-                "<nav class=\"cw-source-settings-menu\" aria-label=\"Manage application secrets\">"
+                "<details class=\"cw-menu cw-source-settings-link\"><summary class=\"cw-button cw-button--outline cw-button--pill cw-button--small\">Manage secrets</summary><nav class=\"cw-source-settings-menu\" aria-label=\"Manage application secrets\">"
             ));
+            assert!(!body.contains("cw-disclosure cw-source-settings-link"));
             assert!(!body.contains("No secret projects are available"));
             assert!(!body.contains("You have no credential profiles yet"));
             for forbidden in [

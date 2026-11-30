@@ -10,6 +10,7 @@
 
   <form class="cw-environment-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/create" autocomplete="off" data-environment-form data-dirty-guard data-create-draft-actor="{{ form.draft_actor }}" data-create-draft-organization="{{ form.draft_organization }}" data-create-draft-id="{{ form.draft_id }}" data-create-draft-exact="{{ form.draft_return.requested() }}" data-create-draft-return="{{ form.draft_return.query() }}" data-create-draft-fresh="{{ form.draft_restore_allowed }}" data-create-draft-restored="{{ form.draft_restored }}" data-create-draft-url="/{{ organization.slug }}/_fragments/create-draft" data-create-options-loading="{{ form.options_loading }}" data-create-options-url="/{{ organization.slug }}/_fragments/create-options">
     <input type="hidden" name="_csrf" value="{{ form.csrf_token }}">
+    <input type="hidden" name="creation_draft" value="{{ form.draft_id }}">
 
     <div class="cw-drawer-body">
       <div data-create-credit{% if form.credit_refusal.is_none() %} hidden{% endif %}>{% if let Some(refusal) = form.credit_refusal %}<p class="cw-alert cw-alert--info" role="status">{% if refusal.top_up_charging %}{{ organization.name }} is out of credit until its automatic top-up charge comes through, usually within seconds; reload this page then. This draft is kept.{% else %}{% if refusal.has_card %}{{ organization.name }} is out of credit, so it can't run cloud sandboxes.{% else %}{{ organization.name }} has no card yet, so it can't run cloud sandboxes.{% endif %} {% if organization.can_admin %}<a href="{{ organization.billing_url }}" data-create-draft-setup>{% if refusal.has_card %}Add credit{% else %}Add a card{% endif %} on its Billing page</a>; this draft is kept.{% else %}An organization owner or admin adds {% if refusal.has_card %}credit{% else %}one{% endif %} on its Billing page.{% endif %}{% endif %} Local sandboxes stay free: <code>cw create --local</code>.</p>{% endif %}</div>
@@ -94,19 +95,19 @@
         <input type="hidden" name="application_previews_explicit" value="true">
         <div class="cw-sandbox-overview" data-sandbox-overview>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
-            <span class="cw-sandbox-section-name">Workspace image</span><span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span>
+            <span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime">
-            <span class="cw-sandbox-section-name">Runtime commands</span><span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span>
+            <span class="cw-sandbox-section-name">Runtime commands</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="network">
-            <span class="cw-sandbox-section-name">Network policy</span><span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span>
+            <span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports">
-            <span class="cw-sandbox-section-name">Ports</span><span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
+            <span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
         </div>

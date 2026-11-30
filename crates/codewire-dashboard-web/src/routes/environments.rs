@@ -163,6 +163,7 @@ pub(super) struct ResizeApplySubmission {
 // derived diagnostics, retained form models, or errors.
 struct EnvironmentSubmission {
     csrf: String,
+    draft_id: String,
     input: CreateInput,
     network_policy: String,
     preset_name: String,
@@ -236,6 +237,7 @@ impl EnvironmentSubmission {
 
         Ok(Self {
             csrf: take(&mut values, "_csrf"),
+            draft_id: take(&mut values, "creation_draft"),
             network_policy: take(&mut values, "network_policy"),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
@@ -270,7 +272,11 @@ impl EnvironmentSubmission {
             csrf_token: token,
             draft_actor: String::new(),
             draft_organization: String::new(),
-            draft_id: uuid::Uuid::new_v4().to_string(),
+            draft_id: if crate::environment_drafts::canonical_id(&self.draft_id) {
+                self.draft_id.clone()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
             draft_return: crate::environment_drafts::DraftReturn::default(),
             draft_restore_allowed: false,
             draft_restored: false,
@@ -2160,7 +2166,12 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
         }
     }
     if !form.has_errors() {
-        form.form_error = create_error_message(error).to_owned();
+        let message = create_error_message(error).to_owned();
+        if error.code == ErrorCode::AlreadyExists {
+            form.name_error = message;
+        } else {
+            form.form_error = message;
+        }
     }
 }
 
@@ -2181,6 +2192,7 @@ fn create_error_message(error: &ConnectError) -> &'static str {
     }
     match error.code {
         ErrorCode::InvalidArgument => "The repository or Sandbox options are invalid.",
+        ErrorCode::AlreadyExists => "A Sandbox with that name already exists.",
         ErrorCode::FailedPrecondition => "This Sandbox configuration cannot be created yet.",
         ErrorCode::PermissionDenied => "You do not have permission to create this Sandbox.",
         ErrorCode::DeadlineExceeded => "Sandbox creation took too long and was cancelled.",
@@ -4247,6 +4259,41 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_sandbox_name_maps_to_bounded_name_error() {
+        let detail = codewire_proto::google::rpc::ErrorInfo {
+            reason: "ENVIRONMENT_NAME_TAKEN".to_owned(),
+            domain: "codewire.dev".to_owned(),
+            ..Default::default()
+        };
+        let error = ConnectError::already_exists("untrusted upstream detail").with_detail(
+            connectrpc::ErrorDetail::from_message("google.rpc.ErrorInfo", &detail),
+        );
+        let mut form = default_create_form("token".to_owned(), true);
+
+        apply_create_error(&mut form, &error);
+
+        assert_eq!(form.name_error, "A Sandbox with that name already exists.");
+        assert!(form.form_error.is_empty());
+        assert!(!form.name_error.contains("untrusted upstream detail"));
+    }
+
+    #[test]
+    fn create_submission_preserves_valid_creation_draft_id_for_retry() {
+        let draft = "00000000-0000-4000-8000-000000000003";
+        let submission =
+            EnvironmentSubmission::parse(format!("creation_draft={draft}&name=taken").as_bytes())
+                .expect("submission");
+        let form = submission.form_view("token".to_owned());
+        assert_eq!(form.draft_id, draft);
+
+        let invalid = EnvironmentSubmission::parse(b"creation_draft=not-a-uuid&name=taken")
+            .expect("submission");
+        let fallback = invalid.form_view("token".to_owned());
+        assert_ne!(fallback.draft_id, "not-a-uuid");
+        assert!(crate::environment_drafts::canonical_id(&fallback.draft_id));
+    }
+
+    #[test]
     fn invalid_or_retired_source_fields_are_rejected_without_retaining_values() {
         for bytes in [
             &b"image=example.test%2Fworkspace&secret_project=development"[..],
@@ -5182,9 +5229,19 @@ mod tests {
         let previews = at("name=\"application_previews_explicit\"");
         assert!(second_manual < previews && previews < second_close);
         assert_eq!(html.matches(manual).count(), 2);
-        assert!(html.contains(
-            "<span class=\"cw-sandbox-section-name\">Ports</span><span class=\"cw-sandbox-section-value\" data-sandbox-summary>No preview ports</span>"
-        ));
+        for (name, summary) in [
+            ("Workspace image", "Codewire workspace"),
+            ("Runtime commands", "Not set"),
+            ("Network policy", "Hosted default"),
+            ("Ports", "No preview ports"),
+        ] {
+            assert!(
+                html.contains(&format!(
+                    "<span class=\"cw-sandbox-section-name\">{name}</span> <span class=\"cw-sandbox-section-value\" data-sandbox-summary>{summary}</span>"
+                )),
+                "missing whitespace between {name} and {summary}"
+            );
+        }
         assert!(html.contains("<h3 id=\"ports-title\" data-sandbox-detail-heading>Ports</h3>"));
     }
 

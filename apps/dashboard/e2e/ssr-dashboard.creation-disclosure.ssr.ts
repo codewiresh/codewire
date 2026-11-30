@@ -929,6 +929,26 @@ for (const landing of ["/fixture-org/", "/fixture-org/bbbbbbbb-bbbb-bbbb-bbbb-bb
   });
 }
 
+test("reopening Create Sandbox after acknowledged creation does not restore the previous Sandbox name", async ({ page }) => {
+  await page.goto(fixtureUrl());
+  await page.getByLabel("Name", { exact: true }).fill("created-canary");
+  const key = keyForDraft(selectionsDraft());
+  await expect.poll(() => page.evaluate((draftKey) => sessionStorage.getItem(draftKey), key)).not.toBeNull();
+  await page.locator("[data-environment-form]").evaluate((form: HTMLFormElement) => {
+    form.action = `${location.origin}/fixture-org/_actions/sandboxes/create`;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  const acknowledged = "/fixture-org/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb/?message=environment-created";
+  await page.route(`**${acknowledged}`, (route) => route.fulfill({
+    status: 200, contentType: "text/html", body: '<!doctype html><html><head><script defer src="/dashboard.js"></script></head><body><main>Sandbox creation started.</main></body></html>',
+  }));
+  await page.goto(new URL(acknowledged, fixtureUrl()).href);
+  await expect.poll(() => page.evaluate((draftKey) => sessionStorage.getItem(draftKey), key)).toBeNull();
+  await page.goto(fixtureUrl());
+  await expect(page.locator("[data-restore-create-draft]")).toBeHidden();
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("");
+});
+
 test("Create recovery restores authored values only after current selections are checked", async ({ page }) => {
   const draft = {
     ...selectionsDraft(),

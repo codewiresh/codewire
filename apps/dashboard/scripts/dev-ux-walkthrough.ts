@@ -604,9 +604,15 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     await expect(form.locator('[name="confirm_personal_credentials"], [name="confirm_personal_secrets"]')).toHaveCount(0);
     await expect(card.getByRole("link", { name: "Manage credentials", exact: true })).toBeVisible();
     const secrets = card.locator(".cw-source-settings-link", { has: page.getByText("Manage secrets", { exact: true }) });
-    await secrets.locator(":scope > summary").click();
+    const secretsSummary = secrets.locator(":scope > summary");
+    await expect(secretsSummary).toHaveCSS("list-style-type", "none");
+    expect(await secretsSummary.evaluate((node) => ({
+      before: getComputedStyle(node, "::before").content,
+      after: getComputedStyle(node, "::after").content,
+    }))).toEqual({ before: "none", after: "none" });
+    await secretsSummary.click();
     await expect(secrets.getByRole("link", { name: "Manage personal secrets", exact: true })).toBeVisible();
-    await secrets.locator(":scope > summary").click();
+    await secretsSummary.click();
     await expect(secrets).toHaveJSProperty("open", false);
   });
   // The main screen's order, and the Name field kept from password managers.
@@ -625,7 +631,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       order.push(await top(sandboxSection(page, name)));
     }
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    await expect(sandboxSection(page, "Ports")).toContainText(/\b(No preview ports|\d+ preview ports?)\b/);
+    await expect(sandboxSection(page, "Ports").locator("[data-sandbox-summary]")).toHaveText(/^(No preview ports|\d+ preview ports?)$/);
     const name = page.getByLabel("Name", { exact: true });
     for (const [attribute, value] of [["autocomplete", "off"], ["data-1p-ignore", ""], ["data-lpignore", "true"], ["data-bwignore", ""], ["data-form-type", "other"]]) {
       await expect(name).toHaveAttribute(attribute, value);

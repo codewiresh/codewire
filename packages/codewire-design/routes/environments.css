@@ -448,6 +448,7 @@
 .cw-source-settings-link > summary::-webkit-details-marker { display: none; }
 .cw-source-settings-menu {
   position: absolute;
+  top: calc(100% + var(--space-1));
   inset-inline-end: 0;
   z-index: 2;
   display: grid;
