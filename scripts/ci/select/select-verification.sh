@@ -999,7 +999,8 @@ if [ "$event_selected" = false ]; then
     # CI policy changes validate only the workflow/selector contract. Product
     # files in the same PR still add their own families below.
     case "$path" in
-      .gitea/workflows/ci.yaml|.gitea/workflows/manual-diagnostics.yaml|\
+      .gitea/workflows/ci.yaml|.gitea/workflows/cancel-closed-pr-ci.yaml|\
+      .gitea/workflows/manual-diagnostics.yaml|\
       .gitea/workflows/ci-start-latency.yaml|\
       .gitea/workflows/ci-done-measures.yaml|\
       .gitea/workflows/github-app-permissions.yaml|\
@@ -1104,6 +1105,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-standard-families.sh|\
       scripts/ci/tests/test-darwin-cross-check.sh|\
       scripts/ci/tests/test-ci-workflow-structure.py|\
+      scripts/ci/tests/test-merge-pr.sh|\
       scripts/ci/tests/test-ci-runner-image-contract.sh|\
       scripts/ci/tests/test-ci-tool-downloads.sh|\
       scripts/ci/tests/test-install-cargo-nextest.sh|\

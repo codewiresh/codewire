@@ -363,6 +363,14 @@ grep -Fq 'MIRROR_PRIVATE_CONTENT_PATTERNS: ${{ vars.MIRROR_PRIVATE_CONTENT_PATTE
 mkdir -p "$work/merge-bin"
 cat >"$work/merge-bin/fj" <<'SH'
 #!/usr/bin/env bash
+case "$*" in
+  'pr -R origin status '*)
+    printf 'Open - Can be merged\n'
+    printf -- '- Success - CI / Required verification (pull_request)\n'
+    printf -- '- Success - Supply-chain scan / Supply-chain scan (pull_request_target)\n'
+    exit 0
+    ;;
+esac
 printf '%s\0' "$@" >"${MERGE_TEST_ARGS:?}"
 SH
 chmod 0755 "$work/merge-bin/fj"
@@ -477,6 +485,14 @@ grep -qF "zz-access 0.1.0 depends on 'base64', which matches 2 locked packages" 
 # through the merge queue, Forgejo refuses every other merge.
 cat >"$work/merge-bin/fj" <<'SH'
 #!/usr/bin/env bash
+case "$*" in
+  'pr -R origin status '*)
+    printf 'Open - Can be merged\n'
+    printf -- '- Success - CI / Required verification (pull_request)\n'
+    printf -- '- Success - Supply-chain scan / Supply-chain scan (pull_request_target)\n'
+    exit 0
+    ;;
+esac
 exit 1
 SH
 if merge_pr 42 'fix: safe title' >"$work/merge-refused.out" 2>&1; then

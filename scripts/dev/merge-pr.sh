@@ -45,6 +45,43 @@ while IFS= read -r lock; do
   fi
 done < <(git -C "$root" ls-tree -r --name-only "$tree" | grep -E '(^|/)([A-Za-z0-9_-]+\.)?Cargo\.lock$')
 
+# Forgejo branch protection ranks "skipped" above "success", so a skipped
+# required context passes IsPullCommitStatusPass (#5010). Require both
+# required contexts to be exactly Success on the exact PR head SHA.
+plain() { LC_ALL=C sed -e 's/\xe2\x81[\xa6-\xa9]//g' -e 's/STYLE()//g'; }
+status_ok() {
+  local line sep_dash=$' \xe2\x80\x94 '
+  while IFS= read -r line; do
+    if [[ "$line" == "- Success${sep_dash}$2" || "$line" == "- Success - $2" || "$line" == "• Success - $2" ]]; then
+      return 0
+    fi
+  done <<<"$1"
+  return 1
+}
+
+if ! status_out="$(fj pr -R origin status "$pr" 2>&1)"; then
+  printf 'merge-pr.sh: could not read required statuses for #%s: %s\n' "$pr" "$status_out" >&2
+  exit 1
+fi
+status_plain="$(plain <<<"$status_out")"
+required_contexts=(
+  'CI / Required verification (pull_request)'
+  'Supply-chain scan / Supply-chain scan (pull_request_target)'
+)
+for context in "${required_contexts[@]}"; do
+  if ! status_ok "$status_plain" "$context"; then
+    printf 'merge-pr.sh: #%s refused: "%s" is not Success on %s (skipped, pending, failed, or missing statuses never merge)\n' \
+      "$pr" "$context" "$head" >&2
+    exit 1
+  fi
+done
+current_head="$(git -C "$root" ls-remote origin "refs/pull/$pr/head" | awk 'NR == 1 { print $1 }')"
+if [[ "$current_head" != "$head" ]]; then
+  printf 'merge-pr.sh: #%s head moved from %s to %s while reading required statuses; refusing to merge\n' \
+    "$pr" "$head" "${current_head:-missing}" >&2
+  exit 1
+fi
+
 if ! fj pr -R origin merge "$pr" -M squash -t "$title" -m "Reviewed-on: #$pr"; then
   # Once main lands only through the merge queue (infra#2599), Forgejo refuses
   # every other merge.

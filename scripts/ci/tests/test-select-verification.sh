@@ -5388,7 +5388,7 @@ import yaml
 workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
 triggers = workflow.get("on", workflow.get(True))
 types = set(triggers["pull_request"].get("types", []))
-wanted = {"opened", "synchronize", "reopened", "closed"}
+wanted = {"opened", "synchronize", "reopened"}
 if types != wanted:
     raise SystemExit(f"pull_request types {sorted(types)} != {sorted(wanted)}")
 steps = workflow["jobs"]["verification-selection"]["steps"]

@@ -918,6 +918,7 @@ run_ci_script_tests() {
   scripts/ci/tests/test-workspace-image-verify-workflow.sh
   python3 -I -B scripts/ci/tests/test-cw-runtime-source.py
   scripts/ci/tests/test-orchestrator-scripts.sh
+  scripts/ci/tests/test-merge-pr.sh
   scripts/ci/tests/test-build-local-image.sh
   scripts/ci/tests/test-build-once.sh
   scripts/ci/tests/test-integration-postgres.sh

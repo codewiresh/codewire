@@ -10,12 +10,13 @@ on:
   # A label change starts no run (infra#2599): the merge queue's labels
   # would otherwise cancel and restart a pull request's run each time. A
   # ci-full label takes effect at the pull request's next push.
-  # Closing or merging a pull request starts a run that does nothing, so the
-  # same group cancels the pull request's run still in flight, which no one
-  # needs any more and which holds metal guests main is waiting for.
+  # Closing or merging a pull request does not start CI, so Required
+  # verification is never overwritten with "skipped" (#5010, #5157);
+  # cancel-closed-pr-ci.yaml shares this pull_request concurrency group to
+  # cancel any run still in flight without touching CI commit statuses.
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       verification:
@@ -106,8 +107,6 @@ jobs:
     # timeout-minutes bounds one step, not the steps after the gate together,
     # so a hung selection step now runs to the job's 235 (codewire#5146).
     timeout-minutes: 235
-    # A closed pull request verifies nothing; every other job needs this one.
-    if: ${{ github.event.action != 'closed' }}
     outputs:
       selector_version: ${{ steps.select.outputs.selector_version }}
       classification: ${{ steps.select.outputs.classification }}
@@ -2585,7 +2584,7 @@ jobs:
     name: Required verification
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT') }}
     timeout-minutes: 25
-    if: ${{ always() && github.event.action != 'closed' }}
+    if: ${{ always() }}
     needs:
       - verification-selection
       - policy

@@ -180,7 +180,7 @@ def admission_errors(selection):
     steps = selection.get("steps") or []
     if needs_of(selection):
         errors.append(f"{SELECTION} needs a job, so a pull request run waits for a slot before its gate")
-    if selection.get("if") != "${{ github.event.action != 'closed' }}":
+    if selection.get("if") is not None:
         errors.append(f"{SELECTION} has a condition that could skip its gate: {selection.get('if')!r}")
     checkout, wait = (steps + [{}, {}])[:2]
     options = checkout.get("with") or {}
@@ -280,15 +280,15 @@ def superseded_errors(jobs):
 def closed_errors(workflow):
     errors = []
     jobs = workflow["jobs"]
-    if "closed" not in (workflow["on"].get("pull_request") or {}).get("types", []):
-        errors.append("a closed pull request does not cancel its run")
+    if "closed" in (workflow["on"].get("pull_request") or {}).get("types", []):
+        errors.append("ci.yaml runs on pull_request: closed, which overwrites Required verification with skipped")
     if not str(workflow.get("concurrency", {}).get("cancel-in-progress", "")).startswith(
             "${{ github.event_name == 'pull_request'"):
         errors.append("pull request runs no longer cancel their predecessor")
-    if jobs.get(SELECTION, {}).get("if") != "${{ github.event.action != 'closed' }}":
-        errors.append("a closed pull request must start no verification")
-    if jobs.get(REQUIRED, {}).get("if") != "${{ always() && github.event.action != 'closed' }}":
-        errors.append("Required verification must not run for a closed pull request")
+    if jobs.get(SELECTION, {}).get("if") is not None:
+        errors.append(f"{SELECTION} must not carry a job-level if condition")
+    if jobs.get(REQUIRED, {}).get("if") != "${{ always() }}":
+        errors.append("Required verification must run with if: ${{ always() }}")
     for name, job in jobs.items():
         condition = str(job.get("if", ""))
         if (name not in (SELECTION, REQUIRED) and "always()" in condition
@@ -566,12 +566,51 @@ def run_syntax_errors(name, text):
     return errors
 
 
+CANCEL_CLOSED_PR = "cancel-closed-pr-ci.yaml"
+
+
+def cancel_closed_pr_errors(texts):
+    """A dedicated workflow cancels in-flight PR CI on close without touching CI / Required verification."""
+    errors = []
+    cancel_text = texts.get(CANCEL_CLOSED_PR)
+    if cancel_text is None:
+        return [f"{CANCEL_CLOSED_PR} is missing: closing a pull request no longer cancels in-flight CI"]
+    workflow = load(cancel_text)
+    if workflow.get("name") == "CI":
+        errors.append(f"{CANCEL_CLOSED_PR} shares CI's workflow name and could overwrite CI statuses")
+    triggers = workflow.get("on") or {}
+    if set(triggers.keys()) != {"pull_request"}:
+        errors.append(f"{CANCEL_CLOSED_PR} triggers on {sorted(triggers.keys())}, not pull_request only")
+    pr_trigger = triggers.get("pull_request") or {}
+    if pr_trigger.get("branches") != ["main"] or pr_trigger.get("types") != ["closed"]:
+        errors.append(f"{CANCEL_CLOSED_PR} pull_request trigger must be branches:[main], types:[closed]")
+    ci_group = str((load(texts.get("ci.yaml", "")) .get("concurrency") or {}).get("group", ""))
+    expected_prefix = "ci-${{ github.workflow }}-${{ github.ref }}"
+    if not ci_group.startswith(expected_prefix):
+        errors.append(f"ci.yaml concurrency group {ci_group!r} no longer starts with {expected_prefix!r}")
+    conc = workflow.get("concurrency") or {}
+    if conc.get("group") != "ci-ci.yaml-${{ github.ref }}":
+        errors.append(f"{CANCEL_CLOSED_PR} concurrency group {conc.get('group')!r} does not match ci.yaml's PR group")
+    if conc.get("cancel-in-progress") is not True:
+        errors.append(f"{CANCEL_CLOSED_PR} must set cancel-in-progress: true")
+    jobs = workflow.get("jobs") or {}
+    if not jobs:
+        errors.append(f"{CANCEL_CLOSED_PR} has no jobs")
+    for job_name, job in jobs.items():
+        if job.get("if") != "${{ false }}":
+            errors.append(f"{CANCEL_CLOSED_PR} job {job_name} must have if: ${{{{ false }}}}")
+        if job.get("name") == "Required verification":
+            errors.append(f"{CANCEL_CLOSED_PR} job {job_name} must not be named Required verification")
+    return errors
+
+
 def all_workflow_errors(texts, common_text=None):
     errors = []
     for name, text in sorted(texts.items()):
         errors += workflow_errors(name, text) + run_syntax_errors(name, text)
     common_text = KIND_COMMON.read_text() if common_text is None else common_text
-    return errors + action_pin_errors(texts) + kind_image_errors(texts.get("ci.yaml", ""), common_text)
+    return (errors + action_pin_errors(texts) + kind_image_errors(texts.get("ci.yaml", ""), common_text)
+            + cancel_closed_pr_errors(texts))
 
 
 def in_job(text, job, old, new):
@@ -672,11 +711,12 @@ MUTATIONS = {
         t, "policy", "tested_tree_receipt == 'accepted'", "tested_tree_receipt != 'reused'"),
     "a Kind producer builds for a superseded commit": lambda t: in_job(
         t, "kind-product", " && needs.verification-selection.outputs.superseded != 'true'", ""),
-    "a closed pull request starts verification": lambda t: t.replace(
-        "    if: ${{ github.event.action != 'closed' }}\n", "", 1),
+    "a closed pull request runs CI and overwrites Required verification": lambda t: re.sub(
+        r"types: \[([^\]]+)\]", r"types: [\1, closed]", t, count=1),
     "a job runs always() without a selection": lambda t: in_job(
         t, "database", "always() && needs.verification-selection.result == 'success' && ", "always() && "),
-    "a closed pull request keeps its run": lambda t: re.sub(r"types: \[([^\]]*), closed\]", r"types: [\1]", t, count=1),
+    "selection gains a condition that could skip its gate": lambda t: in_job(
+        t, SELECTION, "    timeout-minutes: 235\n", "    timeout-minutes: 235\n    if: ${{ github.event.action != 'closed' }}\n"),
     "a job names a literal label": lambda t: in_job(t, "policy", f"runs-on: {TRUSTED_RUNNER}", "runs-on: ubuntu-latest"),
     "a main push runs on the untrusted metal": lambda t: in_job(
         t, "policy", f"runs-on: {TRUSTED_RUNNER}", f"runs-on: {UNTRUSTED_MEDIUM}"),
@@ -797,6 +837,14 @@ WORKFLOW_MUTATIONS = {
         "            sha256sum --check --strict --quiet - || true\n", 1)),
     "Dev selection holds OIDC on the untrusted runner": ("deploy-dev.yaml", lambda t: in_job(
         t, "deploy-selection", f"runs-on: {runners.TRUSTED_LIGHT}", f"runs-on: {runners.UNTRUSTED_LIGHT}")),
+    "cancel-closed-pr-ci shares CI's workflow name": (CANCEL_CLOSED_PR, lambda t: t.replace(
+        "name: Cancel closed PR CI", "name: CI", 1)),
+    "cancel-closed-pr-ci concurrency group drifts from ci.yaml": (CANCEL_CLOSED_PR, lambda t: t.replace(
+        "group: ci-ci.yaml-${{ github.ref }}", "group: ci-other-${{ github.ref }}", 1)),
+    "cancel-closed-pr-ci stops cancelling in-flight CI": (CANCEL_CLOSED_PR, lambda t: t.replace(
+        "cancel-in-progress: true", "cancel-in-progress: false", 1)),
+    "cancel-closed-pr-ci runs a job instead of skipping": (CANCEL_CLOSED_PR, lambda t: t.replace(
+        "if: ${{ false }}", "if: ${{ true }}", 1)),
 }
 
 
