@@ -586,6 +586,41 @@ fn a_standard_sandbox_without_its_vm_state_or_with_another_value_is_refused() {
     }
 }
 
+/// A standard Sandbox keeps the settings it was created with: the upgrade on
+/// start, the one start path that rewrites a whole Pod spec, leaves an
+/// identity-free object alone, and every standard rendering is one. So a
+/// rendering change, such as new disk sizes, reaches only new Sandboxes.
+#[test]
+fn a_standard_sandbox_is_never_re_rendered_on_start() {
+    let template = render_sandbox_template(NAMESPACE, &opts());
+    let sandbox: kube::api::DynamicObject = serde_json::from_value(json!({
+        "apiVersion": "agents.x-k8s.io/v1beta1",
+        "kind": "Sandbox",
+        "metadata": { "name": "sandbox-std", "uid": "sandbox-uid", "resourceVersion": "7" },
+        "spec": { "podTemplate": template["spec"]["podTemplate"].clone() },
+    }))
+    .unwrap();
+    // Today's rendering for the same environment at another size, so the
+    // upgrade would change something if it ran.
+    let mut grown = opts();
+    grown.disk_gib += 4;
+    let rendered =
+        render_sandbox_template(NAMESPACE, &grown)["spec"]["podTemplate"]["spec"].clone();
+    assert_ne!(rendered, template["spec"]["podTemplate"]["spec"]);
+    let upgrade = |sandbox: &kube::api::DynamicObject| {
+        crate::sandbox::client::identity_free_upgrade_patch(sandbox, &rendered, None).unwrap()
+    };
+    assert!(upgrade(&sandbox).is_none());
+    // The control: without its binding URL the same Sandbox is not
+    // identity-free, and it would be re-rendered.
+    let mut legacy = sandbox.clone();
+    legacy.data["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["name"] != "CODEWIRE_WORKSPACE_BINDING_URL");
+    assert!(upgrade(&legacy).is_some());
+}
+
 #[test]
 fn the_state_and_docker_disks_never_outgrow_the_room_the_volume_has() {
     use super::standard::{

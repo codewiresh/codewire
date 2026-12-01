@@ -1169,7 +1169,7 @@ fn workspace_object_identity_free(object: &DynamicObject) -> anyhow::Result<bool
 /// the validated UID and resourceVersion. `None` when already identity-free
 /// and current. An identity-free object rendered before the daemon wrote
 /// `~/.codex` still mounts Codex's memory home, and is not current.
-fn identity_free_upgrade_patch(
+pub(crate) fn identity_free_upgrade_patch(
     object: &DynamicObject,
     pod_spec: &Value,
     network_policy: Option<&Value>,
