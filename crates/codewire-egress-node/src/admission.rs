@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codewire_network_session::hosted::hello::{
-    self, GuestHello, NONCE_LEN, PREFIX_LEN, TOKEN_LEN_LEN, VERSION_ANSWER, encode_answer,
+    self, GuestHello, NONCE_LEN, PREFIX_LEN, StreamPurpose, TOKEN_LEN_LEN, VERSION_ANSWER,
+    encode_answer,
 };
 use codewire_network_session::hosted::key::{StreamKeyInput, stream_key};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -40,6 +41,7 @@ pub trait Admits: Send + Sync + 'static {
         &self,
         guest_token: &str,
         peer: IpAddr,
+        purpose: StreamPurpose,
     ) -> impl Future<Output = Result<Admitted, CallError>> + Send;
 
     /// Follows the Pod's assignment until orchestration ends it.
@@ -47,6 +49,7 @@ pub trait Admits: Send + Sync + 'static {
         &self,
         pod_uid: &str,
         pod_name: &str,
+        purpose: StreamPurpose,
         on_change: impl FnMut(Result<Assignment, AssignmentError>) + Send,
     ) -> impl Future<Output = Result<(), CallError>> + Send;
 }
@@ -56,17 +59,19 @@ impl Admits for Orchestration {
         &self,
         guest_token: &str,
         peer: IpAddr,
+        purpose: StreamPurpose,
     ) -> impl Future<Output = Result<Admitted, CallError>> + Send {
-        Orchestration::admit(self, guest_token, peer)
+        Orchestration::admit(self, guest_token, peer, purpose)
     }
 
     fn watch(
         &self,
         pod_uid: &str,
         pod_name: &str,
+        purpose: StreamPurpose,
         on_change: impl FnMut(Result<Assignment, AssignmentError>) + Send,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
-        Orchestration::watch(self, pod_uid, pod_name, on_change)
+        Orchestration::watch(self, pod_uid, pod_name, purpose, on_change)
     }
 }
 
@@ -132,7 +137,7 @@ async fn admit_one<A: Admits>(
             return;
         }
     };
-    let admission = match admits.admit(&hello.token, peer.ip()).await {
+    let admission = match admits.admit(&hello.token, peer.ip(), hello.purpose).await {
         Ok(admission) => admission,
         Err(error) => {
             tracing::info!(%peer, %error, "orchestration did not admit a guest stream");
@@ -150,6 +155,20 @@ async fn admit_one<A: Admits>(
             return;
         }
     };
+    // An ImagePull hello may only carry an ImagePull assignment, and a Workload
+    // hello must never carry an ImagePull assignment.
+    let purpose_matches = matches!(
+        (hello.purpose, &assignment),
+        (StreamPurpose::ImagePull, Assignment::ImagePull { .. })
+            | (
+                StreamPurpose::Workload,
+                Assignment::Unbound { .. } | Assignment::Bound { .. }
+            )
+    );
+    if !purpose_matches {
+        tracing::warn!(%peer, %pod_uid, purpose = ?hello.purpose, "assignment did not match stream purpose");
+        return;
+    }
     let Ok(node_nonce) = nonce() else {
         tracing::warn!(%peer, "no nonce could be drawn for a guest stream");
         return;
@@ -174,6 +193,7 @@ async fn admit_one<A: Admits>(
         admits,
         admission.pod_uid,
         admission.pod_name.clone(),
+        hello.purpose,
         changes,
     ));
     let events = reporter.admit(pod_uid, admission.pod_name.clone());
@@ -200,7 +220,7 @@ async fn read_hello(stream: &mut TcpStream) -> Result<GuestHello, hello::HelloEr
         .read_exact(&mut prefix)
         .await
         .map_err(|_| hello::HelloError::Magic)?;
-    let version = hello::decode_prefix(&prefix)?;
+    let (purpose, version) = hello::decode_prefix(&prefix)?;
     let mut token_len = [0_u8; TOKEN_LEN_LEN];
     stream
         .read_exact(&mut token_len)
@@ -214,7 +234,7 @@ async fn read_hello(stream: &mut TcpStream) -> Result<GuestHello, hello::HelloEr
             actual: 0,
             expected: body.len(),
         })?;
-    hello::decode_body(version, &body)
+    hello::decode_body(purpose, version, &body)
 }
 
 /// Follows the Pod's assignment into `changes` until orchestration ends the
@@ -226,6 +246,7 @@ async fn follow_assignment<A: Admits>(
     admits: Arc<A>,
     pod_uid: String,
     pod_name: String,
+    purpose: StreamPurpose,
     changes: watch::Sender<Result<Assignment, AssignmentError>>,
 ) {
     let mut retry = WATCH_RETRY_MIN;
@@ -233,7 +254,7 @@ async fn follow_assignment<A: Admits>(
         let mut delivered = false;
         let watched = tokio::select! {
             () = changes.closed() => return,
-            watched = admits.watch(&pod_uid, &pod_name, |assignment| {
+            watched = admits.watch(&pod_uid, &pod_name, purpose, |assignment| {
                 delivered = true;
                 // A receiver that is gone is noticed by `closed` above.
                 let _ = changes.send(assignment);

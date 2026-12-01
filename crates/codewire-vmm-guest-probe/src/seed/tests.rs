@@ -1041,3 +1041,34 @@ fn a_hosted_seed_names_its_runtime_and_is_never_a_builder() {
             && !Seed::decode(&sample_seed().encode()).unwrap().hosted()
     );
 }
+
+#[test]
+fn an_oci_pull_seed_round_trips_and_refuses_workspace_flags() {
+    let pull_vm = Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+    let catalog = Sha256Value::from_bytes([0x6b; 32]);
+    let seed = Seed::for_oci_pull(pull_vm, 17777, TOKEN, catalog).unwrap();
+    let encoded = seed.encode();
+    assert_eq!(
+        get_u16(&encoded, FLAGS_OFFSET),
+        CW_RUNTIME_CATALOG_PRESENT_FLAG | OCI_PULL_FLAG
+    );
+    let decoded = Seed::decode(&encoded).unwrap();
+    assert!(decoded.oci_pull());
+    assert_eq!(decoded.cw_runtime_catalog_sha256(), Some(catalog));
+    assert!(!decoded.hosted());
+    assert!(!decoded.image_build());
+    assert!(!decoded.image_disk());
+
+    // Combining OCI_PULL_FLAG with any workspace flag fails closed on decode/validate.
+    let mut bad = seed.clone();
+    bad.hosted = true;
+    assert_eq!(bad.validate(), Err(SeedError::InvalidOciPull));
+
+    let mut bad_disk = seed.clone();
+    bad_disk.image_disk = true;
+    assert_eq!(bad_disk.validate(), Err(SeedError::InvalidOciPull));
+
+    let mut missing_catalog = seed;
+    missing_catalog.cw_runtime_catalog_sha256 = None;
+    assert_eq!(missing_catalog.validate(), Err(SeedError::InvalidOciPull));
+}

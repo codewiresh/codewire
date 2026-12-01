@@ -17,6 +17,7 @@ use codewire_network_session::guest::hosted::{
 use codewire_network_session::guest::{
     InterfaceProbes, PROBE_TIMEOUT, ProbeOutcome, SelfCheckProbes, self_check,
 };
+use codewire_network_session::hosted::hello::StreamPurpose;
 use codewire_network_session::hosted::{HOSTED_TUN_NAME, pod_interface, routing};
 use codewire_network_session::{EgressTrust, SelfCheck, SelfCheckFailure};
 use tokio::io::unix::AsyncFd;
@@ -360,6 +361,55 @@ pub(crate) async fn start(
     };
     let trust = handle.restart(settings, refusal).await?;
     Ok((trust, handle))
+}
+
+/// Start a Phase 1 `standard` arbitrary-OCI image-pull egress loop over
+/// `cwegress0` with `StreamPurpose::ImagePull`, returning once the first
+/// lockdown self-check has passed. Dropping/stopping the returned handle closes
+/// the egress stream cleanly.
+pub(crate) async fn start_image_pull(
+    stream_addr: SocketAddrV4,
+    token_path: std::path::PathBuf,
+    pod_uid: Uuid,
+    cluster_dns: Option<Ipv4Addr>,
+) -> anyhow::Result<EgressHandle> {
+    let tun = codewire_vmm_guest_probe::tun::open(HOSTED_TUN_NAME)
+        .map_err(|error| anyhow!("attach the egress TUN {HOSTED_TUN_NAME}: {error}"))?;
+    #[allow(deprecated)]
+    // RUSTSEC-2026-0386: an owned `OwnedFd` is outside `AsyncFd::new`'s unsound case, as for the guest's TUN.
+    let tun: Arc<AsyncFd<OwnedFd>> =
+        Arc::new(AsyncFd::new(tun).context("register the egress TUN")?);
+    let (ready, ready_rx) = oneshot::channel();
+    let mut events = LoggedEvents::new(Some(ready));
+    let config = HostedEgressConfig::HOSTED;
+    let connector = PodConnector::new(
+        stream_addr,
+        token_path,
+        pod_uid,
+        config.self_check_bound + PROBE_TIMEOUT,
+    )
+    .with_purpose(StreamPurpose::ImagePull);
+    let tun_task = Arc::clone(&tun);
+    let join = tokio::spawn(async move {
+        let routing_log = Mutex::new(RoundLog::default());
+        run(
+            &config,
+            &connector,
+            || after_routing(routing::verify, &routing_log, pod_probes(cluster_dns)),
+            tun_task,
+            &mut events,
+        )
+        .await
+    });
+    let handle = EgressHandle {
+        tun,
+        task: Mutex::new(Some(join.abort_handle())),
+    };
+    tokio::time::timeout(Duration::from_secs(30), ready_rx)
+        .await
+        .map_err(|_| anyhow!("timed out waiting for image-pull egress self-check"))?
+        .map_err(|_| anyhow!("image-pull egress loop ended before its self-check passed"))?;
+    Ok(handle)
 }
 
 /// Attach the TUN and run the egress loop in the background, reporting to

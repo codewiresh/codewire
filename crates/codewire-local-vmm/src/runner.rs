@@ -108,6 +108,10 @@ mod front_door;
 mod hosted;
 #[cfg(target_os = "linux")]
 pub use hosted::{HostedSendError, SuspendControl};
+#[cfg(target_os = "linux")]
+mod oci_pull;
+#[cfg(target_os = "linux")]
+pub use oci_pull::{OciPullError, OciPullRequest};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod image_builder;
 mod intercept;

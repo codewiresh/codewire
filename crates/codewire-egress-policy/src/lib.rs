@@ -36,6 +36,10 @@ use cidr::IpNetwork;
 use hostname::{NamePattern, canonical_hostname, protected_name};
 
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
+/// Internal reference label for the Phase 1 arbitrary-OCI image-pull policy
+/// (`standard` runtime, before workspace bind). Not a user-selectable built-in.
+pub const IMAGE_PULL_POLICY_REFERENCE: &str = "image-pull";
+const IMAGE_PULL_POLICY_YAML: &[u8] = include_bytes!("../policies/image-pull-v1.yaml");
 /// The ports an allowed destination gets when it names none: those `web`
 /// allows, so an allowed Git host also works over SSH.
 pub const DEFAULT_ALLOW_PORTS: [u16; 3] = [22, 80, 443];
@@ -610,6 +614,14 @@ impl CompiledPolicy {
     /// The built-in `locked` policy: no rules, so no workload egress.
     pub fn locked() -> Self {
         BuiltinPolicy::Locked.compile()
+    }
+
+    /// Scoped Phase 1 arbitrary-OCI image-pull policy: public DNS and TCP 443
+    /// on the general route only, default deny, with full SSRF address and
+    /// name protection enforced before any rule.
+    pub fn image_pull_https() -> Self {
+        PolicyDocument::parse_yaml(IMAGE_PULL_POLICY_YAML)
+            .expect("the image-pull egress policy must remain valid")
     }
 
     pub fn digest(&self) -> PolicyDigest {

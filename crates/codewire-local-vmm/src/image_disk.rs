@@ -126,9 +126,57 @@ pub fn valid_build_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Sentinel 64-hex image disk id for a per-sandbox custom arbitrary-OCI image
+/// disk built by the Phase 1 pull VM (whose real identity is bound by its
+/// random 128-bit `build_id` and `custom_image_root_generation`).
+pub const CUSTOM_IMAGE_DISK_ID_SENTINEL: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Maximum logical size of a hosted arbitrary-OCI `image.raw` disk (20 GiB,
+/// sparse on thin-LVM).
+pub const CUSTOM_IMAGE_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Host-owned metadata sealed beside a per-sandbox custom `image.raw` after
+/// Phase 1 pull+unpack completes (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomImageDiskRecord {
+    pub format_version: u32,
+    pub build_id: String,
+    pub image_reference: String,
+    pub disk_bytes: u64,
+}
+
+impl CustomImageDiskRecord {
+    pub fn validate(&self) -> Result<(), ImageDiskError> {
+        let invalid = || ImageDiskError::InvalidRecord(self.build_id.clone());
+        if self.format_version != IMAGE_DISK_FORMAT_VERSION
+            || !valid_build_id(&self.build_id)
+            || self.image_reference.is_empty()
+            || self.image_reference.len() > 1024
+            || self.disk_bytes == 0
+            || self.disk_bytes > CUSTOM_IMAGE_DISK_BYTES
+            || !self.disk_bytes.is_multiple_of(4096)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// An admitted per-sandbox custom image disk ready for read-only Phase 2 attach.
+#[derive(Debug, Clone)]
+pub struct AdmittedCustomImageDisk {
+    pub directory: PathBuf,
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+    pub record: CustomImageDiskRecord,
+}
+
 /// The image disk a VM's root generation sits on: which disk and which
 /// build of it. The runner admits it itself; a request names a disk in the
-/// runner's own store, or a published one in a directory it does not own.
+/// runner's own store, a published one in a directory it does not own, or a
+/// per-sandbox custom disk pulled inside the Pod's Phase 1 VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageDiskAttachment {
     /// A disk the local store built and sealed.
@@ -144,6 +192,13 @@ pub enum ImageDiskAttachment {
         image_disk_id: String,
         build_id: String,
     },
+    /// A per-sandbox custom arbitrary-OCI image disk sealed on the Pod's PVC
+    /// by the Phase 1 pull+unpack VM: `image.raw` (0400) and host-owned
+    /// `record.json` in `directory`.
+    Custom {
+        directory: PathBuf,
+        build_id: String,
+    },
 }
 
 impl ImageDiskAttachment {
@@ -152,12 +207,15 @@ impl ImageDiskAttachment {
             Self::Stored { image_disk_id, .. } | Self::Published { image_disk_id, .. } => {
                 image_disk_id
             }
+            Self::Custom { .. } => CUSTOM_IMAGE_DISK_ID_SENTINEL,
         }
     }
 
     pub fn build_id(&self) -> &str {
         match self {
-            Self::Stored { build_id, .. } | Self::Published { build_id, .. } => build_id,
+            Self::Stored { build_id, .. }
+            | Self::Published { build_id, .. }
+            | Self::Custom { build_id, .. } => build_id,
         }
     }
 
@@ -165,7 +223,9 @@ impl ImageDiskAttachment {
         let named = digest(self.image_disk_id()) && valid_build_id(self.build_id());
         match self {
             Self::Stored { .. } => named,
-            Self::Published { directory, .. } => named && directory.is_absolute(),
+            Self::Published { directory, .. } | Self::Custom { directory, .. } => {
+                named && directory.is_absolute()
+            }
         }
     }
 
@@ -182,6 +242,25 @@ impl ImageDiskAttachment {
                 image_disk_id,
                 build_id,
             } => admit_published(directory, image_disk_id, build_id),
+            Self::Custom {
+                directory,
+                build_id,
+            } => {
+                let custom = admit_custom(directory, Some(build_id))?;
+                Ok(AdmittedImageDisk {
+                    path: custom.path,
+                    identity: custom.identity,
+                    record: ImageDiskRecord {
+                        schema_version: 1,
+                        format_version: custom.record.format_version,
+                        image_disk_id: CUSTOM_IMAGE_DISK_ID_SENTINEL.to_owned(),
+                        architecture: current_setup_architecture().to_owned(),
+                        manifest_sha256: CUSTOM_IMAGE_DISK_ID_SENTINEL.to_owned(),
+                        build_id: custom.record.build_id,
+                        disk_bytes: custom.record.disk_bytes,
+                    },
+                })
+            }
         }
     }
 
@@ -247,6 +326,63 @@ pub fn admit_published(
         identity: FileIdentity::from_metadata(&metadata),
         record,
     })
+}
+
+/// Admits a sealed per-sandbox custom arbitrary-OCI image disk (`image.raw`
+/// mode `0400` + host-owned `record.json`). Fails closed on missing files,
+/// symlinks, writable permissions, mismatched build id, or size mismatch.
+pub fn admit_custom(
+    directory: &Path,
+    expected_build_id: Option<&str>,
+) -> Result<AdmittedCustomImageDisk, ImageDiskError> {
+    if !directory.is_absolute() {
+        return Err(ImageDiskError::InvalidRecord(
+            expected_build_id.unwrap_or("custom").to_owned(),
+        ));
+    }
+    let record_path = directory.join(RECORD_NAME);
+    let record_file = open_published(&record_path)?;
+    if record_file.metadata()?.len() > MAXIMUM_RECORD_BYTES as u64 {
+        return Err(ImageDiskError::InvalidRecord(
+            expected_build_id.unwrap_or("custom").to_owned(),
+        ));
+    }
+    let record: CustomImageDiskRecord = serde_json::from_reader(record_file).map_err(|_| {
+        ImageDiskError::InvalidRecord(expected_build_id.unwrap_or("custom").to_owned())
+    })?;
+    record.validate()?;
+    if let Some(expected) = expected_build_id
+        && record.build_id != expected
+    {
+        return Err(ImageDiskError::BuildMismatch {
+            image_disk_id: CUSTOM_IMAGE_DISK_ID_SENTINEL.to_owned(),
+            expected: expected.to_owned(),
+            found: record.build_id,
+        });
+    }
+    let disk_path = directory.join(DISK_NAME);
+    let disk = open_published(&disk_path)?;
+    let metadata = disk.metadata()?;
+    // Custom disks on the sandbox PVC are sealed read-only (`0400`) after
+    // Phase 1 exits; refuse any writable disk so Phase 2 can never boot an
+    // unsealed staging file.
+    if metadata.mode() & 0o222 != 0 || metadata.len() != record.disk_bytes {
+        return Err(ImageDiskError::DiskChanged(record.build_id));
+    }
+    Ok(AdmittedCustomImageDisk {
+        directory: directory.to_owned(),
+        path: disk_path,
+        identity: FileIdentity::from_metadata(&metadata),
+        record,
+    })
+}
+
+fn current_setup_architecture() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    }
 }
 
 fn open_published(path: &Path) -> Result<File, ImageDiskError> {
@@ -700,6 +836,11 @@ fn remove_present(directory: &PrivateRoot, name: &str) -> Result<(), ImageDiskEr
 /// An empty ext4 without a journal: the builder writes it once and every VM
 /// mounts it `ro,noload`.
 fn format_empty_ext4(disk: &Path) -> Result<(), ImageDiskError> {
+    format_ext4_disk(disk, "CWIMAGE")
+}
+
+/// Formats `disk` as an empty journal-less ext4 filesystem with `label`.
+pub(crate) fn format_ext4_disk(disk: &Path, label: &str) -> Result<(), ImageDiskError> {
     let mkfs = crate::host::e2fsprogs("mkfs.ext4").ok_or(ImageDiskError::MkfsUnavailable)?;
     #[cfg(target_os = "macos")]
     let config = crate::host::mke2fs_config().ok_or(ImageDiskError::MkfsUnavailable)?;
@@ -712,7 +853,7 @@ fn format_empty_ext4(disk: &Path) -> Result<(), ImageDiskError> {
         OsStr::new("-O"),
         OsStr::new("^has_journal"),
         OsStr::new("-L"),
-        OsStr::new("CWIMAGE"),
+        OsStr::new(label),
     ]);
     command.arg(disk).env_clear().env("LC_ALL", "C");
     #[cfg(target_os = "macos")]

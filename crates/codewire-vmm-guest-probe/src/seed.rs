@@ -20,6 +20,10 @@ pub const SEED_DISK_SERIAL: &str = "CWSEED1";
 pub const STATE_DISK_SERIAL: &str = "CWSTATE1";
 pub const ROOT_DISK_SERIAL: &str = "CWROOT1";
 pub const DOCKER_DISK_SERIAL: &str = "CWDOCKER1";
+/// Transient single-layer scratch disk attached only to a Phase 1 arbitrary-OCI
+/// pull guest (`Seed::for_oci_pull`), formatted fresh and deleted immediately
+/// after the pull VM exits.
+pub const SCRATCH_DISK_SERIAL: &str = "CWSCRATCH1";
 
 const MAGIC: &[u8; 8] = b"CWSEED1\0";
 // One current format. Retired versions, including the unshipped material-
@@ -82,6 +86,11 @@ const IMAGE_DISK_FLAG: u16 = 1 << 10;
 /// A standard Pod's guest: the workspace runs the hosted daemon, with the
 /// settings and tokens the hosted control channel carries (#5602).
 const HOSTED_FLAG: u16 = 1 << 11;
+/// Phase 1 isolated arbitrary-OCI pull+unpack guest for a `standard` Pod:
+/// mounts only the sealed `cw-runtime` catalog (ro), staging `image.raw` (rw),
+/// and transient scratch disk (rw), pulls over `cw-egress` (`ImagePull`), and
+/// powers off. Exclusive of every workspace, state, root, or credential flag.
+const OCI_PULL_FLAG: u16 = 1 << 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupBinding {
@@ -146,6 +155,7 @@ pub struct Seed {
     image_build: bool,
     image_disk: bool,
     hosted: bool,
+    oci_pull: bool,
 }
 
 impl Seed {
@@ -173,6 +183,7 @@ impl Seed {
             image_build: false,
             image_disk: false,
             hosted: false,
+            oci_pull: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -189,6 +200,22 @@ impl Seed {
     ) -> Result<Self, SeedError> {
         let mut seed = Self::new_with_setup(build_vm_id, 1, daemon_vsock_port, auth_token, setup)?;
         seed.image_build = true;
+        seed.validate()?;
+        Ok(seed)
+    }
+
+    /// The seed of a Phase 1 isolated arbitrary-OCI pull+unpack guest: a fresh
+    /// VM id and auth token for this single pull, the sealed `cw-runtime`
+    /// catalog SHA-256, and nothing else. No other constructor sets pull mode.
+    pub fn for_oci_pull(
+        pull_vm_id: Uuid,
+        daemon_vsock_port: u32,
+        auth_token: impl Into<String>,
+        cw_runtime_catalog_sha256: Sha256Value,
+    ) -> Result<Self, SeedError> {
+        let mut seed = Self::new(pull_vm_id, 1, daemon_vsock_port, auth_token)?;
+        seed.cw_runtime_catalog_sha256 = Some(cw_runtime_catalog_sha256);
+        seed.oci_pull = true;
         seed.validate()?;
         Ok(seed)
     }
@@ -218,6 +245,7 @@ impl Seed {
             image_build: false,
             image_disk: false,
             hosted: false,
+            oci_pull: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -249,6 +277,7 @@ impl Seed {
             image_build: false,
             image_disk: false,
             hosted: false,
+            oci_pull: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -281,6 +310,7 @@ impl Seed {
             image_build: false,
             image_disk: false,
             hosted: false,
+            oci_pull: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -428,6 +458,10 @@ impl Seed {
         self.hosted
     }
 
+    pub fn oci_pull(&self) -> bool {
+        self.oci_pull
+    }
+
     pub fn encode(&self) -> [u8; SEED_LEN] {
         // Construction and decoding are the only ways to obtain a Seed, so
         // these invariants have already been checked.
@@ -501,6 +535,9 @@ impl Seed {
         if self.image_disk {
             flags |= IMAGE_DISK_FLAG;
         }
+        if self.oci_pull {
+            flags |= OCI_PULL_FLAG;
+        }
         put_u16(&mut bytes, FLAGS_OFFSET, flags);
         let clients = self.managed_credential_clients.encode().as_bytes();
         bytes[MANAGED_CREDENTIAL_CLIENTS_OFFSET..MANAGED_CREDENTIAL_CLIENTS_OFFSET + clients.len()]
@@ -550,7 +587,8 @@ impl Seed {
                 | CW_RUNTIME_MOVED_FROM_PRESENT_FLAG
                 | IMAGE_BUILD_FLAG
                 | IMAGE_DISK_FLAG
-                | HOSTED_FLAG)
+                | HOSTED_FLAG
+                | OCI_PULL_FLAG)
             != 0
             || bytes[RESERVED_OFFSET..RESERVED_END]
                 .iter()
@@ -642,6 +680,7 @@ impl Seed {
         seed.image_build = flags & IMAGE_BUILD_FLAG != 0;
         seed.image_disk = flags & IMAGE_DISK_FLAG != 0;
         seed.hosted = flags & HOSTED_FLAG != 0;
+        seed.oci_pull = flags & OCI_PULL_FLAG != 0;
         seed.validate()?;
         Ok(seed)
     }
@@ -685,6 +724,7 @@ impl Seed {
             && (self.setup.is_none()
                 || self.image_disk
                 || self.hosted
+                || self.oci_pull
                 || self.direct_shares_sha256.is_some()
                 || self.skill_snapshot_sha256.is_some()
                 || self.docker_data_disk
@@ -696,6 +736,25 @@ impl Seed {
                 || !self.placeholders.is_empty())
         {
             return Err(SeedError::InvalidImageBuild);
+        }
+        // Pull mode fails closed: an OCI pull guest carries only its sealed
+        // cw-runtime catalog binding and nothing an environment could use.
+        if self.oci_pull
+            && (self.cw_runtime_catalog_sha256.is_none()
+                || self.setup.is_some()
+                || self.image_build
+                || self.image_disk
+                || self.hosted
+                || self.direct_shares_sha256.is_some()
+                || self.skill_snapshot_sha256.is_some()
+                || self.docker_data_disk
+                || self.environment_projection_sha256.is_some()
+                || self.managed_credential_clients != ManagedCredentialClients::default()
+                || self.cw_runtime_moved_from_sha256.is_some()
+                || self.egress_ca.is_some()
+                || !self.placeholders.is_empty())
+        {
+            return Err(SeedError::InvalidOciPull);
         }
         Ok(())
     }
@@ -717,6 +776,7 @@ impl fmt::Debug for Seed {
             .field("image_build", &self.image_build)
             .field("image_disk", &self.image_disk)
             .field("hosted", &self.hosted)
+            .field("oci_pull", &self.oci_pull)
             .field(
                 "cw_runtime_moved_from_sha256",
                 &self.cw_runtime_moved_from_sha256,
@@ -781,6 +841,8 @@ pub enum SeedError {
     InvalidImageBuild,
     #[error("a hosted seed names the cw runtime the hosted daemon runs from")]
     InvalidHosted,
+    #[error("an OCI pull guest's seed carries only its cw runtime catalog binding")]
+    InvalidOciPull,
 }
 
 /// The egress trust a seed carries (#3999): the CA certificate and, only

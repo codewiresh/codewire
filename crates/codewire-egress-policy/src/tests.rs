@@ -667,3 +667,89 @@ fn policy_yaml_keeps_yaml_1_2_meanings_and_refuses_yaml_1_1_forms() {
         );
     }
 }
+
+#[test]
+fn image_pull_https_allows_public_dns_and_https_443_only() {
+    let policy = CompiledPolicy::image_pull_https();
+
+    assert!(
+        policy
+            .evaluate(
+                &EgressRequest::dns_query("registry-1.docker.io", RouteClass::General).unwrap()
+            )
+            .is_allowed()
+    );
+    assert!(
+        policy
+            .evaluate(
+                &EgressRequest::tcp(
+                    IpAddr::V4(Ipv4Addr::new(54, 198, 86, 24)),
+                    443,
+                    Some("registry-1.docker.io"),
+                    RouteClass::General,
+                )
+                .unwrap()
+            )
+            .is_allowed()
+    );
+
+    // Non-443 TCP ports (HTTP 80, SSH 22, arbitrary port) are denied.
+    for port in [22_u16, 80, 5000, 8080] {
+        let decision = policy.evaluate(
+            &EgressRequest::tcp(
+                IpAddr::V4(Ipv4Addr::new(54, 198, 86, 24)),
+                port,
+                Some("registry-1.docker.io"),
+                RouteClass::General,
+            )
+            .unwrap(),
+        );
+        assert!(!decision.is_allowed(), "port {port} must be denied");
+    }
+
+    // Mesh route class is denied.
+    assert!(
+        !policy
+            .evaluate(
+                &EgressRequest::tcp(
+                    IpAddr::V4(Ipv4Addr::new(54, 198, 86, 24)),
+                    443,
+                    None,
+                    RouteClass::Mesh,
+                )
+                .unwrap()
+            )
+            .is_allowed()
+    );
+
+    // SSRF-protected addresses (RFC1918, loopback, link-local metadata, CGNAT) are denied even on 443.
+    for ip in [
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::new(100, 64, 0, 1),
+    ] {
+        let decision = policy
+            .evaluate(&EgressRequest::tcp(IpAddr::V4(ip), 443, None, RouteClass::General).unwrap());
+        assert!(
+            matches!(decision.reason, DecisionReason::ProtectedAddress(_)),
+            "protected address {ip} must be denied before rules"
+        );
+    }
+
+    // Protected names (localhost, .internal, metadata) are denied.
+    for name in [
+        "localhost",
+        "kubernetes.default.svc.cluster.local",
+        "metadata.google.internal",
+    ] {
+        let decision =
+            policy.evaluate(&EgressRequest::dns_query(name, RouteClass::General).unwrap());
+        assert!(
+            matches!(decision.reason, DecisionReason::ProtectedName(_)),
+            "protected name {name} must be denied"
+        );
+    }
+}

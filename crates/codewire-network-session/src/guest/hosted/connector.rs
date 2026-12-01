@@ -20,7 +20,8 @@ use crate::NETWORK_PROTOCOL_VERSION;
 use crate::NetworkError;
 use crate::guest::{GuestHandshakeError, GuestSession, authenticate_guest};
 use crate::hosted::hello::{
-    ANSWER_MAGIC_LEN, Answer, GuestHello, HelloError, NONCE_LEN, answer_tail_len, decode_answer,
+    ANSWER_MAGIC_LEN, Answer, GuestHello, HelloError, NONCE_LEN, StreamPurpose, answer_tail_len,
+    decode_answer,
 };
 use crate::hosted::key::{StreamKeyInput, stream_key};
 use crate::hosted::{HOSTED_GENERATION, HOSTED_POD_INTERFACE, pod_interface};
@@ -36,6 +37,8 @@ pub struct PodConnector {
     pub pod_uid: Uuid,
     /// How long one dial and handshake may take.
     pub bound: Duration,
+    /// Why this stream is opened (normal workload daemon vs Phase 1 OCI pull).
+    pub purpose: StreamPurpose,
     /// The interface the stream leaves by: the Pod's, except in tests.
     interface: &'static str,
 }
@@ -52,8 +55,14 @@ impl PodConnector {
             token_path,
             pod_uid,
             bound,
+            purpose: StreamPurpose::Workload,
             interface: HOSTED_POD_INTERFACE,
         }
+    }
+
+    pub fn with_purpose(mut self, purpose: StreamPurpose) -> Self {
+        self.purpose = purpose;
+        self
     }
 }
 
@@ -133,6 +142,7 @@ impl PodConnector {
         // refusal leaves a working, slower stream.
         let _ = stream.set_nodelay(true);
         let hello = GuestHello {
+            purpose: self.purpose,
             version: NETWORK_PROTOCOL_VERSION,
             token: token.clone(),
             nonce,

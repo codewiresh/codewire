@@ -23,7 +23,7 @@ use crate::hosted_control::{
     encode_reply,
 };
 
-mod broker;
+pub(super) mod broker;
 mod sleep_relay;
 
 /// Everything the guest keeps for the hosted workspace, in memory.
@@ -300,6 +300,9 @@ impl HostedState {
                 if let RestorePhase::AwaitingTokens { generation } = received.restore {
                     received.restore = RestorePhase::ReadyToThaw { generation };
                 }
+            }
+            HostedMessage::OciPull(_) => {
+                anyhow::bail!("OCI pull control messages are refused on a workspace boot");
             }
         }
         self.changed.notify_all();

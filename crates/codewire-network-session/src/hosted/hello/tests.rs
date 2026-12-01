@@ -2,6 +2,7 @@ use super::*;
 
 fn hello(version: u16, token: &str) -> GuestHello {
     GuestHello {
+        purpose: StreamPurpose::Workload,
         version,
         token: Zeroizing::new(token.to_owned()),
         nonce: [7; NONCE_LEN],
@@ -12,10 +13,10 @@ fn hello(version: u16, token: &str) -> GuestHello {
 /// length, then the body.
 fn decode(bytes: &[u8]) -> Result<GuestHello, HelloError> {
     let (prefix, rest) = bytes.split_at(PREFIX_LEN);
-    let version = decode_prefix(prefix.try_into().unwrap())?;
+    let (purpose, version) = decode_prefix(prefix.try_into().unwrap())?;
     let (length, body) = rest.split_at(TOKEN_LEN_LEN);
     assert_eq!(body_len(length.try_into().unwrap())?, body.len());
-    decode_body(version, body)
+    decode_body(purpose, version, body)
 }
 
 /// Every session version a released daemon has sent, oldest first, each with
@@ -127,4 +128,21 @@ fn an_empty_or_oversized_token_is_refused_from_its_length() {
         Err(HelloError::TokenLength(MAX_TOKEN_LEN + 1))
     );
     assert!(hello(NETWORK_PROTOCOL_VERSION, "").encode().is_err());
+}
+
+#[test]
+fn image_pull_hello_uses_distinct_magic_and_round_trips() {
+    let pull = GuestHello {
+        purpose: StreamPurpose::ImagePull,
+        version: NETWORK_PROTOCOL_VERSION,
+        token: Zeroizing::new("a.b.c".to_owned()),
+        nonce: [9; NONCE_LEN],
+    };
+    let encoded = pull.encode().unwrap();
+    assert_eq!(&encoded[..IMAGE_PULL_MAGIC.len()], &IMAGE_PULL_MAGIC);
+    let decoded = decode(&encoded).unwrap();
+    assert_eq!(decoded.purpose, StreamPurpose::ImagePull);
+    assert_eq!(decoded.version, NETWORK_PROTOCOL_VERSION);
+    assert_eq!(decoded.token.as_str(), "a.b.c");
+    assert_eq!(decoded.nonce, [9; NONCE_LEN]);
 }

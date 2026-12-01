@@ -499,6 +499,74 @@ pub enum HostedMessage {
     /// the boot identity and before `CheckpointAction::Thaw` (#6647). Refused
     /// on a running boot.
     RestoreSettings(HostedSettings),
+    /// Once per Phase 1 arbitrary-OCI pull VM (`Seed::for_oci_pull`): carries
+    /// only the image reference, build id, Pod UID, egress stream address,
+    /// optional cluster DNS IP for self-check, and the Pod's egress token.
+    /// Never carries binding or credential tokens.
+    OciPull(HostedOciPull),
+}
+
+/// Phase 1 arbitrary-OCI pull parameters delivered once over the authenticated
+/// hosted control channel to a `Seed::for_oci_pull` guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedOciPull {
+    pub image_reference: String,
+    pub build_id: String,
+    pub pod_uid: Uuid,
+    pub egress_stream_addr: String,
+    #[serde(default)]
+    pub cluster_dns_ip: Option<String>,
+    pub egress_token: String,
+}
+
+impl Drop for HostedOciPull {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.egress_token);
+    }
+}
+
+impl HostedOciPull {
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        let bad = || HostedControlError::InvalidContent;
+        if self.image_reference.is_empty()
+            || self.image_reference.len() > 1024
+            || self
+                .image_reference
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        if crate::image_disk::parse_build_id_hex(&self.build_id).is_none() {
+            return Err(bad());
+        }
+        if self.pod_uid.is_nil() {
+            return Err(bad());
+        }
+        if self
+            .egress_stream_addr
+            .parse::<std::net::SocketAddrV4>()
+            .is_err()
+        {
+            return Err(bad());
+        }
+        if let Some(dns) = self.cluster_dns_ip.as_deref()
+            && dns.parse::<std::net::Ipv4Addr>().is_err()
+        {
+            return Err(bad());
+        }
+        if self.egress_token.is_empty()
+            || self.egress_token.len() > MAX_TOKEN_BYTES
+            || !self
+                .egress_token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
 }
 
 /// Written by guest PID 1 to [`codewire_daemon_proto::HOSTED_DAEMON_RESTORE_SETTINGS_FILE`]
@@ -609,6 +677,7 @@ impl HostedMessage {
             Self::Settings(_) => 1,
             Self::Tokens(_) => 2,
             Self::RestoreSettings(_) => 3,
+            Self::OciPull(_) => 4,
         }
     }
 
@@ -626,6 +695,10 @@ impl HostedMessage {
             Self::Tokens(tokens) => {
                 tokens.validate()?;
                 serde_json::to_vec(tokens)
+            }
+            Self::OciPull(pull) => {
+                pull.validate()?;
+                serde_json::to_vec(pull)
             }
         }
         .map_err(|_| HostedControlError::InvalidContent)?;
@@ -698,11 +771,15 @@ impl HostedMessage {
             3 => Self::RestoreSettings(
                 serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
             ),
+            4 => Self::OciPull(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            ),
             _ => return Err(HostedControlError::InvalidFraming),
         };
         match &message {
             Self::Settings(settings) | Self::RestoreSettings(settings) => settings.validate()?,
             Self::Tokens(tokens) => tokens.validate()?,
+            Self::OciPull(pull) => pull.validate()?,
         }
         Ok(message)
     }
@@ -1008,5 +1085,44 @@ mod tests {
                 server.await.unwrap();
             });
         }
+    }
+
+    #[test]
+    fn oci_pull_message_round_trips_and_validates_fields() {
+        let challenge = [0x42_u8; HOSTED_CHALLENGE_LEN];
+        let pull = HostedOciPull {
+            image_reference: "docker.io/library/alpine:3.21".to_owned(),
+            build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pod_uid: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
+            egress_stream_addr: "10.96.0.10:8089".to_owned(),
+            cluster_dns_ip: Some("10.96.0.10".to_owned()),
+            egress_token: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_owned(),
+        };
+        let frame = HostedMessage::OciPull(pull.clone())
+            .encode(&key(1), &challenge)
+            .unwrap();
+        let decoded = HostedMessage::decode(&frame, &key(1), &challenge).unwrap();
+        assert_eq!(decoded, HostedMessage::OciPull(pull.clone()));
+
+        let mut bad_build = pull.clone();
+        bad_build.build_id = "not-hex".to_owned();
+        assert_eq!(
+            HostedMessage::OciPull(bad_build).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        let mut bad_addr = pull.clone();
+        bad_addr.egress_stream_addr = "not-an-addr".to_owned();
+        assert_eq!(
+            HostedMessage::OciPull(bad_addr).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        let mut empty_token = pull;
+        empty_token.egress_token.clear();
+        assert_eq!(
+            HostedMessage::OciPull(empty_token).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
     }
 }

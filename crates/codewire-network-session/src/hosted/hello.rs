@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 use crate::protocol::NETWORK_PROTOCOL_VERSION;
 
 pub const MAGIC: [u8; 8] = *b"CWEGRS01";
+/// Hello magic for a Phase 1 `standard` arbitrary-OCI image-pull stream.
+/// Accepted only by `cw-egress` builds that understand `StreamPurpose::ImagePull`;
+/// older `cw-egress` instances reject it immediately with `HelloError::Magic`.
+pub const IMAGE_PULL_MAGIC: [u8; 8] = *b"CWEGRP01";
 pub const VERSION_REFUSED_MAGIC: [u8; 8] = *b"CWEGRSV\0";
 pub const NONCE_LEN: usize = 32;
 /// A projected service-account token is a JWT of a few hundred bytes to a
@@ -54,8 +58,29 @@ pub enum HelloError {
     Length { actual: usize, expected: usize },
 }
 
+/// Why the guest opened this egress stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamPurpose {
+    /// Normal hosted workspace daemon stream (`CWEGRS01`).
+    #[default]
+    Workload,
+    /// Phase 1 `standard` arbitrary-OCI image-pull stream (`CWEGRP01`), valid
+    /// only before workspace bind on a fresh `oci-pull` Pod.
+    ImagePull,
+}
+
+impl StreamPurpose {
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::Workload => MAGIC,
+            Self::ImagePull => IMAGE_PULL_MAGIC,
+        }
+    }
+}
+
 /// What the guest sent. The token is wiped when the hello is dropped.
 pub struct GuestHello {
+    pub purpose: StreamPurpose,
     pub version: u16,
     pub token: Zeroizing<String>,
     pub nonce: [u8; NONCE_LEN],
@@ -66,7 +91,7 @@ impl GuestHello {
         let length = checked_token_len(self.token.len())?;
         let mut bytes =
             Vec::with_capacity(PREFIX_LEN + TOKEN_LEN_LEN + self.token.len() + NONCE_LEN);
-        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&self.purpose.magic());
         bytes.extend_from_slice(&self.version.to_le_bytes());
         bytes.extend_from_slice(&length.to_le_bytes());
         bytes.extend_from_slice(self.token.as_bytes());
@@ -77,15 +102,20 @@ impl GuestHello {
 
 /// Reads the magic and the version. [`HelloError::Version`] is the one error
 /// cw-egress answers, with [`VERSION_ANSWER`].
-pub fn decode_prefix(prefix: &[u8; PREFIX_LEN]) -> Result<u16, HelloError> {
-    if prefix[..MAGIC.len()] != MAGIC {
+pub fn decode_prefix(prefix: &[u8; PREFIX_LEN]) -> Result<(StreamPurpose, u16), HelloError> {
+    let magic = &prefix[..MAGIC.len()];
+    let purpose = if magic == MAGIC {
+        StreamPurpose::Workload
+    } else if magic == IMAGE_PULL_MAGIC {
+        StreamPurpose::ImagePull
+    } else {
         return Err(HelloError::Magic);
-    }
+    };
     let version = u16::from_le_bytes([prefix[MAGIC.len()], prefix[MAGIC.len() + 1]]);
     if !ACCEPTED_VERSIONS.contains(&version) {
         return Err(HelloError::Version(version));
     }
-    Ok(version)
+    Ok((purpose, version))
 }
 
 /// Reads the token's length and returns how many bytes follow it: the token
@@ -97,7 +127,11 @@ pub fn body_len(token_len: &[u8; TOKEN_LEN_LEN]) -> Result<usize, HelloError> {
     Ok(length + NONCE_LEN)
 }
 
-pub fn decode_body(version: u16, body: &[u8]) -> Result<GuestHello, HelloError> {
+pub fn decode_body(
+    purpose: StreamPurpose,
+    version: u16,
+    body: &[u8],
+) -> Result<GuestHello, HelloError> {
     let Some(token_len) = body.len().checked_sub(NONCE_LEN) else {
         return Err(HelloError::Length {
             actual: body.len(),
@@ -112,6 +146,7 @@ pub fn decode_body(version: u16, body: &[u8]) -> Result<GuestHello, HelloError> 
         expected: NONCE_LEN,
     })?;
     Ok(GuestHello {
+        purpose,
         version,
         token: Zeroizing::new(token.to_owned()),
         nonce,

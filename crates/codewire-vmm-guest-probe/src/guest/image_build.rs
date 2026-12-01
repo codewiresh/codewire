@@ -114,7 +114,7 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
 
 /// Waits, bounded, until the progress server has written and flushed the
 /// latest stage to the host.
-fn wait_until_ready_served() {
+pub(super) fn wait_until_ready_served() {
     let Some(progress) = BOOT_PROGRESS.get() else {
         return;
     };

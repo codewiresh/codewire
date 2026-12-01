@@ -213,3 +213,91 @@ fn a_guest_token_from_outside_the_sandbox_namespace_is_refused() {
         Err(GuestRefusal::WrongNamespace)
     );
 }
+
+fn image_pull_guest() -> MemberFacts {
+    let mut pod = guest();
+    pod.spec_json = serde_json::json!({"runtimeClassName": RUNTIME_CLASS_STANDARD});
+    pod.annotations.insert(
+        HOSTED_EGRESS_FENCE_REVISION_ANNOTATION.to_owned(),
+        "4".to_owned(),
+    );
+    pod.controllers.push(crate::runtime::ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".to_owned(),
+        kind: "Sandbox".to_owned(),
+        name: "sbx-1".to_owned(),
+        uid: "sbx-uid-1".to_owned(),
+    });
+    pod.containers.push(crate::runtime::ContainerFact {
+        name: "workspace".to_owned(),
+        image: Some("registry.example.com/codewire/pod-runtime@sha256:0".to_owned()),
+        env: vec![
+            crate::runtime::EnvFact {
+                name: POD_RUNTIME_VM_STATE_ENV.to_owned(),
+                value: Some(POD_RUNTIME_VM_STATE_NEW.to_owned()),
+                from_source: false,
+            },
+            crate::runtime::EnvFact {
+                name: POD_RUNTIME_IMAGE_SOURCE_ENV.to_owned(),
+                value: Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL.to_owned()),
+                from_source: false,
+            },
+        ],
+    });
+    pod
+}
+
+#[test]
+fn admit_image_pull_accepts_only_fresh_standard_oci_pull_environment_pods() {
+    assert_eq!(admit_image_pull(&image_pull_guest()), Ok(()));
+
+    let mut commodity = image_pull_guest();
+    commodity.spec_json = serde_json::json!({"runtimeClassName": "commodity"});
+    assert_eq!(
+        admit_image_pull(&commodity),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut unfenced = image_pull_guest();
+    unfenced.annotations.clear();
+    assert_eq!(
+        admit_image_pull(&unfenced),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut warm_label = image_pull_guest();
+    warm_label
+        .labels
+        .insert(MEMBER_POOL_LABEL.to_owned(), "pool-1".to_owned());
+    assert_eq!(
+        admit_image_pull(&warm_label),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut warm_controller = image_pull_guest();
+    warm_controller.controllers[0].kind = "SandboxWarmPool".to_owned();
+    assert_eq!(
+        admit_image_pull(&warm_controller),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut existing = image_pull_guest();
+    existing.containers[0].env[0].value = Some("existing".to_owned());
+    assert_eq!(
+        admit_image_pull(&existing),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut image_disk = image_pull_guest();
+    image_disk.containers[0].env[1].value = Some("image-disk".to_owned());
+    assert_eq!(
+        admit_image_pull(&image_disk),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    let mut from_source = image_pull_guest();
+    from_source.containers[0].env[1].from_source = true;
+    assert_eq!(
+        admit_image_pull(&from_source),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+}

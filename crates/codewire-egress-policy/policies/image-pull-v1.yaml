@@ -1,0 +1,15 @@
+version: 1
+default: deny
+rules:
+  - id: image-pull-public-dns
+    action: allow
+    protocols: [dns]
+    ports: [53]
+    destinations: ["*"]
+    route_classes: [general]
+  - id: image-pull-public-https
+    action: allow
+    protocols: [tcp]
+    ports: [443]
+    cidrs: [0.0.0.0/0, "::/0"]
+    route_classes: [general]

@@ -30,16 +30,18 @@ EGRESS_TRANSPORT_TCP: EgressTransport
 EGRESS_TRANSPORT_UDP: EgressTransport
 
 class AdmitRequest(_message.Message):
-    __slots__ = ("guest_token", "peer_ip", "front_door_hosts", "bound_routes")
+    __slots__ = ("guest_token", "peer_ip", "front_door_hosts", "bound_routes", "image_pull")
     GUEST_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEER_IP_FIELD_NUMBER: _ClassVar[int]
     FRONT_DOOR_HOSTS_FIELD_NUMBER: _ClassVar[int]
     BOUND_ROUTES_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_PULL_FIELD_NUMBER: _ClassVar[int]
     guest_token: str
     peer_ip: str
     front_door_hosts: _containers.RepeatedCompositeFieldContainer[InterceptionBinding]
     bound_routes: bool
-    def __init__(self, guest_token: _Optional[str] = ..., peer_ip: _Optional[str] = ..., front_door_hosts: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ..., bound_routes: _Optional[bool] = ...) -> None: ...
+    image_pull: bool
+    def __init__(self, guest_token: _Optional[str] = ..., peer_ip: _Optional[str] = ..., front_door_hosts: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ..., bound_routes: _Optional[bool] = ..., image_pull: _Optional[bool] = ...) -> None: ...
 
 class AdmitResponse(_message.Message):
     __slots__ = ("pod_uid", "assignment", "pod_name", "ca_certificate_der")
@@ -54,12 +56,14 @@ class AdmitResponse(_message.Message):
     def __init__(self, pod_uid: _Optional[str] = ..., assignment: _Optional[_Union[EgressAssignment, _Mapping]] = ..., pod_name: _Optional[str] = ..., ca_certificate_der: _Optional[bytes] = ...) -> None: ...
 
 class WatchAssignmentRequest(_message.Message):
-    __slots__ = ("pod_uid", "pod_name")
+    __slots__ = ("pod_uid", "pod_name", "image_pull")
     POD_UID_FIELD_NUMBER: _ClassVar[int]
     POD_NAME_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_PULL_FIELD_NUMBER: _ClassVar[int]
     pod_uid: str
     pod_name: str
-    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ...) -> None: ...
+    image_pull: bool
+    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ..., image_pull: _Optional[bool] = ...) -> None: ...
 
 class WatchAssignmentResponse(_message.Message):
     __slots__ = ("assignment",)
@@ -78,8 +82,10 @@ class EgressAssignment(_message.Message):
     def __init__(self, unbound: _Optional[_Union[UnboundAssignment, _Mapping]] = ..., bound: _Optional[_Union[BoundAssignment, _Mapping]] = ..., platform_allows: _Optional[_Iterable[_Union[PlatformAllow, _Mapping]]] = ...) -> None: ...
 
 class UnboundAssignment(_message.Message):
-    __slots__ = ()
-    def __init__(self) -> None: ...
+    __slots__ = ("image_pull_policy",)
+    IMAGE_PULL_POLICY_FIELD_NUMBER: _ClassVar[int]
+    image_pull_policy: EgressPolicyRevision
+    def __init__(self, image_pull_policy: _Optional[_Union[EgressPolicyRevision, _Mapping]] = ...) -> None: ...
 
 class BoundAssignment(_message.Message):
     __slots__ = ("environment_id", "operation_generation", "policy", "interception", "interception_bindings")

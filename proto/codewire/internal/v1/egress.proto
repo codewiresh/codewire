@@ -102,6 +102,10 @@ message AdmitRequest {
   // bind of a Pod whose selection binds a secret's host unless its latest
   // admission said true; a cw-egress older than this field sends false.
   bool bound_routes = 4;
+  // Whether the guest opened a Phase 1 arbitrary-OCI image-pull stream
+  // (CWEGRP01). Admitted only when the attested Pod is an unbound, non-warm-pool
+  // standard Pod with CODEWIRE_VM_STATE=new and CODEWIRE_IMAGE_SOURCE=oci-pull.
+  bool image_pull = 5;
 }
 
 message AdmitResponse {
@@ -121,6 +125,8 @@ message AdmitResponse {
 message WatchAssignmentRequest {
   string pod_uid = 1;
   string pod_name = 2;
+  // Whether the watched stream was admitted as a Phase 1 image-pull stream.
+  bool image_pull = 3;
 }
 
 message WatchAssignmentResponse {
@@ -140,7 +146,12 @@ message EgressAssignment {
   repeated PlatformAllow platform_allows = 3;
 }
 
-message UnboundAssignment {}
+message UnboundAssignment {
+  // Set only for an admitted Phase 1 arbitrary-OCI image-pull stream: the
+  // scoped public DNS + HTTPS-443 policy enforced before workspace bind.
+  // Unset for every normal unbound stream, which enforces `locked`.
+  EgressPolicyRevision image_pull_policy = 1;
+}
 
 message BoundAssignment {
   string environment_id = 1;

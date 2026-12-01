@@ -16,6 +16,8 @@ mod error_report;
 #[doc(hidden)]
 pub mod fuzzing;
 #[cfg(target_os = "linux")]
+mod guest_oci_pull;
+#[cfg(target_os = "linux")]
 mod hosted_access;
 #[cfg(unix)]
 mod hosted_binding;
@@ -659,6 +661,11 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(name = "__pod-runtime-prepare-catalog", hide = true)]
     PodRuntimePrepareCatalog,
+    /// Isolated Phase 1 arbitrary-OCI pull+unpack helper invoked by guest init
+    /// inside a `Seed::for_oci_pull` VM.
+    #[cfg(target_os = "linux")]
+    #[command(name = "__guest-oci-pull", hide = true)]
+    GuestOciPull(guest_oci_pull::GuestOciPullArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__native-network-worker", hide = true)]
     NativeNetworkWorker(NativeNetworkWorkerArgs),
@@ -1193,6 +1200,8 @@ where
                 .map(drop)
                 .map_err(anyhow::Error::from)
         }
+        #[cfg(target_os = "linux")]
+        Command::GuestOciPull(args) => guest_oci_pull::run(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::NativeNetworkWorker(args) => run_native_network_worker(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]

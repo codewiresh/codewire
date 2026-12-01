@@ -7,7 +7,9 @@
 
 use codewire_access::{FrontDoorHost, INTERCEPT_PORT, ManagedCredentialClients, front_door_hosts};
 use codewire_egress_policy::intercept::{InterceptBinding, MAX_INTERCEPT_BINDINGS};
-use codewire_egress_policy::{BuiltinPolicy, CompiledPolicy, PolicyError};
+use codewire_egress_policy::{
+    BuiltinPolicy, CompiledPolicy, IMAGE_PULL_POLICY_REFERENCE, PolicyError,
+};
 use sqlx::PgPool;
 use thiserror::Error;
 
@@ -205,6 +207,15 @@ fn compiled(name: &str, policy: &CompiledPolicy) -> Result<AssignedPolicy, Assig
         document: policy.canonical_json()?,
         digest: *policy.digest().as_bytes(),
     })
+}
+
+/// The scoped public DNS + HTTPS-443 policy assigned to an unbound Phase 1
+/// `standard` arbitrary-OCI image-pull stream.
+pub fn image_pull_policy() -> Result<AssignedPolicy, AssignmentError> {
+    compiled(
+        IMAGE_PULL_POLICY_REFERENCE,
+        &CompiledPolicy::image_pull_https(),
+    )
 }
 
 #[cfg(test)]

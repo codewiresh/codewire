@@ -16,7 +16,7 @@ const MAKE_BOUND: Duration = Duration::from_secs(10);
 
 /// Makes `cwegress0` and its routing in the workspace's network namespace,
 /// owned by `uid`, and waits until both are made or one fails.
-pub(super) fn make_egress_path(uid: u32) -> Result<()> {
+pub(in crate::guest) fn make_egress_path(uid: u32) -> Result<()> {
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("codewire-hosted-egress-path".to_owned())

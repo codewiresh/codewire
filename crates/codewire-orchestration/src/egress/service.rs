@@ -16,7 +16,7 @@ use codewire_proto::codewire::internal::v1::{
     EgressService, FrontDoorSessionRequest, FrontDoorSessionResponse, InterceptionBinding,
     PlatformAllow, ReportEnforcementRequest, ReportEnforcementResponse, ReportRecordsRequest,
     ReportRecordsResponse, SignInterceptionLeavesRequest, SignInterceptionLeavesResponse,
-    WatchAssignmentRequest, WatchAssignmentResponse,
+    UnboundAssignment, WatchAssignmentRequest, WatchAssignmentResponse,
 };
 use codewire_server_core::pod_identity::PodIdentityError;
 use connectrpc::{
@@ -29,7 +29,8 @@ use codewire_egress_node::replacement::StartLimiter;
 
 use super::admission::{self, CallerUse, Reviewed};
 use super::assignment::{
-    AssignedPolicy, Intercept, environment_policy, interception_bindings, with_bound_hosts,
+    AssignedPolicy, Intercept, environment_policy, image_pull_policy, interception_bindings,
+    with_bound_hosts,
 };
 use super::front_door_hosts;
 use super::lockdown;
@@ -129,6 +130,7 @@ struct EgressConnectService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Assignment {
     Unbound,
+    ImagePull(AssignedPolicy),
     Bound {
         environment_id: String,
         operation_generation: i64,
@@ -482,8 +484,24 @@ impl EgressServiceState {
         &self,
         guest: &GuestPod,
         bound_to: Option<&str>,
+        image_pull: bool,
     ) -> Result<Watched, ConnectError> {
         let binding = self.live_binding(guest).await?;
+        if image_pull {
+            if binding.is_some() {
+                return Err(denied());
+            }
+            let facts = self
+                .attestation
+                .attested_pod(&guest.namespace, &guest.name)
+                .await
+                .map_err(|error| unavailable("read the guest Pod", error))?
+                .ok_or_else(denied)?;
+            admission::admit_image_pull(&facts).map_err(|_| denied())?;
+            let policy = image_pull_policy()
+                .map_err(|error| unavailable("compile the image-pull policy", error))?;
+            return Ok(Watched::Assignment(Assignment::ImagePull(policy)));
+        }
         if let Some(binding) = &binding
             && bound_to != Some(binding.environment_id.as_str())
         {
@@ -639,6 +657,17 @@ impl EgressServiceState {
     fn proto(&self, assignment: &Assignment) -> EgressAssignment {
         let binding = match assignment {
             Assignment::Unbound => Binding::Unbound(Box::default()),
+            Assignment::ImagePull(policy) => Binding::Unbound(Box::new(UnboundAssignment {
+                image_pull_policy: Some(EgressPolicyRevision {
+                    reference: policy.name.clone(),
+                    revision: policy.revision,
+                    document: policy.document.clone(),
+                    digest: policy.digest.to_vec(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })),
             Assignment::Bound {
                 environment_id,
                 operation_generation,
@@ -704,6 +733,7 @@ struct Watch {
     state: Arc<EgressServiceState>,
     caller: Caller,
     guest: GuestPod,
+    image_pull: bool,
     sent: Option<Assignment>,
     next: Option<Assignment>,
     /// When the bound assignment now withheld was first refused.
@@ -741,9 +771,11 @@ impl Watch {
             }
             self.read_failures = 0;
             // A failed read keeps the last assignment; cw-egress enforces it.
+            // A permission refusal (e.g., an image-pull Pod became bound) ends
+            // the stream immediately.
             match self
                 .state
-                .watched_assignment(&self.guest, self.bound_to())
+                .watched_assignment(&self.guest, self.bound_to(), self.image_pull)
                 .await
             {
                 Ok(watched) => {
@@ -751,6 +783,10 @@ impl Watch {
                         self.ended = true;
                         return Some((Err(error), self));
                     }
+                }
+                Err(error) if error.code == connectrpc::ErrorCode::PermissionDenied => {
+                    self.ended = true;
+                    return Some((Err(error), self));
                 }
                 Err(error) => tracing::warn!(?error, "egress watch kept the last assignment"),
             }
@@ -771,7 +807,7 @@ impl Watch {
     fn bound_to(&self) -> Option<&str> {
         match &self.sent {
             Some(Assignment::Bound { environment_id, .. }) => Some(environment_id),
-            Some(Assignment::Unbound) | None => None,
+            Some(Assignment::Unbound | Assignment::ImagePull(_)) | None => None,
         }
     }
 
@@ -894,6 +930,27 @@ impl EgressService for EgressConnectService {
             tracing::info!(?refusal, pod = %guest.name, "egress stream refused");
             denied()
         })?;
+        if request.image_pull {
+            admission::admit_image_pull(&facts).map_err(|refusal| {
+                tracing::info!(?refusal, pod = %guest.name, "image-pull egress stream refused");
+                denied()
+            })?;
+            if self.state.live_binding(&guest).await?.is_some() {
+                tracing::info!(pod = %guest.name, "image-pull egress stream refused for bound Pod");
+                return Err(denied());
+            }
+            let policy = image_pull_policy()
+                .map_err(|error| unavailable("compile the image-pull policy", error))?;
+            // Phase 1 image-pull streams never touch front-door host reports
+            // or the Pod's interception trust record; Phase 2 owns both.
+            return connectrpc::Response::ok(AdmitResponse {
+                pod_uid: guest.uid,
+                pod_name: guest.name,
+                assignment: Some(self.state.proto(&Assignment::ImagePull(policy))).into(),
+                ca_certificate_der: Vec::new(),
+                ..Default::default()
+            });
+        }
         // What this cw-egress's front door serves (#6290), and whether it
         // serves bound-secret routes (#4003), kept for the Pod's first bind;
         // an unreadable report keeps nothing, so that bind waits.
@@ -954,11 +1011,15 @@ impl EgressService for EgressConnectService {
         let request = request.view();
         let guest = self.state.named_guest(request.pod_name, request.pod_uid);
         self.state.guest_on_node(&guest, &caller.node).await?;
-        let first = self.state.watched_assignment(&guest, None).await?;
+        let first = self
+            .state
+            .watched_assignment(&guest, None, request.image_pull)
+            .await?;
         let mut watch = Watch {
             state: Arc::clone(&self.state),
             caller,
             guest,
+            image_pull: request.image_pull,
             sent: None,
             next: None,
             withheld_since: None,

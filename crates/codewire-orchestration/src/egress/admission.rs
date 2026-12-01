@@ -9,11 +9,16 @@
 
 use std::net::IpAddr;
 
-use codewire_daemon_proto::{EGRESS_NODE_SERVICE_ACCOUNT, SANDBOX_SERVICE_ACCOUNT};
+use codewire_daemon_proto::{
+    EGRESS_NODE_SERVICE_ACCOUNT, POD_RUNTIME_IMAGE_SOURCE_ENV, POD_RUNTIME_IMAGE_SOURCE_OCI_PULL,
+    POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_NEW, SANDBOX_SERVICE_ACCOUNT,
+};
 use codewire_server_core::pod_identity::VerifiedPodIdentity;
 
 use crate::runtime::MemberFacts;
 use crate::sandbox::LABEL_TYPE;
+use crate::sandbox::template::{HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, RUNTIME_CLASS_STANDARD};
+use crate::sandbox::warm_pool::MEMBER_POOL_LABEL;
 use crate::workspace_binding::authorize::peer_is_pod;
 
 /// The Pod label orchestration renders on every broker-mode sandbox at
@@ -73,6 +78,8 @@ pub enum GuestRefusal {
     PodOnAnotherNode,
     PeerIsNotThePod,
     NotBrokerMode,
+    /// The Pod is not eligible for a Phase 1 arbitrary-OCI image-pull stream.
+    NotImagePullPod,
 }
 
 /// The caller's node, from its own reviewed token and live Pod: never from a
@@ -150,6 +157,60 @@ pub fn admit_guest(
     guest_on_node(identity, guest, caller_node, sandbox_namespace)?;
     if !peer_is_pod(guest, peer) {
         return Err(GuestRefusal::PeerIsNotThePod);
+    }
+    Ok(())
+}
+
+/// Checks whether an already-admitted broker-mode Pod is eligible for a Phase 1
+/// arbitrary-OCI image-pull stream before workspace bind:
+/// - `runtimeClassName == "standard"` with the egress fence annotation
+/// - owned by an environment `Sandbox` (never a warm-pool member)
+/// - `workspace` container carries literal `CODEWIRE_VM_STATE=new` and
+///   `CODEWIRE_IMAGE_SOURCE=oci-pull`.
+pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
+    if !guest.has_spec {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    let runtime_class = guest
+        .spec_json
+        .get("runtimeClassName")
+        .and_then(serde_json::Value::as_str);
+    if runtime_class != Some(RUNTIME_CLASS_STANDARD) {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    if !guest
+        .annotations
+        .contains_key(HOSTED_EGRESS_FENCE_REVISION_ANNOTATION)
+    {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    if guest.labels.contains_key(MEMBER_POOL_LABEL)
+        || !guest.controllers.iter().any(|c| c.kind == "Sandbox")
+        || guest
+            .controllers
+            .iter()
+            .any(|c| c.kind == "SandboxWarmPool")
+    {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    let Some(workspace) = guest
+        .containers
+        .iter()
+        .find(|container| container.name == "workspace")
+    else {
+        return Err(GuestRefusal::NotImagePullPod);
+    };
+    let literal_env = |name: &str| -> Option<&str> {
+        workspace
+            .env
+            .iter()
+            .find(|env| env.name == name && !env.from_source)
+            .and_then(|env| env.value.as_deref())
+    };
+    if literal_env(POD_RUNTIME_VM_STATE_ENV) != Some(POD_RUNTIME_VM_STATE_NEW)
+        || literal_env(POD_RUNTIME_IMAGE_SOURCE_ENV) != Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL)
+    {
+        return Err(GuestRefusal::NotImagePullPod);
     }
     Ok(())
 }

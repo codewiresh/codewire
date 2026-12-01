@@ -31,7 +31,8 @@ async fn fake_egress(listener: TcpListener, answer: Reply) -> (String, [u8; NONC
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut prefix = [0_u8; PREFIX_LEN];
     stream.read_exact(&mut prefix).await.unwrap();
-    let version = decode_prefix(&prefix).unwrap();
+    let (purpose, version) = decode_prefix(&prefix).unwrap();
+    assert_eq!(purpose, StreamPurpose::Workload);
     assert_eq!(version, NETWORK_PROTOCOL_VERSION);
     if let Reply::VersionRefused = answer {
         stream.write_all(&VERSION_ANSWER).await.unwrap();
@@ -41,7 +42,7 @@ async fn fake_egress(listener: TcpListener, answer: Reply) -> (String, [u8; NONC
     stream.read_exact(&mut token_len).await.unwrap();
     let mut body = vec![0_u8; body_len(&token_len).unwrap()];
     stream.read_exact(&mut body).await.unwrap();
-    let hello = decode_body(version, &body).unwrap();
+    let hello = decode_body(purpose, version, &body).unwrap();
     let node_nonce = [7_u8; NONCE_LEN];
     let mut reply = encode_answer(&node_nonce);
     if let Reply::WrongMagic = answer {
@@ -110,6 +111,7 @@ async fn connector(token: Option<&str>, bound: Duration) -> (PodConnector, TcpLi
         token_path,
         pod_uid: POD,
         bound,
+        purpose: StreamPurpose::Workload,
         // Loopback stands in for the Pod interface.
         interface: "lo",
     };

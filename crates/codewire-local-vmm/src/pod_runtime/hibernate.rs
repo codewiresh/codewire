@@ -400,12 +400,16 @@ pub(super) fn clear_hibernate_artifacts(engine_root: &Path) {
 pub(super) fn admit_hibernate_restore(
     engine_root: &Path,
     settings: &PodSettings,
+    image_disk_id: &str,
+    build_id: &str,
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
     let result = admit_hibernate_restore_inner(
         engine_root,
         settings,
+        image_disk_id,
+        build_id,
         expected_generation,
         current_vmm_sha256,
     );
@@ -444,6 +448,8 @@ fn consume_generation_guard_with(
 fn admit_hibernate_restore_inner(
     engine_root: &Path,
     settings: &PodSettings,
+    image_disk_id: &str,
+    build_id: &str,
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
@@ -486,7 +492,7 @@ fn admit_hibernate_restore_inner(
     if settings.runtime_image_digest.as_deref() != Some(record.runtime_image_digest.as_str()) {
         return Err(FallbackReason::RuntimeImageDigestMismatch);
     }
-    if record.image_disk_id != settings.image_disk_id || record.build_id != settings.build_id {
+    if record.image_disk_id != image_disk_id || record.build_id != build_id {
         return Err(FallbackReason::ImageDiskMismatch);
     }
     if record.vcpus != settings.vcpus
@@ -568,6 +574,8 @@ fn sha256_regular_file(path: &Path) -> io::Result<String> {
 /// Builds a [`HibernateRecord`] from a completed [`crate::runner::Hibernation`].
 pub(super) fn build_record(
     settings: &PodSettings,
+    image_disk_id: &str,
+    build_id: &str,
     restore_generation: u64,
     vmm_sha256: String,
     runtime_image_digest: String,
@@ -586,8 +594,8 @@ pub(super) fn build_record(
         vmm_sha256,
         runtime_image_digest,
         workspace_image: settings.workspace_image.clone(),
-        image_disk_id: settings.image_disk_id.clone(),
-        build_id: settings.build_id.clone(),
+        image_disk_id: image_disk_id.to_owned(),
+        build_id: build_id.to_owned(),
         vcpus: settings.vcpus,
         memory_mib: settings.memory_mib,
         egress_mode: egress_mode_str(settings.egress_mode).to_owned(),
@@ -746,8 +754,10 @@ mod tests {
             state_disk_bytes: 20 * 1024 * 1024 * 1024,
             docker_disk_bytes: None,
             workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
-            image_disk_id: "1".repeat(64),
-            build_id: "2".repeat(32),
+            image_source: super::super::PodImageSource::ImageDisk {
+                image_disk_id: "1".repeat(64),
+                build_id: "2".repeat(32),
+            },
             platform_peers: Vec::new(),
             udp_peers: Vec::new(),
             vm_state: super::super::VmState::Existing,
@@ -755,6 +765,18 @@ mod tests {
             workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
             restore_generation: Some(5),
             runtime_image_digest: runtime_digest.map(str::to_owned),
+        }
+    }
+
+    fn disk_ids(settings: &PodSettings) -> (&str, &str) {
+        match &settings.image_source {
+            super::super::PodImageSource::ImageDisk {
+                image_disk_id,
+                build_id,
+            } => (image_disk_id.as_str(), build_id.as_str()),
+            super::super::PodImageSource::OciPull => {
+                (crate::image_disk::CUSTOM_IMAGE_DISK_ID_SENTINEL, "")
+            }
         }
     }
 
@@ -778,6 +800,7 @@ mod tests {
         for name in CHECKPOINT_VMM_FILES {
             fs::set_permissions(ckpt_in.join(name), fs::Permissions::from_mode(0o400)).unwrap();
         }
+        let (image_disk_id, build_id) = disk_ids(settings);
         let restore = RestoreBoot {
             checkpoint_id: uuid::Uuid::new_v4(),
             source_environment_id: POD_VM_ID,
@@ -795,14 +818,16 @@ mod tests {
             daemon_vsock_port: 7777,
             intercept: false,
             image_disk: Some(CheckpointImageDisk {
-                image_disk_id: settings.image_disk_id.clone(),
-                build_id: settings.build_id.clone(),
+                image_disk_id: image_disk_id.to_owned(),
+                build_id: build_id.to_owned(),
             }),
             bound_secrets: Default::default(),
             state_identity: None,
         };
         let record = build_record(
             settings,
+            image_disk_id,
+            build_id,
             restore_generation,
             vmm_sha256.to_owned(),
             runtime_digest.to_owned(),
@@ -819,8 +844,11 @@ mod tests {
         let settings = sample_settings(Some(&runtime_digest));
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
 
+        let (disk_id, build_id) = disk_ids(&settings);
         // First admission succeeds and consumes the external generation guard.
-        let admitted = admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha).unwrap();
+        let admitted =
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
+                .unwrap();
         assert_eq!(admitted.restore_generation, 5);
         assert!(
             !engine
@@ -838,7 +866,9 @@ mod tests {
 
         // Second attempt (e.g. Pod restarted with same restore generation) is
         // refused with GenerationConsumed and cleans up artifacts.
-        let second = admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha).unwrap_err();
+        let second =
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
+                .unwrap_err();
         assert_eq!(second, FallbackReason::GenerationConsumed);
         assert!(!checkpoints_in_dir(engine.path()).exists());
         assert!(!engine.path().join(HIBERNATE_DIR_NAME).exists());
@@ -851,11 +881,13 @@ mod tests {
         let vmm_sha = "d".repeat(64);
         let other_vmm = "f".repeat(64);
         let settings = sample_settings(Some(&runtime_digest));
+        let (disk_id, build_id) = disk_ids(&settings);
 
         // 1. VMM digest mismatch
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, 5, &other_vmm).unwrap_err(),
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &other_vmm)
+                .unwrap_err(),
             FallbackReason::VmmDigestMismatch
         );
         assert!(!checkpoints_in_dir(engine.path()).exists());
@@ -864,17 +896,32 @@ mod tests {
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
         let mismatched_runtime = sample_settings(Some(&other_runtime));
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &mismatched_runtime, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &mismatched_runtime,
+                disk_id,
+                build_id,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::RuntimeImageDigestMismatch
         );
         assert!(!checkpoints_in_dir(engine.path()).exists());
 
         // 3. Rebuilt image disk mismatch
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
-        let mut rebuilt = settings.clone();
-        rebuilt.build_id = "9".repeat(32);
+        let rebuilt_build_id = "9".repeat(32);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &rebuilt, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                &rebuilt_build_id,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::ImageDiskMismatch
         );
 
@@ -883,7 +930,8 @@ mod tests {
         let mut resized = settings.clone();
         resized.memory_mib = 8192;
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &resized, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(engine.path(), &resized, disk_id, build_id, 5, &vmm_sha)
+                .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
 
@@ -893,7 +941,8 @@ mod tests {
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&cfg, b"corrupted").unwrap();
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
+                .unwrap_err(),
             FallbackReason::DamagedMemoryFile
         );
         assert!(!checkpoints_in_dir(engine.path()).exists());
@@ -901,7 +950,8 @@ mod tests {
         // 6. Wrong expected generation
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, 6, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 6, &vmm_sha)
+                .unwrap_err(),
             FallbackReason::GenerationMismatch
         );
     }
@@ -961,8 +1011,10 @@ mod tests {
         // Read-only hibernate/ directory fails closed on non-root runs (root
         // bypasses DAC write checks on 0o500 directories).
         if unsafe { libc::geteuid() } != 0 {
+            let (disk_id, build_id) = disk_ids(&settings);
             fs::set_permissions(&hib_dir, fs::Permissions::from_mode(0o500)).unwrap();
-            let outcome = admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha);
+            let outcome =
+                admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha);
             fs::set_permissions(&hib_dir, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(outcome.is_err());
         }
@@ -1027,8 +1079,10 @@ mod tests {
         file.set_len(settings.state_disk_bytes - 1024 * 1024)
             .unwrap();
 
+        let (disk_id, build_id) = disk_ids(&settings);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
+                .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
 
@@ -1044,7 +1098,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            admit_hibernate_restore(engine2.path(), &settings, 5, &vmm_sha).unwrap_err(),
+            admit_hibernate_restore(engine2.path(), &settings, disk_id, build_id, 5, &vmm_sha)
+                .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
     }

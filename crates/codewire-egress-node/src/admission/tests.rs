@@ -42,18 +42,30 @@ impl Admits for Fake {
         &self,
         guest_token: &str,
         _peer: IpAddr,
+        purpose: StreamPurpose,
     ) -> impl Future<Output = Result<Admitted, CallError>> + Send {
         self.admits.fetch_add(1, Ordering::SeqCst);
         let answer = if self.refuse || guest_token != TOKEN {
             Err(CallError::Refused)
         } else {
+            let assignment = match purpose {
+                StreamPurpose::Workload => Ok(Assignment::Unbound {
+                    platform: Vec::new(),
+                }),
+                StreamPurpose::ImagePull => Ok(Assignment::ImagePull {
+                    policy: Box::new(crate::orchestration::AssignedPolicy {
+                        reference: codewire_egress_policy::IMAGE_PULL_POLICY_REFERENCE.into(),
+                        revision: 0,
+                        policy: codewire_egress_policy::CompiledPolicy::image_pull_https(),
+                    }),
+                    platform: Vec::new(),
+                }),
+            };
             Ok(Admitted {
                 trust: codewire_network_session::EgressTrust::None,
                 pod_uid: POD.to_string(),
                 pod_name: "workspace".into(),
-                assignment: Ok(Assignment::Unbound {
-                    platform: Vec::new(),
-                }),
+                assignment,
             })
         };
         std::future::ready(answer)
@@ -63,6 +75,7 @@ impl Admits for Fake {
         &self,
         _pod_uid: &str,
         _pod_name: &str,
+        _purpose: StreamPurpose,
         mut on_change: impl FnMut(Result<Assignment, AssignmentError>) + Send,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
         self.watches.fetch_add(1, Ordering::SeqCst);
@@ -148,6 +161,7 @@ async fn closed_without_answer(guest: &mut TcpStream) -> bool {
 
 fn guest_hello(token: &str) -> Vec<u8> {
     GuestHello {
+        purpose: StreamPurpose::Workload,
         version: NETWORK_PROTOCOL_VERSION,
         token: Zeroizing::new(token.to_owned()),
         nonce: [7; NONCE_LEN],
@@ -302,6 +316,7 @@ async fn a_lost_watch_is_opened_again_and_a_watch_orchestration_ends_closes_the_
         Arc::clone(&fake),
         POD.to_string(),
         "workspace".into(),
+        StreamPurpose::Workload,
         changes,
     ));
     following.await.unwrap();
@@ -328,6 +343,7 @@ async fn follow(ends: Vec<Result<(), CallError>>, delivers: Vec<bool>) -> (usize
             Arc::clone(&fake),
             POD.to_string(),
             "workspace".into(),
+            StreamPurpose::Workload,
             changes,
         ),
     )
@@ -370,4 +386,26 @@ async fn stopping_admission_closes_the_supervisors_channel() {
     running.stop.cancel();
     running.serving.await.unwrap();
     assert!(running.admitted.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn image_pull_hello_admits_with_image_pull_assignment() {
+    let fake = Fake::admitting();
+    let mut running = running(&fake).await;
+    let mut guest = TcpStream::connect(running.address).await.unwrap();
+    let hello = GuestHello {
+        purpose: StreamPurpose::ImagePull,
+        version: NETWORK_PROTOCOL_VERSION,
+        token: Zeroizing::new(TOKEN.to_owned()),
+        nonce: [11; NONCE_LEN],
+    }
+    .encode()
+    .unwrap();
+    guest.write_all(&hello).await.unwrap();
+    let Answer::Admitted { .. } = read_answer(&mut guest).await else {
+        panic!("expected image-pull stream to be admitted");
+    };
+    let stream = running.admitted.recv().await.unwrap();
+    assert!(matches!(stream.assignment, Assignment::ImagePull { .. }));
+    running.stop.cancel();
 }

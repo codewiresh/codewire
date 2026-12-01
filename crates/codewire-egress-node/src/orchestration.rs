@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use codewire_egress_front_door_bridge::{INTERCEPT_PORT, RouteTable};
 use codewire_egress_policy::{CompiledPolicy, PolicyDigest, PolicyDocument};
+use codewire_network_session::hosted::hello::StreamPurpose;
 use codewire_network_session::{EgressTrust, MAX_EGRESS_TRUST_BYTES};
 use codewire_proto::codewire::internal::v1::__buffa::oneof::egress_assignment::Binding;
 use codewire_proto::codewire::internal::v1::{
@@ -57,6 +58,12 @@ pub struct AssignedPolicy {
 pub enum Assignment {
     /// An identity-free warm member: platform allows only.
     Unbound { platform: Vec<PlatformAllow> },
+    /// A Phase 1 `standard` arbitrary-OCI image-pull stream before workspace
+    /// bind: scoped public DNS + HTTPS-443 policy, no interception.
+    ImagePull {
+        policy: Box<AssignedPolicy>,
+        platform: Vec<PlatformAllow>,
+    },
     Bound {
         environment_id: String,
         operation_generation: i64,
@@ -105,34 +112,46 @@ pub fn assignment(assignment: &EgressAssignment) -> Result<Assignment, Assignmen
         .as_ref()
         .ok_or(AssignmentError::Missing)?
     {
-        Binding::Unbound(_) => Ok(Assignment::Unbound { platform }),
+        Binding::Unbound(unbound) => match unbound.image_pull_policy.as_option() {
+            Some(revision) => Ok(Assignment::ImagePull {
+                policy: Box::new(parse_policy_revision(revision)?),
+                platform,
+            }),
+            None => Ok(Assignment::Unbound { platform }),
+        },
         Binding::Bound(bound) => {
             let revision = bound.policy.as_option().ok_or(AssignmentError::Missing)?;
-            let document: PolicyDocument = serde_json::from_slice(&revision.document)
-                .map_err(|_| AssignmentError::Document)?;
-            let policy =
-                CompiledPolicy::compile(document).map_err(|_| AssignmentError::Document)?;
-            let digest: [u8; 32] = revision
-                .digest
-                .as_slice()
-                .try_into()
-                .map_err(|_| AssignmentError::DigestMismatch)?;
-            if policy.digest() != PolicyDigest::from_bytes(digest) {
-                return Err(AssignmentError::DigestMismatch);
-            }
+            let policy = parse_policy_revision(revision)?;
             Ok(Assignment::Bound {
                 environment_id: bound.environment_id.clone(),
                 operation_generation: bound.operation_generation,
-                policy: Box::new(AssignedPolicy {
-                    reference: revision.reference.clone(),
-                    revision: revision.revision,
-                    policy,
-                }),
+                policy: Box::new(policy),
                 platform,
                 interception: Box::new(interception(bound)),
             })
         }
     }
+}
+
+fn parse_policy_revision(
+    revision: &codewire_proto::codewire::internal::v1::EgressPolicyRevision,
+) -> Result<AssignedPolicy, AssignmentError> {
+    let document: PolicyDocument =
+        serde_json::from_slice(&revision.document).map_err(|_| AssignmentError::Document)?;
+    let policy = CompiledPolicy::compile(document).map_err(|_| AssignmentError::Document)?;
+    let digest: [u8; 32] = revision
+        .digest
+        .as_slice()
+        .try_into()
+        .map_err(|_| AssignmentError::DigestMismatch)?;
+    if policy.digest() != PolicyDigest::from_bytes(digest) {
+        return Err(AssignmentError::DigestMismatch);
+    }
+    Ok(AssignedPolicy {
+        reference: revision.reference.clone(),
+        revision: revision.revision,
+        policy,
+    })
 }
 
 /// An admitted stream's Pod.
@@ -225,7 +244,12 @@ impl Orchestration {
     }
 
     /// Asks orchestration to admit a guest's stream from `peer`.
-    pub async fn admit(&self, guest_token: &str, peer: IpAddr) -> Result<Admitted, CallError> {
+    pub async fn admit(
+        &self,
+        guest_token: &str,
+        peer: IpAddr,
+        purpose: StreamPurpose,
+    ) -> Result<Admitted, CallError> {
         let response = self
             .client()?
             .admit_with_options(
@@ -234,6 +258,7 @@ impl Orchestration {
                     peer_ip: peer.to_string(),
                     front_door_hosts: front_door_hosts(),
                     bound_routes: BOUND_ROUTES,
+                    image_pull: purpose == StreamPurpose::ImagePull,
                     ..Default::default()
                 },
                 self.options()?,
@@ -261,6 +286,7 @@ impl Orchestration {
         &self,
         pod_uid: &str,
         pod_name: &str,
+        purpose: StreamPurpose,
         mut on_change: impl FnMut(Result<Assignment, AssignmentError>),
     ) -> Result<(), CallError> {
         let mut stream = self
@@ -269,6 +295,7 @@ impl Orchestration {
                 WatchAssignmentRequest {
                     pod_uid: pod_uid.to_owned(),
                     pod_name: pod_name.to_owned(),
+                    image_pull: purpose == StreamPurpose::ImagePull,
                     ..Default::default()
                 },
                 // A deadline bounds the whole stream, so the unary one would
@@ -506,6 +533,65 @@ mod tests {
             assignment(&EgressAssignment::default()).unwrap_err(),
             AssignmentError::Missing
         );
+    }
+
+    #[test]
+    fn an_unbound_assignment_with_image_pull_policy_compiles_and_verifies_digest() {
+        let pull = CompiledPolicy::image_pull_https();
+        let document = pull.canonical_json().unwrap();
+        let digest = pull.digest().as_bytes().to_vec();
+        let valid = EgressAssignment {
+            binding: Some(Binding::Unbound(Box::new(
+                codewire_proto::codewire::internal::v1::UnboundAssignment {
+                    image_pull_policy: Some(EgressPolicyRevision {
+                        reference: codewire_egress_policy::IMAGE_PULL_POLICY_REFERENCE.into(),
+                        revision: 0,
+                        document: document.clone(),
+                        digest,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            ))),
+            platform_allows: platform(),
+            ..Default::default()
+        };
+        let Assignment::ImagePull { policy, platform } = assignment(&valid).unwrap() else {
+            panic!("expected ImagePull assignment");
+        };
+        assert_eq!(policy.policy.digest(), pull.digest());
+        assert_eq!(
+            policy.reference,
+            codewire_egress_policy::IMAGE_PULL_POLICY_REFERENCE
+        );
+        assert_eq!(platform.len(), 1);
+
+        let tampered = EgressAssignment {
+            binding: Some(Binding::Unbound(Box::new(
+                codewire_proto::codewire::internal::v1::UnboundAssignment {
+                    image_pull_policy: Some(EgressPolicyRevision {
+                        reference: codewire_egress_policy::IMAGE_PULL_POLICY_REFERENCE.into(),
+                        revision: 0,
+                        document,
+                        digest: vec![9; 32],
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            ))),
+            platform_allows: platform_allows_fixture(),
+            ..Default::default()
+        };
+        assert_eq!(
+            assignment(&tampered).unwrap_err(),
+            AssignmentError::DigestMismatch
+        );
+    }
+
+    fn platform_allows_fixture() -> Vec<WireAllow> {
+        platform()
     }
 
     #[test]

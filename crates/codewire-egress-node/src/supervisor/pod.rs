@@ -45,6 +45,9 @@ struct Enforcing {
     /// Started with the pair: a pair's front door, its broker's hand-off
     /// and the hosts its broker refuses exist from its start or not at all.
     intercepts: PairIntercepts,
+    /// True only for a Phase 1 `standard` arbitrary-OCI image-pull stream;
+    /// cannot transition to or from a normal workload stream.
+    image_pull: bool,
 }
 
 impl Enforcing {
@@ -59,6 +62,15 @@ impl Enforcing {
                 policy: BuiltinPolicy::Locked.compile(),
                 revision: 0,
                 intercepts: PairIntercepts::Off,
+                image_pull: false,
+            }),
+            Assignment::ImagePull { policy, .. } => Ok(Self {
+                environment: None,
+                reference: Some(policy.reference),
+                policy: policy.policy,
+                revision: policy.revision,
+                intercepts: PairIntercepts::Off,
+                image_pull: true,
             }),
             Assignment::Bound {
                 environment_id,
@@ -85,6 +97,7 @@ impl Enforcing {
                     policy: policy.policy,
                     revision: policy.revision,
                     intercepts: interception.pair()?,
+                    image_pull: false,
                 })
             }
         }
@@ -111,6 +124,9 @@ impl Enforcing {
     /// pair cannot change what it intercepts, so any change to that ends
     /// the pair, and the guest's redial starts one with the new set.
     fn change_to(&self, next: &Self) -> Change {
+        if self.image_pull != next.image_pull {
+            return Change::End;
+        }
         match (&self.environment, &next.environment) {
             (Some(current), Some(next)) if current != next => return Change::End,
             (Some(_), None) => return Change::End,

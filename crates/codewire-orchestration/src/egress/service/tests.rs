@@ -31,6 +31,7 @@ use crate::worker::environment_auth::WorkspaceCredentialScope;
 use crate::workspace_binding::store::{BindingStoreUnavailable, LiveBinding};
 
 mod front_door;
+mod image_pull;
 
 const SERVER: &str = "dev";
 const SANDBOXES: &str = "dev-sandboxes";
@@ -1164,6 +1165,7 @@ fn watch(cluster: &Arc<Cluster>, expires_in: Duration) -> Watch {
             name: GUEST.into(),
             uid: GUEST_UID.into(),
         },
+        image_pull: false,
         sent: None,
         next: None,
         withheld_since: None,
@@ -1807,6 +1809,7 @@ fn watch_of(state: EgressServiceState) -> Watch {
             name: GUEST.into(),
             uid: GUEST_UID.into(),
         },
+        image_pull: false,
         sent: None,
         next: None,
         withheld_since: None,
@@ -1838,7 +1841,7 @@ async fn admitted_unbound(cluster: &Arc<Cluster>) -> (Arc<Claimable>, Watch) {
 
     let state = state(cluster, member.clone(), None);
     let guest = state.named_guest(GUEST, GUEST_UID);
-    let first = state.watched_assignment(&guest, None).await.unwrap();
+    let first = state.watched_assignment(&guest, None, false).await.unwrap();
     let mut watch = watch_of(state);
     watch.take(first).await.unwrap();
     let (first, watch) = watch.step().await.unwrap();
@@ -1959,7 +1962,7 @@ async fn a_member_claimed_under_the_rendered_policy_passes_the_gate() {
     let guest = state_intact.named_guest(GUEST, GUEST_UID);
     // Past the gate, the read of the environment's policy is what fails
     // here, for want of a database: unavailable, never a refusal.
-    let read = state_intact.watched_assignment(&guest, None).await;
+    let read = state_intact.watched_assignment(&guest, None, false).await;
     assert_eq!(
         read.err().map(|error| error.code),
         Some(connectrpc::ErrorCode::Unavailable)
@@ -1968,11 +1971,11 @@ async fn a_member_claimed_under_the_rendered_policy_passes_the_gate() {
     let missing = bound_guest(Some(BOUND_ENVIRONMENT), None);
     let state_missing = state(&missing, member, None);
     assert!(matches!(
-        state_missing.watched_assignment(&guest, None).await,
+        state_missing.watched_assignment(&guest, None, false).await,
         Ok(Watched::Withheld(lockdown::LockdownRefusal::PolicyMissing))
     ));
     let already_bound = state_missing
-        .watched_assignment(&guest, Some(BOUND_ENVIRONMENT))
+        .watched_assignment(&guest, Some(BOUND_ENVIRONMENT), false)
         .await;
     assert_eq!(
         already_bound.err().map(|error| error.code),

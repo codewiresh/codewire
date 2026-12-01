@@ -14,7 +14,9 @@ use codewire_vmm_guest_probe::hosted_control::{HostedEgressMode, HostedWorkspace
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
 mod image_build;
+mod oci_pull;
 pub use image_build::ImageBuildVmConfig;
+pub use oci_pull::OciPullVmConfig;
 
 pub const DEFAULT_VCPUS: u8 = 1;
 pub const DEFAULT_MEMORY_MIB: u32 = 512;

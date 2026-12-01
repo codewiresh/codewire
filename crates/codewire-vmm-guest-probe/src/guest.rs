@@ -81,6 +81,7 @@ mod network_status;
 mod network_topology;
 use network_topology::{verify_boot_topology, verify_isolated_tun};
 mod oci_config;
+mod oci_pull;
 mod setup_capture;
 mod shutdown;
 mod systemd_init;
@@ -357,6 +358,9 @@ pub fn run_init() -> Result<()> {
     let seed = read_seed_file(&seed_device)?;
     if seed.image_build() {
         return image_build::run(&seed, &seed_device);
+    }
+    if seed.oci_pull() {
+        return oci_pull::run(&seed, &seed_device);
     }
     let state_device = wait_for_disk_by_serial(
         Path::new(SYS_BLOCK_PATH),

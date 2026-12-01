@@ -31,6 +31,24 @@ pub const IMAGE_META_FILE: &str = "meta.json";
 /// A random 128-bit build id, chosen by the host for one build.
 pub type BuildId = [u8; 16];
 
+/// Parses a 32-character lowercase hexadecimal build id.
+pub fn parse_build_id_hex(hex: &str) -> Option<BuildId> {
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut bytes = [0_u8; 16];
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (slot, pair) in bytes.iter_mut().zip(pairs) {
+        let s = std::str::from_utf8(pair).ok()?;
+        *slot = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(bytes)
+}
+
 /// The image disk id: the format version, the architecture and the image
 /// manifest digest. It leaves out the project and the runtime, because
 /// neither changes what the layers unpack to.

@@ -28,9 +28,14 @@ use uuid::Uuid;
 
 use crate::generation::ensure_empty_root_generation;
 use crate::host::path::PrivateRoot;
-use crate::image_disk::{ImageDiskAttachment, admit_published, build_id_bytes};
+use crate::image_disk::{
+    CUSTOM_IMAGE_DISK_ID_SENTINEL, ImageDiskAttachment, admit_published, build_id_bytes,
+};
 use crate::runner::ExitClass;
-use crate::setup_pack::{PublishedSetupRequest, ensure_published_setup_pack};
+use crate::setup_pack::{
+    CustomDiskSetupRequest, PublishedSetupRequest, ensure_custom_disk_setup_pack,
+    ensure_published_setup_pack,
+};
 use crate::workspace::ensure_empty_state_disk;
 use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 
@@ -38,6 +43,7 @@ mod baked_catalog;
 mod guest_log;
 mod hibernate;
 mod hosted;
+mod oci_pull;
 mod suspend;
 mod tailnet;
 pub use baked_catalog::prepare_baked_catalog;
@@ -119,10 +125,29 @@ pub enum PodRuntimeError {
         "the sandbox's state disk is missing from its volume, so its work is gone; refusing to boot it empty"
     )]
     StateDiskMissing,
+    #[error(
+        "the sandbox's sealed custom image disk is missing from its volume under CODEWIRE_VM_STATE=existing; refusing to re-pull"
+    )]
+    CustomImageDiskMissing,
+    #[error("the isolated OCI image pull VM failed: {0}")]
+    OciPull(#[from] crate::runner::OciPullError),
     #[error("the guest did not finish booting: {0}")]
     GuestFailed(String),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// How a `standard` Pod obtains its workspace image disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodImageSource {
+    /// Pre-built dm-verity disk mounted read-only at `/image`.
+    ImageDisk {
+        image_disk_id: String,
+        build_id: String,
+    },
+    /// Arbitrary OCI image pulled and unpacked inside a disposable Phase 1 KVM
+    /// VM onto `/state/runtime/image-disks/custom/image.raw` (`0400`).
+    OciPull,
 }
 
 /// What one sandbox's VM is, from the template's environment.
@@ -134,8 +159,7 @@ pub struct PodSettings {
     /// The workspace's own Docker data disk, when the sandbox has Docker.
     pub docker_disk_bytes: Option<u64>,
     pub workspace_image: String,
-    pub image_disk_id: String,
-    pub build_id: String,
+    pub image_source: PodImageSource,
     /// The platform peers the host end may dial for the hosted daemon.
     pub platform_peers: Vec<std::net::SocketAddrV4>,
     /// Optional explicit literal `IPv4:port` tailnet UDP peers bridged on Pod
@@ -147,7 +171,8 @@ pub struct PodSettings {
     /// standard Pod. The runtime never defaults it.
     pub egress_mode: EgressMode,
     /// `CODEWIRE_WORKSPACE_INIT`, which orchestration renders on every
-    /// standard Pod (`image` or `systemd`). The runtime never defaults it.
+    /// standard Pod (`image` or `systemd`; `auto` is admitted only with
+    /// `CODEWIRE_IMAGE_SOURCE=oci-pull`). The runtime never defaults it.
     pub workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit,
     /// `CODEWIRE_VM_RESTORE_GENERATION`: when set, this Pod attempts to
     /// restore the matching hibernate memory image once, falling back to a
@@ -228,14 +253,72 @@ impl PodSettings {
                     .ok_or(PodRuntimeError::Setting("CODEWIRE_VM_DOCKER_DISK_MIB"))
             })
             .transpose()?;
+        let image_source =
+            match variable(codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_ENV).as_deref() {
+                None | Some(codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_IMAGE_DISK) => {
+                    PodImageSource::ImageDisk {
+                        image_disk_id: read("CODEWIRE_IMAGE_DISK_ID")?,
+                        build_id: read("CODEWIRE_IMAGE_DISK_BUILD_ID")?,
+                    }
+                }
+                Some(codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_OCI_PULL) => {
+                    PodImageSource::OciPull
+                }
+                Some(_) => {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_ENV,
+                    ));
+                }
+            };
+        let workspace_image = read("CODEWIRE_WORKSPACE_IMAGE")?;
+        let egress_mode = match read("CODEWIRE_VM_EGRESS_MODE")?.as_str() {
+            "guest-carried" => EgressMode::GuestCarried,
+            "broker" => EgressMode::Broker,
+            _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_EGRESS_MODE")),
+        };
+        let workspace_init =
+            match read(codewire_daemon_proto::POD_RUNTIME_WORKSPACE_INIT_ENV)?.as_str() {
+                "image" => codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
+                "systemd" => codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Systemd,
+                "auto" if matches!(image_source, PodImageSource::OciPull) => {
+                    codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Auto
+                }
+                _ => {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_INIT_ENV,
+                    ));
+                }
+            };
+        match &image_source {
+            PodImageSource::ImageDisk {
+                image_disk_id,
+                build_id,
+            } => {
+                let attachment = ImageDiskAttachment::Published {
+                    directory: PathBuf::from(IMAGE_DISK_DIRECTORY),
+                    image_disk_id: image_disk_id.clone(),
+                    build_id: build_id.clone(),
+                };
+                if !attachment.is_valid() {
+                    return Err(PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_ID"));
+                }
+            }
+            PodImageSource::OciPull => {
+                if egress_mode != EgressMode::Broker {
+                    return Err(PodRuntimeError::Setting("CODEWIRE_VM_EGRESS_MODE"));
+                }
+                if crate::oci::RegistryReference::parse_normalized(&workspace_image).is_err() {
+                    return Err(PodRuntimeError::Setting("CODEWIRE_WORKSPACE_IMAGE"));
+                }
+            }
+        }
         let settings = Self {
             vcpus,
             memory_mib,
             state_disk_bytes,
             docker_disk_bytes,
-            workspace_image: read("CODEWIRE_WORKSPACE_IMAGE")?,
-            image_disk_id: read("CODEWIRE_IMAGE_DISK_ID")?,
-            build_id: read("CODEWIRE_IMAGE_DISK_BUILD_ID")?,
+            workspace_image,
+            image_source,
             platform_peers: match variable("CODEWIRE_POD_PLATFORM_PEERS") {
                 Some(peers) => hosted::parse_platform_peers(&peers)?,
                 None => Vec::new(),
@@ -249,25 +332,8 @@ impl PodSettings {
                 "existing" => VmState::Existing,
                 _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_STATE")),
             },
-            // Exactly these two values; anything else is refused.
-            egress_mode: match read("CODEWIRE_VM_EGRESS_MODE")?.as_str() {
-                "guest-carried" => EgressMode::GuestCarried,
-                "broker" => EgressMode::Broker,
-                _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_EGRESS_MODE")),
-            },
-            // Exactly these two values; missing, empty or any other value is
-            // refused (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the `standard` profile").
-            workspace_init: match read(codewire_daemon_proto::POD_RUNTIME_WORKSPACE_INIT_ENV)?
-                .as_str()
-            {
-                "image" => codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
-                "systemd" => codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Systemd,
-                _ => {
-                    return Err(PodRuntimeError::Setting(
-                        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_INIT_ENV,
-                    ));
-                }
-            },
+            egress_mode,
+            workspace_init,
             restore_generation: match variable(
                 codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
             )
@@ -297,21 +363,7 @@ impl PodSettings {
                 }
             },
         };
-        if !settings
-            .attachment(Path::new(IMAGE_DISK_DIRECTORY))
-            .is_valid()
-        {
-            return Err(PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_ID"));
-        }
         Ok(settings)
-    }
-
-    fn attachment(&self, directory: &Path) -> ImageDiskAttachment {
-        ImageDiskAttachment::Published {
-            directory: directory.to_owned(),
-            image_disk_id: self.image_disk_id.clone(),
-            build_id: self.build_id.clone(),
-        }
     }
 }
 
@@ -423,18 +475,43 @@ pub async fn run_with_tailnet(
     .await?;
     let runner_ms = phase.elapsed().as_millis();
     let phase = std::time::Instant::now();
-    let image = admit_image(settings, paths)?;
-    let image_ms = phase.elapsed().as_millis();
-    let phase = std::time::Instant::now();
     let (cw_runtime_root, catalog) =
         baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
     let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
     let cw_runtime_ms = phase.elapsed().as_millis();
     tokio::pin!(stop);
 
+    let phase = std::time::Instant::now();
+    let image = match &settings.image_source {
+        PodImageSource::ImageDisk {
+            image_disk_id,
+            build_id,
+        } => admit_published_image(settings, paths, image_disk_id, build_id)?,
+        PodImageSource::OciPull => {
+            let custom = oci_pull::ensure_custom_image_disk(
+                &runner,
+                &engine_root,
+                settings,
+                paths,
+                &catalog,
+                stop.as_mut(),
+            )
+            .await?;
+            admit_custom_image(settings, custom)?
+        }
+    };
+    let image_ms = phase.elapsed().as_millis();
+
     if let Some(expected_gen) = settings.restore_generation {
         let vmm_sha = runner.vmm_identity().1;
-        match hibernate::admit_hibernate_restore(&engine_root, settings, expected_gen, &vmm_sha) {
+        match hibernate::admit_hibernate_restore(
+            &engine_root,
+            settings,
+            image.image_disk_id(),
+            image.build_id_hex(),
+            expected_gen,
+            &vmm_sha,
+        ) {
             Ok(record) => {
                 let phase = std::time::Instant::now();
                 let restore_request = boot_request(
@@ -460,6 +537,7 @@ pub async fn run_with_tailnet(
                     restore_request,
                     expected_gen,
                     settings,
+                    &image,
                     paths,
                     timings,
                     host_tailnet.as_ref(),
@@ -517,6 +595,7 @@ pub async fn run_with_tailnet(
         &engine_root,
         request,
         settings,
+        &image,
         paths,
         timings,
         host_tailnet.as_ref(),
@@ -525,22 +604,73 @@ pub async fn run_with_tailnet(
     .await
 }
 
-/// The published disk, admitted and checked against the image the project
-/// names, with the image's config and the project made from it.
-struct AdmittedImage {
-    architecture: SetupArchitecture,
-    manifest_sha256: Sha256Value,
-    build_id: BuildId,
-    config_json: Vec<u8>,
-    project_json: Vec<u8>,
+/// The admitted workspace image disk for Phase 2 boot: either a pre-built
+/// published dm-verity disk (`/image`) or a sealed per-sandbox custom disk
+/// pulled by Phase 1 (`/state/runtime/image-disks/custom`).
+enum AdmittedImage {
+    Published {
+        architecture: SetupArchitecture,
+        manifest_sha256: Sha256Value,
+        image_disk_id: String,
+        build_id_hex: String,
+        build_id: BuildId,
+        config_json: Vec<u8>,
+        project_json: Vec<u8>,
+    },
+    Custom {
+        directory: PathBuf,
+        build_id_hex: String,
+        build_id: BuildId,
+        project_json: Vec<u8>,
+    },
 }
 
-fn admit_image(settings: &PodSettings, paths: &PodPaths) -> Result<AdmittedImage, PodRuntimeError> {
-    let disk = admit_published(
-        &paths.image_disk,
-        &settings.image_disk_id,
-        &settings.build_id,
-    )?;
+impl AdmittedImage {
+    fn image_disk_id(&self) -> &str {
+        match self {
+            Self::Published { image_disk_id, .. } => image_disk_id,
+            Self::Custom { .. } => CUSTOM_IMAGE_DISK_ID_SENTINEL,
+        }
+    }
+
+    fn build_id_hex(&self) -> &str {
+        match self {
+            Self::Published { build_id_hex, .. } | Self::Custom { build_id_hex, .. } => {
+                build_id_hex
+            }
+        }
+    }
+
+    fn attachment(&self, published_dir: &Path) -> ImageDiskAttachment {
+        match self {
+            Self::Published {
+                image_disk_id,
+                build_id_hex,
+                ..
+            } => ImageDiskAttachment::Published {
+                directory: published_dir.to_owned(),
+                image_disk_id: image_disk_id.clone(),
+                build_id: build_id_hex.clone(),
+            },
+            Self::Custom {
+                directory,
+                build_id_hex,
+                ..
+            } => ImageDiskAttachment::Custom {
+                directory: directory.clone(),
+                build_id: build_id_hex.clone(),
+            },
+        }
+    }
+}
+
+fn admit_published_image(
+    settings: &PodSettings,
+    paths: &PodPaths,
+    image_disk_id: &str,
+    build_id_hex: &str,
+) -> Result<AdmittedImage, PodRuntimeError> {
+    let disk = admit_published(&paths.image_disk, image_disk_id, build_id_hex)?;
     let architecture = match disk.record.architecture.as_str() {
         "amd64" => SetupArchitecture::Amd64,
         "arm64" => SetupArchitecture::Arm64,
@@ -556,7 +686,7 @@ fn admit_image(settings: &PodSettings, paths: &PodPaths) -> Result<AdmittedImage
     {
         return Err(PodRuntimeError::ImageMismatch);
     }
-    let build_id = build_id_bytes(&settings.build_id)
+    let build_id = build_id_bytes(build_id_hex)
         .ok_or(PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_BUILD_ID"))?;
     let config_json = read_bounded(
         &paths.image_disk.join(IMAGE_CONFIG_NAME),
@@ -569,11 +699,41 @@ fn admit_image(settings: &PodSettings, paths: &PodPaths) -> Result<AdmittedImage
     }
     .canonical_json()
     .map_err(|_| PodRuntimeError::Setting("CODEWIRE_WORKSPACE_IMAGE"))?;
-    Ok(AdmittedImage {
+    Ok(AdmittedImage::Published {
         architecture,
         manifest_sha256,
+        image_disk_id: image_disk_id.to_owned(),
+        build_id_hex: build_id_hex.to_owned(),
         build_id,
         config_json,
+        project_json,
+    })
+}
+
+fn host_setup_architecture() -> SetupArchitecture {
+    if cfg!(target_arch = "aarch64") {
+        SetupArchitecture::Arm64
+    } else {
+        SetupArchitecture::Amd64
+    }
+}
+
+fn admit_custom_image(
+    settings: &PodSettings,
+    disk: crate::image_disk::AdmittedCustomImageDisk,
+) -> Result<AdmittedImage, PodRuntimeError> {
+    let build_id = build_id_bytes(&disk.record.build_id)
+        .ok_or(PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_BUILD_ID"))?;
+    let project_json = ProjectSpec {
+        image: settings.workspace_image.clone(),
+        ..ProjectSpec::default()
+    }
+    .canonical_json()
+    .map_err(|_| PodRuntimeError::Setting("CODEWIRE_WORKSPACE_IMAGE"))?;
+    Ok(AdmittedImage::Custom {
+        directory: disk.directory,
+        build_id_hex: disk.record.build_id,
+        build_id,
         project_json,
     })
 }
@@ -630,28 +790,68 @@ fn boot_request(
     }
     // The root disk is named by the build it sits on, so a new image build
     // starts a new root over it.
-    let storage_generation = codewire_vmm_guest_probe::image_disk::image_root_generation(
-        Sha256Value::calculate(&image.project_json),
-        Sha256Value::parse_hex(&settings.image_disk_id)
-            .map_err(|_| PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_ID"))?,
-        image.build_id,
-    )
-    .to_string();
+    let storage_generation = match image {
+        AdmittedImage::Published {
+            project_json,
+            image_disk_id,
+            build_id,
+            ..
+        } => codewire_vmm_guest_probe::image_disk::image_root_generation(
+            Sha256Value::calculate(project_json),
+            Sha256Value::parse_hex(image_disk_id)
+                .map_err(|_| PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_ID"))?,
+            *build_id,
+        )
+        .to_string(),
+        AdmittedImage::Custom {
+            project_json,
+            build_id,
+            ..
+        } => codewire_vmm_guest_probe::image_disk::custom_image_root_generation(
+            Sha256Value::calculate(project_json),
+            host_setup_architecture(),
+            *build_id,
+        )
+        .to_string(),
+    };
     let root =
         ensure_empty_root_generation(engine_root, POD_VM_ID, &storage_generation, ROOT_DISK_BYTES)?;
     let setup = if root.created && checkpoint.is_none() {
-        let pack = ensure_published_setup_pack(
-            engine_root,
-            POD_VM_ID,
-            PublishedSetupRequest {
-                project_json: &image.project_json,
-                storage_generation: &storage_generation,
-                config_json: &image.config_json,
-                manifest_sha256: image.manifest_sha256,
-                architecture: image.architecture,
-                build_id: image.build_id,
-            },
-        )?;
+        let pack = match image {
+            AdmittedImage::Published {
+                project_json,
+                config_json,
+                manifest_sha256,
+                architecture,
+                build_id,
+                ..
+            } => ensure_published_setup_pack(
+                engine_root,
+                POD_VM_ID,
+                PublishedSetupRequest {
+                    project_json,
+                    storage_generation: &storage_generation,
+                    config_json,
+                    manifest_sha256: *manifest_sha256,
+                    architecture: *architecture,
+                    build_id: *build_id,
+                },
+            )?,
+            AdmittedImage::Custom {
+                project_json,
+                build_id,
+                ..
+            } => ensure_custom_disk_setup_pack(
+                engine_root,
+                POD_VM_ID,
+                CustomDiskSetupRequest {
+                    project_json,
+                    storage_generation: &storage_generation,
+                    architecture: host_setup_architecture(),
+                    build_id: *build_id,
+                },
+            )?,
+        };
         Some(
             SetupBinding::new(
                 pack.header.total_bytes,
@@ -687,7 +887,7 @@ fn boot_request(
         managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
         cw_runtime_catalog_generation: Some(cw_runtime_catalog_generation),
         cw_runtime_moved_from_generation: None,
-        image_disk: Some(settings.attachment(&paths.image_disk)),
+        image_disk: Some(image.attachment(&paths.image_disk)),
         // Closed at the host end in both modes, with the platform peers alone
         // open (cw-security, #5602); in broker mode `cw-egress` is one of them.
         network_policy: CompiledPolicy::locked_with_platform_peers(&settings.platform_peers)?,
@@ -727,14 +927,16 @@ async fn restore_and_wait(
     request: CreateVmRequest,
     restore_generation: u64,
     settings: &PodSettings,
+    image: &AdmittedImage,
     paths: &PodPaths,
     timings: BootTimings,
     host_tailnet: Option<&tailnet::HostTailnetRuntime<'_>>,
     mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> RestoreOutcome {
     eprintln!(
-        "standard runtime: restoring hibernated VM (generation {restore_generation}) over image disk {}",
-        settings.image_disk_id
+        "standard runtime: restoring hibernated VM (generation {restore_generation}) over image disk {} (build {})",
+        image.image_disk_id(),
+        image.build_id_hex()
     );
     let hosted_settings = match hosted::read_settings(
         |name| std::env::var(name).ok(),
@@ -914,6 +1116,7 @@ async fn restore_and_wait(
         published_tasks,
         host_tailnet_guard,
         settings,
+        image,
         paths,
         stop,
     )
@@ -929,14 +1132,16 @@ async fn boot_and_wait(
     engine_root: &Path,
     request: CreateVmRequest,
     settings: &PodSettings,
+    image: &AdmittedImage,
     paths: &PodPaths,
     timings: BootTimings,
     host_tailnet: Option<&tailnet::HostTailnetRuntime<'_>>,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), PodRuntimeError> {
     eprintln!(
-        "standard runtime: booting the VM over image disk {}",
-        settings.image_disk_id
+        "standard runtime: booting the VM over image disk {} (build {})",
+        image.image_disk_id(),
+        image.build_id_hex()
     );
     // Read before the boot, so a Pod missing its settings fails at once.
     let hosted_settings = hosted::read_settings(
@@ -1045,6 +1250,7 @@ async fn boot_and_wait(
         published_tasks,
         host_tailnet_guard,
         settings,
+        image,
         paths,
         stop,
     )
@@ -1062,6 +1268,7 @@ async fn run_until_stop(
     published_tasks: Vec<tokio::task::JoinHandle<()>>,
     host_tailnet: Option<tailnet::HostTailnetGuard>,
     settings: &PodSettings,
+    image: &AdmittedImage,
     paths: &PodPaths,
     mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> Result<(), PodRuntimeError> {
@@ -1080,6 +1287,7 @@ async fn run_until_stop(
                         control_tasks,
                         published_tasks,
                         settings,
+                        image,
                         paths,
                     )
                     .await;
@@ -1130,6 +1338,7 @@ async fn perform_hibernate(
     control_tasks: Vec<tokio::task::JoinHandle<()>>,
     published_tasks: Vec<tokio::task::JoinHandle<()>>,
     settings: &PodSettings,
+    image: &AdmittedImage,
     paths: &PodPaths,
 ) -> Result<(), PodRuntimeError> {
     clear_ready(&paths.run_directory);
@@ -1152,6 +1361,8 @@ async fn perform_hibernate(
             Ok(Ok(hib)) => {
                 let record = hibernate::build_record(
                     settings,
+                    image.image_disk_id(),
+                    image.build_id_hex(),
                     restore_generation,
                     vmm_sha,
                     runtime_digest,
@@ -1642,6 +1853,80 @@ mod tests {
                 "127.0.0.1:41641",
             )]))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn oci_pull_settings_require_broker_and_allow_auto_init() {
+        let valid = PodSettings::from_environment(environment(&[
+            ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+            ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+            ("CODEWIRE_WORKSPACE_INIT", "auto"),
+            ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ("CODEWIRE_IMAGE_DISK_ID", ""),
+            ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+        ]))
+        .unwrap();
+        assert_eq!(valid.image_source, PodImageSource::OciPull);
+        assert_eq!(
+            valid.workspace_init,
+            codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Auto
+        );
+
+        // Pre-built image-disk refuses workspace_init=auto.
+        assert!(matches!(
+            PodSettings::from_environment(environment(&[("CODEWIRE_WORKSPACE_INIT", "auto")])),
+            Err(PodRuntimeError::Setting("CODEWIRE_WORKSPACE_INIT"))
+        ));
+
+        // oci-pull refuses guest-carried egress mode.
+        assert!(matches!(
+            PodSettings::from_environment(environment(&[
+                ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+                ("CODEWIRE_VM_EGRESS_MODE", "guest-carried"),
+                ("CODEWIRE_WORKSPACE_INIT", "auto"),
+                ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ])),
+            Err(PodRuntimeError::Setting("CODEWIRE_VM_EGRESS_MODE"))
+        ));
+
+        // Unknown CODEWIRE_IMAGE_SOURCE fails closed.
+        assert!(matches!(
+            PodSettings::from_environment(environment(&[("CODEWIRE_IMAGE_SOURCE", "local-tar")])),
+            Err(PodRuntimeError::Setting("CODEWIRE_IMAGE_SOURCE"))
+        ));
+    }
+
+    #[test]
+    fn custom_image_disk_admits_only_sealed_readonly_disk_and_matching_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let build_id = "0123456789abcdef0123456789abcdef";
+        let disk_path = dir.path().join("image.raw");
+        let record_path = dir.path().join("record.json");
+        fs::write(&disk_path, vec![0_u8; 4096]).unwrap();
+        let record = crate::image_disk::CustomImageDiskRecord {
+            format_version: crate::image_disk::IMAGE_DISK_FORMAT_VERSION,
+            build_id: build_id.to_owned(),
+            image_reference: "docker.io/library/alpine:3.21".to_owned(),
+            disk_bytes: 4096,
+        };
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        // Writable disk (0600) is refused.
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(crate::image_disk::admit_custom(dir.path(), Some(build_id)).is_err());
+
+        // Sealed read-only disk (0400) is admitted.
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let admitted = crate::image_disk::admit_custom(dir.path(), Some(build_id)).unwrap();
+        assert_eq!(admitted.record, record);
+
+        // Mismatched expected build id fails closed.
+        assert!(
+            crate::image_disk::admit_custom(dir.path(), Some("fedcba9876543210fedcba9876543210"))
+                .is_err()
         );
     }
 }
