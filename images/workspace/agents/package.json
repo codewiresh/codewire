@@ -14,8 +14,9 @@
   "overrides": {
     "undici": "8.12.2",
     "esbuild": "0.28.2",
-    "minimatch": "11.0.1",
-    "cross-spawn": "7.1.2"
+    "minimatch": "11.0.9",
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.0"
   },
   "allowScripts": {
     "@ampcode/cli@0.0.1794830433-g119204": true,
