@@ -13,16 +13,46 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use super::{
-    CreateHandover, InlineWarmSeed, environment_rendering_intent,
-    handle_environment_create_before_setup_inline, load_environment_template_config, pool_route,
+    CreateHandover, environment_rendering_intent, handle_environment_create_before_setup_inline,
+    load_environment_template_config, pool_route,
 };
 use crate::api::ApiState;
 use crate::api::environments::Environment;
-use crate::runtime::Placement;
+use crate::runtime::{Placement, RenderingIntent};
 use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
 };
-use crate::worker::env_data::load_environment_for_candidate_generation;
+use crate::worker::env_data::{
+    BackendRow, EnvironmentRow, load_environment_for_candidate_generation,
+};
+
+/// Pre-validated environment, template, rendering intent, and matched warm-pool
+/// name passed from `try_inline_warm_create` so the inline warm path skips
+/// redundant Postgres reloads before `POST SandboxClaim`.
+pub(crate) struct InlineWarmSeed {
+    pub env: EnvironmentRow,
+    pub image_ref: String,
+    pub template_base: String,
+    pub intent: RenderingIntent,
+    pub pool_name: String,
+}
+
+impl InlineWarmSeed {
+    pub(super) fn initial_backend(&self, namespace: &str) -> BackendRow {
+        BackendRow {
+            namespace: namespace.to_owned(),
+            claim_name: String::new(),
+            claim_uid: String::new(),
+            pod_ip: String::new(),
+            pod_name: String::new(),
+            setup_phase: 0,
+            setup_complete: false,
+            setup_error: String::new(),
+            pod_uid: None,
+            workspace_pvc_uid: None,
+        }
+    }
+}
 use crate::worker::setup::{SetupAfterCreate, handle_environment_setup_after_create_inline};
 use crate::worker::{JobPayload, WorkerContext};
 
@@ -154,16 +184,30 @@ async fn try_inline_warm_create_inner(
         tracing::debug!(env = %env.id, "inline warm create skipped: no cached warm slot");
         return InlineWarmOutcome::NotCandidate;
     };
+    runtime.trigger_warm_pool_cache_refresh(&placement, &wanted);
+    if let Err(error) = runtime.ensure_placement(&placement).await {
+        tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: ensure_placement");
+        return InlineWarmOutcome::NotCandidate;
+    }
 
     let run_id = inline_create_active_run_id(&env.id);
     // Use timestamp 1 so slight clock skew between the API pod and Temporal
     // never causes `claim_taking_over`'s `scheduled_at_unix_nanos < $4` check
     // to reject a `NeedsSetup` / `FallbackToTemporal` handoff with AuthorityLost.
-    let Ok(authority) = ActivityAuthority::claim_inline(&wctx.pool, &env.id, &run_id, 1).await
+    let Ok(authority) = ActivityAuthority::claim_inline_creating(
+        &wctx.pool,
+        &env.id,
+        &run_id,
+        1,
+        &wctx.sandbox_cfg.sandbox_namespace,
+    )
+    .await
     else {
         return InlineWarmOutcome::FallbackToTemporal;
     };
 
+    let mut row = row;
+    row.state = "creating".to_owned();
     let seed = InlineWarmSeed {
         env: row,
         image_ref,

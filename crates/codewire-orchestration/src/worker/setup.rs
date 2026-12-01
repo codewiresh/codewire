@@ -2496,44 +2496,56 @@ async fn run_setup(
         )
     });
     let phase_authority = SetupPhaseAuthority::new(authority.clone(), setup_identity)?;
-    let mut runner = Runner {
-        store: PgSetupStore {
-            phase_authority: phase_authority.clone(),
-            completed_since_accepted: std::sync::OnceLock::new(),
-        },
-        ops: WorkerSetupOps {
-            ctx,
-            env,
-            authority,
-            phase_authority,
-            activity_ctx,
-            active_phase: input.setup_phase,
-            recovery_lock: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-            launch_group_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            launch_group_reaping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            health_proven,
-            defaults_written,
-        },
-    };
-    if let Err(err) = runner.run(&mut input).await {
-        if is_authority_lost(&err)
-            || is_setup_activity_cancelled(&err)
-            || is_setup_recovery_failed(&err)
-        {
-            return Err(err);
-        }
-        if let Err(record_error) = runner.record_error(env_id, input.setup_phase, &err).await {
-            if is_authority_lost(&record_error) {
-                return Err(record_error);
+    let (since, env_for_milestone) = if after_create.is_some()
+        && !input.has_setup
+        && health_proven
+        && defaults_written
+        && input.setup_phase == 0
+        && let Some(accepted) = phase_authority
+            .complete_no_op_setup_inline(input.ttl_seconds)
+            .await?
+    {
+        (accepted, env)
+    } else {
+        let mut runner = Runner {
+            store: PgSetupStore {
+                phase_authority: phase_authority.clone(),
+                completed_since_accepted: std::sync::OnceLock::new(),
+            },
+            ops: WorkerSetupOps {
+                ctx,
+                env,
+                authority,
+                phase_authority,
+                activity_ctx,
+                active_phase: input.setup_phase,
+                recovery_lock: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                launch_group_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                launch_group_reaping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
+                health_proven,
+                defaults_written,
+            },
+        };
+        if let Err(err) = runner.run(&mut input).await {
+            if is_setup_control_flow(&err) {
+                return Err(err);
             }
-            tracing::warn!(env = env_id, error = %record_error, "setup: failed to record setup error");
+            if let Err(record_error) = runner.record_error(env_id, input.setup_phase, &err).await {
+                if is_authority_lost(&record_error) {
+                    return Err(record_error);
+                }
+                tracing::warn!(env = env_id, error = %record_error, "setup: failed to record setup error");
+            }
+            tracing::error!(env = env_id, error = %err, "setup failed");
+            return Ok(SetupAfterCreate::Ran); // environment is still usable — don't retry
         }
-        tracing::error!(env = env_id, error = %err, "setup failed");
-        return Ok(SetupAfterCreate::Ran); // environment is still usable — don't retry
-    }
-    let since = runner.store.completed_since_accepted.get().copied();
-    // One read of the runtime after setup serves both the milestone and the
-    // final reconcile's check; overlap it with the two post-setup row reads.
+        (
+            runner.store.completed_since_accepted.get().copied(),
+            runner.ops.env,
+        )
+    };
     let probe_fut = async {
         if since.is_some() || after_create.is_some() {
             probe_after_setup(ctx, &input.namespace, env_id).await
@@ -2546,8 +2558,16 @@ async fn run_setup(
         load_environment(&ctx.pool, env_id),
         load_backend_row(&ctx.pool, env_id),
     );
-    if let Some(since) = since {
-        record_setup_complete(ctx, &runner.ops.env, probe.as_ref(), since);
+    if let Some(since) = since
+        && let Some(probe) = probe.as_ref()
+    {
+        record_create_milestone(
+            &env_for_milestone.id,
+            CreateMilestone::SetupComplete,
+            StartPath::from_launch_type(Some(probe.launch_type.as_str())),
+            start_profile(&ctx.sandbox_cfg, &env_for_milestone),
+            since,
+        );
     }
 
     let environment = environment_res?;
@@ -2604,30 +2624,6 @@ async fn probe_after_setup(
             None
         }
     }
-}
-
-/// Observe the `setup_complete` create milestone after its row committed.
-/// Setup completes once per environment, as the last step of its create. It
-/// does not know the start path, so it reads the Sandbox's launch type as
-/// `access_ready` does; without that read the observation is skipped rather
-/// than guessed.
-fn record_setup_complete(
-    ctx: &WorkerContext,
-    env: &EnvironmentRow,
-    probe: Option<&RuntimeProbe>,
-    since_accepted: Duration,
-) {
-    // Timing is observational; the row still carries the time.
-    let Some(probe) = probe else {
-        return;
-    };
-    record_create_milestone(
-        &env.id,
-        CreateMilestone::SetupComplete,
-        StartPath::from_launch_type(Some(probe.launch_type.as_str())),
-        start_profile(&ctx.sandbox_cfg, env),
-        since_accepted,
-    );
 }
 
 #[cfg(test)]

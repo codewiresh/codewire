@@ -488,27 +488,27 @@ impl BindingStore for PgBindingStore {
         };
         let bound_secrets =
             serde_json::to_value(bound_secrets).map_err(|_| BindingStoreUnavailable)?;
-        // Set once, with the bound secrets: of two concurrent first binds, one
-        // sets both and the other reads what it set.
+        // Set once, with the bound secrets, and notify waiting `Admit` calls
+        // across replicas in one round trip.
         let set: Option<bool> = sqlx::query_scalar(
-            "UPDATE sandbox_workspace_bindings SET interception = $2, bound_secrets = $3 \
-              WHERE pod_uid = $1 AND released_at IS NULL AND interception IS NULL \
-              RETURNING interception",
+            r#"WITH updated AS (
+                   UPDATE sandbox_workspace_bindings
+                      SET interception = $2, bound_secrets = $3
+                    WHERE pod_uid = $1 AND released_at IS NULL AND interception IS NULL
+                   RETURNING interception
+               )
+               SELECT u.interception
+                 FROM updated u
+                 CROSS JOIN LATERAL pg_notify($4, $1)"#,
         )
         .bind(pod_uid)
         .bind(decided)
         .bind(bound_secrets)
+        .bind(WORKSPACE_INTERCEPTION_CHANNEL)
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable)?;
         if let Some(stored) = set {
-            // Wake any concurrent `EgressService.Admit` waiting for this Pod's
-            // first-bind interception decision across replicas (#6790).
-            let _ = sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(WORKSPACE_INTERCEPTION_CHANNEL)
-                .bind(pod_uid)
-                .execute(&self.pool)
-                .await;
             return Ok(stored);
         }
         let stored: Option<Option<bool>> = sqlx::query_scalar(
@@ -533,68 +533,62 @@ impl BindingStore for PgBindingStore {
             tracing::warn!(error = %error, "workspace SSH host key record failed");
             BindingStoreUnavailable
         };
-        let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        // Only the bound Pod's key is ever trusted: keys of the environment's
-        // released bindings go, so the table stays bounded.
-        sqlx::query(
-            r#"DELETE FROM sandbox_ssh_host_keys k
-                WHERE k.environment_id = $1
-                  AND k.pod_uid <> $2
-                  AND NOT EXISTS (
-                      SELECT 1 FROM sandbox_workspace_bindings w
-                       WHERE w.environment_id = k.environment_id
-                         AND w.pod_uid = k.pod_uid
-                         AND w.released_at IS NULL)"#,
-        )
-        .bind(environment_id)
-        .bind(pod_uid)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        // Write-once per Pod: a recorded key is never replaced.
-        let inserted = sqlx::query(
-            r#"INSERT INTO sandbox_ssh_host_keys
-                   (environment_id, operation_generation, pod_uid, public_key)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (pod_uid) DO NOTHING"#,
+        // Fast single-statement path: prune released keys, insert write-once
+        // per Pod, and notify waiters in one round trip.
+        let inserted: Option<bool> = sqlx::query_scalar(
+            r#"WITH pruned AS (
+                   DELETE FROM sandbox_ssh_host_keys k
+                    WHERE k.environment_id = $1
+                      AND k.pod_uid <> $3
+                      AND NOT EXISTS (
+                          SELECT 1 FROM sandbox_workspace_bindings w
+                           WHERE w.environment_id = k.environment_id
+                             AND w.pod_uid = k.pod_uid
+                             AND w.released_at IS NULL)
+               ),
+               ins AS (
+                   INSERT INTO sandbox_ssh_host_keys
+                       (environment_id, operation_generation, pod_uid, public_key)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT (pod_uid) DO NOTHING
+                   RETURNING TRUE AS inserted
+               )
+               SELECT ins.inserted
+                 FROM ins
+                 CROSS JOIN LATERAL pg_notify($5, $1)"#,
         )
         .bind(environment_id)
         .bind(generation)
         .bind(pod_uid)
         .bind(public_key)
-        .execute(&mut *tx)
+        .bind(WORKSPACE_HOST_KEYS_CHANNEL)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?
-        .rows_affected();
-        let outcome = if inserted == 1 {
-            HostKeyRecord::Recorded
-        } else {
-            let existing: Option<(String, String)> = sqlx::query_as(
-                r#"SELECT environment_id, public_key FROM sandbox_ssh_host_keys
-                    WHERE pod_uid = $1"#,
-            )
-            .bind(pod_uid)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-            match existing {
-                Some((environment, key)) if environment == environment_id && key == public_key => {
-                    HostKeyRecord::Unchanged
-                }
-                Some(_) => HostKeyRecord::Conflict,
-                None => return Err(BindingStoreUnavailable),
-            }
-        };
-        if matches!(outcome, HostKeyRecord::Recorded | HostKeyRecord::Unchanged) {
-            sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(WORKSPACE_HOST_KEYS_CHANNEL)
-                .bind(environment_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
+        .map_err(unavailable)?;
+        if inserted == Some(true) {
+            return Ok(HostKeyRecord::Recorded);
         }
-        tx.commit().await.map_err(unavailable)?;
-        Ok(outcome)
+        let existing: Option<(String, String)> = sqlx::query_as(
+            r#"SELECT environment_id, public_key FROM sandbox_ssh_host_keys
+                WHERE pod_uid = $1"#,
+        )
+        .bind(pod_uid)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        match existing {
+            Some((environment, key)) if environment == environment_id && key == public_key => {
+                sqlx::query("SELECT pg_notify($1, $2)")
+                    .bind(WORKSPACE_HOST_KEYS_CHANNEL)
+                    .bind(environment_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(HostKeyRecord::Unchanged)
+            }
+            Some(_) => Ok(HostKeyRecord::Conflict),
+            None => Err(BindingStoreUnavailable),
+        }
     }
 
     async fn transport_zone(

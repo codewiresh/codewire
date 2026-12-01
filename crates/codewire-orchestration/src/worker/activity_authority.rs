@@ -508,22 +508,26 @@ impl ActivityAuthority {
         Ok(generation)
     }
 
-    /// Claims generation 1 and captures authority in a single transaction for
-    /// a freshly inserted environment on the inline warm-create fast path
-    /// (#6790). Refuses any environment that is no longer at generation 0 or
-    /// `desired_state = 'started'`.
-    pub(crate) async fn claim_inline(
+    /// Claims generation 1, transitions `pending -> creating`, records the
+    /// sandbox namespace, and writes the initial `ensure_namespace`,
+    /// `create_claim` started, and `lifecycle_transition` log/journal rows in
+    /// one atomic transaction for the inline warm-create fast path.
+    pub(crate) async fn claim_inline_creating(
         pool: &PgPool,
         environment_id: &str,
         workflow_run_id: &str,
         scheduled_at_unix_nanos: i64,
+        namespace: &str,
     ) -> anyhow::Result<Self> {
-        if workflow_run_id.trim().is_empty() || scheduled_at_unix_nanos < 0 {
+        if workflow_run_id.trim().is_empty()
+            || scheduled_at_unix_nanos < 0
+            || namespace.trim().is_empty()
+        {
             return Err(AuthorityLost.into());
         }
         let mut tx = pool.begin().await?;
-        let current: Option<(i64, String)> = sqlx::query_as(
-            "SELECT environment_operation_generation, desired_state
+        let current: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT environment_operation_generation, state, desired_state
                FROM environments
               WHERE id = $1
                 FOR UPDATE",
@@ -531,31 +535,65 @@ impl ActivityAuthority {
         .bind(environment_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((0, desired_state)) = current else {
+        let Some((0, state, desired_state)) = current else {
             return Err(AuthorityLost.into());
         };
-        if desired_state != "started" {
+        if state != "pending" || desired_state != "started" {
             return Err(AuthorityLost.into());
         }
         let generation = 1_i64;
         sqlx::query(
-            "UPDATE environments
-                SET environment_operation_generation = $1
-              WHERE id = $2",
+            r#"WITH env_upd AS (
+                   UPDATE environments
+                      SET environment_operation_generation = $2,
+                          state = 'creating',
+                          state_changed_at = NOW()
+                    WHERE id = $1
+               ),
+               claim_ins AS (
+                   INSERT INTO environment_operation_generation_claims
+                       (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+                   VALUES ($1, $3, $2, $4)
+               ),
+               backend_ins AS (
+                   INSERT INTO sandbox_environment_backend (environment_id, namespace)
+                   VALUES ($1, $5)
+                   ON CONFLICT (environment_id) DO UPDATE SET namespace = EXCLUDED.namespace
+               ),
+               log_ins AS (
+                   INSERT INTO environment_logs
+                       (id, environment_id, phase, status, message, metadata)
+                   VALUES
+                       ($6, $1, 'ensure_namespace', 'completed', 'Namespace ready', NULL),
+                       ($7, $1, 'create_claim', 'started', 'Requesting sandbox', NULL),
+                       ($8, $1, 'lifecycle_transition', 'completed',
+                        'state transition pending -> creating', $9)
+               ),
+               journal_ins AS (
+                   INSERT INTO environment_lifecycle_journal
+                       (id, environment_id, kind, actor, phase, status,
+                        from_state, to_state, checkpoint, reason, metadata)
+                   VALUES
+                       ($10, $1, 'transition', 'lifecycle_service', 'lifecycle_transition',
+                        'completed', 'pending', 'creating', NULL,
+                        'state transition pending -> creating', $9)
+               )
+               SELECT pg_notify('environment_logs', $1)"#,
         )
+        .bind(environment_id)
         .bind(generation)
-        .bind(environment_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO environment_operation_generation_claims
-                    (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(environment_id)
         .bind(workflow_run_id)
-        .bind(generation)
         .bind(scheduled_at_unix_nanos)
+        .bind(namespace)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(serde_json::json!({
+            "kind": "state_transition",
+            "from": "pending",
+            "to": "creating",
+        }))
+        .bind(uuid::Uuid::new_v4().to_string())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

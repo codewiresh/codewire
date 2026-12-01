@@ -412,19 +412,36 @@ impl WorkspaceBindingState {
         member: &MemberFacts,
         binding: &LiveBinding,
     ) -> Result<RuntimeFacts, BindError> {
+        self.confirm_with_runtime(caller, member, binding, None)
+            .await
+    }
+
+    async fn confirm_with_runtime(
+        &self,
+        caller: &Caller,
+        member: &MemberFacts,
+        binding: &LiveBinding,
+        prefetched_runtime: Option<(&str, Option<RuntimeFacts>)>,
+    ) -> Result<RuntimeFacts, BindError> {
         let identity = &caller.identity;
         let owner =
             authorize::bound_pod(member, identity, binding).ok_or(BindError::PermissionDenied)?;
         if !authorize::peer_is_pod(member, caller.peer) {
             return Err(BindError::PermissionDenied);
         }
-        let placement = Placement::new(&binding.namespace);
-        let sandbox = self
-            .runtime()?
-            .attested_runtime(&placement, &owner.name)
-            .await
-            .map_err(|_| BindError::Unavailable)?
-            .ok_or(BindError::PermissionDenied)?;
+        let sandbox = match prefetched_runtime {
+            Some((name, runtime)) if name == owner.name => {
+                runtime.ok_or(BindError::PermissionDenied)?
+            }
+            _ => {
+                let placement = Placement::new(&binding.namespace);
+                self.runtime()?
+                    .attested_runtime(&placement, &owner.name)
+                    .await
+                    .map_err(|_| BindError::Unavailable)?
+                    .ok_or(BindError::PermissionDenied)?
+            }
+        };
         if !authorize::bound_sandbox(&sandbox, &owner, binding) {
             return Err(BindError::PermissionDenied);
         }
@@ -503,12 +520,24 @@ impl WorkspaceBindingState {
             .await?
             .ok_or(BindError::NotFound)?;
 
-        // §4.6: the Pod may have changed during the wait; re-read the chain,
-        // then the binding itself.
-        let member = self
-            .attested_member(&caller.identity)
-            .await?
-            .ok_or(BindError::NotFound)?;
+        // §4.6: the Pod may have changed during the wait; re-read the live Pod
+        // and its controlling Sandbox in parallel (using the immutable owner
+        // name authenticated in §4.4, falling back if it differs), then re-check
+        // the binding itself.
+        let placement = Placement::new(&binding.namespace);
+        let known_owner_name =
+            authorize::bindable_pod(&caller.member, &caller.identity).map(|owner| owner.name);
+        let (member, prefetched_sandbox) =
+            tokio::join!(self.attested_member(&caller.identity), async {
+                let Some(owner_name) = known_owner_name.as_deref() else {
+                    return Ok(None);
+                };
+                self.runtime()?
+                    .attested_runtime(&placement, owner_name)
+                    .await
+                    .map_err(|_| BindError::Unavailable)
+            },);
+        let member = member?.ok_or(BindError::NotFound)?;
         // A Pod read without its spec can't show its runtime: refused too.
         if self.hosted_egress
             && (!member.has_spec
@@ -526,35 +555,31 @@ impl WorkspaceBindingState {
             );
             return Err(BindError::FailedPrecondition);
         }
-        let sandbox = self.confirm(&caller, &member, &binding).await?;
-        // #5602: a daemon that asks has booted its VM, whose runtime has
-        // made the disks on the volume, so no later Pod may make them afresh.
-        // The daemon is answered only once that is written. Run it alongside
-        // the independent access-grant reads (#6790).
-        let runtime = self.runtime()?;
-        let placement = Placement::new(&binding.namespace);
-        let ((), access) = tokio::try_join!(
-            async {
-                runtime
-                    .mark_vm_state_existing(&placement, &sandbox)
-                    .await
-                    .map_err(|_| BindError::Unavailable)
-            },
-            self.access_grant(&member, &binding),
-        )?;
+        let prefetched_sandbox = prefetched_sandbox?;
+        let prefetched = known_owner_name
+            .as_deref()
+            .map(|name| (name, prefetched_sandbox));
+        let sandbox = self
+            .confirm_with_runtime(&caller, &member, &binding, prefetched)
+            .await?;
 
         // §4.7: respond only while the reviewed token is still valid.
         still_valid(&caller.identity)?;
-        // Decided at the Pod's first bind and stored; every later bind, and
-        // every relay epoch, reads the stored decision. It follows the trust
-        // the guest installed (#6200): its record, which this bind writes if
-        // no admission has yet.
+
+        // #5602 / #4003 / #6200: overlap the Sandbox existing-state mark, the
+        // access grant reads, trust record, and first-bind secret/front-door
+        // lookups in one parallel fan-out after confirm() + still_valid().
+        let runtime = self.runtime()?;
         let proposed = intercepted(self.interception, &member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
-        // #4003: the first bind records each bound secret the selection
-        // holds, with the decision and never apart from it. Overlap the
-        // independent trust, first-bind secrets, and front-door reads.
         let first_bind = binding.interception.is_none();
+        let mark_fut = async {
+            runtime
+                .mark_vm_state_existing(&placement, &sandbox)
+                .await
+                .map_err(|_| BindError::Unavailable)
+        };
+        let access_fut = self.access_grant(&member, &binding);
         let trust_fut = self.store.record_trust(pod_uid, proposed);
         let secrets_fut = async {
             if first_bind {
@@ -570,10 +595,12 @@ impl WorkspaceBindingState {
                 None
             }
         };
-        let (trusted, bound_secrets, prefetched_front_door) =
-            tokio::join!(trust_fut, secrets_fut, front_door_fut);
-        let trusted = trusted.map_err(|_| BindError::Unavailable)?;
-        let bound_secrets = bound_secrets.map_err(|_| BindError::Unavailable)?;
+        let (mark_res, access_res, trusted_res, secrets_res, prefetched_front_door) =
+            tokio::join!(mark_fut, access_fut, trust_fut, secrets_fut, front_door_fut);
+        mark_res?;
+        let access = access_res?;
+        let trusted = trusted_res.map_err(|_| BindError::Unavailable)?;
+        let bound_secrets = secrets_res.map_err(|_| BindError::Unavailable)?;
         // #6290: a first bind that would intercept is refused unless the Pod's
         // own front door reported every name its selection binds. A name
         // handed to a door with no route for it fails silently, and

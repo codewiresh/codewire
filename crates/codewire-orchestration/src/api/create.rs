@@ -827,23 +827,16 @@ async fn insert_environment(
     let preset_id = p.preset_id.filter(|id| !id.is_empty());
     let source_snapshot_id = p.body.source_snapshot_id.as_deref();
 
-    let sql = format!(
-        r#"WITH ins AS (
-            INSERT INTO environments
-                (org_id, created_by, preset_id, type, name,
-                 cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
-                 shutdown_at, project_spec, source_snapshot_id,
-                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
-                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
-             RETURNING *
-         )
-         SELECT {ENV_SELECT_COLS}
-         FROM ins e
-         {ENV_SELECT_JOINS}"#
-    );
+    const SQL: &str = r#"INSERT INTO environments
+            (org_id, created_by, preset_id, type, name,
+             cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+             shutdown_at, project_spec, source_snapshot_id,
+             runtime_backend, host_id, create_request_id, idle_stop_seconds,
+             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
+             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+         RETURNING id"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
         codewire_access::builtin_provider_catalog(),
@@ -885,7 +878,7 @@ async fn insert_environment(
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile)?;
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(SQL)
         .bind(p.org_id)
         .bind(&p.user.user_id)
         .bind(preset_id)

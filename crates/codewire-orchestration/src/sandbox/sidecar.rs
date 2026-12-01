@@ -37,8 +37,8 @@ const ACCESS_DIRECT_ONLY_WINDOW: Duration = Duration::from_secs(5);
 const ACCESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Between attempts while the bound daemon is opening its SSH listener: the
 /// host key is recorded in the bind's own round trip, so the listener follows
-/// within milliseconds (#6790).
-const ACCESS_REFUSED_RETRY: Duration = Duration::from_millis(5);
+/// within milliseconds.
+const ACCESS_REFUSED_RETRY: Duration = Duration::from_millis(2);
 
 /// What wakes an access readiness attempt early, and where the bound Pod is
 /// (#6790). Without either, attempts are paced by [`ACCESS_READY_POLL`] and
@@ -70,7 +70,21 @@ impl AccessWakeups {
                 _ => std::future::pending().await,
             }
         };
-        let _ = tokio::time::timeout(ACCESS_READY_POLL, host_keys).await;
+        let bound_pod_arrived = async {
+            match &mut self.bound_pod {
+                Some(rx) if !key_missing && rx.borrow().is_none() => {
+                    let _ = rx.changed().await;
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        let _ = tokio::time::timeout(ACCESS_READY_POLL, async {
+            tokio::select! {
+                () = host_keys => {}
+                () = bound_pod_arrived => {}
+            }
+        })
+        .await;
     }
 }
 

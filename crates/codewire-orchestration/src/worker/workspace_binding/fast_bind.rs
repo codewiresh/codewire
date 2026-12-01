@@ -63,6 +63,112 @@ pub(crate) async fn bind_before_ready(
     bind_before_ready_with(runtime, cfg, authority, states, FastBindContext::default()).await
 }
 
+/// Adaptive poll intervals right after adoption while `SandboxReconciler`
+/// patches Pod labels and bumps `Sandbox.status.observedGeneration`. Tight
+/// early steps catch convergence without a 10–25 ms blind sleep or throwaway
+/// watch stream per retry, while backing off cleanly if a Pod is still booting.
+const POST_ADOPTION_FAST_POLLS: [std::time::Duration; 6] = [
+    std::time::Duration::from_millis(2),
+    std::time::Duration::from_millis(3),
+    std::time::Duration::from_millis(5),
+    std::time::Duration::from_millis(8),
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(15),
+];
+
+/// Fast-path post-commit notifications delivered right after `write_binding`
+/// commits so the access probe and parked `BindWorkspace` wake in order.
+pub(super) struct BindNotify<'a> {
+    pub binding_notifications: Option<&'a BindingNotifications>,
+    pub bound_pod_tx: Option<&'a watch::Sender<Option<BoundPodHint>>>,
+    pub bound_pod: Option<BoundPodHint>,
+}
+
+impl BindNotify<'_> {
+    /// Publish the bound Pod IP hint before waking `BindWorkspace` so the
+    /// access probe already holds the direct address if the host key lands
+    /// milliseconds later.
+    pub(super) fn deliver(self, pod_uid: &str) {
+        if let (Some(tx), Some(hint)) = (self.bound_pod_tx, self.bound_pod) {
+            // The receiver is the access probe; once it ends nobody needs it.
+            let _ = tx.send(Some(hint));
+        }
+        if let Some(notifications) = self.binding_notifications {
+            notifications.notify(pod_uid);
+        }
+    }
+}
+
+/// Resolves `BackendFacts` for `record_workspace_binding_with_notify`.
+///
+/// When the caller already read the §5.1 chain for a fresh create (`has_read`
+/// and `env.never_ran`), skip the redundant pre-check Postgres SELECT because
+/// `write_binding` still locks and re-verifies `sandbox_environment_backend FOR
+/// UPDATE` before committing. Callers without a pre-read chain verify the row
+/// up front before touching the runtime.
+pub(super) async fn resolve_backend_facts(
+    pool: &sqlx::PgPool,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    has_read: bool,
+) -> anyhow::Result<super::BackendFacts> {
+    if has_read
+        && env.never_ran
+        && !backend.namespace.is_empty()
+        && !backend.claim_name.is_empty()
+        && !backend.claim_uid.is_empty()
+    {
+        return Ok(super::BackendFacts {
+            namespace: backend.namespace.clone(),
+            claim_name: backend.claim_name.clone(),
+            claim_uid: backend.claim_uid.clone(),
+            workspace_pvc_uid: backend.workspace_pvc_uid.clone(),
+        });
+    }
+    let facts = super::load_backend_facts(pool, &env.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("workspace binding backend is incomplete"))?;
+    anyhow::ensure!(
+        facts.namespace == backend.namespace
+            && facts.claim_name == backend.claim_name
+            && facts.claim_uid == backend.claim_uid,
+        "workspace binding backend association changed"
+    );
+    Ok(facts)
+}
+
+/// Computes `since_accepted` inside `tx` and inserts the `workspace_bind`
+/// completed log row atomically with `write_binding`.
+pub(super) async fn record_bind_log_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    env: &EnvironmentRow,
+    path: crate::start_metrics::StartPath,
+    started: std::time::Instant,
+) -> anyhow::Result<Option<(crate::start_metrics::StartPath, std::time::Duration)>> {
+    use crate::worker::env_log::emit_environment_log_in_transaction;
+    use crate::worker::start_timing::{create_milestone_path, since_accepted, with_since_accepted};
+
+    let milestone = match create_milestone_path(&env.state, path) {
+        Some(path) => since_accepted(&mut **tx, &env.id)
+            .await
+            .map(|since| (path, since)),
+        None => None,
+    };
+    let metadata = Some(serde_json::json!({
+        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+    }));
+    emit_environment_log_in_transaction(
+        tx,
+        &env.id,
+        "workspace_bind",
+        "completed",
+        "",
+        with_since_accepted(metadata, milestone.map(|(_, since)| since)),
+    )
+    .await?;
+    Ok(milestone)
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %authority.environment_id()))]
 pub(crate) async fn bind_before_ready_with(
     runtime: &dyn RuntimeDriver,
@@ -77,6 +183,7 @@ pub(crate) async fn bind_before_ready_with(
     let mut cached_env = fast.seed_env.take();
     let mut cached_backend = fast.seed_backend.take();
     let mut known_runtime_name: Option<String> = None;
+    let mut post_adoption_polls: usize = 0;
     loop {
         let mut observed = None;
         let env = match cached_env.as_ref() {
@@ -140,6 +247,16 @@ pub(crate) async fn bind_before_ready_with(
                 if credential_scope(&observation.member) != Some(WorkspaceCredentialScope::Pod) {
                     return Ok(None);
                 }
+                let bound_pod = (!observation.member.ip.is_empty()).then(|| BoundPodHint {
+                    pod_name: observation.chain.member().name.clone(),
+                    pod_uid: observation.chain.member().uid.clone(),
+                    pod_ip: observation.member.ip.clone(),
+                });
+                let notify = BindNotify {
+                    binding_notifications: fast.binding_notifications.as_deref(),
+                    bound_pod_tx: fast.bound_pod_tx.as_ref(),
+                    bound_pod,
+                };
                 match bind_workspace_runtime_read_with_notify(
                     runtime,
                     cfg,
@@ -149,24 +266,13 @@ pub(crate) async fn bind_before_ready_with(
                     states,
                     &observation.chain,
                     Some(observation),
-                    fast.binding_notifications.as_deref(),
+                    Some(notify),
                 )
                 .await
                 {
                     Ok(None) => return Ok(None),
                     Ok(Some(recorded)) => {
                         let observation = read.expect("the bind-ready read succeeded");
-                        if let Some(tx) = &fast.bound_pod_tx
-                            && !observation.member.ip.is_empty()
-                        {
-                            // The receiver is the access probe; once it has
-                            // finished nobody needs the hint.
-                            let _ = tx.send(Some(BoundPodHint {
-                                pod_name: observation.chain.member().name.clone(),
-                                pod_uid: observation.chain.member().uid.clone(),
-                                pod_ip: observation.member.ip.clone(),
-                            }));
-                        }
                         if observation.pre_attested_pvc.is_some()
                             && let Some(sandbox_name) = observation.runtime.name.as_deref()
                         {
@@ -212,14 +318,18 @@ pub(crate) async fn bind_before_ready_with(
                     .await;
             }
             Some((placement, observation)) => {
-                // After adoption sets `status.sandbox.name`, the Sandbox
-                // controller patches Pod labels and Sandbox status within tens
-                // of milliseconds while SandboxClaim Ready=True lands later.
-                // Race the Claim watch against a short Pod revision check
-                // during the initial 500 ms window (using only existing GET
-                // Pod + WATCH Claim RBAC) so warm binds catch convergence at
-                // once instead of sleeping on Claim Ready.
-                if waited < std::time::Duration::from_millis(500) {
+                // Once adoption has named a Sandbox, `SandboxReconciler` patches
+                // Pod labels and updates `Sandbox.status.observedGeneration`
+                // within milliseconds. Short adaptive retries of `observe_known`
+                // (1 parallel HTTP/2 RTT) catch whichever object finishes last
+                // without a 10–25 ms blind sleep or a throwaway Claim watch per
+                // tick.
+                if known_runtime_name.is_some() && waited < std::time::Duration::from_millis(200) {
+                    let delay = POST_ADOPTION_FAST_POLLS
+                        [post_adoption_polls.min(POST_ADOPTION_FAST_POLLS.len() - 1)];
+                    post_adoption_polls = post_adoption_polls.saturating_add(1);
+                    tokio::time::sleep(delay).await;
+                } else if waited < std::time::Duration::from_millis(500) {
                     let window = std::time::Duration::from_millis(25);
                     tokio::select! {
                         () = runtime.wait_claim_change(&placement, &observation, window) => {}
@@ -245,5 +355,38 @@ pub(crate) async fn bind_before_ready_with(
                 tokio::time::sleep(sleep).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_notify_publishes_pod_hint_before_waking_binding_waiter() {
+        let notifications = Arc::new(BindingNotifications::default());
+        let sub = notifications.subscribe("pod-uid-1");
+        let (tx, rx) = watch::channel(None);
+        let hint = BoundPodHint {
+            pod_name: "sandbox-1".into(),
+            pod_uid: "pod-uid-1".into(),
+            pod_ip: "10.244.0.9".into(),
+        };
+        let notify = BindNotify {
+            binding_notifications: Some(notifications.as_ref()),
+            bound_pod_tx: Some(&tx),
+            bound_pod: Some(hint.clone()),
+        };
+        let waiter = tokio::spawn(async move {
+            sub.notified().await;
+            rx.borrow().clone()
+        });
+        tokio::task::yield_now().await;
+        notify.deliver("pod-uid-1");
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter woke promptly")
+            .expect("waiter task succeeded");
+        assert_eq!(seen, Some(hint));
     }
 }

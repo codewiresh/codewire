@@ -35,10 +35,7 @@ use super::create::SandboxWorkerCfg;
 use super::env_data::{BackendRow, EnvironmentRow, load_environment, load_environment_in};
 use super::env_log::emit_authoritative_environment_log_for_states;
 use super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
-use super::start_timing::{
-    create_milestone_path, record_create_milestone, since_accepted, start_profile,
-    with_since_accepted,
-};
+use super::start_timing::{record_create_milestone, start_profile};
 use crate::runtime::{
     ClaimRef, Placement, RuntimeDriver, RuntimeObservation, VerifiedChain, VolumeRef,
 };
@@ -347,11 +344,11 @@ pub(crate) fn pod_scope_capture(env: &EnvironmentRow) -> Option<CapturedBootstra
 /// namespace, claim name, claim UID, workspace PVC UID.
 type BackendFactsRow = (String, Option<String>, Option<String>, Option<String>);
 
-struct BackendFacts {
-    namespace: String,
-    claim_name: String,
-    claim_uid: String,
-    workspace_pvc_uid: Option<String>,
+pub(super) struct BackendFacts {
+    pub(super) namespace: String,
+    pub(super) claim_name: String,
+    pub(super) claim_uid: String,
+    pub(super) workspace_pvc_uid: Option<String>,
 }
 
 /// The claim `backend` recorded, for the operation generation `generation`.
@@ -713,21 +710,33 @@ pub(crate) fn definitive_refusal(error: &anyhow::Error) -> bool {
     )
 }
 
-/// Whether any binding, live or released, ever named this Sandbox for this
-/// environment. A Sandbox bound once has held tenant data.
-pub(crate) async fn sandbox_ever_bound(
+/// Whether this environment or any environment ever bound `sandbox_uid`.
+async fn sandbox_binding_history(
     pool: &PgPool,
     environment_id: &str,
     sandbox_uid: &str,
-) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM sandbox_workspace_bindings
-                         WHERE environment_id = $1 AND sandbox_uid = $2)",
+) -> anyhow::Result<(bool, bool)> {
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(BOOL_OR(environment_id = $1), FALSE), COUNT(*) > 0
+           FROM sandbox_workspace_bindings WHERE sandbox_uid = $2",
     )
     .bind(environment_id)
     .bind(sandbox_uid)
     .fetch_one(pool)
     .await?)
+}
+
+/// Whether any binding, live or released, ever named this Sandbox for this
+/// environment. A Sandbox bound once has held tenant data.
+#[cfg(test)]
+pub(crate) async fn sandbox_ever_bound(
+    pool: &PgPool,
+    environment_id: &str,
+    sandbox_uid: &str,
+) -> anyhow::Result<bool> {
+    Ok(sandbox_binding_history(pool, environment_id, sandbox_uid)
+        .await?
+        .0)
 }
 
 /// Whether any environment's binding, live or released, ever named this
@@ -802,20 +811,13 @@ async fn check_bindable_runtime(
         .as_ref()
         .filter(|_| pool_born && backend.workspace_pvc_uid.is_none());
     let volume = backend.volume(backend.workspace_pvc_uid.clone());
-    let (member, ever_bound, bound_by_any, pvc) = tokio::join!(
+    let (member, binding_history, pvc) = tokio::join!(
         runtime.observe_member(&claim.placement, &pod_identity.name),
         async {
             if pool_born {
-                sandbox_ever_bound(pool, &env.id, &sandbox_uid).await
+                sandbox_binding_history(pool, &env.id, &sandbox_uid).await
             } else {
-                Ok(true)
-            }
-        },
-        async {
-            if pool_born {
-                sandbox_bound_by_any(pool, &sandbox_uid).await
-            } else {
-                Ok(true)
+                Ok((true, true))
             }
         },
         async {
@@ -825,6 +827,10 @@ async fn check_bindable_runtime(
             }
         },
     );
+    let (ever_bound, bound_by_any) = match binding_history {
+        Ok(pair) => pair,
+        Err(error) => return Err(error),
+    };
 
     // §5.2: re-read the Pod.
     let Some(member) = member? else {
@@ -842,7 +848,7 @@ async fn check_bindable_runtime(
     // selects a shared `cw-pool-` pool) requires it born of this
     // environment's own pool ([`pool_born`]).
     if pool_born
-        && !ever_bound?
+        && !ever_bound
         && let Err((reason, definitive)) =
             pool_born::born_of_its_pool(runtime, cfg, env, &claim.placement, observation, &member)
                 .await
@@ -879,7 +885,7 @@ async fn check_bindable_runtime(
             .get(LAUNCH_TYPE_LABEL)
             .map(String::as_str),
     );
-    let path = if pool_born && adopted == StartPath::Warm && !bound_by_any? {
+    let path = if pool_born && adopted == StartPath::Warm && !bound_by_any {
         StartPath::Warm
     } else {
         StartPath::Cold
@@ -951,9 +957,10 @@ pub(crate) async fn record_workspace_binding(
     read: Option<&RuntimeObservation>,
 ) -> anyhow::Result<(WriteOutcome, StartPath)> {
     record_workspace_binding_with_notify(
-        runtime, cfg, env, backend, authority, states, chain, read, None,
+        runtime, cfg, env, backend, authority, states, chain, read, None, None,
     )
     .await
+    .map(|(outcome, path, _)| (outcome, path))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -966,8 +973,9 @@ async fn record_workspace_binding_with_notify(
     states: &[&str],
     chain: &VerifiedChain,
     read: Option<&RuntimeObservation>,
-    notifications: Option<&crate::workspace_binding::BindingNotifications>,
-) -> anyhow::Result<(WriteOutcome, StartPath)> {
+    notify: Option<fast_bind::BindNotify<'_>>,
+    emit_log_started: Option<Instant>,
+) -> anyhow::Result<(WriteOutcome, StartPath, Option<(StartPath, Duration)>)> {
     anyhow::ensure!(
         env.id == authority.environment_id()
             && env.operation_generation == authority.operation_generation()
@@ -981,15 +989,7 @@ async fn record_workspace_binding_with_notify(
         return Err(BindRefused::Denied(DENIED_ENVIRONMENT_ID).into());
     }
     let pool = authority.pool();
-    let facts = load_backend_facts(pool, &env.id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("workspace binding backend is incomplete"))?;
-    anyhow::ensure!(
-        facts.namespace == backend.namespace
-            && facts.claim_name == backend.claim_name
-            && facts.claim_uid == backend.claim_uid,
-        "workspace binding backend association changed"
-    );
+    let facts = fast_bind::resolve_backend_facts(pool, env, backend, read.is_some()).await?;
     let placement = Placement::new(&facts.namespace);
     let checked = match check_bindable_runtime(runtime, pool, cfg, env, &facts, chain, read).await?
     {
@@ -1055,15 +1055,22 @@ async fn record_workspace_binding_with_notify(
         }
     })
     .await?;
+    let milestone = match (outcome, emit_log_started) {
+        (WriteOutcome::Recorded, Some(started)) => {
+            fast_bind::record_bind_log_in_tx(guard.transaction(), env, checked.path, started)
+                .await?
+        }
+        _ => None,
+    };
     guard.commit().await?;
     if outcome == WriteOutcome::Recorded
-        && let Some(notifications) = notifications
+        && let Some(notify) = notify
     {
-        notifications.notify(&checked.record.pod_uid);
+        notify.deliver(&checked.record.pod_uid);
     }
     debug_assert_eq!(checked.pod, *chain.member());
     wake::wake_bound_standard_pod(outcome, env, states, &checked.pod_ip);
-    Ok((outcome, checked.path))
+    Ok((outcome, checked.path, milestone))
 }
 
 /// A binding this call recorded: how long it took, whether the Sandbox is an
@@ -1111,7 +1118,7 @@ pub(crate) async fn bind_workspace_runtime(
 
 /// [`bind_workspace_runtime`] with the §5.1 chain its caller just read.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn bind_workspace_runtime_read_with_notify(
+async fn bind_workspace_runtime_read_with_notify(
     runtime: &dyn RuntimeDriver,
     cfg: Option<&SandboxWorkerCfg>,
     env: &EnvironmentRow,
@@ -1120,7 +1127,7 @@ pub(super) async fn bind_workspace_runtime_read_with_notify(
     states: &[&str],
     chain: &VerifiedChain,
     read: Option<&RuntimeObservation>,
-    notifications: Option<&crate::workspace_binding::BindingNotifications>,
+    notify: Option<fast_bind::BindNotify<'_>>,
 ) -> anyhow::Result<Option<RecordedBind>> {
     let started = Instant::now();
     let result = record_workspace_binding_with_notify(
@@ -1132,7 +1139,8 @@ pub(super) async fn bind_workspace_runtime_read_with_notify(
         states,
         chain,
         read,
-        notifications,
+        notify,
+        Some(started),
     )
     .await;
     let elapsed = started.elapsed();
@@ -1140,25 +1148,8 @@ pub(super) async fn bind_workspace_runtime_read_with_notify(
         "duration_ms": i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
     }));
     match result {
-        Ok((WriteOutcome::Recorded, path)) => {
+        Ok((WriteOutcome::Recorded, path, milestone)) => {
             observe_record(RecordResult::Recorded);
-            // Program #2238: a create's `bound` milestone, timed from the
-            // accepted request.
-            let milestone = match create_milestone_path(&env.state, path) {
-                Some(path) => since_accepted(authority.pool(), &env.id)
-                    .await
-                    .map(|since| (path, since)),
-                None => None,
-            };
-            emit_authoritative_environment_log_for_states(
-                authority,
-                states,
-                "workspace_bind",
-                "completed",
-                "",
-                with_since_accepted(metadata, milestone.map(|(_, since)| since)),
-            )
-            .await?;
             if let Some((path, since)) = milestone {
                 let profile = cfg.map_or(StartProfile::Other, |cfg| start_profile(cfg, env));
                 record_create_milestone(&env.id, CreateMilestone::Bound, path, profile, since);
@@ -1171,7 +1162,7 @@ pub(super) async fn bind_workspace_runtime_read_with_notify(
                 sandbox_uid: chain.runtime_uid().to_owned(),
             }))
         }
-        Ok((WriteOutcome::Unchanged, _)) => {
+        Ok((WriteOutcome::Unchanged, _, _)) => {
             observe_record(RecordResult::Unchanged);
             Ok(None)
         }

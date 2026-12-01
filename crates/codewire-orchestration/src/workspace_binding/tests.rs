@@ -3157,6 +3157,65 @@ async fn bind_workspace_records_valid_host_key_inline_and_enforces_invariants() 
     assert!(standard_store.host_keys.lock().unwrap().is_empty());
 }
 
+/// Parallel §4.6 live Pod + Sandbox re-read must still refuse and record no
+/// host key when the controlling Sandbox was replaced or deleted during the
+/// bind wait (#2034).
+#[tokio::test]
+async fn bind_workspace_parallel_section_4_6_refuses_missing_or_replaced_sandbox() {
+    use super::service::BindHostKey;
+
+    let store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let missing = fixture(
+        FakeCluster::new(
+            valid_review(),
+            vec![Some(workspace_pod()), Some(workspace_pod())],
+            vec![None],
+        ),
+        store.clone(),
+    );
+    let err = missing
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect_err("deleted Sandbox must be refused");
+    assert_eq!(err, BindError::PermissionDenied);
+    assert!(store.host_keys.lock().unwrap().is_empty());
+
+    let mut foreign_sandbox = sandbox();
+    foreign_sandbox["metadata"]["uid"] = serde_json::json!(OTHER_POD_UID);
+    let replaced = fixture(
+        FakeCluster::new(
+            valid_review(),
+            vec![Some(workspace_pod()), Some(workspace_pod())],
+            vec![Some(foreign_sandbox)],
+        ),
+        store.clone(),
+    );
+    let err = replaced
+        .state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect_err("replaced Sandbox UID must be refused");
+    assert_eq!(err, BindError::PermissionDenied);
+    assert!(store.host_keys.lock().unwrap().is_empty());
+}
+
 #[path = "authorize_tests.rs"]
 mod authorize_tests;
 #[path = "self_check_tests.rs"]

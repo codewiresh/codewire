@@ -12,7 +12,8 @@ use super::env_data::{
     BackendRow, EnvironmentRow, load_backend_row, load_environment, load_environment_in,
 };
 use super::env_log::{
-    emit_authoritative_environment_log_for_states, emit_environment_log_in_transaction,
+    PendingEnvironmentLog, emit_authoritative_environment_log_for_states,
+    emit_environment_logs_batch_in_transaction,
 };
 use super::start_timing::{
     POD_STAGE_PHASES, bind_stage_path, create_milestone_path, duration_ms, pod_stage_timings,
@@ -63,6 +64,7 @@ mod start_failure_text;
 mod template_config;
 pub(crate) use template_config::{image_template_config, load_environment_template_config};
 mod warm_bridge;
+mod warm_finish;
 
 #[cfg(test)]
 mod projection_tests;
@@ -1228,20 +1230,11 @@ pub async fn handle_environment_create_before_setup(
     run_environment_create(ctx, payload, authority, Routes::Any, None).await
 }
 
-/// Pre-validated environment, template, rendering intent, and matched warm-pool
-/// name passed from `try_inline_warm_create` so the inline warm path skips
-/// redundant Postgres reloads before `POST SandboxClaim` (#6790).
-pub(crate) struct InlineWarmSeed {
-    pub env: EnvironmentRow,
-    pub image_ref: String,
-    pub template_base: String,
-    pub intent: RenderingIntent,
-    pub pool_name: String,
-}
+pub(crate) use inline_warm::InlineWarmSeed;
 
-/// [`handle_environment_create_before_setup`] in the create request itself
-/// (#6790): it claims only from a warm pool and ends with `None` before any
-/// cold claim, which the environment's workflow then makes.
+/// [`handle_environment_create_before_setup`] in the create request itself:
+/// it claims only from a warm pool and ends with `None` before any cold claim,
+/// which the environment's workflow then makes.
 pub(crate) async fn handle_environment_create_before_setup_inline(
     ctx: &WorkerContext,
     payload: &JobPayload,
@@ -1293,35 +1286,27 @@ async fn run_environment_create(
 
     loop {
         let mut active_inline_seed = inline_seed.take();
+        let mut inline_claim_started = false;
         let (env, backend, probe) = if let Some(seed) = active_inline_seed.as_ref()
-            && seed.env.state == "pending"
+            && matches!(seed.env.state.as_str(), "pending" | "creating")
             && !create_command_cancelled(&seed.env.state, &seed.env.desired_state)
         {
-            // Inline warm create just claimed generation 1 on a freshly
-            // inserted pending environment: ensure namespace and proceed
-            // straight to CreateClaim without redundant Postgres reloads.
-            if let Some(runtime) = &ctx.runtime {
-                authority
-                    .run_external_mutation(
-                        CREATE_MUTATION_STATES,
-                        runtime.ensure_placement(&Placement::new(&cfg.sandbox_namespace)),
-                    )
-                    .await?;
+            if seed.env.state == "creating" {
+                // `claim_inline_creating` already recorded namespace, logs, and creating state.
+                inline_claim_started = true;
+            } else {
+                if let Some(runtime) = &ctx.runtime {
+                    authority
+                        .run_external_mutation(
+                            CREATE_MUTATION_STATES,
+                            runtime.ensure_placement(&Placement::new(&cfg.sandbox_namespace)),
+                        )
+                        .await?;
+                }
+                upsert_backend_namespace(authority, &cfg.sandbox_namespace).await?;
+                emit_create_log(authority, "ensure_namespace", "completed", "", None).await?;
             }
-            upsert_backend_namespace(authority, &cfg.sandbox_namespace).await?;
-            emit_create_log(authority, "ensure_namespace", "completed", "", None).await?;
-            let backend = BackendRow {
-                namespace: cfg.sandbox_namespace.clone(),
-                claim_name: String::new(),
-                claim_uid: String::new(),
-                pod_ip: String::new(),
-                pod_name: String::new(),
-                setup_phase: 0,
-                setup_complete: false,
-                setup_error: String::new(),
-                pod_uid: None,
-                workspace_pvc_uid: None,
-            };
+            let backend = seed.initial_backend(&cfg.sandbox_namespace);
             (seed.env.clone(), Some(backend), RuntimeProbe::default())
         } else {
             active_inline_seed = None;
@@ -1625,7 +1610,9 @@ async fn run_environment_create(
             // `create_claim` samples included that wait.
             CreateAction::CreateClaim => {
                 let started = std::time::Instant::now();
-                emit_create_log(authority, "create_claim", "started", "", None).await?;
+                if !inline_claim_started {
+                    emit_create_log(authority, "create_claim", "started", "", None).await?;
+                }
                 if env.state == "pending"
                     && let Err(e) = svc.transition(env_id, "pending", "creating").await
                 {
@@ -1926,26 +1913,25 @@ async fn run_environment_create(
                     }
                     let claim_elapsed = started.elapsed();
                     if claim_path == StartPath::Warm {
-                        // #6790: warm claims defer `ensure_access` until after
-                        // `early_bind`, so batch the two phase logs into this
-                        // fenced transaction instead of spending two extra
-                        // Postgres round trips before opening the adoption watch.
-                        emit_environment_log_in_transaction(
+                        // Batch both phase logs into this fenced transaction so
+                        // the adoption watch opens without extra Postgres round trips.
+                        emit_environment_logs_batch_in_transaction(
                             guard.transaction(),
                             env_id,
-                            "create_claim",
-                            "completed",
-                            "",
-                            elapsed_meta(claim_elapsed),
-                        )
-                        .await?;
-                        emit_environment_log_in_transaction(
-                            guard.transaction(),
-                            env_id,
-                            "access_ready",
-                            "started",
-                            ACCESS_READY_STARTED_MESSAGE,
-                            None,
+                            &[
+                                PendingEnvironmentLog {
+                                    phase: "create_claim",
+                                    status: "completed",
+                                    message: "",
+                                    metadata: elapsed_meta(claim_elapsed),
+                                },
+                                PendingEnvironmentLog {
+                                    phase: "access_ready",
+                                    status: "started",
+                                    message: ACCESS_READY_STARTED_MESSAGE,
+                                    metadata: None,
+                                },
+                            ],
                         )
                         .await?;
                     }
@@ -2232,6 +2218,19 @@ async fn run_environment_create(
                         profile,
                         since,
                     );
+                }
+                if routes == Routes::WarmOnly
+                    && let Some(fresh) = fresh_warm_bind.take()
+                    && let Some(handover) = warm_finish::finish_fresh_warm_bind_inline(
+                        runtime,
+                        authority,
+                        fresh,
+                        proven_pod_uid.clone().unwrap_or_default(),
+                        daemon_read.take(),
+                    )
+                    .await?
+                {
+                    return Ok(Some(handover));
                 }
             }
 

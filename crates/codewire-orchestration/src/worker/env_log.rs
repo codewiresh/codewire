@@ -308,6 +308,107 @@ pub(crate) async fn emit_environment_log_in_transaction(
     Ok(())
 }
 
+/// One log row to insert inside [`emit_environment_logs_batch_in_transaction`].
+pub(crate) struct PendingEnvironmentLog<'a> {
+    pub phase: &'a str,
+    pub status: &'a str,
+    pub message: &'a str,
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Inserts multiple `environment_logs` rows (plus any matching worker
+/// checkpoints and a single `pg_notify('environment_logs', env_id)`) in one
+/// SQL round trip per table inside the caller's fenced transaction.
+pub(crate) async fn emit_environment_logs_batch_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    env_id: &str,
+    entries: &[PendingEnvironmentLog<'_>],
+) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut phases = Vec::with_capacity(entries.len());
+    let mut statuses = Vec::with_capacity(entries.len());
+    let mut messages = Vec::with_capacity(entries.len());
+    let mut metadatas = Vec::with_capacity(entries.len());
+
+    let mut journal_ids = Vec::new();
+    let mut journal_kinds = Vec::new();
+    let mut journal_actors = Vec::new();
+    let mut journal_phases = Vec::new();
+    let mut journal_statuses = Vec::new();
+    let mut journal_reasons = Vec::new();
+    let mut journal_metadatas = Vec::new();
+
+    for entry in entries {
+        let message = if entry.message.is_empty() {
+            env_phase_label(entry.phase)
+        } else {
+            entry.message
+        };
+        ids.push(uuid::Uuid::new_v4().simple().to_string());
+        phases.push(entry.phase);
+        statuses.push(entry.status);
+        messages.push(message);
+        metadatas.push(entry.metadata.clone());
+
+        if records_worker_checkpoint(entry.phase, entry.status, entry.metadata.as_ref()) {
+            let (kind, actor) = if entry.phase == "reconcile_enqueue" {
+                ("reconcile_request", "reconciler")
+            } else {
+                ("checkpoint", "worker")
+            };
+            journal_ids.push(uuid::Uuid::new_v4().to_string());
+            journal_kinds.push(kind);
+            journal_actors.push(actor);
+            journal_phases.push(entry.phase);
+            journal_statuses.push(entry.status);
+            journal_reasons.push(message);
+            journal_metadatas.push(entry.metadata.clone());
+        }
+    }
+
+    sqlx::query(
+        r#"WITH ins AS (
+               INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+               SELECT id, $1, phase, status, message, metadata
+                 FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+                   AS t(id, phase, status, message, metadata)
+           )
+           SELECT pg_notify('environment_logs', $1)"#,
+    )
+    .bind(env_id)
+    .bind(&ids)
+    .bind(&phases)
+    .bind(&statuses)
+    .bind(&messages)
+    .bind(&metadatas)
+    .execute(&mut **tx)
+    .await?;
+
+    if !journal_ids.is_empty() {
+        sqlx::query(
+            r#"INSERT INTO environment_lifecycle_journal
+                   (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata)
+               SELECT id, $1, kind, actor, phase, status, NULL, NULL, phase, reason, metadata
+                 FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::jsonb[])
+                   AS t(id, kind, actor, phase, status, reason, metadata)"#,
+        )
+        .bind(env_id)
+        .bind(&journal_ids)
+        .bind(&journal_kinds)
+        .bind(&journal_actors)
+        .bind(&journal_phases)
+        .bind(&journal_statuses)
+        .bind(&journal_reasons)
+        .bind(&journal_metadatas)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

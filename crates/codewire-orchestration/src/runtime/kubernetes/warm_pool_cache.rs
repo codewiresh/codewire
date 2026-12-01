@@ -19,8 +19,10 @@ use super::warm_pools::pool_observed_by_capable_controller;
 use crate::sandbox::client::{SandboxClient, WorkspacePvc};
 use crate::sandbox::warm_pool::WarmPoolObjects;
 
-/// Age past which a cached pool readiness answer is read live again.
-const POOL_STATE_TTL: Duration = Duration::from_secs(3);
+/// Age past which a cached pool readiness answer is read live again. Set to 3x
+/// the 2 s background refresh cadence so minor refresh jitter never causes a
+/// spurious inline warm-create miss while `consume` still bounds slots tightly.
+const POOL_STATE_TTL: Duration = Duration::from_secs(6);
 /// Age past which a cached member PVC is not used.
 const MEMBER_TTL: Duration = Duration::from_secs(30);
 /// How long a verified Sandbox namespace is not read again.

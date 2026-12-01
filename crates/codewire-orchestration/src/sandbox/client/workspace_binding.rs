@@ -320,6 +320,142 @@ impl SandboxClient {
             warm_pool_ref,
         })
     }
+}
+
+pub(super) struct RuntimeIdentitySnapshot {
+    pub(super) claim: DynamicObject,
+    pub(super) sandbox: DynamicObject,
+    pub(super) pod: Pod,
+    pub(super) observation: RuntimeIdentityObservation,
+}
+
+pub(super) async fn replace_dynamic(
+    api: Api<DynamicObject>,
+    name: &str,
+    mut obj: DynamicObject,
+    mut existing: DynamicObject,
+    is_service: bool,
+) -> anyhow::Result<()> {
+    for _ in 0..3 {
+        obj.metadata.resource_version = existing.metadata.resource_version.clone();
+        if is_service {
+            preserve_service_allocated_fields(&mut obj, &existing);
+        }
+        match api.replace(name, &PostParams::default(), &obj).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 409 => {
+                existing = api
+                    .get(name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("re-get {name}: {e}"))?;
+            }
+            Err(e) => return Err(anyhow::anyhow!("update {name}: {e}")),
+        }
+    }
+    anyhow::bail!("update {name}: too many conflicts")
+}
+
+impl SandboxClient {
+    pub(super) async fn read_claim_runtime_identity(
+        &self,
+        opts: &ClaimOpts,
+        expected_claim_name: &str,
+        expected_claim_uid: &str,
+    ) -> anyhow::Result<RuntimeIdentitySnapshot> {
+        let (claim, sandbox) = self
+            .read_owned_claim_sandbox(opts, expected_claim_name, expected_claim_uid)
+            .await?;
+        let sandbox_name = sandbox
+            .metadata
+            .name
+            .as_deref()
+            .expect("validated Sandbox name");
+        let sandbox_uid = sandbox
+            .metadata
+            .uid
+            .as_deref()
+            .expect("validated Sandbox UID");
+        let pod_name = sandbox
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("agents.x-k8s.io/pod-name"))
+            .map(String::as_str)
+            .unwrap_or(sandbox_name);
+        let pod = self
+            .pods()
+            .get(pod_name)
+            .await
+            .map_err(|_| anyhow::anyhow!("runtime identity Pod is unavailable"))?;
+        let pod_uid = runtime_object_uid(&pod.metadata, &self.namespace, pod_name)?;
+        require_runtime_controller(
+            &pod.metadata,
+            SANDBOX_API_VERSION,
+            "Sandbox",
+            sandbox_name,
+            sandbox_uid,
+        )?;
+        let observation = RuntimeIdentityObservation {
+            sandbox_uid: sandbox_uid.to_owned(),
+            pod: WorkspacePodIdentity {
+                name: pod_name.to_owned(),
+                uid: pod_uid.to_owned(),
+            },
+        };
+        Ok(RuntimeIdentitySnapshot {
+            claim,
+            sandbox,
+            pod,
+            observation,
+        })
+    }
+
+    /// Observe propagation through the exact Claim -> Sandbox -> Pod chain.
+    /// This must run outside the SQL mutation lock. Replacing any pinned UID
+    /// requires a fresh lifecycle observation, never relabeling another Pod.
+    #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %opts.environment_id))]
+    pub async fn wait_for_claim_runtime_identity(
+        &self,
+        opts: &ClaimOpts,
+        expected_claim_name: &str,
+        expected_claim_uid: &str,
+        expected: &RuntimeIdentityObservation,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        const POLLS: [Duration; 6] = [
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+        ];
+        tokio::time::timeout(timeout, async {
+            let mut attempt: usize = 0;
+            loop {
+                let snapshot = self
+                    .read_claim_runtime_identity(opts, expected_claim_name, expected_claim_uid)
+                    .await?;
+                anyhow::ensure!(
+                    &snapshot.observation == expected,
+                    "runtime identity Sandbox or Pod was replaced"
+                );
+                if runtime_identity_converged(
+                    &snapshot.claim,
+                    &snapshot.sandbox,
+                    &snapshot.pod,
+                    opts,
+                ) {
+                    return Ok(());
+                }
+                let delay = POLLS[attempt.min(POLLS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(delay).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("runtime identity metadata propagation timed out"))?
+    }
 
     /// Watches `claim_name` starting at `resource_version` until
     /// `agent-sandbox-controller` populates `status.sandbox.name`, returning

@@ -838,3 +838,236 @@ async fn hinted_bindable_runtime_reads_chain_in_parallel_and_falls_back_on_misma
     assert!(read.bind_ready);
     assert_eq!(read.observation.pod.name, POD);
 }
+
+#[tokio::test]
+async fn wait_for_claim_runtime_identity_converges_fast_and_refuses_pod_replacement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let claim_reads = Arc::new(AtomicUsize::new(0));
+    let claim_reads_srv = claim_reads.clone();
+    let mut same_name_sandbox = sandbox(7);
+    same_name_sandbox["metadata"]["annotations"]["agents.x-k8s.io/pod-name"] = json!(SANDBOX);
+    let mut same_name_pod = pod(7);
+    same_name_pod["metadata"]["name"] = json!(SANDBOX);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let claim_reads = claim_reads_srv.clone();
+        let sb_val = same_name_sandbox.clone();
+        let pod_val = same_name_pod.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let body = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                let mut c = claim(7);
+                if claim_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    c["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+                }
+                c
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                sb_val
+            } else if path.ends_with(&format!("/pods/{SANDBOX}")) {
+                pod_val
+            } else {
+                panic!("unexpected path {path}");
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let expected = RuntimeIdentityObservation::for_test("sandbox-uid", SANDBOX, POD_UID);
+    sandboxes
+        .wait_for_claim_runtime_identity(
+            &opts(),
+            CLAIM,
+            CLAIM_UID,
+            &expected,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("converges once Claim Ready=True lands");
+    assert_eq!(claim_reads.load(Ordering::SeqCst), 2);
+
+    // Replacing the Pod UID must still be refused immediately.
+    let mut replaced_pod = pod(7);
+    replaced_pod["metadata"]["name"] = json!(SANDBOX);
+    replaced_pod["metadata"]["uid"] = json!("pod-uid-replaced");
+    let mut same_sb = sandbox(7);
+    same_sb["metadata"]["annotations"]["agents.x-k8s.io/pod-name"] = json!(SANDBOX);
+    let claim_ok = claim(7);
+    let replaced_service = Router::new().fallback(move |request: Request<Body>| {
+        let claim_ok = claim_ok.clone();
+        let same_sb = same_sb.clone();
+        let replaced_pod = replaced_pod.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let body = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                claim_ok
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                same_sb
+            } else if path.ends_with(&format!("/pods/{SANDBOX}")) {
+                replaced_pod
+            } else {
+                panic!("unexpected path {path}");
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let replaced_client = SandboxClient::new(Client::new(replaced_service, "default"), NS);
+    let err = replaced_client
+        .wait_for_claim_runtime_identity(
+            &opts(),
+            CLAIM,
+            CLAIM_UID,
+            &expected,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("replaced Pod UID must be refused");
+    assert!(err.to_string().contains("replaced"), "{err:#}");
+}
+
+#[tokio::test]
+async fn probe_environment_reads_same_name_and_custom_pod_name() {
+    let mut custom_pod = pod(7);
+    custom_pod["status"]["podIP"] = json!("10.244.0.42");
+    let claim_val = claim(7);
+    let sb_val = sandbox(7);
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let claim_val = claim_val.clone();
+        let sb_val = sb_val.clone();
+        let custom_pod = custom_pod.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let (status, body) = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                (StatusCode::OK, claim_val)
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                (StatusCode::OK, sb_val)
+            } else if path.ends_with(&format!("/pods/{POD}")) {
+                (StatusCode::OK, custom_pod)
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"kind": "Status", "status": "Failure", "code": 404}),
+                )
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let probe = sandboxes.probe_environment("env-test").await.unwrap();
+    assert!(probe.claim_exists && probe.claim_ready && probe.pod_exists);
+    assert_eq!(probe.pod_name, POD);
+    assert_eq!(probe.pod_uid, POD_UID);
+    assert_eq!(probe.pod_ip, "10.244.0.42");
+}
+
+#[tokio::test]
+async fn ensure_access_stack_creates_first_and_updates_on_conflict() {
+    let methods = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let recorded = methods.clone();
+    let existing = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let existing_srv = existing.clone();
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let recorded = recorded.clone();
+        let existing = existing_srv.clone();
+        async move {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            recorded
+                .lock()
+                .unwrap()
+                .push((method.to_string(), path.clone()));
+            let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let (status, body) = match method {
+                Method::POST => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let name = parsed["metadata"]["name"].as_str().unwrap().to_owned();
+                    let key = format!("{path}/{name}");
+                    let mut set = existing.lock().unwrap();
+                    if set.insert(key) {
+                        (StatusCode::CREATED, parsed)
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            json!({"kind": "Status", "status": "Failure", "reason": "AlreadyExists", "code": 409}),
+                        )
+                    }
+                }
+                Method::GET => {
+                    let name = path.rsplit('/').next().unwrap();
+                    let kind = if path.contains("/services/") {
+                        "Service"
+                    } else {
+                        "NetworkPolicy"
+                    };
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion": "v1", "kind": kind, "metadata": {"name": name, "namespace": NS, "resourceVersion": "5"}, "spec": {}}),
+                    )
+                }
+                Method::PUT => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    (StatusCode::OK, parsed)
+                }
+                Method::DELETE => (StatusCode::NOT_FOUND, json!({"kind": "Status", "code": 404})),
+                _ => (StatusCode::METHOD_NOT_ALLOWED, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let template_opts = crate::sandbox::template::TemplateOpts {
+        environment_id: "env-test".into(),
+        ..Default::default()
+    };
+
+    // First call: fresh creation uses POST directly (no GET before POST).
+    sandboxes.ensure_access_stack(&template_opts).await.unwrap();
+    {
+        let ops = methods.lock().unwrap();
+        assert!(
+            ops.iter().all(|(m, _)| m != "GET"),
+            "fresh ensure_access_stack should not GET before POST: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/services"))
+        );
+        assert!(
+            ops.iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/networkpolicies"))
+        );
+    }
+
+    // Second call: 409 Conflict falls back cleanly to GET + PUT update.
+    methods.lock().unwrap().clear();
+    sandboxes.ensure_access_stack(&template_opts).await.unwrap();
+    {
+        let ops = methods.lock().unwrap();
+        assert!(
+            ops.iter().any(|(m, _)| m == "GET"),
+            "conflict fallback must GET: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(m, _)| m == "PUT"),
+            "conflict fallback must PUT: {ops:?}"
+        );
+    }
+}

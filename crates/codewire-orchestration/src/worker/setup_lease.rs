@@ -7,7 +7,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use super::activity_authority::{ActivityAuthority, AuthorityLost, lock_claim_run};
 use super::env_log::emit_environment_log_in_transaction;
 use super::start_timing::{since_accepted, with_since_accepted};
-
+mod inline_complete;
 mod stale_claim;
 pub(crate) use stale_claim::release_stale_claimed_owner;
 
