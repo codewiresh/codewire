@@ -811,7 +811,7 @@ fn oci_pull_image_reference_validation_accepts_valid_refs_and_rejects_malformed(
         "python:3.12-slim",
         "debian",
         "org/app:v1.2.3",
-        "ghcr.io/codewiresh/workspace:latest",
+        "ghcr.io/example/workspace:latest",
         "registry.example.invalid:5000/team/app:1.0",
         &format!("ghcr.io/example/app@sha256:{digest}"),
         &format!("registry.example.invalid/app:24.04@sha256:{digest}"),
