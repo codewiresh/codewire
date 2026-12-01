@@ -79,8 +79,27 @@ build_cmd="${CW_RELEASE_BUILD_CMD:-cargo zigbuild}"
 cmd=($build_cmd)
 
 echo "building cw.exe $version for $target"
+# BuildKit's OCI worker starts RUN steps with RLIMIT_NOFILE soft=1024
+# (hard=524288). ThinLTO passes >1,100 .rcgu.o objects to zig's COFF linker,
+# which unlike ELF ld.lld does not raise its own soft limit and fails with
+# ProcessFdQuotaExceeded.
+hard_nofile="$(ulimit -Hn)"
+soft_nofile="$(ulimit -Sn)"
+if [ "$soft_nofile" != unlimited ]; then
+  target_nofile=65536
+  if [ "$hard_nofile" != unlimited ] && [ "$hard_nofile" -lt "$target_nofile" ]; then
+    target_nofile="$hard_nofile"
+  fi
+  if [ "$soft_nofile" -lt "$target_nofile" ]; then
+    ulimit -Sn "$target_nofile"
+  fi
+fi
+# aws-lc-sys's NO_ASM forces CMakeBuilder and panics when OPT_LEVEL != 0;
+# PREBUILT_NASM links precompiled .obj blobs. Unset both so CcBuilder compiles
+# C with zig cc and assembles Windows x86-64 .asm sources with pinned nasm.
 env -u CODEWIRE_LOCAL_RUNTIME \
-  AWS_LC_SYS_NO_ASM=1 \
+  -u AWS_LC_SYS_NO_ASM \
+  -u AWS_LC_SYS_PREBUILT_NASM \
   CODEWIRE_VERSION="$version" \
   CODEWIRE_SOURCE_REVISION="$source_sha" \
   CODEWIRE_SOURCE_TREE_SHA256="$source_digest_before" \

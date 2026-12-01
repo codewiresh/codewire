@@ -17,9 +17,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck source=scripts/ci/setup/trusted-buildkit.sh
 source "$ROOT/scripts/ci/setup/trusted-buildkit.sh"
 
-# The protoc pin rust-base.Dockerfile installs on the builder.
+# The protoc and nasm pins rust-base.Dockerfile and cw-release-windows.Dockerfile
+# install on the builder.
 readonly PROTOC_URL='https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip'
 readonly PROTOC_SHA256='6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7'
+readonly NASM_URL='https://deb.debian.org/debian/pool/main/n/nasm/nasm_2.16.01-1_amd64.deb'
+readonly NASM_SHA256='0180693ad5d2da8b36e7d73b9b596dc3e9f900238e3de699976c0576875b878f'
 readonly CW_RELEASE_TARGET_CACHE_DEFAULT='warm'
 # Same Cargo job bound as build-cw-linux.sh so parallel compiles fit the builder.
 readonly CW_RELEASE_CARGO_JOBS_DEFAULT=8
@@ -137,7 +140,7 @@ build_remote() {
 # the job's tokens (job, Actions runtime or OIDC request credentials).
 clean_env() {
   env -i \
-    PATH="$work/protoc/bin:$work/zig-x86_64-linux-$zig_version:$work/tools/bin:$PATH" \
+    PATH="$work/protoc/bin:$work/nasm/usr/bin:$work/zig-x86_64-linux-$zig_version:$work/tools/bin:$PATH" \
     HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
     ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"} ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} \
     ${CARGO_HTTP_TIMEOUT:+CARGO_HTTP_TIMEOUT="$CARGO_HTTP_TIMEOUT"} \
@@ -149,6 +152,13 @@ build_in_job() {
   drop_oidc
   "$ROOT/scripts/ci/release/fetch-pinned.sh" "$PROTOC_URL" "$PROTOC_SHA256" "$work/protoc.zip"
   unzip -q "$work/protoc.zip" -d "$work/protoc"
+  "$ROOT/scripts/ci/release/fetch-pinned.sh" "$NASM_URL" "$NASM_SHA256" "$work/nasm.deb"
+  mkdir -p "$work/nasm"
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb --extract "$work/nasm.deb" "$work/nasm"
+  else
+    ar p "$work/nasm.deb" data.tar.xz | tar -xJf - -C "$work/nasm"
+  fi
   "$ROOT/scripts/ci/release/fetch-pinned.sh" \
     "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz" \
     "$zig_sha256" "$work/zig.tar.xz"

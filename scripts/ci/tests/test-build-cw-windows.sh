@@ -159,12 +159,26 @@ cat >"$fake_root/scripts/ci/release/fetch-pinned.sh" <<'FAKE'
 set -euo pipefail
 case "$1" in
   *protoc*) python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "w").writestr("bin/protoc", "")' "$3" ;;
+  *nasm*)
+    d="$(mktemp -d)"
+    mkdir -p "$d/root/usr/bin"
+    printf '#!/usr/bin/env bash\necho "NASM version 2.16.01"\n' >"$d/root/usr/bin/nasm"
+    chmod +x "$d/root/usr/bin/nasm"
+    printf '2.0\n' >"$d/debian-binary"
+    tar -cJf "$d/control.tar.xz" -C "$d" debian-binary
+    tar -cJf "$d/data.tar.xz" -C "$d/root" usr
+    rm -f "$3"
+    ar q "$3" "$d/debian-binary" "$d/control.tar.xz" "$d/data.tar.xz" >/dev/null 2>&1
+    rm -rf "$d"
+    ;;
   *zig*) d="$(mktemp -d)"; mkdir "$d/zig-x86_64-linux-0.15.2"; tar -cJf "$3" -C "$d" zig-x86_64-linux-0.15.2 ;;
+  *) echo "unexpected fetch-pinned URL: $1" >&2; exit 1 ;;
 esac
 FAKE
 cat >"$fake_root/scripts/ci/release/cw-release-windows-build.sh" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
+[ "$(nasm -version)" = "NASM version 2.16.01" ]
 env | LC_ALL=C sort >"$HOME/in-job-env.build"
 mkdir -p "$CW_RELEASE_OUT"
 name="cw-$CW_RELEASE_VERSION-$CW_RELEASE_TARGET.exe"
@@ -200,7 +214,98 @@ run_client "$work/out-oidc-mutant" >"$work/oidc-mutant.log" 2>&1 || { cat "$work
 client_under_test=''
 grep -Fxq 'oidc_request=tokenurl' "$work/bake-record" || fail "the test cannot see OIDC credentials reach the build"
 
-# Static checks: linux/amd64 only, no emulation, isolated per-target caches, pinned protoc.
+# Direct test of cw-release-windows-build.sh: touches source mtimes without
+# touching .git, strips AWS_LC_SYS_NO_ASM / AWS_LC_SYS_PREBUILT_NASM /
+# CODEWIRE_LOCAL_RUNTIME, refuses release secrets, and admits the PE executable
+# and Cargo dep-info via cw_windows_package.py.
+inbuild="$work/inbuild"
+mkdir -p "$inbuild/src/crates/a/src" "$inbuild/target" "$inbuild/bin"
+git -C "$inbuild/src" init -q
+printf '[toolchain]\nchannel = "1.100.0"\n' >"$inbuild/src/rust-toolchain.toml"
+printf 'fn main() {}\n' >"$inbuild/src/crates/a/src/main.rs"
+git -C "$inbuild/src" add -A
+git -C "$inbuild/src" -c user.name=t -c user.email=t@example.invalid commit -q -m src
+: >"$inbuild/compiled-later"
+cat >"$inbuild/bin/rustc" <<'FAKE'
+#!/usr/bin/env bash
+echo 'rustc 1.100.0 (0ef1bc386 2026-11-09)'
+FAKE
+cat >"$inbuild/bin/fake-zigbuild" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+stale="$(find . -path ./.git -prune -o ! -newer "$FAKE_COMPILED_LATER" -print | head -1)"
+[ -z "$stale" ] || { echo "stale source mtime: $stale" >&2; exit 9; }
+[ -z "$(find .git -newer "$FAKE_COMPILED_LATER" -print -quit)" ] || { echo ".git was touched" >&2; exit 9; }
+[ "$CARGO_TARGET_DIR" = "$FAKE_WARM_TARGET" ] || { echo "not the warm target" >&2; exit 9; }
+soft_nofile="$(ulimit -Sn)"
+[ "$soft_nofile" = unlimited ] || [ "$soft_nofile" -ge 4096 ] ||
+  { echo "RLIMIT_NOFILE soft limit stayed too low for COFF ThinLTO link: $soft_nofile" >&2; exit 9; }
+for forbidden in CODEWIRE_LOCAL_RUNTIME AWS_LC_SYS_NO_ASM AWS_LC_SYS_PREBUILT_NASM; do
+  [ -z "${!forbidden+set}" ] || { echo "$forbidden leaked into Windows build env" >&2; exit 9; }
+done
+out_dir="$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release"
+mkdir -p "$out_dir"
+python3 -B - "$out_dir/cw.exe" "$out_dir/cw.d" "$PWD/crates/a/src/main.rs" <<'PY'
+import json, os, struct, sys
+exe_path, dep_path, main_rs = sys.argv[1:4]
+record = json.dumps({
+    "package_version": os.environ["CODEWIRE_VERSION"],
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "source_revision": os.environ["CODEWIRE_SOURCE_REVISION"],
+    "source_tree_sha256": os.environ["CODEWIRE_SOURCE_TREE_SHA256"],
+    "target": "x86_64-pc-windows-gnu",
+}, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+data = bytearray(0x200)
+data[:2] = b"MZ"
+struct.pack_into("<I", data, 0x3C, 0x80)
+data[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<H", data, 0x84, 0x8664)
+data += b"\0codewire-cw-build-record-v1\0" + struct.pack("<I", len(record)) + record + b"\x5a" * 64
+open(exe_path, "wb").write(data)
+open(dep_path, "w").write(f"{exe_path}: {main_rs}\n")
+PY
+FAKE
+chmod +x "$inbuild/bin/rustc" "$inbuild/bin/fake-zigbuild"
+age_source() {
+  find "$inbuild/src" -exec touch -h -d '2001-01-01 00:00:00' {} +
+  touch -d '2002-01-01 00:00:00' "$inbuild/compiled-later"
+}
+run_inbuild() {
+  local script="$1" out="$2"; shift 2
+  (
+    ulimit -Sn 1024
+    env -i PATH="$inbuild/bin:/usr/local/bin:/usr/bin:/bin" HOME="$work" TMPDIR="$work" \
+      CW_RELEASE_SRC="$inbuild/src" CW_RELEASE_SCRIPTS="$ROOT/scripts" CW_RELEASE_OUT="$out" \
+      CW_RELEASE_WARM_TARGET="$inbuild/target" FAKE_WARM_TARGET="$inbuild/target" \
+      FAKE_COMPILED_LATER="$inbuild/compiled-later" CW_RELEASE_TARGET=x86_64-pc-windows-gnu \
+      CW_RELEASE_VERSION=v1.2.3 CW_RELEASE_TARGET_CACHE=warm CW_RELEASE_BUILD_CMD=fake-zigbuild \
+      CODEWIRE_LOCAL_RUNTIME=/nonexistent AWS_LC_SYS_NO_ASM=1 AWS_LC_SYS_PREBUILT_NASM=1 "$@" "$script"
+  )
+}
+age_source
+run_inbuild "$ROOT/scripts/ci/release/cw-release-windows-build.sh" "$inbuild/out" >"$work/inbuild.log" 2>&1 ||
+  { cat "$work/inbuild.log" >&2; fail "cw-release-windows-build.sh failed"; }
+[ "$(cd "$inbuild/out" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')" = \
+  "cw-v1.2.3-x86_64-pc-windows-gnu.exe cw-v1.2.3-x86_64-pc-windows-gnu.exe.admitted cw-v1.2.3-x86_64-pc-windows-gnu.exe.sha256 " ] ||
+  fail "the in-build Windows export is not the executable and its two records"
+(cd "$inbuild/out" && sha256sum -c --quiet cw-v1.2.3-x86_64-pc-windows-gnu.exe.sha256) ||
+  fail "the in-build Windows SHA-256 record is wrong"
+if run_inbuild "$ROOT/scripts/ci/release/cw-release-windows-build.sh" "$inbuild/out-secret" \
+    AWS_SECRET_ACCESS_KEY=synthetic >"$work/inbuild-secret.log" 2>&1; then
+  fail "cw-release-windows-build.sh accepted a release secret"
+fi
+# shellcheck disable=SC2016 # the literal line to remove
+grep -v '^find "\$src" -path "\$src/.git" -prune -o -exec touch -h {} +$' \
+  "$ROOT/scripts/ci/release/cw-release-windows-build.sh" >"$inbuild/mutant.sh"
+chmod +x "$inbuild/mutant.sh"
+if cmp -s "$inbuild/mutant.sh" "$ROOT/scripts/ci/release/cw-release-windows-build.sh"; then fail "the mtime mutation did not apply"; fi
+age_source
+if run_inbuild "$inbuild/mutant.sh" "$inbuild/out-mutant" >"$work/inbuild-mutant.log" 2>&1; then
+  fail "a Windows build that keeps the clone's mtimes was accepted"
+fi
+grep -q 'stale source mtime' "$work/inbuild-mutant.log" || fail "the Windows mtime mutant failed for another reason"
+
+# Static checks: linux/amd64 only, no emulation, isolated per-target caches, pinned protoc and nasm.
 grep -c 'platforms *= \["linux/amd64"\]' "$HCL" | grep -qx 2 || fail "the bake file does not pin linux/amd64 twice"
 grep -Eqi 'qemu|binfmt|linux/arm64|--platform' "$HCL" "$DOCKERFILE" && fail "the Windows release build mentions emulation or another platform"
 grep -Fxq "FROM scratch AS cw-x86_64-pc-windows-gnu" "$DOCKERFILE" || fail "no export target for x86_64-pc-windows-gnu"
@@ -219,5 +324,16 @@ if grep -Eq 'cache-(to|from)|sccache' "$HCL" "$DOCKERFILE"; then
 fi
 grep -Fq "$(sed -n "s/^readonly PROTOC_SHA256='\(.*\)'$/\1/p" "$CLIENT")" "$ROOT/deployments/docker/rust-base.Dockerfile" ||
   fail "the in-job protoc pin differs from rust-base.Dockerfile's"
+grep -Fq "$(sed -n "s/^readonly NASM_URL='\(.*\)'$/\1/p" "$CLIENT")" "$DOCKERFILE" ||
+  fail "the in-job nasm URL differs from cw-release-windows.Dockerfile's"
+grep -Fq "$(sed -n "s/^readonly NASM_SHA256='\(.*\)'$/\1/p" "$CLIENT")" "$DOCKERFILE" ||
+  fail "the in-job nasm SHA-256 pin differs from cw-release-windows.Dockerfile's"
+grep -Fq "test \"\$(/opt/nasm/bin/nasm -version)\" = 'NASM version 2.16.01'" "$DOCKERFILE" ||
+  fail "cw-release-windows.Dockerfile does not assert the pinned nasm version"
+grep -Fq 'ENV PATH="/opt/nasm/bin:' "$DOCKERFILE" ||
+  fail "cw-release-windows.Dockerfile does not put /opt/nasm/bin on PATH"
+if grep -Eq 'AWS_LC_SYS_(NO_ASM|PREBUILT_NASM)=' "$ROOT/scripts/ci/release/cw-release-windows-build.sh" "$DOCKERFILE"; then
+  fail "the Windows release build sets AWS_LC_SYS_NO_ASM or AWS_LC_SYS_PREBUILT_NASM"
+fi
 
-echo "build-cw-windows: OK (valid export, 8 refused exports, wrong source/target/flag, in-job recovery without tokens, OIDC-drop mutant, static)"
+echo "build-cw-windows: OK (valid export, 8 refused exports, wrong source/target/flag, in-job recovery without tokens, OIDC-drop mutant, in-build script + mtime mutant, static)"
