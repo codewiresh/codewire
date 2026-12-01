@@ -12,7 +12,7 @@ yet; its owner adds it. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-11-25.
+Updated 2026-12-01.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Updated 2026-11-25.
 | `sandbox-credential-links` | cw-accounts | partly observed 2026-11-24 (Create's GitHub link, on every delivery) | not yet observed |
 | `sandbox-failure-trace-id` | cw-tracing | observed 2026-11-23 (#5633) | not yet observed |
 | `sandbox-run-exec` | cw-cleanup | observed 2026-11-14; a foreground `cw run` at a terminal returning with its status 2026-11-24 (#6355) | not yet observed |
-| `sandbox-run-env` | cw-cli | not yet observed (#5222) | not yet observed |
+| `sandbox-run-env` | cw-cli | partly observed 2026-12-01 (#5222), Dev source `609828ede5`, `cw` from `fcc15987cb` (cloud `cw run --env KEY` / `KEY=VALUE` / empty / unset, `ps` argv & server-log zero-leak, `cw create`/`init`/`exec --env KEY` refusals; local-VM `--agent claude --env KEY`, live `cw exec --cloud --env KEY`, and #5041 dispatch step not yet walked) | not yet observed |
 | `sandbox-shell` | cw-cleanup | observed 2026-11-14 | not yet observed |
 | `sandbox-msg-session` | cw-cli | observed 2026-11-21 (#5085), a build of ab7223798f; an unnamed session not walked | not yet observed |
 | `sandbox-cw-knows-its-server` | cw-identity | observed 2026-11-23 (#5202); a real agent's `cw` not walked; a home another tool wrote first, and a refusal's words, observed 2026-11-24 (#6315); the hand-off to the release's copy, observed 2026-11-25 (#6331) | not yet observed |
@@ -436,7 +436,29 @@ arguments.
     `/proc/PID/environ` of the agent's process), and the host's process
     table shows only the name;
   - no output or error of `cw` contains the value.
-- **Observed:** not yet.
+- **Observed:** partly, on Dev, 2026-12-01, Dev source `609828ede5`
+  (`codewire/deploy` `71fe9bd6892c`), `cw` built from `fcc15987cb`, under the
+  synthetic Dev personal-walk identity in scratch Sandbox
+  `d0096434-44b2-4c33-acda-07360e2a5e53` (deleted by exact ID afterwards),
+  using synthetic non-secret marker `CW_TEST_MARKER_5222` (#5222):
+  - `cw create --env CW_TEST_MARKER_5222` and `cw init --env
+    CW_TEST_MARKER_5222` each exited `1` with `` `cw create --env` needs
+    KEY=VALUE … keep a secret with `cw secrets` `` / `→ cw secrets set`,
+    creating nothing and never printing the value;
+  - `cw run --cloud --in <id> --name env-kv --env
+    CW_TEST_MARKER_5222=explicit-5222` passed the explicit value cleanly;
+  - `CW_TEST_MARKER_5222=<synthetic> cw run --cloud --in <id> --name env-job
+    --env CW_TEST_MARKER_5222` delivered the value to the guest (confirmed in
+    live output and `cw logs --cloud <id> --session env-job`), while `ps -p
+    $RUN_PID -o args=` showed `--env CW_TEST_MARKER_5222` and never the value,
+    and `codewire-orchestration` server logs had `0` hits for the value;
+  - `CW_TEST_MARKER_5222=""` sent an empty value (`[]`);
+  - `env -u CW_TEST_MARKER_5222` refused locally (`rc=1`, naming
+    `CW_TEST_MARKER_5222` and suggesting `export CW_TEST_MARKER_5222=VALUE`)
+    for both `cw run` and `cw exec`.
+  - **Not yet observed:** local-VM `cw run --agent claude --env KEY`, live
+    `cw exec --cloud --env KEY` execution (pending Dev pod-tailnet fix), and
+    #5041's dispatch step using `--env ORB_TOKEN` (blocked on #4661 / #4003).
 
 ## `sandbox-msg-session`: send text to a session and list its sessions
 

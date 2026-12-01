@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-11-29. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-12-01. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -53,7 +53,7 @@ separately.
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
-| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736) | no command yet |
+| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736); joined front-door 120 s idle end and fresh-stream recovery observed 2026-12-01, Dev source `609828ede5` (#4963) | no command yet |
 | `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), and 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
@@ -2650,6 +2650,23 @@ arguments hold no real token, and the hosted sign-in exception is not used
        starting the Sandbox (`cw --cloud stop` + `start`) restored `cw --cloud
        exec` immediately, and a second live edit (`2→3`) reproduced
        `environment launch denied or expired` again.
+  - **Joined front-door 120 s idle end (#4963, Dev source `609828ede5`,
+    `codewire/deploy` `71fe9bd6892c`, 2026-12-01):** two independent scratch
+    hosted Sandboxes (`9602dcab-011f-4fa4-9b6c-97c771566a4b` and
+    `313dc2bf-3115-47db-987e-45db323dedf5`) created under the synthetic Dev
+    personal-walk identity with synthetic Anthropic (front door) and OpenAI
+    (loopback) canary keys each served an initial `api.anthropic.com/v1/models`
+    probe through `/codewire/run/egress-trust/ca.pem` (`HTTP 401`,
+    `authentication_error`, `codewire-refusal=none`, `placeholder=reused`),
+    sat completely idle for 135 s (`> 120 s` `FRONT_DOOR_IDLE`; in run 2,
+    hitting the idle end ~19 s prior to epoch 1's expiry) with zero
+    `front-door credential session ended` warnings in `codewire-credential-service`
+    and zero non-clean `a front-door session ended` errors in `codewire-egress`,
+    and then served a second intercepted probe cleanly on a fresh joined
+    front-door stream (`HTTP 401`, `authentication_error`,
+    `codewire-refusal=none`) while the loopback OpenAI route stayed healthy
+    (`HTTP 401`, `invalid_api_key`). Every scratch Sandbox, profile, and
+    synthetic credential was deleted by exact ID afterwards (#4963).
   - **Not yet observed:** live personal profile hot-sync succeeding without
     restart (#6736), `/usage` and plan display on Dev, GitHub push, OpenAI API
     key, routed Codex origins, multi-user isolation, `cw-egress` rollout
