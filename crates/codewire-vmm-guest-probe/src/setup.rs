@@ -3,7 +3,9 @@ use std::fmt;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use crate::image_disk::{BuildId, image_disk_id, image_root_generation};
+use crate::image_disk::{
+    BuildId, custom_image_root_generation, image_disk_id, image_root_generation,
+};
 
 pub const SETUP_DISK_SERIAL: &str = "CWSETUP1";
 pub const SETUP_HEADER_LEN: usize = 64 * 1024;
@@ -174,6 +176,11 @@ pub enum SetupImage {
     /// A VM whose lower is the image disk of this build: the project and the
     /// image config, no layers.
     Attach { build_id: BuildId },
+    /// A VM whose lower is a per-sandbox custom OCI image disk pulled inside
+    /// an isolated KVM VM: carries only the project and `build_id`; the guest
+    /// reads `/image/config.json` and `/image/meta.json` directly inside KVM
+    /// so the host never parses untrusted OCI metadata.
+    AttachFromDisk { build_id: BuildId },
 }
 
 impl SetupImage {
@@ -182,6 +189,7 @@ impl SetupImage {
             Self::CombinedRoot => 0,
             Self::Build { .. } => 1,
             Self::Attach { .. } => 2,
+            Self::AttachFromDisk { .. } => 3,
         }
     }
 
@@ -190,14 +198,16 @@ impl SetupImage {
     pub fn built_id(self) -> Option<BuildId> {
         match self {
             Self::Build { build_id } => Some(build_id),
-            Self::CombinedRoot | Self::Attach { .. } => None,
+            Self::CombinedRoot | Self::Attach { .. } | Self::AttachFromDisk { .. } => None,
         }
     }
 
     pub fn build_id(self) -> Option<BuildId> {
         match self {
             Self::CombinedRoot => None,
-            Self::Build { build_id } | Self::Attach { build_id } => Some(build_id),
+            Self::Build { build_id }
+            | Self::Attach { build_id }
+            | Self::AttachFromDisk { build_id } => Some(build_id),
         }
     }
 }
@@ -273,6 +283,35 @@ impl SetupHeader {
             Some((project, config)),
             Vec::new(),
         )
+    }
+
+    /// A VM's first boot over a per-sandbox custom OCI image disk whose
+    /// `config.json` and `meta.json` live on the read-only image disk itself.
+    pub fn layout_image_attach_from_disk(
+        architecture: SetupArchitecture,
+        build_id: BuildId,
+        project: SetupBlob,
+    ) -> Result<Self, SetupError> {
+        validate_blob(project, 1, MAX_SETUP_PROJECT_BYTES)?;
+        let mut cursor = SETUP_HEADER_LEN as u64;
+        let project_object = place_blob(&mut cursor, project)?;
+        if cursor > MAX_SETUP_PACK_BYTES {
+            return Err(SetupError::PackTooLarge);
+        }
+        let header = Self {
+            total_bytes: cursor,
+            guest_abi_version: GUEST_ABI_VERSION,
+            root_format_version: ROOT_FORMAT_VERSION,
+            architecture,
+            root_generation: custom_image_root_generation(project.sha256, architecture, build_id),
+            manifest_sha256: Sha256Value::from_bytes([0; 32]),
+            project: project_object,
+            config: ABSENT_OBJECT,
+            layers: Vec::new(),
+            image: SetupImage::AttachFromDisk { build_id },
+        };
+        header.validate()?;
+        Ok(header)
     }
 
     fn layout_image(
@@ -397,6 +436,7 @@ impl SetupHeader {
             0 if build_id == [0; 16] => SetupImage::CombinedRoot,
             1 => SetupImage::Build { build_id },
             2 => SetupImage::Attach { build_id },
+            3 => SetupImage::AttachFromDisk { build_id },
             _ => return Err(SetupError::NonZeroReserved),
         };
         let count = usize::try_from(get_u32(bytes, LAYER_COUNT_OFFSET))
@@ -471,6 +511,17 @@ impl SetupHeader {
                     return Err(SetupError::InvalidLayout);
                 }
                 image_disk_id(self.manifest_sha256, self.architecture)
+            }
+            SetupImage::AttachFromDisk { build_id } => {
+                if self.config != ABSENT_OBJECT
+                    || !self.layers.is_empty()
+                    || self.manifest_sha256 != Sha256Value::from_bytes([0; 32])
+                {
+                    return Err(SetupError::InvalidLayout);
+                }
+                validate_object(self.project, 1, MAX_SETUP_PROJECT_BYTES)?;
+                validate_canonical_object(&mut cursor, self.project)?;
+                custom_image_root_generation(self.project.sha256, self.architecture, build_id)
             }
             SetupImage::CombinedRoot | SetupImage::Attach { .. } => {
                 validate_object(self.project, 1, MAX_SETUP_PROJECT_BYTES)?;
@@ -922,7 +973,7 @@ mod tests {
         assert_eq!(SetupHeader::decode(&encoded).unwrap(), first);
         // An unknown kind, or a build id on a combined root, is refused.
         let mut unknown = header().encode().unwrap();
-        unknown[IMAGE_KIND_OFFSET] = 3;
+        unknown[IMAGE_KIND_OFFSET] = 4;
         let checksum = Sha256::digest(&unknown[..CHECKSUM_OFFSET]);
         unknown[CHECKSUM_OFFSET..].copy_from_slice(&checksum);
         assert_eq!(
@@ -937,6 +988,33 @@ mod tests {
             SetupHeader::decode(&stray),
             Err(SetupError::NonZeroReserved)
         );
+    }
+
+    #[test]
+    fn attach_from_disk_pack_carries_only_project_and_build_id() {
+        let project = SetupBlob {
+            size: 96,
+            sha256: digest(b"custom-project"),
+        };
+        let build_id = [0x9a; 16];
+        let header =
+            SetupHeader::layout_image_attach_from_disk(SetupArchitecture::Amd64, build_id, project)
+                .unwrap();
+        assert_eq!(header.image, SetupImage::AttachFromDisk { build_id });
+        assert_eq!(header.config, ABSENT_OBJECT);
+        assert!(header.layers.is_empty());
+        assert_eq!(header.manifest_sha256, Sha256Value::from_bytes([0; 32]));
+        let encoded = header.encode().unwrap();
+        assert_eq!(encoded[IMAGE_KIND_OFFSET], 3);
+        assert_eq!(SetupHeader::decode(&encoded).unwrap(), header);
+
+        let other = SetupHeader::layout_image_attach_from_disk(
+            SetupArchitecture::Amd64,
+            [0x9b; 16],
+            project,
+        )
+        .unwrap();
+        assert_ne!(header.root_generation, other.root_generation);
     }
 
     #[test]

@@ -1,0 +1,855 @@
+//! Streaming single-layer OCI pull and confined image-disk unpack for the
+//! disposable Phase 1 hosted `standard` pull+unpack KVM VM
+//! (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
+//!
+//! Runs exclusively inside KVM (invoked via `cw __guest-oci-pull`). Resolves an
+//! arbitrary OCI image reference through the guest's `cw-egress` network path,
+//! enforces tight hosted compressed/unpacked/layer/timeout bounds, downloads
+//! one compressed layer at a time into a single reusable scratch file, verifies
+//! compressed SHA-256 + uncompressed diff-ID + confined tar safety via
+//! `codewire_vmm_guest_probe::oci_unpack::StreamingImageDiskUnpacker`, and
+//! truncates the scratch file immediately after each layer.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::time::Duration;
+
+use codewire_vmm_guest_probe::image_disk::BuildId;
+use codewire_vmm_guest_probe::oci_unpack::{
+    OciUnpackError, OciUnpackLimits, StreamingImageDiskUnpacker,
+};
+use codewire_vmm_guest_probe::{LayerEncoding, SetupArchitecture, Sha256Value};
+use futures::StreamExt as _;
+use oci_spec::image::{ImageIndex, ImageManifest};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, LOCATION};
+use reqwest::{Client, Response, StatusCode};
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+use url::Url;
+use zeroize::Zeroizing;
+
+use super::registry::{
+    AnonymousTokenResponse, BLOB_ATTEMPTS, BearerChallenge, BearerToken, MANIFEST_ACCEPT,
+    MAXIMUM_REDIRECTS, MAXIMUM_TOKEN_RESPONSE_BYTES, bearer_challenge, bounded_response_body,
+    distribution_url, parse_digest_header, registry_client, response_media_type,
+    select_platform_manifest, status_error, validate_image_configuration, validate_index,
+    validate_manifest, validate_transport_url,
+};
+use super::{OciArchitecture, RegistryReference, RegistryReferenceError, RegistryResolverError};
+use crate::supervisor_metadata::oci::{
+    MAXIMUM_DOCUMENT_BYTES, ResolvedDescriptor, Sha256Digest, is_index_media_type,
+    is_manifest_media_type,
+};
+
+const OCI_LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+const DOCKER_LAYER_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
+
+/// Default hosted arbitrary-OCI bounds (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
+pub const HOSTED_MAX_LAYERS: usize = 128;
+pub const HOSTED_MAX_COMPRESSED_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const HOSTED_MAX_TOTAL_COMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const HOSTED_DOCUMENT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const HOSTED_READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HOSTED_PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingPullLimits {
+    pub max_layers: usize,
+    pub max_compressed_layer_bytes: u64,
+    pub max_total_compressed_bytes: u64,
+    pub unpack_limits: OciUnpackLimits,
+    pub document_timeout: Duration,
+    pub read_timeout: Duration,
+    pub pull_timeout: Duration,
+}
+
+impl StreamingPullLimits {
+    pub const HOSTED_DEFAULT: Self = Self {
+        max_layers: HOSTED_MAX_LAYERS,
+        max_compressed_layer_bytes: HOSTED_MAX_COMPRESSED_LAYER_BYTES,
+        max_total_compressed_bytes: HOSTED_MAX_TOTAL_COMPRESSED_BYTES,
+        unpack_limits: OciUnpackLimits::HOSTED_DEFAULT,
+        document_timeout: HOSTED_DOCUMENT_TIMEOUT,
+        read_timeout: HOSTED_READ_TIMEOUT,
+        pull_timeout: HOSTED_PULL_TIMEOUT,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamingPullOutcome {
+    pub canonical_reference: String,
+    pub manifest_sha256: Sha256Value,
+    pub image_disk_id: Sha256Value,
+    pub layer_count: usize,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum StreamingPullError {
+    #[error(transparent)]
+    Reference(#[from] RegistryReferenceError),
+    #[error(transparent)]
+    Registry(#[from] RegistryResolverError),
+    #[error(transparent)]
+    Unpack(#[from] OciUnpackError),
+    #[error("OCI image has {count} layers, exceeding the limit of {limit}")]
+    TooManyLayers { count: usize, limit: usize },
+    #[error("OCI layer compressed size {bytes} exceeds the single-layer limit of {limit}")]
+    CompressedLayerTooLarge { bytes: u64, limit: u64 },
+    #[error("OCI image total compressed size {bytes} exceeds the limit of {limit}")]
+    TotalCompressedTooLarge { bytes: u64, limit: u64 },
+    #[error("unsupported OCI layer media type: {0}")]
+    UnsupportedLayerEncoding(String),
+    #[error("OCI image pull exceeded the overall timeout")]
+    Timeout,
+    #[error("I/O error during streaming OCI pull: {0}")]
+    Io(#[from] io::Error),
+}
+
+struct PullClient {
+    client: Client,
+    architecture: OciArchitecture,
+    limits: StreamingPullLimits,
+    base_override: Option<Url>,
+    allow_plain_http: bool,
+}
+
+impl PullClient {
+    fn new(limits: StreamingPullLimits) -> Result<Self, StreamingPullError> {
+        Ok(Self {
+            client: registry_client(true, limits.read_timeout)?,
+            architecture: OciArchitecture::native()?,
+            limits,
+            base_override: None,
+            allow_plain_http: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        base: Url,
+        architecture: OciArchitecture,
+        limits: StreamingPullLimits,
+    ) -> Result<Self, StreamingPullError> {
+        Ok(Self {
+            client: registry_client(false, limits.read_timeout)?,
+            architecture,
+            limits,
+            base_override: Some(base),
+            allow_plain_http: true,
+        })
+    }
+
+    async fn pull_and_unpack(
+        &self,
+        image_ref: &str,
+        image_dir: &Path,
+        scratch_file_path: &Path,
+        build_id: BuildId,
+    ) -> Result<StreamingPullOutcome, StreamingPullError> {
+        let parsed = RegistryReference::parse_normalized(image_ref)?;
+        let base = match &self.base_override {
+            Some(base) => base.clone(),
+            None => parsed.distribution_base_url()?,
+        };
+        validate_transport_url(&base, self.allow_plain_http, true)?;
+
+        let manifest_url = distribution_url(
+            &base,
+            parsed.repository(),
+            "manifests",
+            parsed.manifest_reference(),
+        )?;
+        let first = self.send_manifest(&manifest_url, None).await?;
+        let (response, bearer) = if first.status() == StatusCode::UNAUTHORIZED {
+            let challenge =
+                bearer_challenge(first.headers(), parsed.repository(), self.allow_plain_http)?;
+            let token = self.fetch_anonymous_token(challenge).await?;
+            let response = self.send_manifest(&manifest_url, Some(&token)).await?;
+            (response, Some(token))
+        } else {
+            (first, None)
+        };
+        let mut document = self
+            .admit_manifest_response(response, parsed.digest(), None)
+            .await?;
+        if is_index_media_type(&document.descriptor.media_type) {
+            let index = ImageIndex::from_reader(document.bytes.as_slice())
+                .map_err(|_| RegistryResolverError::InvalidIndex)?;
+            validate_index(&index)?;
+            let selected = select_platform_manifest(&index, self.architecture)?;
+            let selected_url = distribution_url(
+                &base,
+                parsed.repository(),
+                "manifests",
+                selected.digest.as_str(),
+            )?;
+            let response = self.send_manifest(&selected_url, bearer.as_ref()).await?;
+            document = self
+                .admit_manifest_response(response, Some(&selected.digest), Some(&selected))
+                .await?;
+        }
+        if !is_manifest_media_type(&document.descriptor.media_type) {
+            return Err(RegistryResolverError::UnsupportedMediaType.into());
+        }
+        let manifest = ImageManifest::from_reader(document.bytes.as_slice())
+            .map_err(|_| RegistryResolverError::InvalidManifest)?;
+        let (config_desc, layers) = validate_manifest(&manifest, &document.descriptor.media_type)?;
+        if layers.len() > self.limits.max_layers {
+            return Err(StreamingPullError::TooManyLayers {
+                count: layers.len(),
+                limit: self.limits.max_layers,
+            });
+        }
+        let mut total_compressed = 0_u64;
+        for layer in &layers {
+            if layer.size > self.limits.max_compressed_layer_bytes {
+                return Err(StreamingPullError::CompressedLayerTooLarge {
+                    bytes: layer.size,
+                    limit: self.limits.max_compressed_layer_bytes,
+                });
+            }
+            total_compressed = total_compressed.checked_add(layer.size).ok_or(
+                StreamingPullError::TotalCompressedTooLarge {
+                    bytes: u64::MAX,
+                    limit: self.limits.max_total_compressed_bytes,
+                },
+            )?;
+            if total_compressed > self.limits.max_total_compressed_bytes {
+                return Err(StreamingPullError::TotalCompressedTooLarge {
+                    bytes: total_compressed,
+                    limit: self.limits.max_total_compressed_bytes,
+                });
+            }
+        }
+
+        let config_bytes = self
+            .fetch_small_blob(&base, parsed.repository(), &config_desc, bearer.as_ref())
+            .await?;
+        let diff_ids = validate_image_configuration(&config_bytes, self.architecture)?;
+        if diff_ids.len() != layers.len() {
+            return Err(RegistryResolverError::InvalidConfiguration.into());
+        }
+
+        let mut unpacker = StreamingImageDiskUnpacker::begin(image_dir, self.limits.unpack_limits)?;
+        let mut scratch = open_scratch_file(scratch_file_path)?;
+        let mut cleanup = ScratchCleanup(scratch_file_path.to_owned());
+
+        for (layer, diff_id) in layers.iter().zip(&diff_ids) {
+            let encoding = layer_encoding(&layer.media_type)?;
+            self.download_blob_to_file(
+                &base,
+                parsed.repository(),
+                layer,
+                bearer.as_ref(),
+                &mut scratch,
+            )
+            .await?;
+            let compressed_sha = sha256_value(&layer.digest)?;
+            let diff_sha = sha256_value(diff_id)?;
+            let expected_size = layer.size;
+            let (returned_unpacker, returned_scratch) =
+                tokio::task::spawn_blocking(move || -> Result<_, StreamingPullError> {
+                    unpacker.apply_verified_layer(
+                        &mut scratch,
+                        expected_size,
+                        compressed_sha,
+                        diff_sha,
+                        encoding,
+                    )?;
+                    scratch.set_len(0)?;
+                    scratch.seek(SeekFrom::Start(0))?;
+                    Ok((unpacker, scratch))
+                })
+                .await
+                .map_err(|_| {
+                    StreamingPullError::Io(io::Error::other("layer unpack task terminated"))
+                })??;
+            unpacker = returned_unpacker;
+            scratch = returned_scratch;
+        }
+        drop(scratch);
+        cleanup.remove_now();
+
+        let manifest_sha256 = sha256_value(&document.descriptor.digest)?;
+        let setup_arch = match self.architecture {
+            OciArchitecture::Amd64 => SetupArchitecture::Amd64,
+            OciArchitecture::Arm64 => SetupArchitecture::Arm64,
+        };
+        let total_uncompressed_bytes = unpacker.total_uncompressed_bytes();
+        let image_disk_id =
+            unpacker.finish(&config_bytes, manifest_sha256, setup_arch, build_id)?;
+        Ok(StreamingPullOutcome {
+            canonical_reference: parsed.canonical(),
+            manifest_sha256,
+            image_disk_id,
+            layer_count: layers.len(),
+            total_compressed_bytes: total_compressed,
+            total_uncompressed_bytes,
+        })
+    }
+
+    async fn send_manifest(
+        &self,
+        url: &Url,
+        bearer: Option<&BearerToken>,
+    ) -> Result<Response, RegistryResolverError> {
+        let mut request = self
+            .client
+            .get(url.clone())
+            .header(ACCEPT, MANIFEST_ACCEPT)
+            .timeout(self.limits.document_timeout);
+        if let Some(bearer) = bearer {
+            request = request.header(AUTHORIZATION, bearer.header_value()?);
+        }
+        request
+            .send()
+            .await
+            .map_err(|_| RegistryResolverError::Transport)
+    }
+
+    async fn admit_manifest_response(
+        &self,
+        response: Response,
+        expected_digest: Option<&Sha256Digest>,
+        expected_descriptor: Option<&ResolvedDescriptor>,
+    ) -> Result<FetchedDocument, RegistryResolverError> {
+        if response.status() != StatusCode::OK {
+            return Err(status_error(response.status()));
+        }
+        let media_type = response_media_type(response.headers())?;
+        if !is_index_media_type(&media_type) && !is_manifest_media_type(&media_type) {
+            return Err(RegistryResolverError::UnsupportedMediaType);
+        }
+        let header_digest = response
+            .headers()
+            .get("docker-content-digest")
+            .map(parse_digest_header)
+            .transpose()?;
+        let bytes = bounded_response_body(response, MAXIMUM_DOCUMENT_BYTES).await?;
+        let size =
+            u64::try_from(bytes.len()).map_err(|_| RegistryResolverError::DocumentTooLarge)?;
+        let digest = Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&bytes)))?;
+        if expected_digest.is_some_and(|expected| expected != &digest)
+            || header_digest
+                .as_ref()
+                .is_some_and(|header| header != &digest)
+        {
+            return Err(RegistryResolverError::DigestMismatch);
+        }
+        if let Some(expected) = expected_descriptor
+            && (expected.digest != digest
+                || expected.size != size
+                || expected.media_type != media_type)
+        {
+            return Err(RegistryResolverError::DescriptorMismatch);
+        }
+        Ok(FetchedDocument {
+            descriptor: ResolvedDescriptor {
+                media_type,
+                digest,
+                size,
+            },
+            bytes,
+        })
+    }
+
+    async fn fetch_anonymous_token(
+        &self,
+        challenge: BearerChallenge,
+    ) -> Result<BearerToken, RegistryResolverError> {
+        let mut url = challenge.realm;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(service) = challenge.service {
+                query.append_pair("service", &service);
+            }
+            query.append_pair("scope", &challenge.scope);
+        }
+        let response = self
+            .client
+            .get(url)
+            .timeout(self.limits.document_timeout)
+            .send()
+            .await
+            .map_err(|_| RegistryResolverError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(RegistryResolverError::AuthenticationFailed);
+        }
+        let bytes =
+            Zeroizing::new(bounded_response_body(response, MAXIMUM_TOKEN_RESPONSE_BYTES).await?);
+        let parsed: AnonymousTokenResponse<'_> = serde_json::from_slice(&bytes)
+            .map_err(|_| RegistryResolverError::AuthenticationFailed)?;
+        let token = match (parsed.token, parsed.access_token) {
+            (Some(first), Some(second)) if first == second => first,
+            (Some(token), None) | (None, Some(token)) => token,
+            _ => return Err(RegistryResolverError::AuthenticationFailed),
+        };
+        BearerToken::new(token)
+    }
+
+    async fn fetch_small_blob(
+        &self,
+        base: &Url,
+        repository: &str,
+        descriptor: &ResolvedDescriptor,
+        bearer: Option<&BearerToken>,
+    ) -> Result<Vec<u8>, RegistryResolverError> {
+        let response = self
+            .open_blob_response(
+                base,
+                repository,
+                descriptor,
+                bearer,
+                self.limits.document_timeout,
+            )
+            .await?;
+        let bytes = bounded_response_body(response, MAXIMUM_DOCUMENT_BYTES).await?;
+        if bytes.len() as u64 != descriptor.size {
+            return Err(RegistryResolverError::DescriptorMismatch);
+        }
+        let digest = Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&bytes)))?;
+        if digest != descriptor.digest {
+            return Err(RegistryResolverError::DigestMismatch);
+        }
+        Ok(bytes)
+    }
+
+    async fn download_blob_to_file(
+        &self,
+        base: &Url,
+        repository: &str,
+        descriptor: &ResolvedDescriptor,
+        bearer: Option<&BearerToken>,
+        scratch: &mut File,
+    ) -> Result<(), StreamingPullError> {
+        let mut attempt = 1;
+        loop {
+            scratch.set_len(0)?;
+            scratch.seek(SeekFrom::Start(0))?;
+            match self
+                .download_blob_once(base, repository, descriptor, bearer, scratch)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(StreamingPullError::Registry(RegistryResolverError::Transport))
+                    if attempt < BLOB_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn download_blob_once(
+        &self,
+        base: &Url,
+        repository: &str,
+        descriptor: &ResolvedDescriptor,
+        bearer: Option<&BearerToken>,
+        scratch: &mut File,
+    ) -> Result<(), StreamingPullError> {
+        let response = self
+            .open_blob_response(
+                base,
+                repository,
+                descriptor,
+                bearer,
+                self.limits.pull_timeout,
+            )
+            .await?;
+        let mut stream = response.bytes_stream();
+        let mut written = 0_u64;
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| RegistryResolverError::Transport)?;
+            let next_written = written
+                .checked_add(chunk.len() as u64)
+                .ok_or(RegistryResolverError::DescriptorMismatch)?;
+            if next_written > descriptor.size {
+                return Err(RegistryResolverError::DescriptorMismatch.into());
+            }
+            scratch.write_all(&chunk)?;
+            digest.update(&chunk);
+            written = next_written;
+        }
+        scratch.flush()?;
+        if written != descriptor.size {
+            return Err(RegistryResolverError::Transport.into());
+        }
+        let actual = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+        if actual != descriptor.digest {
+            return Err(RegistryResolverError::DigestMismatch.into());
+        }
+        Ok(())
+    }
+
+    async fn open_blob_response(
+        &self,
+        base: &Url,
+        repository: &str,
+        descriptor: &ResolvedDescriptor,
+        bearer: Option<&BearerToken>,
+        timeout: Duration,
+    ) -> Result<Response, RegistryResolverError> {
+        let mut url = distribution_url(base, repository, "blobs", descriptor.digest.as_str())?;
+        let mut response = self.send_blob(&url, bearer, timeout).await?;
+        for _ in 0..MAXIMUM_REDIRECTS {
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(RegistryResolverError::UnsafeRedirect)?;
+                url = url
+                    .join(location)
+                    .map_err(|_| RegistryResolverError::UnsafeRedirect)?;
+                validate_transport_url(&url, self.allow_plain_http, false)?;
+                response = self.send_blob(&url, None, timeout).await?;
+                continue;
+            }
+            break;
+        }
+        if response.status().is_redirection() {
+            return Err(RegistryResolverError::TooManyRedirects);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(status_error(response.status()));
+        }
+        if let Some(length) = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            && length != descriptor.size
+        {
+            return Err(RegistryResolverError::DescriptorMismatch);
+        }
+        Ok(response)
+    }
+
+    async fn send_blob(
+        &self,
+        url: &Url,
+        bearer: Option<&BearerToken>,
+        timeout: Duration,
+    ) -> Result<Response, RegistryResolverError> {
+        let mut request = self.client.get(url.clone()).timeout(timeout);
+        if let Some(bearer) = bearer {
+            request = request.header(AUTHORIZATION, bearer.header_value()?);
+        }
+        request
+            .send()
+            .await
+            .map_err(|_| RegistryResolverError::Transport)
+    }
+}
+
+struct FetchedDocument {
+    descriptor: ResolvedDescriptor,
+    bytes: Vec<u8>,
+}
+
+struct ScratchCleanup(std::path::PathBuf);
+
+impl ScratchCleanup {
+    fn remove_now(&mut self) {
+        let _ = fs::remove_file(&self.0); // Best-effort scratch cleanup.
+        self.0.clear();
+    }
+}
+
+impl Drop for ScratchCleanup {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0); // Best-effort scratch cleanup on error/drop.
+        }
+    }
+}
+
+/// Pull an arbitrary OCI image reference and unpack it layer by layer onto
+/// `image_dir`, using `scratch_file_path` to hold at most one compressed layer
+/// at a time. Enforces `limits.pull_timeout` end-to-end.
+pub async fn pull_and_unpack_image_disk(
+    image_ref: &str,
+    image_dir: &Path,
+    scratch_file_path: &Path,
+    build_id: BuildId,
+    limits: StreamingPullLimits,
+) -> Result<StreamingPullOutcome, StreamingPullError> {
+    let client = PullClient::new(limits)?;
+    tokio::time::timeout(
+        limits.pull_timeout,
+        client.pull_and_unpack(image_ref, image_dir, scratch_file_path, build_id),
+    )
+    .await
+    .map_err(|_| StreamingPullError::Timeout)?
+}
+
+fn open_scratch_file(path: &Path) -> io::Result<File> {
+    let _ = fs::remove_file(path); // Clear any abandoned scratch file from a crashed pull.
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn layer_encoding(media_type: &str) -> Result<LayerEncoding, StreamingPullError> {
+    match media_type {
+        OCI_LAYER => Ok(LayerEncoding::Tar),
+        OCI_LAYER_GZIP | DOCKER_LAYER_GZIP => Ok(LayerEncoding::Gzip),
+        OCI_LAYER_ZSTD => Ok(LayerEncoding::Zstd),
+        other => Err(StreamingPullError::UnsupportedLayerEncoding(
+            other.to_owned(),
+        )),
+    }
+}
+
+fn sha256_value(digest: &Sha256Digest) -> Result<Sha256Value, RegistryResolverError> {
+    Sha256Value::parse_digest(digest.as_str()).map_err(|_| RegistryResolverError::DigestMismatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::supervisor_metadata::oci::{OCI_CONFIG, OCI_LAYER_GZIP, OCI_MANIFEST};
+
+    fn tar_file(entry_path: &str, content: &[u8]) -> Vec<u8> {
+        let uid = u64::from(rustix::process::getuid().as_raw());
+        let gid = u64::from(rustix::process::getgid().as_raw());
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_path(entry_path).unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_uid(uid);
+        header.set_gid(gid);
+        header.set_mtime(1);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        builder.append(&header, content).unwrap();
+        builder.finish().unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn sha256_str(bytes: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn streams_short_name_oci_image_with_bearer_auth_and_cleans_up_scratch() {
+        let server = MockServer::start().await;
+        let base = Url::parse(&format!("{}/", server.uri())).unwrap();
+
+        let layer1_tar = tar_file("etc/os-release", b"NAME=CustomOS\n");
+        let layer1_gz = gzip(&layer1_tar);
+        let layer1_digest = sha256_str(&layer1_gz);
+        let layer1_diff = sha256_str(&layer1_tar);
+
+        let layer2_tar = tar_file("usr/local/bin/hello", b"#!/bin/sh\necho hi\n");
+        let layer2_zst = compress_to_vec(layer2_tar.as_slice(), CompressionLevel::Fastest);
+        let layer2_digest = sha256_str(&layer2_zst);
+        let layer2_diff = sha256_str(&layer2_tar);
+
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {
+                "Env": ["PATH=/usr/local/bin:/usr/bin:/bin"],
+                "Labels": { "sh.codewire.init": "image" }
+            },
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [layer1_diff, layer2_diff]
+            }
+        }))
+        .unwrap();
+        let config_digest = sha256_str(&config);
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": config_digest,
+                "size": config.len()
+            },
+            "layers": [
+                {
+                    "mediaType": OCI_LAYER_GZIP,
+                    "digest": layer1_digest,
+                    "size": layer1_gz.len()
+                },
+                {
+                    "mediaType": OCI_LAYER_ZSTD,
+                    "digest": layer2_digest,
+                    "size": layer2_zst.len()
+                }
+            ]
+        }))
+        .unwrap();
+        let manifest_digest = sha256_str(&manifest);
+
+        let challenge = format!(
+            "Bearer realm=\"{}/token\",service=\"registry.test\",scope=\"repository:library/ubuntu:pull\"",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/v2/library/ubuntu/manifests/24.04"))
+            .respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", challenge))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(query_param("service", "registry.test"))
+            .and(query_param("scope", "repository:library/ubuntu:pull"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "tok-123" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/library/ubuntu/manifests/24.04"))
+            .and(header("authorization", "Bearer tok-123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_MANIFEST)
+                    .insert_header("docker-content-digest", manifest_digest.as_str())
+                    .set_body_bytes(manifest),
+            )
+            .mount(&server)
+            .await;
+        for (digest, body) in [
+            (&config_digest, config.clone()),
+            (&layer1_digest, layer1_gz.clone()),
+            (&layer2_digest, layer2_zst.clone()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/library/ubuntu/blobs/{digest}")))
+                .and(header("authorization", "Bearer tok-123"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+        }
+
+        let image_dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let scratch_path = scratch_dir.path().join("layer.scratch");
+        let client = PullClient::for_test(
+            base,
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+        )
+        .unwrap();
+
+        let outcome = client
+            .pull_and_unpack("ubuntu:24.04", image_dir.path(), &scratch_path, [0x55; 16])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.canonical_reference,
+            "docker.io/library/ubuntu:24.04"
+        );
+        assert_eq!(outcome.layer_count, 2);
+        assert_eq!(
+            outcome.total_compressed_bytes,
+            (layer1_gz.len() + layer2_zst.len()) as u64
+        );
+        assert!(!scratch_path.exists());
+        assert_eq!(
+            fs::read_to_string(image_dir.path().join("lower/etc/os-release")).unwrap(),
+            "NAME=CustomOS\n"
+        );
+        assert_eq!(
+            fs::read_to_string(image_dir.path().join("lower/usr/local/bin/hello")).unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
+        assert_eq!(
+            fs::read(image_dir.path().join("config.json")).unwrap(),
+            config
+        );
+        assert!(image_dir.path().join("meta.json").is_file());
+        assert!(image_dir.path().join("rootfs.complete").is_file());
+    }
+
+    #[tokio::test]
+    async fn rejects_image_exceeding_compressed_layer_limit_before_downloading() {
+        let server = MockServer::start().await;
+        let base = Url::parse(&format!("{}/", server.uri())).unwrap();
+
+        let layer_tar = tar_file("big.bin", &vec![7_u8; 4096]);
+        let layer_gz = gzip(&layer_tar);
+        let layer_digest = sha256_str(&layer_gz);
+        let layer_diff = sha256_str(&layer_tar);
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layer_diff] }
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": sha256_str(&config),
+                "size": config.len()
+            },
+            "layers": [{
+                "mediaType": OCI_LAYER_GZIP,
+                "digest": layer_digest,
+                "size": layer_gz.len()
+            }]
+        }))
+        .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v2/library/ubuntu/manifests/latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_MANIFEST)
+                    .insert_header("docker-content-digest", sha256_str(&manifest))
+                    .set_body_bytes(manifest),
+            )
+            .mount(&server)
+            .await;
+
+        let mut limits = StreamingPullLimits::HOSTED_DEFAULT;
+        limits.max_compressed_layer_bytes = 16;
+        let client = PullClient::for_test(base, OciArchitecture::Amd64, limits).unwrap();
+        let image_dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let err = client
+            .pull_and_unpack(
+                "ubuntu",
+                image_dir.path(),
+                &scratch_dir.path().join("layer.scratch"),
+                [0x11; 16],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StreamingPullError::CompressedLayerTooLarge { .. }
+        ));
+    }
+}

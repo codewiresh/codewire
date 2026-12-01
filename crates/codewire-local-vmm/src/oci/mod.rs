@@ -9,6 +9,8 @@ mod cas;
 #[cfg(all(target_os = "linux", feature = "synthetic-oci-input-smoke"))]
 mod layout;
 mod registry;
+#[cfg(target_os = "linux")]
+pub mod streaming_pull;
 
 pub use crate::supervisor_metadata::oci::{OciArchitecture, ResolvedImage};
 pub use crate::supervisor_metadata::oci::{

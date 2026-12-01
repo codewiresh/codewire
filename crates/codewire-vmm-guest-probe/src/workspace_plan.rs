@@ -105,12 +105,53 @@ impl fmt::Debug for WorkspacePlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityResolutionMode {
+    /// Follow the OCI image's `Config.User` (local VMs).
+    ImageDefault,
+    /// Normalize to `1000:1000` for hosted `standard` parity with `commodity`
+    /// and `codewire-daemon`'s `platform_managed` checks: adopts an existing
+    /// uid-1000 `/etc/passwd` user when present, else synthesizes `codewire`.
+    HostedUid1000,
+}
+
 impl WorkspacePlan {
     pub(crate) fn from_verified_setup(
         project_bytes: &[u8],
         config_bytes: &[u8],
         header: &SetupHeader,
         lower: &Path,
+    ) -> Result<Self, WorkspacePlanError> {
+        Self::from_verified_setup_with_mode(
+            project_bytes,
+            config_bytes,
+            header,
+            lower,
+            IdentityResolutionMode::ImageDefault,
+        )
+    }
+
+    pub(crate) fn from_verified_setup_hosted(
+        project_bytes: &[u8],
+        config_bytes: &[u8],
+        header: &SetupHeader,
+        lower: &Path,
+    ) -> Result<Self, WorkspacePlanError> {
+        Self::from_verified_setup_with_mode(
+            project_bytes,
+            config_bytes,
+            header,
+            lower,
+            IdentityResolutionMode::HostedUid1000,
+        )
+    }
+
+    fn from_verified_setup_with_mode(
+        project_bytes: &[u8],
+        config_bytes: &[u8],
+        header: &SetupHeader,
+        lower: &Path,
+        identity_mode: IdentityResolutionMode,
     ) -> Result<Self, WorkspacePlanError> {
         let project: ProjectSpec =
             serde_json::from_slice(project_bytes).map_err(|_| WorkspacePlanError::Project)?;
@@ -132,7 +173,10 @@ impl WorkspacePlan {
         let requested_user = runtime
             .and_then(|config| config.user().as_deref())
             .unwrap_or("");
-        let mut identity = resolve_identity(lower, requested_user)?;
+        let mut identity = match identity_mode {
+            IdentityResolutionMode::ImageDefault => resolve_identity(lower, requested_user)?,
+            IdentityResolutionMode::HostedUid1000 => resolve_hosted_uid_1000_identity(lower)?,
+        };
 
         let mut environment = BTreeMap::new();
         if let Some(entries) = runtime.and_then(|config| config.env().as_ref()) {
@@ -146,15 +190,21 @@ impl WorkspacePlan {
             validate_value(value)?;
             environment.insert(key.clone(), value.clone());
         }
-        environment
-            .entry("HOME".to_owned())
-            .or_insert_with(|| identity.home.clone());
-        environment
-            .entry("USER".to_owned())
-            .or_insert_with(|| identity.username.clone());
-        environment
-            .entry("LOGNAME".to_owned())
-            .or_insert_with(|| identity.username.clone());
+        if identity_mode == IdentityResolutionMode::HostedUid1000 {
+            environment.insert("HOME".to_owned(), identity.home.clone());
+            environment.insert("USER".to_owned(), identity.username.clone());
+            environment.insert("LOGNAME".to_owned(), identity.username.clone());
+        } else {
+            environment
+                .entry("HOME".to_owned())
+                .or_insert_with(|| identity.home.clone());
+            environment
+                .entry("USER".to_owned())
+                .or_insert_with(|| identity.username.clone());
+            environment
+                .entry("LOGNAME".to_owned())
+                .or_insert_with(|| identity.username.clone());
+        }
         environment.entry("PATH".to_owned()).or_insert_with(|| {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
         });
@@ -489,7 +539,10 @@ impl WorkspacePlan {
 /// the config only has to name well-formed layers.
 fn diff_ids_match(configuration: &ImageConfiguration, header: &SetupHeader) -> bool {
     let diff_ids = configuration.rootfs().diff_ids();
-    if matches!(header.image, SetupImage::Attach { .. }) {
+    if matches!(
+        header.image,
+        SetupImage::Attach { .. } | SetupImage::AttachFromDisk { .. }
+    ) {
         return !diff_ids.is_empty()
             && diff_ids
                 .iter()
@@ -692,6 +745,66 @@ fn resolve_identity(root: &Path, requested: &str) -> Result<WorkspaceIdentity, W
         shell,
         uid,
         gid,
+        additional_gids,
+    })
+}
+
+/// Resolve the hosted `standard` workspace identity (`1000:1000`): adopts any
+/// existing uid-1000 user in `/etc/passwd` (such as `codewire`, `ubuntu`, or
+/// `node`), falling back to a synthesized `codewire` identity at
+/// `/home/codewire` with `/bin/bash` (when present) or `/bin/sh` so arbitrary
+/// root-default or non-1000 OCI images match `commodity` and `codewire-daemon`
+/// invariants (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
+fn resolve_hosted_uid_1000_identity(root: &Path) -> Result<WorkspaceIdentity, WorkspacePlanError> {
+    const HOSTED_UID: u32 = 1000;
+    const HOSTED_GID: u32 = 1000;
+    let passwd = parse_passwd(read_confined_optional(root, b"etc/passwd")?.as_deref())?;
+    let groups = parse_group(read_confined_optional(root, b"etc/group")?.as_deref())?;
+    let entry = passwd.iter().find(|entry| entry.uid == HOSTED_UID);
+    let username = entry
+        .map(|entry| entry.name.clone())
+        .filter(|name| valid_account_name(name))
+        .unwrap_or_else(|| "codewire".to_owned());
+    let home = entry
+        .map(|entry| entry.home.as_str())
+        .filter(|home| home.starts_with("/home/") && validate_home_path(home).is_ok())
+        .unwrap_or("/home/codewire")
+        .to_owned();
+    let default_shell = if root.join("bin/bash").symlink_metadata().is_ok() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    };
+    let shell = entry
+        .map(|entry| entry.shell.as_str())
+        .filter(|shell| {
+            !shell.is_empty()
+                && !shell.ends_with("/nologin")
+                && !shell.ends_with("/false")
+                && validate_absolute_path(shell).is_ok()
+        })
+        .unwrap_or(default_shell)
+        .to_owned();
+    validate_home_path(&home)?;
+    validate_absolute_path(&shell)?;
+    let mut additional_gids = groups
+        .iter()
+        .filter(|entry| {
+            entry.gid != HOSTED_GID && entry.members.iter().any(|member| member == &username)
+        })
+        .map(|entry| entry.gid)
+        .collect::<Vec<_>>();
+    additional_gids.sort_unstable();
+    additional_gids.dedup();
+    if additional_gids.len() > MAX_ADDITIONAL_GROUPS {
+        return Err(WorkspacePlanError::Identity);
+    }
+    Ok(WorkspaceIdentity {
+        username,
+        home,
+        shell,
+        uid: HOSTED_UID,
+        gid: HOSTED_GID,
         additional_gids,
     })
 }
@@ -1670,5 +1783,58 @@ mod tests {
             root_plan.with_systemd_workspace_user(root.path()),
             Err(WorkspacePlanError::Identity)
         ));
+    }
+
+    #[test]
+    fn hosted_setup_normalizes_arbitrary_images_to_uid_1000_parity() {
+        // 1. Minimal root-default image with no uid-1000 entry (e.g. Alpine/python-slim).
+        let alpine = tempfile::tempdir().unwrap();
+        fs::create_dir_all(alpine.path().join("etc")).unwrap();
+        fs::write(
+            alpine.path().join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\n",
+        )
+        .unwrap();
+        let cfg = config(json!({
+            "config": {
+                "User": "root",
+                "Env": ["HOME=/root", "PYTHON_VERSION=3.12"]
+            }
+        }));
+        let header = setup(&cfg);
+        let plan =
+            WorkspacePlan::from_verified_setup_hosted(&project(), &cfg, &header, alpine.path())
+                .unwrap();
+        assert_eq!(plan.identity.uid, 1000);
+        assert_eq!(plan.identity.gid, 1000);
+        assert_eq!(plan.identity.username, "codewire");
+        assert_eq!(plan.identity.home, "/home/codewire");
+        assert_eq!(plan.identity.shell, "/bin/sh");
+        assert!(plan.environment.contains(&"HOME=/home/codewire".to_owned()));
+        assert!(plan.environment.contains(&"PYTHON_VERSION=3.12".to_owned()));
+
+        // 2. Image with existing uid-1000 user `user` and non-root OCI USER
+        // with a non-/home directory (e.g. www-data at /var/www).
+        let distro = tempfile::tempdir().unwrap();
+        fs::create_dir_all(distro.path().join("etc")).unwrap();
+        fs::write(
+            distro.path().join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nuser:x:1000:1000:User:/home/user:/bin/bash\n",
+        )
+        .unwrap();
+        let www_cfg = config(json!({"config": {"User": "www-data"}}));
+        let www_header = setup(&www_cfg);
+        let www_plan = WorkspacePlan::from_verified_setup_hosted(
+            &project(),
+            &www_cfg,
+            &www_header,
+            distro.path(),
+        )
+        .unwrap();
+        assert_eq!(www_plan.identity.uid, 1000);
+        assert_eq!(www_plan.identity.gid, 1000);
+        assert_eq!(www_plan.identity.username, "user");
+        assert_eq!(www_plan.identity.home, "/home/user");
+        assert_eq!(www_plan.identity.shell, "/bin/bash");
     }
 }

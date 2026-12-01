@@ -131,8 +131,77 @@ impl RegistryReference {
         })
     }
 
+    /// Parse an arbitrary user-supplied Docker/OCI image reference, expanding
+    /// Docker Hub short names (`ubuntu:24.04` -> `docker.io/library/ubuntu:24.04`,
+    /// `org/app` -> `docker.io/org/app:latest`, `docker.io/alpine` ->
+    /// `docker.io/library/alpine:latest`) and dropping a redundant tag when a
+    /// `@sha256:` digest is also given (`ubuntu:24.04@sha256:...`).
+    pub fn parse_normalized(value: &str) -> Result<Self, RegistryReferenceError> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.len() > MAXIMUM_REFERENCE_BYTES
+            || !value.is_ascii()
+            || value.contains(['?', '#', '\\'])
+            || value.contains("://")
+        {
+            return Err(RegistryReferenceError::InvalidReference);
+        }
+        let (name_and_tag, digest) = match value.split_once('@') {
+            Some((name, digest)) if !name.contains('@') && !digest.contains('@') => {
+                (name, Some(Sha256Digest::parse(digest)?))
+            }
+            Some(_) => return Err(RegistryReferenceError::InvalidReference),
+            None => (value, None),
+        };
+        let (registry, repo_and_tag) = match name_and_tag.split_once('/') {
+            Some((first, rest))
+                if first.contains('.') || first.contains(':') || first == "localhost" =>
+            {
+                let canonical_registry = match first {
+                    "index.docker.io" | "registry-1.docker.io" => "docker.io",
+                    other => other,
+                };
+                (canonical_registry, rest)
+            }
+            Some(_) => ("docker.io", name_and_tag),
+            None => ("docker.io", name_and_tag),
+        };
+        validate_registry(registry)?;
+        let (raw_repo, tag) = match repo_and_tag.rfind(':') {
+            Some(colon) if colon > repo_and_tag.rfind('/').unwrap_or(0) => (
+                &repo_and_tag[..colon],
+                Some(&repo_and_tag[colon + 1..]),
+            ),
+            _ => (repo_and_tag, None),
+        };
+        if let Some(tag) = tag {
+            validate_tag(tag)?;
+        }
+        let repository = if registry == "docker.io" && !raw_repo.contains('/') {
+            format!("library/{raw_repo}")
+        } else {
+            raw_repo.to_owned()
+        };
+        validate_repository(&repository)?;
+        let canonical = match (&digest, tag) {
+            (Some(digest), _) => format!("{registry}/{repository}@{digest}"),
+            (None, Some(tag)) => format!("{registry}/{repository}:{tag}"),
+            (None, None) => format!("{registry}/{repository}:latest"),
+        };
+        Self::parse(&canonical)
+    }
+
     pub fn original(&self) -> &str {
         &self.original
+    }
+
+    /// Canonical `registry/repository:tag` or `registry/repository@sha256:...`
+    /// string that always passes strict [`Self::parse`].
+    pub fn canonical(&self) -> String {
+        match &self.digest {
+            Some(digest) => format!("{}/{}@{digest}", self.registry, self.repository),
+            None => format!("{}/{}:{}", self.registry, self.repository, self.manifest_reference),
+        }
     }
 
     pub fn registry(&self) -> &str {
@@ -172,14 +241,30 @@ fn validate_registry(registry: &str) -> Result<(), RegistryReferenceError> {
     }
     let url = Url::parse(&format!("https://{registry}/"))
         .map_err(|_| RegistryReferenceError::InvalidRegistry)?;
+    let Some(host) = url.host_str() else {
+        return Err(RegistryReferenceError::InvalidRegistry);
+    };
     if !url.username().is_empty()
         || url.password().is_some()
-        || url.host_str().is_none()
         || url.path() != "/"
         || url.query().is_some()
         || url.fragment().is_some()
         || registry.starts_with('[')
     {
+        return Err(RegistryReferenceError::InvalidRegistry);
+    }
+    // Reject relative-path-shaped hosts (`..`, `.`, empty/trailing labels) that
+    // WHATWG URL parsing otherwise accepts as opaque domain strings.
+    let valid_host = host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    });
+    if !valid_host {
         return Err(RegistryReferenceError::InvalidRegistry);
     }
     Ok(())
@@ -282,5 +367,43 @@ mod tests {
             image.distribution_base_url().unwrap().as_str(),
             "https://registry-1.docker.io/"
         );
+    }
+
+    #[test]
+    fn parse_normalized_expands_docker_hub_short_names_and_tag_plus_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (input, expected) in [
+            ("ubuntu", "docker.io/library/ubuntu:latest"),
+            ("ubuntu:24.04", "docker.io/library/ubuntu:24.04"),
+            ("docker.io/alpine:3.21", "docker.io/library/alpine:3.21"),
+            ("index.docker.io/python:3.12-slim", "docker.io/library/python:3.12-slim"),
+            ("pytorch/pytorch:2.4", "docker.io/pytorch/pytorch:2.4"),
+            ("ghcr.io/codewiresh/workspace:v1", "ghcr.io/codewiresh/workspace:v1"),
+            ("localhost:5000/app/web:dev", "localhost:5000/app/web:dev"),
+            (
+                &format!("ubuntu:24.04@{digest}"),
+                &format!("docker.io/library/ubuntu@{digest}"),
+            ),
+        ] {
+            let parsed = RegistryReference::parse_normalized(input).unwrap();
+            assert_eq!(parsed.canonical(), expected, "input={input}");
+            assert_eq!(RegistryReference::parse(&parsed.canonical()).unwrap(), parsed);
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "https://docker.io/library/ubuntu:24.04",
+            "user@ghcr.io/org/app:latest",
+            "GHCR.io/org/app:latest",
+            "ubuntu:bad tag",
+            "../etc/passwd",
+            &format!("ubuntu:bad tag@{digest}"),
+        ] {
+            assert!(
+                RegistryReference::parse_normalized(rejected).is_err(),
+                "expected failure for {rejected:?}"
+            );
+        }
     }
 }

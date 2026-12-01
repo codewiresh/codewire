@@ -23,10 +23,10 @@ use crate::supervisor_metadata::oci::{
 #[cfg(test)]
 use crate::supervisor_metadata::oci::{OCI_CONFIG, OCI_INDEX, OCI_LAYER_GZIP, OCI_MANIFEST};
 
-const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
-const MAXIMUM_TOKEN_RESPONSE_BYTES: u64 = 64 * 1024;
+pub(super) const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+pub(super) const MAXIMUM_TOKEN_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAXIMUM_MANIFESTS: usize = 256;
-const MAXIMUM_REDIRECTS: usize = 3;
+pub(super) const MAXIMUM_REDIRECTS: usize = 3;
 /// Each small document (a token or a manifest) has a one-minute deadline. A
 /// blob's deadline is sized for a large layer on a slow link, so it completes;
 /// each read must also arrive within the idle timeout, which fails a stalled
@@ -36,7 +36,7 @@ const BLOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A blob whose transfer breaks (a reset or a stalled stream) is fetched
 /// again from the start, at most this many times in all, within one create.
-const BLOB_ATTEMPTS: usize = 3;
+pub(super) const BLOB_ATTEMPTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ResolvedImage {
@@ -533,7 +533,7 @@ impl<'a> RegistryResolver<'a> {
     }
 }
 
-fn registry_client(
+pub(super) fn registry_client(
     https_only: bool,
     read_timeout: Duration,
 ) -> Result<Client, RegistryResolverError> {
@@ -553,17 +553,17 @@ struct FetchedDocument {
 }
 
 #[derive(Deserialize)]
-struct AnonymousTokenResponse<'a> {
+pub(super) struct AnonymousTokenResponse<'a> {
     #[serde(borrow)]
-    token: Option<&'a str>,
+    pub(super) token: Option<&'a str>,
     #[serde(borrow)]
-    access_token: Option<&'a str>,
+    pub(super) access_token: Option<&'a str>,
 }
 
-struct BearerToken(Zeroizing<String>);
+pub(super) struct BearerToken(Zeroizing<String>);
 
 impl BearerToken {
-    fn new(value: &str) -> Result<Self, RegistryResolverError> {
+    pub(super) fn new(value: &str) -> Result<Self, RegistryResolverError> {
         if value.is_empty()
             || value.len() > 16 * 1024
             || value
@@ -575,7 +575,7 @@ impl BearerToken {
         Ok(Self(Zeroizing::new(value.to_owned())))
     }
 
-    fn header_value(&self) -> Result<HeaderValue, RegistryResolverError> {
+    pub(super) fn header_value(&self) -> Result<HeaderValue, RegistryResolverError> {
         let mut value = Zeroizing::new(String::with_capacity(self.0.len() + 7));
         value.push_str("Bearer ");
         value.push_str(&self.0);
@@ -589,13 +589,13 @@ impl std::fmt::Debug for BearerToken {
     }
 }
 
-struct BearerChallenge {
-    realm: Url,
-    service: Option<String>,
-    scope: String,
+pub(super) struct BearerChallenge {
+    pub(super) realm: Url,
+    pub(super) service: Option<String>,
+    pub(super) scope: String,
 }
 
-fn bearer_challenge(
+pub(super) fn bearer_challenge(
     headers: &HeaderMap,
     repository: &str,
     allow_plain_http: bool,
@@ -707,7 +707,7 @@ fn parse_auth_parameters(input: &str) -> Result<BTreeMap<String, String>, Regist
     Ok(result)
 }
 
-fn select_platform_manifest(
+pub(super) fn select_platform_manifest(
     index: &ImageIndex,
     architecture: OciArchitecture,
 ) -> Result<ResolvedDescriptor, RegistryResolverError> {
@@ -738,7 +738,7 @@ fn select_platform_manifest(
     selected.ok_or(RegistryResolverError::PlatformUnavailable)
 }
 
-fn validate_index(index: &ImageIndex) -> Result<(), RegistryResolverError> {
+pub(super) fn validate_index(index: &ImageIndex) -> Result<(), RegistryResolverError> {
     if index.schema_version() != 2
         || index.manifests().is_empty()
         || index.manifests().len() > MAXIMUM_MANIFESTS
@@ -750,7 +750,7 @@ fn validate_index(index: &ImageIndex) -> Result<(), RegistryResolverError> {
     Ok(())
 }
 
-fn validate_manifest(
+pub(super) fn validate_manifest(
     manifest: &ImageManifest,
     received_media_type: &str,
 ) -> Result<(ResolvedDescriptor, Vec<ResolvedDescriptor>), RegistryResolverError> {
@@ -803,7 +803,7 @@ fn descriptor_from_oci(
     Ok(resolved)
 }
 
-fn validate_image_configuration(
+pub(super) fn validate_image_configuration(
     bytes: &[u8],
     architecture: OciArchitecture,
 ) -> Result<Vec<Sha256Digest>, RegistryResolverError> {
@@ -828,7 +828,7 @@ fn validate_image_configuration(
         .collect()
 }
 
-fn distribution_url(
+pub(super) fn distribution_url(
     base: &Url,
     repository: &str,
     collection: &str,
@@ -841,7 +841,7 @@ fn distribution_url(
     Ok(url)
 }
 
-fn validate_transport_url(
+pub(super) fn validate_transport_url(
     url: &Url,
     allow_plain_http: bool,
     require_root_path: bool,
@@ -866,7 +866,7 @@ fn validate_transport_url(
     Ok(())
 }
 
-fn response_media_type(headers: &HeaderMap) -> Result<String, RegistryResolverError> {
+pub(super) fn response_media_type(headers: &HeaderMap) -> Result<String, RegistryResolverError> {
     let value = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -878,7 +878,9 @@ fn response_media_type(headers: &HeaderMap) -> Result<String, RegistryResolverEr
     Ok(media_type.to_owned())
 }
 
-fn parse_digest_header(value: &HeaderValue) -> Result<Sha256Digest, RegistryResolverError> {
+pub(super) fn parse_digest_header(
+    value: &HeaderValue,
+) -> Result<Sha256Digest, RegistryResolverError> {
     value
         .to_str()
         .ok()
@@ -886,7 +888,7 @@ fn parse_digest_header(value: &HeaderValue) -> Result<Sha256Digest, RegistryReso
         .ok_or(RegistryResolverError::DigestMismatch)
 }
 
-async fn bounded_response_body(
+pub(super) async fn bounded_response_body(
     response: Response,
     maximum: u64,
 ) -> Result<Vec<u8>, RegistryResolverError> {
@@ -917,7 +919,7 @@ async fn bounded_response_body(
     Ok(bytes)
 }
 
-fn status_error(status: StatusCode) -> RegistryResolverError {
+pub(super) fn status_error(status: StatusCode) -> RegistryResolverError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             RegistryResolverError::AuthenticationFailed

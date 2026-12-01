@@ -71,6 +71,7 @@ use bootstrap::with_boot_selection;
 pub mod egress_trust;
 mod hosted;
 mod hosted_ingress;
+pub(crate) mod hosted_oci;
 mod image_attach;
 mod image_build;
 mod interception;
@@ -401,7 +402,16 @@ pub fn run_init() -> Result<()> {
     } else {
         require_persisted_workspace_plan(load_workspace_plan()?)?
     };
-    if hosted.is_none() {
+    if hosted.is_some() {
+        let labels =
+            hosted_oci::read_disk_oci_config(Path::new(crate::image_disk::IMAGE_DISK_MOUNT))
+                .ok()
+                .and_then(|bytes| hosted_oci::extract_oci_labels(&bytes));
+        systemd_init::configure_hosted_workspace_init(
+            Path::new(root_lower_path()),
+            labels.as_ref(),
+        );
+    } else {
         systemd_init::configure_local_workspace_init(Path::new(root_lower_path()))?;
     }
     let plan = with_boot_selection(plan, &seed)?;
@@ -424,13 +434,28 @@ pub fn run_init() -> Result<()> {
         }
     };
     prepare_workspace_generation(&plan, seed.docker_data_disk() || systemd_init::active())?;
-    egress_trust::publish(&seed, Path::new(ROOT_MERGED_PATH))?;
-    // Report an image without Docker tooling before readiness, so the host
-    // can name it instead of seeing the guest stop during network attachment.
-    if seed.docker_data_disk() && !docker_tooling_present(Path::new(ROOT_MERGED_PATH)) {
-        record_boot_stage("workspace-docker-tooling-missing")?;
-        bail!("Docker is enabled but the workspace image has no dockerd or xtables-nft-multi");
+    if hosted.is_some() {
+        hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     }
+    egress_trust::publish(&seed, Path::new(ROOT_MERGED_PATH))?;
+    // Local VMs fail closed when Docker was requested on an image without
+    // Docker tooling. Hosted `standard` Pods supporting arbitrary OCI images
+    // skip guest `dockerd` cleanly when the image has no Docker binaries.
+    let docker_active = if seed.docker_data_disk() {
+        if docker_tooling_present(Path::new(ROOT_MERGED_PATH)) {
+            true
+        } else if hosted.is_some() {
+            eprintln!(
+                "codewire guest: skipping guest dockerd (dockerd or xtables-nft-multi not present in workspace image)"
+            );
+            false
+        } else {
+            record_boot_stage("workspace-docker-tooling-missing")?;
+            bail!("Docker is enabled but the workspace image has no dockerd or xtables-nft-multi");
+        }
+    } else {
+        false
+    };
     record_boot_stage("root-generation-ready")?;
     let vm_only = match mount_direct_shares(&seed, &plan.identity) {
         Ok(vm_only) => vm_only,
@@ -448,9 +473,7 @@ pub fn run_init() -> Result<()> {
         record_boot_stage("workspace-skills-failed")?;
         return Err(error);
     }
-    if seed.docker_data_disk()
-        && let Err(error) = prepare_docker_root(&plan)
-    {
+    if docker_active && let Err(error) = prepare_docker_root(&plan) {
         record_boot_stage("workspace-docker-root-failed")?;
         return Err(error);
     }
@@ -459,7 +482,7 @@ pub fn run_init() -> Result<()> {
         record_network_agent_failure(NETWORK_AGENT_HOST_FAILURE_STAGE)?;
         return Err(error);
     }
-    let docker = if seed.docker_data_disk() {
+    let docker = if docker_active {
         Some(spawn_docker_daemon(&plan.identity)?)
     } else {
         None
@@ -3252,7 +3275,6 @@ fn setup_content_failure_stage(error: &SetupContentError) -> &'static str {
         SetupContentError::LayerDiffIdMismatch => "setup-layer-diffid",
         SetupContentError::LayerExpansionLimit => "setup-layer-expansion",
         SetupContentError::ImageExpansionLimit => "setup-image-expansion",
-        SetupContentError::UnsupportedLayerEncoding => "setup-layer-encoding",
         SetupContentError::Archive(error) => match error {
             ArchiveError::ExpansionLimit => "setup-tar-expansion",
             ArchiveError::MetadataReadLimit => "setup-tar-metadata-limit",
@@ -3299,7 +3321,6 @@ fn setup_apply_failure_stage(error: &SetupApplyError) -> &'static str {
         | SetupApplyError::TruncatedEntryData
         | SetupApplyError::EntryDataNotConsumed
         | SetupApplyError::ReplayMismatch
-        | SetupApplyError::UnsupportedLayerEncoding
         | SetupApplyError::InvalidHardlinkTarget
         | SetupApplyError::RemovalLimit
         | SetupApplyError::Io { .. }
@@ -5238,12 +5259,34 @@ fn plan_from_setup(binding: SetupBinding, persistent: &[&Path]) -> Result<Worksp
         return Err(error).context("apply every admitted OCI layer into the staging root");
     }
     record_boot_stage("root-layers-ready")?;
-    let plan = WorkspacePlan::from_verified_setup(
-        &contents.project,
-        &contents.config,
-        &header,
-        Path::new(root_lower_path()),
-    )
+    let config_bytes = match header.image {
+        crate::SetupImage::AttachFromDisk { .. } => {
+            hosted_oci::read_disk_oci_config(Path::new(crate::image_disk::IMAGE_DISK_MOUNT))?
+        }
+        _ => contents.config.clone(),
+    };
+    if hosted::active() {
+        let labels = hosted_oci::extract_oci_labels(&config_bytes);
+        systemd_init::configure_hosted_workspace_init(
+            Path::new(root_lower_path()),
+            labels.as_ref(),
+        );
+    }
+    let plan = if hosted::active() {
+        WorkspacePlan::from_verified_setup_hosted(
+            &contents.project,
+            &config_bytes,
+            &header,
+            Path::new(root_lower_path()),
+        )
+    } else {
+        WorkspacePlan::from_verified_setup(
+            &contents.project,
+            &config_bytes,
+            &header,
+            Path::new(root_lower_path()),
+        )
+    }
     .context("derive sealed workspace execution plan")?;
     let plan = systemd_init::finalize_setup_plan_for_boot(
         hosted::active(),

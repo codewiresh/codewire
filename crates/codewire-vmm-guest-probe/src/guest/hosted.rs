@@ -454,9 +454,9 @@ pub(super) fn broker() -> bool {
     MODE.get() == Some(&HostedEgressMode::Broker)
 }
 
-/// Whether this boot hands container PID 1 over to `/sbin/init` (`systemd`).
-pub(super) fn systemd_workspace() -> bool {
-    WORKSPACE_INIT.get() == Some(&HostedWorkspaceInit::Systemd)
+/// The configured hosted workspace init mode from the kernel command line.
+pub(super) fn configured_workspace_init() -> Option<HostedWorkspaceInit> {
+    WORKSPACE_INIT.get().copied()
 }
 
 async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
@@ -921,7 +921,7 @@ pub(super) fn wait_until_ready(
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    if systemd_workspace() {
+    if super::systemd_init::hosted_user_manager_expected() {
         super::systemd_init::wait_for_user_manager(identity.uid, workspace, deadline)?;
     }
     Ok(())

@@ -23,6 +23,7 @@ use crate::setup_archive::{
     Whiteout, replay_tar,
 };
 use crate::setup_verify::VerifiedSetupContents;
+use crate::zstd_stream::MultiZstdDecoder;
 use crate::{LayerEncoding, SetupHeader, SetupLayer, Sha256Value};
 
 const LOWER_NAME: &[u8] = b"lower";
@@ -127,6 +128,113 @@ where
     Ok(ApplyOutcome::Applied)
 }
 
+type PayloadCopyFn = fn(&mut File, &mut dyn Read, u64) -> io::Result<u64>;
+
+/// Reusable confined OCI lower-directory writer for streaming one verified
+/// layer at a time onto a staging image disk (`oci_unpack`).
+pub(crate) struct ConfinedLowerWriter {
+    generation: OwnedFd,
+    writer: LayerWriter<PayloadCopyFn>,
+}
+
+impl ConfinedLowerWriter {
+    pub(crate) fn begin(generation_path: &Path) -> Result<Self, SetupApplyError> {
+        let generation = fs_result(
+            "open staging image disk directory",
+            rfs::open(
+                generation_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ),
+        )?;
+        let mut removal = RemovalBudget::default();
+        remove_at(&generation, COMPLETION_TEMP_NAME, &mut removal, 0)?;
+        remove_at(&generation, COMPLETION_NAME, &mut removal, 0)?;
+        remove_at(&generation, LOWER_NAME, &mut removal, 0)?;
+        fs_result(
+            "create empty OCI lower directory",
+            rfs::mkdirat(
+                &generation,
+                LOWER_NAME,
+                Mode::from_raw_mode(OCI_LOWER_ROOT_MODE),
+            ),
+        )?;
+        let lower = open_directory_at(&generation, LOWER_NAME)?;
+        fs_result(
+            "set OCI lower directory mode",
+            rfs::fchmod(&lower, Mode::from_raw_mode(OCI_LOWER_ROOT_MODE)),
+        )?;
+        Ok(Self {
+            generation,
+            writer: LayerWriter::new(lower, copy_regular_payload),
+        })
+    }
+
+    pub(crate) fn apply_layer_reader(
+        &mut self,
+        input: &mut impl Read,
+        compressed_size: u64,
+        encoding: LayerEncoding,
+        diff_id: Sha256Value,
+        uncompressed_bytes: u64,
+        plan: &VerifiedLayerPlan,
+    ) -> Result<(), SetupApplyError> {
+        self.writer.apply_whiteouts(plan)?;
+        let mut range = input.take(compressed_size);
+        let outcome = match encoding {
+            LayerEncoding::Tar => replay_tar(
+                &mut range,
+                diff_id,
+                uncompressed_bytes,
+                plan,
+                &mut self.writer,
+            ),
+            LayerEncoding::Gzip => {
+                let mut decoder = MultiGzDecoder::new(range);
+                let outcome = replay_tar(
+                    &mut decoder,
+                    diff_id,
+                    uncompressed_bytes,
+                    plan,
+                    &mut self.writer,
+                );
+                range = decoder.into_inner();
+                outcome
+            }
+            LayerEncoding::Zstd => {
+                let mut decoder = MultiZstdDecoder::new(range);
+                let outcome = replay_tar(
+                    &mut decoder,
+                    diff_id,
+                    uncompressed_bytes,
+                    plan,
+                    &mut self.writer,
+                );
+                range = decoder.into_inner();
+                outcome
+            }
+        };
+        outcome.map_err(map_replay_error)?;
+        if range.limit() != 0 {
+            return Err(SetupApplyError::TruncatedLayerObject);
+        }
+        self.writer.finish_layer()
+    }
+
+    pub(crate) fn sync_and_publish_completion(
+        self,
+        image_disk_id: Sha256Value,
+        build_id: BuildId,
+    ) -> Result<(), SetupApplyError> {
+        fs_result(
+            "sync completed OCI lower filesystem",
+            rfs::syncfs(&self.writer.root),
+        )?;
+        let marker = completion_bytes(image_disk_id, Some(build_id));
+        publish_completion(&self.generation, &marker)
+    }
+}
+
 fn copy_regular_payload(output: &mut File, input: &mut dyn Read, bytes: u64) -> io::Result<u64> {
     io::copy(&mut input.take(bytes), output)
 }
@@ -185,7 +293,18 @@ where
             range = decoder.into_inner();
             outcome
         }
-        LayerEncoding::Zstd => return Err(SetupApplyError::UnsupportedLayerEncoding),
+        LayerEncoding::Zstd => {
+            let mut decoder = MultiZstdDecoder::new(range);
+            let outcome = replay_tar(
+                &mut decoder,
+                layer.diff_id,
+                uncompressed_bytes,
+                plan,
+                writer,
+            );
+            range = decoder.into_inner();
+            outcome
+        }
     };
     outcome.map_err(map_replay_error)?;
     if range.limit() != 0 {
@@ -786,8 +905,6 @@ pub(crate) enum SetupApplyError {
     EntryDataNotConsumed,
     #[error("setup layer replay differs from its complete admission pass")]
     ReplayMismatch,
-    #[error("setup layer encoding is not supported by this guest ABI")]
-    UnsupportedLayerEncoding,
     #[error("setup hard-link target is not an admitted regular file")]
     InvalidHardlinkTarget,
     #[error("confined OCI cleanup exceeds its entry or depth bound")]

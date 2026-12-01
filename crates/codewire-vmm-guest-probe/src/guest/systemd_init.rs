@@ -11,6 +11,7 @@
 //! guest-init-spawned children into `/sys/fs/cgroup/init.scope`, and finally
 //! `exec`s `/sbin/init`.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -34,6 +35,16 @@ use super::{
 
 /// Resolved workspace init mode for a local VM (`!seed.hosted()`).
 static LOCAL_WORKSPACE_INIT: OnceLock<HostedWorkspaceInit> = OnceLock::new();
+/// Resolved workspace init mode for a hosted `standard` Pod (`seed.hosted()`),
+/// settling `HostedWorkspaceInit::Auto` once the lower root is mounted.
+static RESOLVED_HOSTED_INIT: OnceLock<HostedWorkspaceInit> = OnceLock::new();
+/// Whether a hosted systemd boot expects the workspace user's systemd manager
+/// bus (`/run/user/<uid>/bus`) to appear before reporting ready.
+static HOSTED_EXPECT_USER_MANAGER: OnceLock<bool> = OnceLock::new();
+
+/// OCI image label that opts a custom image with `/sbin/init` + `systemd` into
+/// systemd mode under `CODEWIRE_WORKSPACE_INIT=auto`.
+pub(crate) const SYSTEMD_INIT_OCI_LABEL: &str = "sh.codewire.init";
 
 /// Root-owned marker in guest PID 1's private `/run/codewire` tmpfs telling
 /// the separate `run_daemon` process that this local VM booted systemd as
@@ -47,24 +58,98 @@ const LOCAL_USER_MANAGER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whether this boot runs systemd as workspace container PID 1, either on a
 /// hosted `standard` Pod or on a local VM.
 pub(super) fn active() -> bool {
-    super::hosted::systemd_workspace()
-        || LOCAL_WORKSPACE_INIT.get() == Some(&HostedWorkspaceInit::Systemd)
+    hosted_systemd_active() || LOCAL_WORKSPACE_INIT.get() == Some(&HostedWorkspaceInit::Systemd)
 }
 
-/// Whether `root` (the verified read-only OCI image lower root) carries the
-/// Codewire systemd workspace layer (`images/workspace/Dockerfile`, #6734).
-pub(super) fn is_systemd_workspace_root(root: &Path) -> bool {
+/// Whether a hosted `standard` boot runs systemd as workspace container PID 1.
+pub(super) fn hosted_systemd_active() -> bool {
+    match RESOLVED_HOSTED_INIT.get() {
+        Some(mode) => *mode == HostedWorkspaceInit::Systemd,
+        None => super::hosted::configured_workspace_init() == Some(HostedWorkspaceInit::Systemd),
+    }
+}
+
+/// Whether a hosted systemd boot expects `/run/user/<uid>/bus` before ready.
+pub(super) fn hosted_user_manager_expected() -> bool {
+    HOSTED_EXPECT_USER_MANAGER
+        .get()
+        .copied()
+        .unwrap_or_else(hosted_systemd_active)
+}
+
+/// Whether `root` (the verified read-only OCI image lower root) carries
+/// `/sbin/init` and the `systemd` binary.
+fn has_systemd_binaries(root: &Path) -> bool {
     let has_init = root.join("sbin/init").symlink_metadata().is_ok();
     let has_systemd = root.join("lib/systemd/systemd").symlink_metadata().is_ok()
         || root
             .join("usr/lib/systemd/systemd")
             .symlink_metadata()
             .is_ok();
+    has_init && has_systemd
+}
+
+/// Whether `root` (the verified read-only OCI image lower root) carries the
+/// Codewire systemd workspace layer (`images/workspace/Dockerfile`, #6734).
+pub(super) fn is_systemd_workspace_root(root: &Path) -> bool {
     let has_workspace_unit = root
         .join("etc/systemd/system/codewire-daemon.service")
         .symlink_metadata()
         .is_ok();
-    has_init && has_systemd && has_workspace_unit
+    has_systemd_binaries(root) && has_workspace_unit
+}
+
+/// Whether `root` should boot systemd under `CODEWIRE_WORKSPACE_INIT=auto`:
+/// either it carries the Codewire systemd workspace layer (including images
+/// derived `FROM ghcr.io/codewiresh/workspace`), or it carries `systemd`
+/// binaries and sets OCI label `sh.codewire.init=systemd`.
+pub(super) fn is_systemd_oci_root(root: &Path, labels: Option<&HashMap<String, String>>) -> bool {
+    if is_systemd_workspace_root(root) {
+        return true;
+    }
+    let opted_in = labels
+        .and_then(|map| map.get(SYSTEMD_INIT_OCI_LABEL))
+        .is_some_and(|value| value == "systemd");
+    opted_in && has_systemd_binaries(root)
+}
+
+/// Resolve a hosted `standard` Pod's configured workspace init mode against
+/// the mounted lower root and optional OCI image labels. Never returns `Auto`.
+pub(super) fn resolve_hosted_workspace_init(
+    configured: HostedWorkspaceInit,
+    root: &Path,
+    labels: Option<&HashMap<String, String>>,
+) -> HostedWorkspaceInit {
+    match configured {
+        HostedWorkspaceInit::Image => HostedWorkspaceInit::Image,
+        HostedWorkspaceInit::Systemd => HostedWorkspaceInit::Systemd,
+        HostedWorkspaceInit::Auto => {
+            if is_systemd_oci_root(root, labels) {
+                HostedWorkspaceInit::Systemd
+            } else {
+                HostedWorkspaceInit::Image
+            }
+        }
+    }
+}
+
+/// Resolve and record a hosted `standard` Pod's workspace init mode once the
+/// image lower root is mounted.
+pub(super) fn configure_hosted_workspace_init(
+    root: &Path,
+    labels: Option<&HashMap<String, String>>,
+) {
+    if RESOLVED_HOSTED_INIT.get().is_some() {
+        return;
+    }
+    let Some(configured) = super::hosted::configured_workspace_init() else {
+        return;
+    };
+    let resolved = resolve_hosted_workspace_init(configured, root, labels);
+    let expect_user_manager = resolved == HostedWorkspaceInit::Systemd
+        && (configured == HostedWorkspaceInit::Systemd || is_systemd_workspace_root(root));
+    let _ = RESOLVED_HOSTED_INIT.set(resolved); // Set once per boot.
+    let _ = HOSTED_EXPECT_USER_MANAGER.set(expect_user_manager); // Set once per boot.
 }
 
 /// Resolve a local VM's workspace init mode from the kernel command line and
@@ -78,9 +163,11 @@ pub(super) fn resolve_local_workspace_init(
     match HostedWorkspaceInit::from_command_line(command_line)
         .context("parse local workspace init from kernel command line")?
     {
+        Some(HostedWorkspaceInit::Auto) | None if is_systemd_workspace_root(root) => {
+            Ok(HostedWorkspaceInit::Systemd)
+        }
+        Some(HostedWorkspaceInit::Auto) | None => Ok(HostedWorkspaceInit::Image),
         Some(mode) => Ok(mode),
-        None if is_systemd_workspace_root(root) => Ok(HostedWorkspaceInit::Systemd),
-        None => Ok(HostedWorkspaceInit::Image),
     }
 }
 

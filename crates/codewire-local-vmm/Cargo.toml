@@ -89,7 +89,9 @@ codewire-prost-debug-redact = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 hmac = { workspace = true }
+ruzstd = { workspace = true }
 codewire-confinement = { workspace = true, features = ["test-support"] }
 codewire-access = { workspace = true }
 tokio-stream = { workspace = true }

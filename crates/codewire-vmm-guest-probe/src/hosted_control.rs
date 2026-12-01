@@ -308,9 +308,10 @@ pub fn hosted_guest(command_line: &str) -> bool {
 
 /// The kernel command-line parameters naming the workspace container's first
 /// process in a standard Pod (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the
-/// `standard` profile", #5638).
+/// `standard` profile", #5638; `docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
 pub const HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER: &str = "codewire.workspace_init=image";
 pub const HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER: &str = "codewire.workspace_init=systemd";
+pub const HOSTED_WORKSPACE_INIT_AUTO_PARAMETER: &str = "codewire.workspace_init=auto";
 
 /// How a standard Pod's guest runs the workspace container's first process.
 /// The Pod's `CODEWIRE_WORKSPACE_INIT` chooses it on the host, and the kernel
@@ -324,6 +325,12 @@ pub enum HostedWorkspaceInit {
     /// a delegated cgroup v2 subtree, with `codewire-daemon.service` and
     /// `docker.service` masked and the hosted daemon run by guest init.
     Systemd,
+    /// Inspect the unpacked OCI image lower root and OCI labels inside the
+    /// guest to choose `Systemd` (when systemd workspace markers are present)
+    /// or `Image` (for plain OCI images). Admitted only on arbitrary OCI
+    /// `oci-pull` standard Pods; pre-built disks remain explicit `Image` or
+    /// `Systemd`.
+    Auto,
 }
 
 impl HostedWorkspaceInit {
@@ -332,20 +339,23 @@ impl HostedWorkspaceInit {
         match self {
             Self::Image => HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER,
             Self::Systemd => HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER,
+            Self::Auto => HOSTED_WORKSPACE_INIT_AUTO_PARAMETER,
         }
     }
 
     /// The workspace init a kernel command line names: none for a local VM's,
-    /// and an error for one naming both, which no runtime writes.
+    /// and an error for one naming more than one mode, which no runtime writes.
     pub fn from_command_line(command_line: &str) -> Result<Option<Self>, HostedControlError> {
         match (
             names(command_line, HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER),
             names(command_line, HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER),
+            names(command_line, HOSTED_WORKSPACE_INIT_AUTO_PARAMETER),
         ) {
-            (false, false) => Ok(None),
-            (true, false) => Ok(Some(Self::Image)),
-            (false, true) => Ok(Some(Self::Systemd)),
-            (true, true) => Err(HostedControlError::InvalidContent),
+            (false, false, false) => Ok(None),
+            (true, false, false) => Ok(Some(Self::Image)),
+            (false, true, false) => Ok(Some(Self::Systemd)),
+            (false, false, true) => Ok(Some(Self::Auto)),
+            _ => Err(HostedControlError::InvalidContent),
         }
     }
 }
@@ -805,7 +815,11 @@ mod tests {
     fn a_kernel_command_line_names_one_workspace_init_or_none() {
         let base = "console=ttyS0 rdinit=/init panic=-1";
         assert_eq!(HostedWorkspaceInit::from_command_line(base), Ok(None));
-        for init in [HostedWorkspaceInit::Image, HostedWorkspaceInit::Systemd] {
+        for init in [
+            HostedWorkspaceInit::Image,
+            HostedWorkspaceInit::Systemd,
+            HostedWorkspaceInit::Auto,
+        ] {
             let line = format!("{base} {}", init.parameter());
             assert_eq!(
                 HostedWorkspaceInit::from_command_line(&line),
@@ -816,19 +830,29 @@ mod tests {
             "codewire.workspace_init=systemd2",
             "xcodewire.workspace_init=systemd",
             "codewire.workspace_init=Systemd",
+            "codewire.workspace_init=Auto",
         ] {
             assert_eq!(
                 HostedWorkspaceInit::from_command_line(&format!("{base} {near}")),
                 Ok(None)
             );
         }
-        let both = format!(
-            "{base} {HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER} {HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER}"
-        );
-        assert_eq!(
-            HostedWorkspaceInit::from_command_line(&both),
-            Err(HostedControlError::InvalidContent)
-        );
+        for conflicting in [
+            format!(
+                "{base} {HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER} {HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER}"
+            ),
+            format!(
+                "{base} {HOSTED_WORKSPACE_INIT_AUTO_PARAMETER} {HOSTED_WORKSPACE_INIT_SYSTEMD_PARAMETER}"
+            ),
+            format!(
+                "{base} {HOSTED_WORKSPACE_INIT_AUTO_PARAMETER} {HOSTED_WORKSPACE_INIT_IMAGE_PARAMETER}"
+            ),
+        ] {
+            assert_eq!(
+                HostedWorkspaceInit::from_command_line(&conflicting),
+                Err(HostedControlError::InvalidContent)
+            );
+        }
     }
 
     #[test]

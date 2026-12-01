@@ -42,6 +42,7 @@ codewire-workload-secrets = { workspace = true }
 libc = "0.2"
 oci-spec = { workspace = true }
 rustix = { workspace = true, features = ["pipe"] }
+ruzstd = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

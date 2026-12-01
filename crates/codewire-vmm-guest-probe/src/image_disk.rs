@@ -19,6 +19,14 @@ pub const IMAGE_LOWER_PATH: &str = "/image/lower";
 pub const IMAGE_DISK_FORMAT_VERSION: u32 = 1;
 const IMAGE_DISK_DOMAIN: &[u8] = b"codewire-local-image-disk-v1\0";
 const IMAGE_ROOT_GENERATION_DOMAIN: &[u8] = b"codewire-image-root-generation-v1\0";
+const CUSTOM_IMAGE_ROOT_GENERATION_DOMAIN: &[u8] = b"codewire-custom-image-root-generation-v1\0";
+
+/// File name of the OCI `ImageConfiguration` JSON stored beside `lower/` on a
+/// custom per-sandbox image disk (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
+pub const IMAGE_CONFIG_FILE: &str = "config.json";
+/// File name of the verified OCI manifest/build metadata written beside
+/// `lower/` by the isolated pull+unpack VM.
+pub const IMAGE_META_FILE: &str = "meta.json";
 
 /// A random 128-bit build id, chosen by the host for one build.
 pub type BuildId = [u8; 16];
@@ -49,6 +57,25 @@ pub fn image_root_generation(
     digest.update(ROOT_FORMAT_VERSION.to_le_bytes());
     digest.update(project_sha256.as_bytes());
     digest.update(image_disk_id.as_bytes());
+    digest.update(build_id);
+    Sha256Value::from_bytes(digest.finalize().into())
+}
+
+/// The root generation of a VM whose lower is a per-sandbox custom OCI image
+/// disk (`SetupImage::AttachFromDisk`): binds the project, architecture, and
+/// host-chosen `build_id` without requiring the host to parse guest-written
+/// OCI metadata.
+pub fn custom_image_root_generation(
+    project_sha256: Sha256Value,
+    architecture: SetupArchitecture,
+    build_id: BuildId,
+) -> Sha256Value {
+    let mut digest = Sha256::new();
+    digest.update(CUSTOM_IMAGE_ROOT_GENERATION_DOMAIN);
+    digest.update(GUEST_ABI_VERSION.to_le_bytes());
+    digest.update(ROOT_FORMAT_VERSION.to_le_bytes());
+    digest.update(project_sha256.as_bytes());
+    digest.update([architecture as u8]);
     digest.update(build_id);
     Sha256Value::from_bytes(digest.finalize().into())
 }

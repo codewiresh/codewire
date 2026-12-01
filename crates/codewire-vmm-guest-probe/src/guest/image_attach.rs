@@ -87,6 +87,20 @@ pub(super) fn bind_first_boot(header: &SetupHeader) -> Result<()> {
             )
             .context("record the image disk build")
         }
+        (SetupImage::AttachFromDisk { build_id }, true) => {
+            let disk = super::hosted_oci::read_and_verify_disk_meta(
+                Path::new(IMAGE_DISK_MOUNT),
+                header.architecture,
+                build_id,
+            )?;
+            check_marker(disk, build_id)?;
+            write_durable(
+                &Path::new(ROOT_MOUNT_PATH).join(RECORD_NAME),
+                record(disk, build_id).as_bytes(),
+                0o400,
+            )
+            .context("record the custom image disk build")
+        }
         _ => anyhow::bail!("the setup pack and the image disk attachment disagree"),
     }
 }

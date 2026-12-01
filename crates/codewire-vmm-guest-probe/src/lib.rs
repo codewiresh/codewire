@@ -35,6 +35,8 @@ pub mod exec_failure;
 #[cfg(target_os = "linux")]
 pub mod guest;
 #[cfg(target_os = "linux")]
+pub mod oci_unpack;
+#[cfg(target_os = "linux")]
 mod rtc_clock;
 #[cfg(target_os = "linux")]
 mod setup_apply;
@@ -48,6 +50,8 @@ pub mod tun;
 mod workload_cgroup;
 #[cfg(target_os = "linux")]
 mod workspace_plan;
+#[cfg(target_os = "linux")]
+mod zstd_stream;
 
 pub use checkpoint_protocol::{
     CHECKPOINT_CHALLENGE_LEN, CHECKPOINT_HELLO_LEN, CHECKPOINT_HOST_ENTROPY_LEN,

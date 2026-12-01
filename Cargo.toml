@@ -193,6 +193,9 @@ subtle = "=2.6.1"
 base64 = "0.22"
 ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 flate2 = "1"
+# Pure-Rust zstd decoder for OCI `tar+zstd` layers; avoids C `zstd-sys` and
+# `zstd 0.13`'s RUSTSEC advisories while building cleanly for static musl.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 crc32fast = "1"
 tar = { version = "=0.4.46", default-features = false }
 shell-words = "1"

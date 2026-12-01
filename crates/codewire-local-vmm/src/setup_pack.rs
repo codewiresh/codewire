@@ -254,6 +254,61 @@ pub fn ensure_published_setup_pack(
     )
 }
 
+/// A setup pack for a hosted `standard` VM over a per-sandbox custom OCI image
+/// disk (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`): carries only the
+/// canonical project JSON and host-chosen `build_id`; the guest reads
+/// `/image/config.json` and `/image/meta.json` directly inside KVM so the host
+/// never parses untrusted OCI metadata.
+#[derive(Debug)]
+pub struct CustomDiskSetupRequest<'a> {
+    pub project_json: &'a [u8],
+    pub storage_generation: &'a str,
+    pub architecture: SetupArchitecture,
+    pub build_id: BuildId,
+}
+
+pub fn ensure_custom_disk_setup_pack(
+    engine_state_root: &Path,
+    vm_id: Uuid,
+    request: CustomDiskSetupRequest<'_>,
+) -> Result<SetupPack, SetupPackError> {
+    let project = SetupBlob {
+        size: u64::try_from(request.project_json.len())
+            .map_err(|_| SetupPackError::ProjectTooLarge)?,
+        sha256: Sha256Value::calculate(request.project_json),
+    };
+    let header = SetupHeader::layout_image_attach_from_disk(
+        request.architecture,
+        request.build_id,
+        project,
+    )?;
+    let header_bytes = header.encode()?;
+    let header_sha256 = Sha256Value::calculate(&header_bytes);
+    publish_setup_pack(
+        engine_state_root,
+        vm_id,
+        request.storage_generation,
+        header,
+        &header_bytes,
+        header_sha256,
+        |output, header| {
+            output
+                .write_all(&header_bytes)
+                .map_err(SetupPackError::Write)?;
+            copy_object(
+                output,
+                &mut Cursor::new(request.project_json),
+                header.project,
+            )?;
+            pad_to(output, header.total_bytes)?;
+            if output.stream_position().map_err(SetupPackError::Write)? != header.total_bytes {
+                return Err(SetupPackError::InvalidPack);
+            }
+            Ok(())
+        },
+    )
+}
+
 fn setup_header(
     request: &SetupPackRequest<'_>,
     project_sha256: Sha256Value,

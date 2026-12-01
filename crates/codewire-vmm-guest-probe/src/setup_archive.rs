@@ -46,6 +46,12 @@ pub(crate) struct TarImageBudget {
     whiteout_path_bytes: u64,
 }
 
+impl TarImageBudget {
+    pub(crate) fn entries(&self) -> u64 {
+        self.entries
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedLayerPlan {
     whiteouts: Vec<Whiteout>,

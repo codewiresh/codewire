@@ -145,12 +145,22 @@ pub const POD_RUNTIME_VM_STATE_EXISTING: &str = "existing";
 pub const POD_RUNTIME_EGRESS_MODE_ENV: &str = "CODEWIRE_VM_EGRESS_MODE";
 pub const POD_RUNTIME_EGRESS_MODE_GUEST_CARRIED: &str = "guest-carried";
 pub const POD_RUNTIME_EGRESS_MODE_BROKER: &str = "broker";
-/// What the workspace container's first process is (#5638): `systemd`, or
-/// `image` for the image's own entrypoint. Every `standard` Pod carries it,
-/// and the runtime refuses any other value, a missing or empty one included.
+/// What the workspace container's first process is (#5638): `systemd`, `image`
+/// for the image's own entrypoint, or `auto` for an arbitrary OCI image
+/// pulled inside the VM (detects systemd from the unpacked lower root). Every
+/// `standard` Pod carries it, and the runtime refuses any other value, a
+/// missing or empty one included.
 pub const POD_RUNTIME_WORKSPACE_INIT_ENV: &str = "CODEWIRE_WORKSPACE_INIT";
 pub const POD_RUNTIME_WORKSPACE_INIT_SYSTEMD: &str = "systemd";
 pub const POD_RUNTIME_WORKSPACE_INIT_IMAGE: &str = "image";
+pub const POD_RUNTIME_WORKSPACE_INIT_AUTO: &str = "auto";
+/// How a `standard` Pod obtains its workspace image lower root: `image-disk`
+/// (the default when omitted: pre-built read-only image volume at `/image`) or
+/// `oci-pull` (arbitrary OCI image pulled and unpacked inside a disposable
+/// zero-secret KVM VM before booting the workspace VM).
+pub const POD_RUNTIME_IMAGE_SOURCE_ENV: &str = "CODEWIRE_IMAGE_SOURCE";
+pub const POD_RUNTIME_IMAGE_SOURCE_IMAGE_DISK: &str = "image-disk";
+pub const POD_RUNTIME_IMAGE_SOURCE_OCI_PULL: &str = "oci-pull";
 /// The workspace image the VM's project names; its published disk is at
 /// [`POD_RUNTIME_IMAGE_DISK_MOUNT_PATH`].
 pub const POD_RUNTIME_WORKSPACE_IMAGE_ENV: &str = "CODEWIRE_WORKSPACE_IMAGE";

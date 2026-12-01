@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::setup_archive::{ArchiveError, TarImageBudget, VerifiedLayerPlan, scan_tar};
+use crate::zstd_stream::MultiZstdDecoder;
 use crate::{LayerEncoding, SETUP_HEADER_LEN, SetupHeader, SetupLayer, SetupObject, Sha256Value};
 
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -196,7 +197,12 @@ fn verify_layer_diff_id(
             range = decoder.into_inner();
             outcome
         }
-        LayerEncoding::Zstd => return Err(SetupContentError::UnsupportedLayerEncoding),
+        LayerEncoding::Zstd => {
+            let mut decoder = MultiZstdDecoder::new(range);
+            let outcome = scan_tar(&mut decoder, output_limit, tar_budget);
+            range = decoder.into_inner();
+            outcome
+        }
     };
     let scanned = match scanned {
         Ok(scanned) => scanned,
@@ -284,8 +290,6 @@ pub(crate) enum SetupContentError {
     LayerExpansionLimit,
     #[error("setup image exceeds the total uncompressed limit")]
     ImageExpansionLimit,
-    #[error("setup layer encoding is not supported by this guest ABI")]
-    UnsupportedLayerEncoding,
     #[error(transparent)]
     Archive(ArchiveError),
     #[error("read setup object: {0}")]
@@ -493,7 +497,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_gzip_trailing_data_and_unsupported_zstd() {
+    fn verifies_multi_frame_zstd_and_rejects_corrupt_gzip_or_zstd_trailing_data() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
         let contents = tar_file("gzip", b"gzip payload");
         let mut trailing = gzip(&contents);
         trailing.extend_from_slice(b"not another gzip member");
@@ -507,15 +513,35 @@ mod tests {
             Err(SetupContentError::Archive(ArchiveError::InvalidTar))
         ));
 
-        let compressed = b"zstd-shaped but deliberately unsupported".to_vec();
+        let zstd_tar = tar_file("zstd/hello.txt", b"hello from zstd layer");
+        let split = zstd_tar.len() / 2;
+        let mut multi_frame = compress_to_vec(&zstd_tar[..split], CompressionLevel::Fastest);
+        multi_frame.extend_from_slice(&compress_to_vec(
+            &zstd_tar[split..],
+            CompressionLevel::Fastest,
+        ));
         let (header, pack) = fixture(vec![LayerFixture {
             encoding: LayerEncoding::Zstd,
-            compressed,
-            diff_id: Sha256Value::calculate(b"uncompressed"),
+            compressed: multi_frame.clone(),
+            diff_id: Sha256Value::calculate(&zstd_tar),
+        }]);
+        let verified = verify_setup_contents(&mut Cursor::new(pack), &header).unwrap();
+        assert_eq!(
+            verified.layer_uncompressed_bytes,
+            vec![zstd_tar.len() as u64]
+        );
+        assert_eq!(verified.layer_plans[0].entries(), 1);
+
+        let mut corrupt_zstd = multi_frame;
+        corrupt_zstd.extend_from_slice(b"not another zstd frame");
+        let (header, pack) = fixture(vec![LayerFixture {
+            encoding: LayerEncoding::Zstd,
+            compressed: corrupt_zstd,
+            diff_id: Sha256Value::calculate(&zstd_tar),
         }]);
         assert!(matches!(
             verify_setup_contents(&mut Cursor::new(pack), &header),
-            Err(SetupContentError::UnsupportedLayerEncoding)
+            Err(SetupContentError::Archive(ArchiveError::InvalidTar))
         ));
     }
 

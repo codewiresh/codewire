@@ -181,3 +181,59 @@ fn first_boot_setup_path_enables_systemd_and_resolves_workspace_user() {
     assert_eq!(custom_mode, HostedWorkspaceInit::Image);
     assert_eq!(custom_plan.identity.uid, 0);
 }
+
+#[test]
+fn hosted_auto_workspace_init_detects_systemd_workspace_or_oci_label_and_keeps_plain_images_on_image_mode()
+ {
+    let systemd_workspace = tempfile::tempdir().unwrap();
+    populate_systemd_workspace_root(systemd_workspace.path());
+    assert_eq!(
+        resolve_hosted_workspace_init(HostedWorkspaceInit::Auto, systemd_workspace.path(), None),
+        HostedWorkspaceInit::Systemd
+    );
+
+    // A plain image that happens to have /sbin/init + /lib/systemd/systemd as a
+    // transitive package dependency stays on Image mode unless it carries the
+    // workspace unit or explicit `sh.codewire.init=systemd` OCI label.
+    let generic_systemd = tempfile::tempdir().unwrap();
+    fs::create_dir_all(generic_systemd.path().join("sbin")).unwrap();
+    fs::create_dir_all(generic_systemd.path().join("lib/systemd")).unwrap();
+    fs::write(generic_systemd.path().join("sbin/init"), b"init").unwrap();
+    fs::write(
+        generic_systemd.path().join("lib/systemd/systemd"),
+        b"systemd",
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_hosted_workspace_init(HostedWorkspaceInit::Auto, generic_systemd.path(), None),
+        HostedWorkspaceInit::Image
+    );
+
+    let mut labels = HashMap::new();
+    labels.insert(SYSTEMD_INIT_OCI_LABEL.to_owned(), "systemd".to_owned());
+    assert_eq!(
+        resolve_hosted_workspace_init(
+            HostedWorkspaceInit::Auto,
+            generic_systemd.path(),
+            Some(&labels)
+        ),
+        HostedWorkspaceInit::Systemd
+    );
+
+    // Label without systemd binaries fails safe to Image mode.
+    let alpine = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve_hosted_workspace_init(HostedWorkspaceInit::Auto, alpine.path(), Some(&labels)),
+        HostedWorkspaceInit::Image
+    );
+
+    // Explicit hosted modes always win over detection.
+    assert_eq!(
+        resolve_hosted_workspace_init(HostedWorkspaceInit::Image, systemd_workspace.path(), None),
+        HostedWorkspaceInit::Image
+    );
+    assert_eq!(
+        resolve_hosted_workspace_init(HostedWorkspaceInit::Systemd, alpine.path(), None),
+        HostedWorkspaceInit::Systemd
+    );
+}
