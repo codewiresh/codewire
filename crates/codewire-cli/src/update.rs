@@ -1338,6 +1338,22 @@ fn unmanaged(executable: Option<&Path>, root: &Path) -> anyhow::Error {
 }
 
 fn with_hint(error: StoreError) -> anyhow::Error {
+    if let StoreError::Unsafe { path, reason } = &error
+        && reason.contains("writable by")
+    {
+        let chmod = if *reason == "writable by a shared or unverified group" {
+            "chmod g-w"
+        } else if *reason == "writable by others" {
+            "chmod o-w"
+        } else {
+            "chmod go-w"
+        };
+        return anyhow::anyhow!(
+            "couldn't change the installed cw: {error}. Run `{chmod} {}` or choose another \
+             directory with `--bin-dir`.",
+            path.display()
+        );
+    }
     let hint = match &error {
         StoreError::UnmanagedEntry { .. } => Some(
             "Stop processes that use it and move it aside yourself, or keep the previous \
@@ -2303,6 +2319,32 @@ mod tests {
             render_selection_details(&upgraded),
             "  sha256:     b22d\n  entry:      /u/.local/bin/cw\n  store:      /u/.local/share/codewire/cli\n  generation: 3\n  previous:   b3b4 (retained)\n"
         );
+    }
+
+    #[test]
+    fn unsafe_writable_directory_errors_include_actionable_chmod_hints() {
+        let dir = PathBuf::from("/home/user/.local/bin");
+        let group = with_hint(StoreError::Unsafe {
+            path: dir.clone(),
+            reason: "writable by a shared or unverified group",
+        })
+        .to_string();
+        assert!(group.contains("chmod g-w /home/user/.local/bin"), "{group}");
+        assert!(group.contains("--bin-dir"), "{group}");
+
+        let world = with_hint(StoreError::Unsafe {
+            path: dir.clone(),
+            reason: "writable by others",
+        })
+        .to_string();
+        assert!(world.contains("chmod o-w /home/user/.local/bin"), "{world}");
+
+        let both = with_hint(StoreError::Unsafe {
+            path: dir,
+            reason: "writable by group or others",
+        })
+        .to_string();
+        assert!(both.contains("chmod go-w /home/user/.local/bin"), "{both}");
     }
 
     #[test]

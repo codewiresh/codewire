@@ -125,10 +125,120 @@ fetch() {
   [ "$size" -gt 0 ] && [ "$size" -le "$3" ] || reject "$1 is empty or exceeds its bound"
 }
 
+# Verify that a passwd stream maps UID and USER uniquely to GID with no other
+# user sharing GID as a primary group and no NIS wildcard lines.
+passwd_is_private_group() {
+  awk -F: -v uid="$1" -v user="$2" -v gid="$3" '
+    /^[+-]/ { bad = 1; exit }
+    /^[[:space:]]*$/ || /^#/ { next }
+    NF < 4 { bad = 1; exit }
+    $3 == uid || $1 "" == user "" || $4 == gid {
+      if ($3 "" != uid "" || $1 "" != user "" || $4 "" != gid "") { bad = 1; exit }
+      seen++
+    }
+    END { exit (bad || seen != 1) ? 1 : 0 }
+  '
+}
+
+# Verify that a group stream defines GROUP/GID with no other members, no GID or
+# name aliases, and no NIS wildcard lines.
+group_is_private_group() {
+  awk -F: -v user="$1" -v gid="$2" -v group="$3" '
+    /^[+-]/ { bad = 1; exit }
+    /^[[:space:]]*$/ || /^#/ { next }
+    NF != 4 { bad = 1; exit }
+    $3 == gid || $1 "" == group "" {
+      if ($3 "" != gid "" || $1 "" != group "") { bad = 1; exit }
+      seen++
+      n = split($4, members, ",")
+      for (i = 1; i <= n; i++) {
+        if (members[i] != "" && members[i] "" != user "") {
+          bad = 1
+          exit
+        }
+      }
+    }
+    END { exit (bad || seen < 1) ? 1 : 0 }
+  '
+}
+
+# Set upg_gid to this user's primary GID only when proven to be a single-user
+# private group (UPG). Any ambiguity fails closed with upg_gid empty.
+resolve_private_group() {
+  upg_gid=''
+  [ "$uid" != 0 ] || return 0
+  user="$(id -un 2>/dev/null </dev/null)" || return 0
+  gid="$(id -g 2>/dev/null </dev/null)" || return 0
+  group="$(id -gn 2>/dev/null </dev/null)" || return 0
+  case "$gid" in
+    '' | 0 | *[!0-9]*) return 0 ;;
+  esac
+  if [ -z "$user" ] || [ "$group" != "$user" ]; then
+    return 0
+  fi
+  case "$user" in
+    *:* | *,* | *\\* | *' '* | *'	'* | *'
+'*) return 0 ;;
+  esac
+  if [ ! -r /etc/passwd ] || [ ! -r /etc/group ]; then
+    return 0
+  fi
+  passwd_is_private_group "$uid" "$user" "$gid" </etc/passwd || return 0
+  group_is_private_group "$user" "$gid" "$group" </etc/group || return 0
+  if command -v getent >/dev/null 2>&1; then
+    getent_out="$(getent passwd 2>/dev/null </dev/null)" || return 0
+    printf '%s\n' "$getent_out" | passwd_is_private_group "$uid" "$user" "$gid" || return 0
+    getent_out="$(getent group 2>/dev/null </dev/null)" || return 0
+    printf '%s\n' "$getent_out" | group_is_private_group "$user" "$gid" "$group" || return 0
+    getent_out="$(getent group "$gid" 2>/dev/null </dev/null)" || return 0
+    printf '%s\n' "$getent_out" | group_is_private_group "$user" "$gid" "$group" || return 0
+    getent_out="$(getent group "$group" 2>/dev/null </dev/null)" || return 0
+    printf '%s\n' "$getent_out" | group_is_private_group "$user" "$gid" "$group" || return 0
+  fi
+  upg_gid="$gid"
+}
+
+# An extended POSIX ACL uses the 0020 bits as its mask, so refuse any '+' ACL
+# indicator when permitting group-write on a verified UPG directory.
+no_extended_acl() {
+  ls_out="$(ls -ld -- "$1" 2>/dev/null)" || return 1
+  perms="$(printf '%s\n' "$ls_out" | awk 'NR == 1 { print $1 }')"
+  case "$perms" in
+    d????????? | d?????????. | d?????????@) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # A real directory owned by root or this user and writable by no one else.
+# A directory owned by this user may carry 0020 only when its group is this
+# user's verified single-user private group and it carries no extended ACL.
 controlled() {
-  [ ! -L "$1" ] && [ -n "$(find "$1" -prune -type d \( -user "$uid" -o -user 0 \) \
-    ! -perm -0020 ! -perm -0002 2>/dev/null </dev/null)" ]
+  [ ! -L "$1" ] || return 1
+  if [ -n "$(find "$1" -prune -type d \( -user "$uid" -o -user 0 \) \
+    ! -perm -0020 ! -perm -0002 2>/dev/null </dev/null)" ]; then
+    return 0
+  fi
+  [ -n "$upg_gid" ] || return 1
+  [ -n "$(find "$1" -prune -type d -user "$uid" -group "$upg_gid" \
+    ! -perm -0002 2>/dev/null </dev/null)" ] && no_extended_acl "$1"
+}
+
+reject_uncontrolled() {
+  if [ ! -L "$1" ]; then
+    if [ -n "$(find "$1" -prune -type d \( -user "$uid" -o -user 0 \) \
+      -perm -0020 -perm -0002 2>/dev/null </dev/null)" ]; then
+      reject "$1 is not a directory controlled by root or the current user (group- and world-writable); run 'chmod go-w $1' or pass --prefix DIR"
+    fi
+    if [ -n "$(find "$1" -prune -type d \( -user "$uid" -o -user 0 \) \
+      -perm -0002 2>/dev/null </dev/null)" ]; then
+      reject "$1 is not a directory controlled by root or the current user (world-writable); run 'chmod o-w $1' or pass --prefix DIR"
+    fi
+    if [ -n "$(find "$1" -prune -type d \( -user "$uid" -o -user 0 \) \
+      -perm -0020 2>/dev/null </dev/null)" ]; then
+      reject "$1 is not a directory controlled by root or the current user (group-writable); run 'chmod g-w $1' or pass --prefix DIR"
+    fi
+  fi
+  reject "$1 is not a directory controlled by root or the current user"
 }
 
 # Every existing directory from / to DIR must be controlled; missing ones
@@ -137,7 +247,7 @@ prepare_directory() {
   path=''
   rest="${1#/}/"
   while :; do
-    controlled "${path:-/}" || reject "${path:-/} is not a directory controlled by root or the current user"
+    controlled "${path:-/}" || reject_uncontrolled "${path:-/}"
     [ -n "$rest" ] || break
     part="${rest%%/*}"
     rest="${rest#*/}"
@@ -189,6 +299,7 @@ main() {
   trap interrupted INT TERM HUP
   command -v curl >/dev/null 2>&1 || reject 'curl is required; install curl and retry'
   uid="$(id -u)" || reject 'cannot identify the current user'
+  resolve_private_group
   select_hasher
   target_for
   if [ -n "$version" ]; then

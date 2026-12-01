@@ -28,7 +28,7 @@ TARGETS = (
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-musl",
 )
-TOOLS = ("awk", "cat", "chmod", "find", "grep", "head", "id", "mkdir", "mktemp", "mv", "rm",
+TOOLS = ("awk", "cat", "chmod", "find", "grep", "head", "id", "ls", "mkdir", "mktemp", "mv", "rm",
          "sed", "tr", "uname", "wc")
 
 FAKE_CURL = r'''#!PYTHON -I
@@ -426,9 +426,20 @@ class InstallerTest(unittest.TestCase):
             self.assert_rejected(fx.run(shell, "--prefix", str(fx.prefix)), "owner-controlled regular file")
             (fx.base / "second-link").unlink()
 
-            for mode in (0o775, 0o757):
-                bin_dir.chmod(mode)
-                self.assert_rejected(fx.run(shell, "--prefix", str(fx.prefix)), "not a directory controlled")
+            bin_dir.chmod(0o777)
+            result = fx.run(shell, "--prefix", str(fx.prefix))
+            self.assert_rejected(result, "not a directory controlled")
+            self.assertIn("group- and world-writable", result.stderr.decode())
+            self.assertIn(f"chmod go-w {bin_dir}", result.stderr.decode())
+            self.assertIn("--prefix DIR", result.stderr.decode())
+
+            bin_dir.chmod(0o757)
+            result = fx.run(shell, "--prefix", str(fx.prefix))
+            self.assert_rejected(result, "not a directory controlled")
+            self.assertIn("world-writable", result.stderr.decode())
+            self.assertIn(f"chmod o-w {bin_dir}", result.stderr.decode())
+            self.assertIn("--prefix DIR", result.stderr.decode())
+
             bin_dir.chmod(0o755)
             self.assertEqual((bin_dir / "cw").read_bytes(), b"old cw")
             self.assertEqual(fx.leftovers(bin_dir), [])
@@ -436,6 +447,227 @@ class InstallerTest(unittest.TestCase):
             linked = fx.base / "linked-prefix"
             linked.symlink_to(fx.prefix)
             self.assert_rejected(fx.run(shell, "--prefix", str(linked)), "not a directory controlled")
+
+    def _host_has_verified_upg(self):
+        uid = os.geteuid()
+        gid = os.getegid()
+        if uid == 0 or gid == 0:
+            return False
+        source = INSTALLER.read_text()
+        body = source[:source.rstrip("\n").rfind("\n") + 1]
+        probe = body + "\nuid=\"$(id -u)\"\nresolve_private_group\nprintf '%s' \"$upg_gid\"\n"
+        result = subprocess.run(["/bin/sh", "-c", probe], capture_output=True, text=True, timeout=60)
+        return result.returncode == 0 and result.stdout == str(gid)
+
+    def test_upg_0775_accepted_and_shared_group_or_acl_0775_rejected(self):
+        target = host_target()
+        has_upg = self._host_has_verified_upg()
+        other_gids = [g for g in os.getgroups() if g != os.getegid()]
+        real_ls = shutil.which("ls")
+
+        for shell, fx in self.each_shell():
+            bin_dir = fx.prefix / "bin"
+            for directory in (fx.prefix, bin_dir):
+                directory.mkdir(mode=0o755)
+                directory.chmod(0o775)
+
+            if has_upg:
+                # Real UPG 0775 ancestor + target directory succeeds out of the box.
+                result = fx.run(shell, "--prefix", str(fx.prefix))
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual((bin_dir / "cw").read_bytes(), fx.expected(target))
+
+                # Real SELinux dot indicator (no ACL) on UPG 0775 is still accepted.
+                ls_selinux = (
+                    f"#!/bin/sh\n"
+                    f"out=\"$({real_ls} \"$@\")\" || exit $?\n"
+                    f"printf '%s\\n' \"$out\" | sed 's/^\\(d.........\\)[.@]* /\\1. /'\n"
+                )
+                result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"ls": ls_selinux}))
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+                # Extended POSIX ACL ('+') on UPG 0775 is refused (mask may grant write).
+                ls_acl = (
+                    f"#!/bin/sh\n"
+                    f"out=\"$({real_ls} \"$@\")\" || exit $?\n"
+                    f"printf '%s\\n' \"$out\" | sed 's/^\\(d.........\\)[.@+]* /\\1+ /'\n"
+                )
+                result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"ls": ls_acl}))
+                self.assert_rejected(result, "group-writable")
+                self.assertIn(f"chmod g-w {fx.prefix}", result.stderr.decode())
+
+                # Real POSIX ACL via setfacl (when supported on the test filesystem).
+                setfacl = shutil.which("setfacl")
+                if setfacl:
+                    acl_dir = fx.base / "acl-prefix"
+                    acl_bin = acl_dir / "bin"
+                    acl_dir.mkdir(mode=0o755)
+                    acl_dir.chmod(0o755)
+                    acl_bin.mkdir(mode=0o755)
+                    acl_bin.chmod(0o775)
+                    applied = subprocess.run(
+                        [setfacl, "-m", f"u:{os.geteuid()}:rwx", str(acl_bin)],
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    if applied.returncode == 0:
+                        result = fx.run(shell, "--prefix", str(acl_dir))
+                        self.assert_rejected(result, "group-writable")
+                        self.assertIn(f"chmod g-w {acl_bin}", result.stderr.decode())
+
+            # Real shared supplementary group with 0775 is refused with actionable hint.
+            if other_gids:
+                shared_prefix = fx.base / "shared-prefix"
+                shared_bin = shared_prefix / "bin"
+                shared_prefix.mkdir(mode=0o755)
+                shared_prefix.chmod(0o755)
+                shared_bin.mkdir(mode=0o755)
+                os.chown(shared_bin, -1, other_gids[0])
+                shared_bin.chmod(0o775)
+                result = fx.run(shell, "--prefix", str(shared_prefix))
+                self.assert_rejected(result, "not a directory controlled")
+                self.assertIn("group-writable", result.stderr.decode())
+                self.assertIn(f"chmod g-w {shared_bin}", result.stderr.decode())
+                self.assertIn("--prefix DIR", result.stderr.decode())
+
+            # Non-matching group name (e.g. 'staff' or 'users') fails closed on 0775.
+            real_id = shutil.which("id")
+            shared_id = (
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = -gn ]; then echo users; else exec {real_id} \"$@\"; fi\n"
+            )
+            result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"id": shared_id}))
+            self.assert_rejected(result, "group-writable")
+            self.assertIn(f"chmod g-w {fx.prefix}", result.stderr.decode())
+
+            # NSS getent reporting an extra group member fails closed on 0775.
+            real_user = subprocess.check_output([real_id, "-un"], text=True).strip()
+            real_gid = os.getegid()
+            getent_shared_mem = (
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = passwd ]; then cat /etc/passwd; exit 0; fi\n"
+                f"if [ \"$1\" = group ]; then printf '%s:x:%d:%s,otheruser\\n' '{real_user}' {real_gid} '{real_user}'; exit 0; fi\n"
+                f"exit 1\n"
+            )
+            result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"getent": getent_shared_mem}))
+            self.assert_rejected(result, "group-writable")
+            self.assertIn(f"chmod g-w {fx.prefix}", result.stderr.decode())
+
+            # NSS getent reporting another user with the same primary GID fails closed on 0775.
+            getent_shared_primary = (
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = passwd ]; then\n"
+                f"  cat /etc/passwd\n"
+                f"  printf 'otheruser:x:%d:%d::/tmp:/bin/sh\\n' {os.geteuid() + 1} {real_gid}\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"if [ \"$1\" = group ]; then cat /etc/group; exit 0; fi\n"
+                f"exit 1\n"
+            )
+            result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"getent": getent_shared_primary}))
+            self.assert_rejected(result, "group-writable")
+
+            # Failing getent fails closed on 0775.
+            result = fx.run(shell, "--prefix", str(fx.prefix), path=fx.tools(extra={"getent": "#!/bin/sh\nexit 1\n"}))
+            self.assert_rejected(result, "group-writable")
+
+    def test_root_owned_0755_accepted_and_root_owned_0775_rejected(self):
+        real_find = shutil.which("find")
+        for shell, fx in self.each_shell():
+            # Real root-owned 0755 ancestor ('/') is accepted; also simulate a
+            # root-owned 0755 vs root-owned 0775 prefix directory without needing root.
+            root_prefix = fx.base / "root-owned"
+            root_bin = root_prefix / "bin"
+            root_prefix.mkdir(mode=0o755)
+            root_prefix.chmod(0o755)
+            root_bin.mkdir(mode=0o755)
+            root_bin.chmod(0o755)
+
+            def make_root_find(mode_octal):
+                has_g = "true" if (mode_octal & 0o020) else "false"
+                has_o = "true" if (mode_octal & 0o002) else "false"
+                return (
+                    f"#!/bin/sh\n"
+                    f"if [ \"$1\" != '{root_bin}' ]; then exec {real_find} \"$@\"; fi\n"
+                    f"shift\n"
+                    f"allow_root=false; only_user=false; need_no_g=false; need_no_o=false\n"
+                    f"need_g=false; need_o=false; prev=''\n"
+                    f"for arg in \"$@\"; do\n"
+                    f"  case \"$prev:$arg\" in\n"
+                    f"    -user:0) allow_root=true ;;\n"
+                    f"    -user:*) only_user=true ;;\n"
+                    f"    -perm:-0020) need_g=true ;;\n"
+                    f"    -perm:-0002) need_o=true ;;\n"
+                    f"  esac\n"
+                    f"  if [ \"$prev\" = '!' ] && [ \"$arg\" = '-perm' ]; then prev='!-perm'; continue; fi\n"
+                    f"  if [ \"$prev\" = '!-perm' ] && [ \"$arg\" = '-0020' ]; then need_no_g=true; prev=''; continue; fi\n"
+                    f"  if [ \"$prev\" = '!-perm' ] && [ \"$arg\" = '-0002' ]; then need_no_o=true; prev=''; continue; fi\n"
+                    f"  prev=\"$arg\"\n"
+                    f"done\n"
+                    f"if [ \"$allow_root\" != true ] && [ \"$only_user\" = true ]; then exit 0; fi\n"
+                    f"if [ \"$need_no_g\" = true ] && [ {has_g} = true ]; then exit 0; fi\n"
+                    f"if [ \"$need_no_o\" = true ] && [ {has_o} = true ]; then exit 0; fi\n"
+                    f"if [ \"$need_g\" = true ] && [ {has_g} != true ]; then exit 0; fi\n"
+                    f"if [ \"$need_o\" = true ] && [ {has_o} != true ]; then exit 0; fi\n"
+                    f"printf '%s\\n' '{root_bin}'\n"
+                )
+
+            result = fx.run(shell, "--prefix", str(root_prefix),
+                            path=fx.tools(extra={"find": make_root_find(0o755)}))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+            result = fx.run(shell, "--prefix", str(root_prefix),
+                            path=fx.tools(extra={"find": make_root_find(0o775)}))
+            self.assert_rejected(result, "not a directory controlled")
+            self.assertIn("group-writable", result.stderr.decode())
+            self.assertIn(f"chmod g-w {root_bin}", result.stderr.decode())
+
+            # Even when running as uid 0, resolve_private_group stays empty and
+            # root-owned 0775 is still refused.
+            source = INSTALLER.read_text()
+            body = source[:source.rstrip("\n").rfind("\n") + 1]
+            root_id = "#!/bin/sh\ncase \"$1\" in -u|-g) echo 0 ;; -un|-gn) echo root ;; esac\n"
+            root_env = {"PATH": str(fx.tools(extra={"find": make_root_find(0o775), "id": root_id}))}
+            probe = body + f"\nuid=\"$(id -u)\"\nresolve_private_group\ncontrolled '{root_bin}'\n"
+            res = subprocess.run(shell + ["-c", probe], env=root_env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(res.returncode, 0, "root-owned 0775 must be refused even as uid 0")
+
+    def test_passwd_and_group_upg_parsers_fail_closed(self):
+        source = INSTALLER.read_text()
+        body = source[:source.rstrip("\n").rfind("\n") + 1]
+        passwd_cases = (
+            ("root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n", 0),
+            ("user:x:1000:1000::/home/user:/bin/sh\ntester:x:1001:1000::/home/tester:/bin/sh\n", 1),
+            ("user:x:1000:1000::/home/user:/bin/sh\nuser:x:1001:1001::/home/someone:/bin/sh\n", 1),
+            ("user:x:1000:1000::/home/user:/bin/sh\ntester:x:1000:1000::/home/someone:/bin/sh\n", 1),
+            ("user:x:1000:1000::/home/user:/bin/sh\n+::::::\n", 1),
+            ("user:x:1000:01000::/home/user:/bin/sh\n", 1),
+            ("root:x:0:0::/root:/bin/sh\n", 1),
+        )
+        group_cases = (
+            ("root:x:0:\nuser:x:1000:\n", 0),
+            ("root:x:0:\nuser:x:1000:user\n", 0),
+            ("user:x:1000:tester\n", 1),
+            ("user:x:1000:user,tester\n", 1),
+            ("user:x:1000:\nuser:x:1000:tester\n", 1),
+            ("user:x:1000:\ndevs:x:1000:\n", 1),
+            ("user:x:1000:\nuser:x:2000:\n", 1),
+            ("user:x:1000:\n+:::\n", 1),
+            ("user:x:1000\n", 1),
+        )
+        for shell in available_shells():
+            for data, expected in passwd_cases:
+                with self.subTest(shell=shell, passwd=data):
+                    script = body + "\npasswd_is_private_group 1000 user 1000\n"
+                    res = subprocess.run(shell + ["-c", script], input=data, text=True,
+                                         capture_output=True, timeout=60)
+                    self.assertEqual(res.returncode, expected, res.stderr)
+            for data, expected in group_cases:
+                with self.subTest(shell=shell, group=data):
+                    script = body + "\ngroup_is_private_group user 1000 user\n"
+                    res = subprocess.run(shell + ["-c", script], input=data, text=True,
+                                         capture_output=True, timeout=60)
+                    self.assertEqual(res.returncode, expected, res.stderr)
 
     def test_missing_curl_or_hasher_fails_before_any_download(self):
         for shell, fx in self.each_shell():

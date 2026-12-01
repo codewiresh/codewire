@@ -196,8 +196,14 @@ impl Drop for Scratch {
     }
 }
 
-fn admitted_directory(info: &Metadata, owner: u32) -> bool {
+fn admitted_directory_fd(file: &File, info: &Metadata, owner: u32) -> bool {
     admitted_owner_mode(info.is_dir(), info.uid(), info.mode(), owner)
+        || codewire_cw_release::private_group::is_verified_private_group_dir_fd(file, info, owner)
+}
+
+fn admitted_directory_path(path: &Path, info: &Metadata, owner: u32) -> bool {
+    admitted_owner_mode(info.is_dir(), info.uid(), info.mode(), owner)
+        || codewire_cw_release::private_group::is_verified_private_group_dir(path, info, owner)
 }
 
 fn admitted_owner_mode(directory: bool, uid: u32, mode: u32, owner: u32) -> bool {
@@ -239,7 +245,7 @@ fn admit_parent(parent: &Path, owner: u32) -> anyhow::Result<Vec<Directory>> {
             _ => anyhow::bail!("scratch ancestry is not canonical"),
         };
         anyhow::ensure!(
-            admitted_directory(&file.metadata()?, owner),
+            admitted_directory_fd(&file, &file.metadata()?, owner),
             "scratch ancestor is foreign-owned or writable by another UID"
         );
         directories.push(Directory { path, file });
@@ -251,10 +257,13 @@ fn admit_parent(parent: &Path, owner: u32) -> anyhow::Result<Vec<Directory>> {
 fn check_ancestors(directories: &[Directory], owner: u32) -> anyhow::Result<()> {
     for (index, directory) in directories.iter().enumerate() {
         let held = directory.file.metadata()?;
-        let named = if index == 0 {
-            fs::symlink_metadata("/")?
+        let (named, named_admitted) = if index == 0 {
+            let root_path = Path::new("/");
+            let meta = fs::symlink_metadata(root_path)?;
+            let admitted = admitted_directory_path(root_path, &meta, owner);
+            (meta, admitted)
         } else {
-            File::from(
+            let reopened = File::from(
                 rfs::openat(
                     &directories[index - 1].file,
                     directory
@@ -265,12 +274,14 @@ fn check_ancestors(directories: &[Directory], owner: u32) -> anyhow::Result<()> 
                     Mode::empty(),
                 )
                 .context("reobserve retained scratch ancestor")?,
-            )
-            .metadata()?
+            );
+            let meta = reopened.metadata()?;
+            let admitted = admitted_directory_fd(&reopened, &meta, owner);
+            (meta, admitted)
         };
         anyhow::ensure!(
-            admitted_directory(&held, owner)
-                && admitted_directory(&named, owner)
+            admitted_directory_fd(&directory.file, &held, owner)
+                && named_admitted
                 && (named.dev(), named.ino()) == (held.dev(), held.ino()),
             "scratch ancestry identity or ownership changed; pathname use refused"
         );
@@ -339,5 +350,34 @@ mod tests {
         assert!(
             Scratch::new_in(&PathBuf::from(format!("/{}", "x".repeat(MAX_PARENT_BYTES)))).is_err()
         );
+    }
+
+    #[test]
+    fn scratch_parent_admits_verified_upg_0775_and_refuses_world_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        let sub = parent.path().join("upg-sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o775)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let meta = fs::symlink_metadata(&sub).unwrap();
+        let is_upg =
+            codewire_cw_release::private_group::is_verified_private_group_dir(&sub, &meta, owner);
+        let result = Scratch::new_in(&sub);
+        if is_upg {
+            assert!(
+                result.is_ok(),
+                "verified UPG 0775 parent should admit scratch: {:?}",
+                result.err()
+            );
+        } else {
+            assert!(result.is_err());
+        }
+
+        let world = parent.path().join("world-sub");
+        fs::create_dir(&world).unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Scratch::new_in(&world).is_err());
     }
 }

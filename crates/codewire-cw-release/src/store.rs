@@ -463,7 +463,7 @@ impl EntryLock {
 
     fn validate(&self) -> Result<()> {
         let parent = self.path.parent().expect("entry has a parent");
-        check_private_dir(parent)?;
+        check_owned_dir(parent, true)?;
         require_directory_identity(parent, &self.directory)?;
         validate_lock(&self.lock_path, &self._lock._file)?;
         require_writable(parent)
@@ -571,7 +571,7 @@ impl Store {
     pub fn open(root: &Path, lock_timeout: Duration) -> Result<Self> {
         let platform = Platform::host().ok_or(StoreError::UnsupportedHost)?;
         let root = fs::canonicalize(root).map_err(io_error(root))?;
-        check_private_dir(&root)?;
+        check_owned_dir(&root, false)?;
         let manifest_path = root.join(MANIFEST);
         let bytes = match read_owned_file(&manifest_path, MAX_STATE_BYTES, Some(0o444)) {
             Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -597,7 +597,7 @@ impl Store {
                 host: platform.as_str(),
             });
         }
-        check_private_dir(&root.join(VERSIONS))?;
+        check_owned_dir(&root.join(VERSIONS), false)?;
         Ok(Self {
             root,
             entry: manifest.entry,
@@ -862,7 +862,7 @@ impl Store {
     fn require_mutable(&self, entry: &EntryLock) -> Result<()> {
         entry.validate()?;
         for directory in [&self.root, &self.root.join(VERSIONS)] {
-            check_private_dir(directory)?;
+            check_owned_dir(directory, false)?;
             require_writable(directory)?;
         }
         Ok(())
@@ -1651,7 +1651,7 @@ fn canonical_entry(entry: &Path) -> Result<PathBuf> {
         });
     }
     let parent = fs::canonicalize(parent).map_err(io_error(parent))?;
-    check_private_dir(&parent)?;
+    check_owned_dir(&parent, true)?;
     Ok(parent.join(name))
 }
 
@@ -1723,21 +1723,17 @@ fn require_writable(directory: &Path) -> Result<()> {
     })
 }
 
-fn check_private_dir(path: &Path) -> Result<()> {
+fn check_owned_dir(path: &Path, allow_private_group: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(path).map_err(io_error(path))?;
-    let reason = if !metadata.is_dir() {
-        "not a directory"
-    } else if metadata.uid() != euid() {
-        "owned by another user"
-    } else if metadata.mode() & 0o022 != 0 {
-        "writable by group or others"
-    } else {
-        return Ok(());
-    };
-    Err(StoreError::Unsafe {
-        path: path.to_owned(),
-        reason,
-    })
+    if let Some(reason) =
+        crate::private_group::unsafe_owned_dir_reason(path, &metadata, euid(), allow_private_group)
+    {
+        return Err(StoreError::Unsafe {
+            path: path.to_owned(),
+            reason,
+        });
+    }
+    Ok(())
 }
 
 fn read_owned_file(path: &Path, limit: usize, mode: Option<u32>) -> Result<Vec<u8>> {

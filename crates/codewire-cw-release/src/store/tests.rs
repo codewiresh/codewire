@@ -807,7 +807,10 @@ fn reinstall_and_update_refuse_a_read_only_entry_before_publication() {
 
 #[test]
 fn a_shared_writable_entry_parent_is_refused_before_store_or_lock_creation() {
-    for mode in [0o775, 0o777] {
+    for (mode, expected_reason) in [
+        (0o777, "writable by group or others"),
+        (0o757, "writable by others"),
+    ] {
         let fixture = fixture();
         set_mode(&fixture.bin, mode).unwrap();
         let candidate = pinned(&fixture, "1.0.0-a", &executable(b'a'));
@@ -818,14 +821,81 @@ fn a_shared_writable_entry_parent_is_refused_before_store_or_lock_creation() {
                 &candidate,
                 DEFAULT_LOCK_TIMEOUT
             ),
+            Err(StoreError::Unsafe { reason, .. }) if reason == expected_reason
+        ));
+        assert!(!fixture.root.exists());
+        assert_eq!(fs::read_dir(&fixture.bin).unwrap().count(), 0);
+    }
+
+    // When the test user belongs to a supplementary group, a 0775 entry
+    // directory owned by that shared group is refused before any store or lock
+    // is created.
+    if let Some(shared_gid) = supplementary_gid_other_than_egid() {
+        let fixture = fixture();
+        let c_path = std::ffi::CString::new(fixture.bin.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path; uid -1 leaves owner unchanged.
+        let rc = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, shared_gid) };
+        assert_eq!(rc, 0, "chgrp to supplementary group {shared_gid}");
+        set_mode(&fixture.bin, 0o775).unwrap();
+        let candidate = pinned(&fixture, "1.0.0-a", &executable(b'a'));
+        assert!(matches!(
+            install(
+                &fixture.root,
+                &fixture.entry,
+                &candidate,
+                DEFAULT_LOCK_TIMEOUT
+            ),
             Err(StoreError::Unsafe {
-                reason: "writable by group or others",
+                reason: "writable by a shared or unverified group",
                 ..
             })
         ));
         assert!(!fixture.root.exists());
         assert_eq!(fs::read_dir(&fixture.bin).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn a_verified_upg_0775_entry_parent_allows_install_and_upgrade() {
+    let fixture = fixture();
+    set_mode(&fixture.bin, 0o775).unwrap();
+    let meta = fs::symlink_metadata(&fixture.bin).unwrap();
+    let is_upg = crate::private_group::is_verified_private_group_dir(&fixture.bin, &meta, euid());
+    let candidate_a = pinned(&fixture, "1.0.0-a", &executable(b'a'));
+    let result = install(
+        &fixture.root,
+        &fixture.entry,
+        &candidate_a,
+        DEFAULT_LOCK_TIMEOUT,
+    );
+    if is_upg {
+        let installed = result.expect("verified UPG 0775 entry parent must be admitted");
+        assert_eq!(installed.selected.generation, 1);
+        let candidate_b = pinned(&fixture, "1.0.0-b", &executable(b'b'));
+        let upgraded = installed
+            .store
+            .publish_and_select(&candidate_b, Some(1))
+            .expect("upgrade in verified UPG 0775 entry parent must succeed");
+        assert_eq!(upgraded.1.generation, 2);
+    } else {
+        assert!(matches!(
+            result,
+            Err(StoreError::Unsafe {
+                reason: "writable by a shared or unverified group",
+                ..
+            })
+        ));
+    }
+}
+
+fn supplementary_gid_other_than_egid() -> Option<u32> {
+    let egid = rustix::process::getegid().as_raw();
+    let mut groups = vec![0 as libc::gid_t; 64];
+    let capacity = libc::c_int::try_from(groups.len()).ok()?;
+    // SAFETY: `groups` has room for `capacity` gid_t entries.
+    let count = unsafe { libc::getgroups(capacity, groups.as_mut_ptr()) };
+    let count = usize::try_from(count).ok()?;
+    groups[..count].iter().copied().find(|&gid| gid != egid)
 }
 
 #[test]

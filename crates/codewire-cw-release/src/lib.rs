@@ -17,6 +17,8 @@ pub mod identity;
 pub mod local_runtime;
 pub mod openpgp;
 pub mod platform_role;
+#[cfg(unix)]
+pub mod private_group;
 pub mod release;
 pub mod sha256;
 #[cfg(unix)]

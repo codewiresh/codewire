@@ -111,7 +111,10 @@ on install and in `--json` output as `identity`.
   aside yourself, or keep the previous overwrite behavior with
   `make -C apps/cli install-user-unmanaged`.
 - An entry directory must be owned by the current user, writable by that
-  owner, and not writable by group or others. An unwritable directory is
+  owner, and not writable by others or any shared or unverified group (a
+  group-writable entry directory is admitted only when owned by a non-root
+  user whose group is a verified single-user private group with no extended
+  POSIX access ACL). An unwritable directory is
   refused before candidate publication, including reinstalling into an
   existing store. A foreign entry link, an unsafe lock, a group- or
   world-writable store, or a version whose owner, mode, membership or digest
