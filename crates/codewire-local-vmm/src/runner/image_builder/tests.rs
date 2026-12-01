@@ -25,6 +25,8 @@ fn state_root_for_candidate_socket_len(
         + 1
         + Uuid::nil().simple().to_string().len()
         + 1
+        + VSOCK_SOCKET_DIR.len()
+        + 1
         + VSOCK_SOCKET_NAME.len();
     let target_root_len = target_socket_len
         .checked_sub(suffix_len)
@@ -59,12 +61,13 @@ fn short_state_root_places_sockets_in_work_root_without_touching_tmp() {
     let created = BuildWork::create(&state_root).unwrap();
     let expected_work_root = state_root.path().join(WORK_DIRECTORY).join(&created.name);
     assert_eq!(created.root.path(), expected_work_root);
-    assert_eq!(
-        created.vsock_socket,
-        expected_work_root.join(VSOCK_SOCKET_NAME)
-    );
+    assert_eq!(created.vsock_socket, vsock_socket_path(&expected_work_root));
+    assert!(expected_work_root.join(VSOCK_SOCKET_DIR).is_dir());
     #[cfg(target_os = "linux")]
-    assert_eq!(created.api_socket, expected_work_root.join(API_SOCKET_NAME));
+    {
+        assert_eq!(created.api_socket, api_socket_path(&expected_work_root));
+        assert!(expected_work_root.join(API_SOCKET_DIR).is_dir());
+    }
     assert!(!predicted_socket_dir.exists());
     assert!(!state_root.path().join(socket_dir::RECORD).exists());
 
@@ -89,6 +92,9 @@ fn short_state_root_places_sockets_in_work_root_without_touching_tmp() {
     assert!(!created.vsock_socket.exists());
     #[cfg(target_os = "linux")]
     assert!(!created.api_socket.exists());
+    assert!(expected_work_root.join(VSOCK_SOCKET_DIR).is_dir());
+    #[cfg(target_os = "linux")]
+    assert!(expected_work_root.join(API_SOCKET_DIR).is_dir());
     assert!(expected_work_root.is_dir());
 
     drop(created);
@@ -111,15 +117,14 @@ fn long_state_root_falls_back_to_socket_dir_and_cleans_up_on_drop() {
     assert!(expected_socket_root.is_dir());
     assert_eq!(
         created.vsock_socket,
-        expected_socket_root.join(VSOCK_SOCKET_NAME)
+        vsock_socket_path(&expected_socket_root)
     );
+    assert!(expected_socket_root.join(VSOCK_SOCKET_DIR).is_dir());
     assert!(created.vsock_socket.as_os_str().len() <= socket_dir::MAXIMUM_SOCKET_PATH_BYTES);
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(
-            created.api_socket,
-            expected_socket_root.join(API_SOCKET_NAME)
-        );
+        assert_eq!(created.api_socket, api_socket_path(&expected_socket_root));
+        assert!(expected_socket_root.join(API_SOCKET_DIR).is_dir());
         assert!(created.api_socket.as_os_str().len() <= socket_dir::MAXIMUM_SOCKET_PATH_BYTES);
     }
     assert!(!created.vsock_socket.starts_with(created.root.path()));
@@ -138,6 +143,9 @@ fn long_state_root_falls_back_to_socket_dir_and_cleans_up_on_drop() {
     assert!(!created.vsock_socket.exists());
     #[cfg(target_os = "linux")]
     assert!(!created.api_socket.exists());
+    assert!(expected_socket_root.join(VSOCK_SOCKET_DIR).is_dir());
+    #[cfg(target_os = "linux")]
+    assert!(expected_socket_root.join(API_SOCKET_DIR).is_dir());
     assert!(expected_socket_root.is_dir());
     assert!(expected_work_root.is_dir());
 
@@ -154,7 +162,7 @@ fn socket_placement_switches_at_exact_maximum_socket_path_bytes() {
     let at_limit = BuildWork::create(&at_limit_root).unwrap();
     assert_eq!(
         at_limit.vsock_socket,
-        at_limit.root.path().join(VSOCK_SOCKET_NAME)
+        vsock_socket_path(at_limit.root.path())
     );
     assert_eq!(
         at_limit.vsock_socket.as_os_str().len(),
@@ -174,11 +182,61 @@ fn socket_placement_switches_at_exact_maximum_socket_path_bytes() {
         .join(&over_limit.name);
     assert_eq!(
         over_limit.vsock_socket,
-        expected_socket_root.join(VSOCK_SOCKET_NAME)
+        vsock_socket_path(&expected_socket_root)
     );
     let opened_over_limit = BuildWork::open(&over_limit_root, &over_limit.name).unwrap();
     assert_eq!(opened_over_limit.vsock_socket, over_limit.vsock_socket);
     drop(opened_over_limit);
     drop(over_limit);
     assert!(!expected_socket_root.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn build_work_sockets_pass_image_build_vm_config_validation() {
+    use crate::artifact::{AdmittedArtifact, AdmittedArtifacts};
+
+    let artifacts = AdmittedArtifacts {
+        cloud_hypervisor: AdmittedArtifact::for_test("/opt/codewire/cloud-hypervisor"),
+        virtiofsd: None,
+        kernel: AdmittedArtifact::for_test("/opt/codewire/vmlinux"),
+        initramfs: AdmittedArtifact::for_test("/opt/codewire/initramfs.cpio"),
+    };
+    let assert_valid = |work: &BuildWork| {
+        let config = ImageBuildVmConfig::new(
+            &artifacts,
+            work.seed.clone(),
+            work.root.path().join(SETUP_NAME),
+            work.root.path().join("staged.raw"),
+            work.api_socket.clone(),
+            work.vsock_socket.clone(),
+            builder_cid(Uuid::new_v4()),
+            BUILDER_VCPUS,
+            BUILDER_MEMORY_MIB,
+        );
+        config.validate().unwrap();
+        config.command().unwrap();
+    };
+
+    let (_short_temp, short_root) = short_temp_root();
+    let short_created = BuildWork::create(&short_root).unwrap();
+    assert_valid(&short_created);
+    let short_opened = BuildWork::open(&short_root, &short_created.name).unwrap();
+    assert_valid(&short_opened);
+    drop(short_opened);
+    drop(short_created);
+
+    let (_long_temp, long_root) =
+        state_root_for_candidate_socket_len(socket_dir::MAXIMUM_SOCKET_PATH_BYTES + 24);
+    let long_created = BuildWork::create(&long_root).unwrap();
+    assert!(
+        !long_created
+            .api_socket
+            .starts_with(long_created.root.path())
+    );
+    assert_valid(&long_created);
+    let long_opened = BuildWork::open(&long_root, &long_created.name).unwrap();
+    assert_valid(&long_opened);
+    drop(long_opened);
+    drop(long_created);
 }

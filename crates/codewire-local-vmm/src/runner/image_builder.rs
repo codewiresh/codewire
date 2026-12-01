@@ -112,15 +112,19 @@ enum BuildSocketRoot {
 }
 
 /// The builder's own files: `image-builds/<uuid>/` with its seed, setup pack,
-/// and sockets when their paths fit `socket_dir::MAXIMUM_SOCKET_PATH_BYTES`;
-/// otherwise the sockets live under `socket_dir` (`ib/<uuid>/`) so the kernel's
-/// `sun_path` limit always holds. The supervisor creates it and removes it when
-/// the build ends, whatever its end; the builder process only opens it.
+/// and distinct `0700` socket subdirectories when their paths fit
+/// `socket_dir::MAXIMUM_SOCKET_PATH_BYTES`; otherwise the socket subdirectories
+/// live under `socket_dir` (`ib/<uuid>/`) so the kernel's `sun_path` limit
+/// always holds. The supervisor creates it and removes it when the build ends,
+/// whatever its end; the builder process only opens it.
 struct BuildWork {
     parent: PrivateRoot,
     name: String,
     root: PrivateRoot,
     sockets: BuildSocketRoot,
+    #[cfg(target_os = "linux")]
+    api: PrivateRoot,
+    vsock: PrivateRoot,
     seed: PathBuf,
     #[cfg(target_os = "linux")]
     api_socket: PathBuf,
@@ -131,13 +135,25 @@ struct BuildWork {
 const SEED_NAME: &str = "seed.raw";
 const SETUP_NAME: &str = "setup.raw";
 #[cfg(target_os = "linux")]
-const API_SOCKET_NAME: &str = "a";
-const VSOCK_SOCKET_NAME: &str = "v";
+const API_SOCKET_DIR: &str = "a";
+#[cfg(target_os = "linux")]
+const API_SOCKET_NAME: &str = "ch";
+const VSOCK_SOCKET_DIR: &str = "v";
+const VSOCK_SOCKET_NAME: &str = "vs";
+
+#[cfg(target_os = "linux")]
+fn api_socket_path(socket_root: &Path) -> PathBuf {
+    socket_root.join(API_SOCKET_DIR).join(API_SOCKET_NAME)
+}
+
+fn vsock_socket_path(socket_root: &Path) -> PathBuf {
+    socket_root.join(VSOCK_SOCKET_DIR).join(VSOCK_SOCKET_NAME)
+}
 
 fn sockets_fit_in(root: &Path) -> bool {
-    let vsock_fits = socket_dir::check_length(&root.join(VSOCK_SOCKET_NAME)).is_ok();
+    let vsock_fits = socket_dir::check_length(&vsock_socket_path(root)).is_ok();
     #[cfg(target_os = "linux")]
-    let api_fits = socket_dir::check_length(&root.join(API_SOCKET_NAME)).is_ok();
+    let api_fits = socket_dir::check_length(&api_socket_path(root)).is_ok();
     #[cfg(not(target_os = "linux"))]
     let api_fits = true;
     vsock_fits && api_fits
@@ -161,6 +177,15 @@ impl BuildWork {
                 root: socket_root,
             }
         };
+        let socket_root = match &sockets {
+            BuildSocketRoot::InWorkRoot => &root,
+            BuildSocketRoot::External { root, .. } => root,
+        };
+        // Cloud Hypervisor requires the API and vsock sockets to sit in
+        // distinct directories, neither inside the other's.
+        #[cfg(target_os = "linux")]
+        socket_root.create_dir(Path::new(API_SOCKET_DIR), 0o700)?;
+        socket_root.create_dir(Path::new(VSOCK_SOCKET_DIR), 0o700)?;
         Self::with(parent, name, root, sockets, true)
     }
 
@@ -201,16 +226,21 @@ impl BuildWork {
             BuildSocketRoot::InWorkRoot => root.path(),
             BuildSocketRoot::External { root, .. } => root.path(),
         };
-        let vsock_socket = socket_dir_path.join(VSOCK_SOCKET_NAME);
+        let vsock = PrivateRoot::open(&socket_dir_path.join(VSOCK_SOCKET_DIR))?;
+        let vsock_socket = vsock.path().join(VSOCK_SOCKET_NAME);
         socket_dir::check_length(&vsock_socket)?;
         #[cfg(target_os = "linux")]
-        let api_socket = {
-            let api_socket = socket_dir_path.join(API_SOCKET_NAME);
+        let (api, api_socket) = {
+            let api = PrivateRoot::open(&socket_dir_path.join(API_SOCKET_DIR))?;
+            let api_socket = api.path().join(API_SOCKET_NAME);
             socket_dir::check_length(&api_socket)?;
-            api_socket
+            (api, api_socket)
         };
         Ok(Self {
             seed: root.path().join(SEED_NAME),
+            #[cfg(target_os = "linux")]
+            api,
+            vsock,
             #[cfg(target_os = "linux")]
             api_socket,
             vsock_socket,
@@ -232,12 +262,13 @@ impl BuildWork {
 
 impl Drop for BuildWork {
     fn drop(&mut self) {
-        let socket_root = self.socket_root();
         // Best-effort drop cleanup: sockets may never have been bound or may
         // already have been unlinked by the other process.
         #[cfg(target_os = "linux")]
-        let _ = socket_root.remove_private_socket(Path::new(API_SOCKET_NAME));
-        let _ = socket_root.remove_private_socket(Path::new(VSOCK_SOCKET_NAME));
+        let _ = self.api.remove_private_socket(Path::new(API_SOCKET_NAME));
+        let _ = self
+            .vsock
+            .remove_private_socket(Path::new(VSOCK_SOCKET_NAME));
         if !self.owner {
             return;
         }
@@ -251,6 +282,11 @@ impl Drop for BuildWork {
                     .remove_private_regular(Path::new(name), metadata.mode() & 0o777);
             }
         }
+        let socket_root = self.socket_root();
+        // Best-effort drop cleanup: socket subdirectories may already be gone.
+        #[cfg(target_os = "linux")]
+        let _ = socket_root.remove_empty_private_directory(Path::new(API_SOCKET_DIR));
+        let _ = socket_root.remove_empty_private_directory(Path::new(VSOCK_SOCKET_DIR));
         if let BuildSocketRoot::External { parent, .. } = &self.sockets {
             // Best-effort drop cleanup: external socket dir may already be gone.
             let _ = parent.remove_empty_private_directory(Path::new(&self.name));
