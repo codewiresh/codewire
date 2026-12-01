@@ -82,153 +82,414 @@
   function safeExternalHref(raw) {
     try {
       const url = new URL(raw);
-      return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+      if (url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:") {
+        return { href: url.toString(), external: url.protocol !== "mailto:" };
+      }
+      return null;
     } catch {
       return null;
     }
   }
 
-  // CSP-safe DOM Markdown renderer (zero innerHTML, zero raw HTML pass-through).
-  function appendInlineMarkdown(parent, text) {
-    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(([^)\s]+)\))/g;
+  // CSP-safe DOM Markdown renderer (zero innerHTML, zero raw HTML pass-through,
+  // zero inline style attributes).
+  function appendInlineMarkdown(parent, text, allowLinks = true) {
+    const pattern = /(``(?:(?!``)[^\n])+``|`[^`\n]+`|\[[^\]\n]+\]\(([^)\s]+)\)|\*\*\*[^*\n]+\*\*\*|___[^_\n]+___|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![\w*])_[^_\n]+_(?![\w*]))/g;
     let last = 0;
     let match;
     while ((match = pattern.exec(text)) !== null) {
       if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
       const token = match[0];
-      if (token.startsWith("`")) {
+      if (token.startsWith("``")) {
+        const code = document.createElement("code");
+        code.textContent = token.slice(2, -2);
+        parent.append(code);
+      } else if (token.startsWith("`")) {
         const code = document.createElement("code");
         code.textContent = token.slice(1, -1);
         parent.append(code);
-      } else if (token.startsWith("**")) {
-        const strong = document.createElement("strong");
-        strong.textContent = token.slice(2, -2);
-        parent.append(strong);
-      } else if (token.startsWith("*")) {
-        const em = document.createElement("em");
-        em.textContent = token.slice(1, -1);
-        parent.append(em);
       } else if (token.startsWith("[")) {
         const closeBracket = token.indexOf("](");
         const label = token.slice(1, closeBracket);
-        const href = safeExternalHref(match[2]);
-        if (href) {
+        const parsedHref = allowLinks ? safeExternalHref(match[2]) : null;
+        if (parsedHref) {
           const a = document.createElement("a");
-          a.href = href;
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
-          a.textContent = label;
+          a.href = parsedHref.href;
+          if (parsedHref.external) {
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+          }
+          appendInlineMarkdown(a, label, false);
           parent.append(a);
         } else {
-          parent.append(document.createTextNode(label));
+          appendInlineMarkdown(parent, label, false);
         }
+      } else if (token.startsWith("***") || token.startsWith("___")) {
+        const strong = document.createElement("strong");
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, token.slice(3, -3), allowLinks);
+        strong.append(em);
+        parent.append(strong);
+      } else if (token.startsWith("**") || token.startsWith("__")) {
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, token.slice(2, -2), allowLinks);
+        parent.append(strong);
+      } else if (token.startsWith("~~")) {
+        const del = document.createElement("del");
+        appendInlineMarkdown(del, token.slice(2, -2), allowLinks);
+        parent.append(del);
+      } else if (token.startsWith("*") || token.startsWith("_")) {
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, token.slice(1, -1), allowLinks);
+        parent.append(em);
       }
       last = pattern.lastIndex;
     }
     if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
   }
 
+  function isHorizontalRule(line) {
+    return /^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/.test(line);
+  }
+
+  function splitTableCells(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+    const cells = [];
+    let current = "";
+    let inCode = false;
+    for (let idx = 0; idx < trimmed.length; idx += 1) {
+      const ch = trimmed[idx];
+      if (ch === "\\" && idx + 1 < trimmed.length && trimmed[idx + 1] === "|") {
+        current += "|";
+        idx += 1;
+        continue;
+      }
+      if (ch === "`") {
+        inCode = !inCode;
+        current += ch;
+        continue;
+      }
+      if (ch === "|" && !inCode) {
+        cells.push(current.trim());
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    cells.push(current.trim());
+    return cells;
+  }
+
+  function parseTableAlignments(line, expectedCols) {
+    if (!line || !line.includes("|")) return null;
+    const cells = splitTableCells(line);
+    if (cells.length === 0 || cells.length !== expectedCols) return null;
+    const aligns = [];
+    for (const cell of cells) {
+      if (!/^:?-{3,}:?$/.test(cell)) return null;
+      const left = cell.startsWith(":");
+      const right = cell.endsWith(":");
+      aligns.push(left && right ? "center" : right ? "end" : "start");
+    }
+    return aligns;
+  }
+
+  function parseListLine(line) {
+    const ul = line.match(/^(\s*)[-*+]\s+(.*)$/);
+    if (ul) return { ordered: false, indent: ul[1].replace(/\t/g, "  ").length, content: ul[2] };
+    const ol = line.match(/^(\s*)\d+[.)]\s+(.*)$/);
+    if (ol) return { ordered: true, indent: ol[1].replace(/\t/g, "  ").length, content: ol[2] };
+    return null;
+  }
+
+  function buildListItemContent(li, rawText, ordered) {
+    if (!ordered) {
+      const task = rawText.match(/^\[([ xX])\]\s+(.*)$/);
+      if (task) {
+        const checked = task[1].toLowerCase() === "x";
+        li.className = "cw-agent-task-item";
+        const box = document.createElement("span");
+        box.className = "cw-agent-task-box";
+        box.dataset.checked = String(checked);
+        box.setAttribute("aria-hidden", "true");
+        box.textContent = checked ? "✓" : "";
+        const sr = document.createElement("span");
+        sr.className = "cw-sr-only";
+        sr.textContent = checked ? "Completed: " : "Todo: ";
+        const textWrap = document.createElement("span");
+        appendInlineMarkdown(textWrap, task[2]);
+        li.append(box, sr, textWrap);
+        return;
+      }
+    }
+    appendInlineMarkdown(li, rawText);
+  }
+
+  const markdownBlockKeys = new WeakMap();
+
   function renderMarkdown(container, markdown) {
-    const fragment = document.createDocumentFragment();
     const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+    const blocks = [];
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i += 1; continue; }
-      const fence = line.match(/^```([a-zA-Z0-9_+#.-]*)\s*$/);
+      const start = i;
+      const fence = line.match(/^(`{3,}|~{3,})(.*)$/);
       if (fence) {
-        const lang = fence[1] || "code";
+        const fenceSeq = fence[1];
+        const fenceChar = fenceSeq[0];
+        const fenceLen = fenceSeq.length;
+        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+        const lang = fence[2].trim().split(/\s+/)[0] || "code";
         const codeLines = [];
         i += 1;
-        while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        while (i < lines.length && !closeRe.test(lines[i])) {
           codeLines.push(lines[i]);
           i += 1;
         }
         if (i < lines.length) i += 1;
         const codeText = codeLines.join("\n");
-        const wrap = document.createElement("div");
-        wrap.className = "cw-agent-codeblock";
-        const head = document.createElement("div");
-        head.className = "cw-agent-codeblock-head";
-        const langEl = document.createElement("span");
-        langEl.textContent = lang;
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "cw-link-button";
-        copyBtn.textContent = "Copy";
-        copyBtn.addEventListener("click", () => {
-          navigator.clipboard?.writeText(codeText).then(() => {
-            copyBtn.textContent = "Copied";
-          }, () => {});
+        const key = lines.slice(start, i).join("\n");
+        blocks.push({
+          key,
+          build() {
+            const wrap = document.createElement("div");
+            wrap.className = "cw-agent-codeblock";
+            const head = document.createElement("div");
+            head.className = "cw-agent-codeblock-head";
+            const langEl = document.createElement("span");
+            langEl.textContent = lang;
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "cw-link-button";
+            copyBtn.textContent = "Copy";
+            copyBtn.addEventListener("click", () => {
+              navigator.clipboard?.writeText(codeText).then(() => {
+                copyBtn.textContent = "Copied";
+              }, () => {});
+            });
+            head.append(langEl, copyBtn);
+            const pre = document.createElement("pre");
+            const code = document.createElement("code");
+            code.textContent = codeText;
+            pre.append(code);
+            wrap.append(head, pre);
+            return wrap;
+          },
         });
-        head.append(langEl, copyBtn);
-        const pre = document.createElement("pre");
-        const code = document.createElement("code");
-        code.textContent = codeText;
-        pre.append(code);
-        wrap.append(head, pre);
-        fragment.append(wrap);
         continue;
       }
-      const heading = line.match(/^(#{1,4})\s+(.+)$/);
-      if (heading) {
-        const h = document.createElement(`h${heading[1].length}`);
-        appendInlineMarkdown(h, heading[2]);
-        fragment.append(h);
+      if (isHorizontalRule(line)) {
         i += 1;
+        blocks.push({
+          key: "---",
+          build() {
+            const hr = document.createElement("hr");
+            hr.className = "cw-agent-hr";
+            return hr;
+          },
+        });
         continue;
+      }
+      const heading = line.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        const level = heading[1].length;
+        const text = heading[2];
+        i += 1;
+        if (!text.trim()) continue;
+        blocks.push({
+          key: line,
+          build() {
+            const h = document.createElement(`h${level}`);
+            appendInlineMarkdown(h, text);
+            return h;
+          },
+        });
+        continue;
+      }
+      if (line.includes("|") && i + 1 < lines.length) {
+        const headers = splitTableCells(line);
+        const aligns = headers.length > 0 ? parseTableAlignments(lines[i + 1], headers.length) : null;
+        if (aligns) {
+          i += 2;
+          const rows = [];
+          while (
+            i < lines.length
+            && lines[i].trim()
+            && lines[i].includes("|")
+            && !/^(`{3,}|~{3,})/.test(lines[i])
+          ) {
+            rows.push(splitTableCells(lines[i]));
+            i += 1;
+          }
+          const key = lines.slice(start, i).join("\n");
+          blocks.push({
+            key,
+            build() {
+              const wrap = document.createElement("div");
+              wrap.className = "cw-agent-table-wrap";
+              const table = document.createElement("table");
+              table.className = "cw-agent-table";
+              const thead = document.createElement("thead");
+              const headRow = document.createElement("tr");
+              headers.forEach((cell, colIdx) => {
+                const th = document.createElement("th");
+                th.setAttribute("scope", "col");
+                if (aligns[colIdx] !== "start") th.dataset.align = aligns[colIdx];
+                appendInlineMarkdown(th, cell);
+                headRow.append(th);
+              });
+              thead.append(headRow);
+              table.append(thead);
+              if (rows.length > 0) {
+                const tbody = document.createElement("tbody");
+                for (const row of rows) {
+                  const tr = document.createElement("tr");
+                  headers.forEach((_, colIdx) => {
+                    const td = document.createElement("td");
+                    if (aligns[colIdx] !== "start") td.dataset.align = aligns[colIdx];
+                    appendInlineMarkdown(td, row[colIdx] || "");
+                    tr.append(td);
+                  });
+                  tbody.append(tr);
+                }
+                table.append(tbody);
+              }
+              wrap.append(table);
+              return wrap;
+            },
+          });
+          continue;
+        }
       }
       if (/^>\s?/.test(line)) {
-        const quote = document.createElement("blockquote");
-        const parts = [];
+        const quoteParas = [[]];
         while (i < lines.length && /^>\s?/.test(lines[i])) {
-          parts.push(lines[i].replace(/^>\s?/, ""));
+          const stripped = lines[i].replace(/^>\s?/, "");
+          if (!stripped.trim()) {
+            if (quoteParas[quoteParas.length - 1].length > 0) quoteParas.push([]);
+          } else {
+            quoteParas[quoteParas.length - 1].push(stripped);
+          }
           i += 1;
         }
-        appendInlineMarkdown(quote, parts.join(" "));
-        fragment.append(quote);
+        const nonEmpty = quoteParas.filter((p) => p.length > 0);
+        const key = lines.slice(start, i).join("\n");
+        blocks.push({
+          key,
+          build() {
+            const quote = document.createElement("blockquote");
+            for (const para of nonEmpty) {
+              const p = document.createElement("p");
+              appendInlineMarkdown(p, para.join(" "));
+              quote.append(p);
+            }
+            return quote;
+          },
+        });
         continue;
       }
-      if (/^\s*[-*]\s+/.test(line)) {
-        const ul = document.createElement("ul");
-        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-          const li = document.createElement("li");
-          appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
-          ul.append(li);
+      const firstList = parseListLine(line);
+      if (firstList) {
+        const parsedItems = [];
+        while (i < lines.length && !isHorizontalRule(lines[i])) {
+          const item = parseListLine(lines[i]);
+          if (!item) break;
+          if (item.indent <= firstList.indent && item.ordered !== firstList.ordered) break;
+          parsedItems.push(item);
           i += 1;
         }
-        fragment.append(ul);
-        continue;
-      }
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const ol = document.createElement("ol");
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          const li = document.createElement("li");
-          appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
-          ol.append(li);
-          i += 1;
-        }
-        fragment.append(ol);
+        const key = lines.slice(start, i).join("\n");
+        blocks.push({
+          key,
+          build() {
+            const rootList = document.createElement(firstList.ordered ? "ol" : "ul");
+            let lastTopLi = null;
+            let nestedList = null;
+            let nestedOrdered = null;
+            for (const item of parsedItems) {
+              if (item.indent >= firstList.indent + 2 && lastTopLi) {
+                if (!nestedList || nestedOrdered !== item.ordered) {
+                  nestedList = document.createElement(item.ordered ? "ol" : "ul");
+                  nestedOrdered = item.ordered;
+                  lastTopLi.append(nestedList);
+                }
+                const subLi = document.createElement("li");
+                buildListItemContent(subLi, item.content, item.ordered);
+                nestedList.append(subLi);
+              } else {
+                nestedList = null;
+                nestedOrdered = null;
+                const li = document.createElement("li");
+                buildListItemContent(li, item.content, item.ordered);
+                rootList.append(li);
+                lastTopLi = li;
+              }
+            }
+            return rootList;
+          },
+        });
         continue;
       }
       const paraLines = [];
       while (
         i < lines.length
         && lines[i].trim()
-        && !/^```/.test(lines[i])
-        && !/^#{1,4}\s+/.test(lines[i])
+        && !/^(`{3,}|~{3,})/.test(lines[i])
+        && !isHorizontalRule(lines[i])
+        && !/^#{1,6}\s+/.test(lines[i])
         && !/^>\s?/.test(lines[i])
-        && !/^\s*[-*]\s+/.test(lines[i])
-        && !/^\s*\d+\.\s+/.test(lines[i])
+        && !parseListLine(lines[i])
+        && !(
+          lines[i].includes("|")
+          && i + 1 < lines.length
+          && parseTableAlignments(lines[i + 1], splitTableCells(lines[i]).length)
+        )
       ) {
         paraLines.push(lines[i]);
         i += 1;
       }
-      const p = document.createElement("p");
-      appendInlineMarkdown(p, paraLines.join(" "));
-      fragment.append(p);
+      if (i === start) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      const key = lines.slice(start, i).join("\n");
+      blocks.push({
+        key,
+        build() {
+          const p = document.createElement("p");
+          appendInlineMarkdown(p, paraLines.join(" "));
+          return p;
+        },
+      });
     }
-    container.replaceChildren(fragment);
+    // Keep unchanged prefix blocks mounted so streaming never tears down earlier
+    // paragraphs, breaks text selection, or resets Copy buttons on code blocks.
+    const prevKeys = markdownBlockKeys.get(container) || [];
+    let prefix = 0;
+    while (
+      prefix < blocks.length
+      && prefix < prevKeys.length
+      && prefix < container.childNodes.length
+      && prevKeys[prefix] === blocks[prefix].key
+    ) {
+      prefix += 1;
+    }
+    if (prefix === blocks.length && container.childNodes.length === blocks.length) return;
+    while (container.childNodes.length > prefix) {
+      container.lastChild.remove();
+    }
+    if (prefix < blocks.length) {
+      const fragment = document.createDocumentFragment();
+      for (let idx = prefix; idx < blocks.length; idx += 1) {
+        fragment.append(blocks[idx].build());
+      }
+      container.append(fragment);
+    }
+    markdownBlockKeys.set(container, blocks.map((b) => b.key));
   }
 
   function clearReferences() {
@@ -1147,7 +1408,6 @@
           if ((account && account !== data.accountId) || (previous && previous !== data.accountId)) {
             clearReferences();
             clearPresentations();
-            reconnectId = null;
           }
           account = data.accountId;
         }
@@ -1224,10 +1484,16 @@
       let hoveredAgentId = null;
       let searchQuery = "";
       let activeTurn = null;
+      let submitting = false;
+      let stopping = false;
+      let stickToBottom = true;
+      let lastScrollTop = 0;
       const turnsByMessage = new Map();
+      const userBubblesByKey = new Map();
 
       const currentAgent = () => agentCatalog.find((a) => a.id === selectedAgentId) || agentCatalog[0];
       const currentModel = () => currentAgent().models.find((m) => m.id === selectedModelId) || currentAgent().models[0];
+      const prefersReducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
       function setTabTitle(text) {
         const cleaned = String(text || "").replace(/\s+/g, " ").trim().slice(0, 40);
@@ -1236,16 +1502,81 @@
         if (tabLabelEl) tabLabelEl.textContent = cleaned;
       }
 
-      function scrollThreadIfNearBottom() {
+      function restoreTabTitle(text) {
+        tab.label = text;
+        if (tabLabelEl) tabLabelEl.textContent = text;
+      }
+
+      function resizeComposer() {
+        input.style.height = "auto";
+        input.style.height = `${Math.min(input.scrollHeight, 176)}px`;
+      }
+
+      function resetComposerHeight() {
+        input.style.height = "";
+      }
+
+      function clearNote() {
+        if (!note) return;
+        note.hidden = true;
+        delete note.dataset.tone;
+        note.setAttribute("role", "status");
+      }
+
+      function showNote(text, tone = "danger") {
+        if (!note) return;
+        note.textContent = text;
+        if (tone === "danger") {
+          note.dataset.tone = "danger";
+          note.setAttribute("role", "alert");
+        } else {
+          delete note.dataset.tone;
+          note.setAttribute("role", "status");
+        }
+        note.hidden = false;
+      }
+
+      // Track user scroll intent directly so large streaming chunks never drop
+      // auto-follow and manual upward scrolls are never yanked back down.
+      thread?.addEventListener("scroll", () => {
+        const currentTop = thread.scrollTop;
+        const distance = thread.scrollHeight - currentTop - thread.clientHeight;
+        if (currentTop < lastScrollTop - 2 && distance > 40) {
+          stickToBottom = false;
+        } else if (distance <= 40) {
+          stickToBottom = true;
+        }
+        lastScrollTop = currentTop;
+      }, { passive: true, signal });
+
+      function scrollToBottom(smooth = false) {
         if (!thread || thread.hidden) return;
-        const distance = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
-        if (distance < 120) thread.scrollTop = thread.scrollHeight;
+        if (smooth && !prefersReducedMotion() && typeof thread.scrollTo === "function") {
+          thread.scrollTo({ top: thread.scrollHeight, behavior: "smooth" });
+        } else {
+          thread.scrollTop = thread.scrollHeight;
+        }
+        lastScrollTop = thread.scrollTop;
+      }
+
+      function scrollThreadIfNearBottom() {
+        if (!thread || thread.hidden || !stickToBottom) return;
+        scrollToBottom(false);
+      }
+
+      function canSubmit() {
+        const hasText = input.value.trim().length > 0;
+        if (!hasText || submitting) return false;
+        if (tab.busy && !tab.agentSession?.steer) return false;
+        return true;
       }
 
       function syncBusyControls() {
-        const hasText = input.value.trim().length > 0;
-        if (stopBtn) stopBtn.hidden = !tab.busy;
-        sendBtn.disabled = !hasText || (tab.busy && !tab.agentSession?.steer);
+        if (stopBtn) {
+          stopBtn.hidden = !tab.busy || !tab.agentSession;
+          stopBtn.setAttribute("aria-disabled", String(stopping));
+        }
+        sendBtn.disabled = !canSubmit();
       }
 
       function lockSessionContext() {
@@ -1254,21 +1585,53 @@
         closeMenu(false);
       }
 
+      function unlockSessionContext() {
+        if (trigger) trigger.disabled = false;
+        if (projectBtn) projectBtn.disabled = false;
+      }
+
       function activateThreadView() {
         panel.dataset.agentActive = "true";
         if (thread) thread.hidden = false;
       }
 
-      function appendUserMessage(text) {
+      function appendUserMessage(text, opts = {}) {
+        const { key = null, pending = false, smooth = false } = opts;
         activateThreadView();
         const bubble = document.createElement("p");
         bubble.className = "cw-agent-turn-user";
         bubble.textContent = text;
+        if (pending) bubble.dataset.pending = "true";
         threadInner?.append(bubble);
-        if (thread) thread.scrollTop = thread.scrollHeight;
+        const entry = { el: bubble, text, pending, actionsEl: null };
+        if (key) userBubblesByKey.set(String(key), entry);
+        stickToBottom = true;
+        scrollToBottom(smooth);
+        return entry;
       }
 
-      function createAssistantTurn(messageId, agentName) {
+      function confirmUserBubble(entry, serverKey) {
+        if (!entry) return;
+        entry.pending = false;
+        delete entry.el.dataset.pending;
+        delete entry.el.dataset.state;
+        entry.actionsEl?.remove();
+        entry.actionsEl = null;
+        if (serverKey) userBubblesByKey.set(String(serverKey), entry);
+      }
+
+      function rekeyTurn(turn, newId) {
+        if (!turn || !newId) return;
+        const id = String(newId);
+        if (turn.messageId !== id) {
+          turn.messageId = id;
+          turn.wrap.dataset.agentTurn = id;
+        }
+        turnsByMessage.set(id, turn);
+      }
+
+      function createAssistantTurn(messageId, agentName, opts = {}) {
+        const { optimistic = false, label = "Thinking…" } = opts;
         activateThreadView();
         const wrap = document.createElement("article");
         wrap.className = "cw-agent-turn-assistant";
@@ -1283,7 +1646,7 @@
         dot.className = "cw-agent-activity-dot";
         dot.setAttribute("aria-hidden", "true");
         const summaryText = document.createElement("span");
-        summaryText.textContent = "Working…";
+        summaryText.textContent = label;
         summary.append(dot, summaryText);
         const stepsList = document.createElement("ul");
         stepsList.className = "cw-agent-activity-steps";
@@ -1300,13 +1663,17 @@
           agentName,
           startedAt: Date.now(),
           text: "",
+          renderedText: "",
           steps: new Map(),
+          wrap,
           activity,
           summaryText,
           stepsList,
           prose,
           meta,
           settled: false,
+          optimistic,
+          confirmed: !optimistic,
         };
         turnsByMessage.set(messageId, turn);
         activeTurn = turn;
@@ -1315,11 +1682,13 @@
       }
 
       function scheduleProseRender(turn) {
+        if (!turn || turn.renderedText === turn.text) return;
         if (tab.renderRaf) return;
         tab.renderRaf = requestAnimationFrame(() => {
           tab.renderRaf = 0;
-          if (turn) {
+          if (turn && turn.renderedText !== turn.text) {
             renderMarkdown(turn.prose, turn.text);
+            turn.renderedText = turn.text;
             scrollThreadIfNearBottom();
           }
         });
@@ -1361,6 +1730,7 @@
           tab.renderRaf = 0;
         }
         renderMarkdown(turn.prose, turn.text);
+        turn.renderedText = turn.text;
         const elapsedSec = Math.max(0.1, (Date.now() - turn.startedAt) / 1000).toFixed(1);
         const stepCount = turn.steps.size;
         turn.activity.dataset.busy = "false";
@@ -1470,12 +1840,39 @@
           return Boolean(turnsByMessage.get(String(msgId))?.settled);
         };
         const resolveTurn = (msgId) => {
-          const id = String(msgId || activeTurn?.messageId || "turn");
-          return turnsByMessage.get(id) || activeTurn || createAssistantTurn(id, currentAgent().name);
+          const id = msgId ? String(msgId) : "";
+          if (id && turnsByMessage.has(id)) return turnsByMessage.get(id);
+          if (activeTurn && !activeTurn.settled) {
+            if (id && activeTurn.optimistic) {
+              rekeyTurn(activeTurn, id);
+              activeTurn.optimistic = false;
+              activeTurn.confirmed = true;
+            }
+            return activeTurn;
+          }
+          return createAssistantTurn(id || "turn", tab.agentSession?.agentName || currentAgent().name);
         };
         const parseData = (event) => {
           try { return JSON.parse(event.data || "{}"); } catch { return null; }
         };
+        source.addEventListener("user_message", (event) => {
+          const data = parseData(event);
+          if (!data || typeof data.text !== "string") return;
+          const id = data.msg ? String(data.msg) : "";
+          const reqId = data.requestId ? String(data.requestId) : "";
+          const existing = (id && userBubblesByKey.get(id)) || (reqId && userBubblesByKey.get(reqId));
+          if (existing) {
+            confirmUserBubble(existing, id || reqId);
+            return;
+          }
+          for (const entry of userBubblesByKey.values()) {
+            if (entry.pending && entry.text === data.text) {
+              confirmUserBubble(entry, id || reqId);
+              return;
+            }
+          }
+          appendUserMessage(data.text, { key: id || reqId || null });
+        });
         source.addEventListener("turn_start", (event) => {
           const data = parseData(event);
           if (!data || isSettledMessage(data.msg)) return;
@@ -1490,6 +1887,7 @@
           if (turn.settled) return;
           tab.busy = true;
           syncBusyControls();
+          if (turn.steps.size === 0) turn.summaryText.textContent = "Responding…";
           turn.text += data.text;
           scheduleProseRender(turn);
         });
@@ -1562,7 +1960,7 @@
         const data = await fetchAgentThread();
         if (data && !tab.disposed) {
           for (const msg of data.messages || []) {
-            if (msg.text) appendUserMessage(msg.text);
+            if (msg.text) appendUserMessage(msg.text, { key: msg.id || null });
             const terminal = TERMINAL_AGENT_STATES.has(msg.state);
             if (msg.result || msg.error || terminal) {
               const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
@@ -1782,15 +2180,14 @@
         if (menuOpen && event.key === "Escape") { event.preventDefault(); closeMenu(true); }
       }, { signal });
       input.addEventListener("input", () => {
-        input.style.height = "auto";
-        input.style.height = `${Math.min(input.scrollHeight, 176)}px`;
+        resizeComposer();
         syncBusyControls();
-        if (note) note.hidden = true;
+        clearNote();
       });
       input.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" && !event.shiftKey) {
+        if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
           event.preventDefault();
-          if (!sendBtn.disabled) form.requestSubmit();
+          if (canSubmit()) form.requestSubmit();
         }
       });
       async function ensureAgentAccount() {
@@ -1798,22 +2195,17 @@
         await fetchAgentInventory();
         return account;
       }
-      function showMissingAccountNotice() {
-        if (note) {
-          note.textContent = "Session identity is still loading. Refresh the page and try again.";
-          note.hidden = false;
-        }
-        syncBusyControls();
-      }
       stopBtn?.addEventListener("click", async () => {
-        if (!tab.agentSession || !tab.busy) return;
+        if (!tab.agentSession || !tab.busy || stopping) return;
         const accountId = await ensureAgentAccount();
         if (tab.disposed) return;
         if (!accountId) {
-          showMissingAccountNotice();
+          showNote("Session identity is still loading. Refresh the page and try again.", "danger");
+          syncBusyControls();
           return;
         }
-        stopBtn.disabled = true;
+        stopping = true;
+        syncBusyControls();
         try {
           await fetch(`${basePrefix}/_actions/agents/control`, {
             method: "POST",
@@ -1831,26 +2223,113 @@
             }),
           });
         } finally {
-          stopBtn.disabled = false;
+          stopping = false;
+          syncBusyControls();
         }
       });
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const promptText = input.value.trim();
-        if (!promptText) return;
+      function markUserBubbleFailed(userEntry, failedText) {
+        userEntry.pending = false;
+        delete userEntry.el.dataset.pending;
+        userEntry.el.dataset.state = "failed";
+        const actions = document.createElement("div");
+        actions.className = "cw-agent-turn-failed-actions";
+        const statusLabel = document.createElement("span");
+        statusLabel.textContent = "Not sent";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "cw-link-button";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => {
+          userEntry.el.remove();
+          actions.remove();
+          void submitPrompt(failedText);
+        });
+        actions.append(statusLabel, retryBtn);
+        userEntry.el.insertAdjacentElement("afterend", actions);
+        userEntry.actionsEl = actions;
+        scrollThreadIfNearBottom();
+      }
+      async function submitPrompt(rawPrompt) {
+        const promptText = String(rawPrompt || "").trim();
+        if (!promptText || submitting) return;
+        if (tab.busy && !tab.agentSession?.steer) return;
         const agent = currentAgent();
         const model = currentModel();
-        if (note) note.hidden = true;
-        sendBtn.disabled = true;
-        const accountId = await ensureAgentAccount();
-        if (tab.disposed) return;
-        if (!accountId) {
-          showMissingAccountNotice();
-          return;
-        }
+        const isLaunch = !tab.agentSession;
+        const action = isLaunch ? "launch" : (tab.busy && tab.agentSession.steer ? "steer" : "message");
+        const prevTabLabel = tab.label;
+        const prevActive = panel.dataset.agentActive;
+        const prevThreadHidden = thread ? thread.hidden : true;
+        const prevBusy = tab.busy;
         const requestId = clientUuid();
+
+        // Optimistically update UI synchronously before awaiting any network I/O.
+        submitting = true;
+        clearNote();
+        if (input.value.trim() === promptText) {
+          input.value = "";
+          resetComposerHeight();
+        }
+        input.focus({ preventScroll: true });
+        if (isLaunch) {
+          setTabTitle(promptText);
+          lockSessionContext();
+        }
+        const userEntry = appendUserMessage(promptText, { key: requestId, pending: true, smooth: true });
+        let optimisticTurn = null;
+        if (action !== "steer") {
+          tab.busy = true;
+          optimisticTurn = createAssistantTurn(
+            requestId,
+            isLaunch ? agent.name : tab.agentSession.agentName,
+            { optimistic: true, label: "Thinking…" },
+          );
+          scrollToBottom(true);
+        }
+        syncBusyControls();
+
+        function rollbackOptimistic(errorMessage) {
+          if (optimisticTurn && !optimisticTurn.confirmed && !optimisticTurn.text && optimisticTurn.steps.size === 0) {
+            if (tab.renderRaf) {
+              cancelAnimationFrame(tab.renderRaf);
+              tab.renderRaf = 0;
+            }
+            optimisticTurn.wrap.remove();
+            for (const [k, v] of turnsByMessage.entries()) {
+              if (v === optimisticTurn) turnsByMessage.delete(k);
+            }
+            if (activeTurn === optimisticTurn) activeTurn = null;
+          }
+          if (action !== "steer") tab.busy = prevBusy;
+          if (isLaunch) {
+            unlockSessionContext();
+            restoreTabTitle(prevTabLabel);
+          }
+          if (input.value.trim().length === 0) {
+            userEntry.el.remove();
+            userBubblesByKey.delete(requestId);
+            if (isLaunch && (!threadInner || threadInner.childElementCount === 0)) {
+              if (prevActive) panel.dataset.agentActive = prevActive;
+              else delete panel.dataset.agentActive;
+              if (thread) thread.hidden = prevThreadHidden;
+            }
+            input.value = promptText;
+            resizeComposer();
+            input.focus({ preventScroll: true });
+          } else {
+            markUserBubbleFailed(userEntry, promptText);
+          }
+          showNote(errorMessage, "danger");
+        }
+
         try {
-          if (!tab.agentSession) {
+          const accountId = await ensureAgentAccount();
+          if (tab.disposed) return;
+          if (!accountId) {
+            rollbackOptimistic("Session identity is still loading. Refresh the page and try again.");
+            return;
+          }
+          if (isLaunch) {
             const response = await fetch(`${basePrefix}/_actions/agents/launch`, {
               method: "POST",
               credentials: "same-origin",
@@ -1866,18 +2345,16 @@
                 prompt: promptText,
               }),
             });
+            if (tab.disposed) return;
             const payload = await response.json().catch(() => ({}));
-            if (!response.ok || !payload.sessionId) {
-              const reason = payload?.error;
-              if (note) {
-                note.textContent = reason === "unsupported-agent" || reason === "agent-not-configured"
-                  ? `${agent.name} is not enabled in this Sandbox yet. Check that its credential is attached, switch to another agent, or open a Terminal tab.`
-                  : reason === "agent-chat-disabled"
-                    ? "Agent chat is not enabled for this organization."
-                    : "Could not start the agent session right now. Check Sandbox readiness and try again.";
-                note.hidden = false;
-              }
-              syncBusyControls();
+            if (!response.ok || !payload.sessionId || payload.phase === "rejected") {
+              const reason = payload?.error || payload?.reason;
+              const errorText = reason === "unsupported-agent" || reason === "agent-not-configured"
+                ? `${agent.name} is not enabled in this Sandbox yet. Check that its credential is attached, switch to another agent, or open a Terminal tab.`
+                : reason === "agent-chat-disabled"
+                  ? "Agent chat is not enabled for this organization."
+                  : "Could not start the agent session right now. Check Sandbox readiness and try again.";
+              rollbackOptimistic(errorText);
               return;
             }
             tab.agentSession = {
@@ -1890,18 +2367,16 @@
               steer: agent.id === "codex",
               interrupt: agent.id !== "agy",
             };
-            input.value = "";
-            input.style.height = "auto";
-            setTabTitle(promptText);
-            lockSessionContext();
-            appendUserMessage(promptText);
-            tab.busy = true;
-            createAssistantTurn(payload.messageId || requestId, agent.name);
-            syncBusyControls();
+            const serverMsgId = payload.messageId || requestId;
+            confirmUserBubble(userEntry, serverMsgId);
+            if (optimisticTurn) {
+              rekeyTurn(optimisticTurn, serverMsgId);
+              optimisticTurn.optimistic = false;
+              optimisticTurn.confirmed = true;
+            }
             attachAgentStream(payload.sessionId);
             void fetchAgentInventory();
           } else {
-            const action = tab.busy && tab.agentSession.steer ? "steer" : "message";
             const response = await fetch(`${basePrefix}/_actions/agents/control`, {
               method: "POST",
               credentials: "same-origin",
@@ -1917,31 +2392,39 @@
                 text: promptText,
               }),
             });
+            if (tab.disposed) return;
             const payload = await response.json().catch(() => ({}));
-            if (!response.ok) {
-              if (note) {
-                note.textContent = "Could not send that message right now. Try again.";
-                note.hidden = false;
-              }
-              syncBusyControls();
+            if (!response.ok || payload.phase === "rejected") {
+              const reason = payload?.error || payload?.reason;
+              const errorText = reason === "session-limit"
+                ? "This Sandbox has reached its session limit. Close a session and try again."
+                : reason === "agent-unavailable"
+                  ? "The agent driver in this Sandbox is unavailable. Check Sandbox status and try again."
+                  : reason === "not-authorized" || reason === "sign-in-required"
+                    ? "Your session is not authorized for this Sandbox. Refresh the page and sign in again."
+                    : "Could not send that message right now. Your prompt was kept — press Enter to retry.";
+              rollbackOptimistic(errorText);
               return;
             }
-            input.value = "";
-            input.style.height = "auto";
-            appendUserMessage(promptText);
-            if (action === "message") {
-              tab.busy = true;
-              createAssistantTurn(payload.messageId || requestId, tab.agentSession.agentName);
+            const serverMsgId = payload.messageId || requestId;
+            confirmUserBubble(userEntry, serverMsgId);
+            if (optimisticTurn) {
+              rekeyTurn(optimisticTurn, serverMsgId);
+              optimisticTurn.optimistic = false;
+              optimisticTurn.confirmed = true;
             }
-            syncBusyControls();
           }
         } catch {
-          if (note) {
-            note.textContent = "Could not reach the Sandbox agent endpoint. Try again.";
-            note.hidden = false;
-          }
+          if (tab.disposed) return;
+          rollbackOptimistic("Could not reach the Sandbox agent endpoint. Try again.");
+        } finally {
+          submitting = false;
           syncBusyControls();
         }
+      }
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void submitPrompt(input.value);
       });
       syncTrigger();
       if (existingSession) void restoreExistingSession(existingSession);

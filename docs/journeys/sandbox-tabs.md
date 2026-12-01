@@ -99,11 +99,12 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
   - attempting to call the agent BFF routes when `organization.agent_chat` is `false` (returns `403 agent-chat-disabled`).
 - **Driving it:**
   1. Open an Agent tab on a Sandbox whose organization has `agent_chat` enabled, select Antigravity (`agy`), Claude Code, or Codex, enter a prompt, and click Send (or press `Enter`).
-  2. Verify `/_actions/agents/launch` returns the managed session ID, the tab switches to `data-agent-active="true"`, and `EventSource` connects to `/_events/agents/{session_id}`.
-  3. Watch a tool step stream in inside the open `<details class="cw-agent-activity">` block with its live pulse indicator, followed by token-by-token Markdown prose (headings, inline code, links, fenced code blocks with a working `Copy` button).
-  4. Verify that when `turn_end` arrives, `<details class="cw-agent-activity">` auto-collapses into a compact summary (`Used N tools · X.Xs`), the **Stop** button returns to Send, and a follow-up prompt appends a new turn on the same session.
-  5. Open a new Tab Home Page (`+`), verify the running agent session appears under `Running in this Sandbox`, and click it to reattach (or focus the existing tab).
-  6. While a turn is running, click **Stop** (`■`) and verify `/_actions/agents/control` posts `action: "interrupt"` (for Claude Code / Codex) or `action: "stop"` (for `agy`).
+  2. Verify the typed user message appears immediately in the conversation thread before `/_actions/agents/launch` resolves, the composer clears and resets height while keeping focus, the tab switches to `data-agent-active="true"`, and a pulsing thinking indicator (`Thinking…`) appears immediately.
+  3. Verify `/_actions/agents/launch` returns the managed session ID, reconciles with the optimistic turn in place (no duplicate user or assistant bubbles), and `EventSource` connects to `/_events/agents/{session_id}`.
+  4. Watch a tool step stream in inside the open `<details class="cw-agent-activity">` block with its live pulse indicator, followed by token-by-token Markdown prose (headings, inline code, links, fenced code blocks with a working `Copy` button) without recreating earlier finished blocks or hijacking manual upward scroll.
+  5. Verify that when `turn_end` arrives, `<details class="cw-agent-activity">` auto-collapses into a compact summary (`Worked for X.Xs · N step`), the **Stop** button returns to Send, and a follow-up prompt appends optimistically on the same session and reconciles cleanly (or rolls back and restores the prompt with an inline alert if send fails).
+  6. Open a new Tab Home Page (`+`), verify the running agent session appears under `Running in this Sandbox`, and click it to reattach (or focus the existing tab).
+  7. While a turn is running, click **Stop** (`■`) and verify `/_actions/agents/control` posts `action: "interrupt"` (for Claude Code / Codex) or `action: "stop"` (for `agy`).
 - **Proof:**
   - live SSE streaming uses push-based `EnvironmentSessionService::AttachSession` over HTTP/2 with zero browser polling;
   - all rendered Markdown is constructed strictly via DOM nodes (zero `innerHTML`, zero CSP violations, only `http:`/`https:`/`mailto:` links allowed);

@@ -194,7 +194,9 @@
 
   /* One size per text role; nothing smaller than --text-micro. */
   --text-page: clamp(1.5rem, 2vw, 1.875rem);
+  --text-prose-h1: 1.1875rem;
   --text-title: 1.0625rem;
+  --text-prose-h3: 0.9375rem;
   --text-body: 0.875rem;
   --text-secondary: 0.8125rem;
   --text-small: 0.75rem;

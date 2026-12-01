@@ -3777,6 +3777,596 @@ test("Agent tab reconciles durable turn state on SSE resync instead of hanging a
   await expect(agentPanel.locator("[data-agent-stop]")).toBeHidden();
 });
 
+test("Agent tab appends optimistic user message, clears multi-line composer, and shows Thinking immediately on Return while launch is held (#6859)", { tag: "@mobile" }, async ({ page }) => {
+  await transport(page);
+  const driverId = "12121212-1212-4121-8121-121212121212";
+  const agentSessionId = `session-${driverId}`;
+  const serverMsgId = "34343434-3434-4343-8343-343434343434";
+  let releaseLaunch!: () => void;
+  const launchHeld = new Promise<void>((resolve) => { releaseLaunch = resolve; });
+  const launched: Array<Record<string, unknown>> = [];
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    launched.push(route.request().postDataJSON());
+    await launchHeld;
+    await route.fulfill({
+      json: {
+        requestId: String(launched[0].request_id),
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: serverMsgId,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+
+  let sseAttempts = 0;
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    sseAttempts += 1;
+    if (sseAttempts === 1) {
+      const sse = [
+        "retry: 40\n",
+        `id: 1\nevent: user_message\ndata: ${JSON.stringify({ v: 1, t: "user_message", msg: serverMsgId, text: "Line 1\nLine 2\nLine 3" })}\n\n`,
+        `id: 2\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: serverMsgId })}\n\n`,
+        `id: 3\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: serverMsgId, text: "## " })}\n\n`,
+        `id: 4\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: serverMsgId, text: "Summary\n\n```rust title=demo\nfn fast() {}\n```\n\nFirst part" })}\n\n`,
+      ].join("");
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: sse,
+      });
+      return;
+    }
+    const sse = [
+      `id: 5\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: serverMsgId, text: " and trailing delta." })}\n\n`,
+      `id: 6\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: serverMsgId, state: "completed" })}\n\n`,
+    ].join("");
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: sse,
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const input = agentPanel.locator("[data-agent-input]");
+  const singleLineHeight = await input.evaluate((el) => el.getBoundingClientRect().height);
+
+  // IME composition Enter must not prematurely submit.
+  await input.fill("Line 1\nLine 2\nLine 3");
+  const multiLineHeight = await input.evaluate((el) => el.getBoundingClientRect().height);
+  expect(multiLineHeight).toBeGreaterThan(singleLineHeight + 10);
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(0);
+
+  // Real Return immediately appends optimistic turn before /launch resolves.
+  await input.press("Enter");
+  await expect(agentPanel).toHaveAttribute("data-agent-active", "true");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(1);
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveText("Line 1\nLine 2\nLine 3");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveAttribute("data-pending", "true");
+  await expect(input).toHaveValue("");
+  const resetHeight = await input.evaluate((el) => el.getBoundingClientRect().height);
+  expect(resetHeight).toBeLessThanOrEqual(singleLineHeight + 2);
+  await expect(input).toBeFocused();
+
+  const assistantTurns = agentPanel.locator(".cw-agent-turn-assistant");
+  await expect(assistantTurns).toHaveCount(1);
+  await expect(assistantTurns.locator(".cw-agent-activity")).toHaveAttribute("data-busy", "true");
+  await expect(assistantTurns.locator(".cw-agent-activity-summary")).toHaveText("Thinking…");
+
+  // Typing while launch is in flight must not re-enable Send and double-launch.
+  await input.fill("draft");
+  await expect(agentPanel.locator("[data-agent-send]")).toBeDisabled();
+  await input.fill("");
+  await expect.poll(() => launched.length).toBe(1);
+
+  // Release launch; verify seamless reconciliation with zero duplicate bubbles.
+  releaseLaunch();
+  await expect(agentPanel.locator(".cw-agent-codeblock pre code")).toHaveText("fn fast() {}");
+  // Mark the rendered codeblock DOM node to prove later deltas don't tear it down.
+  await agentPanel.locator(".cw-agent-codeblock").evaluate((el) => {
+    (el as HTMLElement & { __preserved?: boolean }).__preserved = true;
+  });
+  await expect(agentPanel.locator(".cw-agent-prose")).toContainText("First part and trailing delta.");
+  await expect(assistantTurns.locator(".cw-agent-activity")).toHaveAttribute("data-busy", "false");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(1);
+  await expect(agentPanel.locator(".cw-agent-turn-user")).not.toHaveAttribute("data-pending", "true");
+  await expect(assistantTurns).toHaveCount(1);
+  await expect(assistantTurns.first()).toHaveAttribute("data-agent-turn", serverMsgId);
+  const codeBlockPreserved = await agentPanel.locator(".cw-agent-codeblock").evaluate(
+    (el) => Boolean((el as HTMLElement & { __preserved?: boolean }).__preserved),
+  );
+  expect(codeBlockPreserved).toBe(true);
+});
+
+test("Agent tab follow-up reconciles cleanly when SSE arrives before control resolves (#6859)", async ({ page }) => {
+  await transport(page);
+  const driverId = "56565656-5656-4565-8565-565656565656";
+  const agentSessionId = `session-${driverId}`;
+  const msg1 = "78787878-7878-4787-8787-787878787878";
+  const msg2 = "90909090-9090-4909-8909-909090909090";
+  let releaseControl!: () => void;
+  const controlHeld = new Promise<void>((resolve) => { releaseControl = resolve; });
+  let controlSeen = false;
+  let sseStage = 0;
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    await route.fulfill({
+      json: {
+        requestId: msg1,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg1,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    controlSeen = true;
+    await controlHeld;
+    await route.fulfill({
+      json: {
+        requestId: msg2,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg2,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    sseStage += 1;
+    if (sseStage === 1) {
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: [
+          "retry: 40\n",
+          `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1 })}\n\n`,
+          `id: 2\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1, text: "First reply." })}\n\n`,
+          `id: 3\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "completed" })}\n\n`,
+        ].join(""),
+      });
+      return;
+    }
+    if (controlSeen) {
+      // Simulate SSE turn_start + delta arriving BEFORE /control HTTP returns.
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: [
+          "retry: 5000\n",
+          `id: 4\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg2 })}\n\n`,
+          `id: 5\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg2, text: "Streamed before HTTP ack." })}\n\n`,
+          `id: 6\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg2, state: "completed" })}\n\n`,
+        ].join(""),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: "retry: 40\n: heartbeat\n\n",
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const input = agentPanel.locator("[data-agent-input]");
+  await input.fill("Turn one");
+  await input.press("Enter");
+  await expect(agentPanel.locator(".cw-agent-prose").first()).toHaveText("First reply.");
+
+  // Submit follow-up while /control is held; SSE streams msg2 first!
+  await input.fill("Turn two");
+  await input.press("Enter");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(2);
+  await expect(agentPanel.locator(".cw-agent-turn-assistant")).toHaveCount(2);
+  await expect(agentPanel.locator(".cw-agent-prose").nth(1)).toHaveText("Streamed before HTTP ack.");
+
+  // Now release /control HTTP response and confirm zero duplication.
+  releaseControl();
+  await expect(agentPanel.locator(".cw-agent-turn-user").nth(1)).not.toHaveAttribute("data-pending", "true");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(2);
+  await expect(agentPanel.locator(".cw-agent-turn-assistant")).toHaveCount(2);
+  await expect(agentPanel.locator(".cw-agent-turn-assistant").nth(1)).toHaveAttribute("data-agent-turn", msg2);
+});
+
+test("Agent tab rolls back optimistic send, restores prompt text, and preserves in-progress drafts on error (#6859)", async ({ page }) => {
+  await transport(page);
+  const driverId = "abababab-abab-4aba-8aba-abababababab";
+  const agentSessionId = `session-${driverId}`;
+  const msg1 = "cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd";
+  const msg2 = "efefefef-efef-4efe-8efe-efefefefefef";
+  let launchShouldFail = true;
+  let releaseFailedLaunch!: () => void;
+  const failedLaunchHeld = new Promise<void>((resolve) => { releaseFailedLaunch = resolve; });
+  let controlShouldFail = true;
+  let releaseFailedControl!: () => void;
+  const failedControlHeld = new Promise<void>((resolve) => { releaseFailedControl = resolve; });
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    if (launchShouldFail) {
+      await failedLaunchHeld;
+      await route.fulfill({ status: 503, json: { error: "agents-unavailable" } });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        requestId: msg1,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg1,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    if (controlShouldFail) {
+      await failedControlHeld;
+      await route.fulfill({ status: 500, json: { error: "agent-outcome-unknown" } });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        requestId: msg2,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg2,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: [
+        `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1 })}\n\n`,
+        `id: 2\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1, text: "Launch recovered." })}\n\n`,
+        `id: 3\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "completed" })}\n\n`,
+      ].join(""),
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const input = agentPanel.locator("[data-agent-input]");
+  const note = agentPanel.locator("[data-agent-note]");
+
+  // Part A: Launch fails while composer is empty -> roll back & restore text.
+  await input.fill("Check deployment logs");
+  await input.press("Enter");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveText("Check deployment logs");
+  await expect(input).toHaveValue("");
+
+  releaseFailedLaunch();
+  await expect(note).toBeVisible();
+  await expect(note).toHaveAttribute("data-tone", "danger");
+  await expect(note).toHaveAttribute("role", "alert");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(0);
+  await expect(agentPanel.locator(".cw-agent-turn-assistant")).toHaveCount(0);
+  await expect(agentPanel).not.toHaveAttribute("data-agent-active", "true");
+  await expect(input).toHaveValue("Check deployment logs");
+  await expect(input).toBeFocused();
+  await expect(agentPanel.locator("[data-agent-send]")).toBeEnabled();
+
+  // Retry immediately by pressing Enter once the endpoint recovers.
+  launchShouldFail = false;
+  await input.press("Enter");
+  await expect(agentPanel.locator(".cw-agent-prose")).toHaveText("Launch recovered.");
+  await expect(note).toBeHidden();
+
+  // Part B: Follow-up fails after user started typing a new draft -> keep draft
+  // intact and expose an inline Retry action on the failed bubble.
+  await input.fill("First follow-up");
+  await input.press("Enter");
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(2);
+  await input.fill("New draft in progress");
+  releaseFailedControl();
+
+  await expect(note).toBeVisible();
+  await expect(input).toHaveValue("New draft in progress");
+  await expect(agentPanel.locator('.cw-agent-turn-user[data-state="failed"]')).toHaveText("First follow-up");
+  controlShouldFail = false;
+  await agentPanel.locator(".cw-agent-turn-failed-actions").getByRole("button", { name: "Retry" }).click();
+  await expect(agentPanel.locator('.cw-agent-turn-user[data-state="failed"]')).toHaveCount(0);
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toHaveCount(2);
+  await expect(input).toHaveValue("New draft in progress");
+});
+
+test("Agent tab auto-follows large streaming chunks at bottom and stops hijacking scroll once user scrolls up (#6859)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await transport(page);
+  const driverId = "13131313-1313-4131-8131-131313131313";
+  const agentSessionId = `session-${driverId}`;
+  const msgId = "14141414-1414-4141-8141-141414141414";
+  let sseAttempt = 0;
+  let releaseSecondChunk!: () => void;
+  const secondChunkGate = new Promise<void>((resolve) => { releaseSecondChunk = resolve; });
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    await route.fulfill({
+      json: {
+        requestId: msgId,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msgId,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    sseAttempt += 1;
+    if (sseAttempt === 1) {
+      const tallChunk = Array.from({ length: 24 }, (_, idx) => `Paragraph ${idx + 1}: detailed streaming output line to overflow the viewport.`).join("\n\n");
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: [
+          "retry: 40\n",
+          `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msgId })}\n\n`,
+          `id: 2\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msgId, text: tallChunk })}\n\n`,
+        ].join(""),
+      });
+      return;
+    }
+    await secondChunkGate;
+    const moreChunk = "\n\n" + Array.from({ length: 8 }, (_, idx) => `Later paragraph ${idx + 1}: arrives after user scrolled up.`).join("\n\n");
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: [
+        `id: 3\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msgId, text: moreChunk })}\n\n`,
+        `id: 4\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msgId, state: "completed" })}\n\n`,
+      ].join(""),
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const thread = agentPanel.locator("[data-agent-thread]");
+  await agentPanel.locator("[data-agent-input]").fill("Stream a long response");
+  await agentPanel.locator("[data-agent-input]").press("Enter");
+
+  // Large first chunk (>120px tall) must still keep the thread pinned at bottom.
+  await expect(agentPanel.locator(".cw-agent-prose")).toContainText("Paragraph 24");
+  const pinnedAfterTallChunk = await thread.evaluate((el) => {
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, distance };
+  });
+  expect(pinnedAfterTallChunk.scrollHeight).toBeGreaterThan(pinnedAfterTallChunk.clientHeight + 200);
+  expect(pinnedAfterTallChunk.distance).toBeLessThanOrEqual(4);
+
+  // User scrolls up to read Paragraph 1; subsequent chunks must not yank them back down.
+  await thread.evaluate((el) => {
+    el.scrollTop = 40;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  releaseSecondChunk();
+  await expect(agentPanel.locator(".cw-agent-prose")).toContainText("Later paragraph 8");
+  const scrollTopAfterMore = await thread.evaluate((el) => el.scrollTop);
+  expect(scrollTopAfterMore).toBeLessThanOrEqual(60);
+});
+
+test("Agent tab streams and renders full Markdown suite CSP-safely without innerHTML or snake_case corruption (#6859)", async ({ page }) => {
+  await transport(page);
+  const cspViolations: string[] = [];
+  await page.exposeFunction("__recordCspViolation", (directive: string) => {
+    cspViolations.push(directive);
+  });
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      (window as unknown as { __recordCspViolation: (d: string) => void }).__recordCspViolation(e.violatedDirective);
+    });
+  });
+
+  const driverId = "15151515-1515-4151-8151-151515151515";
+  const agentSessionId = `session-${driverId}`;
+  const msgId = "16161616-1616-4161-8161-161616161616";
+
+  const fullMarkdown = [
+    "# H1 Title",
+    "## H2 Subtitle",
+    "### H3 Section",
+    "#### H4 Detail",
+    "##### H5 Minor",
+    "###### H6 Micro",
+    "",
+    "Paragraph with **bold**, __alt bold__, *italic*, _alt italic_, ***bold italic***, ~~struck~~, **bold with `inline_code`**, ``double `backtick` span``, and untouched snake_case_identifier.",
+    "",
+    "Links: [**Docs** `v1`](https://docs.codewire.sh/agents), [HTTP](http://example.com), [Email](mailto:support@codewire.sh), [Blocked JS](javascript:alert(1)), [Blocked Data](data:text/html,<script>alert(1)</script>).",
+    "",
+    "Raw HTML stays escaped: <script>window.__xss = 1;</script> <img src=x onerror=alert(1)> <iframe src=\"https://evil.example\"></iframe>",
+    "",
+    "---",
+    "",
+    "> First quote paragraph with **emphasis**.",
+    ">",
+    "> Second quote paragraph.",
+    "",
+    "- [x] Ship optimistic user bubble",
+    "- [ ] Verify on Dev",
+    "- Regular bullet",
+    "  - Nested bullet A",
+    "  - Nested bullet B",
+    "",
+    "1. First step",
+    "2) Second step",
+    "   1. Nested numbered step",
+    "",
+    "| Surface | Mechanism | Latency |",
+    "| :--- | :--- | ---: |",
+    "| Optimistic bubble | `instant` | 10 ms |",
+    "| Escaped \\| pipe | **pass** | `a | b` |",
+    "",
+    "~~~bash",
+    "cargo test -p codewire-dashboard-web",
+    "~~~",
+    "",
+    "````markdown",
+    "```rust",
+    "fn nested_fence() {}",
+    "```",
+    "````",
+  ].join("\n");
+
+  // Split into fine-grained streaming chunks across awkward boundaries ("### ", "| ---", "````", etc.)
+  const tokens = fullMarkdown.match(/.{1,14}|\n/g) || [fullMarkdown];
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    await route.fulfill({
+      json: {
+        requestId: msgId,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msgId,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    const frames = [
+      `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msgId })}\n\n`,
+      ...tokens.map((tok, i) => `id: ${i + 2}\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msgId, text: tok })}\n\n`),
+      `id: ${tokens.length + 2}\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msgId, state: "completed" })}\n\n`,
+    ];
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: frames.join(""),
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  await agentPanel.locator("[data-agent-input]").fill("Render every Markdown feature");
+  await agentPanel.locator("[data-agent-input]").press("Enter");
+
+  const prose = agentPanel.locator(".cw-agent-prose");
+  await expect(agentPanel.locator(".cw-agent-activity")).toHaveAttribute("data-busy", "false");
+
+  // Headings h1..h6 with strict visual hierarchy (h1 > h2 > h3 > h4 > h5)
+  await expect(prose.locator("h1")).toHaveText("H1 Title");
+  await expect(prose.locator("h2")).toHaveText("H2 Subtitle");
+  await expect(prose.locator("h3")).toHaveText("H3 Section");
+  await expect(prose.locator("h4")).toHaveText("H4 Detail");
+  await expect(prose.locator("h5")).toHaveText("H5 Minor");
+  await expect(prose.locator("h6")).toHaveText("H6 Micro");
+  const headingSizes = await prose.evaluate((el) =>
+    ["h1", "h2", "h3", "h4", "h5"].map((tag) => parseFloat(getComputedStyle(el.querySelector(tag)!).fontSize)),
+  );
+  expect(headingSizes[0]).toBeGreaterThan(headingSizes[1]);
+  expect(headingSizes[1]).toBeGreaterThan(headingSizes[2]);
+  expect(headingSizes[2]).toBeGreaterThan(headingSizes[3]);
+  expect(headingSizes[3]).toBeGreaterThan(headingSizes[4]);
+
+  // Inline styles + nested inline code + snake_case preservation
+  await expect(prose.locator("strong")).toContainText(["bold", "alt bold", "bold italic", "bold with inline_code", "Docs", "emphasis", "pass"]);
+  await expect(prose.locator("em")).toContainText(["italic", "alt italic", "bold italic"]);
+  await expect(prose.locator("del")).toHaveText("struck");
+  await expect(prose.locator("strong code")).toHaveText("inline_code");
+  await expect(prose.locator("p").first()).toContainText("double `backtick` span");
+  await expect(prose.locator("p").first()).toContainText("snake_case_identifier");
+  await expect(prose.locator("em", { hasText: "case" })).toHaveCount(0);
+
+  // Links: https/http/mailto allowed; javascript: and data: stripped to plain text
+  const links = prose.locator("a");
+  await expect(links).toHaveCount(3);
+  await expect(links.nth(0)).toHaveAttribute("href", "https://docs.codewire.sh/agents");
+  await expect(links.nth(0)).toHaveAttribute("target", "_blank");
+  await expect(links.nth(0)).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(links.nth(0).locator("strong")).toHaveText("Docs");
+  await expect(links.nth(0).locator("code")).toHaveText("v1");
+  await expect(links.nth(1)).toHaveAttribute("href", "http://example.com/");
+  await expect(links.nth(2)).toHaveAttribute("href", "mailto:support@codewire.sh");
+  await expect(links.nth(2)).not.toHaveAttribute("target", "_blank");
+  await expect(prose).toContainText("Blocked JS");
+  await expect(prose).toContainText("Blocked Data");
+
+  // Raw HTML escaped — zero injected elements, zero XSS, zero CSP violations
+  await expect(prose.locator("script, img, iframe")).toHaveCount(0);
+  const xssRan = await page.evaluate(() => Boolean((window as unknown as { __xss?: number }).__xss));
+  expect(xssRan).toBe(false);
+
+  // Horizontal rule & multi-paragraph blockquote
+  await expect(prose.locator("hr.cw-agent-hr")).toHaveCount(1);
+  await expect(prose.locator("blockquote > p")).toHaveCount(2);
+  await expect(prose.locator("blockquote > p").nth(0)).toHaveText("First quote paragraph with emphasis.");
+  await expect(prose.locator("blockquote > p").nth(1)).toHaveText("Second quote paragraph.");
+
+  // Task lists & nested lists
+  await expect(prose.locator('.cw-agent-task-box[data-checked="true"]')).toHaveCount(1);
+  await expect(prose.locator('.cw-agent-task-box[data-checked="false"]')).toHaveCount(1);
+  await expect(prose.locator("ul > li > ul > li")).toHaveCount(2);
+  await expect(prose.locator("ol > li > ol > li")).toHaveText("Nested numbered step");
+
+  // GFM Table with scope="col", left-aligned text columns, right-aligned metric column, escaped pipe, and inline code pipe
+  const table = prose.locator("table.cw-agent-table");
+  await expect(table).toBeVisible();
+  await expect(table.locator('thead th[scope="col"]')).toHaveCount(3);
+  await expect(table.locator("thead th").nth(0)).not.toHaveAttribute("data-align");
+  await expect(table.locator("thead th").nth(1)).not.toHaveAttribute("data-align");
+  await expect(table.locator("thead th").nth(2)).toHaveAttribute("data-align", "end");
+  await expect(table.locator("tbody tr")).toHaveCount(2);
+  await expect(table.locator("tbody tr").nth(1).locator("td").nth(0)).toHaveText("Escaped | pipe");
+  await expect(table.locator("tbody tr").nth(1).locator("td").nth(2).locator("code")).toHaveText("a | b");
+
+  // Fenced code blocks: ~~~bash and 4-backtick ````markdown containing inner ```rust
+  const codeblocks = prose.locator(".cw-agent-codeblock");
+  await expect(codeblocks).toHaveCount(2);
+  await expect(codeblocks.nth(0).locator(".cw-agent-codeblock-head span")).toHaveText("bash");
+  await expect(codeblocks.nth(0).locator("pre code")).toHaveText("cargo test -p codewire-dashboard-web");
+  await expect(codeblocks.nth(1).locator(".cw-agent-codeblock-head span")).toHaveText("markdown");
+  await expect(codeblocks.nth(1).locator("pre code")).toHaveText("```rust\nfn nested_fence() {}\n```");
+
+  expect(cspViolations).toEqual([]);
+});
+
 // Status reads the page made, counted as the browser sends them.
 function readinessReads(page: Page) {
   const reads: string[] = [];
