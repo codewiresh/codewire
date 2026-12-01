@@ -351,11 +351,19 @@ prepares the node through `AdminService.PrepareNodeMaintenance`:
    owner the node is restarting (~5 min) and no processes will be lost.
    Dashboard and CLI immediately show `hibernated (maintenance)` once the
    hibernate completes.
-3. **Hibernate.** Orchestration requests `hibernate_maintenance` for each
-   running `standard` Sandbox on the node so each writes its VM memory and
-   device state to its encrypted LINSTOR PVC and exits cleanly. Once all
-   hibernations finish and no node-pinned Pods remain, `scripts/upgrade-node`
-   proceeds with the reboot and post-boot storage/network acceptance.
+3. **Hibernate.** Orchestration hibernates running `standard` Sandboxes on the
+   node serially (one Sandbox at a time per node, advancing as each finishes on
+   `GetNodeMaintenanceStatus`) so simultaneous multi-GiB memory writes do not
+   saturate the node's LINSTOR storage pool. Each Sandbox writes its VM memory
+   and device state to its encrypted LINSTOR PVC and exits cleanly. Once every
+   hibernation succeeds and no node-pinned Pods remain,
+   `GetNodeMaintenanceStatus` transitions the run to `ready` and
+   `scripts/upgrade-node` proceeds with the reboot and post-boot
+   storage/network acceptance. If any Sandbox fails to hibernate (e.g. fell back
+   to a plain stop without a restorable hibernate record),
+   `GetNodeMaintenanceStatus` reports `failed` rather than `ready` and
+   `scripts/upgrade-node` fails closed unless the operator explicitly opts in
+   with `UPGRADE_NODE_ACCEPT_HIBERNATE_FAILURES=1`.
 4. **Auto-resume & post-maintenance notification.** After the node uncordons,
    `AdminService.CompleteNodeMaintenance` auto-starts **only** the Sandboxes
    recorded in that maintenance run that are still `hibernated` with

@@ -61,6 +61,16 @@ const RECORD_FILE_NAME: &str = "record.json";
 const GENERATION_FILE_NAME: &str = "generation";
 const HIBERNATE_RECORD_SCHEMA_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 128 * 1024;
+/// Extra grace beyond `snapshot_timeout` for guest freeze (`HOOK_TIMEOUT`),
+/// VMM teardown, sealing the memory files, and writing the hibernate record.
+const HIBERNATE_OVERHEAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Total SIGTERM hibernate budget for a VM of `memory_mib` MiB, always strictly
+/// larger than [`crate::runner::checkpoint::snapshot_timeout`] so the inner VMM
+/// snapshot timeout finishes before the outer guard fires.
+pub(super) fn hibernate_timeout(memory_mib: u32) -> Duration {
+    crate::runner::checkpoint::snapshot_timeout(memory_mib) + HIBERNATE_OVERHEAD_TIMEOUT
+}
 
 /// Persisted beside `checkpoints/in` after `CloudHypervisorRunner::hibernate`
 /// completes cleanly.
@@ -1102,5 +1112,23 @@ mod tests {
                 .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
+    }
+
+    #[test]
+    fn hibernate_timeout_exceeds_snapshot_timeout_across_memory_sizes() {
+        for (memory_mib, expected_secs) in [
+            (4096_u32, 66_u64),
+            (8192, 82),
+            (16_384, 114),
+            (32_768, 178),
+            (65_536, 306),
+        ] {
+            let total = hibernate_timeout(memory_mib);
+            assert_eq!(total, Duration::from_secs(expected_secs));
+            assert!(
+                total > crate::runner::checkpoint::snapshot_timeout(memory_mib),
+                "hibernate_timeout({memory_mib}) must exceed snapshot_timeout"
+            );
+        }
     }
 }

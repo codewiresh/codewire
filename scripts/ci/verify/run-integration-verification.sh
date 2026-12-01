@@ -1429,6 +1429,12 @@ database_lane_orchestration_admin() {
       'api::admin::automations_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "admin node maintenance hibernation matrix" admin-node-maintenance-hibernation \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::admin::node_maintenance::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Automations matrix" organization-automations \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

@@ -15,9 +15,24 @@ use crate::worker::activity_authority::ActivityAuthority;
 
 /// How long orchestration polls the Pod log for a host-observed
 /// `vm-hibernate-record {"event":"hibernated"}` (or `hibernate-failed`) line
-/// after the daemon accepts `Hibernate`.
-const HIBERNATE_RECORD_WAIT: Duration = Duration::from_secs(45);
+/// after the daemon accepts `Hibernate`. Exceeds the maximum `standard` VM
+/// hibernate timeout (306 s at 64 GiB) while staying inside the Pod's 360 s
+/// termination grace period; polling still stops immediately once the record
+/// appears or the Pod terminates.
+const HIBERNATE_RECORD_WAIT: Duration = Duration::from_secs(330);
+/// Scale-down wait for an armed hibernate stop: 30 s past the `standard` Pod's
+/// 360 s termination grace period so `wait_scaled_down` never aborts a slow
+/// hibernate before kubelet finishes Pod teardown.
+const HIBERNATE_DELETED_TIMEOUT: Duration = Duration::from_secs(390);
 const HIBERNATE_RECORD_POLL: Duration = Duration::from_millis(250);
+
+pub(super) fn scale_down_timeout(armed: Option<&ArmedHibernate>, default: Duration) -> Duration {
+    if armed.is_some() {
+        HIBERNATE_DELETED_TIMEOUT
+    } else {
+        default
+    }
+}
 /// Admission allowlist window for restoring a hibernated Sandbox on its
 /// recorded runtime/image-disk digests (`docs/dev/SANDBOX-SLEEP.md`).
 const RESTORE_ALLOW_WINDOW_DAYS: i64 = 30;
@@ -413,6 +428,29 @@ mod tests {
             StartRestorePlan::ExpiredFallback {
                 reason: "damaged-memory-file"
             }
+        );
+    }
+
+    #[test]
+    fn hibernate_wait_and_scale_down_timeouts_nest_inside_pod_grace() {
+        let pod_grace = Duration::from_secs(
+            u64::try_from(crate::sandbox::template::STANDARD_TERMINATION_GRACE_SECONDS)
+                .expect("positive grace"),
+        );
+        // 16 GiB standard hibernate budget in pod-runtime is 114 s; 64 GiB is 306 s.
+        assert!(HIBERNATE_RECORD_WAIT >= Duration::from_secs(306));
+        assert!(HIBERNATE_RECORD_WAIT < pod_grace);
+        assert!(HIBERNATE_DELETED_TIMEOUT > pod_grace);
+
+        let default = Duration::from_secs(120);
+        assert_eq!(scale_down_timeout(None, default), default);
+        let armed = ArmedHibernate {
+            reason: "maintenance",
+            pod_name: "sbx-1".into(),
+        };
+        assert_eq!(
+            scale_down_timeout(Some(&armed), default),
+            HIBERNATE_DELETED_TIMEOUT
         );
     }
 }

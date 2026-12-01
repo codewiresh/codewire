@@ -61,8 +61,10 @@ pub(crate) const OCI_PULL_IMAGE_HEADROOM_GIB: i64 = 22;
 const MAX_OCI_PULL_IMAGE_REF_BYTES: usize = 512;
 /// The one device a `standard` Pod is given, by the node's device plugin.
 pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
-/// The runtime bounds the guest's power-off at 45 s, inside this.
-const TERMINATION_GRACE_SECONDS: i64 = 60;
+/// Bounds normal power-off (45 s) and SIGTERM hibernation across the full
+/// `standard` memory range (up to 64 GiB: 306 s hibernate budget plus kubelet
+/// teardown margin).
+pub(crate) const TERMINATION_GRACE_SECONDS: i64 = 360;
 const IMAGE_DISK_VOLUME: &str = "image-disk";
 /// The share of the Sandbox's volume its filesystem keeps for itself, which
 /// the VM process cannot use: it is not root, so ext4's reserved blocks are

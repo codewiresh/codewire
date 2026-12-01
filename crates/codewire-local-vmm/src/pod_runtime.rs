@@ -84,10 +84,8 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a restored daemon has to re-bind and send `rebind-ok\n` before
 /// falling back to a clean cold boot from disks (#6647).
 const REBIND_TIMEOUT: Duration = Duration::from_secs(90);
-/// Inside the Pod's 60 s grace: the guest powers off, else the VMM stops.
+/// Inside the Pod's termination grace: the guest powers off, else the VMM stops.
 const STOP_TIMEOUT: Duration = Duration::from_secs(45);
-/// Grace budget for writing a hibernate memory image on SIGTERM.
-const HIBERNATE_TIMEOUT: Duration = Duration::from_secs(45);
 const EXIT_POLL: Duration = Duration::from_millis(500);
 const GENERATION_NAME: &str = "pod-generation";
 
@@ -1355,8 +1353,11 @@ async fn perform_hibernate(
     let failure_reason: Option<&'static str> = if hibernate::is_valid_runtime_image_digest(
         &runtime_digest,
     ) {
-        match tokio::time::timeout(HIBERNATE_TIMEOUT, runner.hibernate(running, Uuid::new_v4()))
-            .await
+        match tokio::time::timeout(
+            hibernate::hibernate_timeout(settings.memory_mib),
+            runner.hibernate(running, Uuid::new_v4()),
+        )
+        .await
         {
             Ok(Ok(hib)) => {
                 let record = hibernate::build_record(

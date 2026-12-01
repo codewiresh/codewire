@@ -100,7 +100,7 @@ use crate::state::{
 
 mod boot_seed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod egress_control;
 mod egress_status;
 mod front_door;

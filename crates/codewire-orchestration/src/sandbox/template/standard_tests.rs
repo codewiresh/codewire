@@ -118,7 +118,7 @@ fn a_standard_workspace_is_one_unprivileged_container_of_the_runtime_image() {
         json!({ "allowPrivilegeEscalation": false, "capabilities": { "drop": ["ALL"] } })
     );
     assert_eq!(pod["automountServiceAccountToken"], false);
-    assert_eq!(pod["terminationGracePeriodSeconds"], 60);
+    assert_eq!(pod["terminationGracePeriodSeconds"], 360);
     // The Pod resolves nothing.
     assert_eq!(pod["dnsPolicy"], "None");
     assert_eq!(

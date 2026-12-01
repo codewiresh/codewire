@@ -33,8 +33,10 @@ use crate::state::{
 
 /// One hook exchange, connect to reply.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Writing the memory: a base, plus a second for every GiB.
+/// Writing the memory: a base, plus 4 seconds for every GiB (~256 MiB/s
+/// floor for encrypted LINSTOR/DRBD volumes).
 const SNAPSHOT_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+const SNAPSHOT_SECONDS_PER_GIB: u64 = 4;
 
 /// What one capture left in `checkpoints/out-<operation>`.
 #[derive(Debug, Clone)]
@@ -345,8 +347,9 @@ fn host_time_ns() -> Result<u64, RunnerError> {
     .map_err(|_| RunnerError::Checkpoint("the host clock is out of range"))
 }
 
-fn snapshot_timeout(memory_mib: u32) -> Duration {
-    SNAPSHOT_BASE_TIMEOUT + Duration::from_secs(u64::from(memory_mib).div_ceil(1024))
+pub(crate) fn snapshot_timeout(memory_mib: u32) -> Duration {
+    SNAPSHOT_BASE_TIMEOUT
+        + Duration::from_secs(u64::from(memory_mib).div_ceil(1024) * SNAPSHOT_SECONDS_PER_GIB)
 }
 
 /// Clone `source` into the new `destination` (0600) by reflink only: a copy
@@ -444,9 +447,10 @@ mod tests {
 
     #[test]
     fn memory_writes_get_more_time_for_more_memory() {
-        assert_eq!(snapshot_timeout(512), Duration::from_secs(31));
-        assert_eq!(snapshot_timeout(4096), Duration::from_secs(34));
-        assert_eq!(snapshot_timeout(65_536), Duration::from_secs(94));
+        assert_eq!(snapshot_timeout(512), Duration::from_secs(34));
+        assert_eq!(snapshot_timeout(4096), Duration::from_secs(46));
+        assert_eq!(snapshot_timeout(16_384), Duration::from_secs(94));
+        assert_eq!(snapshot_timeout(65_536), Duration::from_secs(286));
     }
 
     #[test]

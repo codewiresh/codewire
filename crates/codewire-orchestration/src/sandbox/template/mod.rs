@@ -31,9 +31,11 @@ mod naming;
 mod network;
 mod runtime_policy;
 mod standard;
-#[cfg(test)]
-pub(crate) use standard::workspace_pvc_target_gib;
 pub(crate) use standard::workspace_pvc_target_gib_for_image_source;
+#[cfg(test)]
+pub(crate) use standard::{
+    TERMINATION_GRACE_SECONDS as STANDARD_TERMINATION_GRACE_SECONDS, workspace_pvc_target_gib,
+};
 mod workspace;
 mod workspace_flush;
 

@@ -366,7 +366,12 @@ pub async fn handle_environment_stop(
             let result = authority
                 .run_while_authoritative_for_states(
                     STOP_MUTATION_STATES,
-                    runtime.wait_scaled_down(&claim, &backend.pod_name, &previous, DELETED_TIMEOUT),
+                    runtime.wait_scaled_down(
+                        &claim,
+                        &backend.pod_name,
+                        &previous,
+                        hibernate::scale_down_timeout(armed_hibernate.as_ref(), DELETED_TIMEOUT),
+                    ),
                 )
                 .await;
             scaled_down_token.cancel();
