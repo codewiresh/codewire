@@ -86,6 +86,7 @@ mod tests {
     mod membership_revocations;
     mod network_policies;
     mod network_policy_web;
+    mod node_maintenance_hibernate;
     mod nullable_environment_preset_id;
     mod oauth_sign_in;
     mod oauth_sign_in_id;
@@ -131,9 +132,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0076.
+    // (which equals the 41-migration history it replaced), 0002 to 0077.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "c6d80bbe5074b929b3338fa1a10600cae507f86ed8ff28d2398b96f45c519b5e";
+        "76033ca052c0f8ab43823ffad47472862c81368fcd98c2f824e2d55eec45908d";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -307,6 +308,8 @@ mod tests {
     const APPLIED_NULLABLE_ENVIRONMENT_PRESET_ID_CHECKSUM: &str = "cc4c771d0b576670fe97205abeccd4567e6b9b9d6f18862e3e3c4a5c63340a3777684d8ce82ed0d3381d6de23cd6ab96";
     // SHA-384 of 0076_environment_restart_pending_cause.sql (#5997).
     const APPLIED_ENVIRONMENT_RESTART_PENDING_CAUSE_CHECKSUM: &str = "1d39104990527a2c6c25302bd8a757940fc131c2fb8d62f9fef1dea4652ebc7b84fcb622f5af3f98e63c488800616820";
+    // SHA-384 of 0077_node_maintenance_hibernate.sql.
+    const APPLIED_NODE_MAINTENANCE_HIBERNATE_CHECKSUM: &str = "12cd3d095beefc68e88375e8382abf188579b8a3d05e2cbcf22a6bbc95cbbe48fc42e6561ab1172a23166e2cddd87413";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1464,6 +1467,7 @@ mod tests {
             (74, APPLIED_SECRET_PROJECT_ENVIRONMENTS_CHECKSUM),
             (75, APPLIED_NULLABLE_ENVIRONMENT_PRESET_ID_CHECKSUM),
             (76, APPLIED_ENVIRONMENT_RESTART_PENDING_CAUSE_CHECKSUM),
+            (77, APPLIED_NODE_MAINTENANCE_HIBERNATE_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1494,12 +1498,12 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 76
+                first.len() == 77
                     && first.iter().map(|migration| migration.0).eq([
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                         22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76
+                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77
                     ])
                     && first.iter().all(|migration| migration.2)
             );

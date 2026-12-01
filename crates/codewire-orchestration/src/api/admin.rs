@@ -32,6 +32,7 @@ pub mod credit;
 mod credit_database_tests;
 #[cfg(test)]
 mod dedicated_cpu_database_tests;
+pub mod node_maintenance;
 #[cfg(test)]
 mod quota_database_tests;
 pub mod sandbox_counts;

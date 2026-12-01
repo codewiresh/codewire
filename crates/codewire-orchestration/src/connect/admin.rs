@@ -10,26 +10,31 @@ use buffa_types::{Duration, Struct, Timestamp, Value};
 use codewire_admin_proto::codewire::admin::v1::{
     AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminService,
     AuditLogEntry as ProtoAuditLogEntry, ClearOrganizationEnvironmentQuotaRequest,
-    ClearOrganizationEnvironmentQuotaResponse, CreditLedgerEntry as ProtoCreditLedgerEntry,
+    ClearOrganizationEnvironmentQuotaResponse, CompleteNodeMaintenanceRequest,
+    CompleteNodeMaintenanceResponse, CreditLedgerEntry as ProtoCreditLedgerEntry,
     EnvironmentLifecycleJournalEntry, EnvironmentQuota as ProtoEnvironmentQuota,
     EnvironmentStartupTiming, FeedbackEntry as ProtoFeedbackEntry, FeedbackSender,
     GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
     GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest,
     GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest,
-    GetEnvironmentStartupTimingsResponse, GetOrganizationEnvironmentQuotaRequest,
+    GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest,
+    GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest,
     GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest,
     GetOrganizationOverviewResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
     ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest,
     ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse,
     ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse,
     ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest,
-    ListStandardRuntimeOrganizationsResponse, NodeCapacity, NodeReservedCapacity, NodeUsedCapacity,
+    ListStandardRuntimeOrganizationsResponse, NodeCapacity,
+    NodeMaintenanceRun as ProtoNodeMaintenanceRun,
+    NodeMaintenanceSandbox as ProtoNodeMaintenanceSandbox, NodeReservedCapacity, NodeUsedCapacity,
     Organization as ProtoOrganization, OrganizationApiKey as ProtoOrganizationApiKey,
     OrganizationBilling as ProtoOrganizationBilling,
     OrganizationEnvironmentUsage as ProtoOrganizationEnvironmentUsage,
     OrganizationMember as ProtoOrganizationMember,
     OrganizationSandboxCounts as ProtoOrganizationSandboxCounts,
-    OrganizationSubscription as ProtoOrganizationSubscription, SandboxCounts as ProtoSandboxCounts,
+    OrganizationSubscription as ProtoOrganizationSubscription, PrepareNodeMaintenanceRequest,
+    PrepareNodeMaintenanceResponse, SandboxCounts as ProtoSandboxCounts,
     SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse,
     SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse,
     SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse,
@@ -587,6 +592,101 @@ impl AdminService for AdminConnectService {
             unsuspended_organization_ids: unsuspension.unsuspended_organizations,
             ..Default::default()
         })
+    }
+
+    async fn prepare_node_maintenance(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, PrepareNodeMaintenanceRequest>,
+    ) -> ServiceResult<PrepareNodeMaintenanceResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let run = admin::node_maintenance::prepare_node_maintenance_core(
+            &self.state,
+            &actor.user_id,
+            request.node_name,
+            request.estimated_minutes,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(PrepareNodeMaintenanceResponse {
+            run: Some(proto_node_maintenance_run(run)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_node_maintenance_status(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetNodeMaintenanceStatusRequest>,
+    ) -> ServiceResult<GetNodeMaintenanceStatusResponse> {
+        let request = request.view();
+        let run =
+            admin::node_maintenance::get_node_maintenance_status_core(&self.state, request.run_id)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(GetNodeMaintenanceStatusResponse {
+            run: Some(proto_node_maintenance_run(run)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn complete_node_maintenance(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, CompleteNodeMaintenanceRequest>,
+    ) -> ServiceResult<CompleteNodeMaintenanceResponse> {
+        let request = request.view();
+        let run =
+            admin::node_maintenance::complete_node_maintenance_core(&self.state, request.run_id)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(CompleteNodeMaintenanceResponse {
+            run: Some(proto_node_maintenance_run(run)).into(),
+            ..Default::default()
+        })
+    }
+}
+
+fn proto_node_maintenance_run(
+    run: admin::node_maintenance::NodeMaintenanceRunView,
+) -> ProtoNodeMaintenanceRun {
+    ProtoNodeMaintenanceRun {
+        run_id: run.run_id.to_string(),
+        node_name: run.node_name,
+        state: run.state.as_str().to_owned(),
+        estimated_minutes: run.estimated_minutes,
+        created_at: Some(Timestamp {
+            seconds: run.created_at.timestamp(),
+            nanos: i32::try_from(run.created_at.timestamp_subsec_nanos()).unwrap_or(0),
+            ..Default::default()
+        })
+        .into(),
+        completed_at: run
+            .completed_at
+            .map(|at| Timestamp {
+                seconds: at.timestamp(),
+                nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+                ..Default::default()
+            })
+            .into(),
+        sandboxes: run
+            .sandboxes
+            .into_iter()
+            .map(|s| ProtoNodeMaintenanceSandbox {
+                environment_id: s.environment_id,
+                organization_id: s.organization_id,
+                environment_name: s.environment_name,
+                runtime_profile: s.runtime_profile,
+                action: s.action.as_str().to_owned(),
+                phase: s.phase.as_str().to_owned(),
+                error_message: s.error_message,
+                ..Default::default()
+            })
+            .collect(),
+        remaining_node_pods: run.remaining_node_pods,
+        remaining_warm_pool_pods: run.remaining_warm_pool_pods,
+        ..Default::default()
     }
 }
 

@@ -45,9 +45,10 @@ disk.
 mark on a running Sandbox ([`IDLE-STOP.md`](IDLE-STOP.md), "The suspend"):
 
 - The stored lifecycle state is `stopped` (`desired_state = 'stopped'`), and
-  the Sandbox carries `hibernated_at`, `hibernate_reason` (`idle` or `user`),
-  and its hibernate metadata record (runtime image digest, image disk
-  reference, image disk id, build id, VMM sha256, and restore generation).
+  the Sandbox carries `hibernated_at`, `hibernate_reason` (`idle`, `user`, or
+  `maintenance`), and its hibernate metadata record (runtime image digest,
+  image disk reference, image disk id, build id, VMM sha256, and restore
+  generation).
 - Every existing stop-safe invariant (Pod deleted, workspace binding released,
   running/paused billing session closed, stop/destroy fencing) applies without
   a new lifecycle state machine branch, and clients older than hibernate see
@@ -332,6 +333,36 @@ headroom) at the organization rate card's storage rate
 `#5782`). No rate is hardcoded in code, and nothing the guest says moves a
 second between billing rates. See [`BILLING.md`](BILLING.md), "A hibernated
 stretch".
+
+## Node maintenance hibernate and auto-resume
+
+Before rebooting a metal Sandbox node for planned maintenance, the operator
+prepares the node through `AdminService.PrepareNodeMaintenance`:
+
+1. **Discovery & warm-pool clearance.** Cordoning the node lets warm-pool
+   hygiene delete idle `cw-pool-*` pods pinned to that node. Orchestration
+   lists every live Sandbox Pod on the node, separating `standard` Sandboxes
+   (hibernatable) from non-`standard` Sandboxes (reported as unsupported so
+   the operator can handle them explicitly).
+2. **Pre-maintenance user notification.** For each affected `standard`
+   Sandbox, orchestration records a batch entry (`node_maintenance_runs` /
+   `node_maintenance_sandboxes`) and queues a `starting` notification email
+   via `node_maintenance_emails` (delivered by `codewire-idp`) telling the
+   owner the node is restarting (~5 min) and no processes will be lost.
+   Dashboard and CLI immediately show `hibernated (maintenance)` once the
+   hibernate completes.
+3. **Hibernate.** Orchestration requests `hibernate_maintenance` for each
+   running `standard` Sandbox on the node so each writes its VM memory and
+   device state to its encrypted LINSTOR PVC and exits cleanly. Once all
+   hibernations finish and no node-pinned Pods remain, `scripts/upgrade-node`
+   proceeds with the reboot and post-boot storage/network acceptance.
+4. **Auto-resume & post-maintenance notification.** After the node uncordons,
+   `AdminService.CompleteNodeMaintenance` auto-starts **only** the Sandboxes
+   recorded in that maintenance run that are still `hibernated` with
+   `hibernate_reason = 'maintenance'` (never waking Sandboxes that were
+   already user- or idle-hibernated). Once each Sandbox reaches `running`,
+   orchestration queues a `resumed` email (processes intact) or a `fallback`
+   email if restore had to cold-boot from disks.
 
 ## What a person sees
 

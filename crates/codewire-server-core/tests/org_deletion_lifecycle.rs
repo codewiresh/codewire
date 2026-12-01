@@ -2029,6 +2029,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // #3609).
             "host_environment_ssh_host_keys:cascade",
             "identity_minting_stops:cascade",
+            // Maintenance batch membership goes with its environment (0077).
+            "node_maintenance_sandboxes:cascade",
             "platform_environment_access_bindings:cascade",
             "platform_environment_network_policies:cascade",
             // An attached interception CA goes with its environment (0032,

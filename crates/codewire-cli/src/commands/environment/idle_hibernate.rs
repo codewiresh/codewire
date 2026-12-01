@@ -62,6 +62,11 @@ pub(crate) fn hibernated_notice(environment: &Environment) -> Option<String> {
             codewire_project::idle_stop_words(environment.idle_hibernate_seconds)
         ),
         Some("idle") => "Hibernated after being idle.".to_owned(),
+        Some("maintenance") => {
+            return Some(format!(
+                "Hibernated for scheduled node maintenance. Processes and files are saved and will restore automatically (or run `cw start {name}` once maintenance finishes)."
+            ));
+        }
         _ => "Hibernated to its encrypted volume.".to_owned(),
     };
     Some(format!(

@@ -982,6 +982,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         hibernate_reason: match environment.hibernate_reason.as_str() {
             "idle" => "idle",
             "user" => "user",
+            "maintenance" => "maintenance",
             _ => "",
         },
         hibernated_at: environment

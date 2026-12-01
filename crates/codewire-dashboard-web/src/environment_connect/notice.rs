@@ -220,6 +220,10 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
                 format!(
                     "Hibernated after being idle{when}. Processes and files are saved and will restore on Start."
                 )
+            } else if row.hibernate_reason == "maintenance" {
+                format!(
+                    "Hibernated for scheduled node maintenance{when}. Processes and files are saved and will restore automatically."
+                )
             } else {
                 format!(
                     "Hibernated{when}. Processes and files are saved and will restore on Start."

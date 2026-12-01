@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -105,6 +105,15 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def unsuspend_account(self, request: UnsuspendAccountRequest, ctx: RequestContext[UnsuspendAccountRequest, UnsuspendAccountResponse]) -> UnsuspendAccountResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def prepare_node_maintenance(self, request: PrepareNodeMaintenanceRequest, ctx: RequestContext[PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse]) -> PrepareNodeMaintenanceResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_node_maintenance_status(self, request: GetNodeMaintenanceStatusRequest, ctx: RequestContext[GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse]) -> GetNodeMaintenanceStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_node_maintenance(self, request: CompleteNodeMaintenanceRequest, ctx: RequestContext[CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse]) -> CompleteNodeMaintenanceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -360,6 +369,36 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.unsuspend_account,
+                ),
+                "/codewire.admin.v1.AdminService/PrepareNodeMaintenance": Endpoint.unary(
+                    method=MethodInfo(
+                        name="PrepareNodeMaintenance",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=PrepareNodeMaintenanceRequest,
+                        output=PrepareNodeMaintenanceResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.prepare_node_maintenance,
+                ),
+                "/codewire.admin.v1.AdminService/GetNodeMaintenanceStatus": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GetNodeMaintenanceStatus",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetNodeMaintenanceStatusRequest,
+                        output=GetNodeMaintenanceStatusResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.get_node_maintenance_status,
+                ),
+                "/codewire.admin.v1.AdminService/CompleteNodeMaintenance": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteNodeMaintenance",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=CompleteNodeMaintenanceRequest,
+                        output=CompleteNodeMaintenanceResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_node_maintenance,
                 ),
             },
             interceptors=interceptors,
@@ -905,6 +944,66 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def prepare_node_maintenance(
+        self,
+        request: PrepareNodeMaintenanceRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> PrepareNodeMaintenanceResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="PrepareNodeMaintenance",
+                service_name="codewire.admin.v1.AdminService",
+                input=PrepareNodeMaintenanceRequest,
+                output=PrepareNodeMaintenanceResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def get_node_maintenance_status(
+        self,
+        request: GetNodeMaintenanceStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> GetNodeMaintenanceStatusResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetNodeMaintenanceStatus",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetNodeMaintenanceStatusRequest,
+                output=GetNodeMaintenanceStatusResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def complete_node_maintenance(
+        self,
+        request: CompleteNodeMaintenanceRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteNodeMaintenanceResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteNodeMaintenance",
+                service_name="codewire.admin.v1.AdminService",
+                input=CompleteNodeMaintenanceRequest,
+                output=CompleteNodeMaintenanceResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class AdminServiceSync(Protocol):
     def get_stats(self, request: GetStatsRequest, ctx: RequestContext[GetStatsRequest, GetStatsResponse]) -> GetStatsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -976,6 +1075,15 @@ class AdminServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def unsuspend_account(self, request: UnsuspendAccountRequest, ctx: RequestContext[UnsuspendAccountRequest, UnsuspendAccountResponse]) -> UnsuspendAccountResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def prepare_node_maintenance(self, request: PrepareNodeMaintenanceRequest, ctx: RequestContext[PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse]) -> PrepareNodeMaintenanceResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_node_maintenance_status(self, request: GetNodeMaintenanceStatusRequest, ctx: RequestContext[GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse]) -> GetNodeMaintenanceStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_node_maintenance(self, request: CompleteNodeMaintenanceRequest, ctx: RequestContext[CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse]) -> CompleteNodeMaintenanceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -1229,6 +1337,36 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.unsuspend_account,
+                ),
+                "/codewire.admin.v1.AdminService/PrepareNodeMaintenance": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="PrepareNodeMaintenance",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=PrepareNodeMaintenanceRequest,
+                        output=PrepareNodeMaintenanceResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.prepare_node_maintenance,
+                ),
+                "/codewire.admin.v1.AdminService/GetNodeMaintenanceStatus": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GetNodeMaintenanceStatus",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetNodeMaintenanceStatusRequest,
+                        output=GetNodeMaintenanceStatusResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.get_node_maintenance_status,
+                ),
+                "/codewire.admin.v1.AdminService/CompleteNodeMaintenance": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteNodeMaintenance",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=CompleteNodeMaintenanceRequest,
+                        output=CompleteNodeMaintenanceResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_node_maintenance,
                 ),
             },
             interceptors=interceptors,
@@ -1745,6 +1883,63 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=UnsuspendAccountRequest,
                 output=UnsuspendAccountResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def prepare_node_maintenance(
+        self,
+        request: PrepareNodeMaintenanceRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> PrepareNodeMaintenanceResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="PrepareNodeMaintenance",
+                service_name="codewire.admin.v1.AdminService",
+                input=PrepareNodeMaintenanceRequest,
+                output=PrepareNodeMaintenanceResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def get_node_maintenance_status(
+        self,
+        request: GetNodeMaintenanceStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> GetNodeMaintenanceStatusResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetNodeMaintenanceStatus",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetNodeMaintenanceStatusRequest,
+                output=GetNodeMaintenanceStatusResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def complete_node_maintenance(
+        self,
+        request: CompleteNodeMaintenanceRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteNodeMaintenanceResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteNodeMaintenance",
+                service_name="codewire.admin.v1.AdminService",
+                input=CompleteNodeMaintenanceRequest,
+                output=CompleteNodeMaintenanceResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

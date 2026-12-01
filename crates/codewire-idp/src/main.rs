@@ -267,6 +267,12 @@ async fn serve() -> anyhow::Result<()> {
         idp_cfg.operator_email.clone(),
         &idp_cfg.frontend_url,
     );
+    codewire_idp::maintenance_email::spawn(
+        pool.clone(),
+        std::sync::Arc::new(codewire_idp::maintenance_email::EmailMaintenanceMailer(
+            email.clone(),
+        )),
+    );
     let two_factor_replacement = codewire_idp::two_factor::replacement_router(
         pool.clone(),
         cfg.session_secret.clone(),

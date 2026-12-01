@@ -736,3 +736,81 @@ class UnsuspendAccountResponse(_message.Message):
     account_id: str
     unsuspended_organization_ids: _containers.RepeatedScalarFieldContainer[str]
     def __init__(self, account_id: _Optional[str] = ..., unsuspended_organization_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class NodeMaintenanceSandbox(_message.Message):
+    __slots__ = ("environment_id", "organization_id", "environment_name", "runtime_profile", "action", "phase", "error_message")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_NAME_FIELD_NUMBER: _ClassVar[int]
+    RUNTIME_PROFILE_FIELD_NUMBER: _ClassVar[int]
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    organization_id: str
+    environment_name: str
+    runtime_profile: str
+    action: str
+    phase: str
+    error_message: str
+    def __init__(self, environment_id: _Optional[str] = ..., organization_id: _Optional[str] = ..., environment_name: _Optional[str] = ..., runtime_profile: _Optional[str] = ..., action: _Optional[str] = ..., phase: _Optional[str] = ..., error_message: _Optional[str] = ...) -> None: ...
+
+class NodeMaintenanceRun(_message.Message):
+    __slots__ = ("run_id", "node_name", "state", "estimated_minutes", "created_at", "completed_at", "sandboxes", "remaining_node_pods", "remaining_warm_pool_pods")
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    NODE_NAME_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_MINUTES_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    COMPLETED_AT_FIELD_NUMBER: _ClassVar[int]
+    SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    REMAINING_NODE_PODS_FIELD_NUMBER: _ClassVar[int]
+    REMAINING_WARM_POOL_PODS_FIELD_NUMBER: _ClassVar[int]
+    run_id: str
+    node_name: str
+    state: str
+    estimated_minutes: int
+    created_at: _timestamp_pb2.Timestamp
+    completed_at: _timestamp_pb2.Timestamp
+    sandboxes: _containers.RepeatedCompositeFieldContainer[NodeMaintenanceSandbox]
+    remaining_node_pods: int
+    remaining_warm_pool_pods: int
+    def __init__(self, run_id: _Optional[str] = ..., node_name: _Optional[str] = ..., state: _Optional[str] = ..., estimated_minutes: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., sandboxes: _Optional[_Iterable[_Union[NodeMaintenanceSandbox, _Mapping]]] = ..., remaining_node_pods: _Optional[int] = ..., remaining_warm_pool_pods: _Optional[int] = ...) -> None: ...
+
+class PrepareNodeMaintenanceRequest(_message.Message):
+    __slots__ = ("node_name", "estimated_minutes")
+    NODE_NAME_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_MINUTES_FIELD_NUMBER: _ClassVar[int]
+    node_name: str
+    estimated_minutes: int
+    def __init__(self, node_name: _Optional[str] = ..., estimated_minutes: _Optional[int] = ...) -> None: ...
+
+class PrepareNodeMaintenanceResponse(_message.Message):
+    __slots__ = ("run",)
+    RUN_FIELD_NUMBER: _ClassVar[int]
+    run: NodeMaintenanceRun
+    def __init__(self, run: _Optional[_Union[NodeMaintenanceRun, _Mapping]] = ...) -> None: ...
+
+class GetNodeMaintenanceStatusRequest(_message.Message):
+    __slots__ = ("run_id",)
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    run_id: str
+    def __init__(self, run_id: _Optional[str] = ...) -> None: ...
+
+class GetNodeMaintenanceStatusResponse(_message.Message):
+    __slots__ = ("run",)
+    RUN_FIELD_NUMBER: _ClassVar[int]
+    run: NodeMaintenanceRun
+    def __init__(self, run: _Optional[_Union[NodeMaintenanceRun, _Mapping]] = ...) -> None: ...
+
+class CompleteNodeMaintenanceRequest(_message.Message):
+    __slots__ = ("run_id",)
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    run_id: str
+    def __init__(self, run_id: _Optional[str] = ...) -> None: ...
+
+class CompleteNodeMaintenanceResponse(_message.Message):
+    __slots__ = ("run",)
+    RUN_FIELD_NUMBER: _ClassVar[int]
+    run: NodeMaintenanceRun
+    def __init__(self, run: _Optional[_Union[NodeMaintenanceRun, _Mapping]] = ...) -> None: ...

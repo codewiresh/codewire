@@ -104,6 +104,15 @@ const (
 	// AdminServiceUnsuspendAccountProcedure is the fully-qualified name of the AdminService's
 	// UnsuspendAccount RPC.
 	AdminServiceUnsuspendAccountProcedure = "/codewire.admin.v1.AdminService/UnsuspendAccount"
+	// AdminServicePrepareNodeMaintenanceProcedure is the fully-qualified name of the AdminService's
+	// PrepareNodeMaintenance RPC.
+	AdminServicePrepareNodeMaintenanceProcedure = "/codewire.admin.v1.AdminService/PrepareNodeMaintenance"
+	// AdminServiceGetNodeMaintenanceStatusProcedure is the fully-qualified name of the AdminService's
+	// GetNodeMaintenanceStatus RPC.
+	AdminServiceGetNodeMaintenanceStatusProcedure = "/codewire.admin.v1.AdminService/GetNodeMaintenanceStatus"
+	// AdminServiceCompleteNodeMaintenanceProcedure is the fully-qualified name of the AdminService's
+	// CompleteNodeMaintenance RPC.
+	AdminServiceCompleteNodeMaintenanceProcedure = "/codewire.admin.v1.AdminService/CompleteNodeMaintenance"
 )
 
 // AdminServiceClient is a client for the codewire.admin.v1.AdminService service.
@@ -209,6 +218,21 @@ type AdminServiceClient interface {
 	// nothing suspension revoked or stopped: the person signs in again and
 	// creates new API keys, and environments stay stopped.
 	UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error)
+	// PrepareNodeMaintenance discovers live Sandboxes on a node, queues
+	// pre-maintenance notifications for affected owners, and requests
+	// hibernate_maintenance on every running standard Sandbox on that node so
+	// the node can be rebooted without losing in-memory processes.
+	PrepareNodeMaintenance(context.Context, *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error)
+	// GetNodeMaintenanceStatus refreshes and returns the state of a node
+	// maintenance run, including per-Sandbox hibernate/resume progress and
+	// remaining live Pods on the node. Because polling advances run/sandbox
+	// progress and queues post-maintenance emails, it is intentionally not
+	// marked NO_SIDE_EFFECTS.
+	GetNodeMaintenanceStatus(context.Context, *connect.Request[v1.GetNodeMaintenanceStatusRequest]) (*connect.Response[v1.GetNodeMaintenanceStatusResponse], error)
+	// CompleteNodeMaintenance auto-starts every Sandbox hibernated by the named
+	// maintenance run that is still hibernated with reason 'maintenance', and
+	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
+	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the codewire.admin.v1.AdminService service. By
@@ -379,6 +403,24 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("UnsuspendAccount")),
 			connect.WithClientOptions(opts...),
 		),
+		prepareNodeMaintenance: connect.NewClient[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse](
+			httpClient,
+			baseURL+AdminServicePrepareNodeMaintenanceProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("PrepareNodeMaintenance")),
+			connect.WithClientOptions(opts...),
+		),
+		getNodeMaintenanceStatus: connect.NewClient[v1.GetNodeMaintenanceStatusRequest, v1.GetNodeMaintenanceStatusResponse](
+			httpClient,
+			baseURL+AdminServiceGetNodeMaintenanceStatusProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("GetNodeMaintenanceStatus")),
+			connect.WithClientOptions(opts...),
+		),
+		completeNodeMaintenance: connect.NewClient[v1.CompleteNodeMaintenanceRequest, v1.CompleteNodeMaintenanceResponse](
+			httpClient,
+			baseURL+AdminServiceCompleteNodeMaintenanceProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -408,6 +450,9 @@ type adminServiceClient struct {
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
 	suspendAccount                    *connect.Client[v1.SuspendAccountRequest, v1.SuspendAccountResponse]
 	unsuspendAccount                  *connect.Client[v1.UnsuspendAccountRequest, v1.UnsuspendAccountResponse]
+	prepareNodeMaintenance            *connect.Client[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse]
+	getNodeMaintenanceStatus          *connect.Client[v1.GetNodeMaintenanceStatusRequest, v1.GetNodeMaintenanceStatusResponse]
+	completeNodeMaintenance           *connect.Client[v1.CompleteNodeMaintenanceRequest, v1.CompleteNodeMaintenanceResponse]
 }
 
 // GetStats calls codewire.admin.v1.AdminService.GetStats.
@@ -540,6 +585,21 @@ func (c *adminServiceClient) UnsuspendAccount(ctx context.Context, req *connect.
 	return c.unsuspendAccount.CallUnary(ctx, req)
 }
 
+// PrepareNodeMaintenance calls codewire.admin.v1.AdminService.PrepareNodeMaintenance.
+func (c *adminServiceClient) PrepareNodeMaintenance(ctx context.Context, req *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error) {
+	return c.prepareNodeMaintenance.CallUnary(ctx, req)
+}
+
+// GetNodeMaintenanceStatus calls codewire.admin.v1.AdminService.GetNodeMaintenanceStatus.
+func (c *adminServiceClient) GetNodeMaintenanceStatus(ctx context.Context, req *connect.Request[v1.GetNodeMaintenanceStatusRequest]) (*connect.Response[v1.GetNodeMaintenanceStatusResponse], error) {
+	return c.getNodeMaintenanceStatus.CallUnary(ctx, req)
+}
+
+// CompleteNodeMaintenance calls codewire.admin.v1.AdminService.CompleteNodeMaintenance.
+func (c *adminServiceClient) CompleteNodeMaintenance(ctx context.Context, req *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error) {
+	return c.completeNodeMaintenance.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the codewire.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// GetStats returns global environment counts and current-month usage totals.
@@ -643,6 +703,21 @@ type AdminServiceHandler interface {
 	// nothing suspension revoked or stopped: the person signs in again and
 	// creates new API keys, and environments stay stopped.
 	UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error)
+	// PrepareNodeMaintenance discovers live Sandboxes on a node, queues
+	// pre-maintenance notifications for affected owners, and requests
+	// hibernate_maintenance on every running standard Sandbox on that node so
+	// the node can be rebooted without losing in-memory processes.
+	PrepareNodeMaintenance(context.Context, *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error)
+	// GetNodeMaintenanceStatus refreshes and returns the state of a node
+	// maintenance run, including per-Sandbox hibernate/resume progress and
+	// remaining live Pods on the node. Because polling advances run/sandbox
+	// progress and queues post-maintenance emails, it is intentionally not
+	// marked NO_SIDE_EFFECTS.
+	GetNodeMaintenanceStatus(context.Context, *connect.Request[v1.GetNodeMaintenanceStatusRequest]) (*connect.Response[v1.GetNodeMaintenanceStatusResponse], error)
+	// CompleteNodeMaintenance auto-starts every Sandbox hibernated by the named
+	// maintenance run that is still hibernated with reason 'maintenance', and
+	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
+	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -809,6 +884,24 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("UnsuspendAccount")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServicePrepareNodeMaintenanceHandler := connect.NewUnaryHandler(
+		AdminServicePrepareNodeMaintenanceProcedure,
+		svc.PrepareNodeMaintenance,
+		connect.WithSchema(adminServiceMethods.ByName("PrepareNodeMaintenance")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceGetNodeMaintenanceStatusHandler := connect.NewUnaryHandler(
+		AdminServiceGetNodeMaintenanceStatusProcedure,
+		svc.GetNodeMaintenanceStatus,
+		connect.WithSchema(adminServiceMethods.ByName("GetNodeMaintenanceStatus")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceCompleteNodeMaintenanceHandler := connect.NewUnaryHandler(
+		AdminServiceCompleteNodeMaintenanceProcedure,
+		svc.CompleteNodeMaintenance,
+		connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceGetStatsProcedure:
@@ -859,6 +952,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSuspendAccountHandler.ServeHTTP(w, r)
 		case AdminServiceUnsuspendAccountProcedure:
 			adminServiceUnsuspendAccountHandler.ServeHTTP(w, r)
+		case AdminServicePrepareNodeMaintenanceProcedure:
+			adminServicePrepareNodeMaintenanceHandler.ServeHTTP(w, r)
+		case AdminServiceGetNodeMaintenanceStatusProcedure:
+			adminServiceGetNodeMaintenanceStatusHandler.ServeHTTP(w, r)
+		case AdminServiceCompleteNodeMaintenanceProcedure:
+			adminServiceCompleteNodeMaintenanceHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -962,4 +1061,16 @@ func (UnimplementedAdminServiceHandler) SuspendAccount(context.Context, *connect
 
 func (UnimplementedAdminServiceHandler) UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.UnsuspendAccount is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) PrepareNodeMaintenance(context.Context, *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.PrepareNodeMaintenance is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) GetNodeMaintenanceStatus(context.Context, *connect.Request[v1.GetNodeMaintenanceStatusRequest]) (*connect.Response[v1.GetNodeMaintenanceStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.GetNodeMaintenanceStatus is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.CompleteNodeMaintenance is not implemented"))
 }

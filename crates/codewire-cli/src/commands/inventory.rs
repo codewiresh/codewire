@@ -1231,10 +1231,10 @@ fn state_cell(entry: &UnifiedEnvironmentListEntry, now: chrono::DateTime<chrono:
             "suspended".to_owned()
         }
     } else if entry.hibernated {
-        if entry.hibernate_reason.as_deref() == Some("idle") {
-            "hibernated (idle)".to_owned()
-        } else {
-            "hibernated".to_owned()
+        match entry.hibernate_reason.as_deref() {
+            Some("idle") => "hibernated (idle)".to_owned(),
+            Some("maintenance") => "hibernated (maintenance)".to_owned(),
+            _ => "hibernated".to_owned(),
         }
     } else if entry.restart.restarted && !entry.restart.recorded() {
         format!("{} (restarted)", display_str(&entry.state))

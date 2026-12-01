@@ -32,6 +32,7 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
 | `standard-hibernate` | not yet observed | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
+| `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
@@ -604,6 +605,40 @@ restore cannot happen (fallback)" (`#6647`).
     paths are additionally verified by unit tests in
     `codewire-local-vmm::pod_runtime::hibernate`. All scratch sandboxes were
     removed with `cw rm --yes`.
+
+## `standard-hibernate-maintenance`: a node maintenance restart hibernates, notifies, reboots, and resumes with processes intact
+
+Contract: [`docs/dev/SANDBOX-SLEEP.md`](../dev/SANDBOX-SLEEP.md), "Node
+maintenance hibernate and auto-resume".
+
+- **Entry points:** `AdminService.PrepareNodeMaintenance`,
+  `AdminService.GetNodeMaintenanceStatus`,
+  `AdminService.CompleteNodeMaintenance`, the infrastructure node-upgrade
+  workflow, `cw ls`, `cw info`, dashboard notice, and transactional email
+  notifications.
+- **States to exercise:**
+  - a running `standard` Sandbox on the target node with an in-memory process;
+  - an already user-hibernated `standard` Sandbox on the same node (must stay
+    hibernated after maintenance completes);
+  - pre-maintenance `starting` notification queued for affected owners;
+  - post-reboot auto-resume restoring exact PID and RAM-only state, plus
+    `resumed` notification queued.
+- **Driving it:**
+  1. Start a scratch `standard` Sandbox with a RAM-only stateful daemon and
+     record its PID and nonce.
+  2. Call `PrepareNodeMaintenance` for the node; confirm the Sandbox moves to
+     `hibernated` with `HibernateReason: maintenance` and a `starting`
+     notification is queued.
+  3. Reboot the node through the infrastructure node-upgrade workflow (or
+     complete maintenance after Pod removal and uncordon).
+  4. Call `CompleteNodeMaintenance`; confirm the Sandbox restores into a new
+     Pod UID with the exact same PID and RAM-only state, a `resumed`
+     notification is queued, and any pre-existing user-hibernated Sandbox
+     remains hibernated.
+- **Proof:** unchanged PID and RAM-only state across maintenance, distinct
+  Pod UID, `starting` and `resumed` outbox records, and non-maintenance
+  hibernated Sandboxes untouched.
+- **Observed:** not yet observed.
 
 ## `standard-direct-udp`: a `standard` sandbox establishes a direct UDP WireGuard path in broker mode
 

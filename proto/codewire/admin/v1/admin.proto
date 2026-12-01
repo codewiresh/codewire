@@ -179,6 +179,27 @@ service AdminService {
   // creates new API keys, and environments stay stopped.
   rpc UnsuspendAccount(UnsuspendAccountRequest)
       returns (UnsuspendAccountResponse);
+
+  // PrepareNodeMaintenance discovers live Sandboxes on a node, queues
+  // pre-maintenance notifications for affected owners, and requests
+  // hibernate_maintenance on every running standard Sandbox on that node so
+  // the node can be rebooted without losing in-memory processes.
+  rpc PrepareNodeMaintenance(PrepareNodeMaintenanceRequest)
+      returns (PrepareNodeMaintenanceResponse);
+
+  // GetNodeMaintenanceStatus refreshes and returns the state of a node
+  // maintenance run, including per-Sandbox hibernate/resume progress and
+  // remaining live Pods on the node. Because polling advances run/sandbox
+  // progress and queues post-maintenance emails, it is intentionally not
+  // marked NO_SIDE_EFFECTS.
+  rpc GetNodeMaintenanceStatus(GetNodeMaintenanceStatusRequest)
+      returns (GetNodeMaintenanceStatusResponse);
+
+  // CompleteNodeMaintenance auto-starts every Sandbox hibernated by the named
+  // maintenance run that is still hibernated with reason 'maintenance', and
+  // leaves pre-existing user- or idle-hibernated Sandboxes untouched.
+  rpc CompleteNodeMaintenance(CompleteNodeMaintenanceRequest)
+      returns (CompleteNodeMaintenanceResponse);
 }
 
 message GetStatsRequest {}
@@ -707,4 +728,57 @@ message UnsuspendAccountResponse {
   string account_id = 1;
   // The organizations whose suspension was cleared.
   repeated string unsuspended_organization_ids = 2;
+}
+
+message NodeMaintenanceSandbox {
+  string environment_id = 1;
+  string organization_id = 2;
+  string environment_name = 3;
+  string runtime_profile = 4;
+  // "hibernate" for standard Sandboxes; "unsupported" for non-standard ones.
+  string action = 5;
+  // "pending", "hibernating", "hibernated", "resuming", "resumed", "fallback", or "failed".
+  string phase = 6;
+  string error_message = 7;
+}
+
+message NodeMaintenanceRun {
+  string run_id = 1;
+  string node_name = 2;
+  // "preparing", "ready", "resuming", "completed", or "cancelled".
+  string state = 3;
+  int32 estimated_minutes = 4;
+  google.protobuf.Timestamp created_at = 5;
+  optional google.protobuf.Timestamp completed_at = 6;
+  repeated NodeMaintenanceSandbox sandboxes = 7;
+  // Remaining live workspace or warm-pool Pods currently scheduled on the node.
+  int64 remaining_node_pods = 8;
+  // Remaining idle warm-pool Pods on the node (cleared automatically once cordoned).
+  int64 remaining_warm_pool_pods = 9;
+}
+
+message PrepareNodeMaintenanceRequest {
+  string node_name = 1;
+  // Estimated downtime in minutes shown in user notifications (defaults to 5).
+  int32 estimated_minutes = 2;
+}
+
+message PrepareNodeMaintenanceResponse {
+  NodeMaintenanceRun run = 1;
+}
+
+message GetNodeMaintenanceStatusRequest {
+  string run_id = 1;
+}
+
+message GetNodeMaintenanceStatusResponse {
+  NodeMaintenanceRun run = 1;
+}
+
+message CompleteNodeMaintenanceRequest {
+  string run_id = 1;
+}
+
+message CompleteNodeMaintenanceResponse {
+  NodeMaintenanceRun run = 1;
 }

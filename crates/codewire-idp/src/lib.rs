@@ -35,6 +35,7 @@ pub mod jwk;
 pub mod jwk_envelope;
 pub mod keys;
 mod mail_limit;
+pub mod maintenance_email;
 pub mod oauth;
 pub mod operator_notice;
 pub mod password_add;
