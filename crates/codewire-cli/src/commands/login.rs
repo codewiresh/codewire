@@ -61,43 +61,54 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
     };
 
     let (credentials, user) = login_with_device(&client).await?;
-    let bearer = credentials
-        .bearer_token()
-        .context("validate OAuth access token")?;
-    let login_platform = config::ResolvedPlatformConfig::static_token(
-        server_url.clone(),
-        bearer.expose_secret(),
-        false,
-        None,
-    )
-    .with_deployment_ca(pinned_platform.deployment_ca().cloned());
-    let orgs = organization_client(&login_platform)?
-        .list_orgs()
-        .await
-        .context("list organizations after login")?;
-    let org_resolution = resolve_login_org(&orgs, configured_org.as_deref(), args.org.as_deref())?;
-    let org_resolution = match org_resolution {
-        LoginOrgResolution::SelectionRequired if stdin_is_interactive() => {
-            LoginOrgResolution::Selected(prompt_select_org(&orgs)?.clone())
-        }
-        resolution => resolution,
-    };
-    let default_org = match &org_resolution {
-        LoginOrgResolution::Selected(org) => Some(org.id.as_str()),
-        LoginOrgResolution::NoOrganizations | LoginOrgResolution::SelectionRequired => None,
-    };
-
-    let pin = ca
-        .map(|(ca, pem)| config::save_deployment_ca(&paths.platform_config_dir, &ca, &pem))
-        .transpose()?;
-    save_login(
-        &paths,
-        &server_url,
+    let FinishedLogin {
+        orgs,
+        org_resolution,
+        pin,
+    } = match finish_login_with(
+        &client,
         &credentials,
-        default_org,
-        &user,
-        pin.as_ref(),
-    )?;
+        LoginOrgChoice {
+            configured_org: configured_org.as_deref(),
+            requested_org: args.org.as_deref(),
+            interactive: stdin_is_interactive(),
+        },
+        |bearer| {
+            let server_url = server_url.clone();
+            let deployment_ca = pinned_platform.deployment_ca().cloned();
+            let token = bearer.expose_secret().to_owned();
+            async move {
+                let login_platform =
+                    config::ResolvedPlatformConfig::static_token(server_url, token, false, None)
+                        .with_deployment_ca(deployment_ca);
+                organization_client(&login_platform)?.list_orgs().await
+            }
+        },
+        |orgs| Ok(prompt_select_org(orgs)?.clone()),
+        |default_org| {
+            let pin = ca
+                .as_ref()
+                .map(|(ca, pem)| config::save_deployment_ca(&paths.platform_config_dir, ca, pem))
+                .transpose()?;
+            save_login(
+                &paths,
+                &server_url,
+                &credentials,
+                default_org,
+                &user,
+                pin.as_ref(),
+            )?;
+            Ok(pin)
+        },
+    )
+    .await
+    {
+        Ok(finished) => finished,
+        Err((error, revocation)) => {
+            eprintln!("{}", revocation.notice());
+            return Err(error);
+        }
+    };
     if pin.is_none() {
         config::delete_deployment_ca(&paths.platform_config_dir)?;
     }
@@ -107,6 +118,135 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
         crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();
     eprintln!("{}", login_outcome(&org_resolution, &orgs, style));
     Ok(())
+}
+
+/// Outcome of revoking a device-flow sign-in that was issued by the server
+/// but not saved locally.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnsavedLoginRevocation {
+    /// The server revoked the sign-in's refresh and access tokens.
+    Revoked,
+    /// The server did not confirm the sign-in ended.
+    NotConfirmed {
+        reason: String,
+        access_token_expires_at_unix: u64,
+    },
+}
+
+impl UnsavedLoginRevocation {
+    pub(crate) fn notice(&self) -> String {
+        match self {
+            Self::Revoked => {
+                "Sign-in was not saved; the server ended the issued sign-in.".to_owned()
+            }
+            Self::NotConfirmed {
+                reason,
+                access_token_expires_at_unix,
+            } => {
+                let until = i64::try_from(*access_token_expires_at_unix)
+                    .ok()
+                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                    .map(|expiry| format!(" until {}", expiry.format("%Y-%m-%d %H:%M UTC")))
+                    .unwrap_or_default();
+                format!(
+                    "Sign-in was not saved, and the server did not confirm it ended: {reason}. \
+                     Its access token stays valid{until}, and its refresh token until it expires on the server."
+                )
+            }
+        }
+    }
+}
+
+/// Revoke a sign-in issued by the device flow that was not saved locally,
+/// so an aborted or failed `cw login` does not leave a live session on the
+/// user's account (#6365).
+pub(crate) async fn revoke_unsaved_login(
+    client: &OAuthClient,
+    credentials: &OAuthCredentials,
+) -> UnsavedLoginRevocation {
+    match client.revoke_credentials(credentials).await {
+        Ok(()) => UnsavedLoginRevocation::Revoked,
+        Err(error) => {
+            let reason = match error {
+                codewire_client::AuthClientError::Request(error)
+                    if error.is_connect() || error.is_timeout() =>
+                {
+                    "the server could not be reached".to_owned()
+                }
+                error => error.to_string(),
+            };
+            UnsavedLoginRevocation::NotConfirmed {
+                reason,
+                access_token_expires_at_unix: credentials.expires_at_unix(),
+            }
+        }
+    }
+}
+
+struct LoginOrgChoice<'a> {
+    configured_org: Option<&'a str>,
+    requested_org: Option<&'a str>,
+    interactive: bool,
+}
+
+struct FinishedLogin {
+    orgs: Vec<OrgWithRole>,
+    org_resolution: LoginOrgResolution,
+    pin: Option<config::PinnedCa>,
+}
+
+/// Complete `cw login` after `credentials` have been issued by the server.
+/// Any failure before `save` succeeds revokes `credentials` server-side and
+/// returns the revocation outcome alongside the original error (#6365).
+async fn finish_login_with<ListOrgs, ListFut, PickOrg, Save>(
+    client: &OAuthClient,
+    credentials: &OAuthCredentials,
+    org_choice: LoginOrgChoice<'_>,
+    list_orgs: ListOrgs,
+    pick_org: PickOrg,
+    save: Save,
+) -> Result<FinishedLogin, (anyhow::Error, UnsavedLoginRevocation)>
+where
+    ListOrgs: FnOnce(&codewire_client::BearerToken) -> ListFut,
+    ListFut: std::future::Future<Output = anyhow::Result<Vec<OrgWithRole>>>,
+    PickOrg: FnOnce(&[OrgWithRole]) -> anyhow::Result<OrgWithRole>,
+    Save: FnOnce(Option<&str>) -> anyhow::Result<Option<config::PinnedCa>>,
+{
+    let attempt = async {
+        let bearer = credentials
+            .bearer_token()
+            .context("validate OAuth access token")?;
+        let orgs = list_orgs(&bearer)
+            .await
+            .context("list organizations after login")?;
+        let org_resolution =
+            resolve_login_org(&orgs, org_choice.configured_org, org_choice.requested_org)?;
+        let org_resolution = match org_resolution {
+            LoginOrgResolution::SelectionRequired if org_choice.interactive => {
+                LoginOrgResolution::Selected(pick_org(&orgs)?)
+            }
+            resolution => resolution,
+        };
+        let default_org = match &org_resolution {
+            LoginOrgResolution::Selected(org) => Some(org.id.as_str()),
+            LoginOrgResolution::NoOrganizations | LoginOrgResolution::SelectionRequired => None,
+        };
+        let pin = save(default_org)?;
+        Ok::<FinishedLogin, anyhow::Error>(FinishedLogin {
+            orgs,
+            org_resolution,
+            pin,
+        })
+    }
+    .await;
+
+    match attempt {
+        Ok(finished) => Ok(finished),
+        Err(error) => {
+            let revocation = revoke_unsaved_login(client, credentials).await;
+            Err((error, revocation))
+        }
+    }
 }
 
 /// What `cw login` says once the sign-in is saved. The sign-in has
@@ -228,6 +368,9 @@ fn login_tls_hint(error: codewire_client::AuthClientError, pinned: bool) -> anyh
         (false, _) => anyhow::Error::new(error),
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod reach_tests {

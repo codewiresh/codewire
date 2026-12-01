@@ -286,14 +286,34 @@ pub(crate) async fn login_with_device(
             let credentials = client
                 .credentials_from_device_token(poll)
                 .context("validate OAuth device token")?;
-            let user = client
-                .userinfo(&credentials.bearer_token()?)
-                .await
-                .context("read OAuth user info")?;
-            return anyhow::Ok((credentials, user));
+            return anyhow::Ok(credentials);
         }
     };
-    super::login_screen::device_login_wait(&auth.verification_uri, &auth.user_code, polled).await
+    let credentials =
+        super::login_screen::device_login_wait(&auth.verification_uri, &auth.user_code, polled)
+            .await?;
+    let user = match fetch_device_userinfo(client, &credentials).await {
+        Ok(user) => user,
+        Err(error) => {
+            let revocation = super::login::revoke_unsaved_login(client, &credentials).await;
+            eprintln!("{}", revocation.notice());
+            return Err(error);
+        }
+    };
+    Ok((credentials, user))
+}
+
+async fn fetch_device_userinfo(
+    client: &OAuthClient,
+    credentials: &OAuthCredentials,
+) -> anyhow::Result<OAuthUserInfo> {
+    let bearer = credentials
+        .bearer_token()
+        .context("validate OAuth access token")?;
+    client
+        .userinfo(&bearer)
+        .await
+        .context("read OAuth user info")
 }
 
 /// Save a login and the account it verified. The previous account record

@@ -47,7 +47,11 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
     let (credentials, user) = login_with_device(&login_client).await?;
     eprintln!("Logged in as {}.", oauth_user_display_name(&user));
 
-    save_login(&paths, &server_url, &credentials, None, &user, None)?;
+    if let Err(error) = save_login(&paths, &server_url, &credentials, None, &user, None) {
+        let revocation = super::login::revoke_unsaved_login(&login_client, &credentials).await;
+        eprintln!("{}", revocation.notice());
+        return Err(error);
+    }
 
     let authed_platform = config::ResolvedPlatformConfig::oauth_credentials(
         server_url.clone(),
