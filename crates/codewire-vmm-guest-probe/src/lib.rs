@@ -25,6 +25,7 @@ mod newc;
 mod progress;
 mod seed;
 mod setup;
+pub mod setup_log;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod skill_snapshot;

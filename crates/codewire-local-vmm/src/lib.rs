@@ -87,6 +87,8 @@ pub mod process_end;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process_peer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod setup_log;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor_client;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor_config;

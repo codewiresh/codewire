@@ -386,6 +386,7 @@ pub async fn serve_runner(config: RunnerEntrypointConfig) -> Result<(), RunnerSe
         .open_generation(&config.artifact_generation)
         .await
         .map_err(|_| RunnerServiceError::ArtifactStore)?;
+    let engine_state_root = config.engine_state_root.clone();
     let runner = CloudHypervisorRunner::from_admitted(config.engine_state_root, artifacts)?;
     // If a prior runner died, Cloud Hypervisor received PDEATHSIG. Reconcile
     // the exact persisted process identity anyway before this runner accepts
@@ -405,6 +406,7 @@ pub async fn serve_runner(config: RunnerEntrypointConfig) -> Result<(), RunnerSe
     let service = RunnerRpc {
         state: Arc::new(Mutex::new(RunnerState {
             environment_id: config.environment_id,
+            engine_state_root,
             artifact_generation: config.artifact_generation,
             runner,
             generation_access: None,
@@ -560,6 +562,7 @@ impl RetirementState {
 
 struct RunnerState {
     environment_id: Uuid,
+    engine_state_root: PathBuf,
     artifact_generation: String,
     runner: CloudHypervisorRunner,
     // Declared before running so teardown revokes lookup before dropping VM
@@ -1161,6 +1164,18 @@ impl EnvironmentRunnerService for RunnerRpc {
                 Some(&failure),
                 started,
             );
+            if matches!(
+                failure.guest_stage,
+                Some(GuestBootStage::WorkspaceFailed | GuestBootStage::SetupFailed)
+            ) {
+                persist_guest_setup_log(
+                    &state.engine_state_root,
+                    environment_id,
+                    &running,
+                    std::time::Duration::from_millis(1500),
+                )
+                .await;
+            }
             generation_access.revoke();
             let _ = running.stop().await;
             state.state = v1::EnvironmentState::Error;
@@ -1171,6 +1186,15 @@ impl EnvironmentRunnerService for RunnerRpc {
                 state.cw_runtime_catalog_generation(),
             )?;
             return Err(failure.status);
+        }
+        if running.restore_report().is_none() {
+            persist_guest_setup_log(
+                &state.engine_state_root,
+                environment_id,
+                &running,
+                std::time::Duration::from_millis(500),
+            )
+            .await;
         }
         if running.discard_one_boot_inputs().is_err() {
             self.log_start_failure(
@@ -1682,6 +1706,30 @@ impl GuestProgressValidator {
     }
 }
 
+async fn persist_guest_setup_log(
+    engine_state_root: &std::path::Path,
+    environment_id: Uuid,
+    running: &RunningVm,
+    timeout: std::time::Duration,
+) {
+    let target = GuestProgressTarget::from_running(running);
+    let Some(record) = crate::setup_log::fetch_guest_setup_log(
+        &target.hybrid,
+        target.vm_id,
+        target.generation,
+        target.token.as_str(),
+        timeout,
+    )
+    .await
+    else {
+        return;
+    };
+    if let Ok(engine) = PrivateRoot::open(engine_state_root) {
+        // Best effort: persisting the setup log never changes VM start outcome.
+        let _ = crate::setup_log::write_environment_setup_log(&engine, environment_id, &record);
+    }
+}
+
 async fn stream_guest_progress(
     target: GuestProgressTarget,
     sender: mpsc::Sender<GuestProgressUpdate>,
@@ -1813,6 +1861,7 @@ mod tests {
         let rpc = RunnerRpc {
             state: Arc::new(Mutex::new(RunnerState {
                 environment_id,
+                engine_state_root: parent.path().join("engine"),
                 artifact_generation: "synthetic".into(),
                 runner,
                 generation_access: None,

@@ -886,6 +886,36 @@ authentication: a disk's integrity rests on the runner's private store, or in a
 create or saved state names it. Existing VMs, snapshots and checkpoints keep
 their combined root disk.
 
+### Setup logs
+
+When a local VM runs a workspace `install_command` or `startup_script` (#5475),
+the guest captures its exit status and a strictly size-bounded tail of its
+combined stdout and stderr (the last 64 KiB). The host runner retrieves that
+bounded record over the authenticated boot progress vsock channel and stores it
+in a separate mode `0600` file inside the user's mode `0700` local VM state
+directory (`~/.codewire/native-v1/engine/setup-logs/`), never in the structured
+host diagnostic logs (`supervisor.log` / `runner-*.log`), which continue to
+hold closed codes and identifiers only.
+
+- On a failed `cw create --local` or `cw start --local`, `cw` prints the exit
+  status and the last lines of the failed setup command (UTF-8 lossy, with
+  terminal control characters sanitized), and points to `cw logs ENV --setup`.
+  When a failed create rolls back its environment, the failed create's `0600`
+  setup log is kept under the environment's name until a later create of that
+  name succeeds or fails again.
+- `cw logs ENV --setup` (and `cw --local logs ENV --setup`) reads the stored
+  `0600` setup log on both Linux and macOS without starting the supervisor,
+  printing the exit status and sanitized output.
+- **Security note:** the setup log contains only stdout/stderr printed by the
+  user's own `install_command` or `startup_script`. Keeping it strictly bounded
+  (64 KiB), stored mode `0600` inside the user's own mode `0700` local VM state
+  directory on their own machine, never transmitted off-machine, never mixed
+  into structured host diagnostic logs, and shown only to that local user on
+  failed `cw create`/`cw start` or `cw logs --setup` (with terminal control
+  characters sanitized) preserves the host diagnostic log boundary. Application
+  secrets and credentials should not be echoed by setup commands; provider
+  credentials stay outside the VM behind the credential proxy.
+
 ### Sleep
 
 Target, not shipped (`#5529`): a local VM on Linux can **suspend** in memory

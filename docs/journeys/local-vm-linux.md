@@ -14,6 +14,7 @@ Updated 2026-12-01.
 | `linux-vm-systemd` | not yet observed (#6880) |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
+| `linux-vm-setup-logs` | not yet observed (#5475) |
 
 ## `linux-vm-image-disk`: one shared image disk per image (#4646)
 
@@ -94,4 +95,20 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   - `/try` and `/try/frame` return 200 with exact `COOP`, `COEP` and `CSP` headers, `sandbox="allow-scripts"` without `allow-same-origin`, and no `set-cookie`;
   - `/try/assets/{*path}` answers `206 Partial Content` on valid ranges, `416 Range Not Satisfiable` on invalid ranges, and `200 OK` with empty body on `HEAD`;
   - `/docs` keeps `DOCS_CSP` without `'wasm-unsafe-eval'`.
+- **Observed:** not yet observed.
+
+## `linux-vm-setup-logs`: failed `install_command` / startup script tail and `cw logs --setup` (#5475)
+
+- **Entry points:** `cw create --local`, `cw start --local`, `cw logs ENV --setup`.
+- **States to exercise:**
+  - a local VM create whose `install_command` fails with a known exit code and distinct stdout/stderr lines;
+  - verifying `cw create --local` prints the exit status, the last lines of the command's output (sanitized for terminal control characters), and hints `cw logs ENV --setup`;
+  - reading the stored `0600` setup log afterwards with `cw logs ENV --setup` (and `cw --local logs ENV --setup`) even after failed-create rollback;
+  - verifying `runner-*.log` / `supervisor.log` still contain only closed codes and identifiers (no guest output);
+  - verifying output larger than 64 KiB is truncated to the bounded 64 KiB tail.
+- **Driving it:** run `cw create --local <name> --install 'echo marker; exit 42'` in an isolated `CODEWIRE_NATIVE_STATE_ROOT`, then `cw logs <name> --setup`.
+- **Proof:**
+  - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup`;
+  - `cw logs <name> --setup` returns exit status `42` and the `marker` line;
+  - setup log file is mode `0600` inside a mode `0700` `setup-logs/` directory and never appears in `logs/runner-*.log` or `logs/supervisor.log`.
 - **Observed:** not yet observed.

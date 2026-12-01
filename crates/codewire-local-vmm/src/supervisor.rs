@@ -3412,6 +3412,9 @@ impl Supervisor {
                 &self.root,
                 &diagnostic_log::runner_log_name(environment_id),
             );
+            if let Ok(engine) = PrivateRoot::open(&self.config.engine_root()) {
+                crate::setup_log::remove_environment_setup_log(&engine, environment_id);
+            }
             ssh::remove_host_key(&self.config.root, environment_id);
             // A deleted environment selects nothing, so its policy can go too.
             self.core()

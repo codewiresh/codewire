@@ -27,6 +27,15 @@ impl Supervisor {
                 // runner's name: what the failed start said is kept (#5238).
                 if let Some(environment_id) = rollback.environment_id {
                     diagnostic_log::keep_failed_create_log(&self.root, environment_id, name);
+                    if let Ok(engine) =
+                        crate::host::path::PrivateRoot::open(&self.config.engine_root())
+                    {
+                        crate::setup_log::keep_failed_create_setup_log(
+                            &engine,
+                            environment_id,
+                            name,
+                        );
+                    }
                 }
                 self.run_delete_operation(name, &rollback, recovering).await
             }
@@ -44,6 +53,9 @@ impl Supervisor {
     ) -> Result<(), SupervisorError> {
         self.core().complete_operation(operation, result)?;
         diagnostic_log::remove_log(&self.root, &diagnostic_log::failed_create_log_name(name));
+        if let Ok(engine) = crate::host::path::PrivateRoot::open(&self.config.engine_root()) {
+            crate::setup_log::remove_failed_create_setup_log(&engine, name);
+        }
         Ok(())
     }
 }

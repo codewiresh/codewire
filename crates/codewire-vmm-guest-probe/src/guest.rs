@@ -80,6 +80,7 @@ mod network_status;
 mod network_topology;
 use network_topology::{verify_boot_topology, verify_isolated_tun};
 mod oci_config;
+mod setup_capture;
 mod shutdown;
 mod systemd_init;
 mod vm_only;
@@ -1399,6 +1400,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
                         deadline,
                         hosted::workload_listener(),
                         daemon_scope.as_ref(),
+                        None,
                     )
                 }) {
                 Ok(workload) => workload,
@@ -1420,10 +1422,19 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
             deadline,
             None,
             daemon_scope.as_ref(),
+            None,
         )
     }) {
         Ok(startup) => startup,
-        Err(error) => return fail_workspace_init("workspace-startup-failed", error),
+        Err(error) => {
+            setup_capture::write_container_setup_log(&crate::setup_log::SetupLogRecord {
+                phase: crate::setup_log::SetupPhase::Startup,
+                status: crate::setup_log::SetupExitStatus::FailedToStart,
+                truncated: false,
+                output: b"failed to start workspace startup script\n".to_vec(),
+            });
+            return fail_workspace_init("workspace-startup-failed", error);
+        }
     };
     drop(daemon_scope);
     ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
@@ -1760,15 +1771,25 @@ fn run_workspace_install(
         plan.install_command.clone(),
     ];
     let channel = bootstrap.channel(BootstrapPhase::Install, deadline)?;
-    let child = spawn_workspace_process_with_projection(
+    let (mut output_reader, output_writer) = setup_capture::create_output_pipe()?;
+    let child = spawn_workspace_process(
         plan,
         &arguments,
         &plan.session_cwd,
         "start workspace install command",
         channel,
         deadline,
+        None,
+        None,
+        Some(&output_writer),
     )?;
-    wait_workspace_install(child, deadline, &POWEROFF_REQUESTED)
+    drop(output_writer);
+    wait_workspace_install(
+        child,
+        Some(&mut output_reader),
+        deadline,
+        &POWEROFF_REQUESTED,
+    )
 }
 
 fn ensure_workspace_start_active(deadline: Instant, canceled: &AtomicBool) -> Result<()> {
@@ -1782,16 +1803,26 @@ fn ensure_workspace_start_active(deadline: Instant, canceled: &AtomicBool) -> Re
 
 fn wait_workspace_install(
     mut child: std::process::Child,
+    mut output_reader: Option<&mut File>,
     deadline: Instant,
     canceled: &AtomicBool,
 ) -> Result<()> {
+    let mut tail = crate::setup_log::BoundedTail::new(crate::setup_log::MAX_SETUP_LOG_BYTES);
+    let mut exit_status = None;
     let result = (|| {
         loop {
+            if let Some(reader) = output_reader.as_deref_mut() {
+                setup_capture::drain_nonblocking(reader, &mut tail);
+            }
             ensure_workspace_start_active(deadline, canceled)?;
             if let Some(status) = child
                 .try_wait()
                 .context("observe workspace install command")?
             {
+                if let Some(reader) = output_reader.as_deref_mut() {
+                    setup_capture::drain_nonblocking(reader, &mut tail);
+                }
+                exit_status = Some(setup_capture::exit_status_from_std(status));
                 ensure_workspace_start_active(deadline, canceled)?;
                 ensure!(status.success(), "workspace install command failed");
                 return Ok(());
@@ -1799,13 +1830,19 @@ fn wait_workspace_install(
             thread::sleep(Duration::from_millis(20));
         }
     })();
-    // The shell and ordinary descendants use their own process group. On any
-    // failure, kill that exact group and reap the shell within the existing
-    // stop bound. An unkillable task fails container startup; the outer guard
-    // then tears down the entire runc/PID namespace rather than reporting Ready.
     if result.is_err() {
         stop_workspace_install(&mut child)?;
+        if let Some(reader) = output_reader {
+            setup_capture::drain_nonblocking(reader, &mut tail);
+        }
     }
+    let (output, truncated) = tail.into_parts();
+    setup_capture::write_container_setup_log(&crate::setup_log::SetupLogRecord {
+        phase: crate::setup_log::SetupPhase::Install,
+        status: exit_status.unwrap_or(crate::setup_log::SetupExitStatus::FailedToStart),
+        truncated,
+        output,
+    });
     result
 }
 
@@ -1856,28 +1893,8 @@ fn start_workspace_script<T>(
 
 /// Bootstrap owner supplies an already-authorized private channel, not values.
 /// The final workspace-exec (after identity/capability drop) owns the recipient.
-fn spawn_workspace_process_with_projection(
-    plan: &WorkspacePlan,
-    arguments: &[String],
-    working_directory: &str,
-    action: &'static str,
-    projection_channel: Option<UnixStream>,
-    deadline: Instant,
-) -> Result<std::process::Child> {
-    spawn_workspace_process(
-        plan,
-        arguments,
-        working_directory,
-        action,
-        projection_channel,
-        deadline,
-        None,
-        None,
-    )
-}
-
-/// As [`spawn_workspace_process_with_projection`], and `listener`, when given,
-/// as descriptor 9 with output to the log pipe: only the hosted workload's.
+/// When `listener` is given, passes it as descriptor 9 with output to the log
+/// pipe (only for the hosted workload).
 #[allow(clippy::too_many_arguments)]
 fn spawn_workspace_process(
     plan: &WorkspacePlan,
@@ -1888,6 +1905,7 @@ fn spawn_workspace_process(
     deadline: Instant,
     listener: Option<std::os::fd::RawFd>,
     cgroup_procs: Option<&File>,
+    captured_output: Option<&File>,
 ) -> Result<std::process::Child> {
     let (program, remaining) = arguments
         .split_first()
@@ -1924,13 +1942,24 @@ fn spawn_workspace_process(
     } else {
         Command::new(program)
     };
+    let (stdout_stdio, stderr_stdio) = if let Some(writer) = captured_output {
+        (
+            Stdio::from(writer.try_clone().context("clone setup stdout pipe")?),
+            Stdio::from(writer.try_clone().context("clone setup stderr pipe")?),
+        )
+    } else {
+        (
+            hosted_ingress::workload_output(listener),
+            hosted_ingress::workload_output(listener),
+        )
+    };
     command
         .args(remaining)
         .env_clear()
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(hosted_ingress::workload_output(listener))
-        .stderr(hosted_ingress::workload_output(listener));
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio);
     for entry in &runtime_path_environment(&plan.environment, Path::new(CW_RUNTIME_ROOT).is_dir()) {
         let (key, value) = entry
             .split_once('=')
@@ -3113,6 +3142,12 @@ async fn serve_boot_progress_connection(
     .await
     .context("guest progress request timed out")?
     .context("read guest progress request")?;
+    if &request[..8] == crate::setup_log::SETUP_LOG_REQUEST_MAGIC {
+        return setup_capture::serve_setup_log_connection(
+            stream, &request, vm_id, generation, token,
+        )
+        .await;
+    }
     let request = ProgressRequest::decode(&request).context("decode guest progress request")?;
     ensure!(
         request.vm_id == vm_id && request.generation == generation,
@@ -4725,6 +4760,7 @@ fn spawn_workspace_container(
 ) -> Result<std::process::Child> {
     prepare_runc_log()?;
     let runc_stderr = prepare_runc_stderr()?;
+    setup_capture::prepare_guest_setup_log()?;
     record_boot_stage("runc-launching")?;
     let (mut readiness, readiness_writer) =
         UnixStream::pair().context("create trusted workspace readiness channel")?;
@@ -4826,6 +4862,12 @@ fn spawn_workspace_container(
             WorkspaceReadiness::Ready => {}
             WorkspaceReadiness::Failed(stage) => {
                 record_boot_stage(stage)?;
+                if matches!(
+                    stage,
+                    "workspace-install-failed" | "workspace-startup-failed"
+                ) {
+                    setup_capture::wait_for_setup_log_served(Duration::from_secs(2));
+                }
                 bail!("sealed workspace init reported a bounded startup failure");
             }
         }
@@ -7446,6 +7488,7 @@ mod tests {
             let pid = child.id();
             let result = wait_workspace_install(
                 child,
+                None,
                 Instant::now() + Duration::from_secs(2),
                 &AtomicBool::new(false),
             );
@@ -7480,6 +7523,7 @@ mod tests {
             let start = Instant::now();
             let result = wait_workspace_install(
                 child,
+                None,
                 start + Duration::from_millis(60),
                 &AtomicBool::new(canceled),
             );

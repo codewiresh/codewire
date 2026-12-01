@@ -625,10 +625,6 @@ async fn stop_restart_and_logs_refuse_unscoped_or_retired_selectors_before_effec
             "--tail and --raw apply to session output, not to --setup logs",
         ),
         (
-            vec!["cw", "--local", "logs", "app", "--setup"],
-            "setup logs are kept for cloud environments; a local environment shows its setup as `cw start` or `cw create` runs",
-        ),
-        (
             vec!["cw", "update"],
             "missing environment: `cw update ENV` changes an environment's secrets and credential profile; `cw upgrade` upgrades the CLI",
         ),

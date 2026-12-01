@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting
 description: "Local VMs: what their messages mean, what cw doctor local reports, and how to recover."
-updated: 2026-11-14
+updated: 2026-12-01
 weight: 6
 aliases: ["/guides/troubleshoot-local-vms"]
 ---
@@ -65,7 +65,20 @@ install the workspace image. Try another image, or a current release of the
 same one.
 
 **`create_guest_workspace_failed`**, at "Starting the VM". The image was
-installed, but the workspace could not start inside the VM.
+installed, but the workspace could not start inside the VM — for example, your
+`install_command` or `startup_script` exited non-zero. `cw create` and
+`cw start` print the exit status and the last lines of the failed command's
+output, and `cw logs ENV --setup` reads back the stored bounded tail (up to
+64 KiB, UTF-8 lossy with terminal control characters sanitized when printed).
+
+**Setup log security note.** A local VM's setup log holds only stdout and
+stderr printed by your own `install_command` or `startup_script`. It is kept
+strictly size-bounded (last 64 KiB), stored mode `0600` inside your own mode
+`0700` local VM state directory on your machine (`setup-logs/`), never sent
+off-machine, never mixed into `supervisor.log` or `runner-*.log` (which still
+hold codes and identifiers only), and shown only to you on failed
+`cw create`/`cw start` and `cw logs ENV --setup`. Avoid echoing application
+secrets in setup commands.
 
 **`start_direct_share_changed`**, at "Checking mounted folders". A directly
 mounted folder was moved, removed or replaced while the VM was stopped. Move
@@ -100,3 +113,4 @@ cw rm --local NAME --yes       # remove a VM you no longer need
 | `~/.cache/codewire/local-vmm-v1/` | the pinned runtime: hypervisor, guest kernel and root, the in-VM `cw` |
 | `~/.codewire/native-v1/` | the supervisor's state and VM disks |
 | `~/.codewire/native-v1/logs/` | `supervisor.log` and one `runner-<environment id>.log` per VM, capped at 1 MiB with one previous copy; codes and identifiers only, never secret values or guest output |
+| `~/.codewire/native-v1/engine/setup-logs/` | mode `0600` per-VM (and failed-create) setup logs: exit status and last 64 KiB of stdout/stderr from `install_command` / `startup_script`, kept strictly local for `cw logs ENV --setup` |

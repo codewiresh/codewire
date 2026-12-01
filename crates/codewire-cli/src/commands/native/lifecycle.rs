@@ -328,7 +328,12 @@ pub(super) async fn lifecycle_failure(
         None => format!("{verb} {name}"),
     };
     if !inspect {
-        return error.context(format!("couldn't {action}"));
+        let step = crate::error_report::next_step(&error);
+        let wrapped = error.context(format!("couldn't {action}"));
+        return match step {
+            Some(step) => crate::error_report::with_next_step(wrapped, step),
+            None => wrapped,
+        };
     }
     let after = match native_client().await {
         Ok(mut client) => match client.get(name).await {
@@ -510,7 +515,11 @@ pub(super) async fn run_native_start(
             progress.complete();
             Ok((environment, runtime_move_of(&completed)))
         }
-        Err(status) => Err(wait_failure(progress, "start", name, status)),
+        Err(status) => {
+            let (stage, error) = wait_failure(progress, "start", name, status);
+            let error = super::setup_logs::attach_failure_detail_from_env(error, name, None);
+            Err((stage, error))
+        }
     })
 }
 

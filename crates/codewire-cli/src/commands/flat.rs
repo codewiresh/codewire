@@ -233,29 +233,32 @@ pub(crate) async fn handle_logs(globals: &Globals, args: LogsArgs) -> anyhow::Re
         tail.is_none() && !raw,
         "--tail and --raw apply to session output, not to --setup logs"
     );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     anyhow::ensure!(
         globals.placement != Some(EnvironmentPlacement::Local),
-        "setup logs are kept for cloud environments; a local environment shows its setup as `cw start` or `cw create` runs"
+        "local VMs are not available on this platform"
     );
     let environment = match environment {
         Some(environment) => environment,
-        None => current_cloud_environment().ok_or_else(|| {
+        None => current_setup_environment(globals.placement).ok_or_else(|| {
             anyhow::anyhow!(
                 "missing environment: `cw logs ENV --setup` shows that environment's setup logs"
             )
         })?,
     };
-    // Without a placement, a local VM's name is answered as local rather
-    // than looked up, and missed, in the cloud. Only the cloud keeps setup
-    // logs, so a local supervisor that cannot be asked leaves the lookup to
-    // the cloud (#3560). Asking never starts their supervisor (#4156).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if globals.placement == Some(EnvironmentPlacement::Local) {
+        return super::native::setup_logs::print_local_setup_logs(&environment);
+    }
+    // Without a placement, a local VM's name (or a failed local create's
+    // retained setup log) is answered locally without starting the supervisor
+    // (#3560, #4156, #5475).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if globals.placement.is_none()
-        && matches!(local_environment_named(&environment).await, Ok(true))
+        && (matches!(local_environment_named(&environment).await, Ok(true))
+            || super::native::setup_logs::has_failed_create_for_name(&environment))
     {
-        anyhow::bail!(
-            "local VM {environment} keeps no setup logs: its setup shows as `cw start` or `cw create` runs, and setup logs are kept for cloud environments (`cw --cloud logs {environment} --setup`)"
-        );
+        return super::native::setup_logs::print_local_setup_logs(&environment);
     }
     operation(
         globals,
@@ -267,11 +270,16 @@ pub(crate) async fn handle_logs(globals: &Globals, args: LogsArgs) -> anyhow::Re
     .await
 }
 
-/// The selected environment when it is a cloud environment.
-fn current_cloud_environment() -> Option<String> {
+/// The selected environment when it matches the requested placement.
+fn current_setup_environment(placement: Option<EnvironmentPlacement>) -> Option<String> {
     let paths = ResolvePaths::from_env(&OsEnv).ok()?;
     let target = config::current_target(&paths.mesh_data_dir).ok()?;
-    (target.kind == "env")
+    let matches_placement = match placement {
+        Some(EnvironmentPlacement::Local) => target.kind == "native",
+        Some(EnvironmentPlacement::Platform) => target.kind == "env",
+        None => target.kind == "env" || target.kind == "native",
+    };
+    matches_placement
         .then(|| trimmed_str(&target.target_ref).map(str::to_owned))
         .flatten()
 }

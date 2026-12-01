@@ -23,6 +23,7 @@ Updated 2026-12-01.
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
 | `mac-vm-systemd` | not yet observed (#6880) | not yet observed |
+| `mac-vm-setup-logs` | not yet observed (#5475) | not yet observed |
 
 ## Before the walk
 
@@ -549,4 +550,21 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;
   - `codewire-daemon.service` reports `masked`;
   - the custom `--image` VM creates and prints `custom-ok`.
+- **Observed:** not yet observed.
+
+## 11. `mac-vm-setup-logs`: failed `install_command` / startup script tail and `cw logs --setup`
+
+Issues: #5475.
+
+- **Entry points:** `cw create --local`, `cw start --local`, `cw logs ENV --setup` on Apple silicon macOS.
+- **States to exercise:**
+  - a local VM create whose `install_command` fails with a known exit code and distinct stdout/stderr lines;
+  - verifying `cw create --local` prints the exit status, the last lines of the failed command's output (sanitized for terminal control characters), and hints `cw logs ENV --setup`;
+  - reading the stored `0600` setup log afterwards with `cw logs ENV --setup` (and `cw --local logs ENV --setup`) even after failed-create rollback;
+  - verifying `runner-*.log` / `supervisor.log` still contain only closed codes and identifiers (no guest output).
+- **Driving it:** run `cw create --local <name> --install 'echo marker; exit 42'` in an isolated `.noindex` root, then `cw logs <name> --setup`.
+- **Proof:**
+  - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup`;
+  - `cw logs <name> --setup` returns exit status `42` and the `marker` line;
+  - setup log file is mode `0600` inside a mode `0700` `setup-logs/` directory and never appears in `logs/runner-*.log` or `logs/supervisor.log`.
 - **Observed:** not yet observed.

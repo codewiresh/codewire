@@ -45,6 +45,7 @@ mod mesh_attachment;
 mod policy_view;
 mod ports;
 mod profile;
+pub(crate) mod setup_logs;
 mod snapshot_restore;
 mod sources;
 mod unsupported_options;
@@ -656,6 +657,7 @@ pub(crate) async fn create_native_environment(
         Err(status) => {
             let (stage, error) =
                 create_hint::wait_failure(&progress, &request.name, status, &image);
+            let error = setup_logs::attach_failure_detail_from_env(error, &request.name, None);
             return Err(
                 lifecycle::lifecycle_failure("create", &request.name, stage, error, false).await,
             );

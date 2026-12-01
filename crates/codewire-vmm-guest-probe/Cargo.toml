@@ -41,7 +41,7 @@ codewire-daemon-proto = { workspace = true }
 codewire-workload-secrets = { workspace = true }
 libc = "0.2"
 oci-spec = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["pipe"] }
 tar = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
