@@ -66,6 +66,10 @@ pub const HOSTED_HIBERNATE_REQUEST: &[u8; 10] = b"hibernate\n";
 /// (`docs/dev/SANDBOX-SLEEP.md`, "After a restore", #6647), telling
 /// `pod-runtime` to open Pod ports `7777`/`2222` and delete the memory file.
 pub const HOSTED_REBIND_COMPLETE_REQUEST: &[u8; 10] = b"rebind-ok\n";
+/// Sent best-effort by a hosted daemon when `CODEWIRE_TAILNET_HOST_TERMINATED=true`
+/// and `BindWorkspace` has succeeded, waking `pod-runtime`'s host-terminated
+/// tailnet to fetch the bound access grant without polling while unbound.
+pub const HOSTED_BOUND_REQUEST: &[u8; 6] = b"bound\n";
 /// Local query handled by guest init's sleep-control relay (`sleep_relay`) to
 /// check whether the connecting peer process sits inside the root-namespace
 /// `/workload` freezer cgroup via `SO_PEERCRED` + `/proc/<pid>/cgroup`
@@ -172,6 +176,13 @@ pub async fn request_hibernate() -> std::io::Result<bool> {
 #[cfg(target_os = "linux")]
 pub async fn notify_rebind_complete() -> std::io::Result<bool> {
     send_sleep_request(HOSTED_REBIND_COMPLETE_REQUEST).await
+}
+
+/// Tells the Pod's runtime that the hosted daemon's `BindWorkspace` has
+/// succeeded so the host-terminated tailnet can fetch the bound access grant.
+#[cfg(target_os = "linux")]
+pub async fn notify_bound() -> std::io::Result<bool> {
+    send_sleep_request(HOSTED_BOUND_REQUEST).await
 }
 
 /// Joins two streams byte for byte until both directions have ended, or

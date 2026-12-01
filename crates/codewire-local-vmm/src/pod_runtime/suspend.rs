@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::hosted_control::{
-    HOSTED_HIBERNATE_REQUEST, HOSTED_REBIND_COMPLETE_REQUEST, HOSTED_SUSPEND_ACCEPTED,
-    HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST,
-    HOSTED_SUSPEND_VSOCK_PORT, HostedMessage, HostedTokens,
+    HOSTED_BOUND_REQUEST, HOSTED_HIBERNATE_REQUEST, HOSTED_REBIND_COMPLETE_REQUEST,
+    HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED,
+    HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT, HostedMessage, HostedTokens,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
@@ -321,12 +321,14 @@ pub(super) async fn stop_awake<V: PausableVm, T>(
     stop.await
 }
 
-/// Listens for the guest's suspend, hibernate, and restore re-bind completion
-/// requests on vsock 7784 until the Pod ends (#5529, #6647).
+/// Listens for the guest's suspend, hibernate, restore re-bind completion, and
+/// bind-completion (`bound\n`) requests on vsock 7784 until the Pod ends
+/// (#5529, #6647, #6836).
 pub(super) fn listen<V: PausableVm>(
     vsock_socket: &Path,
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let path = super::guest_log::host_socket(vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
     // A socket left by this Pod's last boot would refuse the bind.
@@ -335,7 +337,12 @@ pub(super) fn listen<V: PausableVm>(
         _ => {}
     }
     let listener = UnixListener::bind(&path)?;
-    Ok(tokio::spawn(serve(listener, suspender, hibernate)))
+    Ok(tokio::spawn(serve(
+        listener,
+        suspender,
+        hibernate,
+        bound_notify,
+    )))
 }
 
 /// One request at a time, each at least [`ANSWER_INTERVAL`] after the last
@@ -344,6 +351,7 @@ async fn serve<V: PausableVm>(
     listener: UnixListener,
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) {
     let mut next = tokio::time::Instant::now();
     loop {
@@ -353,7 +361,9 @@ async fn serve<V: PausableVm>(
             continue;
         };
         tokio::time::sleep_until(next).await;
-        if let Err(error) = answer_with_hibernate(stream, &suspender, &hibernate).await {
+        if let Err(error) =
+            answer_with_hibernate(stream, &suspender, &hibernate, bound_notify.as_deref()).await
+        {
             eprintln!("standard runtime: the guest's sleep control request failed: {error}");
         }
         next = tokio::time::Instant::now() + ANSWER_INTERVAL;
@@ -366,20 +376,23 @@ where
     V: PausableVm,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    answer_with_hibernate(stream, suspender, &HibernateControl::normal()).await
+    answer_with_hibernate(stream, suspender, &HibernateControl::normal(), None).await
 }
 
 /// Reads one newline-terminated request line (at most 16 bytes):
 /// - `suspend\n`: pauses the VM (refused if hibernate is already armed).
 /// - `hibernate\n`: arms hibernate-on-SIGTERM (at most once; non-billing).
 /// - `rebind-ok\n`: signals post-restore re-bind complete (at most once, only
-///   while actively restoring).
+///   while actively restoring), and notifies `bound_notify` when present.
+/// - `bound\n`: notifies `bound_notify` (storing a permit if not yet awaited)
+///   so host-terminated tailnet fetches the bound access grant immediately.
 ///
 /// Anything else is closed unanswered.
 pub(super) async fn answer_with_hibernate<V, S>(
     mut stream: S,
     suspender: &Suspender<V>,
     hibernate: &HibernateControl,
+    bound_notify: Option<&tokio::sync::Notify>,
 ) -> Result<(), PodRuntimeError>
 where
     V: PausableVm,
@@ -407,7 +420,17 @@ where
     }
     if line.as_slice() == HOSTED_REBIND_COMPLETE_REQUEST {
         let accepted = hibernate.signal_rebind_ok();
+        if accepted && let Some(notify) = bound_notify {
+            notify.notify_one();
+        }
         write_control_reply(&mut stream, accepted).await;
+        return Ok(());
+    }
+    if line.as_slice() == HOSTED_BOUND_REQUEST {
+        if let Some(notify) = bound_notify {
+            notify.notify_one();
+        }
+        write_control_reply(&mut stream, bound_notify.is_some()).await;
         return Ok(());
     }
     Ok(())

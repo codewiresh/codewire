@@ -45,8 +45,8 @@ pub struct HostTailnetContext {
     pub hosted_paths: HostedPaths,
     /// Wakes a suspended VM before connecting to guest SSH over vsock.
     pub wake_vm: WakeVmFn,
-    /// Notified on Pod published-port (`7777`/`2222`) ingress or hibernate
-    /// `rebind-ok` so the host tailnet queries `BindWorkspace` only once bound.
+    /// Notified on guest `bound`/`rebind-ok` or Pod published-port (`7777`/`2222`)
+    /// ingress so the host tailnet queries `BindWorkspace` only once bound.
     pub bound_notify: Arc<Notify>,
     /// Signals `true` when the VM exits, hibernates, or falls back from restore.
     pub shutdown: watch::Receiver<bool>,

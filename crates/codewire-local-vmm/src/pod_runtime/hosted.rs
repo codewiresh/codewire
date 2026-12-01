@@ -275,15 +275,16 @@ pub(super) async fn hand_over(
 }
 
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,
-/// `rebind-ok`) and guest log forwarding. Opened immediately on both cold and
-/// restored boots without opening Pod TCP ports `7777`/`2222`.
+/// `rebind-ok`, `bound`) and guest log forwarding. Opened immediately on both
+/// cold and restored boots without opening Pod TCP ports `7777`/`2222`.
 pub(super) fn open_control_channels<V: PausableVm>(
     vsock_socket: &Path,
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
     Ok(vec![
-        super::suspend::listen(vsock_socket, suspender, hibernate)?,
+        super::suspend::listen(vsock_socket, suspender, hibernate, bound_notify)?,
         super::guest_log::forward(vsock_socket)?,
     ])
 }

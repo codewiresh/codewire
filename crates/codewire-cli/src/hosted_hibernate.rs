@@ -356,6 +356,9 @@ impl HibernatePlatform for HostedHibernate {
                     }
                     Ok(false) => {
                         tracing::warn!(attempt, "Pod runtime refused rebind-ok notification");
+                        if hosted_access::tailnet_host_terminated_from_env() {
+                            tokio::spawn(hosted_access::notify_host_tailnet_bound());
+                        }
                         return;
                     }
                     Err(error) => {

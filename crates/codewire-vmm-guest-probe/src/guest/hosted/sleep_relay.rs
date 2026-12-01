@@ -6,7 +6,7 @@
 //! each caller's `SO_PEERCRED` PID against root-namespace `/proc/<pid>/cgroup`
 //! (`freezer:/workload`), answers `check-frozen\n` locally (`ok\n`/`no\n`)
 //! without dialing the host, and forwards only the fixed sleep-control
-//! requests (`suspend\n`, `hibernate\n`, `rebind-ok\n`) to
+//! requests (`suspend\n`, `hibernate\n`, `rebind-ok\n`, `bound\n`) to
 //! [`HOSTED_SUSPEND_VSOCK_PORT`].
 
 use std::fs;
@@ -23,9 +23,10 @@ use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 use super::create_owned_dir;
 use crate::guest::lchown;
 use crate::hosted_control::{
-    HOSTED_CHECK_FROZEN_REQUEST, HOSTED_HIBERNATE_REQUEST, HOSTED_REBIND_COMPLETE_REQUEST,
-    HOSTED_SLEEP_MAX_REQUEST_LEN, HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE,
-    HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT,
+    HOSTED_BOUND_REQUEST, HOSTED_CHECK_FROZEN_REQUEST, HOSTED_HIBERNATE_REQUEST,
+    HOSTED_REBIND_COMPLETE_REQUEST, HOSTED_SLEEP_MAX_REQUEST_LEN, HOSTED_SUSPEND_ACCEPTED,
+    HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST,
+    HOSTED_SUSPEND_VSOCK_PORT,
 };
 
 /// Guest-side directory holding the sleep-control relay socket, owned by the
@@ -171,10 +172,10 @@ enum SleepCommand {
 
 /// Reads a single newline-terminated command bounded by
 /// [`HOSTED_SLEEP_MAX_REQUEST_LEN`] and returns the exact static command
-/// variant if it is in the fixed 4-command allowlist (`check-frozen\n`,
-/// `suspend\n`, `hibernate\n`, `rebind-ok\n`). Returns `None` for any unknown,
-/// incomplete, or overlong input so the relay never dials the host on
-/// untrusted input.
+/// variant if it is in the fixed 5-command allowlist (`check-frozen\n`,
+/// `suspend\n`, `hibernate\n`, `rebind-ok\n`, `bound\n`). Returns `None` for
+/// any unknown, incomplete, or overlong input so the relay never dials the host
+/// on untrusted input.
 async fn read_allowed_sleep_request<C>(client: &mut C) -> io::Result<Option<SleepCommand>>
 where
     C: AsyncRead + Unpin,
@@ -205,6 +206,8 @@ where
         Some(SleepCommand::Forward(HOSTED_HIBERNATE_REQUEST))
     } else if line == HOSTED_REBIND_COMPLETE_REQUEST {
         Some(SleepCommand::Forward(HOSTED_REBIND_COMPLETE_REQUEST))
+    } else if line == HOSTED_BOUND_REQUEST {
+        Some(SleepCommand::Forward(HOSTED_BOUND_REQUEST))
     } else {
         None
     };
@@ -213,10 +216,10 @@ where
 
 /// Validates one fixed sleep-control request from the container.
 /// `check-frozen\n` is answered locally (`ok\n`/`no\n`) without dialing the
-/// host. Forwarded sleep requests (`suspend\n`, `hibernate\n`, `rebind-ok\n`)
-/// are refused locally with `no\n` (without dialing the host) unless the peer
-/// is verified in root-namespace `/workload`. Any unknown or overlong input
-/// closes unanswered without ever dialing the host.
+/// host. Forwarded sleep requests (`suspend\n`, `hibernate\n`, `rebind-ok\n`,
+/// `bound\n`) are refused locally with `no\n` (without dialing the host) unless
+/// the peer is verified in root-namespace `/workload`. Any unknown or overlong
+/// input closes unanswered without ever dialing the host.
 async fn forward_sleep_request<C, H, F, Fut>(
     mut client: C,
     peer_frozen: bool,
@@ -280,10 +283,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let commands: [&[u8]; 3] = [
+        let commands: [&[u8]; 4] = [
             HOSTED_SUSPEND_REQUEST,
             HOSTED_HIBERNATE_REQUEST,
             HOSTED_REBIND_COMPLETE_REQUEST,
+            HOSTED_BOUND_REQUEST,
         ];
         for command in commands {
             for expected_reply in [HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_REFUSED] {
@@ -358,6 +362,7 @@ mod tests {
             HOSTED_SUSPEND_REQUEST.as_slice(),
             HOSTED_HIBERNATE_REQUEST.as_slice(),
             HOSTED_REBIND_COMPLETE_REQUEST.as_slice(),
+            HOSTED_BOUND_REQUEST.as_slice(),
         ] {
             runtime.block_on(async move {
                 let dialed = Arc::new(AtomicBool::new(false));

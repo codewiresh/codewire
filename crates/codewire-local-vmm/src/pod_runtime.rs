@@ -792,10 +792,12 @@ async fn restore_and_wait(
             return RestoreOutcome::Finished(Err(error.into()));
         }
     };
+    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
     let control_tasks = match hosted::open_control_channels(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
+        bound_notify.clone(),
     ) {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -860,7 +862,6 @@ async fn restore_and_wait(
     // Re-bind succeeded: delete memory file & metadata BEFORE opening ports
     // and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore").
     hibernate::clear_hibernate_artifacts(engine_root);
-    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
     let published_tasks = match hosted::open_published_ports(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
@@ -981,12 +982,13 @@ async fn boot_and_wait(
     running
         .start_network_worker(&executable, BOOT_TIMEOUT)
         .await?;
+    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
     let control_tasks = hosted::open_control_channels(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
+        bound_notify.clone(),
     )?;
-    let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
     let published_tasks = hosted::open_published_ports(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),

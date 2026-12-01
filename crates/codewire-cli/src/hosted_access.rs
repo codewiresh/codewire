@@ -47,6 +47,8 @@ use crate::hosted_binding::{AttemptError, BindingClient};
 
 const RECORD_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const RECORD_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const BOUND_NOTIFY_ATTEMPTS: u32 = 3;
+const BOUND_NOTIFY_RETRY: Duration = Duration::from_millis(200);
 
 #[async_trait]
 impl AccessControlPlane for BindingClient {
@@ -238,11 +240,7 @@ pub(crate) async fn serve(
                 mesh_timing.connect_rejoin_wait,
                 shutdown.clone(),
             );
-            if tailnet_host_terminated(
-                std::env::var(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
-                    .ok()
-                    .as_deref(),
-            ) {
+            if tailnet_host_terminated_from_env() {
                 tracing::info!(
                     "workspace tailnet is host-terminated in pod-runtime; skipping guest tailnet"
                 );
@@ -373,6 +371,50 @@ fn spawn_mesh_connect_socket(
 /// the guest daemon skips starting its own tailnet peer.
 fn tailnet_host_terminated(value: Option<&str>) -> bool {
     value == Some("true")
+}
+
+pub(crate) fn tailnet_host_terminated_from_env() -> bool {
+    tailnet_host_terminated(
+        std::env::var(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Best-effort notification to `pod-runtime` over control vsock `7784` once
+/// `BindWorkspace` has succeeded and `CODEWIRE_TAILNET_HOST_TERMINATED=true`.
+/// Non-fatal if an older guest `sleep_relay` closes `bound\n` unanswered
+/// (`UnexpectedEof`) or if `pod-runtime` refuses it (`Ok(false)`), while
+/// published-port (`7777`/`2222`) notifications remain active as well.
+pub(crate) async fn notify_host_tailnet_bound() {
+    for attempt in 1..=BOUND_NOTIFY_ATTEMPTS {
+        match codewire_vmm_guest_probe::hosted_control::notify_bound().await {
+            Ok(true) => {
+                tracing::debug!("notified Pod runtime that workspace binding succeeded");
+                return;
+            }
+            Ok(false) => {
+                tracing::debug!(attempt, "Pod runtime refused bound notification");
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                tracing::debug!(
+                    "sleep relay closed bound notification unanswered; relying on published-port notify"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    attempt,
+                    error = %error,
+                    "could not notify Pod runtime of workspace binding"
+                );
+            }
+        }
+        if attempt < BOUND_NOTIFY_ATTEMPTS {
+            tokio::time::sleep(BOUND_NOTIFY_RETRY).await;
+        }
+    }
 }
 
 /// The tailnet's coordinator: web PKI roots only in a measured Sandbox, and

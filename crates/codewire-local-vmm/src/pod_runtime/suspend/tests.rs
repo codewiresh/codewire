@@ -374,6 +374,7 @@ async fn requests_are_answered_at_most_once_a_second() {
         &vsock_socket,
         Arc::clone(&suspender),
         Arc::new(HibernateControl::normal()),
+        None,
     )
     .unwrap();
     let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
@@ -491,11 +492,15 @@ async fn a_connection_on_a_published_port_wakes_the_vm_before_it_reaches_the_gue
 async fn ask_with_hibernate(
     suspender: &Suspender<FakeVm>,
     hibernate: &HibernateControl,
+    bound_notify: Option<&tokio::sync::Notify>,
     request: &[u8],
 ) -> Vec<u8> {
     let (mut guest, host) = tokio::io::duplex(64);
     guest.write_all(request).await.unwrap();
-    let answered = tokio::time::timeout(BOUND, answer_with_hibernate(host, suspender, hibernate));
+    let answered = tokio::time::timeout(
+        BOUND,
+        answer_with_hibernate(host, suspender, hibernate, bound_notify),
+    );
     let (result, reply) = tokio::join!(answered, async {
         let mut reply = Vec::new();
         let _ = tokio::time::timeout(BOUND, guest.read_to_end(&mut reply)).await;
@@ -516,37 +521,128 @@ async fn vsock_7784_enforces_hibernate_and_one_shot_rebind_ok() {
     // Normal boot: rebind-ok is refused; hibernate arms once and blocks suspend.
     let normal = HibernateControl::normal();
     assert_eq!(
-        ask_with_hibernate(&suspender, &normal, HOSTED_REBIND_COMPLETE_REQUEST).await,
+        ask_with_hibernate(&suspender, &normal, None, HOSTED_REBIND_COMPLETE_REQUEST).await,
         b"no\n"
     );
     assert_eq!(
-        ask_with_hibernate(&suspender, &normal, HOSTED_HIBERNATE_REQUEST).await,
+        ask_with_hibernate(&suspender, &normal, None, HOSTED_HIBERNATE_REQUEST).await,
         b"ok\n"
     );
     assert!(normal.is_armed());
     assert_eq!(
-        ask_with_hibernate(&suspender, &normal, HOSTED_HIBERNATE_REQUEST).await,
+        ask_with_hibernate(&suspender, &normal, None, HOSTED_HIBERNATE_REQUEST).await,
         b"no\n"
     );
     assert_eq!(
-        ask_with_hibernate(&suspender, &normal, HOSTED_SUSPEND_REQUEST).await,
+        ask_with_hibernate(&suspender, &normal, None, HOSTED_SUSPEND_REQUEST).await,
         b"no\n"
     );
     assert!(vm.calls().is_empty());
 
     // Restoring boot: hibernate refused before rebind-ok; rebind-ok accepted once only.
     let restoring = HibernateControl::awaiting_rebind();
+    let rebind_notify = tokio::sync::Notify::new();
     assert_eq!(
-        ask_with_hibernate(&suspender, &restoring, HOSTED_HIBERNATE_REQUEST).await,
+        ask_with_hibernate(
+            &suspender,
+            &restoring,
+            Some(&rebind_notify),
+            HOSTED_HIBERNATE_REQUEST
+        )
+        .await,
         b"no\n"
     );
     assert_eq!(
-        ask_with_hibernate(&suspender, &restoring, HOSTED_REBIND_COMPLETE_REQUEST).await,
+        ask_with_hibernate(
+            &suspender,
+            &restoring,
+            Some(&rebind_notify),
+            HOSTED_REBIND_COMPLETE_REQUEST
+        )
+        .await,
         b"ok\n"
     );
     assert!(restoring.is_rebound());
+    tokio::time::timeout(BOUND, rebind_notify.notified())
+        .await
+        .expect("rebind-ok must also notify bound_notify");
     assert_eq!(
-        ask_with_hibernate(&suspender, &restoring, HOSTED_REBIND_COMPLETE_REQUEST).await,
+        ask_with_hibernate(
+            &suspender,
+            &restoring,
+            Some(&rebind_notify),
+            HOSTED_REBIND_COMPLETE_REQUEST
+        )
+        .await,
+        b"no\n"
+    );
+}
+
+#[tokio::test]
+async fn vsock_7784_bound_request_notifies_host_tailnet_including_stored_permit_before_wait() {
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    let directory = tempfile::tempdir().unwrap();
+    let vsock_socket = directory.path().join("vsock");
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    let hibernate = Arc::new(HibernateControl::normal());
+    let bound_notify = Arc::new(tokio::sync::Notify::new());
+    let listening = listen(
+        &vsock_socket,
+        Arc::clone(&suspender),
+        Arc::clone(&hibernate),
+        Some(Arc::clone(&bound_notify)),
+    )
+    .unwrap();
+    let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
+
+    // 1. Send `bound\n` over `suspend::listen` BEFORE any consumer polls
+    // `bound_notify.notified().await` (matching a cold boot where the guest
+    // finishes `BindWorkspace` before `HostTailnetGuard::spawn` runs).
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    stream.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut reply))
+        .await
+        .expect("bound request hung")
+        .unwrap();
+    assert_eq!(reply, b"ok\n");
+    assert!(vm.calls().is_empty());
+    assert!(!suspender.is_paused().await);
+    assert!(!hibernate.is_armed());
+
+    // The stored permit in `Notify` resolves `notified().await` immediately.
+    tokio::time::timeout(HANG_GUARD, bound_notify.notified())
+        .await
+        .expect("stored permit from bound\\n did not wake notified()");
+
+    // 2. A subsequent `bound\n` wakes an actively waiting `notified()` task.
+    let waiter = tokio::spawn({
+        let bound_notify = Arc::clone(&bound_notify);
+        async move {
+            bound_notify.notified().await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let mut stream_2 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    stream_2.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
+    let mut reply_2 = Vec::new();
+    tokio::time::timeout(HANG_GUARD, stream_2.read_to_end(&mut reply_2))
+        .await
+        .expect("second bound request hung")
+        .unwrap();
+    assert_eq!(reply_2, b"ok\n");
+    tokio::time::timeout(HANG_GUARD, waiter)
+        .await
+        .expect("active waiter did not wake on bound\\n")
+        .unwrap();
+
+    listening.abort();
+
+    // Without host-terminated tailnet (`bound_notify = None`), `bound\n`
+    // replies `no\n` cleanly.
+    assert_eq!(
+        ask_with_hibernate(&suspender, &hibernate, None, HOSTED_BOUND_REQUEST).await,
         b"no\n"
     );
 }
