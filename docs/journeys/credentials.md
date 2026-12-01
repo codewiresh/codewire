@@ -9,12 +9,12 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-29. Every step not listed as observed is **not yet
+Updated 2026-12-01. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
 | --- | --- | --- | --- |
-| `cred-github` | partly observed, 2026-11-24: Use under interception (#4001 comment 139398) and a failed check's log on a build of #6323 at b216d9758, under the default and `locked` policies (#5737 comment 139451); enrol, remove and the rest not yet observed | partly observed, 2026-11-24: enrol, and a failed check's log with `cw` from main at 7a380f3f9, under the default and `locked` policies (#5737 comment 140347); the rest not yet observed | partly observed on Dev, 2026-11-24: Use under interception (#4001 comment 139127) and a failed check's log at source 694706e71 and under `locked` (#5737 comments 139909 and 140296); enrol, remove and the rest not yet observed |
+| `cred-github` | partly observed, 2026-11-24: Use under interception (#4001 comment 139398) and a failed check's log on a build of #6323 at b216d9758, under the default and `locked` policies (#5737 comment 139451); enrol, remove and the rest not yet observed | partly observed, 2026-11-24: enrol, and a failed check's log with `cw` from main at 7a380f3f9, under the default and `locked` policies (#5737 comment 140347); the rest not yet observed | partly observed on Dev, 2026-11-24 to 2026-11-29: Use under interception (#4001 comment 139127), a failed check's log at source 694706e71 and under `locked` (#5737 comments 139909 and 140296), and running-Sandbox connection changes (#6093: disconnect while running on source `deb79fc5e2`, 2026-11-24; reconnect while running and next-start client application on source `5f93780a58`, 2026-11-29); enrol, remove, live `refresh_failed`, same-Pod regain after disconnect, and the rest not yet observed |
 | `cred-codex-sign-in` | not yet observed | not yet observed | not yet observed |
 | `cred-openai-key` | not yet observed | not yet observed | not yet observed |
 | `cred-anthropic-key` | not yet observed | not yet observed | not yet observed |
@@ -336,8 +336,29 @@ only what differs.
   GitHub, or let a refresh fail, while a hosted Sandbox that uses it runs.
   The Sandbox keeps its Pod: `cw info SANDBOX` shows no restart. Its next
   `git clone` or `gh` call is refused as needing a reconnect, and after
-  `connect github` the same command works, still on the same Pod. Not yet
-  observed.
+  `connect github` the same command works, still on the same Pod.
+  - Observed on Dev, 2026-11-24, Dev source `deb79fc5e2` (#6129, #6093):
+    with GitHub active in a running Sandbox (`git ls-remote` rc 0, `gh api
+    user` reading the test login, `GH_TOKEN` a 48-character `cwp1_`
+    placeholder), disconnecting GitHub (`cw credentials --cloud delete …`)
+    revoked the access token at GitHub while the Sandbox kept the same Pod
+    UID across probes with no restart; subsequent `git ls-remote` calls were
+    refused with rc 128 (`remote: Codewire: the GitHub credential this
+    environment uses needs reconnecting`). A fresh Sandbox created after
+    reconnect received GitHub and kept it across stop/start. (Three refusal
+    UX gaps were noted during the disconnect probe: `gh` failed to parse the
+    plain-text refusal as JSON, one intermediate probe hit a TLS handshake
+    EOF, and new processes saw `GH_TOKEN=codewire-managed`.)
+  - Observed on Dev, 2026-11-29, Dev source `5f93780a58` (`codewire/deploy`
+    `9440a6c790`, #6093): a Sandbox created with GitHub disconnected (`git
+    ls-remote` rc 128, `gh api user` rc 4, `GH_TOKEN` empty) stayed on the
+    same running Pod with no restart or recreate when GitHub was reconnected
+    while it ran; stopping and starting the Sandbox applied the GitHub
+    managed clients on the next start (`git ls-remote` rc 0, `gh api user`
+    rc 0, `GH_TOKEN` 48-character `cwp1_` placeholder).
+  - Not walked: a live `refresh_failed` state on Dev (covered by unit and
+    database tests), and reconnecting while the same Pod that originally
+    held GitHub before disconnect is still running.
 
 ## 2. `cred-codex-sign-in`: connect Codex with ChatGPT
 
