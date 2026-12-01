@@ -1209,6 +1209,9 @@ never saw (#5950). Builds on #3772's restart notice
 - **States to exercise:**
   - each cause: `pod_failed`, `runtime_replaced`, `node_lost` and
     `configuration_changed`;
+  - a restart whose first recovery is refused and a later one succeeds, which
+    records the first cause once it runs again, a member's start included
+    (the owner's Dev Sandboxes on 2026-11-23 recorded nothing; #6059);
   - a requested start, stop, restart, resize, update or daemon repair, which
     records nothing and sends nothing;
   - the next start or stop, an idle stop included, which clears what `cw`

@@ -559,7 +559,12 @@ detail; this section states the contract.
   A start, stop, restart, resize, update or daemon repair that a member asked
   for is not unplanned. Orchestration records `restarted_at` (when the Sandbox
   was running again) and `restart_cause` with #3772's `sandbox_restarted` code,
-  and keeps them until the next start or stop, an idle stop included.
+  and keeps them until the next start or stop, an idle stop included. A
+  restart whose recovery fails first, however many times, is still recorded
+  with its cause once the Sandbox runs again, even when a member's start is
+  what brings it back: the running programs were lost to the outage, not to
+  the start. Until then its cause is held apart from the error the failed
+  attempts record; a stop clears it, since nothing ran again.
   `cw info`, `cw ls`, their JSON, the API and the SDKs carry both. Every owner of the
   organization gets an email through the identity service's outbox, as
   invitations do; unplanned restarts in one organization within 10 minutes

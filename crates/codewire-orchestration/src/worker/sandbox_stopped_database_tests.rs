@@ -956,6 +956,124 @@ async fn db_a_restart_nobody_asked_for_records_when_and_why() -> Result<()> {
     db.finish(result).await
 }
 
+/// The owner's Dev Sandboxes on 2026-11-23 (#6059): their Pods were replaced,
+/// every recovery start was refused for two hours, and the start that
+/// finally ran recorded nothing. A restart nobody asked for is recorded with
+/// its first cause once the Sandbox runs again, however many recoveries fail
+/// first (#5997).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_a_restart_whose_first_recovery_fails_is_recorded_once_it_runs() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        ensure!(svc.mark_sandbox_replacing(ENVIRONMENT).await?);
+        for _ in 0..2 {
+            ensure!(
+                svc.mark_error_for_states(
+                    ENVIRONMENT,
+                    "workspace bootstrap reconciliation failed",
+                    &["starting"],
+                )
+                .await?
+            );
+            ensure!(restart(pool).await? == (false, None), "not running yet");
+            // Stuck-state recovery starts it again.
+            set_state(pool, "starting").await?;
+        }
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        let recorded = restart(pool).await?;
+        ensure!(
+            recorded == (true, Some("runtime_replaced".into())),
+            "{recorded:?}"
+        );
+        let (_, code, _) = row(pool).await?;
+        ensure!(code.as_deref() == Some("sandbox_restarted"), "{code:?}");
+
+        // Recorded once: the next start a member asks for records nothing.
+        set_state(pool, "stopped").await?;
+        svc.mark_stopped(ENVIRONMENT).await?;
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(restart(pool).await? == (false, None), "recorded only once");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// A member's start that brings back a Sandbox whose recovery failed still
+/// records the outage: its running programs were lost to the replacement,
+/// not to the start. A stop, after which nothing ran again, records nothing.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_a_members_start_after_a_failed_recovery_records_the_outage() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        ensure!(svc.mark_sandbox_replacing(ENVIRONMENT).await?);
+        ensure!(
+            svc.mark_error_for_states(
+                ENVIRONMENT,
+                "workspace bootstrap reconciliation failed",
+                &["starting"],
+            )
+            .await?
+        );
+        set_state(pool, "stopped").await?;
+        let quota = || StartQuota {
+            quota: OrgQuota {
+                max_concurrent_environments: -1,
+                max_concurrent_sandbox: -1,
+                max_cpu_millicores: -1,
+                max_memory_mb: -1,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            credit_enforcement: Default::default(),
+        };
+        svc.admit_start(ENVIRONMENT, ORGANIZATION, "standard", quota())
+            .await?;
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        let recorded = restart(pool).await?;
+        ensure!(
+            recorded == (true, Some("runtime_replaced".into())),
+            "{recorded:?}"
+        );
+
+        // Replaced again, refused, then stopped: nothing ran again, so the
+        // start after it records nothing.
+        ensure!(svc.mark_sandbox_replacing(ENVIRONMENT).await?);
+        ensure!(
+            svc.mark_error_for_states(
+                ENVIRONMENT,
+                "workspace bootstrap reconciliation failed",
+                &["starting"],
+            )
+            .await?
+        );
+        set_state(pool, "stopped").await?;
+        svc.mark_stopped(ENVIRONMENT).await?;
+        svc.admit_start(ENVIRONMENT, ORGANIZATION, "standard", quota())
+            .await?;
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(restart(pool).await? == (false, None), "a stop clears it");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
 /// The bootstrap check's restart keeps the Sandbox running; it records the
 /// notice, the time and `configuration_changed`, and only while running.
 #[tokio::test]
