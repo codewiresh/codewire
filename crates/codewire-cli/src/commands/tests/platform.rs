@@ -415,6 +415,53 @@ fn resolve_org_id_accepts_go_org_id_forms_and_slugs() {
 }
 
 #[test]
+fn direct_org_id_accepts_concrete_ids_without_slugs_or_api_key_defaults() {
+    let config_auth = config::ResolvedPlatformConfig::static_token(
+        "https://codewire.sh",
+        "session-token",
+        true,
+        Some("d1573a66b8cb40b8b00e48ab97aa7c48".to_string()),
+    );
+    assert_eq!(
+        direct_org_id(&config_auth, None).as_deref(),
+        Some("d1573a66b8cb40b8b00e48ab97aa7c48")
+    );
+    assert_eq!(
+        direct_org_id(&config_auth, Some("org_abc-123")).as_deref(),
+        Some("org_abc-123")
+    );
+    assert_eq!(
+        direct_org_id(&config_auth, Some("d1573a66-b8cb-40b8-b00e-48ab97aa7c48")).as_deref(),
+        Some("d1573a66-b8cb-40b8-b00e-48ab97aa7c48")
+    );
+    assert_eq!(direct_org_id(&config_auth, Some("noel-labs")), None);
+
+    let saved_slug = config::ResolvedPlatformConfig::static_token(
+        "https://codewire.sh",
+        "session-token",
+        true,
+        Some("noel-labs".to_string()),
+    );
+    assert_eq!(direct_org_id(&saved_slug, None), None);
+
+    let api_key_auth = config::ResolvedPlatformConfig::static_token(
+        "https://codewire.sh",
+        "api-key",
+        false,
+        Some("d1573a66b8cb40b8b00e48ab97aa7c48".to_string()),
+    );
+    assert_eq!(
+        direct_org_id(&api_key_auth, None),
+        None,
+        "API-key auth ignores saved config default_org"
+    );
+    assert_eq!(
+        direct_org_id(&api_key_auth, Some("org_explicit")).as_deref(),
+        Some("org_explicit")
+    );
+}
+
+#[test]
 fn slugify_matches_go_cases() {
     for (input, expected) in [
         ("Acme Corp", "acme-corp"),

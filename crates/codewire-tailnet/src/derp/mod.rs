@@ -153,6 +153,10 @@ async fn finish_plain<R>(
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
+    // DERP carries individual WireGuard and disco datagrams as small frames, so
+    // Nagle would hold every second frame in a flight for the relay's 40 ms
+    // delayed-ACK window.
+    tcp.set_nodelay(true)?;
     http_upgrade(&mut tcp, host).await?;
     Client::handshake(tcp, private, rng).await
 }
@@ -218,6 +222,7 @@ async fn finish_tls<R>(
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
+    tcp.set_nodelay(true)?;
     let server_name = rustls_pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| Error::Tls("invalid server name".into()))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));

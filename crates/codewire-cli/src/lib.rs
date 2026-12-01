@@ -638,6 +638,9 @@ enum Command {
     #[command(name = "__hosted-daemon", hide = true)]
     HostedDaemon,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(name = "__exec-mux", hide = true)]
+    ExecMux,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__native-supervisor", hide = true)]
     NativeSupervisor(NativeSupervisorArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1174,6 +1177,8 @@ where
         #[cfg(not(target_os = "linux"))]
         Command::Control(_) | Command::Member(_) => anyhow::bail!(MEMBER_CONTROL_REQUIRES_LINUX),
         Command::HostedDaemon => run_hosted_daemon().await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::ExecMux => commands::sessions::exec::mux::run_worker().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::NativeSupervisor(args) => run_native_supervisor(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -472,6 +472,16 @@ pub(crate) fn resolve_org_id(
         .ok_or_else(|| organization_not_found(id_or_slug))
 }
 
+pub(crate) fn direct_org_id(
+    platform: &config::ResolvedPlatformConfig,
+    id_or_slug: Option<&str>,
+) -> Option<String> {
+    let candidate = id_or_slug
+        .and_then(trimmed_str)
+        .or_else(|| configured_org(platform))?;
+    looks_like_org_id(candidate).then(|| candidate.to_string())
+}
+
 pub(crate) fn organization_not_found(id_or_slug: &str) -> anyhow::Error {
     anyhow::anyhow!("organization {id_or_slug:?} not found")
 }

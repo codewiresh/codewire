@@ -207,6 +207,7 @@ fn base64_standard(input: &[u8]) -> String {
 
 async fn check_node_key(endpoint: &HttpEndpoint, body: &str) -> std::io::Result<Verdict> {
     let mut stream = TcpStream::connect(endpoint.address.as_str()).await?;
+    stream.set_nodelay(true)?;
     let request = format!(
         "POST {CHECK_NODE_KEY_PATH} HTTP/1.1\r\n\
          Host: {}\r\n\

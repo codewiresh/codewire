@@ -2101,7 +2101,7 @@ mod platform_commands;
 mod policy;
 pub(crate) mod project_file;
 mod secrets;
-mod sessions;
+pub(crate) mod sessions;
 mod snapshot;
 mod ssh_trust;
 mod storage_placement;

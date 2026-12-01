@@ -511,6 +511,9 @@ pub async fn serve_plain(listener: TcpListener, relay: Relay) -> Result<()> {
         let Some(slot) = relay.admit(peer_addr) else {
             continue;
         };
+        // A socket reset before nodelay is set fails at its handshake instead of
+        // ending the listener.
+        let _ = stream.set_nodelay(true);
         let relay = relay.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -528,6 +531,9 @@ pub async fn serve_tls(listener: TcpListener, relay: Relay, config: ServerConfig
         let Some(slot) = relay.admit(peer_addr) else {
             continue;
         };
+        // A socket reset before nodelay is set fails at its handshake instead of
+        // ending the listener.
+        let _ = stream.set_nodelay(true);
         let relay = relay.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
@@ -630,6 +636,7 @@ async fn run_mesh_peer_loop(relay: Relay, addr: SocketAddr, host: String) {
 
 async fn connect_mesh_plain(relay: Relay, addr: SocketAddr, host: &str) -> Result<()> {
     let mut stream = TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
     write_http_upgrade(&mut stream, host).await?;
     relay.connect_mesh_io(stream).await
 }

@@ -15,6 +15,19 @@ use codewire_proto::codewire::v1::{
     RunRequest, RunResize, RunResponse, RunStart, run_request, run_response,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod mux;
+
+struct DirectCloudTarget {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    config_dir: std::path::PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    platform: config::ResolvedPlatformConfig,
+    org_id: String,
+    environment_id: String,
+    client: codewire_client::CodewireClient,
+}
+
 /// `cw exec [--in ENV] COMMAND...`: exits with the command's status.
 pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -22,6 +35,57 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
         "`cw exec` needs a command: `cw exec --in ENV COMMAND`"
     );
     let env = parse_env_overrides(&args.env, &OsEnv)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut direct_mux_failure: Option<mux::MuxConnectFailure> = None;
+    let mut direct_inproc_attempted = false;
+    if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref())? {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match mux::try_exec_via_mux(
+            &direct.config_dir,
+            &direct.platform,
+            &direct.org_id,
+            &direct.environment_id,
+            &args,
+            &env,
+        )
+        .await?
+        {
+            mux::MuxOutcome::Executed(code) => return exit_with(code),
+            mux::MuxOutcome::ConnectFailed(failure) => {
+                direct_mux_failure = Some(failure);
+            }
+            mux::MuxOutcome::Fallback => {}
+        }
+        if !mux_attempted() {
+            direct_inproc_attempted = true;
+            let connect_fut = async {
+                codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
+                    &direct.client,
+                    &direct.org_id,
+                    &direct.environment_id,
+                )
+                .await
+                .context("reach the environment over its tailnet")
+            };
+            let dir_fut = async {
+                match args.workdir {
+                    Some(_) => String::new(),
+                    None => {
+                        declared_working_dir(&direct.client, &direct.org_id, &direct.environment_id)
+                            .await
+                    }
+                }
+            };
+            let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
+            if let Ok(tailnet) = connected {
+                let code = run_connected_platform_exec(tailnet, &args, &env, &default_dir).await?;
+                return exit_with(code);
+            }
+        }
+        // Fall through to full target resolution + hibernate wake so missing
+        // IDs, stale orgs, hibernated sandboxes, and stopped sandboxes keep
+        // their exact existing behaviour and diagnostics.
+    }
     let target = resolve_environment_session_target(globals, args.environment.as_deref())
         .await
         .map_err(crate::command_line::name_hint)?;
@@ -57,67 +121,198 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
         EnvironmentSessionTarget::Platform {
             org_id,
             environment_id,
+            hibernated,
             client,
             ..
         } => {
-            let connect_fut = async {
-                codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                    &client,
-                    &org_id,
-                    &environment_id,
-                )
-                .await
-                .context("reach the environment over its tailnet")
-            };
-            let dir_fut = async {
-                match args.workdir {
-                    Some(_) => String::new(),
-                    None => declared_working_dir(&client, &org_id, &environment_id).await,
-                }
-            };
-            let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
-            // A stopped environment fails here, on its missing host key; the
-            // state is asked only then (#4689).
-            let tailnet = match connected {
-                Ok(tailnet) => tailnet,
-                Err(error) => {
-                    let error = match crate::commands::refusal::coordinator_answer(&error) {
-                        Some(answer) if !crate::commands::refusal::is_refusal(&answer) => {
-                            return Err(answer);
-                        }
-                        Some(answer) => answer,
-                        None => error,
-                    };
-                    return Err(crate::commands::explain_by_state(
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if !hibernated && let Some(failure) = direct_mux_failure {
+                return Err(failure
+                    .explain(
                         &client,
                         &org_id,
                         &environment_id,
                         args.environment.as_deref(),
-                        error,
                     )
                     .await);
-                }
-            };
-            let start = run_start(&args, Default::default(), "")?;
-            let tty = args
-                .tty
-                .then_some((start.term.as_str(), start.columns, start.rows));
-            let channel = tailnet
-                .exec(&ssh_line(&args, &env, &default_dir), tty)
-                .await?;
-            let code = drive(SshStream(channel), args.tty).await;
-            // However the run ended, end the connection while this process
-            // can still send: an interrupted command ends with it.
-            tailnet.close(std::time::Duration::from_secs(5)).await;
-            if let Some(refused) = tailnet.refusal() {
-                return Err(crate::commands::platform_commands::display_client_error(
-                    refused,
-                ));
             }
-            code?
+            let allow_mux = hibernated || !direct_inproc_attempted;
+            exec_on_platform(
+                globals,
+                &client,
+                &org_id,
+                &environment_id,
+                &args,
+                &env,
+                allow_mux,
+            )
+            .await?
         }
     };
     exit_with(code)
+}
+
+fn mux_attempted() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        mux::mux_enabled()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// When `--cloud` targets a concrete environment UUID and the org is already a
+/// concrete ID, skip upfront `list_orgs` / `get_environment` round trips and
+/// dial the tailnet directly. Stopped or hibernated sandboxes fail fast on the
+/// missing host key and recover in `exec_on_platform` (#4689, #6790).
+fn try_direct_cloud_exec_target(
+    globals: &Globals,
+    environment: Option<&str>,
+) -> anyhow::Result<Option<DirectCloudTarget>> {
+    if globals.placement != Some(EnvironmentPlacement::Platform) {
+        return Ok(None);
+    }
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    let environment_id = match environment.and_then(trimmed_str) {
+        Some(requested) => {
+            if uuid::Uuid::parse_str(requested).is_err() {
+                return Ok(None);
+            }
+            requested.to_owned()
+        }
+        None => {
+            let selected = super::target::select_current_for_placement(
+                &paths,
+                EnvironmentPlacement::Platform,
+            )?;
+            if uuid::Uuid::parse_str(&selected.target_ref).is_err() {
+                return Ok(None);
+            }
+            selected.target_ref
+        }
+    };
+    let platform = resolve_platform(globals, &paths, &env)?;
+    let Some(org_id) = direct_org_id(&platform, globals.org.as_deref()) else {
+        return Ok(None);
+    };
+    let client = codewire_client(&platform)?;
+    Ok(Some(DirectCloudTarget {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        config_dir: paths.platform_config_dir,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        platform,
+        org_id,
+        environment_id,
+        client,
+    }))
+}
+
+async fn exec_on_platform(
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    globals: &Globals,
+    client: &codewire_client::CodewireClient,
+    org_id: &str,
+    environment_id: &str,
+    args: &ExecArgs,
+    env: &std::collections::BTreeMap<String, String>,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    allow_mux: bool,
+) -> anyhow::Result<i32> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if allow_mux
+        && let Ok(paths) = ResolvePaths::from_env(&OsEnv)
+        && let Ok(platform) = resolve_platform(globals, &paths, &OsEnv)
+    {
+        match mux::try_exec_via_mux(
+            &paths.platform_config_dir,
+            &platform,
+            org_id,
+            environment_id,
+            args,
+            env,
+        )
+        .await?
+        {
+            mux::MuxOutcome::Executed(code) => return Ok(code),
+            mux::MuxOutcome::ConnectFailed(failure) => {
+                return Err(failure
+                    .explain(client, org_id, environment_id, args.environment.as_deref())
+                    .await);
+            }
+            mux::MuxOutcome::Fallback => {}
+        }
+    }
+    let connect_fut = async {
+        codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
+            client,
+            org_id,
+            environment_id,
+        )
+        .await
+        .context("reach the environment over its tailnet")
+    };
+    let dir_fut = async {
+        match args.workdir {
+            Some(_) => String::new(),
+            None => declared_working_dir(client, org_id, environment_id).await,
+        }
+    };
+    let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
+    // A stopped environment fails here, on its missing host key; the state is
+    // asked only then (#4689).
+    let tailnet = match connected {
+        Ok(tailnet) => tailnet,
+        Err(error) => {
+            let error = match crate::commands::refusal::coordinator_answer(&error) {
+                Some(answer) if !crate::commands::refusal::is_refusal(&answer) => {
+                    return Err(answer);
+                }
+                Some(answer) => answer,
+                None => error,
+            };
+            return Err(crate::commands::explain_by_state(
+                client,
+                org_id,
+                environment_id,
+                args.environment.as_deref(),
+                error,
+            )
+            .await);
+        }
+    };
+    run_connected_platform_exec(tailnet, args, env, &default_dir).await
+}
+
+async fn run_connected_platform_exec(
+    tailnet: codewire_client::tailnet_session::EnvironmentTailnet,
+    args: &ExecArgs,
+    env: &std::collections::BTreeMap<String, String>,
+    default_dir: &str,
+) -> anyhow::Result<i32> {
+    let start = run_start(args, Default::default(), "")?;
+    let tty = args
+        .tty
+        .then_some((start.term.as_str(), start.columns, start.rows));
+    let channel = tailnet.exec(&ssh_line(args, env, default_dir), tty).await?;
+    let code = drive(SshStream(channel), args.tty).await;
+    // However the run ended, end the connection while this process can still
+    // send: an interrupted command ends with it.
+    tailnet.close(std::time::Duration::from_secs(5)).await;
+    if let Some(refused) = tailnet.refusal() {
+        return Err(crate::commands::platform_commands::display_client_error(
+            refused,
+        ));
+    }
+    code
 }
 
 /// Ends `cw` with the command's status once its output is written.

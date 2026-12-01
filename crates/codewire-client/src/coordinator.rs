@@ -6,7 +6,6 @@
 //! policy; `codewire-tailnet` remains the packet and node-mechanics crate.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +27,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 mod connect;
+mod node_wire;
 use connect::*;
+use node_wire::{node_to_proto, proto_to_node};
 
 const COORDINATOR_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// The coordinator pings every session every 15 s
@@ -251,11 +252,12 @@ impl crate::CodewireClient {
 }
 
 /// The identity carried in the hello-first Connect stream contract.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PrimaryCoordinateIdentity {
     org_id: Option<String>,
     environment_id: Uuid,
     surface: CoordinateClientSurface,
+    initial_node: Option<Node>,
 }
 
 impl PrimaryCoordinateIdentity {
@@ -266,6 +268,7 @@ impl PrimaryCoordinateIdentity {
             org_id: Some(org_id.into()),
             environment_id,
             surface: CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED,
+            initial_node: None,
         }
     }
 
@@ -276,6 +279,15 @@ impl PrimaryCoordinateIdentity {
         self
     }
 
+    /// Pipeline the client's initial WireGuard node immediately behind
+    /// `CoordinateHello` so the coordinator has already registered the node key
+    /// before the client dials DERP (avoiding DERP's 250-750 ms unknown-key
+    /// admission backoff).
+    pub fn with_initial_node(mut self, node: Node) -> Self {
+        self.initial_node = Some(node);
+        self
+    }
+
     /// Identify an environment sidecar. Its bearer token carries and is
     /// checked against the same environment id by the server.
     pub fn sidecar(environment_id: Uuid) -> Self {
@@ -283,6 +295,7 @@ impl PrimaryCoordinateIdentity {
             org_id: None,
             environment_id,
             surface: CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_UNSPECIFIED,
+            initial_node: None,
         }
     }
 
@@ -616,7 +629,11 @@ impl CoordinatorPeerSession {
         }
         let client = CoordinatorServiceClient::new(connection.shared(HTTP2_REQUEST_BUFFER), config);
         let mut stream = client.coordinate().await?;
+        let initial_node = identity.initial_node.clone();
         stream.send(primary_request(identity.into_hello())).await?;
+        if let Some(node) = initial_node.as_ref() {
+            stream.send(primary_request(node_to_proto(node)?)).await?;
+        }
         let first_response = loop {
             let response = stream
                 .message::<CoordinateResponse>()
@@ -807,12 +824,19 @@ impl CoordinatorPeerSession {
         }
     }
 
-    /// Half-close and drain the KIND probe stream to a clean RPC end.
-    #[cfg(feature = "kind-e2e")]
-    pub async fn finish_for_kind_e2e(&mut self) -> Result<(), Error> {
+    /// Half-close the request stream and drain responses to EOF so every
+    /// pipelined message sent before half-close has been processed by the
+    /// coordinator session.
+    pub async fn close_and_drain(&mut self) -> Result<(), Error> {
         self.stream.close_send();
         while self.stream.message::<CoordinateResponse>().await?.is_some() {}
         Ok(())
+    }
+
+    /// Half-close and drain the KIND probe stream to a clean RPC end.
+    #[cfg(feature = "kind-e2e")]
+    pub async fn finish_for_kind_e2e(&mut self) -> Result<(), Error> {
+        self.close_and_drain().await
     }
 
     async fn run_inner<P, D>(
@@ -1450,87 +1474,6 @@ fn mesh_response_to_primary(
         ..Default::default()
     }
 }
-fn node_to_proto(
-    node: &Node,
-) -> Result<codewire_proto::codewire::internal::v1::CoordinateNode, serde_json::Error> {
-    Ok(codewire_proto::codewire::internal::v1::CoordinateNode {
-        id: node.id.to_string(),
-        as_of: Some(buffa_types::Timestamp {
-            seconds: node.as_of.timestamp(),
-            nanos: node.as_of.timestamp_subsec_nanos() as i32,
-            ..Default::default()
-        })
-        .into(),
-        key: json_wire_string(&node.key)?,
-        disco_key: json_wire_string(&node.disco_key)?,
-        preferred_derp: node.preferred_derp,
-        derp_latency: node
-            .derp_latency
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        endpoints: node
-            .endpoints
-            .iter()
-            .map(|endpoint| endpoint.0.to_string())
-            .collect(),
-        addresses: node.addresses.iter().map(ToString::to_string).collect(),
-        ..Default::default()
-    })
-}
-
-fn proto_to_node(
-    node: codewire_proto::codewire::internal::v1::CoordinateNode,
-) -> Result<Node, serde_json::Error> {
-    let timestamp = node
-        .as_of
-        .as_option()
-        .ok_or_else(|| node_conversion_error("coordinate node omitted as_of"))?;
-    let nanos = u32::try_from(timestamp.nanos)
-        .ok()
-        .filter(|nanos| *nanos < 1_000_000_000)
-        .ok_or_else(|| node_conversion_error("coordinate node has invalid timestamp nanos"))?;
-    let as_of = chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp.seconds, nanos)
-        .ok_or_else(|| node_conversion_error("coordinate node has invalid timestamp"))?;
-
-    Ok(Node {
-        id: Uuid::parse_str(&node.id)
-            .map_err(|_| node_conversion_error("coordinate node has invalid id"))?,
-        as_of,
-        key: json_wire_value(node.key)?,
-        disco_key: json_wire_value(node.disco_key)?,
-        preferred_derp: node.preferred_derp,
-        derp_latency: (!node.derp_latency.is_empty())
-            .then(|| node.derp_latency.into_iter().collect()),
-        endpoints: node
-            .endpoints
-            .into_iter()
-            .map(json_wire_value)
-            .collect::<Result<_, _>>()?,
-        addresses: node
-            .addresses
-            .into_iter()
-            .map(json_wire_value)
-            .collect::<Result<_, _>>()?,
-    })
-}
-
-fn json_wire_string<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    serde_json::to_value(value)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| node_conversion_error("tailnet wire value is not a string"))
-}
-
-fn json_wire_value<T: serde::de::DeserializeOwned>(value: String) -> Result<T, serde_json::Error> {
-    serde_json::from_value(serde_json::Value::String(value))
-}
-
-fn node_conversion_error(message: &'static str) -> serde_json::Error {
-    serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, message))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

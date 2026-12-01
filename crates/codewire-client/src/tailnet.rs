@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, anyhow};
 use codewire_tailnet::conn::{Conn, Options as ConnOptions, PeerPath, PeerTransport};
-use codewire_tailnet::derp_transport::{DerpTarget, DerpTransport, connect_derp_transport};
+use codewire_tailnet::derp_transport::{DerpTarget, connect_derp_transport};
 use codewire_tailnet::direct_udp;
 use codewire_tailnet::disco::DiscoPrivate;
 use codewire_tailnet::node::{Node, NodePublic, prefix_from_uuid};
@@ -17,13 +17,19 @@ use rand::rngs::OsRng;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::lookup_host;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use url::Url;
 use uuid::Uuid;
+
+mod derp_map;
+use derp_map::derp_target_from_platform_url;
+pub use derp_map::{
+    StunServer, derp_target_for_host, derp_target_from_map, resolve_stun_servers,
+    stun_servers_from_map,
+};
 
 pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -333,6 +339,49 @@ impl LocalNode {
     }
 }
 
+/// Record one multiplexed `cw exec` access in the Sandbox audit log (#6189,
+/// #6790) and re-verify coordinator authorization off the critical path.
+/// Returns `Err(Some(refusal))` when the coordinator refuses access.
+#[cfg(any(test, feature = "tailnet-session"))]
+pub(crate) async fn record_warm_exec_access(
+    client: &CodewireClient,
+    org_id: &str,
+    environment_id: &str,
+    timeout: Duration,
+) -> Result<(), Option<crate::ClientError>> {
+    let environment_uuid = Uuid::parse_str(environment_id).map_err(|_| None)?;
+    let LocalNode {
+        id: client_id,
+        key: local_node_key,
+        ..
+    } = LocalNode::fresh();
+    let disco_private = DiscoPrivate::generate(&mut OsRng);
+    let initial_node = Node {
+        id: client_id,
+        as_of: chrono::Utc::now(),
+        key: local_node_key,
+        disco_key: disco_private.public(),
+        preferred_derp: 1,
+        derp_latency: None,
+        addresses: vec![prefix_from_uuid(&client_id)],
+        endpoints: Vec::new(),
+    };
+    let identity = PrimaryCoordinateIdentity::client(org_id, environment_uuid)
+        .with_surface(
+            codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_EXEC,
+        )
+        .with_initial_node(initial_node);
+    let mut session = client
+        .connect_primary_coordinator_with_setup_timeout(identity, timeout)
+        .await
+        .map_err(crate::coordinator::Error::into_refusal)?;
+    match tokio::time::timeout(timeout, session.close_and_drain()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into_refusal()),
+        Err(_) => Err(None),
+    }
+}
+
 async fn connect_tailnet_session(
     client: &CodewireClient,
     org_id: &str,
@@ -343,11 +392,30 @@ async fn connect_tailnet_session(
 ) -> anyhow::Result<TailnetSession> {
     let environment_uuid = Uuid::parse_str(environment_id)
         .with_context(|| format!("parse environment ID {environment_id:?}"))?;
-    let identity =
-        PrimaryCoordinateIdentity::client(org_id, environment_uuid).with_surface(surface);
+    let LocalNode {
+        id: client_id,
+        secret,
+        key: local_node_key,
+    } = LocalNode::fresh();
+    let client_addr = prefix_from_uuid(&client_id);
+    let disco_private = DiscoPrivate::generate(&mut OsRng);
+    let initial_node = Node {
+        id: client_id,
+        as_of: chrono::Utc::now(),
+        key: local_node_key,
+        disco_key: disco_private.public(),
+        preferred_derp: 1,
+        derp_latency: None,
+        addresses: vec![client_addr],
+        endpoints: Vec::new(),
+    };
+    let identity = PrimaryCoordinateIdentity::client(org_id, environment_uuid)
+        .with_surface(surface)
+        .with_initial_node(initial_node);
 
-    // Open one coordinator stream and reuse it after reading the DERP map;
-    // any responses read during setup remain queued for the live loop.
+    // Open one coordinator stream with `initial_node` pipelined right behind
+    // `CoordinateHello`, so the coordinator registers `local_node_key` before
+    // we dial DERP (eliminating DERP's 250-750 ms unknown-key admission hold).
     let phase = Instant::now();
     let mut coordinator = client
         .connect_primary_coordinator_with_setup_timeout(identity.clone(), peer_timeout)
@@ -366,13 +434,6 @@ async fn connect_tailnet_session(
         .unwrap_or_else(|| derp_target_from_platform_url(client.server_url()));
     let suppress_peer_direct_udp = suppress_peer_direct_udp_from_env(force_derp);
 
-    let LocalNode {
-        id: client_id,
-        secret,
-        key: local_node_key,
-    } = LocalNode::fresh();
-    let client_addr = prefix_from_uuid(&client_id);
-    let disco_private = DiscoPrivate::generate(&mut OsRng);
     let stun_candidates = if force_derp {
         Vec::new()
     } else {
@@ -1288,175 +1349,6 @@ async fn connect_derp_relay(
         .context("connect DERP relay")
 }
 
-fn derp_target_from_platform_url(url: &Url) -> DerpTarget {
-    let host = url.host_str().unwrap_or("localhost").to_string();
-    let port = url.port().unwrap_or(match url.scheme() {
-        "http" | "ws" => 80,
-        _ => 443,
-    });
-    let transport = match url.scheme() {
-        "http" | "ws" => DerpTransport::Plain,
-        _ => DerpTransport::Tls {
-            skip_verify: port != 443,
-        },
-    };
-    DerpTarget {
-        host,
-        port,
-        transport,
-    }
-}
-
-/// A STUN server named by a coordinator DERP map.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StunServer {
-    pub host: String,
-    pub port: u16,
-}
-
-/// The first DERP relay node of a coordinator DERP map, in region order.
-pub fn derp_target_from_map(map: Option<&Value>) -> Option<DerpTarget> {
-    find_derp_target(map, |_| true)
-}
-
-/// The DERP map's node named `host`, for a hosted egress daemon, which dials
-/// only the deployment's own relay (#4000; `designs/hosted-egress.md`, "The
-/// daemon's platform path"). Every other node is skipped, never looked up.
-pub fn derp_target_for_host(map: Option<&Value>, host: &str) -> Option<DerpTarget> {
-    find_derp_target(map, |target| target.host == host)
-}
-
-/// The first DERP node, in region order, that `accept` takes. STUN-only and
-/// blank-named nodes are skipped; a region without nodes, or a node without
-/// a hostname, reached before one is taken ends the search with none.
-fn find_derp_target(
-    map: Option<&Value>,
-    accept: impl Fn(&DerpTarget) -> bool,
-) -> Option<DerpTarget> {
-    let regions = map?.get("Regions")?.as_object()?;
-    let mut region_keys = regions.keys().collect::<Vec<_>>();
-    region_keys.sort();
-    for key in region_keys {
-        let nodes = regions.get(key)?.get("Nodes")?.as_array()?;
-        for node in nodes {
-            if node
-                .get("STUNOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let host = node.get("HostName")?.as_str()?.trim();
-            if host.is_empty() {
-                continue;
-            }
-            let port = node
-                .get("DERPPort")
-                .and_then(Value::as_u64)
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-                .unwrap_or(443);
-            let insecure = node
-                .get("InsecureForTests")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let target = DerpTarget {
-                host: host.to_string(),
-                port,
-                transport: DerpTransport::Tls {
-                    skip_verify: insecure || port != 443,
-                },
-            };
-            if accept(&target) {
-                return Some(target);
-            }
-        }
-    }
-    None
-}
-
-/// The STUN-only nodes of a coordinator DERP map, without duplicates.
-pub fn stun_servers_from_map(map: Option<&Value>) -> Vec<StunServer> {
-    let Some(regions) = map
-        .and_then(|map| map.get("Regions"))
-        .and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    let mut servers = Vec::new();
-    for region in regions.values() {
-        let Some(nodes) = region.get("Nodes").and_then(Value::as_array) else {
-            continue;
-        };
-        for node in nodes {
-            if !node
-                .get("STUNOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(host) = node.get("HostName").and_then(Value::as_str) else {
-                continue;
-            };
-            let host = host.trim();
-            if host.is_empty() {
-                continue;
-            }
-            let Some(port) = node
-                .get("STUNPort")
-                .and_then(Value::as_i64)
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-            else {
-                continue;
-            };
-            let server = StunServer {
-                host: host.to_string(),
-                port,
-            };
-            if !servers.contains(&server) {
-                servers.push(server);
-            }
-        }
-    }
-    servers
-}
-
-/// Resolve STUN servers to their socket addresses, without duplicates.
-pub async fn resolve_stun_servers(servers: Vec<StunServer>) -> anyhow::Result<Vec<SocketAddr>> {
-    if servers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut set = tokio::task::JoinSet::new();
-    for (idx, server) in servers.into_iter().enumerate() {
-        set.spawn(async move {
-            let addrs: Vec<SocketAddr> = lookup_host((server.host.as_str(), server.port))
-                .await
-                .with_context(|| format!("resolve STUN host {}:{}", server.host, server.port))?
-                .collect();
-            Ok::<_, anyhow::Error>((idx, addrs))
-        });
-    }
-    let mut ordered: Vec<Option<Vec<SocketAddr>>> = Vec::new();
-    while let Some(result) = set.join_next().await {
-        let (idx, addrs) = result.context("join STUN DNS lookup")??;
-        if ordered.len() <= idx {
-            ordered.resize_with(idx + 1, || None);
-        }
-        ordered[idx] = Some(addrs);
-    }
-    let mut resolved = Vec::new();
-    for addrs in ordered.into_iter().flatten() {
-        for addr in addrs {
-            if !resolved.contains(&addr) {
-                resolved.push(addr);
-            }
-        }
-    }
-    Ok(resolved)
-}
-
 fn ssh_proxy_url(server_url: &Url, org_id: &str, environment_id: &str) -> anyhow::Result<String> {
     websocket_path_url(
         server_url,
@@ -1542,6 +1434,7 @@ mod tests {
     }
 
     use super::*;
+    use codewire_tailnet::derp_transport::DerpTransport;
     use serde_json::json;
 
     #[tokio::test]
@@ -1859,6 +1752,129 @@ mod tests {
                 .await
                 .expect("the session ends")
                 .expect("pings every 15 s are never silence");
+        }
+
+        #[derive(Clone)]
+        struct NodeBeforeDerpMapCoordinator {
+            seen_node_id: Arc<Mutex<Option<String>>>,
+        }
+
+        #[allow(refining_impl_trait)]
+        impl CoordinatorService for NodeBeforeDerpMapCoordinator {
+            async fn coordinate(
+                &self,
+                _ctx: RequestContext,
+                mut requests: InboundStream<CoordinateRequest>,
+            ) -> ServiceResult<ServiceStream<CoordinateResponse>> {
+                let first = requests
+                    .next()
+                    .await
+                    .ok_or_else(|| ConnectError::invalid_argument("missing hello"))??
+                    .to_owned_message();
+                if !matches!(
+                    first.msg,
+                    Some(codewire_proto::codewire::internal::v1::coordinate_request::Msg::Hello(_))
+                ) {
+                    return Err(ConnectError::invalid_argument("expected hello first"));
+                }
+                // Hold DerpMap until the pipelined CoordinateNode arrives; if
+                // `with_initial_node` did not send it before waiting on setup,
+                // the client's setup timeout fires instead.
+                let second = requests
+                    .next()
+                    .await
+                    .ok_or_else(|| ConnectError::invalid_argument("missing pipelined node"))??
+                    .to_owned_message();
+                match second.msg {
+                    Some(
+                        codewire_proto::codewire::internal::v1::coordinate_request::Msg::Node(node),
+                    ) => {
+                        *self.seen_node_id.lock().unwrap() = Some(node.id);
+                    }
+                    _ => return Err(ConnectError::invalid_argument("expected node second")),
+                }
+                let derp_map = CoordinateResponse {
+                    msg: CoordinateDerpMap {
+                        derp_map_json: br#"{"Regions":{"1":{"RegionID":1}}}"#.to_vec(),
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                };
+                connectrpc::Response::stream_ok(futures_util::stream::iter(vec![Ok(derp_map)]))
+            }
+        }
+
+        #[tokio::test]
+        async fn initial_node_is_pipelined_before_coordinator_derp_map() {
+            let seen_node_id = Arc::new(Mutex::new(None));
+            let router =
+                connectrpc::Router::new().add_service(Arc::new(NodeBeforeDerpMapCoordinator {
+                    seen_node_id: Arc::clone(&seen_node_id),
+                }));
+            let server = connectrpc::Server::bind("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = server.serve(router).await;
+            });
+
+            let env_id = Uuid::new_v4();
+            let node = environment_node(Uuid::new_v4());
+            let mut session = CoordinatorPeerSession::connect_public_edge_grpc_with_setup_timeout(
+                &format!("http://{address}"),
+                "test-token",
+                PrimaryCoordinateIdentity::client("org", env_id).with_initial_node(node.clone()),
+                Duration::from_millis(500),
+            )
+            .await
+            .expect("pipelined initial node unlocks DerpMap before setup timeout");
+            let map = session
+                .wait_for_derp_map(Duration::from_millis(500))
+                .await
+                .expect("DerpMap queued during setup");
+            assert_eq!(map["Regions"]["1"]["RegionID"], 1);
+            assert_eq!(
+                seen_node_id.lock().unwrap().as_deref(),
+                Some(node.id.to_string().as_str())
+            );
+
+            let unpipelined = CoordinatorPeerSession::connect_public_edge_grpc_with_setup_timeout(
+                &format!("http://{address}"),
+                "test-token",
+                PrimaryCoordinateIdentity::client("org", env_id),
+                Duration::from_millis(150),
+            )
+            .await;
+            assert!(
+                matches!(unpipelined, Err(Error::SetupTimeout(_))),
+                "without initial_node the gate times out"
+            );
+        }
+
+        #[tokio::test]
+        async fn warm_exec_access_touch_drains_node_and_surfaces_refusal() {
+            let (coordinator, address) = serve(&[Session::EndAfterSetup, Session::Refuse]).await;
+            let config = crate::ClientConfig::new(format!("http://{address}")).unwrap();
+            let client = CodewireClient::new(
+                config,
+                codewire::StaticTokenProvider::new("test-token").unwrap(),
+            )
+            .unwrap();
+            let env_id = Uuid::new_v4().to_string();
+
+            record_warm_exec_access(&client, "org", &env_id, Duration::from_secs(2))
+                .await
+                .expect("admitted warm exec touch completes");
+            assert_eq!(coordinator.sessions.load(Ordering::SeqCst), 1);
+
+            let refused = record_warm_exec_access(&client, "org", &env_id, Duration::from_secs(2))
+                .await
+                .expect_err("refused warm exec touch surfaces error");
+            assert!(
+                refused.is_some(),
+                "permission_denied refusal is surfaced to the mux"
+            );
+            assert_eq!(coordinator.sessions.load(Ordering::SeqCst), 2);
         }
     }
 

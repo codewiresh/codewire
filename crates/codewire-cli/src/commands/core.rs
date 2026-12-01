@@ -85,6 +85,8 @@ pub(crate) async fn log_out(
         },
     };
     crate::completion::forget_cached_names(config_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::commands::sessions::exec::mux::forget_all(config_dir);
     codewire_client::CredentialStore::delete(&store).context("remove the saved sign-in")?;
     config::delete_platform_config(config_dir).context("remove the saved configuration")?;
     config::delete_deployment_ca(config_dir).context("remove the pinned CA")?;

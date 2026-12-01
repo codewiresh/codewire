@@ -363,3 +363,10 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(FrameType, Vec<u8>)>, Error> 
     buf.drain(..end);
     Ok(Some((t, payload)))
 }
+
+#[cfg(test)]
+impl Client<tokio::net::TcpStream> {
+    pub(super) fn stream_nodelay_for_test(&self) -> bool {
+        self.conn.nodelay().unwrap()
+    }
+}

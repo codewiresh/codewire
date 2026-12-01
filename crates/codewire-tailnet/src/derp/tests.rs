@@ -477,3 +477,38 @@ fn a_platform_relays_extra_roots_are_added_to_the_webpki_roots_never_in_their_pl
     let malformed = rustls_pki_types::CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
     assert!(super::webpki_and(&[malformed]).is_err());
 }
+
+#[tokio::test]
+async fn connect_plain_resolved_disables_nagle() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_priv = NodePrivate::generate(&mut OsRng);
+    let client_priv = NodePrivate::generate(&mut OsRng);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 256];
+        let mut read = 0;
+        while !req[..read].ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut req[read..]).await.unwrap();
+            assert!(n > 0);
+            read += n;
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        server_handshake(&mut stream, &server_priv).await;
+    });
+
+    let client = super::connect_plain_resolved(addr, "derp.test", client_priv, &mut OsRng)
+        .await
+        .expect("plain DERP handshake");
+    assert!(
+        client.stream_nodelay_for_test(),
+        "DERP client stream must enable TCP_NODELAY"
+    );
+    server.await.unwrap();
+}

@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use codewire_cw_release::sha256::Sha256;
 use rustix::fs::{Mode, OFlags};
 
-use crate::host::path::{PrivateRoot, current_uid};
+pub use crate::host::path::{PrivateRoot, SocketIdentity, current_uid, set_socket_private};
 
 /// The longest socket path the kernel accepts, excluding the NUL.
 #[cfg(target_os = "linux")]

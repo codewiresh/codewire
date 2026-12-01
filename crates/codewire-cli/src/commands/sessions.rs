@@ -7,7 +7,7 @@ pub(crate) mod agents;
 mod attach_mode;
 mod desktop;
 mod entry;
-mod exec;
+pub(crate) mod exec;
 mod navigation;
 mod place;
 mod platform_attach;

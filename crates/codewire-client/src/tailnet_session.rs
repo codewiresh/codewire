@@ -262,6 +262,7 @@ impl EnvironmentSsh {
         line: &str,
         tty: Option<(&str, u32, u32)>,
     ) -> anyhow::Result<InteractiveShell> {
+        let started = std::time::Instant::now();
         let channel = self
             .ssh
             .channel_open_session()
@@ -280,6 +281,7 @@ impl EnvironmentSsh {
             .await
             .context("request the command")?;
         wait_for_success(&mut read, "command").await?;
+        crate::tailnet::debug_phase("ssh_exec", started);
         Ok(InteractiveShell {
             input: ShellInput { write },
             output: ShellOutput { read },
@@ -336,6 +338,15 @@ impl ShellInput {
     /// No more input; the shell sees end of file.
     pub async fn close(&self) -> anyhow::Result<()> {
         self.write.eof().await.context("the SSH connection closed")
+    }
+
+    /// Close this SSH channel at once so the daemon terminates any command
+    /// still running on it while keeping the parent SSH connection open.
+    pub async fn close_channel(&self) -> anyhow::Result<()> {
+        self.write
+            .close()
+            .await
+            .context("the SSH connection closed")
     }
 }
 
@@ -429,6 +440,18 @@ impl EnvironmentTailnet {
             codewire_proto::codewire::internal::v1::CoordinateClientSurface::COORDINATE_CLIENT_SURFACE_EXEC,
         )
         .await
+    }
+
+    /// Record one multiplexed `cw exec` access in the Sandbox audit log
+    /// (#6189, #6790) and re-verify coordinator authorization off the critical
+    /// path. Returns `Err(Some(refusal))` when the coordinator refuses access.
+    pub async fn record_warm_exec_access(
+        client: &CodewireClient,
+        org_id: &str,
+        environment_id: &str,
+        timeout: Duration,
+    ) -> Result<(), Option<ClientError>> {
+        crate::tailnet::record_warm_exec_access(client, org_id, environment_id, timeout).await
     }
 
     async fn connect_with_surface(

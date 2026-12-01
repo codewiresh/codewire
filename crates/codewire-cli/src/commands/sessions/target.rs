@@ -242,10 +242,24 @@ pub(super) async fn environment_session_target_from_current(
         "env" => {
             let platform = resolve_platform(globals, paths, env)?;
             let client = codewire_client(&platform)?;
+            let environment_id = target.target_ref.clone();
+            if let Some(org_id) = direct_org_id(&platform, globals.org.as_deref())
+                && let Ok(environment) = EnvironmentClient::from_client(client.clone())
+                    .get_environment(&org_id, &environment_id)
+                    .await
+            {
+                return Ok(EnvironmentSessionTarget::Platform {
+                    target,
+                    org_id,
+                    environment_id,
+                    host: environment.host.as_ref().map(|host| host.name.clone()),
+                    hibernated: environment.hibernated(),
+                    client: Box::new(client),
+                });
+            }
             let orgs = OrganizationClient::from_client(&platform, client.clone())
                 .list_orgs()
                 .await?;
-            let environment_id = target.target_ref.clone();
             let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
             let (host, hibernated) =
                 place::environment_host_and_hibernated(&client, &org_id, &environment_id).await;
