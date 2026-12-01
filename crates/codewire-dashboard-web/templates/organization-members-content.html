@@ -1,4 +1,14 @@
 <section id="organization-content" class="cw-org-content" aria-live="polite"{% if page.has_one_time_invitation %} hx-history="false"{% endif %}>
+  <header class="cw-page-header cw-page-header--stacked">
+    <div class="cw-page-header-row">
+      <h1 class="cw-page-title">Members</h1>
+      {% if organization.can_admin %}
+      <button class="cw-button" type="button" data-dialog-open="invite-member" aria-haspopup="dialog" aria-controls="invite-member"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Invite Member</span></button>
+      {% endif %}
+    </div>
+    <p class="cw-page-description">Membership, roles, assignments, and invitations.</p>
+  </header>
+
   {% if !page.message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ page.message }}</div>{% endif %}
   {% if !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
 
@@ -8,45 +18,6 @@
     <code class="cw-key-secret" data-secret-kind="invitation-url">{{ page.one_time_invitation_url }}</code><div class="cw-dialog-actions"><a class="cw-button" href="{{ page.one_time_invitation_url }}">Open invitation</a></div>
   </section>
   {% endif %}
-
-  <div class="cw-org-toolbar">
-    <p>Manage members and invitations</p>
-    {% if organization.can_admin %}
-    <details class="cw-menu cw-org-details"{% if page.invite_form.expanded %} open{% endif %}>
-      <summary class="cw-button cw-button--pill"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Invite Member</span></summary>
-      <section class="cw-drawer" aria-labelledby="invite-title">
-        <header class="cw-drawer-header"><h2 id="invite-title" class="cw-section-title">Invite Member</h2><p class="cw-section-description">Send an invitation to join this organization</p></header>
-        <div class="cw-drawer-body">
-          {% if !page.invite_form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.invite_form.form_error }}</div>{% endif %}
-          <form class="cw-org-form" method="post" action="/{{ organization.slug }}/members/_actions/invite" hx-post="/{{ organization.slug }}/members/_actions/invite" hx-target="#organization-content" hx-swap="outerHTML">
-            <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
-            <div class="cw-org-form-row">
-              <div class="cw-field">
-                <label class="cw-label" for="invite-email">Email</label>
-                <input class="cw-input" id="invite-email" name="email" type="email" value="{{ page.invite_form.email }}" placeholder="colleague@example.com" maxlength="320" required aria-describedby="invite-email-error">
-                {% if !page.invite_form.email_error.is_empty() %}<p class="cw-field-error" id="invite-email-error" role="alert">{{ page.invite_form.email_error }}</p>{% endif %}
-              </div>
-              <div class="cw-field">
-                <label class="cw-label" for="invite-role">Role</label>
-                <select class="cw-select" id="invite-role" name="role">
-                  <option value="member"{% if page.invite_form.role != "admin" %} selected{% endif %}>Member</option>
-                  <option value="admin"{% if page.invite_form.role == "admin" %} selected{% endif %}>Admin</option>
-                </select>
-                {% if !page.invite_form.role_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.invite_form.role_error }}</p>{% endif %}
-              </div>
-              <button class="cw-button" type="submit">Send Invite</button>
-            </div>
-            <fieldset class="cw-field"><legend class="cw-label">Assignments</legend><div class="cw-org-assignments">
-              {% for assignment in page.assignment_options %}
-              <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="{{ assignment.value }}" value="selected"{% if page.invite_form.assignment_selected(assignment.value) %} checked{% endif %}{% if assignment.value == "viewer" %} disabled{% endif %}><span class="cw-badge" data-tone="{{ assignment.tone }}">{{ assignment.label }}</span></label>
-              {% endfor %}
-            </div></fieldset>
-          </form>
-        </div>
-      </section>
-    </details>
-    {% endif %}
-  </div>
 
   <section class="cw-section" aria-labelledby="members-title">
     <div class="cw-section-header"><div><h2 id="members-title" class="cw-section-title">Members ({{ page.members.len() }})</h2></div></div>
@@ -73,5 +44,39 @@
   <section class="cw-section" aria-labelledby="invitations-title"><div class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">Pending Invitations ({{ page.invitations.len() }})</h2></div></div><div class="cw-list">
     {% for invitation in page.invitations %}<div class="cw-list-row"><div class="cw-person"><span class="cw-avatar" aria-hidden="true">@</span><div class="cw-person-copy"><strong>{{ invitation.email }}</strong><span>Invited by {{ invitation.inviter_name }} · Expires {{ invitation.expires }}</span></div></div><div class="cw-row-actions"><span class="cw-badge">{{ invitation.role }}</span><form method="post" action="/{{ organization.slug }}/members/_actions/revoke-invitation" hx-post="/{{ organization.slug }}/members/_actions/revoke-invitation"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="invitation_id" value="{{ invitation.id }}"><button class="cw-text-action cw-text-action--danger" type="submit" aria-label="Revoke invitation for {{ invitation.email }}">Revoke</button></form></div></div>{% endfor %}
   </div></section>
+  {% endif %}
+
+  {% if organization.can_admin %}
+  <dialog class="cw-dialog cw-org-dialog" data-dialog id="invite-member" aria-labelledby="invite-title"{% if page.invite_form.expanded %} data-dialog-auto-open{% endif %}>
+    <header class="cw-dialog-header"><h2 id="invite-title">Invite Member</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></header>
+    <form data-dirty-guard method="post" action="/{{ organization.slug }}/members/_actions/invite" hx-post="/{{ organization.slug }}/members/_actions/invite" hx-target="#organization-content" hx-swap="outerHTML">
+      <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+      <div class="cw-dialog-body cw-org-form">
+        <p>Send an invitation to join this organization.</p>
+        {% if !page.invite_form.form_error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.invite_form.form_error }}</p>{% endif %}
+        <div class="cw-org-invite-fields">
+          <div class="cw-field">
+            <label class="cw-label" for="invite-email">Email</label>
+            <input class="cw-input" id="invite-email" name="email" type="email" value="{{ page.invite_form.email }}" autofocus placeholder="colleague@example.com" maxlength="320" required aria-describedby="invite-email-error">
+            {% if !page.invite_form.email_error.is_empty() %}<p class="cw-field-error" id="invite-email-error" role="alert">{{ page.invite_form.email_error }}</p>{% endif %}
+          </div>
+          <div class="cw-field">
+            <label class="cw-label" for="invite-role">Role</label>
+            <select class="cw-select" id="invite-role" name="role">
+              <option value="member"{% if page.invite_form.role != "admin" %} selected{% endif %}>Member</option>
+              <option value="admin"{% if page.invite_form.role == "admin" %} selected{% endif %}>Admin</option>
+            </select>
+            {% if !page.invite_form.role_error.is_empty() %}<p class="cw-field-error" role="alert">{{ page.invite_form.role_error }}</p>{% endif %}
+          </div>
+        </div>
+        <fieldset class="cw-field"><legend class="cw-label">Assignments</legend><div class="cw-org-assignments">
+          {% for assignment in page.assignment_options %}
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="{{ assignment.value }}" value="selected"{% if page.invite_form.assignment_selected(assignment.value) %} checked{% endif %}{% if assignment.value == "viewer" %} disabled{% endif %}><span class="cw-badge" data-tone="{{ assignment.tone }}">{{ assignment.label }}</span></label>
+          {% endfor %}
+        </div></fieldset>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit">Send Invite</button></footer>
+    </form>
+  </dialog>
   {% endif %}
 </section>

@@ -27,7 +27,7 @@
           {% let settings_section = "account" %}{% include "settings-nav.html" %}
           <div class="cw-settings-content cw-account-page">
         <a class="cw-back-link" href="/settings/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
-        <header class="cw-page-header"><div><h1 class="cw-page-title">Delete account</h1><p class="cw-page-description">Deleting your account cannot be undone.</p></div></header>
+        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Delete account</h1></div><p class="cw-page-description">Deleting your account cannot be undone.</p></header>
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         {% if page.blocking.is_empty() %}
         <section id="delete-account" class="cw-section cw-section--danger" aria-labelledby="delete-account-title">

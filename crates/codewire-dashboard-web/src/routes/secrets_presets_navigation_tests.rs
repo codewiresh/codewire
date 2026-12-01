@@ -357,6 +357,16 @@ async fn registered_secret_pages_keep_context_only_in_own_links_and_actions() {
                     r#"<a class="cw-back-link" href="{expected_href}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg"#
                 )));
                 assert!(content.contains(r#"#icon-chevron-left"/></svg><span>Back</span></a>"#));
+                let back_pos = html.find(r#"class="cw-back-link""#).unwrap();
+                let heading_pos = html.find(r#"<h1 "#).unwrap();
+                assert!(
+                    back_pos < heading_pos,
+                    "Back link must sit above the page heading on {path}"
+                );
+                assert!(content.contains(r#"data-dialog-open="add-secret""#));
+                assert!(content.contains(r#"id="add-secret""#));
+                assert!(content.contains("Use the credential and secrets proxy with this secret"));
+                assert!(!content.contains("Send only to specific hosts"));
             }
             if exact {
                 // Scope to the page-owned content; the shared Settings nav
@@ -418,6 +428,9 @@ async fn native_and_htmx_validation_errors_preserve_return_errors_and_csrf_not_v
             assert!(html.contains("role=\"alert\""));
             assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
             assert!(html.contains(&format!("?creation_draft={DRAFT}")));
+            if path.ends_with("/_actions/set") {
+                assert!(html.contains("data-dialog-auto-open"));
+            }
             assert!(!html.contains(PRIVATE_MARKER) && !html.contains("synthetic-session"));
             assert_eq!(
                 html.contains("<!DOCTYPE") || html.contains("<!doctype"),

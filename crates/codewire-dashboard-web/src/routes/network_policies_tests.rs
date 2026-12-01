@@ -238,5 +238,14 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
     assert!(html.contains(
         r#"<a class="cw-back-link" href="/acme/network-policies/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>"#
     ));
+    let back_pos = html.find(r#"class="cw-back-link""#).unwrap();
+    let heading_pos = html.find(r#"<h1 class="cw-page-title"#).unwrap();
+    assert!(
+        back_pos < heading_pos,
+        "Back link must sit above page title"
+    );
+    assert!(html.contains(
+        r#"<button class="cw-button cw-danger-button" type="button" data-dialog-open="delete-network-policy" aria-haspopup="dialog" aria-controls="delete-network-policy">Delete</button>"#
+    ));
     assert!(!html.contains(NOT_ENFORCED_SHOWN));
 }

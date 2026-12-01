@@ -28,7 +28,7 @@
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "billing" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
         <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
-        <header class="cw-context-page-header"><h1>Billing</h1><p>Compute credit, usage, invoices, and recent billing activity.</p></header>
+        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Billing</h1></div><p class="cw-page-description">Compute credit, usage, invoices, and recent billing activity.</p></header>
         {% if !billing.message.is_empty() %}<p class="cw-toast" role="status">{{ billing.message }}</p>{% endif %}
         {% if !billing.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ billing.error }}</div>{% endif %}
         {% include "organization-billing-stack.html" %}

@@ -240,7 +240,7 @@ test.describe.serial("server-rendered organization governance", () => {
       "SSR Governance",
     );
     await expect(page.getByRole("navigation", { name: "Organization navigation" })).toBeVisible();
-    // The header's Create key disclosure; its form's submit shares the name.
-    await expect(page.locator(".cw-page-header summary").filter({ hasText: "Create key" })).toBeInViewport();
+    // The header's Create key launcher; its dialog submit shares the name.
+    await expect(page.locator(".cw-page-header button").filter({ hasText: "Create key" })).toBeInViewport();
   });
 });

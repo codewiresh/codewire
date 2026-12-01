@@ -12,9 +12,33 @@ test.beforeEach(async () => {
   test.skip(!process.env.CODEWIRE_DESIGN_ORIGIN, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN");
 });
 
-test("project secrets show Delivery labels, Protect/Hosts panels, wildcard error and failure state", { tag: "@mobile" }, async ({ page }) => {
+test("project secrets show Back above title, Add secret modal with uncollapsed proxy section, Delivery labels, Protect/Hosts panels, wildcard error and failure state", { tag: "@mobile" }, async ({ page }) => {
   await page.goto(fixture("project-secrets-bound"));
-  await expect(page.getByRole("heading", { name: "myapp", exact: true })).toBeVisible();
+  const title = page.getByRole("heading", { name: "myapp", exact: true });
+  const back = page.locator("a.cw-back-link");
+  await expect(title).toBeVisible();
+  await expect(back).toBeVisible();
+  const [backBox, titleBox] = await Promise.all([back.boundingBox(), title.boundingBox()]);
+  expect(backBox && titleBox).toBeTruthy();
+  expect(backBox!.y + backBox!.height).toBeLessThanOrEqual(titleBox!.y);
+
+  // Add secret opens a native modal with vertically centered inputs and uncollapsed proxy UX.
+  await page.getByRole("button", { name: "Add secret", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "Set secret", exact: true });
+  await expect(modal).toBeVisible();
+  const keyInput = modal.getByLabel("Key", { exact: true });
+  const valueInput = modal.getByLabel("Value", { exact: true });
+  await expect(keyInput).toBeVisible();
+  await expect(valueInput).toBeVisible();
+  const [keyBox, valueBox] = await Promise.all([keyInput.boundingBox(), valueInput.boundingBox()]);
+  expect(Math.abs(keyBox!.height - valueBox!.height)).toBeLessThanOrEqual(1);
+  await expect(modal).toContainText("Use the credential and secrets proxy with this secret");
+  await expect(modal).not.toContainText("Send only to specific hosts");
+  await expect(modal.getByLabel(/Preset/)).toBeVisible();
+  await expect(modal.getByLabel(/Allowed hosts/)).toBeVisible();
+  await fits(page, modal);
+  await modal.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(modal).toBeHidden();
 
   const rows = page.getByRole("list", { name: "Configured secrets", exact: true }).getByRole("listitem");
   await expect(rows).toHaveCount(3);

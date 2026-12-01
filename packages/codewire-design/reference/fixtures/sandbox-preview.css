@@ -188,6 +188,8 @@
   border-style: dashed;
   color: var(--fg-tertiary);
   font-size: var(--text-secondary);
+  line-height: var(--leading-none);
+  text-align: center;
 }
 .cw-sandbox-repository-row {
   display: grid;

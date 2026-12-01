@@ -889,6 +889,10 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   padding-top: var(--space-6);
 }
 
+.cw-page-header + .cw-section {
+  padding-top: var(--space-2);
+}
+
 .cw-section-header {
   display: flex;
   align-items: start;
@@ -933,6 +937,10 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 /* Under a header the header's hairline is the list's top line. */
 .cw-section > .cw-section-header + .cw-row-list { border-top: 0; }
 .cw-section > .cw-section-header + .cw-row-list > li:first-child { padding-top: 0; }
+@media (scripting: enabled) {
+  .cw-section > .cw-section-header + noscript + .cw-row-list { border-top: 0; }
+  .cw-section > .cw-section-header + noscript + .cw-row-list > li:first-child { padding-top: 0; }
+}
 
 /* Text action: an action set in type, for a section or a row, where a
    filled or outlined button would draw a box. */
@@ -996,7 +1004,8 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 }
 
 .cw-field-row > .cw-field { grid-row: span 2; grid-template-rows: subgrid; }
-.cw-field-row > .cw-field:has(> .cw-field-error) { grid-row: span 3; }
+.cw-field-row > .cw-field:has(> :is(.cw-field-error, .cw-field-help)) { grid-row: span 3; }
+.cw-field-row > .cw-field:has(> .cw-field-help):has(> .cw-field-error) { grid-row: span 4; }
 .cw-field-row > :is(.cw-button, .cw-icon-button) { grid-row: 2; grid-column: -2; align-self: center; }
 
 /* The line under an empty state's action, such as the `cw` command that does

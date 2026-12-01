@@ -3,30 +3,30 @@
    Every value is a design token. */
 [data-dashboard-app] .cw-org-management-page { max-width: none; padding: 0; }
 [data-dashboard-app] .cw-org-management-layout { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); min-height: calc(100vh - var(--console-header)); }
-[data-dashboard-app] .cw-context-main { min-width: 0; padding: var(--space-6) var(--space-6) var(--space-12); }
-[data-dashboard-app] .cw-context-page-header { margin-bottom: var(--space-5); }
+[data-dashboard-app] .cw-context-main { display: grid; align-content: start; gap: var(--space-4); width: min(100%, var(--content-default)); min-width: 0; padding: var(--space-6) var(--space-6) var(--space-12); }
+[data-dashboard-app] .cw-context-main .cw-back-link { margin-bottom: var(--space-1); }
+[data-dashboard-app] .cw-context-main .cw-page-header { margin-bottom: 0; }
 
 .cw-org-content { display: grid; gap: var(--space-6); }
-[data-dashboard-app] .cw-org-management-layout .cw-org-content { gap: var(--space-3); }
-.cw-org-toolbar { display: flex; min-height: var(--control-height); flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.cw-org-toolbar p { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); }
+[data-dashboard-app] .cw-org-management-layout .cw-org-content { gap: var(--space-4); }
 
-/* Create forms open in a drawer from the toolbar button. */
-.cw-org-details[open]::before { position: fixed; inset: 0; z-index: 80; background: var(--backdrop); content: ""; }
-.cw-org-details > .cw-drawer { width: min(var(--drawer-width-sm), 94vw); }
+.cw-org-dialog { width: min(var(--dialog-width), calc(100vw - var(--space-8))); }
 .cw-org-form { display: grid; gap: var(--space-3); }
 .cw-org-form-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--control-width-sm) auto; align-items: start; gap: var(--space-3); }
+.cw-org-invite-fields { display: grid; grid-template-columns: minmax(0, 1fr) var(--control-width-sm); align-items: start; gap: var(--space-3); }
 .cw-org-assignments { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .cw-assignment-editor .cw-org-assignments { display: grid; }
 :is(.cw-org-assignments, .cw-person-assignments) .cw-badge { margin-left: 0; }
 
-/* Member and secret rows inside a card. */
+/* Member and secret rows inside a card or section. */
 .cw-list { display: grid; margin: 0; padding: 0; list-style: none; }
 .cw-list-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); }
 /* In a section, with no card around it, a list sits on the page's lines between hairlines. */
 .cw-section > .cw-list { border-block: var(--border-width) solid var(--border-subtle); }
+.cw-section > .cw-list > .cw-list-row { padding-block: var(--space-4); }
 /* Under a header the header's hairline is the list's top line. */
 .cw-section > .cw-section-header + .cw-list { border-top: 0; }
+.cw-section > .cw-section-header + .cw-list > .cw-list-row:first-child { padding-top: 0; }
 .cw-section .cw-list-row { padding-inline: 0; }
 .cw-list-row + .cw-list-row { border-top: 1px solid var(--border-subtle); }
 .cw-person { display: flex; min-width: 0; align-items: center; gap: var(--space-3); }
@@ -48,10 +48,7 @@
 
 @media (max-width: 48rem) {
   [data-dashboard-app] .cw-context-main { padding: var(--space-4) var(--space-4) var(--space-8); }
-  .cw-org-toolbar { align-items: stretch; }
-  .cw-org-details, .cw-org-details > summary { width: 100%; }
-  .cw-org-details > summary { justify-content: center; }
-  .cw-org-form-row { grid-template-columns: minmax(0, 1fr); }
+  .cw-org-form-row, .cw-org-invite-fields { grid-template-columns: minmax(0, 1fr); }
   .cw-list-row { align-items: flex-start; flex-direction: column; }
   .cw-row-actions { width: 100%; justify-content: flex-start; }
   .cw-row-actions .cw-menu-panel--end { right: auto; left: 0; }
@@ -64,5 +61,6 @@
 }
 
 @media (scripting: none) {
+  [data-dashboard-app] .cw-org-content dialog[data-dialog-auto-open] { position: static; display: block; margin: 0; }
   [data-dashboard-app] .cw-org-content [data-dialog-open] { display: none; }
 }

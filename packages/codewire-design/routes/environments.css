@@ -375,6 +375,7 @@
 .cw-sandbox-settings .cw-drawer-footer > .cw-button { width: auto; }
 .cw-sandbox-manual { margin: 0; padding: 0; min-width: 0; border: none; }
 .cw-sandbox-overview, .cw-sandbox-inline { display: grid; gap: var(--space-2); min-width: 0; }
+.cw-sandbox-overview:has(> .cw-sandbox-inline) { gap: var(--space-3); }
 .cw-sandbox-settings :is(.cw-create-stack, .cw-source-fields) { gap: var(--space-3); }
 .cw-sandbox-settings :is(.cw-create-stack > .cw-create-panel, .cw-runtime-options) {
   padding: 0;
@@ -423,9 +424,10 @@
 .cw-sandbox-repository-picker .cw-github-browser-heading { justify-content: start; flex-wrap: wrap; }
 .cw-sandbox-repository-picker .cw-github-repository-name { font-weight: var(--weight-regular); }
 .cw-sandbox-repository-picker [data-sandbox-repository-status]:empty { display: none; }
-.cw-sandbox-settings [data-manual-repositories]:not(:has([data-repository-row])) { border-style: dashed; }
+.cw-sandbox-settings [data-manual-repositories]:not(:has([data-repository-row])) { border-style: dashed; place-items: center; }
+.cw-sandbox-settings [data-manual-repositories]:not(:has([data-repository-row])) > [data-repository-rows] { display: none; }
 .cw-sandbox-settings [data-manual-repositories]:has([data-repository-row]) [data-sandbox-repositories-empty] { display: none; }
-.cw-sandbox-settings [data-sandbox-repositories-empty] { padding: 0; }
+.cw-sandbox-settings [data-sandbox-repositories-empty] { padding: 0; line-height: var(--leading-none); text-align: center; }
 .cw-sandbox-settings .cw-app-port-row { grid-template-columns: 5rem minmax(4rem, 1fr) minmax(0, 2fr) auto; }
 .cw-sandbox-inline-actions { display: flex; justify-content: end; }
 .cw-sandbox-inline-actions:not(:has(> button:not([hidden]))) { display: none; }

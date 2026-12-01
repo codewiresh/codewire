@@ -2,56 +2,53 @@
   <header class="cw-page-header cw-page-header--stacked">
     <div class="cw-page-header-row">
       <div class="cw-page-title-row"><h1 class="cw-page-title">API keys</h1><span class="cw-badge">{{ page.keys.len() }}<span class="cw-sr-only">{% if page.keys.len() == 1 %} key{% else %} keys{% endif %}</span></span></div>
-      <details class="cw-menu cw-org-details"{% if page.form.expanded %} open{% endif %}>
-      <summary class="cw-button">
-        <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg>
-        <span>Create key</span>
-      </summary>
-      <section class="cw-drawer" aria-labelledby="create-key-title">
-        <header class="cw-drawer-header">
-          <h2 id="create-key-title" class="cw-section-title">Create API key</h2>
-          <p class="cw-section-description">The key belongs to {{ organization.name }} and is shown once after creation.</p>
-        </header>
-        <div class="cw-drawer-body">
-          {% if !page.form.form_error.is_empty() %}
-          <div class="cw-alert cw-alert--error" role="alert">{{ page.form.form_error }}</div>
-          {% endif %}
-          <form
-            class="cw-org-form"
-            method="post"
-            action="/{{ organization.slug }}/api-keys/_actions/create"
-            hx-post="/{{ organization.slug }}/api-keys/_actions/create"
-            hx-target="#organization-content"
-            hx-swap="outerHTML"
-          >
-            <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
-            <div class="cw-field">
-              <label class="cw-label" for="key-name">Name</label>
-              <input class="cw-input" id="key-name" name="name" value="{{ page.form.name }}" placeholder="e.g. CI/CD Pipeline" maxlength="128" required>
-              {% if !page.form.name_error.is_empty() %}
-              <p class="cw-field-error" role="alert">{{ page.form.name_error }}</p>
-              {% endif %}
-            </div>
-            <div class="cw-field">
-              <label class="cw-label" for="key-expiration">Expiration</label>
-              <select class="cw-select" id="key-expiration" name="expiration">
-                <option value="never"{% if page.form.expiration == "never" || page.form.expiration.is_empty() %} selected{% endif %}>Never</option>
-                <option value="30"{% if page.form.expiration == "30" %} selected{% endif %}>30 days</option>
-                <option value="60"{% if page.form.expiration == "60" %} selected{% endif %}>60 days</option>
-                <option value="90"{% if page.form.expiration == "90" %} selected{% endif %}>90 days</option>
-              </select>
-              {% if !page.form.expiration_error.is_empty() %}
-              <p class="cw-field-error" role="alert">{{ page.form.expiration_error }}</p>
-              {% endif %}
-            </div>
-            <button class="cw-button" type="submit">Create key</button>
-          </form>
-        </div>
-      </section>
-      </details>
+      <button class="cw-button" type="button" data-dialog-open="create-org-api-key" aria-haspopup="dialog" aria-controls="create-org-api-key"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create key</span></button>
     </div>
     <p class="cw-page-description">Codewire API keys for {{ organization.name }}, for the CLI and SDK.</p>
   </header>
+
+  <dialog class="cw-dialog cw-org-dialog" data-dialog id="create-org-api-key" aria-labelledby="create-key-title"{% if page.form.expanded %} data-dialog-auto-open{% endif %}>
+    <header class="cw-dialog-header">
+      <h2 id="create-key-title">Create API key</h2>
+      <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+    </header>
+    <form
+      data-dirty-guard
+      method="post"
+      action="/{{ organization.slug }}/api-keys/_actions/create"
+      hx-post="/{{ organization.slug }}/api-keys/_actions/create"
+      hx-target="#organization-content"
+      hx-swap="outerHTML"
+    >
+      <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+      <div class="cw-dialog-body cw-form">
+        <p>The key belongs to {{ organization.name }} and is shown once after creation.</p>
+        {% if !page.form.form_error.is_empty() %}
+        <p class="cw-alert cw-alert--error" role="alert">{{ page.form.form_error }}</p>
+        {% endif %}
+        <div class="cw-field">
+          <label class="cw-label" for="key-name">Name</label>
+          <input class="cw-input" id="key-name" name="name" value="{{ page.form.name }}" autofocus placeholder="e.g. CI/CD Pipeline" maxlength="128" required>
+          {% if !page.form.name_error.is_empty() %}
+          <p class="cw-field-error" role="alert">{{ page.form.name_error }}</p>
+          {% endif %}
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="key-expiration">Expiration</label>
+          <select class="cw-select" id="key-expiration" name="expiration">
+            <option value="never"{% if page.form.expiration == "never" || page.form.expiration.is_empty() %} selected{% endif %}>Never</option>
+            <option value="30"{% if page.form.expiration == "30" %} selected{% endif %}>30 days</option>
+            <option value="60"{% if page.form.expiration == "60" %} selected{% endif %}>60 days</option>
+            <option value="90"{% if page.form.expiration == "90" %} selected{% endif %}>90 days</option>
+          </select>
+          {% if !page.form.expiration_error.is_empty() %}
+          <p class="cw-field-error" role="alert">{{ page.form.expiration_error }}</p>
+          {% endif %}
+        </div>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit">Create key</button></footer>
+    </form>
+  </dialog>
 
   {% if !page.message.is_empty() %}
   <div class="cw-alert cw-alert--success" role="status">{{ page.message }}</div>

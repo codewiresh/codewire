@@ -403,7 +403,9 @@ async fn create_preset_validation_errors_and_conflict_reopen_drawer_for_htmx_and
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let html = response.text().await.unwrap();
-        assert!(html.contains("<details class=\"cw-menu cw-org-details\" open>"));
+        assert!(html.contains(
+            "id=\"create-preset\" aria-labelledby=\"add-preset-title\" data-dialog-auto-open"
+        ));
         assert!(html.contains("Name is required and must be at most 128 characters"));
         assert!(html.contains("CPU must be a positive whole number"));
         assert_eq!(
@@ -436,7 +438,9 @@ async fn create_preset_validation_errors_and_conflict_reopen_drawer_for_htmx_and
     assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let html = conflict.text().await.unwrap();
     assert!(html.contains("A preset with this slug already exists."));
-    assert!(html.contains("<details class=\"cw-menu cw-org-details\" open>"));
+    assert!(html.contains(
+        "id=\"create-preset\" aria-labelledby=\"add-preset-title\" data-dialog-auto-open"
+    ));
 }
 
 #[tokio::test]

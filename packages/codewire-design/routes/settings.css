@@ -4,7 +4,8 @@
 [data-dashboard-app] .cw-settings-page { max-width: none; padding: 0; }
 [data-dashboard-app] .cw-settings-layout { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); min-height: calc(100vh - var(--console-header)); }
 [data-dashboard-app] .cw-settings-content { display: grid; align-content: start; gap: var(--space-4); width: min(100%, var(--content-default)); min-width: 0; padding: var(--space-6) var(--space-6) var(--space-12); }
-[data-dashboard-app] .cw-settings-content > .cw-page-header { margin-bottom: var(--space-2); }
+[data-dashboard-app] .cw-settings-content > .cw-back-link { margin-bottom: var(--space-1); }
+[data-dashboard-app] .cw-settings-content > .cw-page-header { margin-bottom: 0; }
 [data-dashboard-app] .cw-settings-card { overflow: visible; }
 [data-dashboard-app] .cw-settings-card .cw-card-title { display: flex; align-items: center; gap: var(--space-2); }
 [data-dashboard-app] .cw-settings-card form + p,
@@ -44,8 +45,10 @@
 /* A key's fingerprint is one 50-character word; it wraps as the key does. */
 [data-dashboard-app] .cw-public-key > small { overflow-wrap: anywhere; }
 [data-dashboard-app] :is(.cw-credential-row, .cw-profile-row) > .cw-button { justify-self: start; }
-/* Session, user token, organization and security rows: what it is on the left, its actions on the right. */
-[data-dashboard-app] :is(.cw-account-session, .cw-user-token, .cw-account-organization) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); min-width: 0; }
+/* Session, user token, organization, personal secret and security rows: what it is on the left, its actions on the right. */
+[data-dashboard-app] :is(.cw-account-session, .cw-user-token, .cw-account-organization, .cw-personal-secret-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); min-width: 0; }
+[data-dashboard-app] .cw-personal-secret-row > :not(header, .cw-credential-action-list) { grid-column: 1 / -1; }
+[data-dashboard-app] .cw-personal-secret-row > .cw-credential-action-list { justify-content: flex-end; }
 /* A security row: its title and status beside its actions, the explanation the full width under them. */
 [data-dashboard-app] .cw-security-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title actions" "text text"; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
 [data-dashboard-app] .cw-security-row > h3 { grid-area: title; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -110,8 +113,11 @@
 /* Personal secrets and API keys. */
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) > .cw-card { margin-top: var(--space-4); }
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) .cw-card-content { display: grid; gap: var(--space-3); }
-[data-dashboard-app] .cw-personal-secret-host-list { display: grid; gap: var(--space-2); margin: 0 0 var(--space-3); padding: 0; list-style: none; }
-[data-dashboard-app] .cw-personal-secret-host-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-block: var(--space-1); border-bottom: var(--border-width) solid var(--border-subtle); }
+[data-dashboard-app] .cw-personal-secret-host-list { display: grid; margin: 0 0 var(--space-3); padding: 0; border-block: var(--border-width) solid var(--border-subtle); list-style: none; }
+[data-dashboard-app] .cw-personal-secret-host-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-block: var(--space-2); }
+[data-dashboard-app] .cw-personal-secret-host-list > li + li { border-top: var(--border-width) solid var(--border-subtle); }
+[data-dashboard-app] .cw-personal-secret-proxy { display: grid; gap: var(--space-3); padding-top: var(--space-4); border-top: var(--border-width) solid var(--border-subtle); }
+[data-dashboard-app] .cw-personal-secret-proxy h3 { margin: 0; }
 
 @media (scripting: enabled) {
   [data-dashboard-app] .cw-personal-api-keys-page [data-scriptless] { display: none; }
@@ -139,6 +145,8 @@
 }
 
 @media (max-width: 48rem) {
+  [data-dashboard-app] .cw-personal-secret-row { grid-template-columns: minmax(0, 1fr); }
+  [data-dashboard-app] .cw-personal-secret-row > .cw-credential-action-list { justify-content: flex-start; }
   [data-dashboard-app] .cw-security-row { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title" "text" "actions"; }
   [data-dashboard-app] .cw-security-actions { justify-content: start; }
   [data-dashboard-app] .cw-settings-content { padding: var(--space-4) var(--space-4) var(--space-8); }

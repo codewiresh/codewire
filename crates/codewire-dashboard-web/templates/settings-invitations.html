@@ -25,7 +25,7 @@
         <div class="cw-settings-layout">
           {% let settings_section = "invitations" %}{% include "settings-nav.html" %}
           <div class="cw-settings-content">
-        <header class="cw-page-header"><div><h1 class="cw-page-title">Invitations</h1><p class="cw-page-description">Organizations that invited {{ page.email }}.</p></div></header>
+        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Invitations</h1></div><p class="cw-page-description">Organizations that invited {{ page.email }}.</p></header>
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="invitations-title">
           <header class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">Pending invitations</h2><p class="cw-section-description">Accepting one makes you a member of that organization with the role it names.</p></div></header>

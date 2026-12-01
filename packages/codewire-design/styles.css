@@ -546,7 +546,7 @@
   gap: var(--space-2);
 }
 
-:is(.cw-page-title, .cw-context-page-header h1) {
+.cw-page-title {
   margin: 0;
   color: var(--fg-primary);
   font-family: var(--font-sans);
@@ -563,7 +563,7 @@
   .cw-page-header-row .cw-page-title { font-size: var(--text-title); }
 }
 
-:is(.cw-page-description, .cw-context-page-header > p:last-child) {
+.cw-page-description {
   max-width: var(--measure);
   margin: var(--space-2) 0 0;
   color: var(--fg-secondary);
@@ -961,6 +961,10 @@ fieldset.cw-field > legend {
   font-size: var(--text-body);
   line-height: var(--leading-ui);
   transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.cw-input {
+  line-height: var(--leading-none);
 }
 
 .cw-textarea {
