@@ -12,6 +12,7 @@ use crate::state::AppState;
 
 const DOCS_CSP: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 const INSTALLER: &str = include_str!("../../../apps/cli/install.sh");
+const WINDOWS_INSTALLER: &str = include_str!("../../../apps/cli/install.ps1");
 const APPLE_ASSOCIATION: &str = r#"{"webcredentials":{"apps":["PXQZM3GLP5.sh.codewire.ios"]}}"#;
 // `go get codewire.sh/sdk-go` reads this page's go-import tag (#3512). The
 // module lives in libs/sdk-go of the public mirror, so the tag carries Go
@@ -34,6 +35,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/llms.txt", get(llms_index))
         .route("/llms-full.txt", get(llms_full))
         .route("/install.sh", get(installer))
+        .route("/install.ps1", get(windows_installer))
         .route("/sdk-go", get(go_sdk_import))
         .route("/sdk-go/{*package}", get(go_sdk_import))
         .route(
@@ -182,6 +184,19 @@ async fn installer() -> Response {
         .into_response()
 }
 
+async fn windows_installer() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        WINDOWS_INSTALLER,
+    )
+        .into_response()
+}
+
 async fn go_sdk_import() -> Response {
     (
         StatusCode::OK,
@@ -235,6 +250,90 @@ mod tests {
             content_type(Path::new("llms-full.txt")),
             "text/plain; charset=utf-8"
         );
+    }
+
+    #[tokio::test]
+    async fn installers_are_served_with_explicit_types_and_cache_headers() {
+        let unix = installer().await;
+        assert_eq!(unix.status(), StatusCode::OK);
+        assert_eq!(
+            unix.headers()[header::CONTENT_TYPE],
+            "text/x-shellscript; charset=utf-8"
+        );
+        assert_eq!(unix.headers()[header::CACHE_CONTROL], "public, max-age=300");
+        assert_eq!(unix.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let unix_body = axum::body::to_bytes(unix.into_body(), INSTALLER.len() + 1)
+            .await
+            .unwrap();
+        assert_eq!(unix_body.as_ref(), INSTALLER.as_bytes());
+
+        let windows = windows_installer().await;
+        assert_eq!(windows.status(), StatusCode::OK);
+        assert_eq!(
+            windows.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            windows.headers()[header::CACHE_CONTROL],
+            "public, max-age=300"
+        );
+        assert_eq!(windows.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let windows_body = axum::body::to_bytes(windows.into_body(), WINDOWS_INSTALLER.len() + 1)
+            .await
+            .unwrap();
+        assert_eq!(windows_body.as_ref(), WINDOWS_INSTALLER.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn app_routes_both_installers_at_origin_root() {
+        let app = crate::app(crate::test_support::unreachable_config());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+
+        for (path, expected_type, expected_body) in [
+            (
+                "/install.sh",
+                "text/x-shellscript; charset=utf-8",
+                INSTALLER,
+            ),
+            (
+                "/install.ps1",
+                "text/plain; charset=utf-8",
+                WINDOWS_INSTALLER,
+            ),
+        ] {
+            let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                expected_type,
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=300",
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{path}"
+            );
+            assert!(
+                !response.headers().contains_key(header::SET_COOKIE),
+                "{path} set a cookie"
+            );
+            assert_eq!(response.text().await.unwrap(), expected_body, "{path}");
+        }
+
+        server.abort();
     }
 
     #[tokio::test]

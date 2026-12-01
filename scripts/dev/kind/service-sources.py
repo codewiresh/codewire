@@ -65,7 +65,11 @@ SHARED_INPUTS = (
 ) + RECIPE_INPUTS
 # Copied files that only these crates embed.
 CRATE_INPUTS = {
-    "codewire-dashboard-web": ("packages/codewire-design", "apps/cli/install.sh"),
+    "codewire-dashboard-web": (
+        "packages/codewire-design",
+        "apps/cli/install.sh",
+        "apps/cli/install.ps1",
+    ),
     "codewire-cli": ("apps/cli/GPG_PUBLIC_KEY.asc",),
     # Embedded by the cw runtime smoke example, which build-smokes.sh compiles.
     "codewire-client": ("scripts/ci/verify/kind/cw_runtime_probe.py",),

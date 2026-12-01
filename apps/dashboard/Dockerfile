@@ -40,6 +40,7 @@ COPY proto ./proto
 COPY libs/daemon-proto ./libs/daemon-proto
 COPY packages/codewire-design ./packages/codewire-design
 COPY apps/cli/install.sh ./apps/cli/install.sh
+COPY apps/cli/install.ps1 ./apps/cli/install.ps1
 ARG CODEWIRE_SCCACHE_MODE=disabled
 ARG SCCACHE_BUCKET
 ARG SCCACHE_ENDPOINT
@@ -52,7 +53,7 @@ RUN --mount=type=cache,id=codewire-dashboard-cargo-registry,target=/usr/local/ca
     --mount=type=cache,id=codewire-dashboard-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=codewire-sccache-v2,target=/var/cache/sccache,sharing=shared \
     --mount=type=secret,id=aws_shared_credentials \
-    find Cargo.toml Cargo.lock crates proto libs/daemon-proto packages/codewire-design apps/cli/install.sh \
+    find Cargo.toml Cargo.lock crates proto libs/daemon-proto packages/codewire-design apps/cli/install.sh apps/cli/install.ps1 \
       -type f -exec touch {} + && \
     codewire-rust-build cargo build --locked --profile "$CODEWIRE_RUST_PROFILE" -p codewire-dashboard-web \
   && mkdir -p /out \

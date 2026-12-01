@@ -16,6 +16,7 @@
     "/dashboard",
     "/docs",
     "/install.sh",
+    "/install.ps1",
     "/.well-known/apple-app-site-association",
     "/healthz"
   ]

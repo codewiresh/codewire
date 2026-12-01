@@ -441,6 +441,7 @@ spec:
         - path: { type: Exact, value: /.well-known/apple-app-site-association }
         - path: { type: PathPrefix, value: /docs }
         - path: { type: PathPrefix, value: /install.sh }
+        - path: { type: PathPrefix, value: /install.ps1 }
         - path: { type: PathPrefix, value: /healthz }
         - path: { type: PathPrefix, value: / }
       filters:

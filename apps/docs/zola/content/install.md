@@ -1,12 +1,14 @@
 ---
 title: Install and sign in
 description: Install cw, sign in, check what your machine needs for local VMs, and uninstall.
-updated: 2026-11-19
+updated: 2026-12-01
 weight: 6
 aliases: ["/guides/update"]
 ---
 
 ## Install
+
+On Linux and macOS:
 
 ```sh
 curl -fsSL https://get.codewire.sh | sh
@@ -29,6 +31,43 @@ Pass options after `sh -s --`:
 curl -fsSL https://get.codewire.sh | sh -s -- --prefix ~/tools   # into ~/tools/bin
 curl -fsSL https://get.codewire.sh | sh -s -- --version v0.4.19  # an exact release
 ```
+
+### Install on Windows
+
+In Windows PowerShell 5.1 or PowerShell 7 (`cw` on Windows is not yet observed
+working on a Windows machine):
+
+```powershell
+irm https://codewire.sh/install.ps1 | iex
+```
+
+```text
+==> Installed cw v0.4.19 to C:\Users\user\AppData\Local\Programs\Codewire\bin\cw.exe
+    Added C:\Users\user\AppData\Local\Programs\Codewire\bin to your user PATH; open a new terminal to use cw by name.
+```
+
+The installer needs only stock PowerShell 5.1 or later. It downloads the stable
+`cw-<version>-windows-amd64.zip` archive from `releases.codewire.sh` (used on
+x86_64 and, under x64 emulation, on Windows on Arm), verifies its SHA-256
+digest against the release's `SHA256SUMS.windows` on `releases.codewire.sh`,
+installs `cw.exe` into `%LOCALAPPDATA%\Programs\Codewire\bin\cw.exe` by default,
+and adds that directory to your user `PATH` unless `-NoModifyPath` is passed.
+With `irm | iex`, set `$env:CW_INSTALL_DIR` or `$env:CW_INSTALL_VERSION`, or
+invoke the script block with parameters:
+
+```powershell
+$env:CW_INSTALL_DIR = "$HOME\tools\bin"; $env:CW_INSTALL_VERSION = "v0.4.19"; irm https://codewire.sh/install.ps1 | iex
+& ([scriptblock]::Create((irm https://codewire.sh/install.ps1))) -Version v0.4.19 -InstallDir "$HOME\tools\bin"
+```
+
+Each release also generates WinGet (`Codewire.cw`) and Scoop (`cw.json`)
+manifests as a release CI artifact, bound to the same archive SHA-256 digest,
+for local manifest installs (`winget install --manifest <dir>` and
+`scoop install <dir>\scoop\cw.json`). Neither manifest is published to the
+upstream WinGet community repository (`microsoft/winget-pkgs`) or to a public
+Scoop bucket yet, so `winget install Codewire.cw` and `scoop install cw` do not
+work from upstream repositories yet, and local manifest installs on Windows are
+not yet observed working.
 
 ### Install with Homebrew
 
@@ -90,13 +129,16 @@ signed in to, and `cw logout` signs out. In scripts and CI, use an
 
 ## Update
 
-`cw upgrade` updates `cw` from signed releases and `cw upgrade rollback`
-goes back to the previous version. See [Update and roll back](@/update.md).
+On Linux and macOS, `cw upgrade` updates `cw` from signed releases and
+`cw upgrade rollback` goes back to the previous version. On Windows, re-run
+`irm https://codewire.sh/install.ps1 | iex` (or pass `-Version vX.Y.Z`). See
+[Update and roll back](@/update.md).
 
 ## System requirements
 
-`cw` itself runs on Linux (x86_64 and arm64) and macOS (Apple Silicon and
-Intel), and that is all hosted sandboxes need. Local VMs need more;
+`cw` itself runs on Linux (x86_64 and arm64), macOS (Apple Silicon and Intel),
+and Windows (x86_64, plus Windows on Arm running the x64 build under
+emulation), and that is all hosted sandboxes need. Local VMs need more;
 `cw setup --local`, `cw create --local` and `cw start --local` check these
 first and name every unmet one with its fix.
 
@@ -116,6 +158,24 @@ first and name every unmet one with its fix.
 **macOS**: an Apple Silicon Mac on macOS 26 or later. The runtime ships its
 own `git` and `e2fsprogs`; nothing else is installed.
 
+**Windows** (x86_64, and Windows on Arm running x64 under emulation; not yet
+observed working on a Windows machine):
+
+- Hosted `--cloud` commands (`cw login`, `cw create --cloud`, `cw shell`,
+  `cw exec`, and the rest) run natively in `cw.exe` in PowerShell and Windows
+  Terminal, with no WSL needed.
+- Local VM (`--local`) commands delegate transparently from `cw.exe` to Linux
+  `cw` inside WSL2 (`wsl.exe -- cw ...`, translating Windows host paths):
+  - WSL2 with a Linux x86_64 distribution (`wsl --install`, and `wsl --update`
+    if the WSL2 kernel is older than Linux 6.2 with Landlock).
+  - Hardware virtualization (Intel VT-x or AMD-V) enabled in firmware and
+    nested virtualization enabled in `%USERPROFILE%\.wslconfig` (`[wsl2]` with
+    `nestedVirtualization=true`, followed by `wsl --shutdown`), plus the Linux
+    requirements above inside WSL2 (`/dev/kvm`, `e2fsprogs`, `git`).
+  - Linux `cw` installed inside the WSL2 distribution
+    (`curl -fsSL https://codewire.sh/install.sh | sh`; set `CW_WSL_DISTRO` to
+    pick a non-default distribution).
+
 ## Uninstall
 
 1. Remove the environments you no longer want. Local VMs: `cw --local ls`,
@@ -129,11 +189,34 @@ own `git` and `e2fsprogs`; nothing else is installed.
 
 3. Delete `cw` and its files:
 
+   On Linux and macOS:
+
    ```sh
    rm -f ~/.local/bin/cw                 # or /usr/local/bin/cw, or PREFIX/bin/cw
    brew uninstall codewire               # instead, if Homebrew installed it
    rm -rf ~/.local/share/codewire ~/.cache/codewire ~/.codewire ~/.config/cw
    ```
+
+   On Windows (PowerShell):
+
+   ```powershell
+   Remove-Item -Recurse -Force `
+     "$env:LOCALAPPDATA\Programs\Codewire", `
+     "$env:USERPROFILE\.config\cw", `
+     "$env:USERPROFILE\.codewire" `
+     -ErrorAction SilentlyContinue
+   $bin = "$env:LOCALAPPDATA\Programs\Codewire\bin"
+   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+   if ($userPath) {
+     $kept = ($userPath -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $bin.TrimEnd('\')) }
+     [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+   }
+   ```
+
+   If you passed a custom `-InstallDir` to `install.ps1`, delete `cw.exe` from
+   that directory and remove it from your user `PATH` instead; if you also
+   installed Linux `cw` inside WSL2 for `--local` VMs, run the Linux cleanup
+   steps inside WSL2 as well.
 
 Local credentials keep their secret material in the Secret Service (Linux)
 or the Keychain (macOS); remove the Codewire entries there too. Your

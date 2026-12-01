@@ -23,9 +23,10 @@ COPY third_party/sqlx-sqlite-unused ./third_party/sqlx-sqlite-unused
 COPY crates ./crates
 COPY proto ./proto
 COPY libs/daemon-proto ./libs/daemon-proto
-# The dashboard embeds its design assets and the CLI installer.
+# The dashboard embeds its design assets and the CLI installers.
 COPY packages/codewire-design ./packages/codewire-design
 COPY apps/cli/install.sh ./apps/cli/install.sh
+COPY apps/cli/install.ps1 ./apps/cli/install.ps1
 COPY apps/cli/GPG_PUBLIC_KEY.asc ./apps/cli/GPG_PUBLIC_KEY.asc
 COPY scripts/dev/kind/cargo-profile.toml ./scripts/dev/kind/cargo-profile.toml
 # The cw runtime smoke embeds its in-sandbox probe.
@@ -71,7 +72,7 @@ RUN --mount=type=cache,id=codewire-services-cargo-registry,target=/usr/local/car
     built="$CARGO_TARGET_DIR/kind-dev-sources.sha256" && \
     mkdir -p "$CARGO_TARGET_DIR" && \
     find Cargo.toml Cargo.lock third_party/sqlx-sqlite-unused crates proto libs/daemon-proto \
-      packages/codewire-design apps/cli/install.sh \
+      packages/codewire-design apps/cli/install.sh apps/cli/install.ps1 \
       apps/cli/GPG_PUBLIC_KEY.asc scripts/ci/verify/kind/cw_runtime_probe.py \
       scripts/dev/kind/cargo-profile.toml \
       -type f -print0 | sort -z | xargs -0 sha256sum >/tmp/kind-dev-sources.sha256 && \

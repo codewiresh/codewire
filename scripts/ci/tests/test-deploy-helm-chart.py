@@ -819,6 +819,25 @@ class ChartEquivalence(unittest.TestCase):
         match_values = {m["path"]["value"] for m in grpc_rule["matches"]}
         self.assertIn("^/codewire[.]v1[.]HostAgentService/.*", match_values)
         self.assertIn("^/codewire[.]v1[.]EnvironmentSessionService/.*", match_values)
+        dashboard_rule = next(r for r in apex["spec"]["rules"] if r["name"] == "dashboard")
+        dashboard_matches = {m["path"]["value"] for m in dashboard_rule["matches"]}
+        self.assertIn("/install.sh", dashboard_matches)
+        self.assertIn("/install.ps1", dashboard_matches)
+        ingress_docs = objects(helm(
+            "codewire",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set", "ingress.routes.dashboard=true",
+                "--set", "ingress.host=codewire.example.test",
+                "--set", "ingress.tlsSecret=codewire-tls",
+            ),
+        ))
+        dashboard_ingress = next(
+            d for d in ingress_docs if d["kind"] == "Ingress" and d["metadata"]["name"] == "codewire-dashboard"
+        )
+        ingress_paths = {p["path"] for p in dashboard_ingress["spec"]["rules"][0]["http"]["paths"]}
+        self.assertIn("/install.sh", ingress_paths)
+        self.assertIn("/install.ps1", ingress_paths)
         with self.assertRaisesRegex(RuntimeError, "gateway.host is required"):
             helm("codewire", [SOURCE_VALUES], SEPARATE + (
                 "--set", "gateway.enabled=true",

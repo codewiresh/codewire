@@ -1805,7 +1805,7 @@ class ServiceSourcesTests(unittest.TestCase):
         (self.repo / "crates/codewire-server-core/migrations").mkdir()
         (self.repo / "crates/codewire-server-core/migrations/0001_init.sql").write_text("select 1;\n")
         for path in ("Cargo.toml", "Cargo.lock", "proto/codewire/v1/a.proto", "libs/daemon-proto/proto/b.proto",
-                     "packages/codewire-design/styles.css", "apps/cli/install.sh", "apps/cli/GPG_PUBLIC_KEY.asc",
+                     "packages/codewire-design/styles.css", "apps/cli/install.sh", "apps/cli/install.ps1", "apps/cli/GPG_PUBLIC_KEY.asc",
                      "deployments/docker/rust-base.Dockerfile", "deployments/docker/kind-dev-binary.Dockerfile",
                      "scripts/ci/images/run-rust-build.sh", "scripts/dev/kind/cargo-profile.toml",
                      "docs/README.md"):

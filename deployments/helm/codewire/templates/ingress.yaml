@@ -58,6 +58,13 @@ spec:
                 name: codewire-dashboard
                 port:
                   name: http
+          - path: /install.ps1
+            pathType: Prefix
+            backend:
+              service:
+                name: codewire-dashboard
+                port:
+                  name: http
           - path: /healthz
             pathType: Prefix
             backend:

@@ -230,6 +230,8 @@ grep -Eiq '^content-security-policy: ' "$work/docs.normalized.headers"
 grep -Fiq '<!doctype html>' "$work/docs.html"
 dashboard_curl --fail "${curl_retry[@]}" "$base/install.sh" >"$work/install.sh"
 cmp "$ROOT/apps/cli/install.sh" "$work/install.sh"
+dashboard_curl --fail "${curl_retry[@]}" "$base/install.ps1" >"$work/install.ps1"
+cmp "$ROOT/apps/cli/install.ps1" "$work/install.ps1"
 dashboard_curl --fail "${curl_retry[@]}" "$base/.well-known/apple-app-site-association" \
   >"$work/apple.json"
 if [ "$(<"$work/apple.json")" != \

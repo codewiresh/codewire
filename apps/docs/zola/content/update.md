@@ -1,15 +1,25 @@
 ---
 title: Update and roll back
 description: Keep cw current with cw upgrade, roll back to a version you had, and move local VMs onto a new cw.
-updated: 2026-11-21
+updated: 2026-12-01
 weight: 7
 ---
 
-A `cw` installed by the [installer](@/install.md) updates itself from
-signed releases and keeps every version it installed, so rolling back downloads nothing.
-A `cw` [installed with Nix](@/install.md#install-with-nix) is updated by Nix
-instead: `cw upgrade` and `cw upgrade rollback` change nothing and say to run
-`nix profile upgrade codewire`. `cw upgrade --vms` works for either.
+On Linux and macOS, a `cw` installed by the [installer](@/install.md) updates
+itself from signed releases and keeps every version it installed, so rolling
+back downloads nothing. A `cw` [installed with Nix](@/install.md#install-with-nix)
+is updated by Nix instead: `cw upgrade` and `cw upgrade rollback` change
+nothing and say to run `nix profile upgrade codewire`. `cw upgrade --vms` works
+for either.
+
+On [Windows](@/install.md#install-on-windows), `cw upgrade status` (and
+`cw upgrade status --json`) checks `releases.codewire.sh` for a newer stable
+release, while in-place `cw upgrade` and `cw upgrade rollback` are not
+supported: re-run `irm https://codewire.sh/install.ps1 | iex` in PowerShell to
+install the latest stable `cw.exe`, or pass `-Version vX.Y.Z`
+(`& ([scriptblock]::Create((irm https://codewire.sh/install.ps1))) -Version v0.4.19`)
+to install a specific release. Update Linux `cw` inside WSL2 separately with
+`wsl -- cw upgrade`.
 
 ## Update
 
