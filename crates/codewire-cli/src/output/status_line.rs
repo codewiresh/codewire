@@ -427,7 +427,7 @@ mod tests {
             text(&out),
             concat!(
                 "\r\x1b[2K\x1b[?7l  \x1b[36m◐\x1b[0m Starting\x1b[2m  0s\x1b[0m\x1b[?7h",
-                "\r\x1b[2K  \x1b[32m✓\x1b[0m Started\x1b[2m  0.3s\x1b[0m\n",
+                "\r\x1b[2K  \x1b[32m✓\x1b[0m Started\x1b[2m  300ms\x1b[0m\n",
             )
         );
     }
@@ -630,8 +630,13 @@ mod tests {
         let out = text(&out);
         assert!(out.is_ascii(), "{out:?}");
         assert!(!out.contains('\x1b'));
-        assert!(out.starts_with(
-            "  | Starting\n  + Started  0.0s\n  | Attaching\n  ! Attachment pending  "
-        ));
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[0], "  | Starting");
+        assert!(
+            lines[1].starts_with("  + Started  ") && lines[1].ends_with("ms"),
+            "{out:?}"
+        );
+        assert_eq!(lines[2], "  | Attaching");
+        assert!(lines[3].starts_with("  ! Attachment pending  "), "{out:?}");
     }
 }

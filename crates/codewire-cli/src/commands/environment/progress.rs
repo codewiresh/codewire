@@ -478,6 +478,14 @@ impl<W: Write> StartProgress<W> {
         Ok(Some(stage.label))
     }
 
+    /// Writes a permanent failed line when no matching open stage exists to
+    /// time (for example, a background daemon failure while server stages run).
+    fn fail_stage(&mut self, label: &str, now: Instant) -> std::io::Result<()> {
+        self.set_now(now);
+        self.status.record(0, Some(Status::Failed), label, None)?;
+        self.refresh()
+    }
+
     /// Writes a permanent notice line.
     pub(crate) fn note(&mut self, text: &str) -> std::io::Result<()> {
         self.set_now(Instant::now());
@@ -719,8 +727,15 @@ where
         Left(anyhow::Error),
         Ready,
     }
-    view.begin_local_stage(DAEMON_STAGE_KEY, DAEMON_WAIT_LABEL, Instant::now())?;
     let until_complete = start_guard.is_some();
+    if until_complete {
+        // The server drives the start through `complete`; open the daemon wait
+        // stage only if the daemon is still not ready afterwards, so its clock
+        // never charges the whole start as a post-complete daemon wait.
+        view.redraw(Instant::now())?;
+    } else {
+        view.begin_local_stage(DAEMON_STAGE_KEY, DAEMON_WAIT_LABEL, Instant::now())?;
+    }
     let start_guard = async move {
         match start_guard {
             Some(guard) => guard.await,
@@ -753,7 +768,14 @@ where
     };
     let ready = match daemon {
         Some(Err(error)) => {
-            let stage = view.fail_open_stage(Some(DAEMON_STAGE_KEY), Instant::now())?;
+            let now = Instant::now();
+            let stage = match view.fail_open_stage(Some(DAEMON_STAGE_KEY), now)? {
+                Some(stage) => Some(stage),
+                None => {
+                    view.fail_stage(DAEMON_WAIT_LABEL, now)?;
+                    Some(DAEMON_WAIT_LABEL.to_owned())
+                }
+            };
             view.finish()?;
             return Err(stage_error(error, stage));
         }
@@ -775,19 +797,46 @@ where
         }
         Ended::Followed(Ok(FollowEnd::Complete)) => {
             if !ready {
-                finish_daemon_wait(view, policy, &mut daemon_ready).await?;
+                finish_start_daemon_wait(view, policy, until_complete, daemon_ready.as_mut())
+                    .await?;
             }
         }
         Ended::Followed(Err(error)) => {
             view.note(&format!("Start progress is unavailable: {error:#}"))?;
             if !ready {
-                finish_daemon_wait(view, policy, &mut daemon_ready).await?;
+                finish_start_daemon_wait(view, policy, until_complete, daemon_ready.as_mut())
+                    .await?;
             }
         }
     }
     view.complete_local_stage(DAEMON_STAGE_KEY, DAEMON_READY_LABEL, Instant::now())?;
     view.finish()?;
     Ok(())
+}
+
+async fn finish_start_daemon_wait<W: Write>(
+    view: &mut StartProgress<W>,
+    policy: &FollowPolicy,
+    until_complete: bool,
+    mut daemon_ready: std::pin::Pin<&mut impl Future<Output = anyhow::Result<()>>>,
+) -> anyhow::Result<()> {
+    if until_complete {
+        let immediate = tokio::select! {
+            biased;
+            ready = &mut daemon_ready => Some(ready),
+            () = std::future::ready(()) => None,
+        };
+        if let Some(result) = immediate {
+            if let Err(error) = result {
+                view.fail_stage(DAEMON_WAIT_LABEL, Instant::now())?;
+                view.finish()?;
+                return Err(stage_error(error, Some(DAEMON_WAIT_LABEL.to_owned())));
+            }
+            return Ok(());
+        }
+        view.begin_local_stage(DAEMON_STAGE_KEY, DAEMON_WAIT_LABEL, Instant::now())?;
+    }
+    finish_daemon_wait(view, policy, daemon_ready).await
 }
 
 async fn finish_daemon_wait<W: Write>(
@@ -1088,11 +1137,19 @@ fn stage_elapsed(event: &EnvironmentLog, stage: Option<&OpenStage>) -> Option<St
     ))
 }
 
-/// `0.2s` (sub-second precision only when known and under ten seconds),
-/// `21s`, `1m 05s`, `2h 03m`.
+/// `67ms` (`0ms` for zero, `<1ms` for non-zero sub-millisecond durations) when
+/// precise and under one second, `2.3s` when precise and under ten seconds,
+/// then `21s`, `1m 05s`, `2h 03m`.
 pub(crate) fn format_duration(duration: Duration, precise: bool) -> String {
     let seconds = duration.as_secs();
-    if precise && duration < Duration::from_secs(10) {
+    if precise && duration < Duration::from_secs(1) {
+        let millis = duration.as_millis();
+        if millis == 0 && !duration.is_zero() {
+            "<1ms".to_owned()
+        } else {
+            format!("{millis}ms")
+        }
+    } else if precise && duration < Duration::from_secs(10) {
         format!("{:.1}s", duration.as_secs_f64())
     } else if seconds < 60 {
         format!("{seconds}s")

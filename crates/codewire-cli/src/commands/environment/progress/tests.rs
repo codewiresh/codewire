@@ -578,7 +578,7 @@ fn clone_progress_fixture_renders_every_stage_with_elapsed_time() {
          \x20 ✓ Creating sandbox  21s\n\
          \x20 ✓ Storing backend info\n\
          \x20 ◐ Checking sidecar readiness\n\
-         \x20 ✓ Checking sidecar readiness  0.2s\n\
+         \x20 ✓ Checking sidecar readiness  180ms\n\
          \x20 ◐ Cloning repositories\n\
          \x20   ◐ Cloning repository 1 of 2\n\
          \x20   · Cloning repository 1 of 2: receiving objects 45%\n\
@@ -991,7 +991,14 @@ fn a_container_that_could_not_start_fails_the_sandbox_start_not_the_open_wait() 
 
 #[test]
 fn durations_and_backoff_are_bounded_and_readable() {
-    assert_eq!(format_duration(Duration::from_millis(180), true), "0.2s");
+    assert_eq!(format_duration(Duration::ZERO, true), "0ms");
+    assert_eq!(format_duration(Duration::from_nanos(1), true), "<1ms");
+    assert_eq!(format_duration(Duration::from_micros(999), true), "<1ms");
+    assert_eq!(format_duration(Duration::from_millis(1), true), "1ms");
+    assert_eq!(format_duration(Duration::from_millis(67), true), "67ms");
+    assert_eq!(format_duration(Duration::from_millis(180), true), "180ms");
+    assert_eq!(format_duration(Duration::from_millis(999), true), "999ms");
+    assert_eq!(format_duration(Duration::from_millis(1_000), true), "1.0s");
     assert_eq!(format_duration(Duration::from_millis(9_940), true), "9.9s");
     assert_eq!(format_duration(Duration::from_millis(21_600), true), "21s");
     assert_eq!(format_duration(Duration::from_millis(900), false), "0s");
@@ -1213,7 +1220,7 @@ async fn create_waits_for_setup_complete_then_daemon_readiness() {
     let tail = &lines[lines.len() - 2..];
     assert_eq!(tail[0], "  ◐ Waiting for the workspace daemon");
     assert!(
-        tail[1].starts_with("  ✓ Workspace daemon ready  0."),
+        tail[1].starts_with("  ✓ Workspace daemon ready  ") && tail[1].ends_with("ms"),
         "{rendered}"
     );
 }
@@ -1320,7 +1327,9 @@ async fn create_fails_when_setup_stops_without_a_failed_row() {
     // The stage that was running is closed with a cross, not left open.
     let rendered = output(view);
     assert!(
-        rendered.contains("  ✗ Configuring environment  0."),
+        rendered
+            .lines()
+            .any(|line| line.starts_with("  ✗ Configuring environment  ") && line.ends_with("ms")),
         "{rendered}"
     );
 }
@@ -1413,12 +1422,181 @@ async fn start_waits_for_its_complete_row_after_the_daemon_is_ready() {
         [Some("log-6".to_owned()), Some("log-7".to_owned())]
     );
     let rendered = output(view);
-    assert!(rendered.contains("  ✓ Start complete\n"), "{rendered}");
     assert!(
-        rendered
-            .lines()
-            .last()
-            .is_some_and(|line| line.starts_with("  ✓ Workspace daemon ready")),
+        !rendered.contains("Waiting for the workspace daemon"),
+        "already-ready daemon should not open a daemon wait stage: {rendered}"
+    );
+    assert!(rendered.contains("  ✓ Start complete\n"), "{rendered}");
+    assert_eq!(
+        rendered.lines().last(),
+        Some("  ✓ Workspace daemon ready"),
+        "already-ready daemon should not report the whole start duration: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn start_times_only_post_complete_wait_when_daemon_finishes_after_complete() {
+    let feed = ScriptedFeed::new(vec![connection(
+        vec![
+            log_event(row(
+                "log-7",
+                "wait_for_ready",
+                "started",
+                "Waiting for sandbox ready",
+                "2026-12-01T20:00:00Z",
+                None,
+            )),
+            log_event(row(
+                "log-8",
+                "wait_for_ready",
+                "completed",
+                "Waiting for sandbox ready",
+                "2026-12-01T20:00:07Z",
+                Some(json!({"duration_ms": 7_200})),
+            )),
+            log_event(row(
+                "log-9",
+                "complete",
+                "completed",
+                "Start complete",
+                "2026-12-01T20:00:08Z",
+                None,
+            )),
+        ],
+        ConnectionEnd::Close,
+    )]);
+    let mut view = plain_view(Instant::now());
+    await_environment_start(
+        &feed,
+        &mut view.progress,
+        &fast_policy(),
+        "env-1",
+        Some("log-6".to_owned()),
+        Some(std::future::pending()),
+        async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+
+    let rendered = output(view);
+    let lines: Vec<_> = rendered.lines().collect();
+    let complete_index = lines
+        .iter()
+        .position(|line| *line == "  ✓ Start complete")
+        .expect("complete line");
+    assert_eq!(
+        lines.get(complete_index + 1),
+        Some(&"  ◐ Waiting for the workspace daemon"),
+        "{rendered}"
+    );
+    let daemon_line = lines.get(complete_index + 2).copied().unwrap_or_default();
+    assert!(
+        daemon_line.starts_with("  ✓ Workspace daemon ready  ") && daemon_line.ends_with("ms"),
+        "post-complete wait should be measured from complete, not start: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn live_start_never_flashes_daemon_wait_when_daemon_is_ready_before_complete() {
+    let feed = ScriptedFeed::new(vec![connection(
+        vec![
+            log_event(row(
+                "log-7",
+                "wait_for_ready",
+                "started",
+                "Waiting for sandbox ready",
+                "2026-12-01T20:00:00Z",
+                None,
+            )),
+            log_event(row(
+                "log-8",
+                "wait_for_ready",
+                "completed",
+                "Waiting for sandbox ready",
+                "2026-12-01T20:00:07Z",
+                Some(json!({"duration_ms": 7_200})),
+            )),
+            log_event(row(
+                "log-9",
+                "access_ready",
+                "completed",
+                "SSH access ready",
+                "2026-12-01T20:00:08Z",
+                Some(json!({"duration_ms": 170})),
+            )),
+            log_event(row(
+                "log-10",
+                "complete",
+                "completed",
+                "Start complete",
+                "2026-12-01T20:00:08Z",
+                None,
+            )),
+        ],
+        ConnectionEnd::Close,
+    )]);
+    let mut view = live_view(Instant::now());
+    await_environment_start(
+        &feed,
+        &mut view.progress,
+        &fast_policy(),
+        "env-1",
+        Some("log-6".to_owned()),
+        Some(std::future::pending()),
+        async { Ok(()) },
+    )
+    .await
+    .unwrap();
+
+    let rendered = output(view);
+    assert!(
+        !rendered.contains("Waiting for the workspace daemon"),
+        "live start should not flash daemon wait while server stages drive start: {rendered}"
+    );
+    assert_eq!(
+        permanent_lines(&rendered),
+        [
+            "  ✓ Waiting for sandbox ready  7.2s",
+            "  ✓ SSH access ready  170ms",
+            "  ✓ Start complete",
+            "  ✓ Workspace daemon ready",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn start_fails_cleanly_when_daemon_fails_during_follow() {
+    let feed = ScriptedFeed::new(vec![connection(vec![], ConnectionEnd::Hang)]);
+    let policy = FollowPolicy {
+        idle_timeout: Duration::from_secs(30),
+        ..fast_policy()
+    };
+    let mut view = plain_view(Instant::now());
+    let error = await_environment_start(
+        &feed,
+        &mut view.progress,
+        &policy,
+        "env-1",
+        None,
+        Some(std::future::pending()),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            anyhow::bail!("daemon is unhealthy")
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        format!("{error:#}"),
+        "stopped at stage \"Waiting for the workspace daemon\": daemon is unhealthy"
+    );
+    let rendered = output(view);
+    assert!(
+        rendered.contains("  ✗ Waiting for the workspace daemon\n"),
         "{rendered}"
     );
 }
@@ -1449,7 +1627,45 @@ async fn start_fails_when_the_environment_leaves_the_start() {
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "stopped at stage \"Waiting for the workspace daemon\": environment env-1 became stopping before its start finished"
+        "environment env-1 became stopping before its start finished"
+    );
+}
+
+#[tokio::test]
+async fn start_fails_naming_the_open_server_stage_when_the_environment_leaves() {
+    let feed = ScriptedFeed::new(vec![connection(
+        vec![log_event(row(
+            "log-7",
+            "wait_for_ready",
+            "started",
+            "Waiting for sandbox ready",
+            "2026-12-01T20:00:00Z",
+            None,
+        ))],
+        ConnectionEnd::Hang,
+    )]);
+    let policy = FollowPolicy {
+        idle_timeout: Duration::from_secs(30),
+        ..fast_policy()
+    };
+    let mut view = plain_view(Instant::now());
+    let error = await_environment_start(
+        &feed,
+        &mut view.progress,
+        &policy,
+        "env-1",
+        None,
+        Some(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            anyhow::anyhow!("environment env-1 became stopping before its start finished")
+        }),
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "stopped at stage \"Waiting for sandbox ready\": environment env-1 became stopping before its start finished"
     );
 }
 
@@ -1539,7 +1755,7 @@ async fn start_shows_rows_after_the_cursor_until_the_daemon_is_ready() {
     assert_eq!(lines[1], "  ✓ desired state -> started");
     assert_eq!(lines[2], "  ✓ Gateway ready  2.3s");
     assert!(
-        lines[3].starts_with("  ✓ Workspace daemon ready  0."),
+        lines[3].starts_with("  ✓ Workspace daemon ready  ") && lines[3].ends_with("ms"),
         "{rendered}"
     );
 }
@@ -1801,7 +2017,7 @@ fn pod_start_timing_renders_inside_access_ready() {
         stored(&pod_timing_rows()),
         "  ◐ SSH access ready\n\
          \x20 ✓ SSH access ready  10s\n\
-         \x20 ✓ Waiting for sandbox ready  0.6s\n\
+         \x20 ✓ Waiting for sandbox ready  600ms\n\
          \x20 · SSH access ready included:\n\
          \x20   ✓ Workspace pod scheduled  4.0s\n\
          \x20   ✓ Workspace containers started  5.0s\n\
@@ -1866,7 +2082,7 @@ fn pod_start_timing_header_is_drawn_once_per_pod_on_a_terminal() {
         permanent_lines(&output(view)),
         [
             "  ✓ SSH access ready  10s",
-            "  ✓ Waiting for sandbox ready  0.6s",
+            "  ✓ Waiting for sandbox ready  600ms",
             "  · SSH access ready included:",
             "    ✓ Workspace pod scheduled  4.0s",
             "    ✓ Workspace containers started  5.0s",
