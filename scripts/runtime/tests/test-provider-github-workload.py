@@ -255,6 +255,44 @@ esac
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.root / "gh-pid").read_text()), 0)
 
+    def test_signal_during_spawn_still_drains(self):
+        # SIGTERM landing after Popen forked gh, before Popen returns and
+        # capture enters its cleanup try block, must still kill and reap gh
+        # rather than orphaning it (#6873).
+        script = textwrap.dedent(f"""
+            import importlib.util, signal, subprocess, threading
+            spec = importlib.util.spec_from_file_location("w", {str(self.wrapper)!r})
+            w = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(w)
+
+            class Popen(subprocess.Popen):
+                def __init__(self, args, *rest, **options):
+                    super().__init__(args, *rest, **options)
+                    if "api" in args:
+                        with open({str(self.root / "gh-pid")!r}, "w") as record:
+                            record.write(str(self.pid))
+                        signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+            w.subprocess.Popen = Popen
+            raise SystemExit(w.main(["workload"]))
+        """)
+        (self.root / "kind").write_text("timeout")
+        source = self.wrapper.read_text()
+        self.assertEqual(source.count('scratch, "account", 1)'), 1)
+        self.wrapper.write_text(source.replace('scratch, "account", 1)', 'scratch, "account", 110)'))
+        completed = subprocess.run(["/usr/bin/python3", "-c", script],
+                                   capture_output=True, timeout=60)
+        self.assertEqual((completed.returncode, completed.stdout, completed.stderr),
+                         (1, b"", b"CW_LIVE_GITHUB_ERROR:request\n"))
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        pid = int((self.root / "gh-pid").read_text())
+        try:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGKILL)
+
     def test_capture_cleanup_failure_cannot_emit_success(self):
         # Exercise the real main fence with an exception from its cleanup owner,
         # not a mocked success receipt or a source-text assertion.

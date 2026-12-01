@@ -32,6 +32,20 @@ ERROR_STAGES = frozenset({
     "preflight", "binary", "socket", "account-hint", "tmpfs", "version", "request", "response",
 })
 ERROR_STAGE = "preflight"
+CANCELLED = False
+DEFER_INTERRUPTS = 0
+
+
+@contextlib.contextmanager
+def defer_interrupts(*, check: bool = True):
+    global DEFER_INTERRUPTS
+    DEFER_INTERRUPTS += 1
+    try:
+        yield
+    finally:
+        DEFER_INTERRUPTS -= 1
+    if check and DEFER_INTERRUPTS == 0 and CANCELLED:
+        raise InterruptedError("interrupted")
 
 
 def private_file(path: Path, mode: int) -> None:
@@ -54,27 +68,34 @@ def capture(args: list[str], environment: dict[str, str], scratch: Path,
             label: str, duration: int) -> bytes:
     output, error = scratch / (label + ".out"), scratch / (label + ".err")
     with output.open("xb") as stdout, error.open("xb") as stderr:
-        child = subprocess.Popen(
-            [str(GH_BIN), *args],
-            stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-            env=environment, cwd=scratch, start_new_session=True,
-        )
+        child: subprocess.Popen[bytes] | None = None
         try:
+            # Defer signal raises across Popen so SIGTERM landing after fork
+            # cannot unwind before child is bound inside the drain try block
+            # (#6873).
+            with defer_interrupts():
+                child = subprocess.Popen(
+                    [str(GH_BIN), *args],
+                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                    env=environment, cwd=scratch, start_new_session=True,
+                )
             # Own gh directly so cancellation reaps it, rather than killing a
             # timeout wrapper and leaving gh to the host's orphan reaper.
             code = child.wait(timeout=duration)
         except BaseException:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            # Reap gh directly, never with child.wait(): the signal handler
-            # raises wherever it lands, and landing just after Popen's wait
-            # took its internal lock leaves that lock held, so a second wait
-            # would block on it forever (#4362).
-            if child.returncode is None:
-                with contextlib.suppress(ChildProcessError):
-                    os.waitpid(child.pid, 0)
+            if child is not None:
+                with defer_interrupts(check=False):
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    # Reap gh directly, never with child.wait(): the signal handler
+                    # raises wherever it lands, and landing just after Popen's wait
+                    # took its internal lock leaves that lock held, so a second wait
+                    # would block on it forever (#4362).
+                    if child.returncode is None:
+                        with contextlib.suppress(ChildProcessError):
+                            os.waitpid(child.pid, 0)
             raise
     for path in (output, error):
         private_file(path, 0o600)
@@ -144,12 +165,17 @@ def run() -> None:
 
 
 def interrupted(_signal: int, _frame: object) -> None:
-    raise InterruptedError("interrupted")
+    global CANCELLED
+    CANCELLED = True
+    if DEFER_INTERRUPTS == 0:
+        raise InterruptedError("interrupted")
 
 
 def main(argv: list[str]) -> int:
-    global ERROR_STAGE
+    global ERROR_STAGE, CANCELLED, DEFER_INTERRUPTS
     ERROR_STAGE = "preflight"
+    CANCELLED = False
+    DEFER_INTERRUPTS = 0
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(number, interrupted)
