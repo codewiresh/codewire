@@ -36,7 +36,6 @@ pub(super) enum ClaudeStreamEvent {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AgyStreamEvent {
-    UserInput,
     Delta(String),
     ToolStart {
         id: String,
@@ -306,63 +305,70 @@ pub(super) fn claude_assistant_tools(value: &Value) -> Vec<(String, &'static str
         .collect()
 }
 
-/// Maps an Antigravity CLI (`agy --output-format stream-json`) `step_update`
-/// event to a structured live delta or tool lifecycle event.
-pub(super) fn agy_step_update(value: &Value) -> Option<AgyStreamEvent> {
-    let step = value.get("step_update").unwrap_or(value);
-    let step_type = step.get("step_type").and_then(Value::as_str)?;
-    let state = step
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("ACTIVE");
-    let step_index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
-    match step_type {
-        "user_input" => Some(AgyStreamEvent::UserInput),
-        "agent_response" => {
-            let delta = step
-                .get("text_delta")
+/// Maps an Antigravity ACP (`agy acp`) `session/update` notification to a
+/// structured live delta or tool lifecycle event.
+pub(super) fn agy_acp_update(value: &Value) -> Option<AgyStreamEvent> {
+    if value.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let update = value.pointer("/params/update")?;
+    match update.get("sessionUpdate").and_then(Value::as_str)? {
+        "agent_message_chunk" => {
+            let content = update.get("content")?;
+            if content.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+            let delta = content
+                .get("text")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())?;
             Some(AgyStreamEvent::Delta(delta.to_owned()))
         }
-        "tool" => {
-            let id = format!("step-{step_index}");
-            let tool_info = step.get("tool_info");
-            let name = step
-                .get("tool_name")
+        "tool_call" | "tool_call_update" => {
+            let id = update
+                .get("toolCallId")
                 .and_then(Value::as_str)
-                .or_else(|| tool_info?.get("name")?.as_str())
-                .unwrap_or("tool");
-            let params = tool_info.and_then(|info| info.get("parameters"));
-            let detail = [
-                "CommandLine",
-                "command",
-                "Path",
-                "path",
-                "file_path",
-                "Query",
-                "query",
-                "Pattern",
-                "pattern",
-                "Url",
-                "url",
-                "toolSummary",
-                "description",
-            ]
-            .iter()
-            .find_map(|key| params?.get(key)?.as_str());
-            let label = match detail {
-                Some(detail) => format!("{name}: {}", preview(detail)),
-                None => name.to_owned(),
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = update
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let label = match (title, name) {
+                (Some(title), _) => preview(title),
+                (None, Some(name)) => preview(name),
+                (None, None) => "tool".to_owned(),
             };
-            let kind = classify_tool_kind(name);
-            if state == "DONE" {
-                let error = tool_info.and_then(|info| info.get("error"));
-                let ok = error.is_none();
-                let summary = error
-                    .and_then(|err| err.get("message").and_then(Value::as_str))
-                    .map(preview)
-                    .unwrap_or_else(|| label.clone());
+            let kind = classify_acp_tool_kind(
+                update.get("kind").and_then(Value::as_str),
+                name.unwrap_or(&label),
+            );
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("in_progress");
+            if matches!(status, "completed" | "failed") {
+                let ok = status == "completed";
+                let error_text = (!ok)
+                    .then(|| {
+                        update
+                            .pointer("/rawOutput/error")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                update.pointer("/rawOutput/message").and_then(Value::as_str)
+                            })
+                            .or_else(|| update.get("rawOutput").and_then(Value::as_str))
+                    })
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(preview);
+                let summary = error_text.unwrap_or_else(|| label.clone());
                 Some(AgyStreamEvent::ToolEnd {
                     id,
                     kind,
@@ -374,34 +380,17 @@ pub(super) fn agy_step_update(value: &Value) -> Option<AgyStreamEvent> {
                 Some(AgyStreamEvent::ToolStart { id, kind, label })
             }
         }
-        _ if step.get("subagent_info").is_some() => {
-            let id = format!("step-{step_index}");
-            let role = step
-                .pointer("/subagent_info/subagents/0/role")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    step.pointer("/subagent_info/subagents/0/type_name")
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("subagent");
-            let label = format!("Subagent: {}", preview(role));
-            if state == "DONE" {
-                Some(AgyStreamEvent::ToolEnd {
-                    id,
-                    kind: "tool",
-                    label: label.clone(),
-                    ok: true,
-                    summary: label,
-                })
-            } else {
-                Some(AgyStreamEvent::ToolStart {
-                    id,
-                    kind: "tool",
-                    label,
-                })
-            }
-        }
         _ => None,
+    }
+}
+
+fn classify_acp_tool_kind(acp_kind: Option<&str>, fallback_name: &str) -> &'static str {
+    match acp_kind {
+        Some("execute") => "run",
+        Some("read") => "read",
+        Some("edit" | "delete" | "move") => "edit",
+        Some("search" | "fetch") => "search",
+        _ => classify_tool_kind(fallback_name),
     }
 }
 
@@ -507,56 +496,83 @@ mod tests {
     }
 
     #[test]
-    fn parses_agy_step_updates() {
-        let user_step = json!({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
-                "step_index": 0,
-                "state": "DONE",
-                "step_type": "user_input"
-            }
-        });
-        assert_eq!(agy_step_update(&user_step), Some(AgyStreamEvent::UserInput));
-
+    fn parses_agy_acp_session_updates() {
         let delta = json!({
-            "event": "step_update",
-            "step_update": {
-                "step_index": 2,
-                "state": "ACTIVE",
-                "step_type": "agent_response",
-                "text_delta": "Hello from agy"
-            }
-        });
-        assert_eq!(
-            agy_step_update(&delta),
-            Some(AgyStreamEvent::Delta("Hello from agy".into()))
-        );
-
-        let tool_done = json!({
-            "event": "step_update",
-            "step_update": {
-                "step_index": 4,
-                "state": "DONE",
-                "step_type": "tool",
-                "tool_name": "run_command",
-                "tool_info": {
-                    "name": "run_command",
-                    "parameters": { "CommandLine": "cargo test" },
-                    "output": "ok\n"
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Hello from agy acp" }
                 }
             }
         });
         assert_eq!(
-            agy_step_update(&tool_done),
-            Some(AgyStreamEvent::ToolEnd {
-                id: "step-4".into(),
-                kind: "run",
-                label: "run_command: cargo test".into(),
-                ok: true,
-                summary: "run_command: cargo test".into(),
+            agy_acp_update(&delta),
+            Some(AgyStreamEvent::Delta("Hello from agy acp".into()))
+        );
+
+        let tool_start = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "name": "read_file",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "title": "File Cargo.toml"
+                }
+            }
+        });
+        assert_eq!(
+            agy_acp_update(&tool_start),
+            Some(AgyStreamEvent::ToolStart {
+                id: "call_1".into(),
+                kind: "read",
+                label: "File Cargo.toml".into(),
             })
         );
+
+        let tool_done = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_2",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "failed",
+                    "title": "Run cargo test",
+                    "rawOutput": { "error": "exit status 1" }
+                }
+            }
+        });
+        assert_eq!(
+            agy_acp_update(&tool_done),
+            Some(AgyStreamEvent::ToolEnd {
+                id: "call_2".into(),
+                kind: "run",
+                label: "Run cargo test".into(),
+                ok: false,
+                summary: "exit status 1".into(),
+            })
+        );
+
+        let usage = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
+                "update": { "sessionUpdate": "usage_update", "used": 100, "size": 1000 }
+            }
+        });
+        assert_eq!(agy_acp_update(&usage), None);
     }
 
     #[test]

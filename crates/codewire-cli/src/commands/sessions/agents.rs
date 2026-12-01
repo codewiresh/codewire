@@ -2689,30 +2689,44 @@ fn claude_arguments(
     arguments.into_iter().map(str::to_owned).collect()
 }
 
-/// The arguments one managed Antigravity CLI (`agy`) peer starts with:
-/// bidirectional `stream-json` stdio, the model, optional effort, saved
-/// conversation on resume, and `--dangerously-skip-permissions` on Sandbox
-/// placements only. Route-specific `--settings` (for Gemini API key) is
-/// prepended by `lockdown::arguments`.
-fn agy_arguments(config: &AgentConfig, sandbox: bool, conversation: Option<&str>) -> Vec<String> {
-    let mut arguments = vec![
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--model",
-        config.model.as_str(),
-    ];
-    if let Some(effort) = &config.effort {
-        arguments.extend(["--effort", effort.as_str()]);
-    }
-    if let Some(conversation) = conversation {
-        arguments.extend(["--conversation", conversation]);
-    }
+/// The arguments one managed Antigravity CLI (`agy acp`) peer starts with:
+/// the ACP stdio JSON-RPC server, plus `--dangerously-skip-permissions` on
+/// Sandbox placements only. Model, reasoning effort, and session resume are
+/// negotiated over ACP JSON-RPC (`session/new`, `session/resume`,
+/// `session/set_model`, `session/set_config_option`). Route-specific
+/// `--settings` (for Gemini API key) is prepended by `lockdown::arguments`.
+fn agy_arguments(sandbox: bool) -> Vec<String> {
+    let mut arguments = vec!["acp".to_owned()];
     if sandbox {
-        arguments.push("--dangerously-skip-permissions");
+        arguments.push("--dangerously-skip-permissions".to_owned());
     }
-    arguments.into_iter().map(str::to_owned).collect()
+    arguments
+}
+
+/// Maps Codewire's effort token to Antigravity ACP's `thought_level` config
+/// option (`low | medium | high | xhigh`).
+fn agy_acp_thought_level(effort: &str) -> &str {
+    match effort {
+        "max" => "xhigh",
+        other => other,
+    }
+}
+
+/// Declines server-to-client ACP requests (such as `session/request_permission`
+/// on non-sandbox hosts) so a headless driver never hangs waiting for TTY input.
+fn agy_acp_request_response(method: &str, id: Value) -> Value {
+    match method {
+        "session/request_permission" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "cancelled" } },
+        }),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not supported: {method}") },
+        }),
+    }
 }
 
 /// `value` as a TOML basic string, which is also a quoted TOML key.
@@ -2971,6 +2985,58 @@ impl Peer {
         }
     }
 
+    /// Strict JSON-RPC 2.0 request (used by `agy acp`).
+    async fn jsonrpc_request(&mut self, method: &str, params: Value) -> anyhow::Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        Ok(id)
+    }
+
+    /// Startup-only synchronous JSON-RPC 2.0 call (used by `agy acp`).
+    async fn jsonrpc_call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.jsonrpc_request(method, params).await?;
+        let deadline = tokio::time::Instant::now() + NATIVE_RPC_TIMEOUT;
+        loop {
+            let line = tokio::time::timeout_at(deadline, self.events.recv())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "native {method} did not answer within {}s",
+                        NATIVE_RPC_TIMEOUT.as_secs()
+                    )
+                })?;
+            match line {
+                Some(NativeLine::Json(value)) => {
+                    let request = value
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    match (request, value.get("id").cloned()) {
+                        (None, Some(response)) if response.as_u64() == Some(id) => {
+                            if let Some(error) = value.get("error") {
+                                anyhow::bail!("native {method} failed: {}", rpc_error_text(error));
+                            }
+                            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                        (Some(request), Some(request_id)) => {
+                            self.send(&agy_acp_request_response(&request, request_id))
+                                .await?;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(NativeLine::Invalid(reason)) => log(reason),
+                Some(NativeLine::Closed(_)) | None => {
+                    anyhow::bail!(
+                        "the native agent exited during {method}; inspect its stderr above"
+                    )
+                }
+            }
+        }
+    }
+
     async fn stop(&mut self) -> Option<std::process::ExitStatus> {
         #[cfg(target_os = "linux")]
         if let Some(guest) = &self.guest {
@@ -3071,6 +3137,7 @@ fn content_text(message: &Value) -> Option<String> {
 
 enum Pending {
     TurnStart(String),
+    AgyPrompt(String),
     Steer(String),
     Interrupt(String),
     /// The driver's own interrupt of a turn the provider refused
@@ -3480,7 +3547,7 @@ impl Driver {
         match self.config.agent {
             AgentKind::Codex => self.initialize_codex(peer).await,
             AgentKind::Claude => self.initialize_claude(peer).await,
-            AgentKind::Agy => self.initialize_agy(),
+            AgentKind::Agy => self.initialize_agy(peer).await,
             AgentKind::Noel => self.initialize_noel(peer).await,
         }
     }
@@ -3782,12 +3849,7 @@ impl Driver {
     }
 
     fn spawn_agy(&mut self) -> anyhow::Result<Peer> {
-        let conversation = self
-            .state
-            .native_thread_established
-            .then_some(self.state.native_thread_id.as_deref())
-            .flatten();
-        let arguments = agy_arguments(&self.config, self.environment.sandbox(), conversation);
+        let arguments = agy_arguments(self.environment.sandbox());
         Peer::spawn(
             &self.config.program,
             &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -3797,16 +3859,114 @@ impl Driver {
         )
     }
 
-    fn initialize_agy(&mut self) -> anyhow::Result<()> {
-        // `agy --input-format stream-json --output-format stream-json` rejects
-        // `control_request` lines and emits its `init` event once the first
-        // user prompt arrives, so startup records honest capabilities without
-        // blocking for a probe response.
+    async fn initialize_agy(&mut self, peer: &mut Peer) -> anyhow::Result<()> {
+        let _ = peer
+            .jsonrpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "codewire",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+            .await?;
+        let session_id = match (
+            &self.state.native_thread_id,
+            self.state.native_thread_established,
+        ) {
+            (Some(saved), true) => {
+                let result = peer
+                    .jsonrpc_call(
+                        "session/resume",
+                        json!({
+                            "sessionId": saved,
+                            "cwd": self.config.working_dir,
+                            "mcpServers": [],
+                        }),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "resume Antigravity ACP session {saved}; the saved conversation was not replaced"
+                        )
+                    })?;
+                let resumed = result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(saved.as_str());
+                if resumed != saved {
+                    anyhow::bail!(
+                        "Antigravity ACP resumed session {resumed:?} instead of saved session {saved}"
+                    );
+                }
+                saved.clone()
+            }
+            _ => {
+                let result = peer
+                    .jsonrpc_call(
+                        "session/new",
+                        json!({
+                            "cwd": self.config.working_dir,
+                            "mcpServers": [],
+                        }),
+                    )
+                    .await?;
+                let session_id = result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .context("Antigravity ACP session/new returned no sessionId")?
+                    .to_owned();
+                validate_token("Antigravity ACP session ID", &session_id)?;
+                session_id
+            }
+        };
+        if !self.config.model.is_empty()
+            && peer
+                .jsonrpc_call(
+                    "session/set_model",
+                    json!({
+                        "sessionId": session_id,
+                        "modelId": self.config.model,
+                    }),
+                )
+                .await
+                .is_err()
+        {
+            let _ = peer
+                .jsonrpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": self.config.model,
+                    }),
+                )
+                .await;
+        }
+        if let Some(effort) = &self.config.effort {
+            let _ = peer
+                .jsonrpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "thought_level",
+                        "value": agy_acp_thought_level(effort),
+                    }),
+                )
+                .await;
+        }
+        self.state.native_thread_id = Some(session_id);
+        self.state.native_thread_established = true;
         self.state.capabilities = AgentCapabilities {
             steer: false,
-            interrupt: false,
-            resume: false,
-            note: "Antigravity CLI stream-json has no qualified mid-turn steering or control interrupt".into(),
+            interrupt: true,
+            resume: true,
+            note: "Antigravity ACP stdio server with session/cancel interrupt and session/resume"
+                .into(),
         };
         self.persist_state()?;
         Ok(())
@@ -3877,11 +4037,24 @@ impl Driver {
                     .await?;
                 }
                 AgentKind::Agy => {
-                    peer.send(&json!({
-                        "event": "user",
-                        "message": {"content": text},
-                    }))
-                    .await?;
+                    let session_id = self.thread_id()?;
+                    let request = peer
+                        .jsonrpc_request(
+                            "session/prompt",
+                            json!({
+                                "sessionId": session_id,
+                                "prompt": [{"type": "text", "text": text}],
+                            }),
+                        )
+                        .await?;
+                    self.pending
+                        .insert(request, Pending::AgyPrompt(record.id.clone()));
+                    let turn = format!("acp-{request}");
+                    if let Some(active) = self.active.as_mut() {
+                        active.acknowledged = true;
+                        active.turn_id = Some(turn.clone());
+                    }
+                    self.record_turn(&record.id, &turn)?;
                 }
                 AgentKind::Noel => self.start_noel_turn(peer, &record.id, &text).await?,
             }
@@ -4092,11 +4265,16 @@ impl Driver {
                         .await?;
                 }
                 AgentKind::Agy => {
+                    let session_id = self.thread_id()?;
+                    peer.send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id },
+                    }))
+                    .await?;
                     update_message(&self.dir, &record.id, |r| {
-                        r.fail(
-                            MessageState::Error,
-                            "interrupt is not supported for Antigravity CLI stream-json",
-                        );
+                        r.native_acknowledged = true;
+                        r.transition(MessageState::Completed);
                     })?;
                 }
                 AgentKind::Noel => self.interrupt_noel(peer, &record, turn).await?,
@@ -4109,7 +4287,7 @@ impl Driver {
         match self.config.agent {
             AgentKind::Codex => self.on_codex(peer, value).await,
             AgentKind::Claude => self.on_claude(peer, value).await,
-            AgentKind::Agy => self.on_agy(value).await,
+            AgentKind::Agy => self.on_agy(peer, value).await,
             AgentKind::Noel => self.on_noel(peer, value).await,
         }
     }
@@ -4155,7 +4333,7 @@ impl Driver {
             .map(|error| turn_failure::sanitize(&rpc_error_text(error)));
         let result = value.get("result").cloned().unwrap_or(Value::Null);
         match pending {
-            Pending::Refusal => {
+            Pending::Refusal | Pending::AgyPrompt(_) => {
                 // The refused turn still ends: Codex fails it after its own
                 // retries, and `turn/completed` records the refusal either way.
                 if let Some(error) = error {
@@ -4646,141 +4824,94 @@ impl Driver {
         Ok(())
     }
 
-    fn record_agy_conversation(&mut self, conversation_id: &str) -> anyhow::Result<()> {
-        if conversation_id.is_empty() {
+    async fn on_agy(&mut self, peer: &mut Peer, value: Value) -> anyhow::Result<()> {
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = value.get("id").cloned();
+
+        // Server-to-client JSON-RPC request (e.g. session/request_permission).
+        if let (Some(method), Some(request_id)) = (method.as_deref(), id.as_ref()) {
+            peer.send(&agy_acp_request_response(method, request_id.clone()))
+                .await?;
             return Ok(());
         }
-        validate_token("Antigravity conversation ID", conversation_id)?;
-        if conversation_id.starts_with('-') {
-            anyhow::bail!("the Antigravity conversation ID cannot start with '-'");
-        }
-        match self.state.native_thread_id.as_deref() {
-            Some(existing) if existing != conversation_id => {
-                anyhow::bail!(
-                    "Antigravity reported a different conversation ID; the saved conversation was not replaced"
-                );
-            }
-            Some(_) => {
-                if !self.state.native_thread_established {
-                    self.state.native_thread_established = true;
-                    self.persist_state()?;
+
+        // JSON-RPC response to our `session/prompt` request.
+        if method.is_none()
+            && let Some(response_id) = id.as_ref().and_then(Value::as_u64)
+        {
+            match self.pending.remove(&response_id) {
+                Some(Pending::AgyPrompt(message_id)) => {
+                    let text = self
+                        .active
+                        .as_ref()
+                        .filter(|active| active.message_id == message_id)
+                        .and_then(|active| {
+                            (!active.texts.is_empty()).then(|| active.texts.concat())
+                        });
+                    if let Some(error) = value.get("error") {
+                        let detail = turn_failure::sanitize(&rpc_error_text(error));
+                        return self
+                            .finish_turn(TurnStatus::Failed, text, Some(detail), None)
+                            .await;
+                    }
+                    let result = value.get("result").unwrap_or(&Value::Null);
+                    let stop_reason = result
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn");
+                    let usage = result.get("usage").cloned();
+                    let (status, error) = match stop_reason {
+                        "cancelled" => (TurnStatus::Interrupted, None),
+                        "refusal" => (
+                            TurnStatus::Failed,
+                            Some("Antigravity refused the prompt".to_owned()),
+                        ),
+                        _ => (TurnStatus::Completed, None),
+                    };
+                    return self.finish_turn(status, text, error, usage).await;
                 }
+                _ => return Ok(()),
             }
-            None => {
-                self.state.native_thread_id = Some(conversation_id.to_owned());
-                self.state.native_thread_established = true;
-                self.persist_state()?;
+        }
+
+        // JSON-RPC `session/update` notification.
+        if method.as_deref() == Some("session/update") {
+            let Some(event) = stream_events::agy_acp_update(&value) else {
+                return Ok(());
+            };
+            match event {
+                stream_events::AgyStreamEvent::Delta(delta) => {
+                    if let Some(active) = self.active.as_mut() {
+                        active.streamed_delta = true;
+                        stream_events::emit_delta(&active.message_id, &delta);
+                        active.texts.push(delta);
+                    }
+                }
+                stream_events::AgyStreamEvent::ToolStart { id, kind, label } => {
+                    log(format!("tool {label}"));
+                    if let Some(active) = self.active.as_ref() {
+                        stream_events::emit_tool_start(&active.message_id, &id, kind, &label);
+                    }
+                }
+                stream_events::AgyStreamEvent::ToolEnd {
+                    id,
+                    kind,
+                    label,
+                    ok,
+                    summary,
+                } => {
+                    log(format!("tool {label}"));
+                    if let Some(active) = self.active.as_ref() {
+                        stream_events::emit_tool_start(&active.message_id, &id, kind, &label);
+                        stream_events::emit_tool_end(&active.message_id, &id, ok, &summary);
+                    }
+                }
             }
         }
         Ok(())
-    }
-
-    async fn on_agy(&mut self, value: Value) -> anyhow::Result<()> {
-        if let Some(conversation_id) = value.get("conversation_id").and_then(Value::as_str) {
-            self.record_agy_conversation(conversation_id)?;
-        }
-        match value
-            .get("event")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-        {
-            "init" => Ok(()),
-            "step_update" => {
-                if let Some(conversation_id) = value
-                    .pointer("/step_update/conversation_id")
-                    .and_then(Value::as_str)
-                {
-                    self.record_agy_conversation(conversation_id)?;
-                }
-                let Some(event) = stream_events::agy_step_update(&value) else {
-                    return Ok(());
-                };
-                match event {
-                    stream_events::AgyStreamEvent::UserInput => {
-                        let acknowledged = match self.active.as_mut() {
-                            Some(active) if !active.acknowledged => {
-                                active.acknowledged = true;
-                                Some(active.message_id.clone())
-                            }
-                            _ => None,
-                        };
-                        if let Some(message_id) = acknowledged {
-                            update_message(&self.dir, &message_id, |r| {
-                                r.native_acknowledged = true
-                            })?;
-                        }
-                    }
-                    stream_events::AgyStreamEvent::Delta(delta) => {
-                        if let Some(active) = self.active.as_mut() {
-                            active.streamed_delta = true;
-                            stream_events::emit_delta(&active.message_id, &delta);
-                            active.texts.push(delta);
-                        }
-                    }
-                    stream_events::AgyStreamEvent::ToolStart { id, kind, label } => {
-                        log(format!("tool {label}"));
-                        if let Some(active) = self.active.as_ref() {
-                            stream_events::emit_tool_start(&active.message_id, &id, kind, &label);
-                        }
-                    }
-                    stream_events::AgyStreamEvent::ToolEnd {
-                        id,
-                        kind,
-                        label,
-                        ok,
-                        summary,
-                    } => {
-                        log(format!("tool {label}"));
-                        if let Some(active) = self.active.as_ref() {
-                            stream_events::emit_tool_start(&active.message_id, &id, kind, &label);
-                            stream_events::emit_tool_end(&active.message_id, &id, ok, &summary);
-                        }
-                    }
-                }
-                Ok(())
-            }
-            "result" => {
-                let result = value.get("result").unwrap_or(&value);
-                if let Some(conversation_id) = result.get("conversation_id").and_then(Value::as_str)
-                {
-                    self.record_agy_conversation(conversation_id)?;
-                }
-                let Some(active) = self.active.as_ref() else {
-                    log("ignored an Antigravity result without an active turn");
-                    return Ok(());
-                };
-                let status_str = result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ERROR");
-                let response = result
-                    .get("response")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let text = response
-                    .map(str::to_owned)
-                    .or_else(|| (!active.texts.is_empty()).then(|| active.texts.concat()));
-                let usage = json!({
-                    "usage": result.get("usage"),
-                    "duration_seconds": result.get("duration_seconds"),
-                    "num_turns": result.get("num_turns"),
-                });
-                let (status, error) = match status_str {
-                    "SUCCESS" => (TurnStatus::Completed, None),
-                    "INTERRUPTED" | "CANCELED" => (TurnStatus::Interrupted, None),
-                    _ => {
-                        let detail = result
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Antigravity turn failed");
-                        (TurnStatus::Failed, Some(turn_failure::sanitize(detail)))
-                    }
-                };
-                self.finish_turn(status, text, error, Some(usage)).await
-            }
-            _ => Ok(()),
-        }
     }
 
     async fn finish_turn(
@@ -4890,7 +5021,7 @@ impl Driver {
             .drain()
             .filter_map(|(_, pending)| match pending {
                 Pending::Steer(id) | Pending::Interrupt(id) => Some(id),
-                Pending::TurnStart(_) | Pending::Refusal => None,
+                Pending::TurnStart(_) | Pending::AgyPrompt(_) | Pending::Refusal => None,
             })
             .collect();
         issued.extend(self.control_pending.drain().map(|(_, id)| id));
@@ -5277,11 +5408,228 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn only_noel_interrupts_its_run_before_a_stop() {
-        assert!(AgentKind::Noel.interrupts_before_stop());
-        assert!(!AgentKind::Codex.interrupts_before_stop());
-        assert!(!AgentKind::Claude.interrupts_before_stop());
+    mod linux_tests {
+        use super::*;
+
+        #[test]
+        fn only_noel_interrupts_its_run_before_a_stop() {
+            assert!(AgentKind::Noel.interrupts_before_stop());
+            assert!(!AgentKind::Codex.interrupts_before_stop());
+            assert!(!AgentKind::Claude.interrupts_before_stop());
+            assert!(!AgentKind::Agy.interrupts_before_stop());
+        }
+
+        #[tokio::test]
+        async fn agy_acp_driver_handles_handshake_streaming_cancel_and_resume() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let temp = tempfile::tempdir().expect("tempdir");
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let agents_root = temp.path().join("agents");
+            fs::create_dir_all(&agents_root).unwrap();
+            fs::set_permissions(&agents_root, fs::Permissions::from_mode(0o700)).unwrap();
+            let driver_id = uuid::Uuid::new_v4().to_string();
+            let session_id = format!("session-{driver_id}");
+            let environment = DriverEnvironment::Host(HostEnvironment {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "synthetic-host".into(),
+                path: temp.path().join("work"),
+                created_at: now(),
+                state: "running".into(),
+                runtime_root: Some(temp.path().to_path_buf()),
+            });
+            let raw_dir = agents_root.join(&driver_id);
+            fs::create_dir_all(raw_dir.join("messages")).unwrap();
+            fs::create_dir_all(raw_dir.join("outbox")).unwrap();
+            fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(raw_dir.join("messages"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            fs::set_permissions(raw_dir.join("outbox"), fs::Permissions::from_mode(0o700)).unwrap();
+            let dir = driver_dir(&environment, &driver_id).unwrap();
+            let work = temp.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+
+            let fake_agy = temp.path().join("fake-agy");
+            let log_file = temp.path().join("rpc.log");
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+log_path = {log_path:?}
+session_id = "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f"
+active_prompt_id = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    with open(log_path, "a") as f:
+        f.write(msg.get("method", "") + "\n")
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": session_id}}}})
+    elif method == "session/resume":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": params["sessionId"]}}}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if "cancel-me" in text:
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "partial..."}}}}}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "read_file", "kind": "read", "status": "in_progress", "title": "File Cargo.toml"}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "read_file", "kind": "read", "status": "completed", "title": "File Cargo.toml"}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Hello ACP"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"totalTokens": 42}}}}}})
+    elif method == "session/cancel" and active_prompt_id is not None:
+        send({{"jsonrpc": "2.0", "id": active_prompt_id, "result": {{"stopReason": "cancelled"}}}})
+        active_prompt_id = None
+"#,
+                log_path = log_file.to_string_lossy().to_string(),
+            );
+            fs::write(&fake_agy, script).unwrap();
+            fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut config = claude_config(Some("max"));
+            config.driver_id = driver_id.clone();
+            config.agent = AgentKind::Agy;
+            config.program = fake_agy;
+            config.model = "gemini-4-neon-high".into();
+            config.working_dir = work.to_string_lossy().into_owned();
+            let binding = AgentBinding {
+                driver_id: driver_id.clone(),
+                session_id: session_id.clone(),
+                bound_at: now(),
+            };
+            let state = DriverState {
+                version: 1,
+                driver_id: driver_id.clone(),
+                agent: AgentKind::Agy,
+                phase: DriverPhase::Starting,
+                native_thread_id: None,
+                native_thread_established: false,
+                current_turn_id: None,
+                active_message_id: None,
+                queued: 0,
+                capabilities: AgentCapabilities {
+                    steer: false,
+                    interrupt: false,
+                    resume: false,
+                    note: String::new(),
+                },
+                policy: AGY_POLICY.into(),
+                last_error: None,
+                started_at: now(),
+                updated_at: now(),
+            };
+            write_private_json(&dir.join("config.json"), &config).unwrap();
+            write_private_json(&dir.join("binding.json"), &binding).unwrap();
+            write_private_json(&dir.join("state.json"), &state).unwrap();
+
+            let mut driver = Driver {
+                platform: None,
+                environment,
+                dir: dir.clone(),
+                config: config.clone(),
+                binding: binding.clone(),
+                state,
+                started_at: now(),
+                active: None,
+                queue: VecDeque::new(),
+                pending: HashMap::new(),
+                control_pending: HashMap::new(),
+                settled: HashSet::new(),
+                stopping: false,
+                heartbeat: turn_heartbeat::TurnHeartbeat::default(),
+                noel: noel::Recovery::default(),
+                cw: None,
+                takedown_marker_wait: crate::agents::pause::TAKEDOWN_MARKER_WAIT,
+            };
+
+            // 1. Handshake + normal prompt turn
+            let mut peer = driver.spawn_peer().unwrap();
+            driver.initialize_peer(&mut peer).await.unwrap();
+            assert_eq!(
+                driver.state.native_thread_id.as_deref(),
+                Some("9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f")
+            );
+            assert!(driver.state.capabilities.interrupt);
+            assert!(driver.state.capabilities.resume);
+
+            let mut msg1 =
+                MessageRecord::new(&driver_id, &session_id, MessageAction::Message, "hi".into());
+            msg1.transition(MessageState::Accepted);
+            write_private_json(&message_path(&dir, &msg1.id), &msg1).unwrap();
+            driver.queue.push_back(msg1.id.clone());
+            driver.start_next(&mut peer).await.unwrap();
+            while driver.active.is_some() {
+                if let Some(NativeLine::Json(val)) = peer.events.recv().await {
+                    driver.on_native(&mut peer, val).await.unwrap();
+                }
+            }
+            let done1 = load_message(&dir, &msg1.id).unwrap();
+            assert_eq!(done1.state, MessageState::Completed);
+            assert_eq!(done1.result.as_deref(), Some("Hello ACP"));
+
+            // 2. Mid-turn interrupt via session/cancel
+            let mut msg2 = MessageRecord::new(
+                &driver_id,
+                &session_id,
+                MessageAction::Message,
+                "cancel-me".into(),
+            );
+            msg2.transition(MessageState::Accepted);
+            write_private_json(&message_path(&dir, &msg2.id), &msg2).unwrap();
+            driver.queue.push_back(msg2.id.clone());
+            driver.start_next(&mut peer).await.unwrap();
+            if let Some(NativeLine::Json(val)) = peer.events.recv().await {
+                driver.on_native(&mut peer, val).await.unwrap();
+            }
+            let mut intr = MessageRecord::new(
+                &driver_id,
+                &session_id,
+                MessageAction::Interrupt,
+                String::new(),
+            );
+            intr.expected_active_message_id = Some(msg2.id.clone());
+            write_private_json(&message_path(&dir, &intr.id), &intr).unwrap();
+            driver.accept(&mut peer, &intr.id).await.unwrap();
+            while driver.active.is_some() {
+                if let Some(NativeLine::Json(val)) = peer.events.recv().await {
+                    driver.on_native(&mut peer, val).await.unwrap();
+                }
+            }
+            let done2 = load_message(&dir, &msg2.id).unwrap();
+            assert_eq!(done2.state, MessageState::Interrupted);
+            assert_eq!(done2.result.as_deref(), Some("partial..."));
+            let done_intr = load_message(&dir, &intr.id).unwrap();
+            assert_eq!(done_intr.state, MessageState::Completed);
+            assert!(done_intr.native_acknowledged);
+            let _ = peer.stop().await;
+
+            // 3. Restart uses session/resume instead of session/new
+            let mut peer2 = driver.spawn_peer().unwrap();
+            driver.initialize_peer(&mut peer2).await.unwrap();
+            let _ = peer2.stop().await;
+
+            let methods = fs::read_to_string(&log_file).unwrap();
+            assert!(methods.contains("session/new"));
+            assert!(methods.contains("session/set_model"));
+            assert!(methods.contains("session/set_config_option"));
+            assert!(methods.contains("session/prompt"));
+            assert!(methods.contains("session/cancel"));
+            assert!(methods.contains("session/resume"));
+        }
     }
 
     #[test]
@@ -5888,43 +6236,28 @@ mod tests {
     }
 
     #[test]
-    fn agy_launch_uses_dangerously_skip_permissions_on_sandbox_placements_only() {
-        let mut config = claude_config(Some("high"));
-        config.agent = AgentKind::Agy;
-        config.model = "gemini-4-neon-high".into();
-        let host = agy_arguments(&config, false, None);
+    fn agy_launch_uses_acp_and_dangerously_skip_permissions_on_sandbox_placements_only() {
+        assert_eq!(agy_arguments(false), ["acp"]);
         assert_eq!(
-            host,
-            [
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                "gemini-4-neon-high",
-                "--effort",
-                "high",
-            ]
+            agy_arguments(true),
+            ["acp", "--dangerously-skip-permissions"]
         );
-        let sandbox = agy_arguments(&config, true, None);
-        assert_eq!(sandbox[..host.len()], host[..]);
-        assert_eq!(sandbox[host.len()..], ["--dangerously-skip-permissions"]);
-        let resumed = agy_arguments(&config, true, Some("9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f"));
+        assert_eq!(agy_acp_thought_level("low"), "low");
+        assert_eq!(agy_acp_thought_level("xhigh"), "xhigh");
+        assert_eq!(agy_acp_thought_level("max"), "xhigh");
         assert_eq!(
-            resumed,
-            [
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                "gemini-4-neon-high",
-                "--effort",
-                "high",
-                "--conversation",
-                "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
-                "--dangerously-skip-permissions",
-            ]
+            agy_acp_request_response("session/request_permission", json!(7)),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "outcome": { "outcome": "cancelled" } },
+            })
+        );
+        assert_eq!(
+            agy_acp_request_response("unknown/method", json!(8))
+                .pointer("/error/code")
+                .and_then(Value::as_i64),
+            Some(-32601)
         );
         assert_eq!(agent_effort(AgentKind::Agy, None).unwrap(), None);
         assert_eq!(

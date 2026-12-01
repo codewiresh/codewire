@@ -1952,7 +1952,7 @@
           agentName: session.name || "Agent",
           workingDir: session.workingDir || workingDir,
           steer: inferredAgentId === "codex",
-          interrupt: inferredAgentId !== "agy",
+          interrupt: true,
         };
         if (projectLabel) projectLabel.textContent = tab.agentSession.workingDir;
         lockSessionContext();
@@ -2365,7 +2365,7 @@
               agentName: agent.name,
               workingDir,
               steer: agent.id === "codex",
-              interrupt: agent.id !== "agy",
+              interrupt: true,
             };
             const serverMsgId = payload.messageId || requestId;
             confirmUserBubble(userEntry, serverMsgId);

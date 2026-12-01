@@ -834,7 +834,7 @@ impl PlatformManagedService for Service {
                     provider_version: pin.identity.version.clone(),
                     proxy_only_qualified: true,
                     steer: agent == Agent::Codex,
-                    interrupt: matches!(agent, Agent::Codex | Agent::Claude),
+                    interrupt: matches!(agent, Agent::Codex | Agent::Claude | Agent::Agy),
                 });
             }
         }
