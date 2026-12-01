@@ -342,6 +342,31 @@ impl ValidatedOpenAiRequest {
     }
 }
 
+impl ValidatedOpenAiRequest {
+    /// The request as the environment sent it, every header kept, aimed at
+    /// the OpenAI API: a front-door request to `api.openai.com` that carries
+    /// no Codewire value, forwarded without a lease where the local network
+    /// policy allows it (#5215).
+    pub(crate) fn into_forwarded_api(
+        self,
+    ) -> Result<ForwardedOpenAiRequest, CredentialBrokerError> {
+        let target = self.request.target(OPENAI_API_BASE_URL)?;
+        let TransparentRequest {
+            method,
+            headers,
+            body,
+            ..
+        } = self.request;
+        Ok(ForwardedOpenAiRequest {
+            method,
+            target,
+            headers,
+            body,
+            pinned: None,
+        })
+    }
+}
+
 /// A front-door request forwarded as the environment sent it.
 pub(crate) struct ForwardedOpenAiRequest {
     pub(crate) method: Method,

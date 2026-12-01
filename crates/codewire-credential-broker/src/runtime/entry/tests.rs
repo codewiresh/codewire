@@ -698,15 +698,18 @@ async fn collect(response: BrokerHttpResponse) -> (StatusCode, HeaderMap, Vec<u8
 /// hosts have the swap rule: a front-door request on any other route is
 /// refused before a lease, never served by always injecting; one with the
 /// rule and no credential is forwarded as the environment sent it, without a
-/// lease.
+/// lease, and so is one to the OpenAI API host, which follows the policy.
 #[tokio::test]
 async fn a_front_door_request_is_served_only_on_a_route_with_the_swap_rule() {
     for case in cases() {
         for host in case.hosts {
             let recorded = Recorded::default();
             let broker = recorded.broker();
+            // The OpenAI API host has no swap rule, but a request there with
+            // no Codewire value follows the policy, which allows it (#5215).
             let swapped = matches!(case.slot, "anthropic" | "github")
-                || (case.slot == "codex" && *host == "chatgpt.com");
+                || (case.slot == "codex" && *host == "chatgpt.com")
+                || *host == "api.openai.com";
             let mut request = case.request(host);
             if case.slot == "codex" && *host == "chatgpt.com" {
                 // A front-door path on chatgpt.com is the whole path.
@@ -2565,26 +2568,31 @@ async fn a_hosted_broker_refuses_every_request_without_our_placeholder() {
 /// #5215: the OpenAI API host is bound for a selected OpenAI API key, whose
 /// key is served only by the base URL's loopback route. A hosted broker
 /// refuses every front-door request to it by name before any lease, the
-/// managed stand-in included, and dials nothing; elsewhere it keeps the
-/// answer every front-door request without a swap rule gets.
+/// managed stand-in included, and dials nothing. Elsewhere the stand-in, a
+/// Codewire value, is refused by name too, and a request with no Codewire
+/// value follows the network policy: forwarded untouched where it allows the
+/// host, `name_not_allowed` where it doesn't.
 #[tokio::test]
-async fn a_hosted_broker_refuses_the_openai_api_host_by_name() {
+async fn the_openai_api_host_refuses_the_stand_in_and_follows_the_policy_otherwise() {
     for case in cases()
         .into_iter()
         .filter(|case| case.route == "openai-api")
     {
-        for credential in [
-            Some("Bearer codewire-managed".to_owned()),
-            Some("Bearer sk-users-own-key".to_owned()),
-            None,
-        ] {
+        let request = |credential: Option<&str>| {
             let mut request = case.request("api.openai.com");
-            if let Some(value) = &credential {
+            if let Some(value) = credential {
                 request.headers.push(v1::CredentialHttpHeader {
                     name: "authorization".into(),
                     value: value.as_bytes().to_vec(),
                 });
             }
+            request
+        };
+        for credential in [
+            Some("Bearer codewire-managed"),
+            Some("Bearer sk-users-own-key"),
+            None,
+        ] {
             let recorded = Recorded::default();
             let hosted = recorded
                 .broker_without_answer()
@@ -2592,19 +2600,60 @@ async fn a_hosted_broker_refuses_the_openai_api_host_by_name() {
                 .with_untouched_forwards_refused();
             assert!(
                 matches!(
-                    hosted.execute_front_door(request.clone()).await,
+                    hosted.execute_front_door(request(credential)).await,
                     Err(BrokerRequestError::SelectedCredentialOnly)
                 ),
-                "{} {credential:?}",
+                "hosted {} {credential:?}",
                 case.slot
             );
             assert_eq!(recorded.leases(), 0);
             assert!(recorded.outbound().is_empty(), "nothing is dialled");
-            assert!(matches!(
-                recorded.broker().execute_front_door(request).await,
-                Err(BrokerRequestError::InvalidRequest)
-            ));
         }
+        // Locally, the stand-in is never forwarded untouched, whatever the
+        // case of its scheme.
+        for stand_in in ["Bearer codewire-managed", "bearer codewire-managed"] {
+            let recorded = Recorded::default();
+            assert!(matches!(
+                recorded
+                    .broker()
+                    .execute_front_door(request(Some(stand_in)))
+                    .await,
+                Err(BrokerRequestError::SelectedCredentialOnly)
+            ));
+            assert!(
+                recorded.outbound().is_empty(),
+                "the stand-in is not dialled"
+            );
+        }
+        // The user's own key: forwarded where the policy allows the host.
+        let recorded = Recorded::default();
+        let (status, _, _) = collect(
+            recorded
+                .broker()
+                .execute_front_door(request(Some("Bearer sk-users-own-key")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(recorded.leases(), 0);
+        let outbound = recorded.outbound();
+        assert_eq!(outbound.len(), 1, "{}", case.slot);
+        assert!(
+            outbound[0].1.starts_with("https://api.openai.com/v1/"),
+            "{}",
+            outbound[0].1
+        );
+        // And refused by name where it doesn't.
+        let recorded = Recorded::default();
+        assert!(matches!(
+            recorded
+                .broker_without_answer()
+                .execute_front_door(request(Some("Bearer sk-users-own-key")))
+                .await,
+            Err(BrokerRequestError::NameNotAllowed)
+        ));
+        assert!(recorded.outbound().is_empty());
     }
 }
 

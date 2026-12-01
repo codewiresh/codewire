@@ -2121,7 +2121,11 @@ Issues: #3999, #4001.
     observed. For an OpenAI API key, whose key is served only by
     `OPENAI_BASE_URL`'s loopback route, `api.openai.com` refuses every
     request through the front door `selected_credential_only`, the
-    `codewire-managed` stand-in included (#5215);
+    `codewire-managed` stand-in included (#5215). In a local VM the
+    stand-in, a Codewire value, is refused `selected_credential_only` with
+    nothing sent, and the user's own key or a request with no credential
+    follows the network policy: forwarded untouched where it allows
+    `api.openai.com`, `name_not_allowed` where it doesn't;
   - **on a host nothing selected names** (#5215), nothing is bound: inside
     the environment the host's certificate is not issued by the front door's
     CA, and its chain verifies against the public roots with that CA left

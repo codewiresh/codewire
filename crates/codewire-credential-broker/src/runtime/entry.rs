@@ -127,26 +127,53 @@ where
         self.network_policy_allows_github = allowed;
         self
     }
-    /// What a front-door request to the OpenAI API host is answered, before
-    /// any lease, grant or credential read: the hosted untouched-forward
-    /// rule's `selected_credential_only`, and elsewhere what any other
-    /// front-door request without a swap rule is answered (#5215).
-    fn openai_api_refusal(&self) -> BrokerRequestError {
+    /// A front-door request to the OpenAI API host, bound for a selected
+    /// OpenAI API key whose key is served only by the base URL's loopback
+    /// route (#5215). Decided before any lease, grant or credential read: a
+    /// hosted Sandbox refuses it by name (`selected_credential_only`), and so
+    /// does any placement for the Codewire stand-in, a Codewire value never
+    /// forwarded untouched. Anything else carries no Codewire value and
+    /// follows the local network policy, as an Anthropic request with none
+    /// does.
+    async fn execute_openai_api(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let target = Url::parse("https://api.openai.com/").expect("a fixed URL");
-        match self.untouched_forward_allowed(&target, false) {
-            Err(BrokerRequestError::SelectedCredentialOnly) => {
-                BrokerRequestError::SelectedCredentialOnly
-            }
-            _ => BrokerRequestError::InvalidRequest,
+        if let Err(BrokerRequestError::SelectedCredentialOnly) =
+            self.untouched_forward_allowed(&target, false)
+        {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
         }
+        if carries_openai_stand_in(&request.headers) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let forwarded = self
+            .api_key_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .and_then(crate::openai::ValidatedOpenAiRequest::into_forwarded_api)
+            .map_err(super::map_adapter_error)?;
+        self.forward(
+            forwarded.method,
+            forwarded.target,
+            &forwarded.headers,
+            forwarded.body,
+            None,
+            crate::openai::MAX_RESPONSE_BYTES,
+        )
+        .await
     }
 
     /// A front-door request, under the swap rule. The Anthropic route, Codex
     /// at `chatgpt.com` and GitHub's two hosts have it; any other front-door
     /// request is refused before a lease, never served by always injecting.
-    /// The OpenAI API host is bound for a selected OpenAI API key, whose key
-    /// is served only by the base URL's loopback route: in a hosted Sandbox
-    /// it is refused by name (`selected_credential_only`, #5215).
+    /// The OpenAI API host has its own rule (`execute_openai_api`, #5215).
     /// Claude's token host is answered or forwarded by its own rule
     /// (`claude_token.rs`), Codex's by its own (`codex_token.rs`), and
     /// GitHub's hosts by theirs (`github_front_door.rs`). Only a GitHub
@@ -183,7 +210,9 @@ where
             ("antigravity", Some(RouteHost::AntigravityOAuth)) => {
                 self.execute_antigravity_token(request).await
             }
-            ("openai" | "codex", Some(RouteHost::OpenAiApi)) => Err(self.openai_api_refusal()),
+            ("openai" | "codex", Some(RouteHost::OpenAiApi)) => {
+                self.execute_openai_api(request).await
+            }
             _ => Err(BrokerRequestError::InvalidRequest),
         }
     }
@@ -280,3 +309,20 @@ pub(super) fn bound_dial(
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `headers` carry the Codewire stand-in for an OpenAI API key in a
+/// credential header (#5215).
+fn carries_openai_stand_in(headers: &http::HeaderMap) -> bool {
+    let stand_in = codewire_access::OPENAI_API_KEY_STAND_IN;
+    headers.iter().any(|(name, value)| {
+        let value = value.to_str().unwrap_or_default();
+        match name.as_str() {
+            // An authentication scheme is matched without regard to case.
+            "authorization" => value.split_once(' ').is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer") && token.trim() == stand_in
+            }),
+            "x-api-key" | "api-key" => value.trim() == stand_in,
+            _ => false,
+        }
+    })
+}

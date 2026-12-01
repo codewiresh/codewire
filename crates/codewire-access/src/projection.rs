@@ -48,6 +48,9 @@ pub const GH_CONFIG_FILE_NAME: &str = "config.yml";
 /// credential: the broker drops the guest's authorization and adds the
 /// owner's GitHub login outside the workspace.
 pub const GH_TOKEN_PLACEHOLDER: &str = "codewire-managed";
+/// `OPENAI_API_KEY`'s value for a selected OpenAI API key: a Codewire value
+/// only the base URL's loopback route accepts, never sent upstream (#5215).
+pub const OPENAI_API_KEY_STAND_IN: &str = "codewire-managed";
 /// Workspace environment variable carrying the managed clients orchestration
 /// rendered for one Pod, in [`ManagedCredentialClients::encode`] form.
 pub const MANAGED_CREDENTIAL_CLIENTS_ENV: &str = "CODEWIRE_MANAGED_CREDENTIAL_CLIENTS";
@@ -687,7 +690,7 @@ impl ManagedCredentialClients {
                 "OPENAI_BASE_URL".into(),
                 format!("{origin}{MANAGED_OPENAI_API_PREFIX}"),
             );
-            environment.insert("OPENAI_API_KEY".into(), "codewire-managed".into());
+            environment.insert("OPENAI_API_KEY".into(), OPENAI_API_KEY_STAND_IN.into());
         }
         if self.contains(ManagedCredentialClient::Anthropic) {
             environment.insert(
