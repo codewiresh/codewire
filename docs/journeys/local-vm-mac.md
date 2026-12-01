@@ -8,7 +8,7 @@ walk observed on macOS 27 and on macOS 26. The format is in
 
 ## Where it stands
 
-Updated 2026-11-25.
+Updated 2026-12-01.
 
 | ID | macOS 27 | macOS 26 |
 | --- | --- | --- |
@@ -22,6 +22,7 @@ Updated 2026-11-25.
 | `mac-vm-indexed-root` | the warning observed on a development build of #5831 (84a45bb16); a completed create not yet observed | not yet observed |
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
+| `mac-vm-systemd` | not yet observed (#6880) | not yet observed |
 
 ## Before the walk
 
@@ -522,3 +523,30 @@ on the Mac the builder runs under the VZ helper (`cw __native-image-builder`).
     - A CombinedRoot VM created with `cw v0.4.43` started and ran commands
       cleanly under the new `cw`.
     - Not yet observed: killing a builder mid-build and verifying retry.
+
+## 10. `mac-vm-systemd`: default local VM boots systemd as workspace PID 1 (#6880)
+
+The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
+("On local VMs"). The Linux twin is `linux-vm-systemd` in
+[local-vm-linux.md](local-vm-linux.md).
+
+- **Entry points:** `cw create --local`, `cw --local run`, `cw --local shell`, `cw --local stop`, `cw --local start` on an Apple silicon Mac.
+- **States to exercise:**
+  - a default `cw create --local` (using `codewire_workspace_image::PUBLIC_IMAGE`) boots `/sbin/init` (`systemd`) as workspace container PID 1;
+  - `systemctl is-system-running` and `systemctl --user is-system-running` both report `running` immediately on the first session without manual `XDG_RUNTIME_DIR` setup;
+  - `codewire-daemon.service`, `docker.service`, and `systemd-machine-id-commit.service` are masked, while credential forwarding keeps working;
+  - `cw --local stop` shuts systemd down cleanly within its bounded grace and `cw --local start` brings systemd back up;
+  - an explicit custom non-systemd `--image` override (e.g. `alpine:3.20`) still boots cleanly in `image` mode without systemd.
+- **Driving it:**
+  1. `cw create --local --name mac-systemd --path-mode empty --yes`
+  2. `cw run --in mac-systemd --no-tty -- sh -c 'ps -p 1 -o comm=; systemctl is-system-running; systemctl --user is-system-running; systemctl is-enabled codewire-daemon.service || true'`
+  3. `cw --local stop mac-systemd && cw --local start mac-systemd`
+  4. `cw run --in mac-systemd --no-tty -- systemctl --user is-system-running`
+  5. `cw create --local --name mac-custom --image alpine:3.20 --path-mode empty --yes && cw run --in mac-custom --no-tty -- echo custom-ok`
+  6. `cw --local rm mac-systemd mac-custom`
+- **Proof:**
+  - `ps -p 1 -o comm=` prints `systemd`;
+  - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;
+  - `codewire-daemon.service` reports `masked`;
+  - the custom `--image` VM creates and prints `custom-ok`.
+- **Observed:** not yet observed.

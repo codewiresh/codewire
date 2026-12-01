@@ -6,11 +6,12 @@ This file holds the Linux steps that differ from the Mac's
 
 ## Where it stands
 
-Updated 2026-11-15.
+Updated 2026-12-01.
 
 | ID | Linux |
 | --- | --- |
 | `linux-vm-image-disk` | not yet observed (#4646 trial branch) |
+| `linux-vm-systemd` | not yet observed (#6880) |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
 
@@ -37,6 +38,33 @@ Here the builder guest runs under Cloud Hypervisor; the Mac's twin is
   - the second create's time is recorded with no build;
   - a file written under `/usr` in A is absent in B;
   - S0's `guest_stages` and `vm_started` lines give the times.
+- **Observed:** not yet observed.
+
+## `linux-vm-systemd`: default local VM boots systemd as workspace PID 1 (#6880)
+
+The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
+("On local VMs"). The Mac twin is `mac-vm-systemd` in
+[local-vm-mac.md](local-vm-mac.md).
+
+- **Entry points:** `cw create --local`, `cw --local run`, `cw --local shell`, `cw --local stop`, `cw --local start`.
+- **States to exercise:**
+  - a default `cw create --local` (using `codewire_workspace_image::PUBLIC_IMAGE`) boots `/sbin/init` (`systemd`) as workspace container PID 1;
+  - `systemctl is-system-running` and `systemctl --user is-system-running` both report `running` (or `degraded` with zero unexpected failed units) immediately on the first session without manual `XDG_RUNTIME_DIR` setup;
+  - `codewire-daemon.service`, `docker.service`, and `systemd-machine-id-commit.service` are masked, while guest-managed Docker (when enabled) and credential forwarding keep working;
+  - `cw --local stop` shuts systemd down cleanly within its bounded grace and `cw --local start` brings systemd back up;
+  - an explicit custom non-systemd `--image` override (e.g. `alpine` or `ubuntu:24.04`) still boots cleanly in `image` mode without systemd.
+- **Driving it:**
+  1. `cw create --local --name linux-systemd --path-mode empty --yes`
+  2. `cw run --in linux-systemd --no-tty -- sh -c 'ps -p 1 -o comm=; systemctl is-system-running; systemctl --user is-system-running; systemctl is-enabled codewire-daemon.service || true'`
+  3. `cw --local stop linux-systemd && cw --local start linux-systemd`
+  4. `cw run --in linux-systemd --no-tty -- systemctl --user is-system-running`
+  5. `cw create --local --name linux-custom --image alpine:3.20 --path-mode empty --yes && cw run --in linux-custom --no-tty -- echo custom-ok`
+  6. `cw --local rm linux-systemd linux-custom`
+- **Proof:**
+  - `ps -p 1 -o comm=` prints `systemd`;
+  - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;
+  - `codewire-daemon.service` reports `masked`;
+  - the custom `--image` VM creates and prints `custom-ok`.
 - **Observed:** not yet observed.
 
 ## `linux-vm-wasm-runner`: KVM-less local VM under the Wasm Linux runner

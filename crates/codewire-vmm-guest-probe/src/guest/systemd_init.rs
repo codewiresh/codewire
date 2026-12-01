@@ -1,32 +1,179 @@
-//! Guest-side setup and handoff for `CODEWIRE_WORKSPACE_INIT=systemd` on the
-//! `standard` runtime profile (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the
-//! `standard` profile", #5638).
+//! Guest-side setup and handoff for systemd workspace containers on the
+//! `standard` runtime profile and local VMs (`docs/dev/SYSTEMD-WORKSPACE.md`,
+//! #5638, #6880).
 //!
 //! Guest init stays the VM's PID 1 and mounts a private cgroup v2 hierarchy
 //! alongside `runc`'s cgroup v1 hierarchy. Before any workspace code executes,
 //! guest init moves the container's PID 1 into the delegated `workspace`
 //! cgroup v2 subtree; container PID 1 enters a new cgroup namespace, mounts
 //! `cgroup2` at `/sys/fs/cgroup`, drops `CAP_SYS_ADMIN` permanently from its
-//! bounding set, masks `codewire-daemon.service` and `docker.service`, spawns
-//! the hosted daemon in `/sys/fs/cgroup/init.scope`, and finally
+//! bounding set, masks `codewire-daemon.service` and `docker.service`, places
+//! guest-init-spawned children into `/sys/fs/cgroup/init.scope`, and finally
 //! `exec`s `/sbin/init`.
 
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use crate::hosted_control::HostedWorkspaceInit;
+use crate::workspace_plan::WorkspacePlan;
+
 use super::{
     CGROUP2_MOUNT_PATH, CGROUP2_WORKSPACE_PATH, LINUX_CAPABILITY_VERSION_3, LinuxCapabilityData,
     LinuxCapabilityHeader, WORKSPACE_READY_FD, create_dir, ensure_workspace_start_active, mount_fs,
 };
+
+/// Resolved workspace init mode for a local VM (`!seed.hosted()`).
+static LOCAL_WORKSPACE_INIT: OnceLock<HostedWorkspaceInit> = OnceLock::new();
+
+/// Root-owned marker in guest PID 1's private `/run/codewire` tmpfs telling
+/// the separate `run_daemon` process that this local VM booted systemd as
+/// workspace container PID 1.
+const LOCAL_SYSTEMD_MARKER_PATH: &str = "/run/codewire/systemd-workspace";
+
+/// How long guest init waits for a local VM's workspace user manager bus
+/// (`/run/user/<uid>/bus`) to appear after `/sbin/init` starts.
+const LOCAL_USER_MANAGER_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether this boot runs systemd as workspace container PID 1, either on a
+/// hosted `standard` Pod or on a local VM.
+pub(super) fn active() -> bool {
+    super::hosted::systemd_workspace()
+        || LOCAL_WORKSPACE_INIT.get() == Some(&HostedWorkspaceInit::Systemd)
+}
+
+/// Whether `root` (the verified read-only OCI image lower root) carries the
+/// Codewire systemd workspace layer (`images/workspace/Dockerfile`, #6734).
+pub(super) fn is_systemd_workspace_root(root: &Path) -> bool {
+    let has_init = root.join("sbin/init").symlink_metadata().is_ok();
+    let has_systemd = root.join("lib/systemd/systemd").symlink_metadata().is_ok()
+        || root
+            .join("usr/lib/systemd/systemd")
+            .symlink_metadata()
+            .is_ok();
+    let has_workspace_unit = root
+        .join("etc/systemd/system/codewire-daemon.service")
+        .symlink_metadata()
+        .is_ok();
+    has_init && has_systemd && has_workspace_unit
+}
+
+/// Resolve a local VM's workspace init mode from the kernel command line and
+/// verified read-only image lower root: an explicit `codewire.workspace_init=`
+/// parameter wins, otherwise the presence of the workspace systemd layer in
+/// `root` selects `Systemd` and custom images without it stay on `Image`.
+pub(super) fn resolve_local_workspace_init(
+    command_line: &str,
+    root: &Path,
+) -> Result<HostedWorkspaceInit> {
+    match HostedWorkspaceInit::from_command_line(command_line)
+        .context("parse local workspace init from kernel command line")?
+    {
+        Some(mode) => Ok(mode),
+        None if is_systemd_workspace_root(root) => Ok(HostedWorkspaceInit::Systemd),
+        None => Ok(HostedWorkspaceInit::Image),
+    }
+}
+
+/// Resolve and record this local VM's workspace init mode once per boot.
+pub(super) fn configure_local_workspace_init(root: &Path) -> Result<()> {
+    if LOCAL_WORKSPACE_INIT.get().is_some() {
+        return Ok(());
+    }
+    let command_line = fs::read_to_string("/proc/cmdline").context("read kernel command line")?;
+    let mode = resolve_local_workspace_init(&command_line, root)?;
+    let _ = LOCAL_WORKSPACE_INIT.set(mode); // Set once per boot.
+    Ok(())
+}
+
+/// First-boot setup helper (`seed.setup().is_some()`): resolve local VM
+/// workspace init against the freshly unpacked/attached `root` and apply
+/// [`WorkspacePlan::with_systemd_workspace_user`] before persisting the plan.
+pub(super) fn finalize_setup_plan_for_boot(
+    hosted: bool,
+    root: &Path,
+    plan: WorkspacePlan,
+) -> Result<WorkspacePlan> {
+    if !hosted {
+        configure_local_workspace_init(root)?;
+    }
+    if active() {
+        plan.with_systemd_workspace_user(root)
+            .context("resolve systemd workspace user identity")
+    } else {
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+fn finalize_local_setup_plan(
+    command_line: &str,
+    root: &Path,
+    plan: WorkspacePlan,
+) -> Result<(HostedWorkspaceInit, WorkspacePlan)> {
+    let mode = resolve_local_workspace_init(command_line, root)?;
+    let plan = if mode == HostedWorkspaceInit::Systemd {
+        plan.with_systemd_workspace_user(root)
+            .context("resolve systemd workspace user identity")?
+    } else {
+        plan
+    };
+    Ok((mode, plan))
+}
+
+/// Guest-init side: when systemd is active for this boot, publish the private
+/// local marker (for `run_daemon`) and mount the delegated cgroup v2 subtree.
+pub(super) fn prepare_for_boot(hosted: bool) -> Result<()> {
+    if !active() {
+        return Ok(());
+    }
+    if !hosted {
+        write_local_marker_at(Path::new(LOCAL_SYSTEMD_MARKER_PATH))?;
+    }
+    prepare_cgroup2()
+}
+
+fn write_local_marker_at(path: &Path) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(b"systemd\n")
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Guest-daemon side: whether guest PID 1 marked this local boot as a systemd
+/// workspace.
+pub(super) fn local_marker_present() -> bool {
+    local_marker_present_at(Path::new(LOCAL_SYSTEMD_MARKER_PATH))
+}
+
+fn local_marker_present_at(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// Guest-init side for local VMs: wait for the workspace user manager bus to
+/// appear within [`LOCAL_USER_MANAGER_READY_TIMEOUT`].
+pub(super) fn wait_for_local_user_manager(
+    uid: u32,
+    workspace: &mut std::process::Child,
+) -> Result<()> {
+    let deadline = Instant::now() + LOCAL_USER_MANAGER_READY_TIMEOUT;
+    wait_for_user_manager(uid, workspace, deadline)
+}
 
 /// Handshake frames exchanged over `WORKSPACE_READY_FD` before bootstrap so
 /// guest init places container PID 1 into the delegated cgroup v2 subtree
@@ -410,66 +557,4 @@ pub(super) fn ensure_xdg_runtime_dir(environment: &mut Vec<String>, uid: u32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workload_root_capabilities_mask_excludes_privileged_caps() {
-        // Must exclude CAP_SYS_ADMIN (21), CAP_SYS_MODULE (16),
-        // CAP_SYS_RAWIO (17), and CAP_SYS_BOOT (22).
-        for forbidden in [16_u32, 17, 21, 22] {
-            assert_eq!(
-                WORKLOAD_ROOT_CAPABILITIES_MASK & (1 << forbidden),
-                0,
-                "bit {forbidden} must not be in WORKLOAD_ROOT_CAPABILITIES_MASK"
-            );
-        }
-        // Must contain exactly 14 capabilities matching WORKLOAD_ROOT_CAPABILITIES.
-        assert_eq!(
-            WORKLOAD_ROOT_CAPABILITIES_MASK.count_ones() as usize,
-            codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES.len()
-        );
-    }
-
-    #[test]
-    fn prepare_runtime_directories_masks_daemon_and_docker_units() {
-        let root = tempfile::tempdir().unwrap();
-        let lock_dir = root.path().join("lock");
-        let runtime_dir = root.path().join("run/systemd/system");
-        let etc_dir = root.path().join("etc/systemd/system");
-        fs::create_dir_all(&etc_dir).unwrap();
-        fs::write(etc_dir.join("codewire-daemon.service"), b"[Unit]\n").unwrap();
-        prepare_runtime_directories_and_masks(&lock_dir, &runtime_dir, &etc_dir).unwrap();
-        assert!(lock_dir.is_dir());
-        for unit in MASKED_RUNTIME_UNITS {
-            assert_eq!(
-                fs::read_link(runtime_dir.join(unit)).unwrap(),
-                Path::new("/dev/null")
-            );
-        }
-        for unit in MASKED_ETC_UNITS {
-            assert_eq!(
-                fs::read_link(etc_dir.join(unit)).unwrap(),
-                Path::new("/dev/null")
-            );
-        }
-        // Idempotent on re-run.
-        prepare_runtime_directories_and_masks(&lock_dir, &runtime_dir, &etc_dir).unwrap();
-    }
-
-    #[test]
-    fn ensure_xdg_runtime_dir_replaces_existing_entry() {
-        let mut env = vec![
-            "HOME=/home/codewire".to_owned(),
-            "XDG_RUNTIME_DIR=/tmp/wrong".to_owned(),
-        ];
-        ensure_xdg_runtime_dir(&mut env, 1000);
-        assert_eq!(
-            env,
-            vec![
-                "HOME=/home/codewire".to_owned(),
-                "XDG_RUNTIME_DIR=/run/user/1000".to_owned(),
-            ]
-        );
-    }
-}
+mod tests;

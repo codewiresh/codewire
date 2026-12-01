@@ -467,14 +467,53 @@ sets the repository, three things must be true:
 
 Production is not offered.
 
+## On local VMs
+
+Target, not yet observed working (#6880). Local Sandboxes (`cw create --local`
+on Linux and macOS) pull the single published workspace image
+(`codewire_workspace_image::PUBLIC_IMAGE`, `ghcr.io/codewiresh/workspace@sha256:...`),
+which carries the systemd layer directly (`images/workspace/Dockerfile`, #6734).
+The acceptance journeys are `linux-vm-systemd` in
+[../journeys/local-vm-linux.md](../journeys/local-vm-linux.md) and
+`mac-vm-systemd` in [../journeys/local-vm-mac.md](../journeys/local-vm-mac.md).
+
+Local VMs boot the same guest kernel and initramfs as `standard` Pods, with
+three differences in how guest init wires systemd:
+
+- **How it is selected.** On a local VM (`!seed.hosted()`), guest init honours
+  an explicit `codewire.workspace_init=image|systemd` kernel parameter when
+  present, and otherwise inspects the verified read-only image lower root
+  before the container starts: when `/sbin/init`, the `systemd` binary, and
+  `/etc/systemd/system/codewire-daemon.service` are present, guest init boots
+  systemd as workspace container PID 1. Custom `--image` overrides without the
+  workspace systemd layer (such as `ubuntu`, `alpine`, or pre-systemd local
+  VMs) stay on ordinary `workspace-init` (`image` mode). Hosted `standard`
+  Pods continue to require an explicit `codewire.workspace_init=image|systemd`
+  kernel parameter and fail closed when it is absent.
+- **Guest daemon and sessions.** On a local VM, the guest daemon runs outside
+  the workspace container and enters sessions through `runc exec` rather than
+  `codewire-daemon.service` inside the container. Guest init writes a
+  root-owned marker in its private `/run/codewire/` tmpfs before spawning the
+  guest daemon so every `runc exec` session receives
+  `XDG_RUNTIME_DIR=/run/user/<uid>` and `workload_may_become_root` (matching
+  the container's capability bounding set, without `CAP_SYS_ADMIN`, so both
+  `systemctl --user` and `sudo systemctl` work). Inside the container,
+  `workspace-init --systemd` places the local credential forwarder, image
+  workload, and startup script into `/sys/fs/cgroup/init.scope`, masks
+  `codewire-daemon.service`, `docker.service`, and
+  `systemd-machine-id-commit.service`, and `exec`s `/sbin/init`. Guest init
+  waits for `/run/user/<uid>/bus` before marking the boot ready.
+- **Stop.** On `cw --local stop` (guest poweroff), guest init sends
+  `SIGRTMIN+3` to container PID 1 and waits up to the bounded 10 s grace
+  before falling back to `runc kill KILL` and releasing the guest disks.
+
 ## What a systemd workspace does not do
 
-- **Local VMs.** A local VM's workspace starts from Codewire's own guest
-  init, with the daemon outside the workspace container. Nothing here
-  applies to it.
-- **Confidential environments and custom images.** A systemd workspace is
-  always a create from the one configured repository. On `commodity` it is
-  always a cold create; on `standard` it may be a warm-pool member.
+- **Confidential environments and custom images without systemd.** On cloud
+  `commodity`, a systemd workspace is always a create from the configured
+  repository and always a cold create; on `standard` it may be a warm-pool
+  member. On local VMs, a custom `--image` that does not carry the workspace
+  systemd layer stays on ordinary `workspace-init` (`image` mode).
 - **`cw daemon logs`.** The daemon's log is in the journal
   (`journalctl -u codewire-daemon`), not in the container's output, so
   `cw daemon logs` shows nothing until it reads the journal.

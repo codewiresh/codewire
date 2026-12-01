@@ -732,9 +732,6 @@ impl HostedState {
         if broker() {
             broker::make_egress_path(plan.identity.uid)?;
         }
-        if systemd_workspace() {
-            super::systemd_init::prepare_cgroup2()?;
-        }
         Ok(())
     }
 }

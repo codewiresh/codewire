@@ -104,7 +104,7 @@ pub(super) fn workspace_oci_config_with_cw(
         cw_asset,
         workload_may_become_root,
         super::hosted::active(),
-        super::hosted::systemd_workspace(),
+        super::systemd_init::active(),
     )
 }
 
@@ -363,5 +363,37 @@ mod tests {
         );
         assert_eq!(config["process"]["noNewPrivileges"], false);
         assert!(config["linux"].get("seccomp").is_some());
+    }
+
+    #[test]
+    fn local_systemd_workspace_config_sets_systemd_without_hosted_seccomp() {
+        let plan = super::super::tests::test_workspace_plan();
+        let config: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, false, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["process"]["args"],
+            serde_json::json!([CONTAINER_INIT_PATH, "workspace-init", "--systemd"])
+        );
+        assert!(
+            config["process"]["env"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("container=oci"))
+        );
+        assert_eq!(config["process"]["noNewPrivileges"], false);
+        assert!(config["linux"].get("seccomp").is_none());
+        let mounts = config["mounts"].as_array().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount["destination"] == "/run/lock")
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount["destination"] == "/codewire/run")
+        );
     }
 }

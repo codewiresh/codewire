@@ -1,0 +1,183 @@
+use super::*;
+
+fn populate_systemd_workspace_root(root: &Path) {
+    fs::create_dir_all(root.join("sbin")).unwrap();
+    fs::create_dir_all(root.join("lib/systemd")).unwrap();
+    fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+    fs::write(root.join("lib/systemd/systemd"), b"").unwrap();
+    symlink("/lib/systemd/systemd", root.join("sbin/init")).unwrap();
+    fs::write(
+        root.join("etc/systemd/system/codewire-daemon.service"),
+        b"[Unit]\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn workload_root_capabilities_mask_excludes_privileged_caps() {
+    // Must exclude CAP_SYS_ADMIN (21), CAP_SYS_MODULE (16),
+    // CAP_SYS_RAWIO (17), and CAP_SYS_BOOT (22).
+    for forbidden in [16_u32, 17, 21, 22] {
+        assert_eq!(
+            WORKLOAD_ROOT_CAPABILITIES_MASK & (1 << forbidden),
+            0,
+            "bit {forbidden} must not be in WORKLOAD_ROOT_CAPABILITIES_MASK"
+        );
+    }
+    // Must contain exactly 14 capabilities matching WORKLOAD_ROOT_CAPABILITIES.
+    assert_eq!(
+        WORKLOAD_ROOT_CAPABILITIES_MASK.count_ones() as usize,
+        codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES.len()
+    );
+}
+
+#[test]
+fn prepare_runtime_directories_masks_daemon_and_docker_units() {
+    let root = tempfile::tempdir().unwrap();
+    let lock_dir = root.path().join("lock");
+    let runtime_dir = root.path().join("run/systemd/system");
+    let etc_dir = root.path().join("etc/systemd/system");
+    fs::create_dir_all(&etc_dir).unwrap();
+    fs::write(etc_dir.join("codewire-daemon.service"), b"[Unit]\n").unwrap();
+    prepare_runtime_directories_and_masks(&lock_dir, &runtime_dir, &etc_dir).unwrap();
+    assert!(lock_dir.is_dir());
+    for unit in MASKED_RUNTIME_UNITS {
+        assert_eq!(
+            fs::read_link(runtime_dir.join(unit)).unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+    for unit in MASKED_ETC_UNITS {
+        assert_eq!(
+            fs::read_link(etc_dir.join(unit)).unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+    // Idempotent on re-run.
+    prepare_runtime_directories_and_masks(&lock_dir, &runtime_dir, &etc_dir).unwrap();
+}
+
+#[test]
+fn ensure_xdg_runtime_dir_replaces_existing_entry() {
+    let mut env = vec![
+        "HOME=/home/codewire".to_owned(),
+        "XDG_RUNTIME_DIR=/tmp/wrong".to_owned(),
+    ];
+    ensure_xdg_runtime_dir(&mut env, 1000);
+    assert_eq!(
+        env,
+        vec![
+            "HOME=/home/codewire".to_owned(),
+            "XDG_RUNTIME_DIR=/run/user/1000".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn local_workspace_init_detects_systemd_workspace_image_and_preserves_custom_images() {
+    let systemd_root = tempfile::tempdir().unwrap();
+    populate_systemd_workspace_root(systemd_root.path());
+    assert!(is_systemd_workspace_root(systemd_root.path()));
+    assert_eq!(
+        resolve_local_workspace_init("console=ttyS0 rdinit=/init panic=-1", systemd_root.path())
+            .unwrap(),
+        HostedWorkspaceInit::Systemd
+    );
+
+    // Explicit cmdline override forces image mode even on a systemd image.
+    assert_eq!(
+        resolve_local_workspace_init(
+            "console=ttyS0 rdinit=/init codewire.workspace_init=image",
+            systemd_root.path()
+        )
+        .unwrap(),
+        HostedWorkspaceInit::Image
+    );
+
+    // A custom image without the workspace systemd layer stays on image mode.
+    let custom_root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(custom_root.path().join("bin")).unwrap();
+    assert!(!is_systemd_workspace_root(custom_root.path()));
+    assert_eq!(
+        resolve_local_workspace_init("console=ttyS0 rdinit=/init panic=-1", custom_root.path())
+            .unwrap(),
+        HostedWorkspaceInit::Image
+    );
+
+    // Explicit cmdline override forces systemd mode even on a custom image.
+    assert_eq!(
+        resolve_local_workspace_init(
+            "console=ttyS0 rdinit=/init codewire.workspace_init=systemd",
+            custom_root.path()
+        )
+        .unwrap(),
+        HostedWorkspaceInit::Systemd
+    );
+
+    // Conflicting cmdline parameters fail closed.
+    assert!(
+        resolve_local_workspace_init(
+            "console=ttyS0 codewire.workspace_init=image codewire.workspace_init=systemd",
+            systemd_root.path()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn local_marker_round_trip_and_symlink_rejection() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("systemd-workspace");
+    assert!(!local_marker_present_at(&marker));
+    write_local_marker_at(&marker).unwrap();
+    assert!(local_marker_present_at(&marker));
+
+    let link = root.path().join("symlink-marker");
+    symlink(&marker, &link).unwrap();
+    assert!(!local_marker_present_at(&link));
+}
+
+#[test]
+fn first_boot_setup_path_enables_systemd_and_resolves_workspace_user() {
+    let systemd_root = tempfile::tempdir().unwrap();
+    populate_systemd_workspace_root(systemd_root.path());
+    fs::create_dir_all(systemd_root.path().join("etc")).unwrap();
+    fs::write(
+        systemd_root.path().join("etc/passwd"),
+        b"root:x:0:0:root:/root:/bin/bash\ncodewire:x:1000:1000:Codewire:/home/codewire:/bin/bash\n",
+    )
+    .unwrap();
+    fs::write(
+        systemd_root.path().join("etc/group"),
+        b"root:x:0:\ncodewire:x:1000:\n",
+    )
+    .unwrap();
+
+    let mut root_plan = super::super::tests::test_workspace_plan();
+    root_plan.identity.uid = 0;
+    root_plan.identity.gid = 0;
+    root_plan.identity.home = "/root".to_owned();
+
+    let (mode, finalized) = finalize_local_setup_plan(
+        "console=ttyS0 rdinit=/init panic=-1",
+        systemd_root.path(),
+        root_plan.clone(),
+    )
+    .unwrap();
+    assert_eq!(mode, HostedWorkspaceInit::Systemd);
+    assert_eq!(finalized.identity.uid, 1000);
+    assert_eq!(finalized.identity.gid, 1000);
+    assert_eq!(finalized.identity.home, "/home/codewire");
+
+    // On a custom image without systemd, first-boot setup stays on Image mode.
+    let custom_root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(custom_root.path().join("bin")).unwrap();
+    let (custom_mode, custom_plan) = finalize_local_setup_plan(
+        "console=ttyS0 rdinit=/init panic=-1",
+        custom_root.path(),
+        root_plan.clone(),
+    )
+    .unwrap();
+    assert_eq!(custom_mode, HostedWorkspaceInit::Image);
+    assert_eq!(custom_plan.identity.uid, 0);
+}

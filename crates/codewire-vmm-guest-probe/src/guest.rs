@@ -400,6 +400,9 @@ pub fn run_init() -> Result<()> {
     } else {
         require_persisted_workspace_plan(load_workspace_plan()?)?
     };
+    if hosted.is_none() {
+        systemd_init::configure_local_workspace_init(Path::new(root_lower_path()))?;
+    }
     let plan = with_boot_selection(plan, &seed)?;
     create_dir(Path::new("/run/codewire"), 0o700)?;
     persist_active_workspace_plan(&plan)?;
@@ -419,10 +422,7 @@ pub fn run_init() -> Result<()> {
             return Err(error);
         }
     };
-    prepare_workspace_generation(
-        &plan,
-        seed.docker_data_disk() || hosted::systemd_workspace(),
-    )?;
+    prepare_workspace_generation(&plan, seed.docker_data_disk() || systemd_init::active())?;
     egress_trust::publish(&seed, Path::new(ROOT_MERGED_PATH))?;
     // Report an image without Docker tooling before readiness, so the host
     // can name it instead of seeing the guest stop during network attachment.
@@ -469,6 +469,7 @@ pub fn run_init() -> Result<()> {
     if let Some(hosted) = &hosted {
         hosted.prepare(&plan)?;
     }
+    systemd_init::prepare_for_boot(hosted.is_some())?;
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
     let mut workspace = spawn_workspace_container(
         &plan,
@@ -489,6 +490,8 @@ pub fn run_init() -> Result<()> {
 
     if hosted.is_some() {
         hosted::wait_until_ready(&plan.identity, &mut workspace)?;
+    } else if systemd_init::active() {
+        systemd_init::wait_for_local_user_manager(plan.identity.uid, &mut workspace)?;
     }
     record_boot_stage("daemon-started")?;
     let daemon = daemon.0.take().expect("daemon start child is present");
@@ -557,6 +560,7 @@ pub async fn run_daemon() -> Result<()> {
             &seed,
             &plan,
             publisher.is_some(),
+            systemd_init::local_marker_present(),
         ),
         host: None,
         launch_projection: seed.environment_projection_sha256().map(|selection| {
@@ -1357,8 +1361,16 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
         Err(error) => return fail_workspace_init("workspace-confinement-failed", error),
     };
     ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
+    let daemon_scope = if systemd {
+        match systemd_init::open_daemon_scope_procs() {
+            Ok(file) => Some(file),
+            Err(error) => return fail_workspace_init("workspace-confinement-failed", error),
+        }
+    } else {
+        None
+    };
     let credential_forwarder = if hosted::uses_local_credential_forwarder() {
-        match spawn_credential_forwarder(&plan) {
+        match spawn_credential_forwarder(&plan, daemon_scope.as_ref()) {
             Ok(forwarder) => Some(forwarder),
             Err(error) => {
                 return fail_workspace_init("workspace-credential-forwarder-failed", error);
@@ -1372,14 +1384,6 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
     {
         return fail_workspace_init("workspace-install-failed", error);
     }
-    let daemon_scope = if systemd {
-        match systemd_init::open_daemon_scope_procs() {
-            Ok(file) => Some(file),
-            Err(error) => return fail_workspace_init("workspace-confinement-failed", error),
-        }
-    } else {
-        None
-    };
     if !workload.workload_args.is_empty() {
         ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
         let _workload =
@@ -1401,20 +1405,27 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
                 Err(error) => return fail_workspace_init("workspace-workload-failed", error),
             };
     }
-    drop(daemon_scope);
     // Startup runs in the background once per actual container boot, not per
     // daemon session or supervisor adoption. Spawn success is not application
     // readiness, and this PID 1 does not restart an exited application.
     ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
     let _startup = match start_workspace_script(&plan, |plan, arguments, directory, action| {
         let channel = bootstrap.channel(BootstrapPhase::Startup, deadline)?;
-        spawn_workspace_process_with_projection(
-            plan, arguments, directory, action, channel, deadline,
+        spawn_workspace_process(
+            plan,
+            arguments,
+            directory,
+            action,
+            channel,
+            deadline,
+            None,
+            daemon_scope.as_ref(),
         )
     }) {
         Ok(startup) => startup,
         Err(error) => return fail_workspace_init("workspace-startup-failed", error),
     };
+    drop(daemon_scope);
     ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
     publish_workspace_readiness(&plan)?;
     drop(bootstrap);
@@ -1991,13 +2002,17 @@ fn spawn_workspace_process(
     Ok(child)
 }
 
-fn spawn_credential_forwarder(plan: &WorkspacePlan) -> Result<std::process::Child> {
+fn spawn_credential_forwarder(
+    plan: &WorkspacePlan,
+    cgroup_procs: Option<&File>,
+) -> Result<std::process::Child> {
     let (mut readiness, readiness_writer) =
         UnixStream::pair().context("create credential forwarder readiness channel")?;
     readiness
         .set_read_timeout(Some(CREDENTIAL_FORWARDER_START_TIMEOUT))
         .context("bound credential forwarder readiness wait")?;
     let readiness_fd = readiness_writer.as_raw_fd();
+    let cgroup_procs_fd = cgroup_procs.map(AsRawFd::as_raw_fd);
     let uid = plan.identity.uid;
     let gid = plan.identity.gid;
     let additional_gids = plan
@@ -2016,6 +2031,11 @@ fn spawn_credential_forwarder(plan: &WorkspacePlan) -> Result<std::process::Chil
         .stderr(Stdio::null());
     unsafe {
         command.pre_exec(move || {
+            if let Some(fd) = cgroup_procs_fd
+                && libc::write(fd, b"0\n".as_ptr().cast(), 2) != 2
+            {
+                return Err(io::Error::last_os_error());
+            }
             if readiness_fd != CREDENTIAL_FORWARDER_READY_FD
                 && libc::dup2(readiness_fd, CREDENTIAL_FORWARDER_READY_FD) == -1
             {
@@ -4755,7 +4775,7 @@ fn spawn_workspace_container(
     record_boot_stage("runc-running")?;
     drop(readiness_writer);
     let deadline = Instant::now() + WORKSPACE_START_TIMEOUT;
-    if hosted::systemd_workspace() {
+    if systemd_init::active() {
         systemd_init::serve_cgroup2_join(
             &mut readiness,
             child.child(),
@@ -5176,18 +5196,18 @@ fn plan_from_setup(binding: SetupBinding, persistent: &[&Path]) -> Result<Worksp
         return Err(error).context("apply every admitted OCI layer into the staging root");
     }
     record_boot_stage("root-layers-ready")?;
-    let mut plan = WorkspacePlan::from_verified_setup(
+    let plan = WorkspacePlan::from_verified_setup(
         &contents.project,
         &contents.config,
         &header,
         Path::new(root_lower_path()),
     )
     .context("derive sealed workspace execution plan")?;
-    if hosted::systemd_workspace() {
-        plan = plan
-            .with_systemd_workspace_user(Path::new(root_lower_path()))
-            .context("resolve systemd workspace user identity")?;
-    }
+    let plan = systemd_init::finalize_setup_plan_for_boot(
+        hosted::active(),
+        Path::new(root_lower_path()),
+        plan,
+    )?;
     persist_workspace_plan(&plan)?;
     Ok(plan)
 }
@@ -5532,7 +5552,7 @@ fn terminate_workspace_workload(workspace: &mut std::process::Child) {
     if workspace.try_wait().ok().flatten().is_none()
         && let Some(init) = shutdown::container_init_pid()
     {
-        if hosted::systemd_workspace() {
+        if systemd_init::active() {
             shutdown::terminate_systemd_workspace(workspace, init, shutdown::SYSTEMD_STOP_GRACE);
         } else {
             shutdown::terminate_workload(init, shutdown::WORKLOAD_STOP_GRACE);
