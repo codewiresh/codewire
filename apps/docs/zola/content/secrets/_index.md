@@ -78,6 +78,8 @@ sandbox selects platform sources only; a local VM may select either. Codewire
 never copies values between the two.
 
 - [Credentials](@/secrets/credentials.md): add, connect and build a profile.
+- [Credential proxy](@/secrets/credential-proxy.md): placeholders, HTTPS swap
+  rules, response redaction, live rotation and limits.
 - [Application secrets](@/secrets/application-secrets.md): store and select
   values.
 - [CLI: secrets and credentials](@/reference/cli/secrets-and-credentials.md).

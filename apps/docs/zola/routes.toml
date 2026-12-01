@@ -398,6 +398,12 @@ source = "content/secrets/credentials.md"
 output = "secrets/credentials/index.html"
 
 [[routes]]
+canonical = "/docs/secrets/credential-proxy"
+redirect_from = "/docs/secrets/credential-proxy/"
+source = "content/secrets/credential-proxy.md"
+output = "secrets/credential-proxy/index.html"
+
+[[routes]]
 canonical = "/docs/update"
 redirect_from = "/docs/update/"
 source = "content/update.md"
