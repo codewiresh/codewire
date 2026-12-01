@@ -393,12 +393,17 @@ pub(super) struct EndpointRefresh {
     pub(super) local_endpoint_updates: mpsc::UnboundedSender<Vec<AddrPort>>,
 }
 
+pub(super) enum EndpointControlUpdate {
+    StunServers(Vec<SocketAddr>),
+    StaticEndpoints(Vec<SocketAddr>),
+}
+
 pub(super) struct TransportChannels {
     pub(super) from_conn: mpsc::UnboundedReceiver<WgDatagram>,
     pub(super) to_conn: mpsc::UnboundedSender<WgDatagram>,
     pub(super) peer_updates_rx: mpsc::UnboundedReceiver<Vec<Node>>,
     pub(super) peer_relay_requests_rx: mpsc::UnboundedReceiver<PeerRelayRequest>,
-    pub(super) stun_server_updates_rx: mpsc::UnboundedReceiver<Vec<SocketAddr>>,
+    pub(super) endpoint_control_rx: mpsc::UnboundedReceiver<EndpointControlUpdate>,
 }
 
 pub(super) struct PendingStun {

@@ -138,28 +138,174 @@ pub(super) async fn direct_udp_endpoints(
     let Ok(Some(service)) = services.get_opt(&name).await else {
         return Vec::new();
     };
+    direct_udp_endpoints_from_service(&service)
+}
+
+/// Extracts the direct-UDP `ip:port` endpoint from a LoadBalancer Service.
+///
+/// Prefers reconciled `status.loadBalancer.ingress`, then `spec.loadBalancerIP`,
+/// then Cilium LB-IPAM's requested `lbipam.cilium.io/ips` annotation so a
+/// freshly created Service advertises its configured IP immediately without
+/// racing Cilium LB-IPAM status writeback.
+fn direct_udp_endpoints_from_service(service: &Service) -> Vec<String> {
     let ip = service
         .status
         .as_ref()
         .and_then(|status| status.load_balancer.as_ref())
         .and_then(|load_balancer| load_balancer.ingress.as_ref())
-        .and_then(|ingress| ingress.iter().find_map(|entry| entry.ip.clone()))
+        .and_then(|ingress| {
+            ingress
+                .iter()
+                .find_map(|entry| entry.ip.as_deref().and_then(|ip| ip.parse::<IpAddr>().ok()))
+        })
         .or_else(|| {
             service
                 .spec
                 .as_ref()
-                .and_then(|spec| spec.load_balancer_ip.clone())
+                .and_then(|spec| spec.load_balancer_ip.as_deref())
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
         })
-        .and_then(|ip| ip.parse::<IpAddr>().ok());
+        .or_else(|| {
+            service
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get("lbipam.cilium.io/ips"))
+                .and_then(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .find_map(|candidate| candidate.parse::<IpAddr>().ok())
+                })
+        });
     let port = service
         .spec
         .as_ref()
         .and_then(|spec| spec.ports.as_ref())
         .and_then(|ports| ports.first())
-        .map(|port| port.port)
-        .filter(|port| (1..=65535).contains(port));
+        .and_then(|port| u16::try_from(port.port).ok())
+        .filter(|port| *port > 0);
     match (ip, port) {
-        (Some(ip), Some(port)) => vec![std::net::SocketAddr::new(ip, port as u16).to_string()],
+        (Some(ip), Some(port)) => vec![std::net::SocketAddr::new(ip, port).to_string()],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn direct_udp_endpoints_reads_rendered_service_without_status_round_trip() {
+        let opts = crate::sandbox::template::TemplateOpts {
+            environment_id: "1d214e0a-9808-49f9-9a69-9615faf820f7".into(),
+            organization_id: "org-1".into(),
+            runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            direct_udp_lb_enabled: true,
+            direct_udp_lb_ip: "203.0.113.36".into(),
+            direct_udp_lb_port: 56260,
+            direct_udp_lb_class: "io.cilium/l2-announcer".into(),
+            direct_udp_lb_sharing_key: "codewire-direct-udp".into(),
+            ..Default::default()
+        };
+        let rendered = crate::sandbox::template::render_direct_udp_service("dev-sandboxes", &opts)
+            .expect("rendered direct-UDP Service");
+        let service: Service = serde_json::from_value(rendered).expect("valid k8s Service");
+        assert_eq!(
+            direct_udp_endpoints_from_service(&service),
+            vec!["203.0.113.36:56260"]
+        );
+    }
+
+    #[test]
+    fn direct_udp_endpoints_reads_cilium_lb_ipam_annotation_before_status_reconciles() {
+        let service: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "cw-tailnet-udp-env-1",
+                "annotations": {
+                    "lbipam.cilium.io/ips": "203.0.113.36"
+                }
+            },
+            "spec": {
+                "type": "LoadBalancer",
+                "ports": [{"name": "tailnet-udp", "protocol": "UDP", "port": 46464, "targetPort": 31000}]
+            }
+        }))
+        .expect("service");
+        assert_eq!(
+            direct_udp_endpoints_from_service(&service),
+            vec!["203.0.113.36:46464"]
+        );
+    }
+
+    #[test]
+    fn direct_udp_endpoints_prefers_status_ingress_over_spec_and_annotation() {
+        let service: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "cw-tailnet-udp-env-1",
+                "annotations": {
+                    "lbipam.cilium.io/ips": "203.0.113.36"
+                }
+            },
+            "spec": {
+                "type": "LoadBalancer",
+                "loadBalancerIP": "203.0.113.37",
+                "ports": [{"name": "tailnet-udp", "protocol": "UDP", "port": 46464, "targetPort": 31000}]
+            },
+            "status": {
+                "loadBalancer": {
+                    "ingress": [{"ip": "203.0.113.38"}]
+                }
+            }
+        }))
+        .expect("service");
+        assert_eq!(
+            direct_udp_endpoints_from_service(&service),
+            vec!["203.0.113.38:46464"]
+        );
+    }
+
+    #[test]
+    fn direct_udp_endpoints_parses_comma_separated_cilium_ips_and_rejects_invalid() {
+        let multi: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "cw-tailnet-udp-env-1",
+                "annotations": {
+                    "lbipam.cilium.io/ips": " , 203.0.113.36 , 203.0.113.37 "
+                }
+            },
+            "spec": {
+                "type": "LoadBalancer",
+                "ports": [{"protocol": "UDP", "port": 56260}]
+            }
+        }))
+        .expect("service");
+        assert_eq!(
+            direct_udp_endpoints_from_service(&multi),
+            vec!["203.0.113.36:56260"]
+        );
+
+        let missing_ip: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "cw-tailnet-udp-env-1",
+                "annotations": {
+                    "lbipam.cilium.io/ips": "not-an-ip"
+                }
+            },
+            "spec": {
+                "type": "LoadBalancer",
+                "ports": [{"protocol": "UDP", "port": 56260}]
+            }
+        }))
+        .expect("service");
+        assert!(direct_udp_endpoints_from_service(&missing_ip).is_empty());
     }
 }

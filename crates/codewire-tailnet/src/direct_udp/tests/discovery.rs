@@ -161,6 +161,37 @@ async fn direct_udp_refreshes_stun_discovered_endpoints() {
 }
 
 #[tokio::test]
+async fn direct_udp_set_static_endpoints_updates_and_republishes() {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let node_key = NodePublic::from_raw(PublicKey::from(&secret).to_bytes());
+    let disco = DiscoPrivate::generate(&mut OsRng);
+    let (fallback, _out_rx, _in_tx) = recording_fallback();
+
+    let (mut transport, handle) = wrap_transport(
+        fallback,
+        Options::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Vec::new(),
+            node_key,
+            disco,
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert!(handle.advertised_endpoints().is_empty());
+    let mut updates = transport.local_endpoint_updates.take().unwrap();
+    let published = "203.0.113.36:46464".parse::<SocketAddr>().unwrap();
+    handle.set_static_endpoints(vec![published]);
+    let update = tokio::time::timeout(Duration::from_secs(2), updates.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update, vec![AddrPort(published)]);
+    assert_eq!(handle.advertised_endpoints(), vec![AddrPort(published)]);
+}
+
+#[tokio::test]
 async fn disabled_peer_direct_udp_ignores_authenticated_call_me_maybe() {
     let a_secret = StaticSecret::random_from_rng(OsRng);
     let b_secret = StaticSecret::random_from_rng(OsRng);

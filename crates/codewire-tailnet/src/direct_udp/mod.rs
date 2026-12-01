@@ -21,7 +21,9 @@ mod peer_relay;
 mod runtime;
 mod state;
 
-use state::{path_for_peer, peer_relay_endpoint_state, PeerRelayRequest, Shared};
+use state::{
+    path_for_peer, peer_relay_endpoint_state, EndpointControlUpdate, PeerRelayRequest, Shared,
+};
 
 pub use runtime::wrap_transport;
 
@@ -207,7 +209,7 @@ pub struct Handle {
     shared: Arc<Shared>,
     local_addr: SocketAddr,
     peer_relay_requests: mpsc::UnboundedSender<PeerRelayRequest>,
-    stun_server_updates: mpsc::UnboundedSender<Vec<SocketAddr>>,
+    endpoint_control: mpsc::UnboundedSender<EndpointControlUpdate>,
     peer_relay_allocation_events:
         Arc<Mutex<Option<mpsc::UnboundedReceiver<PeerRelayAllocationEvent>>>>,
 }
@@ -262,7 +264,19 @@ impl Handle {
     /// immediate STUN probe so DERP-first connections do not block on STUN DNS.
     pub fn set_stun_servers(&self, servers: Vec<SocketAddr>) {
         // Transport task may already have exited when the connection closed.
-        let _ = self.stun_server_updates.send(servers);
+        let _ = self
+            .endpoint_control
+            .send(EndpointControlUpdate::StunServers(servers));
+    }
+
+    /// Replace the static advertised endpoints (such as platform-provisioned
+    /// LoadBalancer addresses learned after startup) and republish when the
+    /// advertised set changes.
+    pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
+        // Transport task may already have exited when the connection closed.
+        let _ = self
+            .endpoint_control
+            .send(EndpointControlUpdate::StaticEndpoints(endpoints));
     }
 
     /// Ask the direct-UDP adapter to start a shared UDP peer-relay path for a

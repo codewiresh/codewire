@@ -123,6 +123,38 @@ pub(super) async fn bridge_warm_member_with_intent(
     }
 }
 
+/// Runs `ensure_access` before returning the post-bind bridge channel, so
+/// environment access objects (including the direct-UDP LoadBalancer Service)
+/// always exist before `early_bind` can wake `BindWorkspace` (#6836). On warm
+/// claims, only the post-bind warm-member bridge (which needs the recorded
+/// Sandbox UID) is spawned to overlap with `prove_access_fast`.
+pub(super) async fn ensure_access_before_warm_bridge<AccessFut, BridgeFn, BridgeFut>(
+    claim_path: StartPath,
+    ensure_access: AccessFut,
+    run_bridge: BridgeFn,
+) -> anyhow::Result<(
+    Option<tokio::sync::oneshot::Sender<RecordedBind>>,
+    Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+)>
+where
+    AccessFut: std::future::Future<Output = anyhow::Result<()>>,
+    BridgeFn: FnOnce(RecordedBind) -> BridgeFut + Send + 'static,
+    BridgeFut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    ensure_access.await?;
+    if claim_path != StartPath::Warm {
+        return Ok((None, None));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        if let Ok(recorded) = rx.await {
+            run_bridge(recorded).await?;
+        }
+        Ok(())
+    });
+    Ok((Some(tx), Some(handle)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -186,5 +218,82 @@ mod tests {
             warm_bridge_target(&recorded(StartPath::Warm, SANDBOX), live("", SANDBOX)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn warm_claim_ensures_access_before_early_bind_can_trigger_bridge() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let access_events = std::sync::Arc::clone(&events);
+        let bridge_events = std::sync::Arc::clone(&events);
+
+        let (post_bind_tx, bridge_handle) = ensure_access_before_warm_bridge(
+            StartPath::Warm,
+            async move {
+                access_events.lock().unwrap().push("ensure_access");
+                Ok(())
+            },
+            move |_recorded| async move {
+                bridge_events.lock().unwrap().push("bridge_warm_member");
+                Ok(())
+            },
+        )
+        .await
+        .expect("ensure_access succeeded");
+
+        // Access objects must already exist before `early_bind` commits and
+        // wakes `BindWorkspace`.
+        assert_eq!(*events.lock().unwrap(), vec!["ensure_access"]);
+        events.lock().unwrap().push("early_bind");
+
+        let tx = post_bind_tx.expect("warm claim returns post-bind channel");
+        tx.send(recorded(StartPath::Warm, SANDBOX))
+            .expect("bridge receiver alive");
+        bridge_handle
+            .expect("warm claim spawns bridge task")
+            .await
+            .expect("bridge task joined")
+            .expect("bridge succeeded");
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["ensure_access", "early_bind", "bridge_warm_member"]
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_claim_access_failure_aborts_before_spawning_bridge() {
+        let bridge_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&bridge_ran);
+        let err = ensure_access_before_warm_bridge(
+            StartPath::Warm,
+            async { anyhow::bail!("direct UDP LB allocation failed") },
+            move |_recorded| async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("ensure_access failure propagates");
+        assert!(err.to_string().contains("direct UDP LB allocation failed"));
+        assert!(!bridge_ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cold_claim_ensures_access_without_spawning_warm_bridge() {
+        let access_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&access_ran);
+        let (tx, handle) = ensure_access_before_warm_bridge(
+            StartPath::Cold,
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            |_recorded| async { Ok(()) },
+        )
+        .await
+        .expect("cold ensure_access succeeded");
+        assert!(access_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(tx.is_none());
+        assert!(handle.is_none());
     }
 }

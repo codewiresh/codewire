@@ -1980,66 +1980,58 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 };
-                // #6790: warm-pool members already carry the template
-                // NetworkPolicy admitting orchestration on ports 7777 and 2222
-                // from birth (#3626). Defer `ensure_access` (and the warm
-                // bridge) until right after `early_bind` commits so its
-                // `environments` row lock never contends with `create_claim`
-                // logging or `write_binding`, then overlap it with
-                // `BindWorkspace` + `prove_access_fast` and await it before
-                // `DaemonRead` and `MarkRunning`. Cold claims stay synchronous.
-                let mut concurrent_access: Option<AbortOnDrop<anyhow::Result<()>>> = None;
-                let mut post_bind_tx: Option<
-                    tokio::sync::oneshot::Sender<crate::worker::workspace_binding::RecordedBind>,
-                > = None;
-                if claim_path == StartPath::Warm
-                    && let Some(runtime_arc) = ctx.runtime.clone()
-                {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    post_bind_tx = Some(tx);
-                    let access_env_id = env.id.clone();
-                    let access_authority = authority.clone();
-                    let access_intent = intent.clone();
-                    let access_placement = placement.clone();
-                    concurrent_access = Some(AbortOnDrop(tokio::spawn(async move {
-                        if let Ok(recorded) = rx.await {
-                            warm_bridge::bridge_warm_member_with_intent(
-                                runtime_arc.as_ref(),
-                                &access_env_id,
-                                &access_intent,
-                                &access_authority,
-                                CREATE_MUTATION_STATES,
-                                &recorded,
+                // Create the access stack (including the direct-UDP Service)
+                // before `early_bind` can wake `BindWorkspace`, so `pod-runtime`
+                // always receives `direct_udp_endpoints` in its initial grant
+                // rather than racing `ensure_access` (#6836). On warm claims,
+                // `POST SandboxClaim` is already in flight with the controller,
+                // and only the post-bind warm-member bridge (which needs the
+                // recorded Sandbox UID) overlaps with `prove_access_fast`.
+                let bridge_runtime = ctx.runtime.clone();
+                let bridge_env_id = env.id.clone();
+                let bridge_authority = authority.clone();
+                let bridge_intent = intent.clone();
+                let (post_bind_tx, mut concurrent_bridge) =
+                    match warm_bridge::ensure_access_before_warm_bridge(
+                        claim_path,
+                        run_template_mutation(
+                            authority,
+                            &intent,
+                            CREATE_MUTATION_STATES,
+                            runtime.ensure_access(&placement, &intent),
+                        ),
+                        move |recorded| async move {
+                            if let Some(runtime_arc) = bridge_runtime {
+                                warm_bridge::bridge_warm_member_with_intent(
+                                    runtime_arc.as_ref(),
+                                    &bridge_env_id,
+                                    &bridge_intent,
+                                    &bridge_authority,
+                                    CREATE_MUTATION_STATES,
+                                    &recorded,
+                                )
+                                .await?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    {
+                        Ok((tx, handle)) => (tx, handle.map(AbortOnDrop)),
+                        Err(e) => {
+                            emit_create_log(
+                                authority,
+                                "create_claim",
+                                "failed",
+                                &format!("{e:#}"),
+                                duration_meta(started),
                             )
                             .await?;
+                            record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
+                                .await?;
+                            return Err(e);
                         }
-                        run_template_mutation(
-                            &access_authority,
-                            &access_intent,
-                            CREATE_MUTATION_STATES,
-                            runtime_arc.ensure_access(&access_placement, &access_intent),
-                        )
-                        .await
-                    })));
-                } else if let Err(e) = run_template_mutation(
-                    authority,
-                    &intent,
-                    CREATE_MUTATION_STATES,
-                    runtime.ensure_access(&placement, &intent),
-                )
-                .await
-                {
-                    emit_create_log(
-                        authority,
-                        "create_claim",
-                        "failed",
-                        &format!("{e:#}"),
-                        duration_meta(started),
-                    )
-                    .await?;
-                    record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}")).await?;
-                    return Err(e);
-                }
+                    };
                 let claim_elapsed = if claim_path == StartPath::Warm {
                     warm_claim_elapsed
                 } else {
@@ -2131,7 +2123,7 @@ async fn run_environment_create(
                 let proven = match gateway_result {
                     Ok(pod_uid) => pod_uid,
                     Err(e) => {
-                        drop(concurrent_access.take());
+                        drop(concurrent_bridge.take());
                         emit_create_log(
                             authority,
                             "access_ready",
@@ -2172,8 +2164,8 @@ async fn run_environment_create(
                 };
                 // Capture `access_ready` right when `prove_access_fast` proves
                 // the bound daemon's SSH host key, then finish awaiting the
-                // overlapped `bridge_warm_member + ensure_access` task before
-                // recording `access_ready` and moving on to `StoreBackend` and
+                // overlapped `bridge_warm_member` task before recording
+                // `access_ready` and moving on to `StoreBackend` and
                 // `MarkRunning` (#6790).
                 let accepted = match create_milestone_path(&env.state, claim_path) {
                     Some(_) => since_accepted(&ctx.pool, env_id).await,
@@ -2192,13 +2184,13 @@ async fn run_environment_create(
                         .map(|fresh| fresh.runtime.pod_ip.as_str())
                         .filter(|ip| !ip.is_empty()),
                 ));
-                if let Some(handle) = concurrent_access.take() {
-                    let access_result = handle
+                if let Some(handle) = concurrent_bridge.take() {
+                    let bridge_result = handle
                         .join()
                         .await
-                        .map_err(|e| anyhow::anyhow!("concurrent ensure_access task failed: {e}"))
+                        .map_err(|e| anyhow::anyhow!("concurrent warm-bridge task failed: {e}"))
                         .and_then(|res| res);
-                    if let Err(e) = access_result {
+                    if let Err(e) = bridge_result {
                         record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
                             .await?;
                         return Err(e);
@@ -3298,8 +3290,8 @@ async fn wait_with_fast_early_bind_recording<T>(
                     }
                     if let Some(tx) = post_bind_tx.take() {
                         // The spawned warm post-bind task bridges the member
-                        // and applies `ensure_access` in parallel with
-                        // `prove_access_fast` so neither blocks the other.
+                        // in parallel with `prove_access_fast` so neither
+                        // blocks the other.
                         let _ = tx.send(recorded.clone());
                     } else {
                         warm_bridge::bridge_warm_member(ctx, env, authority, states, recorded)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The dev transport matrix: one fresh environment proves the active tailnet
-# paths (shared UDP relay, forced DERP and WebSocket in broker mode per
-# #5002/#6489, plus direct UDP when EXPECTED_TAILNET_PATH_TRANSPORT=direct_udp).
+# The dev transport matrix: one fresh environment proves every active tailnet
+# path (direct UDP, shared UDP relay, forced DERP and WebSocket by default per
+# #6836, or relay-only when EXPECTED_TAILNET_PATH_TRANSPORT=peer_relay).
 # See usage below.
 #
 # How long a run can take. MATRIX_TIMEOUT_SECONDS bounds the smoke itself;
@@ -40,7 +40,7 @@ MATRIX_DAEMON_TAG="${MATRIX_DAEMON_TAG:-}"
 MATRIX_BUILD_DAEMON="${MATRIX_BUILD_DAEMON:-0}"
 MATRIX_CANDIDATE_IMAGES="${MATRIX_CANDIDATE_IMAGES:-services daemon}"
 MATRIX_CW_BIN="${CW_BIN:-}"
-EXPECTED_TAILNET_PATH_TRANSPORT="${EXPECTED_TAILNET_PATH_TRANSPORT:-peer_relay}"
+EXPECTED_TAILNET_PATH_TRANSPORT="${EXPECTED_TAILNET_PATH_TRANSPORT:-direct_udp}"
 SMOKE_SKIP_KUBE="${SMOKE_SKIP_KUBE:-0}"
 SMOKE_NAME="${SMOKE_NAME:-transport-matrix-$(date -u +%Y%m%d%H%M%S)}"
 SMOKE_TAILNET_DIRECT_WAIT="${SMOKE_TAILNET_DIRECT_WAIT:-5s}"
@@ -66,18 +66,17 @@ usage() {
 Usage:
   scripts/runtime/dev/with-dev-smoke-auth.sh scripts/runtime/dev/smoke-dev-transport-matrix.sh [options]
 
-Creates one fresh dev commodity environment and proves every active tailnet
-path on it through the runtime smoke: in broker mode (the default on Dev per
-#5002/#6489, EXPECTED_TAILNET_PATH_TRANSPORT=peer_relay) it proves the shared
-UDP relay (udp_relay), forced DERP and websocket; with
-EXPECTED_TAILNET_PATH_TRANSPORT=direct_udp it proves direct_udp as the primary
-path as well as forced DERP, websocket, and the shared UDP relay (udp_relay)
-with peer direct endpoints suppressed. With Kubernetes (the default), it also
-asserts the relay NetworkPolicy (and direct-UDP LoadBalancer in direct_udp
-mode) and the daemon's tailnet logs, and the environment must land on
-EXPECTED_NODE. With SMOKE_SKIP_KUBE=1 and --current-dev, it holds no
-Kubernetes identity at all, as Dev acceptance: only the Codewire API and the
-tailnet paths are exercised.
+Creates one fresh dev environment and proves every active tailnet path on it
+through the runtime smoke: by default (EXPECTED_TAILNET_PATH_TRANSPORT=direct_udp,
+#6836) it proves direct_udp as the primary path as well as forced DERP,
+websocket, and the shared UDP relay (udp_relay) with peer direct endpoints
+suppressed; with EXPECTED_TAILNET_PATH_TRANSPORT=peer_relay it proves the
+shared UDP relay (udp_relay), forced DERP and websocket without requiring direct
+UDP. With Kubernetes (the default), it also asserts the relay NetworkPolicy
+(and direct-UDP LoadBalancer in direct_udp mode) and the daemon's tailnet logs,
+and the environment must land on EXPECTED_NODE. With SMOKE_SKIP_KUBE=1 and
+--current-dev, it holds no Kubernetes identity at all, as Dev acceptance: only
+the Codewire API and the tailnet paths are exercised.
 
 Two targets:
   (default)      Candidate: deploy the candidate images to the singleton dev

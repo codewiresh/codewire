@@ -883,6 +883,7 @@ mod app_ports {
         let (daemon, client) = tailnet_pair();
         let tailnet = DaemonTailnet {
             conn: daemon.clone(),
+            direct_udp: None,
             relay: None,
             relay_reconciler: StdMutex::new(None),
             ssh_connections: Arc::default(),
@@ -933,6 +934,7 @@ mod app_ports {
         let (daemon, client) = tailnet_pair();
         let tailnet = DaemonTailnet {
             conn: daemon.clone(),
+            direct_udp: None,
             relay: None,
             relay_reconciler: StdMutex::new(None),
             ssh_connections: Arc::default(),
@@ -1542,4 +1544,85 @@ fn a_broker_daemons_direct_endpoints_are_literals_never_looked_up() {
         let refusal = literal_endpoints(&[bad.to_owned()]).unwrap_err();
         assert_eq!(refusal.class(), "broker_endpoint_not_literal", "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn refreshed_grant_direct_udp_endpoints_republish_on_live_tailnet() {
+    use codewire_tailnet::conn::Transport;
+    use codewire_tailnet::node::AddrPort;
+
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let node_key = NodePublic::from_raw(PublicKey::from(&secret).to_bytes());
+    let disco = DiscoPrivate::generate(&mut OsRng);
+    let (to_transport, _out_rx) = mpsc::unbounded_channel();
+    let (_in_tx, from_transport) = mpsc::unbounded_channel();
+    let fallback = Transport {
+        to_transport,
+        from_transport,
+        peer_updates: None,
+        path_probe: None,
+        local_endpoint_updates: None,
+    };
+    let (transport, handle) = direct_udp::wrap_transport(
+        fallback,
+        direct_udp::Options::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Vec::new(),
+            node_key,
+            disco.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut options = Options::new(ENVIRONMENT);
+    options.private_key = Some(secret);
+    options.disco_private = Some(disco);
+    let conn = Conn::new(options, transport).unwrap();
+    let (published_tx, mut published_rx) = mpsc::unbounded_channel();
+    conn.set_node_callback(move |node| {
+        let _ = published_tx.send(node.endpoints.clone());
+    });
+    assert!(published_rx.recv().await.unwrap().is_empty());
+
+    let initial = grant("peer-token-0", 600, 1);
+    let now = SystemTime::now();
+    let now_seconds = i64::try_from(now.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+    let updated = WorkspaceAccessGrant::validate(
+        &AccessFields {
+            peer_token: "peer-token-1",
+            peer_token_expires_at: now_seconds + 600,
+            operation_generation: 1,
+            coordinator_url: "https://coordinator.codewire.test",
+            direct_udp_endpoints: &["203.0.113.36:46464".to_owned()],
+            peer_relay_endpoints: &[],
+            app_ports: &[],
+            mesh: None,
+            identity_files: None,
+        },
+        now,
+    )
+    .unwrap();
+    let (grant_tx, grant_rx) = watch::channel(initial);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sync = tokio::spawn(sync_direct_udp_endpoints(
+        handle.clone(),
+        grant_rx,
+        Vec::new(),
+        true,
+        stop_rx,
+    ));
+
+    grant_tx.send_replace(updated);
+    let expected = vec![AddrPort("203.0.113.36:46464".parse().unwrap())];
+    let seen = tokio::time::timeout(HANG_GUARD, published_rx.recv())
+        .await
+        .expect("updated endpoints published")
+        .expect("node callback open");
+    assert_eq!(seen, expected);
+    assert_eq!(handle.advertised_endpoints(), expected);
+    assert_eq!(conn.node().endpoints, expected);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(HANG_GUARD, sync).await;
+    conn.close();
 }

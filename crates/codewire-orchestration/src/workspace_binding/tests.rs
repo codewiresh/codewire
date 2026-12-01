@@ -2055,6 +2055,107 @@ async fn a_bound_pod_is_told_its_server_only_when_it_is_an_https_origin() {
 }
 
 #[tokio::test]
+async fn a_fresh_cilium_lb_ipam_direct_udp_service_populates_endpoints_before_status_reconciles() {
+    let cluster = FakeCluster::placed();
+    *cluster.service.lock().unwrap() = Some(json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": crate::sandbox::template::direct_udp_service_name(ENVIRONMENT_ID),
+            "namespace": NAMESPACE,
+            "annotations": {
+                "lbipam.cilium.io/ips": "203.0.113.7",
+            },
+        },
+        "spec": {"type": "LoadBalancer", "ports": [{"port": 41700, "protocol": "UDP"}]},
+    }));
+    let fixture = fixture(cluster, FakeStore::bound(WorkspaceCredentialScope::Pod));
+    let response = fixture.bind(0).await.unwrap();
+    let access = response.access.as_option().expect("an access grant");
+    assert_eq!(access.direct_udp_endpoints, vec!["203.0.113.7:41700"]);
+}
+
+#[test]
+fn missing_direct_udp_endpoints_warning_targets_expected_direct_udp_profiles() {
+    use super::service::should_warn_missing_direct_udp_endpoints;
+    use crate::runtime::MemberFacts;
+    use crate::runtime_transport::DirectUdpTransport;
+
+    let mut zone_with_direct = zone();
+    zone_with_direct.direct_udp = Some(DirectUdpTransport {
+        vip: Some("203.0.113.7".into()),
+        ..Default::default()
+    });
+    let zone_without_direct = zone();
+
+    let member_with_runtime_class = |class: &str| MemberFacts {
+        name: None,
+        namespace: None,
+        uid: None,
+        terminating: false,
+        service_account: None,
+        controllers: Vec::new(),
+        labels: Default::default(),
+        annotations: Default::default(),
+        has_spec: true,
+        volumes: Vec::new(),
+        containers: Vec::new(),
+        init_containers: Vec::new(),
+        image_ids: Vec::new(),
+        ip: String::new(),
+        ips: Vec::new(),
+        phase: None,
+        node_name: None,
+        spec_json: json!({"runtimeClassName": class}),
+    };
+    let standard_member =
+        member_with_runtime_class(crate::sandbox::template::RUNTIME_CLASS_STANDARD);
+    let commodity_member = member_with_runtime_class("kata-clh");
+
+    // Standard Pod in broker mode on a direct-UDP zone: must warn when empty.
+    assert!(should_warn_missing_direct_udp_endpoints(
+        &[],
+        Some(&zone_with_direct),
+        true,
+        &standard_member,
+    ));
+    // Populated endpoints: never warn.
+    assert!(!should_warn_missing_direct_udp_endpoints(
+        &["203.0.113.7:41700".into()],
+        Some(&zone_with_direct),
+        true,
+        &standard_member,
+    ));
+    // Non-standard Pod in broker mode: direct UDP is intentionally closed (#5002).
+    assert!(!should_warn_missing_direct_udp_endpoints(
+        &[],
+        Some(&zone_with_direct),
+        true,
+        &commodity_member,
+    ));
+    // Non-broker mode on a direct-UDP zone: warn for any profile when empty.
+    assert!(should_warn_missing_direct_udp_endpoints(
+        &[],
+        Some(&zone_with_direct),
+        false,
+        &commodity_member,
+    ));
+    // Zone without direct_udp capability: never warn.
+    assert!(!should_warn_missing_direct_udp_endpoints(
+        &[],
+        Some(&zone_without_direct),
+        true,
+        &standard_member,
+    ));
+    assert!(!should_warn_missing_direct_udp_endpoints(
+        &[],
+        None,
+        true,
+        &standard_member,
+    ));
+}
+
+#[tokio::test]
 async fn missing_endpoints_only_narrow_the_grant() {
     // No direct-UDP Service, no node: the grant still carries the token.
     let fixture = fixture(

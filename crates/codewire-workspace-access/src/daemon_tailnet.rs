@@ -540,6 +540,7 @@ fn relay_endpoint(
 /// The daemon's tailnet connection and its relay allocator.
 pub struct DaemonTailnet {
     conn: Arc<Conn>,
+    direct_udp: Option<direct_udp::Handle>,
     relay: Option<PeerRelayAllocator>,
     relay_reconciler: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     ssh_connections: Arc<PeerConnections>,
@@ -548,6 +549,10 @@ pub struct DaemonTailnet {
 impl DaemonTailnet {
     pub fn conn(&self) -> Arc<Conn> {
         self.conn.clone()
+    }
+
+    pub fn direct_udp(&self) -> Option<direct_udp::Handle> {
+        self.direct_udp.clone()
     }
 }
 
@@ -663,34 +668,37 @@ pub async fn connect_daemon_tailnet(
         Vec::new()
     };
     let relay_enabled = !grant.peer_relay_endpoints().is_empty();
-    let (transport, endpoints, handle) =
-        if stun.is_empty() && advertised.is_empty() && !relay_enabled {
-            (fallback, Vec::new(), None)
-        } else {
-            let mut direct_options = direct_udp::Options::new(
-                config.udp_listen_addr,
-                advertised,
-                local_node_key,
-                disco_private.clone(),
-            )
-            .with_stun_servers(stun);
-            if let Some(socket) = &config.inherited_udp_socket {
-                let cloned = socket
-                    .try_clone()
-                    .context("clone inherited tailnet UDP socket")?;
-                direct_options = direct_options.with_bound_socket(cloned);
-            }
-            let (transport, handle) = direct_udp::wrap_transport(fallback, direct_options)
-                .await
-                .context("bind tailnet direct UDP")?;
-            let endpoints = handle.advertised_endpoints();
-            tracing::info!(
-                udp_addr = %handle.local_addr(),
-                advertise_endpoint_count = endpoints.len(),
-                "workspace tailnet direct UDP enabled"
-            );
-            (transport, endpoints, Some(handle))
-        };
+    let (transport, endpoints, handle) = if stun.is_empty()
+        && advertised.is_empty()
+        && !relay_enabled
+        && config.inherited_udp_socket.is_none()
+    {
+        (fallback, Vec::new(), None)
+    } else {
+        let mut direct_options = direct_udp::Options::new(
+            config.udp_listen_addr,
+            advertised,
+            local_node_key,
+            disco_private.clone(),
+        )
+        .with_stun_servers(stun);
+        if let Some(socket) = &config.inherited_udp_socket {
+            let cloned = socket
+                .try_clone()
+                .context("clone inherited tailnet UDP socket")?;
+            direct_options = direct_options.with_bound_socket(cloned);
+        }
+        let (transport, handle) = direct_udp::wrap_transport(fallback, direct_options)
+            .await
+            .context("bind tailnet direct UDP")?;
+        let endpoints = handle.advertised_endpoints();
+        tracing::info!(
+            udp_addr = %handle.local_addr(),
+            advertise_endpoint_count = endpoints.len(),
+            "workspace tailnet direct UDP enabled"
+        );
+        (transport, endpoints, Some(handle))
+    };
     let relay = match (&handle, relay_enabled) {
         (Some(handle), true) => {
             let relay = PeerRelayAllocator::new(
@@ -716,6 +724,7 @@ pub async fn connect_daemon_tailnet(
     conn.set_preferred_derp(1);
     Ok(DaemonTailnet {
         conn: Arc::new(conn),
+        direct_udp: handle,
         relay,
         relay_reconciler: std::sync::Mutex::new(None),
         ssh_connections: Arc::default(),
@@ -920,7 +929,7 @@ pub async fn run(
     let mut stop = shutdown.clone();
     let mut first_attempt = true;
     let mut pacing = RefusalPacing::default();
-    let (first, tailnet) = loop {
+    let (first, tailnet, initial_direct_udp_endpoints) = loop {
         if !first_attempt {
             if let Err(error) = grants.refresh().await {
                 tracing::warn!(error = %error, "workspace access renewal before reconnect failed");
@@ -942,12 +951,17 @@ pub async fn run(
             }
         };
         let derp_map = dialed.setup_derp_map();
-        match connect_daemon_tailnet(&config, derp_map.as_ref(), &grants.current(), plane.clone())
+        let initial_grant = grants.current();
+        match connect_daemon_tailnet(&config, derp_map.as_ref(), &initial_grant, plane.clone())
             .await
         {
             Ok(tailnet) => {
                 pacing.up(config.platform.as_ref());
-                break (dialed, Arc::new(tailnet));
+                break (
+                    dialed,
+                    Arc::new(tailnet),
+                    initial_grant.direct_udp_endpoints().to_vec(),
+                );
             }
             Err(error) => match (error.downcast_ref::<BrokerRefusal>(), &config.platform) {
                 (Some(refusal), Some(platform)) => pacing.refused(refusal, platform),
@@ -973,6 +987,15 @@ pub async fn run(
         config.reserved_ports.clone(),
         shutdown.clone(),
     )));
+    let _direct_udp_endpoints = tailnet.direct_udp().map(|handle| {
+        AbortOnDropHandle::new(tokio::spawn(sync_direct_udp_endpoints(
+            handle,
+            grants.subscribe(),
+            initial_direct_udp_endpoints,
+            config.platform.is_some(),
+            shutdown.clone(),
+        )))
+    });
     let sessions = tokio::spawn(run_coordinator_sessions(
         Some(first),
         config.environment_id,
@@ -986,6 +1009,52 @@ pub async fn run(
     serve_tailnet_ssh(&tailnet, &mut listener, ssh, shutdown).await;
     sessions.abort();
     Ok(())
+}
+
+/// Propagates `direct_udp_endpoints` changes from renewed [`AccessGrants`]
+/// into the live direct-UDP transport so late-provisioned or updated
+/// LoadBalancer endpoints republish to the coordinator without reconnecting.
+async fn sync_direct_udp_endpoints(
+    handle: direct_udp::Handle,
+    mut grants: watch::Receiver<WorkspaceAccessGrant>,
+    mut last: Vec<String>,
+    broker_literals_only: bool,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let next = grants.borrow_and_update().direct_udp_endpoints().to_vec();
+        if next != last {
+            let resolved = if broker_literals_only {
+                literal_endpoints(&next).map_err(anyhow::Error::from)
+            } else {
+                resolve_endpoints(&next).await
+            };
+            match resolved {
+                Ok(advertised) => {
+                    tracing::info!(
+                        advertise_endpoint_count = advertised.len(),
+                        "workspace tailnet updated direct UDP endpoints from access grant"
+                    );
+                    handle.set_static_endpoints(advertised);
+                    last = next;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "workspace tailnet ignored invalid direct UDP endpoints on grant refresh"
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            changed = grants.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Hand each connection to the tailnet's port 22 to `ssh` until shutdown,

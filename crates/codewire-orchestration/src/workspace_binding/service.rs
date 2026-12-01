@@ -1051,9 +1051,22 @@ impl WorkspaceBindingState {
         // The daemon deletes the files a grant doesn't name, so an unknown
         // list fails the grant rather than clearing them (#4664).
         let identity_files = identity_files.map_err(|_| BindError::Unavailable)?;
+        let zone = zone.ok().flatten();
+        if should_warn_missing_direct_udp_endpoints(
+            &direct_udp_endpoints,
+            zone.as_ref(),
+            self.hosted_egress,
+            member,
+        ) {
+            tracing::warn!(
+                environment_id = %binding.environment_id,
+                pod_uid = %binding.pod_uid,
+                namespace = %binding.namespace,
+                transport_zone = zone.as_ref().map(|z| z.name.as_str()).unwrap_or(""),
+                "workspace access grant has no direct UDP endpoints despite direct-UDP-capable transport zone"
+            );
+        }
         let peer_relay_endpoints = zone
-            .ok()
-            .flatten()
             .and_then(|zone| zone.peer_relay)
             .map(|relay| relay.public_endpoints)
             .unwrap_or_default();
@@ -1406,4 +1419,32 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
             .await;
         identity::observe(result)
     }
+}
+
+/// Returns `true` when an access grant unexpectedly omits direct-UDP endpoints
+/// for a Pod placed in a `direct_udp`-capable transport zone.
+///
+/// In broker mode (`hosted_egress = true`), only `standard` Pods receive a
+/// direct-UDP LoadBalancer (#6836); `commodity` and `confidential` stay closed
+/// (#5002), so missing endpoints on those profiles are expected.
+pub(super) fn should_warn_missing_direct_udp_endpoints(
+    direct_udp_endpoints: &[String],
+    zone: Option<&RuntimeTransportZone>,
+    hosted_egress: bool,
+    member: &MemberFacts,
+) -> bool {
+    if !direct_udp_endpoints.is_empty() {
+        return false;
+    }
+    if zone.and_then(|z| z.direct_udp.as_ref()).is_none() {
+        return false;
+    }
+    if hosted_egress {
+        return member
+            .spec_json
+            .get("runtimeClassName")
+            .and_then(serde_json::Value::as_str)
+            == Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD);
+    }
+    true
 }
