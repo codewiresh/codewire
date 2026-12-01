@@ -799,3 +799,154 @@ fn default_workspace_image_uses_the_standard_systemd_disk_only_when_standard_boo
         CANONICAL
     );
 }
+
+#[test]
+fn oci_pull_image_reference_validation_accepts_valid_refs_and_rejects_malformed() {
+    use crate::sandbox::template::is_valid_oci_pull_image_ref;
+
+    let digest = "a".repeat(64);
+    for valid in [
+        "ubuntu:24.04",
+        "alpine:3.21",
+        "python:3.12-slim",
+        "debian",
+        "org/app:v1.2.3",
+        "ghcr.io/codewiresh/workspace:latest",
+        "registry.example.invalid:5000/team/app:1.0",
+        &format!("ghcr.io/example/app@sha256:{digest}"),
+        &format!("registry.example.invalid/app:24.04@sha256:{digest}"),
+    ] {
+        assert!(
+            is_valid_oci_pull_image_ref(valid),
+            "expected valid: {valid}"
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "http://docker.io/library/ubuntu:24.04",
+        "https://ghcr.io/org/app:latest",
+        "user:pass@ghcr.io/org/app:latest",
+        "ubuntu:24.04; id",
+        "ubuntu 24.04",
+        "ghcr.io/org/../escape:latest",
+        "ghcr.io/org//app:latest",
+        "/ubuntu:24.04",
+        "ubuntu:24.04/",
+        "ghcr.io/org/app@sha256:short",
+        "ghcr.io/org/app@md5:1234",
+        "ghcr.io/Org/App:latest",
+        "ubuntu:-badtag",
+        "ubuntu:.badtag",
+        "registry.example.invalid:0/org/app:latest",
+        &"a".repeat(513),
+    ] {
+        assert!(
+            !is_valid_oci_pull_image_ref(invalid),
+            "expected invalid: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn oci_pull_standard_template_renders_zero_image_volumes_and_unbilled_headroom() {
+    use crate::sandbox::template::{
+        OCI_PULL_IMAGE_HEADROOM_GIB, OCI_PULL_WORKSPACE_READY_TIMEOUT, is_standard_oci_pull_object,
+        pool_runtime_profile_of, standard_pvc_gib, standard_pvc_gib_for_image_source,
+    };
+
+    let rt = runtime().with_arbitrary_images(true);
+    // Per-environment routing sends arbitrary images to `standard`, while warm
+    // pools remain strictly disk-backed (`commodity` for non-disk images).
+    assert_eq!(
+        runtime_profile_of("standard", Some(&rt), "ubuntu:24.04"),
+        "standard"
+    );
+    assert_eq!(
+        pool_runtime_profile_of("standard", Some(&rt), "ubuntu:24.04"),
+        "commodity"
+    );
+    assert_eq!(
+        pool_runtime_profile_of("standard", Some(&rt), WORKSPACE_IMAGE),
+        "standard"
+    );
+
+    let oci_opts = TemplateOpts {
+        image: "ubuntu:24.04".into(),
+        standard_runtime: Some(rt.clone()),
+        ..opts()
+    };
+    assert!(oci_opts.validate_standard_runtime().is_ok());
+
+    let disk_template = render_sandbox_template(NAMESPACE, &opts());
+    assert!(!is_standard_oci_pull_object(&disk_template));
+
+    let template = render_sandbox_template(NAMESPACE, &oci_opts);
+    assert!(is_standard_oci_pull_object(&template));
+    assert_eq!(pod(&template)["runtimeClassName"], "standard");
+
+    // Zero Kubernetes image volumes and no `image-disk` volume mount.
+    let pod_volumes = pod(&template)["volumes"].as_array().unwrap();
+    assert!(
+        pod_volumes.iter().all(|v| v.get("image").is_none()),
+        "oci-pull standard Pod must carry zero image volumes: {pod_volumes:?}"
+    );
+    let ws = &pod(&template)["containers"][0];
+    let mounts = ws["volumeMounts"].as_array().unwrap();
+    assert!(
+        mounts.iter().all(|m| m["name"] != "image-disk"),
+        "oci-pull standard Pod must not mount image-disk"
+    );
+
+    let vars = env(&template);
+    assert_eq!(vars["CODEWIRE_IMAGE_SOURCE"], "oci-pull");
+    assert_eq!(vars["CODEWIRE_WORKSPACE_IMAGE"], "ubuntu:24.04");
+    assert_eq!(vars["CODEWIRE_WORKSPACE_INIT"], "auto");
+    assert_eq!(vars["CODEWIRE_VM_EGRESS_MODE"], "broker");
+    assert!(!vars.contains_key("CODEWIRE_IMAGE_DISK_ID"));
+    assert!(!vars.contains_key("CODEWIRE_IMAGE_DISK_BUILD_ID"));
+
+    // Unbilled PVC headroom adds +OCI_PULL_IMAGE_HEADROOM_GIB while keeping
+    // guest state/Docker sparse disks identical to the billed `disk_gib`.
+    let disk_vars = env(&disk_template);
+    assert_eq!(
+        vars["CODEWIRE_VM_STATE_DISK_MIB"],
+        disk_vars["CODEWIRE_VM_STATE_DISK_MIB"]
+    );
+    assert_eq!(
+        vars["CODEWIRE_VM_DOCKER_DISK_MIB"],
+        disk_vars["CODEWIRE_VM_DOCKER_DISK_MIB"]
+    );
+    let expected_pvc = format!(
+        "{}Gi",
+        standard_pvc_gib_for_image_source(oci_opts.disk_gib, oci_opts.memory_mib, true)
+    );
+    assert_eq!(
+        standard_pvc_gib_for_image_source(oci_opts.disk_gib, oci_opts.memory_mib, true),
+        standard_pvc_gib(oci_opts.disk_gib, oci_opts.memory_mib) + OCI_PULL_IMAGE_HEADROOM_GIB
+    );
+    assert_eq!(
+        template.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+        Some(&json!(expected_pvc))
+    );
+
+    // Startup probe uses the extended 12-minute budget.
+    assert_eq!(
+        ws["startupProbe"]["failureThreshold"],
+        json!(OCI_PULL_WORKSPACE_READY_TIMEOUT.as_secs())
+    );
+
+    // Warm pool names and malformed image refs are refused by `validate`.
+    let pool_oci = TemplateOpts {
+        name: "cw-pool-2000m-8192mi-20gi-abcdef01".into(),
+        ..oci_opts.clone()
+    };
+    assert!(pool_oci.validate_standard_runtime().is_err());
+
+    let bad_img = TemplateOpts {
+        image: "http://evil.invalid/img:latest".into(),
+        ..oci_opts
+    };
+    assert!(bad_img.validate_standard_runtime().is_err());
+}

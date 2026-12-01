@@ -16,7 +16,7 @@ use temporalio_sdk::activities::ActivityContext;
 use super::activity_authority::{ActivityAuthority, AuthorityLost, is_authority_lost};
 use super::create::{
     environment_per_env_template_name, environment_rendering_intent, front_door_hosts,
-    load_environment_rendering_intent, ready_timeout_for_isolation,
+    load_environment_rendering_intent, ready_timeout_for_environment,
     reconcile_or_refresh_runtime_identity, reconcile_runtime_identity_for_pod,
     refresh_workspace_bootstrap, requires_running_runtime_identity, run_template_mutation,
 };
@@ -245,7 +245,7 @@ async fn ensure_access_stack_for_env(
                 ctx,
                 &placement,
                 env_id,
-                super::create::ready_timeout_for_isolation(&env.isolation_tier),
+                super::create::ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
                 &RecordedHostKeys(&ctx.pool),
             ),
         )
@@ -817,7 +817,7 @@ pub async fn handle_environment_start(
         None
     };
 
-    let ready_timeout = ready_timeout_for_isolation(&env.isolation_tier);
+    let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, &env);
     let mut intent =
         load_environment_rendering_intent(ctx, &env, authority.operation_generation()).await?;
     intent.identity.confidential_storage_manifest_uri =

@@ -578,10 +578,12 @@ pub(super) fn apply_resize_to_runtime_object(
 
     if update_volume_request {
         let target_gib = if is_standard {
-            crate::sandbox::template::workspace_pvc_target_gib(
+            let is_oci_pull = crate::sandbox::template::is_standard_oci_pull_object(data);
+            crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
                 crate::sandbox::template::RUNTIME_PROFILE_STANDARD,
                 disk_gb,
                 memory_mb,
+                is_oci_pull,
             )
         } else {
             disk_gb

@@ -171,3 +171,36 @@ fn per_organization_standard_runtime_toggle_is_retired_for_global_admins() {
     let wire = codewire_server_core::connect::app_error_to_wire(&refused, None);
     assert_eq!(wire.code, connectrpc::ErrorCode::FailedPrecondition);
 }
+
+#[test]
+fn arbitrary_oci_images_route_to_standard_when_enabled_and_valid() {
+    let canonical = crate::sandbox::canonical_workspace_runtime_image();
+    let mut standard = cfg(RUNTIME_PROFILE_STANDARD, true, true);
+    standard.standard_runtime = Some(runtime().with_arbitrary_images(true));
+
+    for (tier, image, expected) in [
+        ("standard", canonical, "standard"),
+        ("standard", "ubuntu:24.04", "standard"),
+        ("standard", "alpine:3.21", "standard"),
+        ("standard", "python:3.12-slim", "standard"),
+        ("standard", "ghcr.io/example/custom:latest", "standard"),
+        ("standard", OTHER_IMAGE, "standard"),
+        // Confidential tier stays confidential.
+        ("confidential", "ubuntu:24.04", "confidential"),
+        // Malformed / scheme-bearing / credential-bearing refs fail closed out of oci-pull.
+        ("standard", "", "commodity"),
+        ("standard", "http://example.invalid/app:latest", "commodity"),
+        (
+            "standard",
+            "user:pass@ghcr.io/example/app:latest",
+            "commodity",
+        ),
+        ("standard", "ghcr.io/example/../escape:latest", "commodity"),
+    ] {
+        assert_eq!(
+            create_profile(&standard, tier, image),
+            expected,
+            "{tier} {image}"
+        );
+    }
+}

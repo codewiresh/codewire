@@ -465,6 +465,33 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    # codewire#6893: a per-environment `standard` Pod using Phase 1 isolated
+    # in-Pod OCI pull carries zero image volumes, sets literal
+    # CODEWIRE_IMAGE_SOURCE=oci-pull, CODEWIRE_WORKSPACE_INIT=auto,
+    # CODEWIRE_VM_EGRESS_MODE=broker, and a bounded ASCII
+    # CODEWIRE_WORKSPACE_IMAGE, with no pre-built disk IDs. Warm pools
+    # (`standardPool`) are never admitted here.
+    - name: standardOciPull
+      expression: >-
+        variables.standardEnvironment &&
+        size(variables.volumes.filter(v, has(v.image))) == 0 &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        !has(variables.pod.initContainers) &&
+        variables.pod.containers.all(c,
+        has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/kvm' in c.resources.limits && string(c.resources.limits['codewire.sh/kvm']) == '1' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_IMAGE_SOURCE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && !has(e.valueFrom) && has(e.value) && e.value == 'auto') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_VM_EGRESS_MODE' && !has(e.valueFrom) && has(e.value) && e.value == 'broker') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_IMAGE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_IMAGE' && !has(e.valueFrom) && has(e.value) &&
+        size(e.value) > 0 && size(e.value) <= 512 && e.value.matches('^[A-Za-z0-9._:/@-]+$')) &&
+        !c.env.exists(e, e.name in ['CODEWIRE_IMAGE_DISK_ID', 'CODEWIRE_IMAGE_DISK_BUILD_ID']) &&
+        (!has(c.volumeMounts) || !c.volumeMounts.exists(m, m.name == 'image-disk')))
     # codewire#6121: a broker-mode Sandbox stays so with the switch off
     # (#6070), so a start may still have to update its environment's own
     # template. With the switch off, such an update is held to the broker
@@ -663,21 +690,32 @@ spec:
         c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
         c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && has(e.value) && e.value in ['systemd', 'image']))
       message: a standard pool template is one workspace container with the workspace disk its one image volume, digest-pinned and mounted read-only at /image, the codewire.sh/kvm device, its VM state new and its first process systemd or image
-    # codewire#5602: a `standard` Pod, per-environment or pooled, mounts
-    # exactly the deployment's workspace disk as image-disk, and no other
-    # image. Fails closed while the parameter names no disk. An update that
-    # keeps the object's image volumes as they were is unaffected: an
-    # existing Sandbox keeps its own disk after the deployment's moves on.
+    # codewire#5602, #6893: a `standard` Pod, per-environment or pooled, mounts
+    # exactly the deployment's workspace disk as image-disk and no other image
+    # (failing closed while the parameter names no disk), OR is a
+    # per-environment `oci-pull` `standard` Pod with zero image volumes. Warm
+    # pools (`standardPool`) never match `standardOciPull`. An update that
+    # keeps the object's image volumes as they were is unaffected: an existing
+    # Sandbox keeps its own disk after the deployment's moves on.
     - expression: >-
         !variables.standardTemplate ||
         request.operation == 'UPDATE' && has(oldObject.spec.podTemplate.spec.volumes) &&
         oldObject.spec.podTemplate.spec.volumes.filter(v, has(v.image)) == variables.volumes.filter(v, has(v.image)) ||
+        variables.standardOciPull ||
         size(variables.standardDiskReference) > 0 &&
         variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) && has(v.image.reference) &&
         v.image.reference == variables.standardDiskReference) &&
         variables.volumes.all(v, !has(v.image) || v.name == 'image-disk' &&
         has(v.image.reference) && v.image.reference == variables.standardDiskReference)
-      message: a standard Pod mounts exactly the deployment's workspace disk (CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE) as image-disk and no other image, unless an update keeps its image volumes; while that names no disk by digest, no new standard template is admitted
+      message: a standard Pod mounts exactly the deployment's workspace disk (CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE) as image-disk and no other image, or is a per-environment oci-pull standard Pod with zero image volumes, unless an update keeps its image volumes; while that names no disk by digest, no new disk-backed standard template is admitted
+    # codewire#6893: CODEWIRE_IMAGE_SOURCE is only set on a per-environment
+    # oci-pull standard Pod's workspace container (never on warm pools or
+    # other runtime classes).
+    - expression: >-
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' ||
+        c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
+        variables.standardOciPull && e.value == 'oci-pull'))
+      message: CODEWIRE_IMAGE_SOURCE is set only on a per-environment oci-pull standard Pod's workspace container, as literal oci-pull
     - expression: >-
         variables.environmentTemplate ||
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
@@ -1137,6 +1175,33 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    # codewire#6893: a per-environment `standard` Pod using Phase 1 isolated
+    # in-Pod OCI pull carries zero image volumes, sets literal
+    # CODEWIRE_IMAGE_SOURCE=oci-pull, CODEWIRE_WORKSPACE_INIT=auto,
+    # CODEWIRE_VM_EGRESS_MODE=broker, and a bounded ASCII
+    # CODEWIRE_WORKSPACE_IMAGE, with no pre-built disk IDs. Warm pools
+    # (`standardPool`) are never admitted here.
+    - name: standardOciPull
+      expression: >-
+        variables.standardEnvironment &&
+        size(variables.volumes.filter(v, has(v.image))) == 0 &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        !has(variables.pod.initContainers) &&
+        variables.pod.containers.all(c,
+        has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/kvm' in c.resources.limits && string(c.resources.limits['codewire.sh/kvm']) == '1' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_IMAGE_SOURCE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && !has(e.valueFrom) && has(e.value) && e.value == 'auto') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_VM_EGRESS_MODE' && !has(e.valueFrom) && has(e.value) && e.value == 'broker') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_IMAGE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_IMAGE' && !has(e.valueFrom) && has(e.value) &&
+        size(e.value) > 0 && size(e.value) <= 512 && e.value.matches('^[A-Za-z0-9._:/@-]+$')) &&
+        !c.env.exists(e, e.name in ['CODEWIRE_IMAGE_DISK_ID', 'CODEWIRE_IMAGE_DISK_BUILD_ID']) &&
+        (!has(c.volumeMounts) || !c.volumeMounts.exists(m, m.name == 'image-disk')))
     # A Sandbox is never a snapshot's clearing template.
     - name: clearing
       expression: "false"
@@ -1379,21 +1444,32 @@ spec:
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))
         )
       message: CODEWIRE_VM_EGRESS_MODE is set only on a standard template's workspace container, once, to guest-carried or broker, and every standard template sets it
-    # codewire#5602: a `standard` Pod, per-environment or pooled, mounts
-    # exactly the deployment's workspace disk as image-disk, and no other
-    # image. Fails closed while the parameter names no disk. An update that
-    # keeps the object's image volumes as they were is unaffected: an
-    # existing Sandbox keeps its own disk after the deployment's moves on.
+    # codewire#5602, #6893: a `standard` Pod, per-environment or pooled, mounts
+    # exactly the deployment's workspace disk as image-disk and no other image
+    # (failing closed while the parameter names no disk), OR is a
+    # per-environment `oci-pull` `standard` Pod with zero image volumes. Warm
+    # pools (`standardPool`) never match `standardOciPull`. An update that
+    # keeps the object's image volumes as they were is unaffected: an existing
+    # Sandbox keeps its own disk after the deployment's moves on.
     - expression: >-
         !variables.standardTemplate ||
         request.operation == 'UPDATE' && has(oldObject.spec.podTemplate.spec.volumes) &&
         oldObject.spec.podTemplate.spec.volumes.filter(v, has(v.image)) == variables.volumes.filter(v, has(v.image)) ||
+        variables.standardOciPull ||
         size(variables.standardDiskReference) > 0 &&
         variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) && has(v.image.reference) &&
         v.image.reference == variables.standardDiskReference) &&
         variables.volumes.all(v, !has(v.image) || v.name == 'image-disk' &&
         has(v.image.reference) && v.image.reference == variables.standardDiskReference)
-      message: a standard Pod mounts exactly the deployment's workspace disk (CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE) as image-disk and no other image, unless an update keeps its image volumes; while that names no disk by digest, no new standard template is admitted
+      message: a standard Pod mounts exactly the deployment's workspace disk (CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE) as image-disk and no other image, or is a per-environment oci-pull standard Pod with zero image volumes, unless an update keeps its image volumes; while that names no disk by digest, no new disk-backed standard template is admitted
+    # codewire#6893: CODEWIRE_IMAGE_SOURCE is only set on a per-environment
+    # oci-pull standard Pod's workspace container (never on warm pools or
+    # other runtime classes).
+    - expression: >-
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' ||
+        c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
+        variables.standardOciPull && e.value == 'oci-pull'))
+      message: CODEWIRE_IMAGE_SOURCE is set only on a per-environment oci-pull standard Pod's workspace container, as literal oci-pull
     # The tier label is the Pod's real tier (#5002, cw-security): infra's
     # trustee deny reads codewire.sh/isolation-tier from the Pod, so a Pod
     # carries it, always as confidential, exactly when it runs under the

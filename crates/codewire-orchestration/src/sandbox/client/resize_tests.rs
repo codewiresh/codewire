@@ -343,3 +343,26 @@ fn commodity_and_runc_resize_do_not_add_standard_vmm_overhead_or_vm_env() {
         );
     }
 }
+
+#[test]
+fn standard_oci_pull_resize_preserves_unbilled_image_headroom() {
+    use crate::sandbox::template::standard_pvc_gib_for_image_source;
+
+    let mut opts = standard_opts(2_000, 8_192, 20, CpuSharingRatio::NONE, false);
+    opts.image = "ubuntu:24.04".into();
+    opts.standard_runtime = Some(standard_runtime().with_arbitrary_images(true));
+    let mut template = render_sandbox_template(NAMESPACE, &opts);
+
+    let initial_pvc = format!("{}Gi", standard_pvc_gib_for_image_source(20, 8_192, true));
+    assert_eq!(
+        template.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+        Some(&json!(initial_pvc))
+    );
+
+    apply_resize_to_runtime_object(&mut template, 4_000, 16_384, 60, true).unwrap();
+    let grown_pvc = format!("{}Gi", standard_pvc_gib_for_image_source(60, 16_384, true));
+    assert_eq!(
+        template.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+        Some(&json!(grown_pvc))
+    );
+}

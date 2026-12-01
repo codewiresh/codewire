@@ -38,9 +38,11 @@ pub fn wanted_profile(cfg: &SandboxWorkerCfg) -> &str {
 
 /// The profile a create records, decided once: `confidential` on the
 /// confidential tier, otherwise the deployment's default profile (`standard`
-/// for all organizations in Dev and Production). A `standard` VM boots only
-/// the image its disk was built from, so any other image records `commodity`
-/// ([`runtime_profile_of`]).
+/// for all organizations in Dev and Production). When `standard` is selected,
+/// images matching `workspace_disks` always run on `standard`, and when
+/// `standard.allow_arbitrary_images` is enabled, any valid OCI image also
+/// runs on `standard` via Phase 1 isolated in-Pod pull (`CODEWIRE_IMAGE_SOURCE=oci-pull`);
+/// otherwise non-disk images fall back to `commodity` ([`runtime_profile_of`]).
 pub fn create_profile<'a>(cfg: &'a SandboxWorkerCfg, isolation_tier: &str, image: &str) -> &'a str {
     if isolation_tier == RUNTIME_PROFILE_CONFIDENTIAL {
         return RUNTIME_PROFILE_CONFIDENTIAL;

@@ -172,14 +172,15 @@ impl KubernetesRenderConfig {
         runtime_profile_spec(recorded, &self.docker_mode, self.dind_enabled)
     }
 
-    /// The runtime a warm pool member of `image` renders on: the pool's
-    /// configured profile ([`crate::sandbox::template::runtime_profile_of`]).
+    /// The runtime a warm pool member of `image` renders on: warm pools only
+    /// use pre-built dm-verity `workspace_disks` on `standard` (never `oci-pull`),
+    /// falling back to `commodity` otherwise.
     fn pool_image_runtime_spec(
         &self,
         configured: &RuntimeProfileSpec,
         image: &str,
     ) -> RuntimeProfileSpec {
-        let profile = crate::sandbox::template::runtime_profile_of(
+        let profile = crate::sandbox::template::pool_runtime_profile_of(
             &configured.profile,
             self.standard_runtime.as_ref(),
             image,

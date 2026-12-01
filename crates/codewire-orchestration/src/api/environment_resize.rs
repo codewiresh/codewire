@@ -392,11 +392,12 @@ pub(crate) fn classify_execution_mode(
     ))
 }
 
-/// state, type, runtime_profile, namespace, cpu, memory, disk, claim name, claim UID, PVC UID.
+/// state, type, runtime_profile, image, namespace, cpu, memory, disk, claim name, claim UID, PVC UID.
 type ResizePlanRow = (
     String,
     String,
     String,
+    Option<String>,
     Option<String>,
     i32,
     i32,
@@ -413,7 +414,8 @@ async fn build_resize_plan(
     params: &PlanEnvironmentResizeParams,
 ) -> AppResult<EnvironmentResizePlan> {
     let row: Option<ResizePlanRow> = sqlx::query_as(
-        "SELECT state, type, e.runtime_profile, b.namespace, e.cpu_millicores, e.memory_mb, e.disk_gb,
+        "SELECT state, type, e.runtime_profile, e.project_spec->>'image', b.namespace,
+                e.cpu_millicores, e.memory_mb, e.disk_gb,
                 b.sandbox_claim_name, b.sandbox_claim_uid, b.workspace_pvc_uid
            FROM environments e
            LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
@@ -427,6 +429,7 @@ async fn build_resize_plan(
         environment_state,
         env_type,
         runtime_profile,
+        image,
         namespace,
         cpu_millicores,
         memory_mb,
@@ -498,15 +501,25 @@ async fn build_resize_plan(
         })?;
     }
 
-    let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib(
+    let oci_pull = runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && image.as_deref().is_some_and(|img| {
+            state
+                .sandbox_cfg
+                .standard_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.uses_oci_pull(img))
+        });
+    let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
         previous.disk_gb,
         previous.memory_mb,
+        oci_pull,
     );
-    let desired_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib(
+    let desired_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
         params.desired_resources.disk_gb,
         params.desired_resources.memory_mb,
+        oci_pull,
     )
     .max(previous_pvc_gb);
     let pvc_grows = desired_pvc_gb > previous_pvc_gb;

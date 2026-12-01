@@ -39,7 +39,8 @@ use crate::sandbox::host_keys::RecordedHostKeys;
 #[cfg(test)]
 use crate::sandbox::template::TemplateOpts;
 use crate::sandbox::template::{
-    CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, RUNTIME_PROFILE_CONFIDENTIAL, WORKSPACE_READY_TIMEOUT,
+    CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, OCI_PULL_WORKSPACE_READY_TIMEOUT,
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, WORKSPACE_READY_TIMEOUT,
 };
 use crate::sandbox::warm_pool::{WarmPoolObjects, WorkspaceShape, render_warm_pool};
 use crate::sandbox::{
@@ -881,6 +882,27 @@ pub(super) fn ready_timeout_for_isolation(isolation_tier: &str) -> Duration {
     }
 }
 
+/// Ready timeout for one environment create/start: confidential uses 30 min,
+/// `standard` `oci-pull` uses 12 min (10 min Phase 1 pull + 2 min Phase 2 VM
+/// boot headroom), and everything else uses 10 min.
+pub(super) fn ready_timeout_for_environment(
+    cfg: &SandboxWorkerCfg,
+    env: &EnvironmentRow,
+) -> Duration {
+    if env.isolation_tier == "confidential" {
+        return CONFIDENTIAL_WORKSPACE_READY_TIMEOUT;
+    }
+    if env.runtime_profile.trim() == RUNTIME_PROFILE_STANDARD
+        && cfg
+            .standard_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.uses_oci_pull(&env.project_spec.image))
+    {
+        return OCI_PULL_WORKSPACE_READY_TIMEOUT;
+    }
+    ready_timeout_for_isolation(&env.isolation_tier)
+}
+
 fn validate_template_metadata(
     env: &EnvironmentRow,
     intent: &RenderingIntent,
@@ -1527,7 +1549,7 @@ async fn run_environment_create(
                             ctx,
                             &placement,
                             env_id,
-                            ready_timeout_for_isolation(&env.isolation_tier),
+                            ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
                         )),
                     ),
                 )
@@ -2086,7 +2108,7 @@ async fn run_environment_create(
                             ctx,
                             &placement,
                             env_id,
-                            ready_timeout_for_isolation(&env.isolation_tier),
+                            ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
                             &RecordedHostKeys(&ctx.pool),
                             Some(bound_pod_rx),
                         )),
@@ -2817,7 +2839,7 @@ async fn replace_terminal_workspace_pod(
     env: &EnvironmentRow,
     authority: &ActivityAuthority,
     env_id: &str,
-    isolation_tier: &str,
+    _isolation_tier: &str,
     runtime: &dyn RuntimeDriver,
     placement: &Placement,
 ) -> anyhow::Result<()> {
@@ -2873,7 +2895,7 @@ async fn replace_terminal_workspace_pod(
                 confidential: env.isolation_tier == "confidential",
                 measured: measured.as_ref(),
                 support_image: ctx.sandbox_cfg.support_image(),
-                ready_timeout: ready_timeout_for_isolation(isolation_tier),
+                ready_timeout: ready_timeout_for_environment(&ctx.sandbox_cfg, env),
             },
         )
         .await
@@ -3017,7 +3039,7 @@ async fn ensure_access_stack_for_environment(
                 ctx,
                 &placement,
                 env_id,
-                ready_timeout_for_isolation(&env.isolation_tier),
+                ready_timeout_for_environment(&ctx.sandbox_cfg, env),
                 &RecordedHostKeys(&ctx.pool),
             ),
         )
@@ -3069,7 +3091,8 @@ pub(super) async fn reconcile_or_refresh_runtime_identity(
         .await?;
     let runtime = ctx.require_runtime()?;
     let placement = Placement::new(&backend.namespace);
-    let deadline = tokio::time::Instant::now() + ready_timeout_for_isolation(&env.isolation_tier);
+    let deadline =
+        tokio::time::Instant::now() + ready_timeout_for_environment(&ctx.sandbox_cfg, env);
     let probe = authority
         .run_while_authoritative_for_states(
             states,
@@ -3373,7 +3396,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
             runtime.wait_runtime_identity(
                 &claim,
                 &chain,
-                ready_timeout_for_isolation(&env.isolation_tier),
+                ready_timeout_for_environment(&ctx.sandbox_cfg, env),
             ),
         ),
     )

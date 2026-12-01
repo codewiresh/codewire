@@ -71,6 +71,11 @@ pub struct StandardRuntimeConfig {
     pub runtime_image: String,
     /// Published dm-verity workspace disks keyed by `workspace_image`.
     pub workspace_disks: Vec<WorkspaceDiskConfig>,
+    /// Allow arbitrary Linux OCI images not listed in `workspace_disks` to run
+    /// on `standard` via Phase 1 isolated in-Pod pull (`CODEWIRE_IMAGE_SOURCE=oci-pull`).
+    /// Defaults to `false` until cluster admission policies admit `oci-pull` Pods.
+    #[serde(default)]
+    pub allow_arbitrary_images: bool,
 }
 
 /// One published dm-verity disk entry for a `standard` workspace image.
@@ -206,7 +211,8 @@ impl SandboxRuntimeConfig {
         };
         let parsed =
             StandardRuntime::from_config(&standard.runtime_image, &standard.workspace_disks)
-                .map_err(RuntimeConfigError::Validation)?;
+                .map_err(RuntimeConfigError::Validation)?
+                .with_arbitrary_images(standard.allow_arbitrary_images);
         Ok(Some(parsed.with_systemd_repository(images)))
     }
 

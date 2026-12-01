@@ -11,12 +11,14 @@ use serde_json::{Map, Value, json};
 use codewire_daemon_proto::{
     POD_RUNTIME_DOCKER_DISK_MIB_ENV, POD_RUNTIME_EGRESS_MODE_BROKER, POD_RUNTIME_EGRESS_MODE_ENV,
     POD_RUNTIME_IMAGE_DIGEST_ENV, POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
-    POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_IMAGE_DISK_MOUNT_PATH, POD_RUNTIME_MEMORY_MIB_ENV,
-    POD_RUNTIME_PLATFORM_PEERS_ENV, POD_RUNTIME_RESTORE_GENERATION_ENV,
-    POD_RUNTIME_STATE_DISK_MIB_ENV, POD_RUNTIME_STATE_MOUNT_PATH, POD_RUNTIME_UDP_PEERS_ENV,
-    POD_RUNTIME_VCPUS_ENV, POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_EXISTING,
-    POD_RUNTIME_VM_STATE_NEW, POD_RUNTIME_WORKSPACE_IMAGE_ENV, POD_RUNTIME_WORKSPACE_INIT_ENV,
-    POD_RUNTIME_WORKSPACE_INIT_IMAGE, POD_RUNTIME_WORKSPACE_INIT_SYSTEMD,
+    POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_IMAGE_DISK_MOUNT_PATH, POD_RUNTIME_IMAGE_SOURCE_ENV,
+    POD_RUNTIME_IMAGE_SOURCE_OCI_PULL, POD_RUNTIME_MEMORY_MIB_ENV, POD_RUNTIME_PLATFORM_PEERS_ENV,
+    POD_RUNTIME_RESTORE_GENERATION_ENV, POD_RUNTIME_STATE_DISK_MIB_ENV,
+    POD_RUNTIME_STATE_MOUNT_PATH, POD_RUNTIME_UDP_PEERS_ENV, POD_RUNTIME_VCPUS_ENV,
+    POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_EXISTING, POD_RUNTIME_VM_STATE_NEW,
+    POD_RUNTIME_WORKSPACE_IMAGE_ENV, POD_RUNTIME_WORKSPACE_INIT_AUTO,
+    POD_RUNTIME_WORKSPACE_INIT_ENV, POD_RUNTIME_WORKSPACE_INIT_IMAGE,
+    POD_RUNTIME_WORKSPACE_INIT_SYSTEMD,
 };
 
 use crate::sandbox::runtime_config::{SANDBOX_RUNTIME_CONFIG_JSON_ENV, WorkspaceDiskConfig};
@@ -25,10 +27,13 @@ use crate::sandbox::runtime_images::{RuntimeImages, SystemdWorkspaceImage};
 use super::runtime_policy::{
     RUNTIME_CLASS_STANDARD, STANDARD_VMM_CPU_MILLICORES, STANDARD_VMM_MEMORY_MIB,
 };
-use super::workspace::{apply_daemon_ready_probes, build_workspace_env, run_volume};
+use super::workspace::{
+    apply_daemon_ready_probes, apply_daemon_ready_probes_with_timeout, build_workspace_env,
+    run_volume,
+};
 use super::{
-    HostedEgressTemplate, SANDBOX_SERVICE_ACCOUNT, TemplateOpts, WORKSPACE_DAEMON_PORT,
-    WORKSPACE_EPHEMERAL_STORAGE_GI, hosted_egress, identity,
+    HostedEgressTemplate, OCI_PULL_WORKSPACE_READY_TIMEOUT, SANDBOX_SERVICE_ACCOUNT, TemplateOpts,
+    WORKSPACE_DAEMON_PORT, WORKSPACE_EPHEMERAL_STORAGE_GI, hosted_egress, identity,
 };
 
 /// The runtime image every `standard` workspace runs, by digest.
@@ -39,6 +44,21 @@ pub const STANDARD_RUNTIME_IMAGE_ENV: &str = "SANDBOX_STANDARD_RUNTIME_IMAGE";
 /// workspace image other than the one the disk was built from, so both come
 /// from this one value.
 pub const STANDARD_IMAGE_DISK_ENV: &str = "SANDBOX_STANDARD_IMAGE_DISK";
+/// Legacy environment toggle matching `standard.allow_arbitrary_images` in
+/// `SANDBOX_RUNTIME_CONFIG_JSON`: when set to `true` or `1`, non-disk OCI
+/// images route onto `standard` via Phase 1 isolated in-Pod pull
+/// (`CODEWIRE_IMAGE_SOURCE=oci-pull`).
+pub const STANDARD_ARBITRARY_IMAGES_ENV: &str = "SANDBOX_STANDARD_ARBITRARY_IMAGES";
+/// Unbilled PVC headroom (in GiB) reserved on a thin-LVM `oci-pull` `standard`
+/// Sandbox volume for the sealed per-sandbox `image.raw` (up to 20 GiB sparse)
+/// plus ext4 non-root block reserve (~7%). Never counted in billed `disk_gib`
+/// and never given to the guest's `state.raw` or `docker.raw` sparse disks
+/// (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`, `docs/journeys/standard-runtime.md`
+/// `standard-arbitrary-oci-image`).
+pub(crate) const OCI_PULL_IMAGE_HEADROOM_GIB: i64 = 22;
+/// Maximum byte length of `CODEWIRE_WORKSPACE_IMAGE` accepted for `oci-pull`
+/// (matching the admission policy bound).
+const MAX_OCI_PULL_IMAGE_REF_BYTES: usize = 512;
 /// The one device a `standard` Pod is given, by the node's device plugin.
 pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
 /// The runtime bounds the guest's power-off at 45 s, inside this.
@@ -130,6 +150,9 @@ pub struct StandardRuntime {
     runtime_image: String,
     /// Non-empty list of published dm-verity disks keyed by `workspace_image`.
     workspace_disks: Vec<StandardWorkspaceDisk>,
+    /// Whether non-disk OCI images route to `standard` via Phase 1 isolated
+    /// in-Pod pull (`CODEWIRE_IMAGE_SOURCE=oci-pull`).
+    allow_arbitrary_images: bool,
 }
 
 impl StandardRuntime {
@@ -201,6 +224,7 @@ impl StandardRuntime {
         Ok(Self {
             runtime_image: runtime_image.to_owned(),
             workspace_disks: parsed_disks,
+            allow_arbitrary_images: false,
         })
     }
 
@@ -240,7 +264,20 @@ impl StandardRuntime {
                 verity_salt: build_id.to_owned(),
                 boots_systemd: false,
             }],
+            allow_arbitrary_images: false,
         }))
+    }
+
+    /// Enable or disable arbitrary OCI image routing on `standard`
+    /// (`CODEWIRE_IMAGE_SOURCE=oci-pull`).
+    pub fn with_arbitrary_images(mut self, allow: bool) -> Self {
+        self.allow_arbitrary_images = allow;
+        self
+    }
+
+    /// Whether arbitrary non-disk OCI images are enabled on `standard`.
+    pub fn allows_arbitrary_images(&self) -> bool {
+        self.allow_arbitrary_images
     }
 
     /// This runtime, booting systemd for every disk built from a
@@ -327,30 +364,170 @@ impl StandardRuntime {
         self.primary_disk().image_disk_volume()
     }
 
-    /// Whether the VM boots `image`: some configured workspace disk has the
+    /// Whether some configured pre-built dm-verity workspace disk has the
     /// manifest digest of `image`, whatever registry it names.
-    pub fn boots(&self, image: &str) -> bool {
+    pub fn boots_from_disk(&self, image: &str) -> bool {
         self.disk_for(image).is_some()
     }
 
+    /// Whether `image` boots on `standard` via Phase 1 isolated in-Pod OCI
+    /// pull (`CODEWIRE_IMAGE_SOURCE=oci-pull`) rather than a pre-built
+    /// dm-verity `workspace_disks` entry.
+    pub fn uses_oci_pull(&self, image: &str) -> bool {
+        self.allow_arbitrary_images
+            && self.disk_for(image).is_none()
+            && is_valid_oci_pull_image_ref(image)
+    }
+
+    /// Whether the VM boots `image`: either a configured workspace disk has
+    /// its manifest digest, or arbitrary OCI images are enabled and `image` is
+    /// a valid OCI reference.
+    pub fn boots(&self, image: &str) -> bool {
+        self.boots_from_disk(image) || self.uses_oci_pull(image)
+    }
+
+    fn image_mode<'a>(&'a self, image: &str) -> StandardImageMode<'a> {
+        if let Some(disk) = self.disk_for(image) {
+            StandardImageMode::ImageDisk(disk)
+        } else if self.allow_arbitrary_images {
+            StandardImageMode::OciPull
+        } else {
+            StandardImageMode::ImageDisk(self.primary_disk())
+        }
+    }
+
     /// [`Self::parse`] of this process's environment, with its configured
-    /// systemd workspace repository.
+    /// systemd workspace repository and optional legacy arbitrary-images flag.
     pub fn from_env() -> Result<Option<Self>, String> {
         let read = |name: &str| std::env::var(name).unwrap_or_default();
         let images = crate::sandbox::runtime_images::configured();
+        let allow_arbitrary = matches!(read(STANDARD_ARBITRARY_IMAGES_ENV).trim(), "true" | "1");
         Ok(Self::parse(
             &read(STANDARD_RUNTIME_IMAGE_ENV),
             &read(STANDARD_IMAGE_DISK_ENV),
         )?
-        .map(|runtime| runtime.with_systemd_repository(images)))
+        .map(|runtime| {
+            runtime
+                .with_systemd_repository(images)
+                .with_arbitrary_images(allow_arbitrary)
+        }))
     }
 }
 
-/// The runtime profile a Pod of `image` renders on, on a deployment of
-/// `deployment_profile`. A `standard` VM boots only the image its disk was
-/// built from, so an environment that names any other image, a user's own or
-/// a workspace image the disk was not republished for, renders on
-/// `commodity` (`SPEC.md` section 4), which is a VM too.
+enum StandardImageMode<'a> {
+    ImageDisk(&'a StandardWorkspaceDisk),
+    OciPull,
+}
+
+/// Validates that `image` is a bounded, safe OCI image reference acceptable to
+/// both the `warm-pool-authz` admission CEL regex and `pod-runtime`'s Phase 1
+/// OCI puller (`RegistryReference::parse_normalized`).
+pub fn is_valid_oci_pull_image_ref(image: &str) -> bool {
+    let raw = image.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_OCI_PULL_IMAGE_REF_BYTES
+        || raw.contains("://")
+        || raw.contains("..")
+        || raw.contains("//")
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || !raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+    {
+        return false;
+    }
+    let before_digest = match raw.split_once('@') {
+        Some((prefix, digest)) => {
+            if prefix.is_empty() || digest.contains('@') {
+                return false;
+            }
+            let Some(hex) = digest.strip_prefix("sha256:") else {
+                return false;
+            };
+            if !lowercase_hex(hex, 64) {
+                return false;
+            }
+            prefix
+        }
+        None => raw,
+    };
+    let last_slash = before_digest.rfind('/');
+    let (repo_part, tag) = match before_digest.rfind(':') {
+        Some(colon) if last_slash.is_none_or(|slash| colon > slash) => {
+            (&before_digest[..colon], Some(&before_digest[colon + 1..]))
+        }
+        _ => (before_digest, None),
+    };
+    if let Some(tag) = tag
+        && (tag.is_empty()
+            || tag.len() > 128
+            || tag.starts_with('.')
+            || tag.starts_with('-')
+            || !tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    if repo_part.is_empty() || repo_part.starts_with('/') || repo_part.ends_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = repo_part.split('/').collect();
+    let path_segments = if segments.len() >= 2
+        && (segments[0].contains('.') || segments[0].contains(':') || segments[0] == "localhost")
+    {
+        if !valid_registry_host(segments[0]) {
+            return false;
+        }
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    !path_segments.is_empty()
+        && path_segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'_' | b'-')
+                })
+        })
+}
+
+fn valid_registry_host(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return false;
+    }
+    if let Some(port) = port {
+        let Ok(parsed) = port.parse::<u16>() else {
+            return false;
+        };
+        if parsed == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The runtime profile a per-environment Pod of `image` renders on, on a
+/// deployment of `deployment_profile`. On `standard`, images matching a
+/// configured dm-verity disk always render on `standard`; when
+/// `standard.allow_arbitrary_images` is enabled, any valid OCI image also
+/// renders on `standard` (`CODEWIRE_IMAGE_SOURCE=oci-pull`); otherwise
+/// non-disk images fall back to `commodity` (`SPEC.md` section 4).
 pub fn runtime_profile_of<'a>(
     deployment_profile: &'a str,
     runtime: Option<&StandardRuntime>,
@@ -358,6 +535,22 @@ pub fn runtime_profile_of<'a>(
 ) -> &'a str {
     if deployment_profile.trim() == super::RUNTIME_PROFILE_STANDARD
         && !runtime.is_some_and(|runtime| runtime.boots(image))
+    {
+        return super::RUNTIME_PROFILE_COMMODITY;
+    }
+    deployment_profile
+}
+
+/// The runtime profile a shared warm pool of `image` renders on: warm pools
+/// never use `oci-pull` and strictly require a pre-built dm-verity disk
+/// matching `image` (`StandardRuntime::boots_from_disk`).
+pub fn pool_runtime_profile_of<'a>(
+    deployment_profile: &'a str,
+    runtime: Option<&StandardRuntime>,
+    image: &str,
+) -> &'a str {
+    if deployment_profile.trim() == super::RUNTIME_PROFILE_STANDARD
+        && !runtime.is_some_and(|runtime| runtime.boots_from_disk(image))
     {
         return super::RUNTIME_PROFILE_COMMODITY;
     }
@@ -413,18 +606,54 @@ pub(crate) fn hibernate_memory_headroom_gib(memory_mib: i64) -> i64 {
     memory_mib.max(0).saturating_add(512).saturating_add(1_023) / 1_024
 }
 
-/// Total PVC storage request (in GiB) for a `standard` Sandbox: the user's
-/// billed `disk_gib` plus unbilled [`hibernate_memory_headroom_gib`].
+/// Total PVC storage request (in GiB) for a disk-backed `standard` Sandbox:
+/// the user's billed `disk_gib` plus unbilled [`hibernate_memory_headroom_gib`].
+#[cfg(test)]
 pub(crate) fn standard_pvc_gib(disk_gib: i64, memory_mib: i64) -> i64 {
-    disk_gib.saturating_add(hibernate_memory_headroom_gib(memory_mib))
+    standard_pvc_gib_for_image_source(disk_gib, memory_mib, false)
+}
+
+/// Total PVC storage request (in GiB) for a `standard` Sandbox: the user's
+/// billed `disk_gib`, plus unbilled [`hibernate_memory_headroom_gib`], plus
+/// unbilled [`OCI_PULL_IMAGE_HEADROOM_GIB`] when `oci_pull` is `true` so the
+/// sealed per-sandbox `image.raw` (up to 20 GiB sparse) never consumes billed
+/// user disk space.
+pub(crate) fn standard_pvc_gib_for_image_source(
+    disk_gib: i64,
+    memory_mib: i64,
+    oci_pull: bool,
+) -> i64 {
+    let base = disk_gib.saturating_add(hibernate_memory_headroom_gib(memory_mib));
+    if oci_pull {
+        base.saturating_add(OCI_PULL_IMAGE_HEADROOM_GIB)
+    } else {
+        base
+    }
 }
 
 /// Physical PVC storage request (in GiB) for a Sandbox of `runtime_profile`:
 /// `standard` reserves unbilled hibernate memory headroom on top of `disk_gb`;
 /// other profiles (`commodity`, `confidential`) request `disk_gb` directly (#6647).
+#[cfg(test)]
 pub(crate) fn workspace_pvc_target_gib(runtime_profile: &str, disk_gb: i32, memory_mb: i32) -> i32 {
+    workspace_pvc_target_gib_for_image_source(runtime_profile, disk_gb, memory_mb, false)
+}
+
+/// Physical PVC storage request (in GiB) for a Sandbox of `runtime_profile`,
+/// adding [`OCI_PULL_IMAGE_HEADROOM_GIB`] for `oci-pull` `standard` Sandboxes.
+pub(crate) fn workspace_pvc_target_gib_for_image_source(
+    runtime_profile: &str,
+    disk_gb: i32,
+    memory_mb: i32,
+    oci_pull: bool,
+) -> i32 {
     if runtime_profile == super::RUNTIME_PROFILE_STANDARD {
-        i32::try_from(standard_pvc_gib(i64::from(disk_gb), i64::from(memory_mb))).unwrap_or(disk_gb)
+        i32::try_from(standard_pvc_gib_for_image_source(
+            i64::from(disk_gb),
+            i64::from(memory_mb),
+            oci_pull,
+        ))
+        .unwrap_or(disk_gb)
     } else {
         disk_gb
     }
@@ -460,6 +689,30 @@ pub(crate) fn is_standard_runtime_object(data: &Value) -> bool {
     data.pointer("/spec/podTemplate/spec/runtimeClassName")
         .and_then(Value::as_str)
         == Some(RUNTIME_CLASS_STANDARD)
+}
+
+/// Whether `data` is a `standard` Sandbox or SandboxTemplate object using
+/// Phase 1 isolated in-Pod OCI pull (`CODEWIRE_IMAGE_SOURCE=oci-pull`).
+pub(crate) fn is_standard_oci_pull_object(data: &Value) -> bool {
+    if !is_standard_runtime_object(data) {
+        return false;
+    }
+    data.pointer("/spec/podTemplate/spec/containers")
+        .and_then(Value::as_array)
+        .and_then(|containers| {
+            containers.iter().find(|container| {
+                container.get("name").and_then(Value::as_str) == Some("workspace")
+            })
+        })
+        .and_then(|workspace| workspace.get("env"))
+        .and_then(Value::as_array)
+        .is_some_and(|env| {
+            env.iter().any(|entry| {
+                entry.get("name").and_then(Value::as_str) == Some(POD_RUNTIME_IMAGE_SOURCE_ENV)
+                    && entry.get("value").and_then(Value::as_str)
+                        == Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL)
+            })
+        })
 }
 
 /// Validate the VM sizing bounds `cw __pod-runtime` enforces. Shared by fresh
@@ -654,11 +907,25 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
             "the standard runtime profile needs hosted egress on: its VM has no other network"
         );
     };
-    anyhow::ensure!(
-        opts.standard_runtime.is_some(),
-        "the standard runtime profile needs {SANDBOX_RUNTIME_CONFIG_JSON_ENV} (standard section) \
-         or {STANDARD_RUNTIME_IMAGE_ENV} and {STANDARD_IMAGE_DISK_ENV}; see docs/CONFIGURATION.md"
-    );
+    let Some(runtime) = &opts.standard_runtime else {
+        anyhow::bail!(
+            "the standard runtime profile needs {SANDBOX_RUNTIME_CONFIG_JSON_ENV} (standard section) \
+             or {STANDARD_RUNTIME_IMAGE_ENV} and {STANDARD_IMAGE_DISK_ENV}; see docs/CONFIGURATION.md"
+        );
+    };
+    if matches!(runtime.image_mode(&opts.image), StandardImageMode::OciPull) {
+        anyhow::ensure!(
+            !opts
+                .name
+                .starts_with(crate::sandbox::warm_pool::WARM_POOL_NAME_PREFIX),
+            "a standard warm pool cannot use oci-pull; it must match a configured workspace disk"
+        );
+        anyhow::ensure!(
+            is_valid_oci_pull_image_ref(&opts.image),
+            "standard oci-pull workspace image {:?} is not a valid bounded OCI image reference",
+            opts.image
+        );
+    }
     validate_sizing(opts.cpu_millicores, opts.memory_mib, opts.disk_gib)?;
     for peer in platform_peers(egress) {
         let literal = peer.parse::<SocketAddrV4>().ok().filter(|address| {
@@ -702,6 +969,17 @@ pub(super) fn pod_spec(
         opts.disk_gib,
         opts.cpu_sharing,
     );
+    let image_mode = runtime.image_mode(&opts.image);
+    let mut volume_mounts =
+        vec![json!({ "name": "workspace", "mountPath": POD_RUNTIME_STATE_MOUNT_PATH })];
+    if matches!(image_mode, StandardImageMode::ImageDisk(_)) {
+        volume_mounts.push(json!({
+            "name": IMAGE_DISK_VOLUME,
+            "mountPath": POD_RUNTIME_IMAGE_DISK_MOUNT_PATH,
+            "readOnly": true,
+        }));
+    }
+    volume_mounts.push(json!({ "name": "codewire-run", "mountPath": "/codewire/run" }));
     let mut ws = json!({
         "name": "workspace",
         "image": runtime.runtime_image,
@@ -726,24 +1004,25 @@ pub(super) fn pod_spec(
             "allowPrivilegeEscalation": false,
             "capabilities": { "drop": ["ALL"] },
         },
-        "volumeMounts": [
-            { "name": "workspace", "mountPath": POD_RUNTIME_STATE_MOUNT_PATH },
-            {
-                "name": IMAGE_DISK_VOLUME,
-                "mountPath": POD_RUNTIME_IMAGE_DISK_MOUNT_PATH,
-                "readOnly": true,
-            },
-            { "name": "codewire-run", "mountPath": "/codewire/run" },
-        ],
+        "volumeMounts": volume_mounts,
     });
-    let disk = runtime.disk_for_or_primary(&opts.image);
-    let mut volumes = vec![disk.image_disk_volume(), run_volume()];
+    let mut volumes = match image_mode {
+        StandardImageMode::ImageDisk(disk) => vec![disk.image_disk_volume(), run_volume()],
+        StandardImageMode::OciPull => vec![run_volume()],
+    };
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
     ws["env"]
         .as_array_mut()
         .expect("workspace env")
-        .extend(settings(opts, &sizing, runtime, disk, egress));
-    apply_daemon_ready_probes(&mut ws, &opts.runtime_profile_spec());
+        .extend(settings(opts, &sizing, runtime, &image_mode, egress));
+    match image_mode {
+        StandardImageMode::ImageDisk(_) => {
+            apply_daemon_ready_probes(&mut ws, &opts.runtime_profile_spec());
+        }
+        StandardImageMode::OciPull => {
+            apply_daemon_ready_probes_with_timeout(&mut ws, OCI_PULL_WORKSPACE_READY_TIMEOUT);
+        }
+    }
 
     let mut spec = Map::new();
     spec.insert("restartPolicy".into(), "Never".into());
@@ -789,7 +1068,7 @@ fn settings(
     opts: &TemplateOpts,
     sizing: &StandardSizing,
     runtime: &StandardRuntime,
-    disk: &StandardWorkspaceDisk,
+    image_mode: &StandardImageMode<'_>,
     egress: &HostedEgressTemplate,
 ) -> Vec<Value> {
     let mut entries = vec![
@@ -813,27 +1092,45 @@ fn settings(
             .to_owned(),
         ),
         (POD_RUNTIME_EGRESS_MODE_ENV, egress_mode(opts).to_owned()),
-        (
-            POD_RUNTIME_WORKSPACE_IMAGE_ENV,
-            disk.workspace_image().to_owned(),
-        ),
-        (
-            POD_RUNTIME_WORKSPACE_INIT_ENV,
-            disk.workspace_init().to_owned(),
-        ),
-        (
-            POD_RUNTIME_IMAGE_DISK_ID_ENV,
-            disk.verity_root_hash().to_owned(),
-        ),
-        (
-            POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
-            disk.verity_salt().to_owned(),
-        ),
-        (
-            POD_RUNTIME_PLATFORM_PEERS_ENV,
-            platform_peers(egress).join(","),
-        ),
     ];
+    match image_mode {
+        StandardImageMode::ImageDisk(disk) => {
+            entries.push((
+                POD_RUNTIME_WORKSPACE_IMAGE_ENV,
+                disk.workspace_image().to_owned(),
+            ));
+            entries.push((
+                POD_RUNTIME_WORKSPACE_INIT_ENV,
+                disk.workspace_init().to_owned(),
+            ));
+            entries.push((
+                POD_RUNTIME_IMAGE_DISK_ID_ENV,
+                disk.verity_root_hash().to_owned(),
+            ));
+            entries.push((
+                POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
+                disk.verity_salt().to_owned(),
+            ));
+        }
+        StandardImageMode::OciPull => {
+            entries.push((
+                POD_RUNTIME_IMAGE_SOURCE_ENV,
+                POD_RUNTIME_IMAGE_SOURCE_OCI_PULL.to_owned(),
+            ));
+            entries.push((
+                POD_RUNTIME_WORKSPACE_IMAGE_ENV,
+                opts.image.trim().to_owned(),
+            ));
+            entries.push((
+                POD_RUNTIME_WORKSPACE_INIT_ENV,
+                POD_RUNTIME_WORKSPACE_INIT_AUTO.to_owned(),
+            ));
+        }
+    }
+    entries.push((
+        POD_RUNTIME_PLATFORM_PEERS_ENV,
+        platform_peers(egress).join(","),
+    ));
     if !egress.udp_relay_peers.is_empty() {
         entries.push((POD_RUNTIME_UDP_PEERS_ENV, egress.udp_relay_peers.join(",")));
     }

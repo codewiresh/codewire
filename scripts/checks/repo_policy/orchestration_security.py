@@ -730,11 +730,17 @@ HOSTED_EGRESS_FRAGMENTS = [
     "!has(variables.pod.initContainers) && size(variables.volumes.filter(v, has(v.image))) == 1 &&",
     "'codewire.sh/kvm' in c.resources.limits && string(c.resources.limits['codewire.sh/kvm']) == '1' &&",
     "c.env.exists(e, e.name == 'CODEWIRE_VM_STATE' && has(e.value) && e.value == 'new') &&",
-    # codewire#5602: a standard Pod mounts exactly the deployment's disk, by
-    # the parameter's exact reference, and fails closed without one.
-    "size(variables.standardDiskReference) > 0 && "
+    # codewire#5602, #6893: a standard Pod mounts exactly the deployment's disk
+    # by the parameter's exact reference (failing closed without one), or is a
+    # per-environment oci-pull standard Pod with zero image volumes.
+    "variables.standardOciPull || size(variables.standardDiskReference) > 0 && "
     "variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) && has(v.image.reference) && "
     "v.image.reference == variables.standardDiskReference) &&",
+    # codewire#6893: CODEWIRE_IMAGE_SOURCE is only set on a per-environment
+    # oci-pull standard Pod's workspace container, never on warm pools.
+    "variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' || "
+    "c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && "
+    "variables.standardOciPull && e.value == 'oci-pull'))",
     "variables.standardPool && c.name == 'workspace' && e.name in variables.standardPoolEnvironment && "
     "dyn(e).all(k, k in ['name', 'value']) && has(e.value))))",
     # A broker-mode workspace always has its stream and binding addresses.
@@ -880,6 +886,12 @@ def assert_warm_pool(resources: list[str], target: dict[str, str], label: str, o
             *SANDBOX_PRE_SWITCH,
             MEMBER_RUN_VOLUME_RULE,
             MEMBER_RUN_MOUNT_RULE,
+            "variables.standardOciPull || size(variables.standardDiskReference) > 0 && "
+            "variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) && has(v.image.reference) && "
+            "v.image.reference == variables.standardDiskReference) &&",
+            "variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' || "
+            "c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && "
+            "variables.standardOciPull && e.value == 'oci-pull'))",
         ],
         SANDBOX_BROKER_WRITER_POLICY: SANDBOX_BROKER_WRITER,
     }
@@ -963,6 +975,13 @@ def assert_warm_pool(resources: list[str], target: dict[str, str], label: str, o
         output.extend(f"{label}: {violation}" for violation in template_keeps_broker_violations(template[0]))
     if len(template) == 1 and len(member) == 1:
         output.extend(f"{label}: {violation}" for violation in member_broker_shape_violations(template[0], member[0]))
+        tpl_vars = {item["name"]: item["expression"] for item in policy_items(template[0], "variables")}
+        mem_vars = {item["name"]: item["expression"] for item in policy_items(member[0], "variables")}
+        if "standardOciPull" not in tpl_vars or mem_vars.get("standardOciPull") != tpl_vars["standardOciPull"]:
+            output.append(
+                f"{label}: {WARM_POOL_MEMBER_POLICY} variable standardOciPull must be "
+                f"{WARM_POOL_TEMPLATE_POLICY}'s, verbatim: {mem_vars.get('standardOciPull')}"
+            )
     writer = resources_by_kind_and_name(resources, "ValidatingAdmissionPolicy", SANDBOX_BROKER_WRITER_POLICY)
     if len(writer) == 1 and len(member) == 1:
         ours = {item["name"]: item["expression"] for item in policy_items(writer[0], "variables")}
@@ -2424,7 +2443,10 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             (WARM_POOL_MEMBER_POLICY, "variables.volumes.all(v, !has(v.hostPath))", "true"),
             # ... the CODEWIRE_VM_EGRESS_MODE rule included (codewire#6033).
             (WARM_POOL_MEMBER_POLICY, "e.value in ['guest-carried', 'broker']", "e.value in ['guest-carried', 'broker', 'direct']"),
-            (WARM_POOL_MEMBER_POLICY, "c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')", "true"),
+            (WARM_POOL_MEMBER_POLICY, "c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))", "true))"),
+            # ... and standardOciPull / CODEWIRE_IMAGE_SOURCE stay locked down (#6893).
+            (WARM_POOL_MEMBER_POLICY, "variables.standardOciPull && e.value == 'oci-pull'", "true"),
+            (WARM_POOL_TEMPLATE_POLICY, "variables.standardOciPull && e.value == 'oci-pull'", "true"),
             (WARM_POOL_MEMBER_POLICY, "variables.pod.dnsConfig.nameservers == ['192.0.2.1']", "true"),
             (WARM_POOL_MEMBER_POLICY, "variables.pod.runtimeClassName == 'standard'", "true"),
             (WARM_POOL_MEMBER_POLICY, "expression: \"false\"", "expression: \"true\""),

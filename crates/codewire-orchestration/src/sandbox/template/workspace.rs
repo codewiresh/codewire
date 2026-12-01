@@ -400,7 +400,11 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
             "ReadWriteOnce"
         };
         let claim_gib = if runtime_spec.profile == super::RUNTIME_PROFILE_STANDARD {
-            super::standard_pvc_gib(opts.disk_gib, opts.memory_mib)
+            let oci_pull = opts
+                .standard_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.uses_oci_pull(&opts.image));
+            super::standard_pvc_gib_for_image_source(opts.disk_gib, opts.memory_mib, oci_pull)
         } else {
             opts.disk_gib
         };
@@ -1013,7 +1017,13 @@ fn configure_confidential_workspace_device(container: &mut Value) {
 /// ready timeout: create or start has already failed before the kubelet would
 /// stop a slow start.
 pub(super) fn apply_daemon_ready_probes(ws: &mut Value, runtime_spec: &RuntimeProfileSpec) {
-    let ready_timeout = ready_timeout(runtime_spec);
+    apply_daemon_ready_probes_with_timeout(ws, ready_timeout(runtime_spec));
+}
+
+pub(super) fn apply_daemon_ready_probes_with_timeout(
+    ws: &mut Value,
+    ready_timeout: std::time::Duration,
+) {
     ws["startupProbe"] = exec_probe(DAEMON_READY_PROBE, 1, ready_timeout.as_secs());
     ws["readinessProbe"] = exec_probe(DAEMON_READY_PROBE, 2, 3);
 }

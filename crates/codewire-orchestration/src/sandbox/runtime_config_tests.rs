@@ -649,3 +649,39 @@ fn per_pool_profile_override_renders_distinct_pools_for_distinct_shapes() {
     );
     assert!(matches!(startup(&cfg, Ok(None)), Startup::Reconcile(_)));
 }
+
+#[test]
+fn standard_allow_arbitrary_images_defaults_false_and_parses_true() {
+    let default_cfg = SandboxRuntimeConfig::parse_json(&sample_json()).unwrap();
+    let default_rt = default_cfg
+        .standard_runtime(&test_images())
+        .unwrap()
+        .unwrap();
+    assert!(!default_rt.allows_arbitrary_images());
+    assert!(!default_rt.uses_oci_pull("ubuntu:24.04"));
+
+    let enabled_cfg = SandboxRuntimeConfig::parse_json(
+        &json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "allow_arbitrary_images": true,
+                "workspace_disks": [{
+                    "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let enabled_rt = enabled_cfg
+        .standard_runtime(&test_images())
+        .unwrap()
+        .unwrap();
+    assert!(enabled_rt.allows_arbitrary_images());
+    assert!(enabled_rt.uses_oci_pull("ubuntu:24.04"));
+    assert!(!enabled_rt.uses_oci_pull(SYSTEMD_WORKSPACE_IMAGE));
+}

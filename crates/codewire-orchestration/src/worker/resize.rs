@@ -405,21 +405,31 @@ pub async fn handle_environment_resize(
         )
         .await?;
 
-    let runtime_profile: String =
-        sqlx::query_scalar("SELECT runtime_profile FROM environments WHERE id = $1")
-            .bind(environment_id)
-            .fetch_optional(&ctx.pool)
-            .await?
-            .unwrap_or_default();
-    let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib(
+    let (runtime_profile, image): (String, Option<String>) = sqlx::query_as(
+        "SELECT runtime_profile, project_spec->>'image' FROM environments WHERE id = $1",
+    )
+    .bind(environment_id)
+    .fetch_optional(&ctx.pool)
+    .await?
+    .unwrap_or_default();
+    let oci_pull = runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && image.as_deref().is_some_and(|img| {
+            ctx.sandbox_cfg
+                .standard_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.uses_oci_pull(img))
+        });
+    let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
         operation.last_applied_resources.disk_gb,
         operation.last_applied_resources.memory_mb,
+        oci_pull,
     );
-    let desired_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib(
+    let desired_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
         operation.desired_resources.disk_gb,
         operation.desired_resources.memory_mb,
+        oci_pull,
     )
     .max(previous_pvc_gb);
     let mut storage_needs_post_restart_wait = false;

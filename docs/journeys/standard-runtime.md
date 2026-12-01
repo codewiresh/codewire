@@ -651,3 +651,22 @@ maintenance hibernate and auto-resume".
   4. Verify `cw ssh std-udp -- true` succeeds over direct UDP (including after in-place suspend) and guest outbound UDP to an arbitrary public IP fails closed (no raw guest UDP `:31000` bridge exists).
 - **Proof:** `cw doctor tailnet` exits 0 with `transport=direct_udp` over the advertised `cw-tailnet-udp-<env>` VIP:port; `cw ssh` splices cleanly into guest SSH vsock `7782`; guest UDP exfil fails closed; egress lockdown passes.
 - **Observed:** not yet observed (#6836).
+
+## `standard-arbitrary-oci-image`: any Linux OCI image boots on hosted `standard` without falling back to `commodity`
+
+Contract: [`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`](../dev/STANDARD-ARBITRARY-OCI-IMAGES.md).
+
+- **Entry points:** `cw --cloud create --image <ref>`, `cw exec`, `cw stop`, `cw start`, `cw hibernate`, and `cw resize` on a deployment with `default_profile: "standard"` and `standard.allow_arbitrary_images: true`.
+- **States to exercise:**
+  - plain glibc OCI image (`ubuntu:24.04`, `python:3.12-slim`) with no `codewire` user (uid 1000 normalized in overlayfs upper);
+  - musl OCI image (`alpine:3.21`) booting `image` mode with static musl `/codewire/bin/cw` and graceful skip when `dockerd` tooling is absent;
+  - custom image built `FROM` the workspace-systemd image (not in `standard.workspace_disks`), auto-detecting `systemd` mode via `CODEWIRE_WORKSPACE_INIT=auto`;
+  - stop/start and hibernate/restore reusing the sealed `0400` per-sandbox `image.raw` on `/state/runtime/image-disks/custom` with zero Phase 1 registry pulls;
+  - negative admission proof: warm pool templates remain locked to `CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE` and refuse `CODEWIRE_IMAGE_SOURCE=oci-pull`; per-environment `oci-pull` Pods carry zero image volumes and fail closed on private-IP/SSRF pull targets via `cw-egress` `StreamPurpose::ImagePull`.
+- **Driving it:**
+  1. Create scratch sandboxes with `--image ubuntu:24.04`, `--image alpine:3.21`, and `--image python:3.12-slim` (and a custom systemd image) on a `standard` deployment with `allow_arbitrary_images: true`.
+  2. Operator verifies each Pod runs `runtimeClassName: standard`, carries zero `volumes[].image` entries, sets `CODEWIRE_IMAGE_SOURCE=oci-pull`, `CODEWIRE_WORKSPACE_INIT=auto`, `CODEWIRE_VM_EGRESS_MODE=broker`, and reserves unbilled `oci-pull` PVC headroom (`+22 GiB`) without inflating billed `disk_gib` or guest `state.raw`/`docker.raw` sizes.
+  3. Run `cw exec -- id` (expect uid/gid `1000`), verify image binaries (`python3 --version` / `/etc/os-release`), write a file to `/workspace/keep` and `~/keep`, then `cw stop` and `cw start` (verify `CODEWIRE_VM_STATE=existing`, Phase 1 skipped, files preserved, ~1.5 s cold boot).
+  4. Verify `cw resize` grows the PVC preserving the unbilled headroom, and `cw hibernate` + `cw start` restores against the sealed custom `image.raw`.
+- **Proof:** `runtimeClassName: standard` with zero image volumes, uid `1000` exec parity across glibc/musl/systemd images, zero re-pull on restart (`reusing sealed custom image disk`), and negative admission/SSRF refusals.
+- **Observed:** not yet observed (#6893, #6895).

@@ -31,7 +31,9 @@ mod naming;
 mod network;
 mod runtime_policy;
 mod standard;
+#[cfg(test)]
 pub(crate) use standard::workspace_pvc_target_gib;
+pub(crate) use standard::workspace_pvc_target_gib_for_image_source;
 mod workspace;
 mod workspace_flush;
 
@@ -62,12 +64,15 @@ pub use runtime_policy::{
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub(crate) use standard::{
     KVM_DEVICE_RESOURCE, StandardSizing, apply_sizing_to_runtime_object, grow_disk_gib_annotation,
-    is_standard_runtime_object, standard_pvc_gib, validate_sizing as validate_standard_sizing,
-    vm_restore_generation, vm_state_existing,
+    is_standard_oci_pull_object, is_standard_runtime_object, standard_pvc_gib_for_image_source,
+    validate_sizing as validate_standard_sizing, vm_restore_generation, vm_state_existing,
 };
+#[cfg(test)]
+pub(crate) use standard::{OCI_PULL_IMAGE_HEADROOM_GIB, standard_pvc_gib};
 pub use standard::{
-    STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV, StandardRuntime, StandardWorkspaceDisk,
-    default_workspace_image, runtime_profile_of,
+    STANDARD_ARBITRARY_IMAGES_ENV, STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV,
+    StandardRuntime, StandardWorkspaceDisk, default_workspace_image, is_valid_oci_pull_image_ref,
+    pool_runtime_profile_of, runtime_profile_of,
 };
 #[cfg(test)]
 use workspace::custom_workspace_supervisor_command;
@@ -118,6 +123,9 @@ pub(crate) fn confidential_init_data(opts: &TemplateOpts) -> anyhow::Result<Stri
 /// workspace's daemon-ready startup probe uses the same budget, so Kubernetes
 /// never restarts it during a start that can still succeed.
 pub const WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(600);
+/// `standard` workspaces using Phase 1 isolated in-Pod OCI pull have up to
+/// 10 min for pull+unpack plus 2 min headroom for Phase 2 workspace VM boot.
+pub const OCI_PULL_WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(720);
 /// Confidential guests initialize encrypted storage before the daemon listens.
 pub const CONFIDENTIAL_WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(1_800);
 
