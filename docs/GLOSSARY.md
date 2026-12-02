@@ -133,11 +133,13 @@ environment's tailnet peer. See `dev/SANDBOX-DAEMON.md`.
 
 ## Codewire Guard
 
-The in-repo defense-in-depth layer around sandbox runtime profiles. Runtime
-profiles are `runc`, `commodity`, and `confidential`; `runc` is diagnostic
-or bootstrap only for managed sandboxes. A third managed profile,
-`standard`, is a target and not shipped (#5602): Codewire's own VM runtime
-inside the Pod.
+The in-repo defense-in-depth layer around sandbox runtime profiles. Managed
+runtime profiles are `standard` (Codewire's own Cloud Hypervisor VM runtime
+inside the Pod; default hosted runtime, `#6817`), `commodity` (legacy Kata +
+Cloud Hypervisor), `confidential` (Kata + QEMU-SNP), and `gvisor` (target, not
+shipped, `#6935`: organization opt-in, discounted `runsc` user-space kernel
+tier with no Docker and no `/dev/kvm`). `runc` and `none` are diagnostic or
+bootstrap only for managed sandboxes.
 
 ## Codewire Mesh
 

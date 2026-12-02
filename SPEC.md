@@ -503,11 +503,13 @@ detail; this section states the contract.
   into a sandbox.
 - **A runtime profile** selects the RuntimeClass: `standard` (Codewire's own
   Cloud Hypervisor VM runtime inside the Pod, no Kata) is the default runtime
-  profile for all organizations in Dev and Production (#6817); legacy
-  `commodity` (Kata Containers with Cloud Hypervisor) remains supported for
-  existing Sandboxes and custom user images whose disk is not yet built for
-  `standard`; `confidential` is Kata with QEMU-SNP on eligible nodes; `runc`
-  and `none` are diagnostic only and refused for managed creation unless
+  profile for all organizations in Dev and Production (#6817); `gvisor`
+  (target, not shipped, #6935) is an organization opt-in, discounted user-space
+  kernel tier (`runsc`) with no Docker and no `/dev/kvm`; legacy `commodity`
+  (Kata Containers with Cloud Hypervisor) remains supported for existing
+  Sandboxes and custom user images whose disk is not yet built for `standard`;
+  `confidential` is Kata with QEMU-SNP on eligible nodes; `runc` and `none` are
+  diagnostic only and refused for managed creation unless
   `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`
   ([docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md](docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md)).
 - **The daemon binds before it listens.** The workspace Pod carries no
@@ -755,6 +757,61 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
       snapshots via `ListSnapshots`, allowing snapshot deletion via
       `DeleteSnapshot` and creating a new Sandbox via `CreateEnvironment` with
       `source_snapshot_id`) for non-confidential Sandboxes.
+
+The discounted opt-in isolation tier and runtime profile, `gvisor` (#6935,
+target, not shipped), runs the environment in a gVisor (`runsc`) user-space
+kernel sandbox without a hardware VM or `/dev/kvm`.
+
+- **Organization opt-in.** `gvisor` is off for every existing and new
+  organization (`organizations.gvisor_environments_enabled`) and is enabled
+  per organization by a global administrator while under evaluation. Creating
+  an environment with `--isolation gvisor` (`ISOLATION_TIER_GVISOR`) on an
+  organization that is not opted in is refused with `failed_precondition`; the
+  dashboard selector hides the `gvisor` option unless the organization is opted
+  in. The recorded `isolation_tier` and `runtime_profile` (`gvisor`) are
+  immutable once created.
+- **No Docker, no `systemd`, no suspend/hibernate.** `gvisor` resolves
+  `docker_mode` to `none` and refuses any other Docker mode: no `dind`
+  container, no Docker socket, and no `--net-raw` or packet-socket-write
+  runtime flags. `systemd` workspaces, `cw suspend`, `cw resume` and
+  `cw hibernate` are refused by name; `idle_stop`, snapshots and forks work as
+  on `standard`.
+- **The Pod** uses `runtimeClassName: gvisor` (`overhead.podFixed: 100m` CPU,
+  `128Mi` memory), requires no `/dev/kvm`, mounts no `/dev/net` `emptyDir`
+  (gVisor provides `/dev/net/tun` natively), and holds two containers:
+  1. A pinned native sidecar (`egress-tunnel`, `initContainer` with
+     `restartPolicy: Always`) running Codewire's digest-pinned `cw` image with
+     `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, and
+     `capabilities: { drop: ["ALL"], add: ["NET_ADMIN"] }` (never
+     `privileged: true`). It is the only container that mounts
+     `workspace-egress-identity`; it opens `/dev/net/tun`, creates `cwegress0`
+     (`192.0.2.2/30`, MTU `65000`), configures dual-default routing in the main
+     table (`cwegress0` first, `eth0` second, since gVisor does not implement
+     policy routing tables), dials node-local `cw-egress:8089` bound to `eth0`'s
+     local IP and `SO_BINDTODEVICE`, writes the session's interception CA to
+     `/codewire/run/egress-trust/`, and pumps packets between `cwegress0` and
+     `cw-egress`.
+  2. The rootless `workspace` container (`runAsUser: 1000`, `runAsNonRoot: true`,
+     `allowPrivilegeEscalation: false`, `capabilities: { drop: ["ALL"] }`),
+     running the user's or canonical OCI image directly with
+     `/codewire/bin/cw __hosted-daemon`, mounting `/codewire/run/egress-trust`
+     read-only and never mounting the egress token.
+- **Egress, credentials and orchestration transport.** Hosted broker-mode
+  `cw-egress`, the host `NetworkPolicy` peer fence, and TLS front-door
+  credential interception apply unchanged (`dnsPolicy: None`, resolver
+  `192.0.2.1`); private provider material never enters the Pod. Because
+  `pods/portforward` dials the host CNI netns loopback rather than gVisor's
+  userspace netstack, orchestration reaches the daemon over its Pod/Service IP
+  (`7777`) and runs setup exec over `pods/exec` (`ExecTransport::Attached`),
+  never `pods/portforward`.
+- **Discounted billing and unit-economics tracking.** Compute (CPU and RAM) on
+  `gvisor` is billed at a 50% discount (`5000 bps` multiplier keyed by
+  `sandbox_running_sessions.runtime_tier`, exact integer `i128` arithmetic in
+  `codewire-billing`), while persistent disk stays at the regular rate.
+  Orchestration, billing and cluster telemetry record billed hours, realized
+  cash revenue, host RAM/CPU packing density, OOMKills and warm-pool idle drag
+  by `runtime_tier` / `runtime_profile`. The acceptance journey is
+  [docs/journeys/gvisor-runtime.md](docs/journeys/gvisor-runtime.md).
 - **Not on `standard` at first:** a user's own image, private images, and
   snapshots and forks.
 
