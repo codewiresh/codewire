@@ -387,7 +387,7 @@ fn expired_oauth_signup(state: &AppState) -> Response {
     )
 }
 
-fn signup_complete_view(
+pub(super) fn signup_complete_view(
     pending: &OAuthPendingSignup,
     error: String,
     mode: SignupMode,

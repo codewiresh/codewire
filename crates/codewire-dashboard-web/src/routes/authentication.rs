@@ -1601,11 +1601,24 @@ mod tests {
 
     #[test]
     fn only_the_signup_form_links_the_terms_and_privacy_policy() {
-        let agreement = "By requesting access you agree to the <a href=\"/terms\">Terms</a> and the <a href=\"/privacy\">Privacy policy</a>.";
+        let agreement = "By signing up, you agree to the <a href=\"/terms\">Terms of Service</a> and <a href=\"/privacy\">Privacy Policy</a>.";
         let signup = signup_view(AuthQuery::default(), String::new(), SignupMode::REVIEW);
         let body = AuthFormTemplate { view: &signup }
             .render()
             .expect("render signup form");
+        assert_eq!(body.matches(agreement).count(), 1);
+
+        let complete = sign_up::signup_complete_view(
+            &OAuthPendingSignup {
+                provider: "github".into(),
+                email: "person@example.test".into(),
+            },
+            String::new(),
+            SignupMode::REVIEW,
+        );
+        let body = AuthFormTemplate { view: &complete }
+            .render()
+            .expect("render signup complete form");
         assert_eq!(body.matches(agreement).count(), 1);
 
         let login = login_view(AuthQuery::default(), String::new());

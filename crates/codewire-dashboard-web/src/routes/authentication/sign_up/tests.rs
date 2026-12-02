@@ -446,7 +446,7 @@ fn assert_invited_sign_up(mode: &str, body: &str) {
         "{mode}"
     );
     assert!(body.contains("Create account"), "{mode}");
-    assert!(body.contains("By creating an account"), "{mode}");
+    assert!(body.contains("By signing up, you agree to the"), "{mode}");
     for absent in ACCESS_REQUEST {
         assert!(!body.contains(absent), "{mode}, {absent}: {body}");
     }

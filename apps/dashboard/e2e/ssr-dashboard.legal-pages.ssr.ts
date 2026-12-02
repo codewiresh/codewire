@@ -77,7 +77,7 @@ test("home, pricing and sign-up link the privacy policy and the terms", async ({
   }
   await page.goto(`${origin}/reference/fixtures/signup.html`);
   const agreement = page.locator(".cw-auth-legal");
-  await expect(agreement).toHaveText("By requesting access you agree to the Terms and the Privacy policy.");
-  await expect(agreement.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "/terms");
-  await expect(agreement.getByRole("link", { name: "Privacy policy" })).toHaveAttribute("href", "/privacy");
+  await expect(agreement).toHaveText("By signing up, you agree to the Terms of Service and Privacy Policy.");
+  await expect(agreement.getByRole("link", { name: "Terms of Service" })).toHaveAttribute("href", "/terms");
+  await expect(agreement.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "/privacy");
 });

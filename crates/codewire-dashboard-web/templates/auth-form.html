@@ -138,7 +138,6 @@
           {% if steps %}
           <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-back hidden>Back</button>
           {% endif %}
-          {% if is_signup %}<p class="cw-auth-legal">By {% if view.open_signup %}creating an account{% else %}requesting access{% endif %} you agree to the <a href="/terms">Terms</a> and the <a href="/privacy">Privacy policy</a>.</p>{% endif %}
         </form>
         {% if !view.oauth_providers.is_empty() %}
         <div class="cw-auth-alternatives">
@@ -149,6 +148,9 @@
             {% endfor %}
           </ul>
         </div>
+        {% endif %}
+        {% if is_signup || is_signup_complete %}
+        <p class="cw-auth-legal">By signing up, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
         {% endif %}
         {% if !is_login && !is_signup && !view.secondary_label.is_empty() %}
         <p class="cw-auth-secondary"><a href="{{ view.secondary_url }}">{{ view.secondary_label }}</a></p>

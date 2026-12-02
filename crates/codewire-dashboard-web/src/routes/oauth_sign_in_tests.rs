@@ -818,7 +818,7 @@ async fn open_sign_up_asks_no_reason_and_creates_an_account() {
     // The email sign-up page names the account it creates.
     let (_, _, body) = page(&server, "/signup", None).await;
     assert!(body.contains("Create your Codewire account"), "{body}");
-    assert!(body.contains("By creating an account you agree"), "{body}");
+    assert!(body.contains("By signing up, you agree to the"), "{body}");
     // Nothing is left for a second step, so the page is one.
     assert!(!body.contains("data-signup-step"), "{body}");
 
@@ -868,7 +868,7 @@ async fn review_sign_up_still_needs_a_reason() {
         assert!(body.contains("Request access"), "{path}: {body}");
     }
     let (_, _, body) = page(&server, "/signup", None).await;
-    assert!(body.contains("By requesting access you agree"), "{body}");
+    assert!(body.contains("By signing up, you agree to the"), "{body}");
     assert!(body.contains("data-signup-step=\"2\""), "{body}");
     let csrf = crate::security::new_csrf_token();
     let response = client()
