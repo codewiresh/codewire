@@ -22,6 +22,7 @@ let redirectMode = "";
 let rejectAction = false;
 let cleanupSignalEmitted = false;
 let credentialFills = 0;
+let deviceGotoUrls: string[] = [];
 const settingsSignOutButtons = ["Sign out", "Sign out", "Sign out of this browser"];
 let matchedSignOutButtons: string[] = [];
 let uxInvocations = 0;
@@ -94,6 +95,7 @@ class FakePage {
   async goto(url: string) {
     const parsed = new URL(url);
     if (parsed.pathname === "/device") {
+      deviceGotoUrls.push(url);
       this.challenge = parsed.searchParams.get("user_code") ?? "";
       this.current = `${browserOrigin}/login?return_to=${encodeURIComponent(parsed.pathname + parsed.search)}`;
     } else if (parsed.pathname === "/settings/") {
@@ -246,6 +248,7 @@ async function fixture(mode = "success") {
   rejectAction = mode === "action-rejection" || mode === "cleanup-signal";
   cleanupSignalEmitted = false;
   credentialFills = 0;
+  deviceGotoUrls = [];
   matchedSignOutButtons = [];
   uxInvocations = 0;
   const directory = await mkdtemp(`${root}/case.`);
@@ -259,15 +262,21 @@ async function fixture(mode = "success") {
   const whoami = mode === "wrong-identity"
     ? JSON.stringify({ id: "3".repeat(32), email: EMAIL })
     : JSON.stringify({ id: USER, email: EMAIL });
+  const loginUrl = mode === "bare-device-url"
+    ? "https://codewire-dev.sh/device"
+    : "https://codewire-dev.sh/device?user_code=ABCD-1234";
   const login = mode === "drift"
     ? "printf 'changed challenge output\\n'; exit 1"
+    : mode === "mismatched-query-blocks"
+      ? `printf '%s\\n' "If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=WXYZ-5678" 'Your code: ABCD-1234'
+         exec sleep 30`
     : mode === "login-http"
-      ? `printf '%s\\n' 'Opening browser to authorize...' "If browser doesn't open, visit: https://codewire-dev.sh/device" 'Your code: ABCD-1234'
+      ? `printf '%s\\n' "If browser doesn't open, visit: ${loginUrl}" 'Your code: ABCD-1234'
          printf '%s\\n' 'Error: poll for the device token: HTTP status server error (503 Service Unavailable) (hostile-cw-stderr-canary)' >&2
          exit 1`
     : mode === "timeout"
       ? "exec sleep 30"
-      : `printf '%s\\n' 'Opening browser to authorize...' "If browser doesn't open, visit: https://codewire-dev.sh/device" 'Your code: ABCD-1234'
+      : `printf '%s\\n' "If browser doesn't open, visit: ${loginUrl}" 'Your code: ABCD-1234'
          cat >"$CW_CONFIG_DIR/config.json" <<'JSON'
 {"server_url":"https://codewire-dev.sh","default_org":"${ORG}"}
 JSON
@@ -323,6 +332,21 @@ test("credential and challenge contracts are exact and value-blind", () => {
     expectedUserId: USER, expectedEmail: EMAIL, expectedOrgId: ORG,
   })).toThrow("invalid-credential-document");
   expect(helper.parseDeviceChallenge([
+    "If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=ABCD-1234",
+    "Your code: ABCD-1234",
+  ])).toEqual({
+    verificationUrl: "https://codewire-dev.sh/device?user_code=ABCD-1234",
+    userCode: "ABCD-1234",
+  });
+  expect(helper.parseDeviceChallenge([
+    "Opening browser to authorize...",
+    "If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=ABCD-1234",
+    "Your code: ABCD-1234",
+  ])).toEqual({
+    verificationUrl: "https://codewire-dev.sh/device?user_code=ABCD-1234",
+    userCode: "ABCD-1234",
+  });
+  expect(helper.parseDeviceChallenge([
     "Opening browser to authorize...",
     "If browser doesn't open, visit: https://codewire-dev.sh/device",
     "Your code: ABCD-1234",
@@ -331,7 +355,27 @@ test("credential and challenge contracts are exact and value-blind", () => {
     ["Visit https://codewire-dev.sh/device", "Your code: ABCD-1234"],
     ["If browser doesn't open, visit: https://evil.invalid/device", "Your code: ABCD-1234"],
     ["If browser doesn't open, visit: https://codewire-dev.sh/device", "Code: ABCD-1234"],
+    ["If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=WXYZ-5678", "Your code: ABCD-1234"],
+    ["If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=ABCD-1234&extra=1", "Your code: ABCD-1234"],
+    ["If browser doesn't open, visit: https://codewire-dev.sh/device?other=1", "Your code: ABCD-1234"],
+    ["If browser doesn't open, visit: https://codewire-dev.sh/device?", "Your code: ABCD-1234"],
+    ["If browser doesn't open, visit: https://codewire-dev.sh/device?user_code=ABCD-1234#frag", "Your code: ABCD-1234"],
   ]) expect(() => helper.parseDeviceChallenge(changed)).toThrow("device-challenge-invalid");
+});
+
+test("device login accepts ?user_code= without doubling it and rejects invalid challenge pairs immediately", async () => {
+  for (const mode of ["success", "bare-device-url"]) {
+    const value = await fixture(mode);
+    await helper.main(value.args, JOURNEY_DEADLINE_MS);
+    expect(deviceGotoUrls).toEqual(["https://codewire-dev.sh/device?user_code=ABCD-1234"]);
+    expect((await readdir(value.config)).sort()).toEqual(["config.json", "credentials.json"]);
+  }
+  const invalid = await fixture("mismatched-query-blocks");
+  const failure = await helper.main(invalid.args, JOURNEY_DEADLINE_MS).catch((error) => error);
+  expect(failure).toBeInstanceOf(helper.FixedStageError);
+  expect(failure.stage).toBe("device-challenge-invalid");
+  expect(failure.failureClass).toBe("assertion");
+  expect(await readdir(invalid.config)).toEqual([]);
 });
 
 test("child environments contain only the fixed non-secret allowlist", () => {

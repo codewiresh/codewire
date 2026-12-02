@@ -181,8 +181,12 @@ export function parseDeviceChallenge(lines: readonly string[]): DeviceChallenge 
   }
   let parsed: URL;
   try { parsed = new URL(verificationUrl); } catch { fail("device-challenge-invalid"); }
+  const expectedQuery = `?user_code=${encodeURIComponent(userCode)}`;
+  const validUrl = verificationUrl === `${DEV_ORIGIN}/device`
+    || verificationUrl === `${DEV_ORIGIN}/device${expectedQuery}`;
   if (parsed.origin !== DEV_ORIGIN || parsed.pathname !== "/device"
-    || parsed.search || parsed.hash || userCode.length < 4 || userCode.length > 64) {
+    || (parsed.search !== "" && parsed.search !== expectedQuery)
+    || parsed.hash || !validUrl || userCode.length < 4 || userCode.length > 64) {
     fail("device-challenge-invalid");
   }
   return { verificationUrl, userCode };
@@ -283,7 +287,9 @@ async function challengeFrom(child: ChildProcess, deadline: number): Promise<Dev
           const challenge = parseDeviceChallenge(lines);
           finish(challenge);
         } catch (error) {
-          if (error instanceof FixedStageError && lines.length < 6) return;
+          const hasVisit = lines.some((candidate) => candidate.startsWith("If browser doesn't open, visit: "));
+          const hasCode = lines.some((candidate) => candidate.startsWith("Your code: "));
+          if (error instanceof FixedStageError && !(hasVisit && hasCode) && lines.length < 6) return;
           stop(new FixedStageError("device-challenge-invalid"));
         }
       });
@@ -346,8 +352,9 @@ export async function approveInOrdinaryBrowser(
   page: Page, challenge: DeviceChallenge, credentials: CredentialDocument,
 ): Promise<void> {
   try {
-    const target = `${challenge.verificationUrl}?user_code=${encodeURIComponent(challenge.userCode)}`;
-    await page.goto(target, { waitUntil: "domcontentloaded" });
+    const targetUrl = new URL(challenge.verificationUrl);
+    targetUrl.searchParams.set("user_code", challenge.userCode);
+    await page.goto(targetUrl.toString(), { waitUntil: "domcontentloaded" });
     requireDevPage(page, "/login", "browser-login-route");
     await fill(page, BROWSER_CONTRACT.email, credentials.email);
     await fill(page, BROWSER_CONTRACT.password, credentials.password);
