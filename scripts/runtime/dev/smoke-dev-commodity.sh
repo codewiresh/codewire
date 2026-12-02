@@ -1192,25 +1192,21 @@ assert_smoke_principal() {
   jq -e 'type == "array"' "$environments_out" >/dev/null ||
     die "environment list did not return a JSON array"
 
-  local keys_out="$TMPDIR_SMOKE/api-keys.out"
+  local keys_out="$TMPDIR_SMOKE/api-keys.json"
   local keys_err="$TMPDIR_SMOKE/api-keys.err"
-  if ! cw api-keys list >"$keys_out" 2>"$keys_err"; then
+  if ! cw api-keys list --output json >"$keys_out" 2>"$keys_err"; then
     sed 's/[[:cntrl:]]//g' "$keys_err" >&2 || true
     die "failed to verify the smoke API key metadata"
   fi
 
   local key_material="${CODEWIRE_API_KEY#cw_}"
   local expected_prefix="${key_material:0:8}"
-  if ! awk \
-      -v expected_prefix="$expected_prefix" \
-      -v expected_name="$CODEWIRE_DEV_SMOKE_API_KEY_NAME" '
-        NR > 1 && $1 == expected_prefix && $2 == expected_name {
-          matches++
-        }
-        END {
-          exit(matches == 1 ? 0 : 1)
-        }
-      ' "$keys_out"; then
+  if ! jq -e \
+      --arg expected_prefix "$expected_prefix" \
+      --arg expected_name "$CODEWIRE_DEV_SMOKE_API_KEY_NAME" '
+        type == "array" and
+        ([.[] | select(.key_prefix == $expected_prefix and .name == $expected_name)] | length) == 1
+      ' "$keys_out" >/dev/null; then
     die "authenticated API key does not match the dedicated dev smoke fixture"
   fi
 }
