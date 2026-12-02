@@ -1198,6 +1198,9 @@ pub(crate) fn display_client_error(error: ClientError) -> anyhow::Error {
     if error.code() == ErrorCode::Unauthenticated {
         return crate::error_report::credential_refused();
     }
+    if let Some(refused) = crate::error_report::sandbox_egress_refused_client(&error) {
+        return refused;
+    }
     if error.reason() == Some(credit_refusal::REASON) {
         return CreditExhausted::unnamed().into();
     }

@@ -68,6 +68,7 @@ pub struct ClientError {
     retry_delay: Option<Duration>,
     answer_ids: Option<Box<AnswerIds>>,
     retryable_transport_interruption: bool,
+    connect_refusal: bool,
 }
 
 impl ClientError {
@@ -82,7 +83,14 @@ impl ClientError {
             retry_delay: None,
             answer_ids: None,
             retryable_transport_interruption: code == ErrorCode::Unavailable,
+            connect_refusal: false,
         }
+    }
+
+    /// Construct a canonical transport failure from a `reqwest::Error`,
+    /// preserving the redacted URL and connect-refusal classification.
+    pub fn from_transport_error(error: reqwest::Error) -> Self {
+        Self::from(crate::transport_error::send_failure(error))
     }
 
     pub fn code(&self) -> ErrorCode {
@@ -132,6 +140,20 @@ impl ClientError {
     /// the shared client boundary so callers never inspect display text.
     pub fn is_retryable_transport_interruption(&self) -> bool {
         self.retryable_transport_interruption
+    }
+
+    /// Whether the request failed immediately during DNS lookup or TCP connect
+    /// before any server answered (never a timeout or TLS failure).
+    pub fn is_connect_refusal(&self) -> bool {
+        self.connect_refusal
+    }
+
+    /// The target host of a request that failed immediately during DNS lookup
+    /// or TCP connect, when [`Self::is_connect_refusal`] is true.
+    pub fn connect_refusal_host(&self) -> Option<&str> {
+        self.connect_refusal
+            .then(|| crate::transport_error::connect_refusal_host_from_message(&self.message))
+            .flatten()
     }
 }
 
@@ -206,6 +228,11 @@ impl From<ConnectError> for ClientError {
             .unwrap_or_else(|| error.code.as_str())
             .to_owned();
 
+        let connect_refusal = error.code == ErrorCode::Unavailable
+            && error.details.is_empty()
+            && answer_ids.is_none()
+            && crate::transport_error::connect_refusal_host_from_message(&message).is_some();
+
         Self {
             code: error.code,
             message,
@@ -214,6 +241,7 @@ impl From<ConnectError> for ClientError {
             retry_delay,
             answer_ids,
             retryable_transport_interruption,
+            connect_refusal,
         }
     }
 }

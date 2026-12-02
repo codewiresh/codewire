@@ -410,13 +410,14 @@ pub(crate) async fn current_platform_user(
     let token = client
         .bearer_token()
         .await
+        .map_err(display_client_error)
         .context("read the platform credential")?;
     if token.expose_secret().starts_with("cw_") {
         let session = client
             .auth()
             .get_session()
             .await
-            .context("API key identity lookup failed")?;
+            .map_err(|error| auth_request_error(error, "API key identity lookup failed"))?;
         let mut user = session
             .user
             .context("the API key is invalid, expired or disabled")?;
@@ -426,7 +427,7 @@ pub(crate) async fn current_platform_user(
     let response = oauth
         .userinfo(&token)
         .await
-        .context("OAuth user info failed")?;
+        .map_err(|error| auth_request_error(error, "OAuth user info failed"))?;
     Ok(PlatformUser {
         id: response.sub,
         email: response.email.unwrap_or_default(),
@@ -435,6 +436,26 @@ pub(crate) async fn current_platform_user(
         image: response.picture.unwrap_or_default(),
         ..PlatformUser::default()
     })
+}
+
+fn auth_request_error(
+    error: codewire_client::AuthClientError,
+    context: &'static str,
+) -> anyhow::Error {
+    match error {
+        codewire_client::AuthClientError::Request(request) => {
+            if let Some(refused) = crate::error_report::sandbox_egress_refused_request(&request) {
+                refused
+            } else {
+                anyhow::Error::new(codewire_client::AuthClientError::Request(request))
+                    .context(context)
+            }
+        }
+        codewire_client::AuthClientError::Client(client) => {
+            display_client_error(client).context(context)
+        }
+        other => anyhow::Error::new(other).context(context),
+    }
 }
 
 /// Validates that `url` uses an allowed browser/editor URI scheme and contains

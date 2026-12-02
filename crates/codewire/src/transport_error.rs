@@ -14,10 +14,78 @@ use connectrpc::ConnectError;
 
 /// Separates the stable first part of a send failure from its cause chain.
 pub(crate) const CAUSE_SEPARATOR: &str = "; caused by: ";
+const SEND_REQUEST_PREFIX: &str = "send request: ";
+const URL_MARKER: &str = " for url (";
 
 /// The canonical `unavailable` error for a request that got no response.
 pub(crate) fn send_failure(error: reqwest::Error) -> ConnectError {
     ConnectError::unavailable(send_failure_message(error))
+}
+
+/// Whether `error` failed immediately during DNS lookup or TCP connect (for
+/// example an egress policy refusal), rather than timing out or failing TLS.
+pub fn is_connect_refusal_request(error: &reqwest::Error) -> bool {
+    if !error.is_connect() || error.is_timeout() {
+        return false;
+    }
+    let causes = cause_chain(error);
+    causes_indicate_connect_refusal(&causes)
+}
+
+/// The target host of a request that failed immediately during DNS lookup or
+/// TCP connect, or `None` for timeouts, TLS failures, or requests without a
+/// URL host.
+pub fn connect_refusal_host_from_request(error: &reqwest::Error) -> Option<String> {
+    if !is_connect_refusal_request(error) {
+        return None;
+    }
+    error.url()?.host_str().map(str::to_owned)
+}
+
+/// Extracts the target host from a [`send_failure_message`] when its causes
+/// show an immediate DNS lookup failure or TCP connection refusal (never a
+/// timeout or TLS error).
+pub(crate) fn connect_refusal_host_from_message(message: &str) -> Option<&str> {
+    let (prefix, causes) = message.split_once(CAUSE_SEPARATOR)?;
+    if !prefix.starts_with(SEND_REQUEST_PREFIX) {
+        return None;
+    }
+    if !cause_text_indicates_connect_refusal(causes) {
+        return None;
+    }
+    let (_, after_marker) = prefix.rsplit_once(URL_MARKER)?;
+    let url = after_marker.strip_suffix(')')?;
+    url_host(url)
+}
+
+fn causes_indicate_connect_refusal(causes: &[String]) -> bool {
+    let joined = causes.join(": ");
+    cause_text_indicates_connect_refusal(&joined)
+}
+
+fn cause_text_indicates_connect_refusal(causes: &str) -> bool {
+    let lower = causes.to_ascii_lowercase();
+    if lower.contains("tls error:")
+        || lower.contains("timed out")
+        || lower.contains("no answer within")
+    {
+        return false;
+    }
+    lower.contains("dns error:") || lower.contains("connection refused")
+}
+
+/// The host portion of a redacted `http://` or `https://` URL without
+/// allocating.
+fn url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, _) = bracketed.split_once(']')?;
+        return (!host.is_empty()).then_some(host);
+    }
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then_some(host)
 }
 
 fn send_failure_message(error: reqwest::Error) -> String {
@@ -439,5 +507,114 @@ mod tests {
             ))),
         );
         assert_eq!(cause_chain(&error), vec!["dns error: no such name"]);
+    }
+
+    #[tokio::test]
+    async fn connect_refusal_classifies_dns_and_tcp_refusals_and_excludes_timeouts_and_tls() {
+        // Fast DNS refusal -> classified as connect refusal with host.
+        let dns_url = "https://codewire-transport-test.invalid";
+        let dns_http = bounded(crate::transport::Lookup::system(
+            crate::transport::DNS_TIMEOUT,
+        ));
+        let dns_err = CodewireClient::with_http(
+            ClientConfig::new(dns_url).unwrap(),
+            StaticTokenProvider::new("synthetic-token").unwrap(),
+            dns_http.clone(),
+        )
+        .unwrap()
+        .list_api_keys(ListApiKeysRequest::default())
+        .await
+        .unwrap_err();
+        assert!(dns_err.is_connect_refusal(), "{dns_err}");
+        assert_eq!(
+            dns_err.connect_refusal_host(),
+            Some("codewire-transport-test.invalid")
+        );
+        let raw_dns = dns_http.get(dns_url).send().await.unwrap_err();
+        assert_eq!(
+            connect_refusal_host_from_request(&raw_dns).as_deref(),
+            Some("codewire-transport-test.invalid")
+        );
+
+        // Fast TCP connection refused -> classified as connect refusal with host.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let tcp_url = format!("http://{closed_addr}");
+        let tcp_err = CodewireClient::with_http(
+            ClientConfig::new(&tcp_url).unwrap(),
+            StaticTokenProvider::new("synthetic-token").unwrap(),
+            reqwest::Client::new(),
+        )
+        .unwrap()
+        .list_api_keys(ListApiKeysRequest::default())
+        .await
+        .unwrap_err();
+        assert!(tcp_err.is_connect_refusal(), "{tcp_err}");
+        assert_eq!(tcp_err.connect_refusal_host(), Some("127.0.0.1"));
+        let raw_tcp = reqwest::Client::new()
+            .get(&tcp_url)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            connect_refusal_host_from_request(&raw_tcp).as_deref(),
+            Some("127.0.0.1")
+        );
+
+        // DNS timeout -> NOT a connect refusal.
+        let slow_dns = bounded(crate::transport::Lookup::with(
+            Duration::from_millis(100),
+            |_| Box::pin(std::future::pending()),
+        ));
+        let slow_err = CodewireClient::with_http(
+            ClientConfig::new(dns_url).unwrap(),
+            StaticTokenProvider::new("synthetic-token").unwrap(),
+            slow_dns.clone(),
+        )
+        .unwrap()
+        .list_api_keys(ListApiKeysRequest::default())
+        .await
+        .unwrap_err();
+        assert!(!slow_err.is_connect_refusal(), "{slow_err}");
+        assert_eq!(slow_err.connect_refusal_host(), None);
+        let raw_slow = slow_dns.get(dns_url).send().await.unwrap_err();
+        assert!(!is_connect_refusal_request(&raw_slow));
+
+        // TLS failure -> NOT a connect refusal.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let tls_url = format!("https://{tls_addr}");
+        let tls_err = CodewireClient::with_http(
+            ClientConfig::new(&tls_url).unwrap(),
+            StaticTokenProvider::new("synthetic-token").unwrap(),
+            reqwest::Client::new(),
+        )
+        .unwrap()
+        .list_api_keys(ListApiKeysRequest::default())
+        .await
+        .unwrap_err();
+        assert!(!tls_err.is_connect_refusal(), "{tls_err}");
+        let raw_tls = reqwest::Client::new()
+            .get(&tls_url)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!is_connect_refusal_request(&raw_tls));
+        server.abort();
+
+        // Server-returned Unavailable -> NOT a connect refusal.
+        let server_err = crate::ClientError::from(ConnectError::unavailable("service restarting"));
+        assert!(!server_err.is_connect_refusal());
+        assert_eq!(server_err.connect_refusal_host(), None);
     }
 }

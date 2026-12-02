@@ -337,6 +337,11 @@ fn login_reach_error(
     pinned: bool,
 ) -> anyhow::Error {
     if let codewire_client::AuthClientError::Request(request) = &error
+        && let Some(refused) = crate::error_report::sandbox_egress_refused_request(request)
+    {
+        return refused;
+    }
+    if let codewire_client::AuthClientError::Request(request) = &error
         && !codewire_client::DeploymentCa::refused_certificate(request)
         // Only a connection that never opened. A server that answered
         // and then failed the request was reached (#4658 review).

@@ -64,11 +64,117 @@ impl CredentialRefused {
     }
 }
 
-/// A refused credential's sentence and next step, for a caller that shows
-/// a failure in its own shape.
+/// The netstack resolver address every hosted-egress cloud sandbox uses in
+/// `/etc/resolv.conf` (`NETSTACK_RESOLVER` / `NETWORK_GATEWAY_ADDRESS`).
+const HOSTED_EGRESS_RESOLVER: &str = "192.0.2.1";
+
+/// Codewire's API was refused by the network policy of the hosted sandbox this
+/// process runs in (#5565). Stands alone like [`CredentialRefused`], stripping
+/// internal context layers (`list orgs`) and naming the host to allow or
+/// running `cw` from the user's own machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SandboxEgressRefused {
+    host: String,
+}
+
+impl fmt::Display for SandboxEgressRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "this sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside",
+        )
+    }
+}
+
+impl std::error::Error for SandboxEgressRefused {}
+
+impl SandboxEgressRefused {
+    pub(crate) fn new(host: impl Into<String>) -> Self {
+        Self { host: host.into() }
+    }
+
+    fn step(&self) -> String {
+        format!(
+            "allow {} in a policy, or run cw from your own machine",
+            self.host
+        )
+    }
+}
+
+/// Whether `resolv.conf` points at the hosted egress netstack resolver.
+fn resolv_conf_uses_egress_resolver(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let line = line.split(['#', ';']).next().unwrap_or_default();
+        let mut fields = line.split_whitespace();
+        matches!(
+            (fields.next(), fields.next()),
+            (Some("nameserver"), Some(HOSTED_EGRESS_RESOLVER))
+        )
+    })
+}
+
+/// When running inside a hosted-egress cloud sandbox (`CODEWIRE_SANDBOX_SERVER_URL`
+/// plus the netstack resolver in `resolv.conf`), returns the sandbox's server
+/// host if `target_host` matches it.
+fn sandbox_api_host_for_egress_refusal(
+    env: &impl crate::config::Env,
+    resolv_conf: Option<&str>,
+    target_host: &str,
+) -> Option<String> {
+    let sandbox_origin = crate::config::sandbox_server_url(env)?;
+    let sandbox_host = url::Url::parse(&sandbox_origin)
+        .ok()?
+        .host_str()?
+        .to_owned();
+    if !target_host.eq_ignore_ascii_case(&sandbox_host) {
+        return None;
+    }
+    if !resolv_conf.is_some_and(resolv_conf_uses_egress_resolver) {
+        return None;
+    }
+    Some(sandbox_host)
+}
+
+fn sandbox_egress_refused_for_host(target_host: &str) -> Option<anyhow::Error> {
+    let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").ok();
+    let host = sandbox_api_host_for_egress_refusal(
+        &crate::config::OsEnv,
+        resolv_conf.as_deref(),
+        target_host,
+    )?;
+    Some(anyhow::Error::new(SandboxEgressRefused::new(host)))
+}
+
+/// Rewrites a fast DNS/connect refusal of this hosted sandbox's Codewire API
+/// into [`SandboxEgressRefused`].
+pub(crate) fn sandbox_egress_refused_client(
+    error: &codewire_client::ClientError,
+) -> Option<anyhow::Error> {
+    let host = error.connect_refusal_host()?;
+    sandbox_egress_refused_for_host(host)
+}
+
+/// Rewrites a raw `reqwest::Error` (e.g. from `OAuthClient`) when it is a fast
+/// DNS/connect refusal of this hosted sandbox's Codewire API.
+pub(crate) fn sandbox_egress_refused_request(error: &reqwest::Error) -> Option<anyhow::Error> {
+    let host = codewire_client::connect_refusal_host_from_request(error)?;
+    sandbox_egress_refused_for_host(&host)
+}
+
+#[cfg(test)]
+pub(crate) fn sandbox_egress_refused_for_tests(host: &str) -> anyhow::Error {
+    anyhow::Error::new(SandboxEgressRefused::new(host))
+}
+
+/// A refused credential's or sandbox policy's sentence and next step, for a
+/// caller that shows a failure in its own shape.
 pub(crate) fn refused_recovery(error: &anyhow::Error) -> Option<(String, String)> {
-    let refused = error.downcast_ref::<CredentialRefused>()?;
-    Some((refused.to_string(), refused.step().to_owned()))
+    if let Some(refused) = error.downcast_ref::<CredentialRefused>() {
+        return Some((refused.to_string(), refused.step().to_owned()));
+    }
+    if let Some(refused) = error.downcast_ref::<SandboxEgressRefused>() {
+        return Some((refused.to_string(), refused.step()));
+    }
+    None
 }
 
 /// The error for a request the platform answered `unauthenticated`.
@@ -114,6 +220,11 @@ pub(crate) fn next_step(error: &anyhow::Error) -> Option<String> {
                 .downcast_ref::<CredentialRefused>()
                 .map(|refused| refused.step().to_owned())
         })
+        .or_else(|| {
+            error
+                .downcast_ref::<SandboxEgressRefused>()
+                .map(SandboxEgressRefused::step)
+        })
         .or_else(|| error.chain().find_map(signed_out_step).map(str::to_owned))
 }
 
@@ -149,6 +260,9 @@ pub(crate) fn trace_id(error: &anyhow::Error) -> Option<&str> {
 /// with [`with_next_step`].
 pub(crate) fn sentence(error: &anyhow::Error) -> String {
     if let Some(refused) = error.downcast_ref::<CredentialRefused>() {
+        return refused.to_string();
+    }
+    if let Some(refused) = error.downcast_ref::<SandboxEgressRefused>() {
         return refused.to_string();
     }
     // A context shows in the chain as its own Display, so the step is found
@@ -264,6 +378,91 @@ mod tests {
             render(&api_key, PLAIN),
             "✗ The API key in CODEWIRE_API_KEY is no longer accepted\n\
              → set CODEWIRE_API_KEY to a current key, or unset it and run cw login\n"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_egress_refusal_is_one_line_with_its_next_step_and_plain_when_piped() {
+        let error = sandbox_egress_refused_for_tests("codewire.sh").context("list orgs");
+        let rendered = render(&error, PLAIN);
+        assert_eq!(
+            rendered,
+            "✗ This sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside\n\
+             → allow codewire.sh in a policy, or run cw from your own machine\n"
+        );
+        assert!(
+            !rendered.contains("\u{1b}["),
+            "piped output must carry no ANSI escapes: {rendered:?}"
+        );
+        assert_eq!(
+            render(&error, Style::new(false, Charset::Ascii)),
+            "x This sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside\n\
+             -> allow codewire.sh in a policy, or run cw from your own machine\n"
+        );
+        assert_eq!(
+            refused_recovery(&error),
+            Some((
+                "this sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside"
+                    .to_owned(),
+                "allow codewire.sh in a policy, or run cw from your own machine".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn sandbox_egress_detection_matches_only_hosted_egress_sandbox_server() {
+        struct MapEnv(Vec<(&'static str, &'static str)>);
+        impl crate::config::Env for MapEnv {
+            fn var(&self, name: &str) -> Option<String> {
+                self.0
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+
+        let in_sandbox = MapEnv(vec![(
+            codewire_daemon_proto::SANDBOX_SERVER_URL_ENV,
+            "https://codewire-dev.sh",
+        )]);
+        let outside = MapEnv(vec![]);
+        let hosted_resolv = "# netstack\nnameserver 192.0.2.1\noptions timeout:2\n";
+        let cluster_resolv = "nameserver 10.44.0.10\nsearch default.svc.cluster.local\n";
+
+        assert_eq!(
+            sandbox_api_host_for_egress_refusal(
+                &in_sandbox,
+                Some(hosted_resolv),
+                "codewire-dev.sh"
+            ),
+            Some("codewire-dev.sh".to_owned())
+        );
+        assert_eq!(
+            sandbox_api_host_for_egress_refusal(
+                &in_sandbox,
+                Some(hosted_resolv),
+                "CODEWIRE-DEV.SH"
+            ),
+            Some("codewire-dev.sh".to_owned())
+        );
+        // Another host (e.g. typo in --server) is not blamed on the policy.
+        assert_eq!(
+            sandbox_api_host_for_egress_refusal(&in_sandbox, Some(hosted_resolv), "typo.invalid"),
+            None
+        );
+        // Direct-egress sandbox (no netstack resolver) is not blamed on policy.
+        assert_eq!(
+            sandbox_api_host_for_egress_refusal(
+                &in_sandbox,
+                Some(cluster_resolv),
+                "codewire-dev.sh"
+            ),
+            None
+        );
+        // Outside a sandbox is never rewritten.
+        assert_eq!(
+            sandbox_api_host_for_egress_refusal(&outside, Some(hosted_resolv), "codewire-dev.sh"),
+            None
         );
     }
 

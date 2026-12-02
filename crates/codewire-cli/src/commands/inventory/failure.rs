@@ -34,10 +34,21 @@ impl EnvironmentInventory {
             .iter()
             .find(|(failed, _)| *failed == location)
             .map(|(_, trace_id)| trace_id.as_str());
-        Some(crate::reworded::reworded(
+        let error = crate::reworded::reworded(
             format!("couldn't list {}: {reason}", location.listing()),
             trace_id,
-        ))
+        );
+        Some(
+            match self
+                .recoveries
+                .iter()
+                .find(|(with, _)| *with == location)
+                .map(|(_, step)| step.as_str())
+            {
+                Some(step) => crate::error_report::with_next_step(error, step),
+                None => error,
+            },
+        )
     }
 }
 
@@ -65,6 +76,36 @@ mod tests {
             text,
             "! Cloud environments could not be listed: the API key in CODEWIRE_API_KEY is no longer accepted\n\
              → set CODEWIRE_API_KEY to a current key, or unset it and run cw login\n"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_egress_refusal_is_recovered_by_its_policy_step_not_a_retry() {
+        let error = crate::error_report::sandbox_egress_refused_for_tests("codewire.sh")
+            .context("list orgs");
+        let mut inventory = EnvironmentInventory::default();
+        inventory.report_failure(
+            Location::Cloud,
+            crate::error_report::refused_recovery(&error),
+            &error,
+        );
+        let text = super::super::format_unavailable(
+            &inventory.unavailable(),
+            &inventory.recoveries,
+            false,
+            Style::new(false, Charset::Unicode),
+        );
+        assert_eq!(
+            text,
+            "! Cloud environments could not be listed: this sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside\n\
+             → allow codewire.sh in a policy, or run cw from your own machine\n"
+        );
+        assert!(!text.contains("Retry:"), "{text}");
+        let listing = inventory.listing_failure().unwrap();
+        assert_eq!(
+            crate::error_report::render(&listing, Style::new(false, Charset::Unicode)),
+            "✗ Couldn't list cloud environments: this sandbox's network policy doesn't allow Codewire's API, so cw can't reach it from inside\n\
+             → allow codewire.sh in a policy, or run cw from your own machine\n"
         );
     }
 

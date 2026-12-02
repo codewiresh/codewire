@@ -1,7 +1,7 @@
 ---
 title: Egress policies
 description: Decide what an environment may reach on the Internet; the built-in open, web and locked policies, your own policies, and what egress does not protect.
-updated: 2026-11-23
+updated: 2026-12-02
 weight: 3
 ---
 
@@ -122,6 +122,26 @@ status says it can't be confirmed right now, there is no fresh report from
 the sandbox yet. The platform still excludes private, loopback, link-local
 and carrier-grade NAT ranges, whatever the policy. A sandbox that selects
 no policy shows `open (default)`.
+
+Under `locked`, nothing inside a hosted sandbox reaches Codewire's own
+services either: not the API (`codewire.sh`), sign-in, the dashboard, or
+preview URLs (`*.cwpreview.sh`). The sandbox stays reachable from outside —
+`cw shell`, `cw exec`, SSH, its published previews, its page in the
+dashboard and its Mesh network keep working through the sandbox daemon's
+own paths. If `cw` is run inside a sandbox whose policy refuses Codewire's
+API, it reports that the sandbox's network policy blocks the API instead of
+a bare connection error.
+
+To let `cw` or a workload inside a hosted sandbox call Codewire's API,
+create a policy from `locked` and allow the server's host (on a self-hosted
+deployment, allow that deployment's server host instead; to open preview
+URLs from inside as well, allow its preview domain such as
+`*.cwpreview.sh`):
+
+```sh
+cw --cloud policy create with-codewire --allow codewire.sh
+cw --cloud create --policy with-codewire
+```
 
 `cw --local policy` and `cw --cloud policy` are two stores:
 the same name in both is two policies, and `cw policy` with neither uses this

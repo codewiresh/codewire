@@ -1020,3 +1020,150 @@ async fn a_dropped_datagram_is_a_folded_udp_refusal_with_its_port() {
         4
     );
 }
+
+/// Under `locked` (including a `standard` Pod's `locked_with_platform_peers`),
+/// Codewire's own API, dashboard and preview hosts are refused and counted in
+/// the refusal log while the daemon's pinned control-plane/broker peers stay
+/// reachable (#5565).
+#[tokio::test]
+async fn locked_refuses_codewire_api_dashboard_and_previews_while_platform_peers_stay_intact() {
+    let fold = Arc::new(refusals::RefusalFold::new());
+    let resolver = Arc::new(FakeResolver::new([]));
+    let egress_stream: std::net::SocketAddrV4 = "10.44.0.89:8089".parse().unwrap();
+    let binding: std::net::SocketAddrV4 = "10.44.0.87:8087".parse().unwrap();
+    let daemon_gateway: std::net::SocketAddrV4 = "10.44.0.43:443".parse().unwrap();
+    let derp: std::net::SocketAddrV4 = "10.44.0.84:8443".parse().unwrap();
+    let peers = [egress_stream, binding, daemon_gateway, derp];
+    let connector = Arc::new(FakeConnector::new([Ok(1), Ok(2), Ok(3), Ok(4)]));
+
+    let policy = CompiledPolicy::locked_with_platform_peers(&peers).unwrap();
+    let broker = broker(
+        policy,
+        RouteClass::General,
+        Arc::clone(&resolver),
+        Arc::clone(&connector),
+        Arc::new(FakeClock::default()),
+    )
+    .with_refusal_fold(Arc::clone(&fold));
+
+    let codewire_hosts = [
+        "codewire.sh",
+        "api.codewire.sh",
+        "codewire-dev.sh",
+        "web-28b97-acme.cwpreview.sh",
+        "app.preview.codewire.sh",
+    ];
+    for host in codewire_hosts {
+        let error = broker
+            .resolve_dns(host, DnsRecordFamily::Ipv4)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BrokerError::Denied(_)), "{host}: {error:?}");
+    }
+    assert!(
+        resolver.requests().is_empty(),
+        "refused Codewire hosts must never reach the host resolver"
+    );
+
+    // Direct TCP to a public API address or non-peer cluster port stays refused.
+    for blocked in [
+        SocketAddr::new(PUBLIC_V4, HTTPS),
+        SocketAddr::new(IpAddr::V4(*daemon_gateway.ip()), 80),
+        SocketAddr::new(IpAddr::V4(*binding.ip()), HTTPS),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99)), HTTPS),
+    ] {
+        let error = broker.connect_tcp(blocked).await.unwrap_err();
+        assert!(
+            matches!(error, BrokerError::Denied(_)),
+            "{blocked}: {error:?}"
+        );
+    }
+
+    // Allowed control-plane/broker peers stay intact.
+    for (index, peer) in peers.into_iter().enumerate() {
+        let connected = broker
+            .connect_tcp(SocketAddr::V4(peer))
+            .await
+            .unwrap_or_else(|error| panic!("platform peer {peer} must remain reachable: {error}"));
+        assert_eq!(*connected.stream(), (index + 1) as u64);
+    }
+    assert_eq!(
+        connector.destinations(),
+        peers.into_iter().map(SocketAddr::V4).collect::<Vec<_>>()
+    );
+
+    // Every refused Codewire host is recorded in the refusal fold.
+    let rows = fold.take().rows;
+    for host in codewire_hosts {
+        assert!(
+            rows.iter().any(|row| {
+                row.destination == Destination::checked_name(host)
+                    && row.transport == Transport::Dns
+                    && row.count == 1
+            }),
+            "missing refusal row for {host}: {rows:?}"
+        );
+    }
+}
+
+/// A custom policy derived from `locked` that allows Codewire's API host
+/// reaches the API while unallowed preview hosts stay refused (#5565).
+#[tokio::test]
+async fn policy_allowing_codewire_api_reaches_api_while_unallowed_previews_stay_refused() {
+    let policy = PolicyDocument::parse_yaml(
+        br#"
+version: 1
+default: deny
+rules:
+  - id: allow-codewire-dns
+    action: allow
+    protocols: [dns]
+    ports: [53]
+    destinations: [codewire.sh]
+    route_classes: [general]
+  - id: allow-codewire-https
+    action: allow
+    protocols: [tcp]
+    ports: [443]
+    destinations: [codewire.sh]
+    route_classes: [general]
+"#,
+    )
+    .unwrap();
+    let fold = Arc::new(refusals::RefusalFold::new());
+    let resolver = Arc::new(FakeResolver::new([positive(PUBLIC_V4, 60)]));
+    let connector = Arc::new(FakeConnector::new([Ok(7)]));
+    let broker = broker(
+        policy,
+        RouteClass::General,
+        Arc::clone(&resolver),
+        Arc::clone(&connector),
+        Arc::new(FakeClock::default()),
+    )
+    .with_refusal_fold(Arc::clone(&fold));
+
+    let BrokerDnsResponse::Positive(answer) = broker
+        .resolve_dns("codewire.sh", DnsRecordFamily::Ipv4)
+        .await
+        .expect("explicitly allowed API host resolves")
+    else {
+        panic!("expected positive DNS response");
+    };
+    assert_eq!(answer.addresses(), &[PUBLIC_V4]);
+    let connected = broker
+        .connect_tcp(SocketAddr::new(PUBLIC_V4, HTTPS))
+        .await
+        .expect("explicitly allowed API host connects on 443");
+    assert_eq!(*connected.stream(), 7);
+
+    let preview = "web-28b97-acme.cwpreview.sh";
+    let error = broker
+        .resolve_dns(preview, DnsRecordFamily::Ipv4)
+        .await
+        .expect_err("unallowed preview host stays refused");
+    assert!(matches!(error, BrokerError::Denied(_)));
+    let rows = fold.take().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].destination, Destination::checked_name(preview));
+    assert_eq!(rows[0].count, 1);
+}

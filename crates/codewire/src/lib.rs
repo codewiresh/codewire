@@ -231,6 +231,7 @@ pub use feedback::{
 pub use sdk::{CODEWIRE_API_KEY_ENV, CODEWIRE_ORG_ID_ENV, Codewire, EnvironmentHandle};
 pub use transport::ReqwestConnectTransport;
 use transport::default_http_client;
+pub use transport_error::{connect_refusal_host_from_request, is_connect_refusal_request};
 /// The one Rust client core consumed by the CLI and future native bindings.
 #[derive(Clone)]
 pub struct CodewireClient {

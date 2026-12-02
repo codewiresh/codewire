@@ -1091,7 +1091,7 @@ impl AuthClientError {
                     "OAuth credentials expired or invalid",
                 )
             }
-            Self::Request(_) => ClientError::new(ErrorCode::Unavailable, "OAuth request failed"),
+            Self::Request(error) => ClientError::from_transport_error(error),
             Self::RateLimited => ClientError::new(
                 ErrorCode::Unavailable,
                 "the OAuth endpoint is busy; try again shortly",

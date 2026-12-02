@@ -121,8 +121,22 @@ fn user_token_error(error: AuthClientError, host: &str) -> anyhow::Error {
         AuthClientError::Client(error) if error.code() == ErrorCode::Unauthenticated => {
             not_accepted()
         }
-        AuthClientError::Request(error) if error.is_connect() || error.is_timeout() => {
-            anyhow::anyhow!("couldn't reach {host} to issue a user token")
+        AuthClientError::Client(error) => {
+            if let Some(refused) = crate::error_report::sandbox_egress_refused_client(&error) {
+                refused
+            } else {
+                anyhow::Error::new(error).context("couldn't issue a user token")
+            }
+        }
+        AuthClientError::Request(error) => {
+            if let Some(refused) = crate::error_report::sandbox_egress_refused_request(&error) {
+                refused
+            } else if error.is_connect() || error.is_timeout() {
+                anyhow::anyhow!("couldn't reach {host} to issue a user token")
+            } else {
+                anyhow::Error::new(AuthClientError::Request(error))
+                    .context("couldn't issue a user token")
+            }
         }
         AuthClientError::RateLimited => {
             anyhow::anyhow!("the server at {host} is busy; try again shortly")

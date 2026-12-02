@@ -439,10 +439,11 @@ Issue: #4000. The store and its API merged with #4211, behind a switch.
     enforces;
   - another organization's member can neither read nor select the
     policy;
-  - a Sandbox on `locked` stays reachable: its terminal, SSH and its page in
-    the dashboard keep working. Every connection the workload opens is
-    refused, except to the platform's own services: what the platform's
-    public gateway serves, and the relay (see `hosted-enforcement`).
+  - a Sandbox on `locked` stays reachable from outside: `cw shell`,
+    `cw exec`, SSH, its published previews, its page in the dashboard and
+    its Mesh network keep working. Every connection the workload opens is
+    refused, including Codewire's own API, dashboard and previews (see
+    `hosted-enforcement`).
 - **Gotchas:** a hosted policy is stored on the platform, a local one on the
   host. The same name in both is two policies.
 - **Observed:**
@@ -2754,6 +2755,14 @@ Issue: #4000.
     self-check reports that its direct connection got through and the
     Sandbox reads `FAILED_CLOSED`. Without this nothing shows the check
     can fail;
+  - a workload on `locked` calling Codewire's own API, dashboard or preview
+    hosts is refused at once and counted in the refusal log, while the
+    daemon's own paths (`cw shell`, `cw exec`, SSH and Mesh) keep working.
+    `cw` run inside that Sandbox reports in one line that the sandbox's
+    network policy doesn't allow Codewire's API and prints a `→` next step
+    naming the server host, without a bare connection error or timeout.
+    Under a policy made from `locked` that allows the server host, the same
+    `cw` command succeeds (#5565; not yet observed);
   - a Sandbox whose lockdown is not applied when it starts reads
     `FAILED_CLOSED` with `failure_code` `lockdown_not_applied`, in the API
     and in `cw info`: at once when it is bound at admission, and once the
@@ -2879,11 +2888,13 @@ Issue: #4000.
   - With hosted egress on, `UNCONFIRMED` on a running Sandbox is a finding,
     not a default. `NOT_ENFORCED` means the deployment has hosted egress
     off.
-  - A workload can use every path the daemon has. On `locked` it still
-    reaches what the platform's public gateway serves (the API, sign-in,
-    the dashboard, previews) and the relay. `locked` means the platform's
-    own services and nothing else; a walk that records "nothing can leave"
-    is wrong.
+  - Under `locked`, a workload in a hosted Sandbox cannot reach Codewire's
+    own API, sign-in, dashboard or preview hosts — only the daemon's own
+    control-plane paths (the binding, `cw-egress`, the in-cluster daemon
+    gateway and the relay) stay up so the Sandbox stays reachable from
+    outside with `cw shell`, `cw exec`, SSH and its Mesh network. A user who
+    wants `cw` or a workload inside the Sandbox to reach Codewire's API
+    creates a policy from `locked` and allows Codewire's hosts (#5565).
   - A status whose latest report is older than 15 minutes (three of
     cw-egress's 5-minute refreshes) reads `UNCONFIRMED`; do not trust a
     cached `ENFORCED`.
