@@ -2,7 +2,8 @@
    Primitives own the visuals; this sheet lays the pages out and styles only
    the Settings-specific rows. Every value is a design token. */
 [data-dashboard-app] .cw-settings-page { max-width: none; padding: 0; }
-[data-dashboard-app] .cw-settings-layout { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); min-height: calc(100vh - var(--console-header)); }
+[data-dashboard-app] .cw-settings-layout { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); min-height: calc(100dvh - var(--banner-offset) - var(--console-header)); }
+[data-dashboard-app] .cw-settings-layout > .cw-context-nav { position: sticky; top: calc(var(--banner-offset) + var(--console-header)); align-self: start; height: calc(100dvh - var(--banner-offset) - var(--console-header)); overflow-y: auto; overscroll-behavior: contain; }
 [data-dashboard-app] .cw-settings-content { display: grid; align-content: start; gap: var(--space-4); width: min(100%, var(--content-default)); min-width: 0; padding: var(--space-6) var(--space-6) var(--space-12); }
 [data-dashboard-app] .cw-settings-content > .cw-back-link { margin-bottom: var(--space-1); }
 [data-dashboard-app] .cw-settings-content > .cw-page-header { margin-bottom: 0; }
@@ -135,13 +136,12 @@
   [data-dashboard-app] .cw-personal-secrets-page [data-dialog-open] { display: none; }
 }
 
-@media (max-width: 48rem) {
-  [data-dashboard-app] .cw-settings-content :is(#security, #sign-in-methods, #sessions) { scroll-margin-top: calc(var(--console-header) + var(--space-3)); }
-}
+[data-dashboard-app] .cw-settings-content :is(section[id], li[id]) { scroll-margin-top: calc(var(--banner-offset) + var(--console-header) + var(--space-3)); }
 
 /* The context navigation is a strip above the content below 64rem. */
 @media (max-width: 64rem) {
   [data-dashboard-app] .cw-settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  [data-dashboard-app] .cw-settings-layout > .cw-context-nav { position: static; top: auto; height: auto; overflow: hidden; }
 }
 
 @media (max-width: 48rem) {

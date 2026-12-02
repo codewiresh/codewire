@@ -1166,6 +1166,8 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   padding: var(--space-5) var(--space-3);
   border-right: var(--border-width) solid var(--border-subtle);
   background: var(--bg-secondary);
+  scrollbar-color: var(--border-hover) transparent;
+  scrollbar-width: thin;
 }
 
 .cw-context-nav-heading {

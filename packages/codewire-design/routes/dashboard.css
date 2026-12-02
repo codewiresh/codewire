@@ -131,7 +131,7 @@
 .cw-account-name { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
 .cw-account-chevrons { width: var(--icon-size-sm); height: var(--icon-size-sm); color: var(--fg-tertiary); }
 
-.cw-console-header { position: relative; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: 1px solid var(--border-subtle); color: var(--fg-tertiary); }
+.cw-console-header { position: sticky; top: var(--banner-offset); z-index: 30; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: 1px solid var(--border-subtle); background: var(--bg-base); color: var(--fg-tertiary); }
 .cw-console-breadcrumb { display: flex; align-items: center; gap: var(--space-3); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-ui); }
 .cw-console-header strong { color: var(--fg-heading); font-weight: var(--weight-medium); }
 .cw-console-account { display: flex; align-items: center; gap: var(--space-4); }
