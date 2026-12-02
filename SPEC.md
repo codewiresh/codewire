@@ -176,10 +176,12 @@ its own. `cw create` reads flags and `codewire.yaml` instead, with its own
 lifetime syntax (`--ttl 1h30m`); every create meets the same project
 validation and the server's checks.
 
-An environment carries **labels** (#5804, not yet built): keys and values its
-users set to find and group environments, such as `team=search` or
-`job=nightly`. Codewire stores and returns them and never reads them to
-decide anything. The journey is
+An environment carries **labels** (#5804): keys and values its users set to
+find and group environments, such as `team=search` or `job=nightly`.
+Codewire stores and returns them and never reads them to decide anything.
+The API and the four SDKs take them; the `cw` commands below and local VMs
+are not yet built, and a local VM refuses a labels filter until they are.
+The journey is
 [docs/journeys/environment-labels.md](docs/journeys/environment-labels.md).
 - **Limits.** Up to 64 labels. A key is 1 to 63 characters of letters,
   digits, `-`, `_`, `.` and `/`, starting with a letter or a digit. A value is

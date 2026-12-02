@@ -114,6 +114,7 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(49, "hibernated_at", ZERO),
     field(50, "hibernate_reason", ZERO),
     field(51, "hibernate_fallback_reason", ZERO),
+    field(52, "labels", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
@@ -174,6 +175,7 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(5, "page_size", REJECTED),
             field(6, "page_token", REJECTED),
             field(7, "include_failed_creates", ZERO),
+            field(8, "labels", REJECTED),
         ],
     },
     MessageSemantics {
@@ -464,6 +466,10 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
     ),
     rpc(
         proto::ENVIRONMENT_SERVICE_SET_ENVIRONMENT_STARTUP_SCRIPT_SPEC,
+        RpcBehavior::UnimplementedPlatformOnly,
+    ),
+    rpc(
+        proto::ENVIRONMENT_SERVICE_UPDATE_ENVIRONMENT_LABELS_SPEC,
         RpcBehavior::UnimplementedPlatformOnly,
     ),
     rpc(

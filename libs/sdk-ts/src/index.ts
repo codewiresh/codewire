@@ -168,6 +168,7 @@ export type {
   EnvironmentSourcesUpdate,
   EnvironmentSourcesUpdateOutcome,
   StartupScriptUpdate,
+  UpdateEnvironmentLabelsRequest,
   UpdateEnvironmentSourcesRequest,
   IsolationTier,
   EnvironmentResources,

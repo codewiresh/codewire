@@ -1290,6 +1290,13 @@ impl proto::EnvironmentService for SupervisorRpc {
                 "local environment pagination is not supported",
             ));
         }
+        // Local VMs keep no labels until the supervisor stores them (#5804);
+        // ignoring the filter would list environments it doesn't match.
+        if !request.labels.is_empty() {
+            return Err(connectrpc::ConnectError::invalid_argument(
+                "a labels filter is not supported on local VMs yet",
+            ));
+        }
         let namespace = self.public_namespace_id().await?;
         require_namespace(namespace, request.org_id, true)?;
         let state_filter = match request.state.as_known() {
@@ -1803,6 +1810,14 @@ impl proto::EnvironmentService for SupervisorRpc {
         _request: ServiceRequest<'_, proto::SetEnvironmentStartupScriptRequest>,
     ) -> ServiceResult<proto::SetEnvironmentStartupScriptResponse> {
         // A local VM's setup is sealed per VM (#5949).
+        unsupported()
+    }
+
+    async fn update_environment_labels(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::UpdateEnvironmentLabelsRequest>,
+    ) -> ServiceResult<proto::UpdateEnvironmentLabelsResponse> {
         unsupported()
     }
 

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
+from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -99,6 +99,9 @@ class EnvironmentService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_environment_startup_script(self, request: SetEnvironmentStartupScriptRequest, ctx: RequestContext[SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse]) -> SetEnvironmentStartupScriptResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def update_environment_labels(self, request: UpdateEnvironmentLabelsRequest, ctx: RequestContext[UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse]) -> UpdateEnvironmentLabelsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_environment_trust_report(self, request: GetEnvironmentTrustReportRequest, ctx: RequestContext[GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse]) -> GetEnvironmentTrustReportResponse:
@@ -367,6 +370,16 @@ class EnvironmentServiceASGIApplication(ConnectASGIApplication[EnvironmentServic
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_environment_startup_script,
+                ),
+                "/codewire.v1.EnvironmentService/UpdateEnvironmentLabels": Endpoint.unary(
+                    method=MethodInfo(
+                        name="UpdateEnvironmentLabels",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=UpdateEnvironmentLabelsRequest,
+                        output=UpdateEnvironmentLabelsResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.update_environment_labels,
                 ),
                 "/codewire.v1.EnvironmentService/GetEnvironmentTrustReport": Endpoint.unary(
                     method=MethodInfo(
@@ -966,6 +979,26 @@ class EnvironmentServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def update_environment_labels(
+        self,
+        request: UpdateEnvironmentLabelsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdateEnvironmentLabelsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdateEnvironmentLabels",
+                service_name="codewire.v1.EnvironmentService",
+                input=UpdateEnvironmentLabelsRequest,
+                output=UpdateEnvironmentLabelsResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def get_environment_trust_report(
         self,
         request: GetEnvironmentTrustReportRequest,
@@ -1261,6 +1294,9 @@ class EnvironmentServiceSync(Protocol):
     def set_environment_startup_script(self, request: SetEnvironmentStartupScriptRequest, ctx: RequestContext[SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse]) -> SetEnvironmentStartupScriptResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def update_environment_labels(self, request: UpdateEnvironmentLabelsRequest, ctx: RequestContext[UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse]) -> UpdateEnvironmentLabelsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def get_environment_trust_report(self, request: GetEnvironmentTrustReportRequest, ctx: RequestContext[GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse]) -> GetEnvironmentTrustReportResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1525,6 +1561,16 @@ class EnvironmentServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_environment_startup_script,
+                ),
+                "/codewire.v1.EnvironmentService/UpdateEnvironmentLabels": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="UpdateEnvironmentLabels",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=UpdateEnvironmentLabelsRequest,
+                        output=UpdateEnvironmentLabelsResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.update_environment_labels,
                 ),
                 "/codewire.v1.EnvironmentService/GetEnvironmentTrustReport": EndpointSync.unary(
                     method=MethodInfo(
@@ -2097,6 +2143,25 @@ class EnvironmentServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.EnvironmentService",
                 input=SetEnvironmentStartupScriptRequest,
                 output=SetEnvironmentStartupScriptResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def update_environment_labels(
+        self,
+        request: UpdateEnvironmentLabelsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdateEnvironmentLabelsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdateEnvironmentLabels",
+                service_name="codewire.v1.EnvironmentService",
+                input=UpdateEnvironmentLabelsRequest,
+                output=UpdateEnvironmentLabelsResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

@@ -140,6 +140,9 @@ type EnvironmentData struct {
 	// false the timeout is kept but not enforced.
 	// Nil from a server older than the field.
 	IdleStopEnforced *bool `json:"idle_stop_enforced,omitempty"`
+	// Labels are the keys and values its users set to find and group it;
+	// empty, never nil, when it has none.
+	Labels map[string]string `json:"labels"`
 	// IdleSuspendSeconds is how long a standard environment may have no
 	// activity before its VM pauses inside its Pod; 0 never.
 	IdleSuspendSeconds int64 `json:"idle_suspend_seconds"`
@@ -258,6 +261,20 @@ type CreateEnvironmentBody struct {
 	// NetworkPolicy selects an organization network policy; nil is open,
 	// the default.
 	NetworkPolicy *string `json:"network_policy,omitempty"`
+	// Labels are the environment's labels: up to 64; a key is 1 to 63
+	// letters, digits, '-', '_', '.' or '/', starting with a letter or digit;
+	// a value is up to 256 characters with no control characters.
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// UpdateEnvironmentLabelsBody changes an environment's labels in one
+// transaction: Set adds or changes keys and Remove removes them, and a key in
+// both is refused. With Replace, Set becomes the whole set and Remove must be
+// empty.
+type UpdateEnvironmentLabelsBody struct {
+	Set     map[string]string `json:"set,omitempty"`
+	Remove  []string          `json:"remove,omitempty"`
+	Replace bool              `json:"replace,omitempty"`
 }
 
 // StartupScriptUpdate is the result of saving an environment's startup script.
@@ -339,6 +356,9 @@ type ListEnvironmentsParams struct {
 	Type             *string `form:"type,omitempty" json:"type,omitempty"`
 	State            *string `form:"state,omitempty" json:"state,omitempty"`
 	IncludeDestroyed *bool   `form:"include_destroyed,omitempty" json:"include_destroyed,omitempty"`
+	// Labels lists only environments that have every one of these labels;
+	// empty filters nothing.
+	Labels map[string]string `form:"-" json:"labels,omitempty"`
 }
 
 // Preset is the SDK-owned public representation of a preset.

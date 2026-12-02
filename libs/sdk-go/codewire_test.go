@@ -38,6 +38,7 @@ type environmentServiceHandler struct {
 	start         func(context.Context, *connect.Request[codewirev1.StartEnvironmentRequest]) (*connect.Response[codewirev1.StartEnvironmentResponse], error)
 	updateSources func(context.Context, *connect.Request[codewirev1.UpdateEnvironmentSourcesRequest]) (*connect.Response[codewirev1.UpdateEnvironmentSourcesResponse], error)
 	startupScript func(context.Context, *connect.Request[codewirev1.SetEnvironmentStartupScriptRequest]) (*connect.Response[codewirev1.SetEnvironmentStartupScriptResponse], error)
+	updateLabels  func(context.Context, *connect.Request[codewirev1.UpdateEnvironmentLabelsRequest]) (*connect.Response[codewirev1.UpdateEnvironmentLabelsResponse], error)
 }
 
 func (h environmentServiceHandler) ListEnvironments(ctx context.Context, req *connect.Request[codewirev1.ListEnvironmentsRequest]) (*connect.Response[codewirev1.ListEnvironmentsResponse], error) {
@@ -105,6 +106,12 @@ func (h environmentServiceHandler) SetEnvironmentStartupScript(ctx context.Conte
 		return h.startupScript(ctx, req)
 	}
 	return h.UnimplementedEnvironmentServiceHandler.SetEnvironmentStartupScript(ctx, req)
+}
+func (h environmentServiceHandler) UpdateEnvironmentLabels(ctx context.Context, req *connect.Request[codewirev1.UpdateEnvironmentLabelsRequest]) (*connect.Response[codewirev1.UpdateEnvironmentLabelsResponse], error) {
+	if h.updateLabels != nil {
+		return h.updateLabels(ctx, req)
+	}
+	return h.UnimplementedEnvironmentServiceHandler.UpdateEnvironmentLabels(ctx, req)
 }
 
 type execServiceHandler struct {
@@ -2174,6 +2181,7 @@ func environmentProto(data codewire.EnvironmentData) *codewirev1.Environment {
 		DeletionRequestedAt: testTimestampPointer(data.DeletionRequestedAt), DeletionGraceUntil: testTimestampPointer(data.DeletionGraceUntil),
 		PresetName: valueOrEmpty(data.PresetName), Network: valueOrEmpty(data.Network),
 		OperationGeneration: data.OperationGeneration, SourceSelection: testSourceSelection(data.SourceSelection),
+		Labels: data.Labels,
 	}
 }
 

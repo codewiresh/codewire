@@ -99,6 +99,9 @@ const (
 	// EnvironmentServiceSetEnvironmentStartupScriptProcedure is the fully-qualified name of the
 	// EnvironmentService's SetEnvironmentStartupScript RPC.
 	EnvironmentServiceSetEnvironmentStartupScriptProcedure = "/codewire.v1.EnvironmentService/SetEnvironmentStartupScript"
+	// EnvironmentServiceUpdateEnvironmentLabelsProcedure is the fully-qualified name of the
+	// EnvironmentService's UpdateEnvironmentLabels RPC.
+	EnvironmentServiceUpdateEnvironmentLabelsProcedure = "/codewire.v1.EnvironmentService/UpdateEnvironmentLabels"
 	// EnvironmentServiceGetEnvironmentTrustReportProcedure is the fully-qualified name of the
 	// EnvironmentService's GetEnvironmentTrustReport RPC.
 	EnvironmentServiceGetEnvironmentTrustReportProcedure = "/codewire.v1.EnvironmentService/GetEnvironmentTrustReport"
@@ -183,6 +186,10 @@ type EnvironmentServiceClient interface {
 	// start. It changes no other saved setting and is audited without the
 	// script's text.
 	SetEnvironmentStartupScript(context.Context, *connect.Request[v1.SetEnvironmentStartupScriptRequest]) (*connect.Response[v1.SetEnvironmentStartupScriptResponse], error)
+	// Sets and removes the environment's labels in one transaction, so two
+	// callers changing different keys keep each other's changes. Needs the
+	// access that stopping the environment needs (SPEC.md, "Environments").
+	UpdateEnvironmentLabels(context.Context, *connect.Request[v1.UpdateEnvironmentLabelsRequest]) (*connect.Response[v1.UpdateEnvironmentLabelsResponse], error)
 	GetEnvironmentTrustReport(context.Context, *connect.Request[v1.GetEnvironmentTrustReportRequest]) (*connect.Response[v1.GetEnvironmentTrustReportResponse], error)
 	// The SSH host public key the daemon of the environment's currently bound
 	// Pod recorded, for the client's known_hosts. A released or replaced Pod's
@@ -349,6 +356,12 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentStartupScript")),
 			connect.WithClientOptions(opts...),
 		),
+		updateEnvironmentLabels: connect.NewClient[v1.UpdateEnvironmentLabelsRequest, v1.UpdateEnvironmentLabelsResponse](
+			httpClient,
+			baseURL+EnvironmentServiceUpdateEnvironmentLabelsProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("UpdateEnvironmentLabels")),
+			connect.WithClientOptions(opts...),
+		),
 		getEnvironmentTrustReport: connect.NewClient[v1.GetEnvironmentTrustReportRequest, v1.GetEnvironmentTrustReportResponse](
 			httpClient,
 			baseURL+EnvironmentServiceGetEnvironmentTrustReportProcedure,
@@ -448,6 +461,7 @@ type environmentServiceClient struct {
 	setEnvironmentIdleHibernate   *connect.Client[v1.SetEnvironmentIdleHibernateRequest, v1.SetEnvironmentIdleHibernateResponse]
 	hibernateEnvironment          *connect.Client[v1.HibernateEnvironmentRequest, v1.HibernateEnvironmentResponse]
 	setEnvironmentStartupScript   *connect.Client[v1.SetEnvironmentStartupScriptRequest, v1.SetEnvironmentStartupScriptResponse]
+	updateEnvironmentLabels       *connect.Client[v1.UpdateEnvironmentLabelsRequest, v1.UpdateEnvironmentLabelsResponse]
 	getEnvironmentTrustReport     *connect.Client[v1.GetEnvironmentTrustReportRequest, v1.GetEnvironmentTrustReportResponse]
 	getEnvironmentHostKey         *connect.Client[v1.GetEnvironmentHostKeyRequest, v1.GetEnvironmentHostKeyResponse]
 	getEnvironmentDaemonStatus    *connect.Client[v1.GetEnvironmentDaemonStatusRequest, v1.GetEnvironmentDaemonStatusResponse]
@@ -571,6 +585,11 @@ func (c *environmentServiceClient) SetEnvironmentStartupScript(ctx context.Conte
 	return c.setEnvironmentStartupScript.CallUnary(ctx, req)
 }
 
+// UpdateEnvironmentLabels calls codewire.v1.EnvironmentService.UpdateEnvironmentLabels.
+func (c *environmentServiceClient) UpdateEnvironmentLabels(ctx context.Context, req *connect.Request[v1.UpdateEnvironmentLabelsRequest]) (*connect.Response[v1.UpdateEnvironmentLabelsResponse], error) {
+	return c.updateEnvironmentLabels.CallUnary(ctx, req)
+}
+
 // GetEnvironmentTrustReport calls codewire.v1.EnvironmentService.GetEnvironmentTrustReport.
 func (c *environmentServiceClient) GetEnvironmentTrustReport(ctx context.Context, req *connect.Request[v1.GetEnvironmentTrustReportRequest]) (*connect.Response[v1.GetEnvironmentTrustReportResponse], error) {
 	return c.getEnvironmentTrustReport.CallUnary(ctx, req)
@@ -675,6 +694,10 @@ type EnvironmentServiceHandler interface {
 	// start. It changes no other saved setting and is audited without the
 	// script's text.
 	SetEnvironmentStartupScript(context.Context, *connect.Request[v1.SetEnvironmentStartupScriptRequest]) (*connect.Response[v1.SetEnvironmentStartupScriptResponse], error)
+	// Sets and removes the environment's labels in one transaction, so two
+	// callers changing different keys keep each other's changes. Needs the
+	// access that stopping the environment needs (SPEC.md, "Environments").
+	UpdateEnvironmentLabels(context.Context, *connect.Request[v1.UpdateEnvironmentLabelsRequest]) (*connect.Response[v1.UpdateEnvironmentLabelsResponse], error)
 	GetEnvironmentTrustReport(context.Context, *connect.Request[v1.GetEnvironmentTrustReportRequest]) (*connect.Response[v1.GetEnvironmentTrustReportResponse], error)
 	// The SSH host public key the daemon of the environment's currently bound
 	// Pod recorded, for the client's known_hosts. A released or replaced Pod's
@@ -837,6 +860,12 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentStartupScript")),
 		connect.WithHandlerOptions(opts...),
 	)
+	environmentServiceUpdateEnvironmentLabelsHandler := connect.NewUnaryHandler(
+		EnvironmentServiceUpdateEnvironmentLabelsProcedure,
+		svc.UpdateEnvironmentLabels,
+		connect.WithSchema(environmentServiceMethods.ByName("UpdateEnvironmentLabels")),
+		connect.WithHandlerOptions(opts...),
+	)
 	environmentServiceGetEnvironmentTrustReportHandler := connect.NewUnaryHandler(
 		EnvironmentServiceGetEnvironmentTrustReportProcedure,
 		svc.GetEnvironmentTrustReport,
@@ -955,6 +984,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceHibernateEnvironmentHandler.ServeHTTP(w, r)
 		case EnvironmentServiceSetEnvironmentStartupScriptProcedure:
 			environmentServiceSetEnvironmentStartupScriptHandler.ServeHTTP(w, r)
+		case EnvironmentServiceUpdateEnvironmentLabelsProcedure:
+			environmentServiceUpdateEnvironmentLabelsHandler.ServeHTTP(w, r)
 		case EnvironmentServiceGetEnvironmentTrustReportProcedure:
 			environmentServiceGetEnvironmentTrustReportHandler.ServeHTTP(w, r)
 		case EnvironmentServiceGetEnvironmentHostKeyProcedure:
@@ -1072,6 +1103,10 @@ func (UnimplementedEnvironmentServiceHandler) HibernateEnvironment(context.Conte
 
 func (UnimplementedEnvironmentServiceHandler) SetEnvironmentStartupScript(context.Context, *connect.Request[v1.SetEnvironmentStartupScriptRequest]) (*connect.Response[v1.SetEnvironmentStartupScriptResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.SetEnvironmentStartupScript is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) UpdateEnvironmentLabels(context.Context, *connect.Request[v1.UpdateEnvironmentLabelsRequest]) (*connect.Response[v1.UpdateEnvironmentLabelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.UpdateEnvironmentLabels is not implemented"))
 }
 
 func (UnimplementedEnvironmentServiceHandler) GetEnvironmentTrustReport(context.Context, *connect.Request[v1.GetEnvironmentTrustReportRequest]) (*connect.Response[v1.GetEnvironmentTrustReportResponse], error) {

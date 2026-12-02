@@ -354,6 +354,39 @@ memory: "8Gi"
 }
 
 #[test]
+fn a_create_carries_its_labels_and_is_refused_whole_over_a_limit() {
+    let request = |labels: Vec<(String, String)>| proto::CreateEnvironmentRequest {
+        project_spec: Some(codewire_project_proto::to_proto(
+            codewire_project::ProjectSpec::default(),
+        ))
+        .into(),
+        labels: labels.into_iter().collect(),
+        ..Default::default()
+    };
+    let body = create_body(request(vec![("team".into(), "search".into())])).unwrap();
+    assert_eq!(
+        body.labels.into_iter().collect::<Vec<_>>(),
+        [("team".to_owned(), "search".to_owned())]
+    );
+    let over = (0..65).map(|i| (format!("k{i}"), String::new())).collect();
+    let AppError::Validation { errors } = create_body(request(over)).unwrap_err() else {
+        panic!("65 labels are a validation error");
+    };
+    assert!(errors[0].message.contains("64"), "{}", errors[0].message);
+
+    let mut environment = test_environment("running", true);
+    environment.labels.insert("team".into(), "search".into());
+    let wire = proto_environment(
+        environment,
+        NetworkPolicyFlags::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(wire.labels.get("team").map(String::as_str), Some("search"));
+    assert_eq!(wire.labels.len(), 1);
+}
+
+#[test]
 fn prepare_connect_stream_preserves_one_recorded_sequence() {
     let repo = "https://example.test/acme/repo";
     let events = [
@@ -724,6 +757,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         network_failure: None,
         ports: Vec::new(),
         network_policy: None,
+        labels: Default::default(),
     }
 }
 

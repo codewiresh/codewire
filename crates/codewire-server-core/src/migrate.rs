@@ -65,6 +65,7 @@ mod tests {
     mod environment_error_code;
     mod environment_idle_stop;
     mod environment_idle_suspend;
+    mod environment_labels;
     mod environment_mesh;
     mod environment_quota_defaults;
     mod environment_runtime_profile;
@@ -134,9 +135,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0079.
+    // (which equals the 41-migration history it replaced), 0002 to 0080.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "a6bcd5ccec41fe813504d5eed54717d61f93c6503d44cffe04bd55756a56cbf2";
+        "a00e1060e9a98d725fc40c6a7574f16fcf936c46257264cbe240536b098754fd";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -316,6 +317,8 @@ mod tests {
     const APPLIED_SETUP_OWNER_WORKFLOW_RUN_CHECKSUM: &str = "ae7967fcbad2606612c84ecda09f5e98c34d1e7d9375e3c5f333efd98639290bbdec9d45529217de2148c5e16f815731";
     // SHA-384 of 0079_cloud_activation.sql (open sign-up + capacity-gated activation).
     const APPLIED_CLOUD_ACTIVATION_CHECKSUM: &str = "6fb7ea7b3432f2104166b13d3419504de87366956f886c07e249ec73ba8238b5066c28e425f36df76f27d2a05c6b1690";
+    // SHA-384 of 0080_environment_labels.sql (#5804).
+    const APPLIED_ENVIRONMENT_LABELS_CHECKSUM: &str = "b6439a8ce1e353ff5d77088459e39f0833401a3303d4afb379a946ac1a16279a0ce674207e0e606f6cee21c62b013575";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1476,6 +1479,7 @@ mod tests {
             (77, APPLIED_NODE_MAINTENANCE_HIBERNATE_CHECKSUM),
             (78, APPLIED_SETUP_OWNER_WORKFLOW_RUN_CHECKSUM),
             (79, APPLIED_CLOUD_ACTIVATION_CHECKSUM),
+            (80, APPLIED_ENVIRONMENT_LABELS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1506,13 +1510,13 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 79
+                first.len() == 80
                     && first.iter().map(|migration| migration.0).eq([
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                         22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
                         60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
-                        79
+                        79, 80
                     ])
                     && first.iter().all(|migration| migration.2)
             );

@@ -70,6 +70,10 @@ service EnvironmentService {
   // start. It changes no other saved setting and is audited without the
   // script's text.
   rpc SetEnvironmentStartupScript(SetEnvironmentStartupScriptRequest) returns (SetEnvironmentStartupScriptResponse);
+  // Sets and removes the environment's labels in one transaction, so two
+  // callers changing different keys keep each other's changes. Needs the
+  // access that stopping the environment needs (SPEC.md, "Environments").
+  rpc UpdateEnvironmentLabels(UpdateEnvironmentLabelsRequest) returns (UpdateEnvironmentLabelsResponse);
   rpc GetEnvironmentTrustReport(GetEnvironmentTrustReportRequest) returns (GetEnvironmentTrustReportResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -237,6 +241,9 @@ message Environment {
   // cold disk boot (processes lost, files kept); cleared on the next start or
   // stop. Empty otherwise.
   string hibernate_fallback_reason = 51;
+  // Keys and values its users set to find and group it (#5804). Codewire
+  // never reads them to decide anything. Empty when it has none.
+  map<string, string> labels = 52;
 }
 
 // The host an environment runs on, as it is now.
@@ -286,6 +293,9 @@ message ListEnvironmentsRequest {
   // are destroyed and hold nothing. A caller that resolves a name against
   // the list leaves this unset.
   bool include_failed_creates = 7;
+  // List an environment only when it has every given key with the given
+  // value. Empty filters nothing.
+  map<string, string> labels = 8;
 }
 
 message ListEnvironmentsResponse {
@@ -351,6 +361,10 @@ message CreateEnvironmentRequest {
   // Absent: a fork takes its snapshot's timeout, and any other create is off.
   // Refused on any other runtime profile, or when <= idle_suspend_seconds.
   optional int32 idle_hibernate_seconds = 38;
+  // Its labels: up to 64; a key is 1 to 63 letters, digits, '-', '_', '.' or
+  // '/', starting with a letter or digit; a value is up to 256 characters with
+  // no control characters. A create from a snapshot takes only these.
+  map<string, string> labels = 39;
 }
 
 // An environment's placement (#3609). Exactly one field is set.
@@ -684,6 +698,24 @@ message SetEnvironmentStartupScriptResponse {
   bool changed = 1;
   // The environment's state when the script was saved: running or stopped.
   EnvironmentState state = 2;
+}
+
+message UpdateEnvironmentLabelsRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  // Keys to add or change, with their values.
+  map<string, string> set = 3;
+  // Keys to remove; a key it does not have is ignored. A key both here and in
+  // `set` is refused.
+  repeated string remove = 4;
+  // `set` becomes the whole set of labels; refused with any `remove`.
+  bool replace = 5;
+}
+
+message UpdateEnvironmentLabelsResponse {
+  // The environment's labels after the change. The limits apply to these,
+  // and a request that would break one changes nothing.
+  map<string, string> labels = 1;
 }
 
 enum AccessPermission {

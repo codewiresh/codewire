@@ -37,6 +37,7 @@ from codewire.v1.environment_pb2 import (
     StartEnvironmentRequest,
     StopEnvironmentRequest,
     SuspendEnvironmentRequest,
+    UpdateEnvironmentLabelsRequest,
     UpdateEnvironmentSourcesRequest,
     IsolationTier,
 )
@@ -95,6 +96,7 @@ class Environments:
         network: str | None = None,
         source_snapshot_id: str | None = None,
         network_policy: str | None = None,
+        labels: dict[str, str] | None = None,
         wait: bool = False,
         wait_timeout: float = 300,
     ) -> Environment:
@@ -138,6 +140,8 @@ class Environments:
             if not isinstance(network_policy, str) or not network_policy:
                 raise ValueError("codewire: network_policy must be a nonempty policy reference")
             request.network_policy = network_policy
+        if labels is not None:
+            request.labels.update(labels)
         request.project_spec.CopyFrom(project_spec_from_dict(project_spec))
         if request.project_spec.HasField("credentials") != request.HasField("expected_profile_revision"):
             raise ValueError("codewire: credential profile selection requires its exact revision")
@@ -208,14 +212,24 @@ class Environments:
         return startup_script_update_to_dict(response)
 
     def list(
-        self, *, type: str | None = None, state: str | None = None
+        self,
+        *,
+        type: str | None = None,
+        state: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> list[Environment]:
-        """List environments, optionally filtered by type or state."""
+        """List environments, optionally filtered by type, state or labels.
+
+        With ``labels``, an environment is listed only when it has every given
+        key with the given value.
+        """
         request = ListEnvironmentsRequest(org_id=self._context.resolve_org_id())
         if type is not None:
             request.type = type
         if state is not None:
             request.state = _environment_state(state)
+        if labels is not None:
+            request.labels.update(labels)
         environments: list[Environment] = []
         page_token = ""
         while True:
@@ -229,6 +243,32 @@ class Environments:
             page_token = response.next_page_token
             if not page_token:
                 return environments
+
+    def update_labels(
+        self,
+        env_id: str,
+        set: dict[str, str] | None = None,
+        remove: list[str] | None = None,
+        replace: bool = False,
+    ) -> dict[str, str]:
+        """Set and remove the environment's labels in one change.
+
+        With ``replace``, ``set`` becomes the whole set and ``remove`` must be
+        empty; a key both set and removed is refused. Returns the labels the
+        change leaves. A change over a limit is refused whole.
+        """
+        assert_environment_converter_coverage()
+        request = UpdateEnvironmentLabelsRequest(
+            org_id=self._context.resolve_org_id(),
+            environment_id=env_id,
+            replace=explicit_bool(replace, "replace"),
+        )
+        if set is not None:
+            request.set.update(set)
+        if remove is not None:
+            request.remove.extend(remove)
+        response = self._context.unary(self._client.update_environment_labels, request)
+        return dict(response.labels)
 
     def get(self, env_id: str) -> Environment:
         """Fetch a single environment by ID."""

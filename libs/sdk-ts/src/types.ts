@@ -163,6 +163,8 @@ export interface EnvironmentData {
   /** The network policy it selects, and what enforces it; absent while the
    * deployment's platform network policies are off. */
   network_policy?: EnvironmentNetworkPolicy;
+  /** Keys and values its users set to find and group it; empty when none. */
+  labels?: Record<string, string>;
 }
 
 export interface EnvironmentResources {
@@ -257,6 +259,20 @@ export interface CreateEnvironmentRequest {
   source_snapshot_id?: string | null;
   /** The organization network policy to select; none is `open`, the default. */
   network_policy?: string | null;
+  /** Its labels: up to 64; a key is 1 to 63 letters, digits, `-`, `_`, `.`
+   * or `/`, starting with a letter or digit; a value is up to 256 characters
+   * with no control characters. */
+  labels?: Record<string, string>;
+}
+
+/** A change to an environment's labels, applied in one transaction: `set`
+ * adds or changes keys and `remove` removes them, and a key in both is
+ * refused. With `replace`, `set` becomes the whole set and `remove` must be
+ * empty. */
+export interface UpdateEnvironmentLabelsRequest {
+  set?: Record<string, string>;
+  remove?: string[];
+  replace?: boolean;
 }
 
 export type NetworkAttachmentState = "pending" | "attached" | "failed" | "revoked" | "unknown";
@@ -513,6 +529,8 @@ export interface ClientOptions {
 export interface ListEnvironmentsParams {
   type?: string;
   state?: string;
+  /** List only environments that have every one of these labels. */
+  labels?: Record<string, string>;
 }
 
 export interface FieldViolation {

@@ -39,6 +39,7 @@ mod credentials;
 pub mod cw_runtime;
 pub mod desktop;
 mod environment_idle;
+mod environment_settings;
 mod error;
 mod feedback;
 mod files;
@@ -132,10 +133,10 @@ pub use codewire_proto::codewire::v1::{
     StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamLogsRequest,
     StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse,
     UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateApiKeyRequest,
-    UpdateApiKeyResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse,
-    UploadFileHeader, UploadFilePartHeader, UploadFilePartRequest, UploadFilePartResponse,
-    UploadFileRequest, UploadFileResponse, WatchEnvironmentCreateRequest,
-    WatchEnvironmentCreateResponse,
+    UpdateApiKeyResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse,
+    UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, UploadFileHeader,
+    UploadFilePartHeader, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest,
+    UploadFileResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse,
 };
 pub use codewire_proto::codewire::v1::{
     AccessProfile, AccessProfileEntry, AccessProfileRevision, CreateAccessProfileRequest,
@@ -808,17 +809,6 @@ impl CodewireClient {
     ) -> Result<CancelEnvironmentDeletionResponse, ClientError> {
         self.environments
             .cancel_environment_deletion_with_options(request, self.auth_options().await?)
-            .await
-            .map(|response| response.into_owned())
-            .map_err(ClientError::from)
-    }
-
-    pub async fn extend_environment_ttl(
-        &self,
-        request: ExtendEnvironmentTtlRequest,
-    ) -> Result<ExtendEnvironmentTtlResponse, ClientError> {
-        self.environments
-            .extend_environment_ttl_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

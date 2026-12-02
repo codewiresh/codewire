@@ -79,6 +79,7 @@ pub(super) fn proto_environment(
         network_failure: proto_network_failure(environment.network_failure.as_deref())?.into(),
         network: environment.network.unwrap_or_default(),
         network_policy: network_policy.into(),
+        labels: environment.labels.into_iter().collect(),
         ports: environment
             .ports
             .into_iter()
@@ -91,4 +92,14 @@ pub(super) fn proto_environment(
         },
         ..Default::default()
     })
+}
+
+/// A wire map of labels, the last of any repeated key winning.
+pub(super) fn labels_from_view(
+    labels: &buffa::view::MapView<'_, &str, &str>,
+) -> crate::api::environment_labels::Labels {
+    labels
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
 }

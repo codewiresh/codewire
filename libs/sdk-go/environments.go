@@ -54,7 +54,7 @@ func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentB
 }
 
 // List returns environments for the configured organization, optionally
-// filtered by state/type.
+// filtered by state, type and labels.
 func (s *EnvironmentService) List(ctx context.Context, params *ListEnvironmentsParams) ([]*Environment, error) {
 	orgID, err := s.client.resolveOrgID()
 	if err != nil {
@@ -67,6 +67,7 @@ func (s *EnvironmentService) List(ctx context.Context, params *ListEnvironmentsP
 		if params.IncludeDestroyed != nil {
 			req.IncludeDestroyed = *params.IncludeDestroyed
 		}
+		req.Labels = copyLabels(params.Labels)
 	}
 	var environments []*Environment
 	for {
@@ -266,6 +267,27 @@ func (s *EnvironmentService) Resume(ctx context.Context, envID string) error {
 		OrgId: orgID, EnvironmentId: envID,
 	}))
 	return connectSDKError(err)
+}
+
+// UpdateLabels sets and removes an environment's labels in one change, or
+// with body.Replace makes body.Set the whole set, and returns the labels it
+// leaves. A change over a limit is refused whole.
+func (s *EnvironmentService) UpdateLabels(ctx context.Context, envID string, body UpdateEnvironmentLabelsBody) (map[string]string, error) {
+	if err := ensureEnvironmentConverterCoverage(); err != nil {
+		return nil, err
+	}
+	orgID, err := s.client.resolveOrgID()
+	if err != nil {
+		return nil, err
+	}
+	response, err := s.client.environments.UpdateEnvironmentLabels(ctx, connect.NewRequest(&codewirev1.UpdateEnvironmentLabelsRequest{
+		OrgId: orgID, EnvironmentId: envID, Set: copyLabels(body.Set),
+		Remove: append([]string(nil), body.Remove...), Replace: body.Replace,
+	}))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
+	return copyLabels(response.Msg.GetLabels()), nil
 }
 
 // UpdateEnvironmentSources replaces only application-secret sources and the

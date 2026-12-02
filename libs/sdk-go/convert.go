@@ -780,7 +780,18 @@ func createEnvironmentRequest(orgID string, body CreateEnvironmentBody) (*codewi
 		Network:                 valueOrEmpty(body.Network),
 		SourceSnapshotId:        valueOrEmpty(body.SourceSnapshotId),
 		NetworkPolicy:           valueOrEmpty(body.NetworkPolicy),
+		Labels:                  copyLabels(body.Labels),
 	}, nil
+}
+
+// copyLabels returns a copy of labels that is never nil, so an environment
+// with none reads as an empty map.
+func copyLabels(labels map[string]string) map[string]string {
+	copied := make(map[string]string, len(labels))
+	for key, value := range labels {
+		copied[key] = value
+	}
+	return copied
 }
 
 func fromProtoEnvironment(environment *codewirev1.Environment) (EnvironmentData, error) {
@@ -867,7 +878,7 @@ func fromProtoEnvironment(environment *codewirev1.Environment) (EnvironmentData,
 		IdleSuspendSeconds: int64(environment.GetIdleSuspendSeconds()), SuspendedAt: suspendedAt,
 		IdleHibernateSeconds: int64(environment.GetIdleHibernateSeconds()), HibernatedAt: hibernatedAt,
 		HibernateReason: stringPointer(environment.GetHibernateReason()), HibernateFallbackReason: stringPointer(environment.GetHibernateFallbackReason()),
-		Id: environment.GetId(), IsolationTier: isolation,
+		Id: environment.GetId(), IsolationTier: isolation, Labels: copyLabels(environment.GetLabels()),
 		MemoryMb: int64(environment.GetMemoryMb()), Name: stringPointer(environment.GetName()),
 		Network: stringPointer(environment.GetNetwork()), OrgId: environment.GetOrgId(), Ports: ports,
 		NetworkState:        networkAttachmentState(environment.GetNetworkState()),
@@ -1361,7 +1372,7 @@ func ensureEnvironmentConverterCoverage() error {
 		messages := codewirev1.File_codewire_v1_environment_proto.Messages()
 		environmentCoverageErr = ensureDescriptorCoverage("environment", messages.ByName("Environment"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "id", 2: "org_id", 3: "created_by", 4: "preset_id", 5: "type", 6: "name", 7: "state", 8: "desired_state", 9: "error_reason", 10: "recoverable", 11: "state_changed_at", 12: "retry_count", 13: "setup_phase", 14: "setup_complete", 15: "setup_error", 16: "ttl_seconds", 17: "shutdown_at", 18: "cpu_millicores", 19: "memory_mb", 20: "disk_gb", 21: "total_running_seconds", 22: "created_at", 23: "started_at", 24: "stopped_at", 25: "destroyed_at", 26: "protected", 27: "deletion_requested_at", 28: "deletion_grace_until", 29: "preset_name", 30: "network", 31: "ports", 32: "isolation_tier",
-			33: "operation_generation", 34: "source_selection", 35: "network_state", 36: "network_failure", 37: "error_code", 38: "network_policy", 39: "stop_reason", 40: "idle_stop_seconds", 41: "idle_stop_enforced", 43: "restarted_at", 44: "restart_cause", 45: "host", 46: "idle_suspend_seconds", 47: "suspended_at", 48: "idle_hibernate_seconds", 49: "hibernated_at", 50: "hibernate_reason", 51: "hibernate_fallback_reason",
+			33: "operation_generation", 34: "source_selection", 35: "network_state", 36: "network_failure", 37: "error_code", 38: "network_policy", 39: "stop_reason", 40: "idle_stop_seconds", 41: "idle_stop_enforced", 43: "restarted_at", 44: "restart_cause", 45: "host", 46: "idle_suspend_seconds", 47: "suspended_at", 48: "idle_hibernate_seconds", 49: "hibernated_at", 50: "hibernate_reason", 51: "hibernate_fallback_reason", 52: "labels",
 		})
 		if environmentCoverageErr != nil {
 			return
@@ -1370,7 +1381,7 @@ func ensureEnvironmentConverterCoverage() error {
 			// The SDK always names its organization by org_id, so organization (32) stays unset.
 			// It offers no placement on a host, which is a preview (#3609), and sends no
 			// request ID, so placement (34) and request_id (35) stay unset too.
-			1: "org_id", 2: "preset_id", 3: "name", 7: "ttl_seconds", 24: "isolation_tier", 25: "project_spec", 26: "expected_profile_revision", 27: "confirm_personal_credentials", 28: "confirm_personal_secrets", 29: "omit_application_previews", 30: "network", 31: "source_snapshot_id", 32: "organization", 33: "network_policy", 34: "placement", 35: "request_id", 36: "idle_stop_seconds", 37: "idle_suspend_seconds", 38: "idle_hibernate_seconds",
+			1: "org_id", 2: "preset_id", 3: "name", 7: "ttl_seconds", 24: "isolation_tier", 25: "project_spec", 26: "expected_profile_revision", 27: "confirm_personal_credentials", 28: "confirm_personal_secrets", 29: "omit_application_previews", 30: "network", 31: "source_snapshot_id", 32: "organization", 33: "network_policy", 34: "placement", 35: "request_id", 36: "idle_stop_seconds", 37: "idle_suspend_seconds", 38: "idle_hibernate_seconds", 39: "labels",
 		})
 		if environmentCoverageErr != nil {
 			return
@@ -1401,6 +1412,25 @@ func ensureEnvironmentConverterCoverage() error {
 		}
 		environmentCoverageErr = ensureDescriptorCoverage("set environment startup script response", messages.ByName("SetEnvironmentStartupScriptResponse"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "changed", 2: "state",
+		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("list environments request", messages.ByName("ListEnvironmentsRequest"), map[protoreflect.FieldNumber]protoreflect.Name{
+			// The SDK reads every page itself and never asks for failed creates.
+			1: "org_id", 2: "type", 3: "state", 4: "include_destroyed", 5: "page_size", 6: "page_token", 7: "include_failed_creates", 8: "labels",
+		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("update environment labels request", messages.ByName("UpdateEnvironmentLabelsRequest"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "org_id", 2: "environment_id", 3: "set", 4: "remove", 5: "replace",
+		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("update environment labels response", messages.ByName("UpdateEnvironmentLabelsResponse"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "labels",
 		})
 	})
 	return environmentCoverageErr

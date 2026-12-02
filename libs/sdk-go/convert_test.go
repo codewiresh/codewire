@@ -193,6 +193,7 @@ func TestEnvironmentConvertersGolden(t *testing.T) {
 		DeletionGraceUntil:  timestamppb.New(time.Date(2026, 3, 1, 0, 5, 0, 0, time.UTC)),
 		PresetName:          "Starter", Network: "tailnet",
 		OperationGeneration: profileRevision,
+		Labels:              map[string]string{"team": "search"},
 		SourceSelection: &codewirev1.EnvironmentSourceSelection{
 			Secrets:     &codewirev1.ProjectSecretBindings{Project: "platform:id:project-one", User: &platform},
 			Credentials: &codewirev1.ProjectCredentialBinding{Profile: "platform:id:profile-one"}, ProfileRevision: &profileRevision,
@@ -223,6 +224,7 @@ func TestEnvironmentConvertersGolden(t *testing.T) {
 			Credentials: &ProjectCredentialBinding{Profile: "platform:id:profile-one"}, ProfileRevision: &profileRevision,
 		},
 		TotalRunningSeconds: 123, TtlSeconds: testInt64Pointer(3600), Type: "sandbox",
+		Labels: map[string]string{"team": "search"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("converted environment mismatch (-want +got):\nwant: %#v\n got: %#v", want, got)

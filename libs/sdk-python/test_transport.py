@@ -312,6 +312,7 @@ class TransportTestCase(unittest.TestCase):
                 hibernate_fallback_reason="damaged-memory-file",
                 preset_name="Python",
                 network="net_1",
+                labels={"team": "search"},
                 ports=[
                     Port(
                         id="port_1",
@@ -371,6 +372,7 @@ class TransportTestCase(unittest.TestCase):
                 "hibernated_at": "2026-01-01T00:00:00Z",
                 "hibernate_reason": "idle",
                 "hibernate_fallback_reason": "damaged-memory-file",
+                "labels": {"team": "search"},
                 "ports": [
                     {
                         "id": "port_1",

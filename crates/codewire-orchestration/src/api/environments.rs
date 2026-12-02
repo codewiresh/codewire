@@ -133,6 +133,9 @@ pub struct Environment {
     /// and only while the deployment's platform network policies are on.
     #[serde(skip)]
     pub network_policy: Option<super::network_policies::EnvironmentPolicyView>,
+    /// Only the Connect API shows them (SPEC.md, "Environments").
+    #[serde(skip)]
+    pub labels: super::environment_labels::Labels,
 }
 
 /// Mirrors `api.EnvironmentPort`.
@@ -209,6 +212,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     COALESCE(b.setup_error, '') AS setup_error,
     e.ttl_seconds, e.shutdown_at, e.idle_stop_seconds, e.idle_suspend_seconds, e.suspended_at,
     e.idle_hibernate_seconds, e.hibernated_at, e.hibernate_reason, e.hibernate_fallback_reason,
+    e.labels,
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
@@ -262,6 +266,9 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         error_code: row.try_get("error_code")?,
         stop_reason: row.try_get("stop_reason")?,
         idle_stop_seconds: row.try_get("idle_stop_seconds")?,
+        labels: row
+            .try_get::<sqlx::types::Json<super::environment_labels::Labels>, _>("labels")?
+            .0,
         idle_suspend_seconds: row.try_get("idle_suspend_seconds")?,
         suspended_at: format_time_opt(
             row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("suspended_at")?
@@ -567,6 +574,9 @@ pub struct ListEnvironmentsQuery {
     /// after it destroyed them (#4482).
     #[serde(default)]
     pub include_failed_creates: bool,
+    /// List only environments that have every one of these labels.
+    #[serde(skip)]
+    pub labels: super::environment_labels::Labels,
 }
 
 /// How long a create the platform ended stays listed for a caller that asks
@@ -627,6 +637,10 @@ async fn list_environment_rows(
     }
     if st.is_some() {
         sql.push_str(&format!(" AND e.state = ${idx}"));
+        idx += 1;
+    }
+    if !q.labels.is_empty() {
+        sql.push_str(&format!(" AND e.labels @> ${idx}::jsonb"));
     }
     if !q.include_destroyed && st.is_none() {
         if q.include_failed_creates {
@@ -646,6 +660,9 @@ async fn list_environment_rows(
     }
     if let Some(s) = st {
         query = query.bind(s.to_string());
+    }
+    if !q.labels.is_empty() {
+        query = query.bind(sqlx::types::Json(&q.labels));
     }
 
     let rows = query.fetch_all(pool).await.map_err(|e| {
@@ -1835,6 +1852,7 @@ mod tests {
             network_failure: None,
             ports: Vec::new(),
             network_policy: None,
+            labels: Default::default(),
         };
         let v: serde_json::Value = serde_json::to_value(&env).unwrap();
         // Omitted optionals + empty ports, exactly like Go omitempty.

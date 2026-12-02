@@ -56,6 +56,7 @@ fn query(include_failed_creates: bool) -> ListEnvironmentsQuery {
         state: String::new(),
         include_destroyed: false,
         include_failed_creates,
+        labels: Default::default(),
     }
 }
 

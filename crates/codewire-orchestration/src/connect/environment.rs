@@ -30,6 +30,7 @@ use crate::api::environment_daemon::{
     EnvironmentDaemonStatus as ApiEnvironmentDaemonStatus, get_environment_daemon_logs_core,
     get_environment_daemon_status_core, repair_environment_daemon_core,
 };
+use crate::api::environment_labels::{LabelChange, update_environment_labels_core};
 use crate::api::environment_project_spec::get_environment_project_spec_core;
 use crate::api::environment_resize::{
     EnvironmentResizeDisruptionPolicy, EnvironmentResizeExecutionMode, EnvironmentResizeOperation,
@@ -109,6 +110,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                 state,
                 include_destroyed: request.include_destroyed,
                 include_failed_creates: request.include_failed_creates,
+                labels: labels_from_view(&request.labels),
             },
         )
         .await
@@ -734,6 +736,33 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         connectrpc::Response::ok(proto::SetEnvironmentStartupScriptResponse {
             changed: result.changed,
             state: state::proto_scriptable_state(result.state).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn update_environment_labels(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::UpdateEnvironmentLabelsRequest>,
+    ) -> ServiceResult<proto::UpdateEnvironmentLabelsResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let change = LabelChange {
+            set: labels_from_view(&request.set),
+            remove: request.remove.iter().map(|key| (*key).to_owned()).collect(),
+            replace: request.replace,
+        };
+        let labels = update_environment_labels_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            change,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        connectrpc::Response::ok(proto::UpdateEnvironmentLabelsResponse {
+            labels: labels.into_iter().collect(),
             ..Default::default()
         })
     }
@@ -1530,6 +1559,6 @@ fn environment_connect_error(
 mod state;
 use state::{api_environment_state, proto_environment_state};
 mod wire;
-use wire::proto_environment;
+use wire::{labels_from_view, proto_environment};
 #[cfg(test)]
 mod tests;

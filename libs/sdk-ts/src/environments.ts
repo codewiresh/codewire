@@ -34,6 +34,7 @@ import type {
   ListEnvironmentsParams,
   ResizeEnvironmentRequest,
   StartupScriptUpdate,
+  UpdateEnvironmentLabelsRequest,
   UpdateEnvironmentSourcesRequest,
 } from "./types.js";
 
@@ -83,7 +84,7 @@ export class Environments {
     }
   }
 
-  /** List environments, optionally filtered by type or state. */
+  /** List environments, optionally filtered by type, state or labels. */
   async list(params?: ListEnvironmentsParams): Promise<Environment[]> {
     try {
       const request = toProtoListEnvironmentsRequest(
@@ -253,6 +254,27 @@ export class Environments {
         orgId: resolveOrgId(this.orgId),
         environmentId: envId,
       });
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /** Set and remove an environment's labels in one change, or with `replace`
+   * make `set` the whole set, and return the labels it leaves. A change over
+   * a limit is refused whole. */
+  async updateLabels(
+    envId: string,
+    request: UpdateEnvironmentLabelsRequest,
+  ): Promise<Record<string, string>> {
+    try {
+      const response = await this.clients.environments.updateEnvironmentLabels({
+        orgId: resolveOrgId(this.orgId),
+        environmentId: envId,
+        set: { ...request.set },
+        remove: [...(request.remove ?? [])],
+        replace: request.replace ?? false,
+      });
+      return { ...response.labels };
     } catch (error) {
       throw mapConnectError(error);
     }

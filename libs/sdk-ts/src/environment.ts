@@ -84,6 +84,7 @@ export class Environment implements EnvironmentData {
   readonly preset_name: string | undefined;
   readonly operation_generation: bigint;
   readonly source_selection: EnvironmentSourceSelection | undefined;
+  readonly labels: Record<string, string>;
   readonly files: Files;
   readonly runtime: CwRuntime;
   readonly desktop: Desktop;
@@ -142,6 +143,7 @@ export class Environment implements EnvironmentData {
     this.preset_name = data.preset_name ?? undefined;
     this.operation_generation = data.operation_generation;
     this.source_selection = data.source_selection;
+    this.labels = { ...data.labels };
     this.runtime = new CwRuntime(clients.cwRuntime, clients.cwRuntimeUpdates, orgId, this.id);
     this.agents = new PlatformAgents(clients.environmentAgents, orgId, this.id);
     this.desktop = new Desktop(clients.desktop, orgId, this.id);

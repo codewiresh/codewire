@@ -95,6 +95,8 @@ pub struct CreateEnvironmentBody {
     pub request_id: Option<String>,
     /// The network policy to select (#4000); none is `open`, the default.
     pub network_policy: Option<String>,
+    /// Its labels. A create from a snapshot takes only these.
+    pub labels: super::environment_labels::Labels,
 }
 
 /// Mirrors `api.Preset` (the slice the create flow consumes; the full
@@ -832,10 +834,11 @@ async fn insert_environment(
              cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
              shutdown_at, project_spec, source_snapshot_id,
              runtime_backend, host_id, create_request_id, idle_stop_seconds,
-             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds)
+             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+             labels)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
              CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          RETURNING id"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
@@ -900,6 +903,7 @@ async fn insert_environment(
         .bind(&p.runtime.profile)
         .bind(idle_suspend_seconds)
         .bind(idle_hibernate_seconds)
+        .bind(sqlx::types::Json(&p.body.labels))
         .fetch_one(&mut *transaction)
         .await
         .map_err(insert_refused)?;
@@ -3065,6 +3069,52 @@ credentials: {profile: user/work}
             "{error:?}"
         );
         assert_eq!(fixture.environment_count().await, 2);
+        fixture.cleanup().await;
+    }
+
+    /// A create stores the labels its request names, and one that names none
+    /// has the empty set (#5804).
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_a_create_stores_its_labels() {
+        let fixture = QuotaFixture::new(2, 6).await;
+        let labels: super::super::environment_labels::Labels = [("team", "search"), ("job", "")]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        let labelled = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fixture.create(&CreateEnvironmentBody {
+                labels: labels.clone(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("the create finishes")
+        .unwrap();
+        assert_eq!(labelled.labels, labels);
+        let plain = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fixture.create(&CreateEnvironmentBody::default()),
+        )
+        .await
+        .expect("the create finishes")
+        .unwrap();
+        assert!(plain.labels.is_empty(), "{:?}", plain.labels);
+        let stored: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT labels FROM environments WHERE org_id = $1 ORDER BY labels = '{}'::jsonb",
+        )
+        .bind(&fixture.org_id)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            [
+                serde_json::json!({"team": "search", "job": ""}),
+                serde_json::json!({})
+            ]
+        );
         fixture.cleanup().await;
     }
 

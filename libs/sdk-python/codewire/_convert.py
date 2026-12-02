@@ -29,7 +29,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     44: "restart_cause", 45: "host", 46: "idle_suspend_seconds",
     47: "suspended_at", 48: "idle_hibernate_seconds",
     49: "hibernated_at", 50: "hibernate_reason",
-    51: "hibernate_fallback_reason",
+    51: "hibernate_fallback_reason", 52: "labels",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -48,6 +48,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     # takes its source snapshot's, otherwise off.
     37: "idle_suspend_seconds",
     38: "idle_hibernate_seconds",
+    39: "labels",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -66,6 +67,19 @@ _SOURCE_DESCRIPTOR_FIELDS = {
         1: "org_id", 2: "environment_id", 3: "startup_script",
     },
     "SetEnvironmentStartupScriptResponse": {1: "changed", 2: "state"},
+}
+
+_LABEL_DESCRIPTOR_FIELDS = {
+    # The SDK reads every page itself and never asks for destroyed
+    # environments or failed creates.
+    "ListEnvironmentsRequest": {
+        1: "org_id", 2: "type", 3: "state", 4: "include_destroyed", 5: "page_size",
+        6: "page_token", 7: "include_failed_creates", 8: "labels",
+    },
+    "UpdateEnvironmentLabelsRequest": {
+        1: "org_id", 2: "environment_id", 3: "set", 4: "remove", 5: "replace",
+    },
+    "UpdateEnvironmentLabelsResponse": {1: "labels"},
 }
 
 _PRESET_DESCRIPTOR_FIELDS = {
@@ -201,7 +215,9 @@ def assert_environment_converter_coverage() -> None:
     )
     from codewire.v1 import environment_pb2
 
-    for message_name, expected in _SOURCE_DESCRIPTOR_FIELDS.items():
+    for message_name, expected in {
+        **_SOURCE_DESCRIPTOR_FIELDS, **_LABEL_DESCRIPTOR_FIELDS
+    }.items():
         _assert_descriptor_coverage(
             message_name, getattr(environment_pb2, message_name).DESCRIPTOR, expected
         )
