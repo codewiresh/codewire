@@ -116,11 +116,11 @@ pub(super) fn api_key_metadata(command: &mut ApiKeyCommand) -> anyhow::Result<bo
         args.name.take(),
         "API key name",
         OutputFormat::Text,
-        "name the API key: `cw api-keys create NAME [--expires DAYS]`",
+        "name the API key: `cw api-keys create NAME [--expires DAYS|never] [--permission NAME]...`",
     )?);
     if guided && args.expires.is_none() {
         args.expires = Some(
-            [30, 90, 0][guided::choose(
+            [KeyExpiry::Days(30), KeyExpiry::Days(90), KeyExpiry::Never][guided::choose(
                 "When should this key expire?",
                 &[
                     Choice::new("30 days", ""),
@@ -391,7 +391,7 @@ mod tests {
         let ApiKeyCommand::Create(args) = command else {
             panic!("create");
         };
-        assert_eq!(args.expires, Some(365));
+        assert_eq!(args.expires, Some(KeyExpiry::Days(365)));
     }
 
     #[test]

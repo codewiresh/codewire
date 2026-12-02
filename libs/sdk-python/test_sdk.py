@@ -187,6 +187,7 @@ def _api_key(*, disabled: bool = False) -> ApiKey:
         name="test",
         key_prefix="cw_abc",
         scopes=[],
+        permissions=["write:environments", "delete:environments"],
         created_at=_timestamp("2026-01-01T00:00:00.987654321Z"),
     )
     if disabled:
@@ -229,7 +230,12 @@ class ApiKeyServiceFixture:
                     ),
                 ],
             )
-        return CreateApiKeyResponse(api_key=_api_key(), key="cw_abc123")
+        key = _api_key()
+        # Unset stands for the role's default here; a set is echoed back.
+        if request.HasField("permissions"):
+            del key.permissions[:]
+            key.permissions.extend(request.permissions.names)
+        return CreateApiKeyResponse(api_key=key, key="cw_abc123")
 
     def update_api_key(self, request, ctx):
         self._require_auth(ctx)
@@ -1029,9 +1035,19 @@ class SDKTestCase(unittest.TestCase):
     def test_api_keys(self):
         key = self.cw.api_keys.create(name="test")
         self.assertEqual(key["key"], "cw_abc123")
+        self.assertEqual(
+            key["permissions"], ["write:environments", "delete:environments"]
+        )
+        key = self.cw.api_keys.create(name="test", permissions=[])
+        self.assertEqual(key["permissions"], [])
+        key = self.cw.api_keys.create(name="test", permissions=["write:environments"])
+        self.assertEqual(key["permissions"], ["write:environments"])
 
         keys = self.cw.api_keys.list()
         self.assertEqual(len(keys), 1)
+        self.assertEqual(
+            keys[0]["permissions"], ["write:environments", "delete:environments"]
+        )
 
         self.cw.api_keys.delete("key_1")
 

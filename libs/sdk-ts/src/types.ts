@@ -238,6 +238,9 @@ export interface APIKeyData {
   last_used_at?: string | null;
   name: string;
   org_id: string;
+  /** What the key may change, such as `write:environments`. A key made
+   * before permissions existed lists every one. */
+  permissions: string[];
   scopes: string[];
   user_id: string;
 }
@@ -334,6 +337,10 @@ export interface UpdatePresetRequest {
 export interface CreateAPIKeyRequest {
   expires_in_days?: number | null;
   name?: string;
+  /** The permissions the key is made with. Unset means every permission
+   * your role allows, and `[]` means none. Every key can run commands, use
+   * files and run agents in the environments you can reach. */
+  permissions?: string[] | null;
   scopes?: string[] | null;
 }
 
@@ -349,6 +356,7 @@ export interface CreateAPIKeyResponse {
   last_used_at?: string | null;
   name: string;
   org_id: string;
+  permissions: string[];
   scopes: string[];
   user_id: string;
 }

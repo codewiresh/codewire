@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/api_key.proto.
  */
 export const file_codewire_v1_api_key: GenFile = /*@__PURE__*/
-  fileDesc("Chljb2Rld2lyZS92MS9hcGlfa2V5LnByb3RvEgtjb2Rld2lyZS52MSLdAgoGQXBpS2V5EgoKAmlkGAEgASgJEg8KB3VzZXJfaWQYAiABKAkSDgoGb3JnX2lkGAMgASgJEgwKBG5hbWUYBCABKAkSEgoKa2V5X3ByZWZpeBgFIAEoCRIOCgZzY29wZXMYBiADKAkSMAoMbGFzdF91c2VkX2F0GAcgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgpleHBpcmVzX2F0GAggASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIvCgtkaXNhYmxlZF9hdBgJIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLgoKY3JlYXRlZF9hdBgKIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFwoPY3JlYXRlZF9ieV9uYW1lGAsgASgJEhgKEGNyZWF0ZWRfYnlfZW1haWwYDCABKAkiSwoSTGlzdEFwaUtleXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCSJVChNMaXN0QXBpS2V5c1Jlc3BvbnNlEiUKCGFwaV9rZXlzGAEgAygLMhMuY29kZXdpcmUudjEuQXBpS2V5EhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSJ1ChNDcmVhdGVBcGlLZXlSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIMCgRuYW1lGAIgASgJEg4KBnNjb3BlcxgDIAMoCRIcCg9leHBpcmVzX2luX2RheXMYBCABKAVIAIgBAUISChBfZXhwaXJlc19pbl9kYXlzIk4KFENyZWF0ZUFwaUtleVJlc3BvbnNlEiQKB2FwaV9rZXkYASABKAsyEy5jb2Rld2lyZS52MS5BcGlLZXkSEAoDa2V5GAIgASgJQgOAAQEiWQoTVXBkYXRlQXBpS2V5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDgoGa2V5X2lkGAIgASgJEhUKCGRpc2FibGVkGAMgASgISACIAQFCCwoJX2Rpc2FibGVkIjwKFFVwZGF0ZUFwaUtleVJlc3BvbnNlEiQKB2FwaV9rZXkYASABKAsyEy5jb2Rld2lyZS52MS5BcGlLZXkiNQoTRGVsZXRlQXBpS2V5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDgoGa2V5X2lkGAIgASgJIhYKFERlbGV0ZUFwaUtleVJlc3BvbnNlMuUCCg1BcGlLZXlTZXJ2aWNlElUKC0xpc3RBcGlLZXlzEh8uY29kZXdpcmUudjEuTGlzdEFwaUtleXNSZXF1ZXN0GiAuY29kZXdpcmUudjEuTGlzdEFwaUtleXNSZXNwb25zZSIDkAIBElMKDENyZWF0ZUFwaUtleRIgLmNvZGV3aXJlLnYxLkNyZWF0ZUFwaUtleVJlcXVlc3QaIS5jb2Rld2lyZS52MS5DcmVhdGVBcGlLZXlSZXNwb25zZRJTCgxVcGRhdGVBcGlLZXkSIC5jb2Rld2lyZS52MS5VcGRhdGVBcGlLZXlSZXF1ZXN0GiEuY29kZXdpcmUudjEuVXBkYXRlQXBpS2V5UmVzcG9uc2USUwoMRGVsZXRlQXBpS2V5EiAuY29kZXdpcmUudjEuRGVsZXRlQXBpS2V5UmVxdWVzdBohLmNvZGV3aXJlLnYxLkRlbGV0ZUFwaUtleVJlc3BvbnNlQq4BCg9jb20uY29kZXdpcmUudjFCC0FwaUtleVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("Chljb2Rld2lyZS92MS9hcGlfa2V5LnByb3RvEgtjb2Rld2lyZS52MSLyAgoGQXBpS2V5EgoKAmlkGAEgASgJEg8KB3VzZXJfaWQYAiABKAkSDgoGb3JnX2lkGAMgASgJEgwKBG5hbWUYBCABKAkSEgoKa2V5X3ByZWZpeBgFIAEoCRIOCgZzY29wZXMYBiADKAkSMAoMbGFzdF91c2VkX2F0GAcgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgpleHBpcmVzX2F0GAggASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIvCgtkaXNhYmxlZF9hdBgJIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLgoKY3JlYXRlZF9hdBgKIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFwoPY3JlYXRlZF9ieV9uYW1lGAsgASgJEhgKEGNyZWF0ZWRfYnlfZW1haWwYDCABKAkSEwoLcGVybWlzc2lvbnMYDSADKAkiSwoSTGlzdEFwaUtleXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCSJVChNMaXN0QXBpS2V5c1Jlc3BvbnNlEiUKCGFwaV9rZXlzGAEgAygLMhMuY29kZXdpcmUudjEuQXBpS2V5EhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSKtAQoTQ3JlYXRlQXBpS2V5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDAoEbmFtZRgCIAEoCRIOCgZzY29wZXMYAyADKAkSHAoPZXhwaXJlc19pbl9kYXlzGAQgASgFSACIAQESNgoLcGVybWlzc2lvbnMYBSABKAsyIS5jb2Rld2lyZS52MS5BcGlLZXlQZXJtaXNzaW9uTGlzdEISChBfZXhwaXJlc19pbl9kYXlzIiUKFEFwaUtleVBlcm1pc3Npb25MaXN0Eg0KBW5hbWVzGAEgAygJIk4KFENyZWF0ZUFwaUtleVJlc3BvbnNlEiQKB2FwaV9rZXkYASABKAsyEy5jb2Rld2lyZS52MS5BcGlLZXkSEAoDa2V5GAIgASgJQgOAAQEiWQoTVXBkYXRlQXBpS2V5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDgoGa2V5X2lkGAIgASgJEhUKCGRpc2FibGVkGAMgASgISACIAQFCCwoJX2Rpc2FibGVkIjwKFFVwZGF0ZUFwaUtleVJlc3BvbnNlEiQKB2FwaV9rZXkYASABKAsyEy5jb2Rld2lyZS52MS5BcGlLZXkiNQoTRGVsZXRlQXBpS2V5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDgoGa2V5X2lkGAIgASgJIhYKFERlbGV0ZUFwaUtleVJlc3BvbnNlMuUCCg1BcGlLZXlTZXJ2aWNlElUKC0xpc3RBcGlLZXlzEh8uY29kZXdpcmUudjEuTGlzdEFwaUtleXNSZXF1ZXN0GiAuY29kZXdpcmUudjEuTGlzdEFwaUtleXNSZXNwb25zZSIDkAIBElMKDENyZWF0ZUFwaUtleRIgLmNvZGV3aXJlLnYxLkNyZWF0ZUFwaUtleVJlcXVlc3QaIS5jb2Rld2lyZS52MS5DcmVhdGVBcGlLZXlSZXNwb25zZRJTCgxVcGRhdGVBcGlLZXkSIC5jb2Rld2lyZS52MS5VcGRhdGVBcGlLZXlSZXF1ZXN0GiEuY29kZXdpcmUudjEuVXBkYXRlQXBpS2V5UmVzcG9uc2USUwoMRGVsZXRlQXBpS2V5EiAuY29kZXdpcmUudjEuRGVsZXRlQXBpS2V5UmVxdWVzdBohLmNvZGV3aXJlLnYxLkRlbGV0ZUFwaUtleVJlc3BvbnNlQq4BCg9jb20uY29kZXdpcmUudjFCC0FwaUtleVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
 
 /**
  * ApiKey is an organization-scoped API key. The secret material is
@@ -53,7 +53,7 @@ export type ApiKey = Message<"codewire.v1.ApiKey"> & {
   keyPrefix: string;
 
   /**
-   * Stored labels; not enforced by the auth layer today.
+   * Stored labels. They are never enforced and are not permissions.
    *
    * @generated from field: repeated string scopes = 6;
    */
@@ -96,6 +96,16 @@ export type ApiKey = Message<"codewire.v1.ApiKey"> & {
    * @generated from field: string created_by_email = 12;
    */
   createdByEmail: string;
+
+  /**
+   * What the key may change, such as `write:environments` or
+   * `manage:members`. A key made before permissions existed lists every
+   * one. Whatever it holds, every key may read the organization and use
+   * the environments its creator can reach.
+   *
+   * @generated from field: repeated string permissions = 13;
+   */
+  permissions: string[];
 };
 
 /**
@@ -178,6 +188,8 @@ export type CreateApiKeyRequest = Message<"codewire.v1.CreateApiKeyRequest"> & {
   name: string;
 
   /**
+   * Stored labels. They are never enforced and are not permissions.
+   *
    * @generated from field: repeated string scopes = 3;
    */
   scopes: string[];
@@ -188,6 +200,17 @@ export type CreateApiKeyRequest = Message<"codewire.v1.CreateApiKeyRequest"> & {
    * @generated from field: optional int32 expires_in_days = 4;
    */
   expiresInDays?: number | undefined;
+
+  /**
+   * The permissions the key is made with. Unset means every permission
+   * the caller's role allows; set with no names means none, a key that
+   * can still read the organization and use the environments its creator
+   * can reach. An unknown name is invalid_argument; a permission the
+   * caller's role lacks refuses the whole request with permission_denied.
+   *
+   * @generated from field: codewire.v1.ApiKeyPermissionList permissions = 5;
+   */
+  permissions?: ApiKeyPermissionList | undefined;
 };
 
 /**
@@ -196,6 +219,26 @@ export type CreateApiKeyRequest = Message<"codewire.v1.CreateApiKeyRequest"> & {
  */
 export const CreateApiKeyRequestSchema: GenMessage<CreateApiKeyRequest> = /*@__PURE__*/
   messageDesc(file_codewire_v1_api_key, 3);
+
+/**
+ * A set of API key permissions, as a message so that "none" can be told
+ * apart from "not given".
+ *
+ * @generated from message codewire.v1.ApiKeyPermissionList
+ */
+export type ApiKeyPermissionList = Message<"codewire.v1.ApiKeyPermissionList"> & {
+  /**
+   * @generated from field: repeated string names = 1;
+   */
+  names: string[];
+};
+
+/**
+ * Describes the message codewire.v1.ApiKeyPermissionList.
+ * Use `create(ApiKeyPermissionListSchema)` to create a new message.
+ */
+export const ApiKeyPermissionListSchema: GenMessage<ApiKeyPermissionList> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_api_key, 4);
 
 /**
  * @generated from message codewire.v1.CreateApiKeyResponse
@@ -221,7 +264,7 @@ export type CreateApiKeyResponse = Message<"codewire.v1.CreateApiKeyResponse"> &
  * Use `create(CreateApiKeyResponseSchema)` to create a new message.
  */
 export const CreateApiKeyResponseSchema: GenMessage<CreateApiKeyResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_api_key, 4);
+  messageDesc(file_codewire_v1_api_key, 5);
 
 /**
  * @generated from message codewire.v1.UpdateApiKeyRequest
@@ -251,7 +294,7 @@ export type UpdateApiKeyRequest = Message<"codewire.v1.UpdateApiKeyRequest"> & {
  * Use `create(UpdateApiKeyRequestSchema)` to create a new message.
  */
 export const UpdateApiKeyRequestSchema: GenMessage<UpdateApiKeyRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_api_key, 5);
+  messageDesc(file_codewire_v1_api_key, 6);
 
 /**
  * @generated from message codewire.v1.UpdateApiKeyResponse
@@ -268,7 +311,7 @@ export type UpdateApiKeyResponse = Message<"codewire.v1.UpdateApiKeyResponse"> &
  * Use `create(UpdateApiKeyResponseSchema)` to create a new message.
  */
 export const UpdateApiKeyResponseSchema: GenMessage<UpdateApiKeyResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_api_key, 6);
+  messageDesc(file_codewire_v1_api_key, 7);
 
 /**
  * @generated from message codewire.v1.DeleteApiKeyRequest
@@ -290,7 +333,7 @@ export type DeleteApiKeyRequest = Message<"codewire.v1.DeleteApiKeyRequest"> & {
  * Use `create(DeleteApiKeyRequestSchema)` to create a new message.
  */
 export const DeleteApiKeyRequestSchema: GenMessage<DeleteApiKeyRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_api_key, 7);
+  messageDesc(file_codewire_v1_api_key, 8);
 
 /**
  * @generated from message codewire.v1.DeleteApiKeyResponse
@@ -303,19 +346,17 @@ export type DeleteApiKeyResponse = Message<"codewire.v1.DeleteApiKeyResponse"> &
  * Use `create(DeleteApiKeyResponseSchema)` to create a new message.
  */
 export const DeleteApiKeyResponseSchema: GenMessage<DeleteApiKeyResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_api_key, 8);
+  messageDesc(file_codewire_v1_api_key, 9);
 
 /**
  * ApiKeyService manages organization-scoped API keys.
  *
  * API keys are also a credential: a `cw_`-prefixed key authenticates
- * requests to every codewire.v1 service (Authorization: Bearer). The
- * first key in an organization must therefore be created with a
- * session credential (dashboard or CLI login); after that, keys can
- * mint further keys within that organization. Only the SHA-256 hash
- * of a key is stored —
- * CreateApiKeyResponse.key is the one and only time the secret is
- * returned.
+ * requests to codewire.v1 services (Authorization: Bearer) with the
+ * permissions it was made with. A key is made only with a sign-in
+ * (dashboard or CLI login); a key can never make another. Only the
+ * SHA-256 hash of a key is stored — CreateApiKeyResponse.key is the
+ * one and only time the secret is returned.
  *
  * @generated from service codewire.v1.ApiKeyService
  */
@@ -333,7 +374,8 @@ export const ApiKeyService: GenService<{
   },
   /**
    * CreateApiKey mints a new key acting as the calling user. The raw
-   * secret is returned exactly once in CreateApiKeyResponse.key.
+   * secret is returned exactly once in CreateApiKeyResponse.key. An API
+   * key caller is refused with permission_denied.
    *
    * @generated from rpc codewire.v1.ApiKeyService.CreateApiKey
    */

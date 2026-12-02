@@ -139,6 +139,7 @@ const apiKeyDescriptorFields = new Map([
   [10, "created_at"],
   [11, "created_by_name"],
   [12, "created_by_email"],
+  [13, "permissions"],
 ]);
 
 function timestampString(value: Timestamp | undefined): string | undefined {
@@ -613,6 +614,7 @@ export function fromProtoAPIKey(value: ApiKey): APIKeyData {
     created_at: timestampString(value.createdAt) ?? "",
     created_by_name: optionalString(value.createdByName),
     created_by_email: optionalString(value.createdByEmail),
+    permissions: [...value.permissions],
   };
   if (value.disabledAt) apiKey.disabled = true;
   return apiKey;

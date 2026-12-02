@@ -1,7 +1,7 @@
 ---
 title: API keys
 description: Drive hosted sandboxes from CI or a script with an API key, JSON output and exit codes that fail the job.
-updated: 2026-10-26
+updated: 2026-12-02
 weight: 3
 aliases: ["/use-cases/ci-and-scripts", "/guides/scripts-and-ci"]
 ---
@@ -17,13 +17,40 @@ The output below is from a real run. Your IDs will differ.
 Once, from a signed-in terminal:
 
 ```sh
-cw api-keys create ci --expires 90
+cw api-keys create ci --expires 90 --permission write:environments
 ```
 
-`cw` prints the key once and nothing else, so you can pipe it straight into
-your CI system's secret store. The key acts in your current organization;
-`--expires 0` never expires. `cw api-keys list` and
-`cw api-keys delete KEY_ID` manage keys.
+`cw` prints the key once, and it is the only thing on standard output, so
+you can pipe it straight into your CI system's secret store. The key acts in
+your current organization; `--expires never` (or `0`) never expires. A key
+can't make another key.
+
+Every key can run commands, use files and run agents in the environments you
+can reach. Its permissions decide what else it may change; with no
+`--permission`, it gets every one your role allows, and `--no-permissions`
+gives it none:
+
+| Permission | Allows |
+| --- | --- |
+| `write:environments` | create, update, start, stop and resize environments, and share them |
+| `delete:environments` | delete environments |
+| `write:snapshots`, `delete:snapshots` | make and change snapshots; delete them |
+| `write:presets`, `delete:presets` | make and change presets; delete them |
+| `write:network_policies`, `delete:network_policies` | make and change network policies; delete them |
+| `manage:secrets` | the organization's secrets and secret projects |
+| `manage:mesh` | Mesh networks, groups, invites, nodes and their values |
+| `manage:hosts` | enroll, change and revoke hosts |
+| `manage:members` | invite and remove members and change their roles; owners and admins only |
+
+A key made before permissions existed has every one. A call the key's
+permissions don't allow fails with `api_key_permission_denied`, naming the
+permission.
+
+No key, whatever its permissions, can make, disable or delete keys, read or
+change your own secrets, credentials or Git identity, delete your account or
+the organization, accept invitations, or change billing. Those need your
+sign-in. `cw api-keys list` shows each key's permissions, expiry and last
+use, and `cw api-keys delete KEY_ID` deletes one.
 
 ## 2. Use it in the job
 

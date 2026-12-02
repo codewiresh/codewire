@@ -18,8 +18,8 @@ use codewire_proto::codewire::internal::v1::{
     mesh_coordinator_service_coordinate_request, mesh_coordinator_service_coordinate_response,
 };
 use codewire_proto::codewire::v1::{
-    DeleteMeshNetworkRequest, MeshNetworkServiceClient, MeshNodeServiceClient, OrgRole,
-    RevokeMeshNodeRequest,
+    ApiKeyPermissionList, DeleteMeshNetworkRequest, MeshNetworkServiceClient,
+    MeshNodeServiceClient, OrgRole, RevokeMeshNodeRequest,
 };
 use codewire_server_core::connect::InternalServiceLayer;
 use codewire_server_core::http::AppBuilder;
@@ -146,7 +146,8 @@ impl EnvironmentMeshService for EnvironmentMesh {
     }
 }
 
-/// Resolves `cw_owner` and `cw_member` API keys to the network's users.
+/// Resolves `cw_owner` and `cw_member` API keys, with every permission, to
+/// the network's users.
 struct Authorization(Arc<Mutex<Script>>);
 
 #[allow(refining_impl_trait)]
@@ -178,6 +179,14 @@ impl MeshAuthorizationService for Authorization {
                 org_id: request.view().org_id.to_owned(),
                 role: OrgRole::Member.into(),
                 credential_kind: MeshAuthorizationCredentialKind::ApiKey.into(),
+                api_key_permissions: Some(ApiKeyPermissionList {
+                    names: codewire_server_core::auth::ApiKeyPermission::ALL
+                        .iter()
+                        .map(|permission| permission.as_str().to_owned())
+                        .collect(),
+                    ..Default::default()
+                })
+                .into(),
                 organization_deleting: self.0.lock().unwrap().organization_deleting,
                 ..Default::default()
             })

@@ -1133,7 +1133,7 @@ fn normalize_method_path(path: String) -> String {
 
 mod admission;
 
-pub use admission::{AdmissionRecheck, admit_stream};
+pub use admission::{AdmissionRecheck, admit_stream, require_key_permission};
 
 async fn enforce_connect_auth(layer: Arc<ConnectAuthLayer>, req: Request, next: Next) -> Response {
     crate::connect_cache_policy::forbid_storage(authorize_and_dispatch(layer, req, next).await)

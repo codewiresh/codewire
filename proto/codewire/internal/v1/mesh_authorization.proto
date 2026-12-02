@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package codewire.internal.v1;
 
+import "codewire/v1/api_key.proto";
 import "codewire/v1/organization.proto";
 
 // MeshAuthorizationService resolves one already-presented caller credential at
@@ -54,4 +55,11 @@ message MeshAuthorizationContext {
   // stream: Mesh refuses a new Dial into its networks (#3586). Its other
   // product calls go on, as the organization's own pages do.
   bool organization_deleting = 6;
+  // An API key's permissions, set only when credential_kind is
+  // MESH_AUTHORIZATION_CREDENTIAL_KIND_API_KEY. A key made before
+  // permissions existed lists all of them. Mesh checks a key's call against
+  // the same method table as the Connect auth layer; on a key it reads an
+  // absent field as no permissions, so the key may call only the methods
+  // every key may, never all.
+  codewire.v1.ApiKeyPermissionList api_key_permissions = 7;
 }

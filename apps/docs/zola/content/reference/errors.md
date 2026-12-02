@@ -1,7 +1,7 @@
 ---
 title: Errors
 description: The error codes the Codewire platform returns, what each one means, and what to do next.
-updated: 2026-11-24
+updated: 2026-12-02
 weight: 10
 ---
 
@@ -34,6 +34,7 @@ the message text, which can change.
 | `insufficient_scope` | The sign-in lacks the API scope | `cw login` again |
 | `api_key_scope_violation` | An API key cannot do account-level or global operations | Use your own sign-in for this |
 | `user_token_not_allowed` | A user token can't make API keys or delete the account | Use `cw login` or the dashboard for this |
+| `api_key_permission_denied` | The API key lacks the permission the message names, or no key may do this | Make a key with that permission, or use your own sign-in |
 
 ## Not found
 

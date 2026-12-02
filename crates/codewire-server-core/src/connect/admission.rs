@@ -1,10 +1,13 @@
 //! The Connect auth layer's admission check: the mount's credential policy,
-//! then product access and the admin gate.
+//! then product access, the admin gate and an API key's permissions.
 
 use super::*;
-use crate::auth::Authentication;
+use crate::auth::{ApiKeyPermissions, Authentication};
 use crate::error::BEARER_REFUSED_CODE;
 use crate::revocation::{Admitted, Fence, Refused, Watch};
+
+mod method_classes;
+use method_classes::{MethodClass, method_class};
 
 /// Why the layer refused a request.
 pub(super) enum Refusal {
@@ -62,6 +65,8 @@ pub(super) async fn admit(
         Some(error)
     } else if layer.admin_mount || layer.admin_methods.contains(path) {
         auth.user.require_global_admin().err()
+    } else if let CredentialContext::ApiKey { permissions, .. } = &auth.credential {
+        require_key_permission(permissions, path).err()
     } else {
         None
     };
@@ -72,6 +77,29 @@ pub(super) async fn admit(
         }),
         None => Ok((auth, mutation_authority)),
     }
+}
+
+/// Refuses an API key a method it may not call (`method_classes`): one no
+/// key may call, one the table lacks, or one needing a permission the key
+/// does not hold. The message names the missing permission or the method.
+/// Mesh runs it too, for the Mesh methods it serves behind its own auth.
+pub fn require_key_permission(permissions: &ApiKeyPermissions, path: &str) -> Result<(), AppError> {
+    let detail = match method_class(path) {
+        Some(MethodClass::EveryKey) => return Ok(()),
+        Some(MethodClass::Needs(permission)) if permissions.allows(permission) => return Ok(()),
+        Some(MethodClass::Needs(permission)) => {
+            format!("this API key lacks the {permission} permission")
+        }
+        Some(MethodClass::NeverKey) => {
+            format!("an API key cannot call {path}; use a sign-in instead")
+        }
+        None => format!("an API key cannot call {path}: it has no API key classification"),
+    };
+    Err(AppError::Coded {
+        status: http::StatusCode::FORBIDDEN,
+        code: "api_key_permission_denied",
+        detail: detail.into(),
+    })
 }
 
 /// Gives the layer's own refusal of a presented bearer its own code,

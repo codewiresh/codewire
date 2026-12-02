@@ -319,8 +319,6 @@ struct ApiKeySessionRow {
     email_verified: Option<bool>,
     name: Option<String>,
     image: Option<String>,
-    is_admin: Option<bool>,
-    two_factor_enabled: Option<bool>,
     cli_signed_in: bool,
     #[sqlx(default)]
     onboarding_completed: bool,
@@ -1211,9 +1209,9 @@ async fn sign_out(State(state): State<SessionAuthState>, headers: HeaderMap) -> 
 /// expiry (`GetSessionByToken`) and the handler returns `null` when
 /// `user==nil || (session==nil && apiKey==nil)`. We resolve manually:
 /// the session cookie (preferred) bumps + returns the session row, then
-/// loads the user. A bearer that is a Codewire API key returns the user with
-/// an empty session object; a bearer that is a raw session token is handled
-/// like a cookie. Anything else (or no credential) yields `null`.
+/// loads the user. A bearer that is a Codewire API key returns the user, with
+/// admin and second factor false, and an empty session object; a raw session
+/// token bearer is handled like a cookie. Anything else yields `null`.
 async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) -> Response {
     // Prefer the cookie, then a raw bearer token (CLI / proxy), matching
     // the Go authenticator precedence.
@@ -1228,8 +1226,8 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
         let row: Option<ApiKeySessionRow> = match sqlx::query_as(
             r#"
             SELECT ak.id AS key_id,
-                   u.id, u.email, u.email_verified, u.name, u.image, u.is_admin,
-                   u.two_factor_enabled, u.cli_signed_in_at IS NOT NULL AS cli_signed_in,
+                   u.id, u.email, u.email_verified, u.name, u.image,
+                   u.cli_signed_in_at IS NOT NULL AS cli_signed_in,
                    u.onboarding_completed_at IS NOT NULL AS onboarding_completed,
                    u.cloud_activated_at IS NOT NULL AS cloud_activated,
                    u.enabled, u.locked_until, u.created_at
@@ -1268,8 +1266,10 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
             email_verified: row.email_verified,
             name: row.name,
             image: row.image,
-            is_admin: row.is_admin,
-            two_factor_enabled: row.two_factor_enabled,
+            // The account's second factor and admin flag are not the key's,
+            // so a key reads both as false.
+            is_admin: None,
+            two_factor_enabled: None,
             cli_signed_in: row.cli_signed_in,
             onboarding_completed: row.onboarding_completed,
             cloud_activated: row.cloud_activated,
@@ -1562,6 +1562,8 @@ fn router_with_state(state: SessionAuthState) -> Router {
         .route("/api/auth/sign-up", post(email_sign_up::sign_up))
         .route("/api/auth/sign-in", post(sign_in))
         .route("/api/auth/sign-out", post(sign_out))
+        // Every API key may read its creator's own record here
+        // (`docs/dev/AUTH-POLICY.md`, "API key permissions and expiry").
         .route("/api/auth/get-session", get(get_session))
         .route("/api/auth/complete-onboarding", post(complete_onboarding))
         .merge(session_inventory::router())

@@ -106,7 +106,7 @@ fn a_row_this_build_cant_read_is_left_out() {
 
 #[test]
 fn a_person_reads_with_their_own_sign_in_and_no_other_clients_token() {
-    use codewire_server_core::auth::CredentialContext;
+    use codewire_server_core::auth::{ApiKeyPermissions, CredentialContext};
     let token = |client: &str| CredentialContext::OidcAccessToken {
         client_id: client.into(),
         scopes: vec!["codewire.api".into()],
@@ -123,6 +123,7 @@ fn a_person_reads_with_their_own_sign_in_and_no_other_clients_token() {
         CredentialContext::ApiKey {
             key_id: "k-1".into(),
             scopes: Vec::new(),
+            permissions: ApiKeyPermissions::All,
         },
         token("codewire-cli"),
         token("codewire-desktop"),

@@ -3,8 +3,9 @@
 //! - `core`: hook, gateway, target selection, init, VS Code, shell, and CLI utilities.
 //! - `environment`: environment lifecycle, files, access, ports, logs, and list views.
 //! - `native`: Codewire-owned native local environment lifecycle and public clients.
-//! - `platform_commands`: doctor, billing, login/setup, organizations, API keys,
-//!   presets, and secrets.
+//! - `platform_commands`: doctor, billing, login/setup, organizations, presets,
+//!   and secrets.
+//! - `api_keys`: `cw api-keys`.
 //! - `mesh_commands`: network, node, and local Mesh management.
 //! - `sessions`: local and remote session lifecycle, output, and messaging.
 //! - `host_control`: trusted Mesh grants and local host control.
@@ -1375,33 +1376,6 @@ pub(crate) struct CostArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum ApiKeyCommand {
-    #[command(about = "Create an API key")]
-    Create(ApiKeyCreateArgs),
-    #[command(visible_alias = "ls", about = "List API keys")]
-    List,
-    #[command(alias = "rm", about = "Delete an API key")]
-    Delete(ApiKeyDeleteArgs),
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct ApiKeyCreateArgs {
-    #[arg(
-        value_name = "NAME",
-        help = "API key name; omit for an interactive walkthrough"
-    )]
-    name: Option<String>,
-    #[arg(long, help = "Expire after N days (0 = never; default: never)")]
-    expires: Option<i32>,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct ApiKeyDeleteArgs {
-    #[arg(value_name = "KEY_ID")]
-    key_id: String,
-}
-
-#[derive(Debug, Subcommand)]
 pub(crate) enum PresetCommand {
     #[command(visible_alias = "ls", about = "List environment presets")]
     List,
@@ -2078,6 +2052,7 @@ pub(crate) enum OutputFormat {
     Text,
 }
 
+mod api_keys;
 pub(crate) mod audit;
 mod checkpoint;
 mod collaboration;
@@ -2107,6 +2082,7 @@ mod ssh_trust;
 mod storage_placement;
 mod tailnet_shell;
 
+pub(crate) use api_keys::*;
 pub(crate) use checkpoint::*;
 pub(crate) use collaboration::*;
 pub(crate) use core::*;

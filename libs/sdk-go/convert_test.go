@@ -24,6 +24,7 @@ func TestFromProtoAPIKeyGolden(t *testing.T) {
 		Name:           "build",
 		KeyPrefix:      "cw_abc",
 		Scopes:         []string{"read", "write"},
+		Permissions:    []string{"write:snapshots", "manage:mesh"},
 		LastUsedAt:     lastUsedAt,
 		ExpiresAt:      expiresAt,
 		DisabledAt:     disabledAt,
@@ -41,6 +42,7 @@ func TestFromProtoAPIKeyGolden(t *testing.T) {
 		OrgId:          "org_1",
 		Name:           "build",
 		KeyPrefix:      "cw_abc",
+		Permissions:    []string{"write:snapshots", "manage:mesh"},
 		Scopes:         stringSlicePointer([]string{"read", "write"}),
 		LastUsedAt:     stringPointer("2026-01-01T01:02:03Z"),
 		ExpiresAt:      stringPointer("2027-01-01T01:02:03Z"),
@@ -57,6 +59,27 @@ func TestFromProtoAPIKeyGolden(t *testing.T) {
 func TestAPIKeyConverterDescriptorCoverage(t *testing.T) {
 	if err := ensureAPIKeyConverterCoverage(); err != nil {
 		t.Fatalf("API key converter descriptor coverage: %v", err)
+	}
+}
+
+func TestCreateAPIKeyRequestKeepsPermissionPresence(t *testing.T) {
+	cases := []struct {
+		name        string
+		permissions *[]string
+		want        *codewirev1.ApiKeyPermissionList
+	}{
+		{"unset asks for the role's default", nil, nil},
+		{"empty asks for none", &[]string{}, &codewirev1.ApiKeyPermissionList{}},
+		{"names are sent", &[]string{"manage:mesh"}, &codewirev1.ApiKeyPermissionList{Names: []string{"manage:mesh"}}},
+	}
+	for _, tc := range cases {
+		req, err := createAPIKeyRequest("org_test", CreateAPIKeyBody{Name: "ci", Permissions: tc.permissions})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if (req.GetPermissions() == nil) != (tc.want == nil) || !reflect.DeepEqual(req.GetPermissions().GetNames(), tc.want.GetNames()) {
+			t.Errorf("%s: got %#v", tc.name, req.GetPermissions())
+		}
 	}
 }
 

@@ -4597,6 +4597,11 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
             .execute(&p)
             .await
             .ok();
+        sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+            .bind(user_id)
+            .execute(&p)
+            .await
+            .ok();
         sqlx::query("DELETE FROM org_members WHERE id=$1 OR user_id=$2 OR org_id=$3")
             .bind(member_id)
             .bind(user_id)
@@ -4617,39 +4622,7 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
             .ok();
     };
     cleanup(pool.clone()).await;
-
-    sqlx::query("INSERT INTO users (id, email, name, email_verified, is_admin) VALUES ($1,$2,$3,true,false)")
-        .bind(user_id)
-        .bind(email)
-        .bind("API Key Session")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1,$2,$3,$4)")
-        .bind(org_id)
-        .bind("API Key Session Org")
-        .bind("api-key-session-org")
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1,$2,$3,'owner')")
-        .bind(member_id)
-        .bind(org_id)
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix, scopes) VALUES ($1,$2,$3,$4,$5,$6,ARRAY[]::text[])")
-        .bind(key_id)
-        .bind(user_id)
-        .bind(org_id)
-        .bind("db-flow")
-        .bind(hash_api_key(&raw_key))
-        .bind(api_key_prefix(&raw_key))
-        .execute(&pool)
-        .await
-        .unwrap();
+    let session_token = seed_api_key_session(&pool, &raw_key).await;
 
     let app = codewire_idp::auth_session::router(
         pool.clone(),
@@ -4663,6 +4636,22 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
     assert!(body["session"].get("token").is_none());
     // An API key is not a CLI sign-in.
     assert_eq!(body["user"]["cli_signed_in"], false);
+    assert_eq!(body["user"]["is_admin"], false);
+    assert_eq!(body["user"]["two_factor_enabled"], false);
+
+    // The creator's own session still reads both.
+    let (st, body, _) = sess_req(
+        &app,
+        "GET",
+        "/api/auth/get-session",
+        Some(&session_token),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "session get-session: {body}");
+    assert_eq!(body["user"]["email"], email);
+    assert_eq!(body["user"]["is_admin"], true);
+    assert_eq!(body["user"]["two_factor_enabled"], true);
 
     // Usage is recorded best-effort and detached (#1851): each request's
     // touch gives up after 250 ms, so on a loaded host one can be dropped.
@@ -4689,18 +4678,79 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
         "api-key get-session should bump last_used_at"
     );
 
-    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+    disabled_account_retires_the_api_key(&pool, &app, &raw_key).await;
+    cleanup(pool).await;
+}
+
+/// An admin with a second factor and their own session, owning an
+/// organization with one API key, `raw_key`. Returns the session's token.
+async fn seed_api_key_session(pool: &PgPool, raw_key: &str) -> String {
+    let user_id = "u_idp_api_key_session";
+    let org_id = "org_idp_api_key_session";
+    let member_id = "m_idp_api_key_session";
+    let key_id = "ak_idp_api_key_session";
+    let email = "api-key-session@example.com";
+    // An admin with a second factor: a key reads neither as its own.
+    sqlx::query("INSERT INTO users (id, email, name, email_verified, is_admin, two_factor_enabled) VALUES ($1,$2,$3,true,true,true)")
         .bind(user_id)
-        .execute(&pool)
+        .bind(email)
+        .bind("API Key Session")
+        .execute(pool)
         .await
         .unwrap();
-    let (st, body, _) = sess_req_bearer(&app, "GET", "/api/auth/get-session", &raw_key, "").await;
+    let session_token = format!("session-{key_id}");
+    sqlx::query("INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES ($1,$2,$3,NOW() + interval '1 hour')")
+        .bind(format!("s_{key_id}"))
+        .bind(user_id)
+        .bind(hash_session_token(&session_token))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1,$2,$3,$4)")
+        .bind(org_id)
+        .bind("API Key Session Org")
+        .bind("api-key-session-org")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1,$2,$3,'owner')")
+        .bind(member_id)
+        .bind(org_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix, scopes) VALUES ($1,$2,$3,$4,$5,$6,ARRAY[]::text[])")
+        .bind(key_id)
+        .bind(user_id)
+        .bind(org_id)
+        .bind("db-flow")
+        .bind(hash_api_key(raw_key))
+        .bind(api_key_prefix(raw_key))
+        .execute(pool)
+        .await
+        .unwrap();
+    session_token
+}
+
+/// Disabling the account ends the key's access, and re-enabling it with the
+/// key's administrative flag cleared does not bring the key back.
+async fn disabled_account_retires_the_api_key(pool: &PgPool, app: &axum::Router, raw_key: &str) {
+    let user_id = "u_idp_api_key_session";
+    let key_id = "ak_idp_api_key_session";
+    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (st, body, _) = sess_req_bearer(app, "GET", "/api/auth/get-session", raw_key, "").await;
     assert_eq!(st, 200);
     assert!(body.is_null(), "disabled account retained API-key access");
 
     sqlx::query("UPDATE users SET enabled=true WHERE id=$1")
         .bind(user_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     // This is the state transition the normal key-management endpoint uses
@@ -4709,28 +4759,26 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
     // bearer value.
     sqlx::query("UPDATE api_keys SET disabled_at=NULL WHERE id=$1")
         .bind(key_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     let retired: bool = sqlx::query_scalar(
         "SELECT expires_at IS NOT NULL AND expires_at <= NOW() FROM api_keys WHERE id=$1",
     )
     .bind(key_id)
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert!(
         retired,
         "account disablement did not retire the API key expiry"
     );
-    let (st, body, _) = sess_req_bearer(&app, "GET", "/api/auth/get-session", &raw_key, "").await;
+    let (st, body, _) = sess_req_bearer(app, "GET", "/api/auth/get-session", raw_key, "").await;
     assert_eq!(st, 200);
     assert!(
         body.is_null(),
         "re-enabling and reactivating revived an API key"
     );
-
-    cleanup(pool).await;
 }
 
 /// End-to-end email verification and password-reset flow against Postgres:

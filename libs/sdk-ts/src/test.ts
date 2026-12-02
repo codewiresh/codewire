@@ -107,6 +107,7 @@ async function runTests() {
             name: "test",
             keyPrefix: "cw_abc",
             scopes: [],
+            permissions: ["write:environments", "delete:environments"],
             createdAt: { seconds: 1_767_225_600n, nanos: 987_654_321 },
             createdByName: "Test User",
             createdByEmail: "test@example.com",
@@ -143,6 +144,8 @@ async function runTests() {
           name: request.name,
           keyPrefix: "cw_abc",
           scopes: request.scopes,
+          // Unset stands for the role's default here.
+          permissions: request.permissions?.names ?? ["write:environments", "delete:environments"],
           createdAt: { seconds: 1_767_225_600n, nanos: 987_654_321 },
           createdByName: "Test User",
           createdByEmail: "test@example.com",
@@ -901,6 +904,7 @@ async function runTests() {
       name: "test",
       keyPrefix: "cw_abc",
       scopes: ["read"],
+      permissions: ["manage:secrets"],
       lastUsedAt: { seconds: 1_767_229_323n, nanos: 987_654_321 },
       expiresAt: { seconds: 1_798_765_323n, nanos: 123_456_789 },
       disabledAt: { seconds: 1_767_315_723n, nanos: 999_999_999 },
@@ -913,6 +917,10 @@ async function runTests() {
   assert(convertedKey.last_used_at === "2026-01-01T01:02:03Z", "API key optional timestamps keep REST strings");
   assert(convertedKey.expires_at === "2027-01-01T01:02:03Z", "API key expiry timestamp keeps REST strings");
   assert(convertedKey.disabled_at === "2026-01-02T01:02:03Z", "API key disabled timestamp keeps REST strings");
+  assert(
+    JSON.stringify(convertedKey.permissions) === JSON.stringify(["manage:secrets"]),
+    "API key permissions are converted",
+  );
   assert(numberFromInt64(2_000n) === 2000, "protobuf int64 conversion keeps SDK number values");
 
   const convertedEnvironment = fromProtoEnvironment(create(EnvironmentSchema, {
@@ -1606,9 +1614,21 @@ async function runTests() {
     console.log("Test: API Keys");
     const key = await cw.apiKeys.create({ name: "test" });
     assert(key.key === "cw_abc123", "api key created");
+    assert(key.permissions.length === 2, "a key asked for with no permission set gets the role's default");
+    const none = await cw.apiKeys.create({ name: "test", permissions: [] });
+    assert(none.permissions.length === 0, "a key asked for with no permissions sends an empty set");
+    const limited = await cw.apiKeys.create({ name: "test", permissions: ["write:environments"] });
+    assert(
+      JSON.stringify(limited.permissions) === JSON.stringify(["write:environments"]),
+      "api key permissions are sent",
+    );
 
     const keys = await cw.apiKeys.list();
     assert(keys.length === 1, "api keys listed");
+    assert(
+      JSON.stringify(keys[0].permissions) === JSON.stringify(["write:environments", "delete:environments"]),
+      "api key permissions are listed",
+    );
 
     // Test: API Key Connect errors
     console.log("Test: API Key Connect errors");
@@ -1934,7 +1954,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 232;
+  const expectedAssertions = 237;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(

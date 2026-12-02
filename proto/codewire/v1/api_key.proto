@@ -7,13 +7,11 @@ import "google/protobuf/timestamp.proto";
 // ApiKeyService manages organization-scoped API keys.
 //
 // API keys are also a credential: a `cw_`-prefixed key authenticates
-// requests to every codewire.v1 service (Authorization: Bearer). The
-// first key in an organization must therefore be created with a
-// session credential (dashboard or CLI login); after that, keys can
-// mint further keys within that organization. Only the SHA-256 hash
-// of a key is stored —
-// CreateApiKeyResponse.key is the one and only time the secret is
-// returned.
+// requests to codewire.v1 services (Authorization: Bearer) with the
+// permissions it was made with. A key is made only with a sign-in
+// (dashboard or CLI login); a key can never make another. Only the
+// SHA-256 hash of a key is stored — CreateApiKeyResponse.key is the
+// one and only time the secret is returned.
 service ApiKeyService {
   // ListApiKeys returns the organization's API keys, newest first.
   // The caller must be a member of the organization.
@@ -22,7 +20,8 @@ service ApiKeyService {
   }
 
   // CreateApiKey mints a new key acting as the calling user. The raw
-  // secret is returned exactly once in CreateApiKeyResponse.key.
+  // secret is returned exactly once in CreateApiKeyResponse.key. An API
+  // key caller is refused with permission_denied.
   rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
 
   // UpdateApiKey disables or re-enables a key. A disabled key stops
@@ -46,7 +45,7 @@ message ApiKey {
   string name = 4;
   // First 8 hex characters after the `cw_` prefix.
   string key_prefix = 5;
-  // Stored labels; not enforced by the auth layer today.
+  // Stored labels. They are never enforced and are not permissions.
   repeated string scopes = 6;
   // Unset when the key has never been used.
   google.protobuf.Timestamp last_used_at = 7;
@@ -58,6 +57,11 @@ message ApiKey {
   // Display name/email of the creating user. Empty when unknown.
   string created_by_name = 11;
   string created_by_email = 12;
+  // What the key may change, such as `write:environments` or
+  // `manage:members`. A key made before permissions existed lists every
+  // one. Whatever it holds, every key may read the organization and use
+  // the environments its creator can reach.
+  repeated string permissions = 13;
 }
 
 message ListApiKeysRequest {
@@ -79,9 +83,22 @@ message CreateApiKeyRequest {
   string org_id = 1;
   // Required, non-blank after trimming.
   string name = 2;
+  // Stored labels. They are never enforced and are not permissions.
   repeated string scopes = 3;
   // 1..=3650. Unset means the key never expires.
   optional int32 expires_in_days = 4;
+  // The permissions the key is made with. Unset means every permission
+  // the caller's role allows; set with no names means none, a key that
+  // can still read the organization and use the environments its creator
+  // can reach. An unknown name is invalid_argument; a permission the
+  // caller's role lacks refuses the whole request with permission_denied.
+  ApiKeyPermissionList permissions = 5;
+}
+
+// A set of API key permissions, as a message so that "none" can be told
+// apart from "not given".
+message ApiKeyPermissionList {
+  repeated string names = 1;
 }
 
 message CreateApiKeyResponse {

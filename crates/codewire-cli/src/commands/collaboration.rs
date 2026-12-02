@@ -729,23 +729,6 @@ pub(crate) fn stdin_is_interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
-pub(crate) fn format_api_key_list_text(keys: &[ApiKey]) -> String {
-    let mut output = format!("{:<16} {:<24} {:<36} CREATED\n", "PREFIX", "NAME", "ID");
-    for key in keys {
-        let created_at = key
-            .created_at
-            .as_option()
-            .and_then(|timestamp| DateTime::from_timestamp(timestamp.seconds, 0))
-            .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
-            .unwrap_or_default();
-        output.push_str(&format!(
-            "{:<16} {:<24} {:<36} {}\n",
-            key.key_prefix, key.name, key.id, created_at
-        ));
-    }
-    output
-}
-
 pub(crate) fn print_secret_project_list(
     projects: &[SecretProject],
     output: OutputFormat,

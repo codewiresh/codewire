@@ -1013,6 +1013,7 @@ mod tests {
             CredentialContext::ApiKey {
                 key_id: "key".into(),
                 scopes: Vec::new(),
+                permissions: codewire_server_core::auth::ApiKeyPermissions::All,
             },
             CredentialContext::OidcAccessToken {
                 client_id: "client".into(),

@@ -80,10 +80,11 @@ pub use codewire_proto::codewire::v1::{
     RemoveMemberResponse,
 };
 pub use codewire_proto::codewire::v1::{
-    AccessGrant, AccessPermission, ApiKey, ApplicationPort, AttachSessionInput, AttachSessionOpen,
-    AttachSessionRequest, AttachSessionResize, AttachSessionResponse, AttachSessionResponseView,
-    AttachSessionStatus, CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse,
-    CreateApiKeyRequest, CreateApiKeyResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
+    AccessGrant, AccessPermission, ApiKey, ApiKeyPermissionList, ApplicationPort,
+    AttachSessionInput, AttachSessionOpen, AttachSessionRequest, AttachSessionResize,
+    AttachSessionResponse, AttachSessionResponseView, AttachSessionStatus,
+    CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateApiKeyRequest,
+    CreateApiKeyResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
     CreateInvitationRequest, CreateInvitationResponse, CreateOrganizationRequest,
     CreateOrganizationResponse, CreatePortRequest, CreatePortResponse, CreatePresetRequest,
     CreatePresetResponse, DeleteApiKeyRequest, DeleteApiKeyResponse, DeleteEnvironmentRequest,
@@ -1823,6 +1824,7 @@ mod tests {
                 id: "key_123".into(),
                 org_id: "org_123".into(),
                 name: "deploy".into(),
+                permissions: vec!["write:environments".into(), "manage:mesh".into()],
                 ..Default::default()
             }],
             ..Default::default()
@@ -1854,6 +1856,10 @@ mod tests {
             .await
             .expect("list API keys");
         assert_eq!(response.api_keys[0].id, "key_123");
+        assert_eq!(
+            response.api_keys[0].permissions,
+            ["write:environments", "manage:mesh"]
+        );
     }
 
     #[tokio::test]

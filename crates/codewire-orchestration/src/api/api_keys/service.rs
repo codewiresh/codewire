@@ -5,16 +5,20 @@
 
 use axum::http::StatusCode;
 use chrono::{Duration, NaiveDateTime, Utc};
-use codewire_server_core::auth::{AuthUser, api_key_prefix, generate_api_key, hash_api_key};
+use codewire_server_core::auth::{
+    ApiKeyPermission, ApiKeyPermissions, AuthUser, api_key_prefix, generate_api_key, hash_api_key,
+};
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult};
+
+use super::permissions::permissions_for_creator;
 use sqlx::{PgPool, Row};
 
 pub(crate) const MAX_API_KEY_EXPIRES_IN_DAYS: i32 = 3650;
 
 const LIST_API_KEYS_QUERY: &str = r#"SELECT ak.id, ak.user_id, ak.org_id, ak.name, ak.key_prefix, ak.scopes,
-              ak.last_used_at, ak.expires_at, ak.disabled_at, ak.created_at,
+              ak.permissions, ak.last_used_at, ak.expires_at, ak.disabled_at, ak.created_at,
               COALESCE(u.name, '')  AS created_by_name,
               COALESCE(u.email, '') AS created_by_email
          FROM api_keys ak
@@ -31,6 +35,9 @@ pub(crate) struct ApiKeyRecord {
     pub(crate) name: String,
     pub(crate) key_prefix: String,
     pub(crate) scopes: Vec<String>,
+    /// Every permission the key holds; all of them for a key stored with
+    /// none recorded.
+    pub(crate) permissions: Vec<ApiKeyPermission>,
     pub(crate) last_used_at: Option<NaiveDateTime>,
     pub(crate) expires_at: Option<NaiveDateTime>,
     pub(crate) disabled_at: Option<NaiveDateTime>,
@@ -59,6 +66,9 @@ pub(crate) struct CreateApiKeyParams {
     pub(crate) name: String,
     pub(crate) scopes: Option<Vec<String>>,
     pub(crate) expires_in_days: Option<i32>,
+    /// The permissions asked for, which may be none; `None` means every one
+    /// the creator's role allows.
+    pub(crate) permissions: Option<Vec<ApiKeyPermission>>,
 }
 
 #[derive(Debug)]
@@ -120,6 +130,9 @@ pub(crate) fn api_key_expires_at(expires_in_days: Option<i32>) -> AppResult<Opti
 /// Scans the shared `APIKey` column list (the SELECT/RETURNING order is
 /// identical across list/update).
 fn scan_api_key(row: &sqlx::postgres::PgRow) -> Result<ApiKeyRecord, sqlx::Error> {
+    let permissions = ApiKeyPermissions::from_stored(row.try_get("permissions")?)
+        .map_err(|unknown| sqlx::Error::Decode(Box::new(unknown)))?
+        .held();
     Ok(ApiKeyRecord {
         id: row.try_get("id")?,
         user_id: row.try_get("user_id")?,
@@ -127,6 +140,7 @@ fn scan_api_key(row: &sqlx::postgres::PgRow) -> Result<ApiKeyRecord, sqlx::Error
         name: row.try_get("name")?,
         key_prefix: row.try_get("key_prefix")?,
         scopes: row.try_get("scopes")?,
+        permissions,
         last_used_at: row.try_get("last_used_at")?,
         expires_at: row.try_get("expires_at")?,
         disabled_at: row.try_get("disabled_at")?,
@@ -142,7 +156,9 @@ pub(crate) async fn create(
     org_id: &str,
     params: CreateApiKeyParams,
 ) -> AppResult<CreatedApiKey> {
-    require_org_role(pool, user, org_id).await?;
+    // A key is made only from a sign-in; a key can never make another.
+    user.require_account_credential()?;
+    let role = require_org_role(pool, user, org_id).await?;
 
     let name = params.name.trim();
     if !name_is_valid(name) {
@@ -155,11 +171,20 @@ pub(crate) async fn create(
     let scopes = params.scopes.unwrap_or_default();
 
     let expires_at = api_key_expires_at(params.expires_in_days)?;
+    let assignments = user_assignments(pool, org_id, &user.user_id).await?;
+    let permissions = permissions_for_creator(
+        params.permissions.as_deref(),
+        can_admin(&role, &assignments),
+    )?;
+    let stored_permissions: Vec<&str> = permissions
+        .iter()
+        .map(|permission| permission.as_str())
+        .collect();
 
     run_organization_database_mutation(pool, org_id, async {
         let row = sqlx::query(
-            r#"INSERT INTO api_keys (user_id, org_id, name, key_hash, key_prefix, scopes, expires_at, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+            r#"INSERT INTO api_keys (user_id, org_id, name, key_hash, key_prefix, scopes, permissions, expires_at, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
                RETURNING id, created_at, expires_at"#,
         )
         .bind(&user.user_id)
@@ -168,6 +193,7 @@ pub(crate) async fn create(
         .bind(&key_hash)
         .bind(&key_prefix)
         .bind(&scopes)
+        .bind(&stored_permissions)
         .bind(expires_at)
         .fetch_one(pool)
         .await
@@ -200,6 +226,7 @@ pub(crate) async fn create(
                 name: name.to_string(),
                 key_prefix,
                 scopes,
+                permissions,
                 last_used_at: None,
                 expires_at: stored_expires,
                 disabled_at: None,
@@ -293,7 +320,7 @@ pub(crate) async fn update(
         let row = sqlx::query(
             r#"UPDATE api_keys SET disabled_at = $1
                 WHERE id = $2 AND org_id = $3
-            RETURNING id, user_id, org_id, name, key_prefix, scopes,
+            RETURNING id, user_id, org_id, name, key_prefix, scopes, permissions,
                       last_used_at, expires_at, disabled_at, created_at,
                       '' AS created_by_name, '' AS created_by_email"#,
         )
@@ -400,6 +427,7 @@ mod tests {
                 name: "automation".into(),
                 key_prefix: "synthet".into(),
                 scopes: Vec::new(),
+                permissions: Vec::new(),
                 last_used_at: None,
                 expires_at: None,
                 disabled_at: None,

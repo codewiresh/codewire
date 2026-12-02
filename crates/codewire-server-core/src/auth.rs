@@ -43,6 +43,8 @@ use std::time::Duration;
 
 use crate::error::AppError;
 
+mod api_key_permissions;
+pub use api_key_permissions::{ApiKeyPermission, ApiKeyPermissions, UnknownApiKeyPermission};
 mod oauth_authority;
 pub use oauth_authority::{OAuthBearerAuthority, OAuthBearerAuthorityError};
 mod session_mutation_authority;
@@ -175,8 +177,11 @@ pub enum CredentialContext {
     ApiKey {
         key_id: String,
         /// Reserved API-key labels. They are intentionally not interpreted as
-        /// OAuth scopes; key authority remains its exactly-one `org_id`.
+        /// OAuth scopes or as permissions.
         scopes: Vec<String>,
+        /// What the key may change, checked by the Connect auth layer
+        /// (`connect/admission/method_classes.rs`).
+        permissions: ApiKeyPermissions,
     },
     OidcAccessToken {
         /// OAuth client to which the token was issued, not a resource
@@ -774,6 +779,7 @@ struct ApiKeyAuthRow {
     user_id: String,
     org_id: String,
     scopes: Vec<String>,
+    permissions: Option<Vec<String>>,
 }
 
 async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authentication, AppError> {
@@ -793,7 +799,8 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
         SELECT a.id,
                a.user_id,
                a.org_id,
-               a.scopes
+               a.scopes,
+               a.permissions
           FROM api_keys a
           JOIN users u ON u.id = a.user_id
           JOIN org_members m ON m.org_id = a.org_id AND m.user_id = a.user_id
@@ -811,6 +818,10 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
     .map_err(AppError::from)?;
 
     let row = row.ok_or(AppError::Unauthorized)?;
+    // Migration 0057's CHECK admits only known names, so an unknown one is a
+    // schema the code does not match; refuse rather than guess.
+    let permissions = ApiKeyPermissions::from_stored(row.permissions)
+        .map_err(|unknown| AppError::Internal(unknown.into()))?;
 
     touch_api_key_last_used_best_effort(pool, &row.id);
 
@@ -826,6 +837,7 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
         credential: CredentialContext::ApiKey {
             key_id: row.id,
             scopes: row.scopes,
+            permissions,
         },
         oauth_bearer_authority: None,
     })
@@ -1120,6 +1132,7 @@ mod tests {
         let mut user = auth_with(CredentialContext::ApiKey {
             key_id: "key-1".into(),
             scopes: Vec::new(),
+            permissions: ApiKeyPermissions::All,
         })
         .user;
         user.org_id = Some("org-1".into());
@@ -1154,6 +1167,7 @@ mod tests {
             let auth = auth_with(CredentialContext::ApiKey {
                 key_id: "key-1".into(),
                 scopes,
+                permissions: ApiKeyPermissions::All,
             });
             assert!(require_product_access(&auth).is_ok());
         }

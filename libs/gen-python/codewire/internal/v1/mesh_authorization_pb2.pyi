@@ -1,3 +1,4 @@
+from codewire.v1 import api_key_pb2 as _api_key_pb2
 from codewire.v1 import organization_pb2 as _organization_pb2
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -38,17 +39,19 @@ class ResolveMeshAuthorizationResponse(_message.Message):
     def __init__(self, context: _Optional[_Union[MeshAuthorizationContext, _Mapping]] = ...) -> None: ...
 
 class MeshAuthorizationContext(_message.Message):
-    __slots__ = ("principal_id", "principal_kind", "org_id", "role", "credential_kind", "organization_deleting")
+    __slots__ = ("principal_id", "principal_kind", "org_id", "role", "credential_kind", "organization_deleting", "api_key_permissions")
     PRINCIPAL_ID_FIELD_NUMBER: _ClassVar[int]
     PRINCIPAL_KIND_FIELD_NUMBER: _ClassVar[int]
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
     CREDENTIAL_KIND_FIELD_NUMBER: _ClassVar[int]
     ORGANIZATION_DELETING_FIELD_NUMBER: _ClassVar[int]
+    API_KEY_PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
     principal_id: str
     principal_kind: MeshAuthorizationPrincipalKind
     org_id: str
     role: _organization_pb2.OrgRole
     credential_kind: MeshAuthorizationCredentialKind
     organization_deleting: bool
-    def __init__(self, principal_id: _Optional[str] = ..., principal_kind: _Optional[_Union[MeshAuthorizationPrincipalKind, str]] = ..., org_id: _Optional[str] = ..., role: _Optional[_Union[_organization_pb2.OrgRole, str]] = ..., credential_kind: _Optional[_Union[MeshAuthorizationCredentialKind, str]] = ..., organization_deleting: _Optional[bool] = ...) -> None: ...
+    api_key_permissions: _api_key_pb2.ApiKeyPermissionList
+    def __init__(self, principal_id: _Optional[str] = ..., principal_kind: _Optional[_Union[MeshAuthorizationPrincipalKind, str]] = ..., org_id: _Optional[str] = ..., role: _Optional[_Union[_organization_pb2.OrgRole, str]] = ..., credential_kind: _Optional[_Union[MeshAuthorizationCredentialKind, str]] = ..., organization_deleting: _Optional[bool] = ..., api_key_permissions: _Optional[_Union[_api_key_pb2.ApiKeyPermissionList, _Mapping]] = ...) -> None: ...

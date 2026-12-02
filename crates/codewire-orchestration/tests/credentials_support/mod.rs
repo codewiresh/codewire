@@ -88,7 +88,7 @@ impl Harness {
                 // expiry and API-key usage paths; these are not metadata writes.
                 "SELECT (id,token_hash,user_id,expires_at) ON public.sessions".into(),
                 "UPDATE (expires_at,updated_at) ON public.sessions".into(),
-                "SELECT (id,user_id,org_id,key_prefix,key_hash,expires_at,disabled_at,scopes,last_used_at) ON public.api_keys".into(),
+                "SELECT (id,user_id,org_id,key_prefix,key_hash,expires_at,disabled_at,scopes,permissions,last_used_at) ON public.api_keys".into(),
                 // A key acts only for a current member of its organization (#3254).
                 "SELECT (org_id,user_id) ON public.org_members".into(),
                 "UPDATE (last_used_at) ON public.api_keys".into(),

@@ -29,7 +29,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::environment_members::EnvironmentMember;
-use crate::mesh_authorization::forwarded_mesh_credential;
+use crate::mesh_authorization::{ForwardedMeshCredential, KeyCheck, forwarded_mesh_credential};
 use crate::server::AppState;
 
 pub(crate) mod shared;
@@ -465,8 +465,10 @@ async fn authorize(
         .role
         .as_known()
         .ok_or_else(|| AppError::BadRequest("coordinate role is required".into()))?;
-    let credential =
-        forwarded_mesh_credential(ctx.headers()).map_err(|_| AppError::Unauthorized)?;
+    let credential = ForwardedMeshCredential {
+        presented: forwarded_mesh_credential(ctx.headers()).map_err(|_| AppError::Unauthorized)?,
+        key_check: KeyCheck::CoordinateDial,
+    };
     // A hosted environment's code is redeemed by orchestration, never here.
     if let Some(code) = credential.environment_enrollment_code() {
         if role != MeshCoordinateRole::Peer {

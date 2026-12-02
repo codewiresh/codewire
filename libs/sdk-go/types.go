@@ -419,27 +419,33 @@ type WrittenFile struct {
 
 // APIKey is the SDK-owned public representation of an API key.
 type APIKey struct {
-	Schema         *string   `json:"$schema,omitempty"`
-	CreatedAt      string    `json:"created_at"`
-	CreatedByEmail *string   `json:"created_by_email,omitempty"`
-	CreatedByName  *string   `json:"created_by_name,omitempty"`
-	DisabledAt     *string   `json:"disabled_at,omitempty"`
-	ExpiresAt      *string   `json:"expires_at,omitempty"`
-	Id             string    `json:"id"`
-	KeyPrefix      string    `json:"key_prefix"`
-	LastUsedAt     *string   `json:"last_used_at,omitempty"`
-	Name           string    `json:"name"`
-	OrgId          string    `json:"org_id"`
-	Scopes         *[]string `json:"scopes"`
-	UserId         string    `json:"user_id"`
+	Schema         *string `json:"$schema,omitempty"`
+	CreatedAt      string  `json:"created_at"`
+	CreatedByEmail *string `json:"created_by_email,omitempty"`
+	CreatedByName  *string `json:"created_by_name,omitempty"`
+	DisabledAt     *string `json:"disabled_at,omitempty"`
+	ExpiresAt      *string `json:"expires_at,omitempty"`
+	Id             string  `json:"id"`
+	KeyPrefix      string  `json:"key_prefix"`
+	LastUsedAt     *string `json:"last_used_at,omitempty"`
+	Name           string  `json:"name"`
+	OrgId          string  `json:"org_id"`
+	// Permissions the key holds, such as "write:environments". A key made
+	// before permissions existed lists every one.
+	Permissions []string  `json:"permissions"`
+	Scopes      *[]string `json:"scopes"`
+	UserId      string    `json:"user_id"`
 }
 
 // CreateAPIKeyBody configures API-key creation.
 type CreateAPIKeyBody struct {
-	Schema        *string   `json:"$schema,omitempty"`
-	ExpiresInDays *int64    `json:"expires_in_days,omitempty"`
-	Name          string    `json:"name"`
-	Scopes        *[]string `json:"scopes,omitempty"`
+	Schema        *string `json:"$schema,omitempty"`
+	ExpiresInDays *int64  `json:"expires_in_days,omitempty"`
+	Name          string  `json:"name"`
+	// Permissions the key is made with. Nil means every permission the
+	// caller's role allows; a pointer to an empty slice means none.
+	Permissions *[]string `json:"permissions,omitempty"`
+	Scopes      *[]string `json:"scopes,omitempty"`
 }
 
 // CreateAPIKeyResponse includes an API key's one-time key material.
@@ -456,6 +462,7 @@ type CreateAPIKeyResponse struct {
 	LastUsedAt     *string   `json:"last_used_at,omitempty"`
 	Name           string    `json:"name"`
 	OrgId          string    `json:"org_id"`
+	Permissions    []string  `json:"permissions"`
 	Scopes         *[]string `json:"scopes"`
 	UserId         string    `json:"user_id"`
 }

@@ -216,6 +216,7 @@ class TransportTestCase(unittest.TestCase):
             name="deploy",
             key_prefix="cw_abc",
             scopes=["environments:read"],
+            permissions=["write:environments", "manage:secrets"],
             created_at=created_at,
             created_by_name="Ada Lovelace",
             created_by_email="ada@example.test",
@@ -239,6 +240,7 @@ class TransportTestCase(unittest.TestCase):
                 "created_at": "2026-01-01T00:00:00Z",
                 "created_by_name": "Ada Lovelace",
                 "created_by_email": "ada@example.test",
+                "permissions": ["write:environments", "manage:secrets"],
             },
         )
 

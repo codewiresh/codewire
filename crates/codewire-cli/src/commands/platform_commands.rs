@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::commands::progress::terminal_text;
 
 use super::*;
-use codewire_client::{ClientError, CodewireClient, DeleteApiKeyRequest, ListApiKeysRequest};
+use codewire_client::{ClientError, CodewireClient};
 
 mod doctor_checks;
 mod execution_target;
@@ -572,91 +572,6 @@ fn browser_command(url: &str) -> ProcessCommand {
         command.process_group(0);
     }
     command
-}
-
-pub(crate) async fn handle_api_keys_command(
-    globals: &Globals,
-    mut command: ApiKeyCommand,
-) -> anyhow::Result<()> {
-    let guided = super::additions::api_key_metadata(&mut command)?;
-    let env = OsEnv;
-    let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env)?;
-    let orgs = organization_client(&platform)?
-        .list_orgs()
-        .await
-        .context("list orgs")?;
-    let org_id = if guided {
-        super::additions::org_choice(&orgs, None)?.id.clone()
-    } else {
-        current_org_id(&platform, &orgs)?
-    };
-    let client = codewire_client(&platform)?;
-
-    match command {
-        ApiKeyCommand::Create(args) => {
-            let name = trimmed_required(
-                args.name.as_deref().context("API key name is required")?,
-                "api key name",
-            )?;
-            let expires = args.expires.unwrap_or(0);
-            if guided {
-                super::additions::review(
-                    "Create API key?",
-                    &[
-                        ("Organization", org_id.clone()),
-                        ("Name", name.to_owned()),
-                        (
-                            "Expiry",
-                            if expires > 0 {
-                                format!("{expires} days")
-                            } else {
-                                "Never".to_owned()
-                            },
-                        ),
-                    ],
-                )?;
-            }
-            let response = client
-                .create_api_key(CreateApiKeyRequest {
-                    org_id,
-                    name: name.to_string(),
-                    scopes: Vec::new(),
-                    expires_in_days: (expires > 0).then_some(expires),
-                    ..Default::default()
-                })
-                .await
-                .map_err(display_client_error)
-                .context("create api key")?;
-            println!("{}", response.key);
-        }
-        ApiKeyCommand::List => {
-            let keys = client
-                .list_api_keys(ListApiKeysRequest {
-                    org_id,
-                    ..Default::default()
-                })
-                .await
-                .map_err(display_client_error)
-                .context("list api keys")?;
-            print!("{}", format_api_key_list_text(&keys.api_keys));
-        }
-        ApiKeyCommand::Delete(args) => {
-            let key_id = trimmed_required(&args.key_id, "api key id")?;
-            client
-                .delete_api_key(DeleteApiKeyRequest {
-                    org_id,
-                    key_id: key_id.to_string(),
-                    ..Default::default()
-                })
-                .await
-                .map_err(display_client_error)
-                .context("delete api key")?;
-            eprintln!("API key deleted.");
-        }
-    }
-
-    Ok(())
 }
 
 pub(crate) async fn handle_preset_command(

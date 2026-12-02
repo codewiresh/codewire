@@ -33,6 +33,8 @@ export class APIKeys {
           orgId: this.resolveOrgId(),
           name: body.name ?? "",
           scopes: body.scopes ?? [],
+          permissions:
+            body.permissions == null ? undefined : { names: body.permissions },
           expiresInDays: body.expires_in_days ?? undefined,
         }),
       );

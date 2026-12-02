@@ -344,6 +344,7 @@ impl MeshProductService {
         let adapter = self.authorization.as_ref().ok_or_else(|| {
             AppError::ServiceUnavailable("Mesh authorization is unavailable".into())
         })?;
+        let key_check = credential.key_check;
         let context = adapter
             .resolve(&organization_id, credential)
             .await
@@ -351,6 +352,7 @@ impl MeshProductService {
         if context.org_id != organization_id || !is_network_product_principal(&context) {
             return Err(AppError::Forbidden);
         }
+        adapter.require_key_permission(&context, key_check)?;
         Ok(context)
     }
 

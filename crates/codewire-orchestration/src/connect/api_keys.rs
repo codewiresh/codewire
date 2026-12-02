@@ -13,6 +13,7 @@ use codewire_proto::codewire::v1::{
     DeleteApiKeyResponse, ListApiKeysRequest, ListApiKeysResponse, UpdateApiKeyRequest,
     UpdateApiKeyResponse,
 };
+use codewire_server_core::auth::ApiKeyPermission;
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
@@ -64,8 +65,15 @@ impl ApiKeyService for ApiKeyConnectService {
         codewire_server_core::auth::refuse_user_token(auth_context(&ctx)?)
             .map_err(|err| rpc_app_error(&err, &ctx))?;
         let request = request.view();
-        validate_create(request.name, request.expires_in_days)
-            .map_err(|err| rpc_app_error(&err, &ctx))?;
+        let permissions = validate_create(
+            request.name,
+            request.expires_in_days,
+            request
+                .permissions
+                .as_option()
+                .map(|list| list.names.iter().copied().collect()),
+        )
+        .map_err(|err| rpc_app_error(&err, &ctx))?;
 
         let created = service::create(
             &self.pool,
@@ -81,6 +89,7 @@ impl ApiKeyService for ApiKeyConnectService {
                         .collect(),
                 ),
                 expires_in_days: request.expires_in_days,
+                permissions,
             },
         )
         .await
@@ -136,7 +145,13 @@ impl ApiKeyService for ApiKeyConnectService {
     }
 }
 
-fn validate_create(name: &str, expires_in_days: Option<i32>) -> Result<(), AppError> {
+/// Checks a create request and returns the permissions it names, `None` when
+/// it names no set; an unknown name is a field violation naming it.
+fn validate_create(
+    name: &str,
+    expires_in_days: Option<i32>,
+    permissions: Option<Vec<&str>>,
+) -> Result<Option<Vec<ApiKeyPermission>>, AppError> {
     let mut errors = Vec::new();
     if !service::name_is_valid(name) {
         errors.push(ValidationIssue {
@@ -152,7 +167,27 @@ fn validate_create(name: &str, expires_in_days: Option<i32>) -> Result<(), AppEr
             )),
         });
     }
-    validation_result(errors)
+    let parsed = permissions.map(|names| {
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let parsed = name.parse::<ApiKeyPermission>().ok();
+                if parsed.is_none() {
+                    errors.push(ValidationIssue {
+                        path: Cow::Borrowed("/permissions/names"),
+                        message: Cow::Owned(format!(
+                            "{name:?} is not a permission; the permissions are {}",
+                            ApiKeyPermission::ALL
+                                .map(ApiKeyPermission::as_str)
+                                .join(", ")
+                        )),
+                    });
+                }
+                parsed
+            })
+            .collect()
+    });
+    validation_result(errors).map(|()| parsed)
 }
 
 fn validate_update(disabled: Option<bool>) -> Result<(), AppError> {
@@ -201,6 +236,11 @@ fn proto_api_key(record: ApiKeyRecord) -> ApiKey {
         name: record.name,
         key_prefix: record.key_prefix,
         scopes: record.scopes,
+        permissions: record
+            .permissions
+            .into_iter()
+            .map(|permission| permission.as_str().to_owned())
+            .collect(),
         last_used_at: optional_proto_timestamp(record.last_used_at),
         expires_at: optional_proto_timestamp(record.expires_at),
         disabled_at: optional_proto_timestamp(record.disabled_at),
@@ -283,15 +323,22 @@ mod tests {
 
     #[test]
     fn create_validation_uses_connect_bad_request_fields() {
-        let err = validate_create(" \t", Some(0)).expect_err("both fields are invalid");
+        let err = validate_create(" \t", Some(0), Some(vec!["manage:everything"]))
+            .expect_err("every field is invalid");
         let rendered = rendered_validation(err);
         assert_eq!(rendered.code, ConnectCode::InvalidArgument);
         let ConnectErrorDetail::BadRequest(detail) = &rendered.details[0] else {
             panic!("expected BadRequest detail");
         };
-        assert_eq!(detail.field_violations.len(), 2);
+        assert_eq!(detail.field_violations.len(), 3);
         assert_eq!(detail.field_violations[0].field, "name");
         assert_eq!(detail.field_violations[1].field, "expires_in_days");
+        assert_eq!(detail.field_violations[2].field, "permissions.names");
+        assert!(
+            detail.field_violations[2]
+                .description
+                .contains("\"manage:everything\"")
+        );
     }
 
     #[test]
@@ -320,9 +367,25 @@ mod tests {
 
     #[test]
     fn valid_create_semantics_pass_through() {
-        assert!(validate_create("deploy", None).is_ok());
-        assert!(validate_create("deploy", Some(1)).is_ok());
-        assert!(validate_create("deploy", Some(MAX_API_KEY_EXPIRES_IN_DAYS)).is_ok());
+        assert_eq!(validate_create("deploy", None, None).unwrap(), None);
+        assert_eq!(
+            validate_create("deploy", None, Some(Vec::new())).unwrap(),
+            Some(Vec::new())
+        );
+        assert!(validate_create("deploy", Some(1), None).is_ok());
+        assert!(validate_create("deploy", Some(MAX_API_KEY_EXPIRES_IN_DAYS), None).is_ok());
+        assert_eq!(
+            validate_create(
+                "deploy",
+                None,
+                Some(vec!["delete:environments", "manage:members"])
+            )
+            .unwrap(),
+            Some(vec![
+                ApiKeyPermission::DeleteEnvironments,
+                ApiKeyPermission::ManageMembers
+            ])
+        );
     }
 
     #[test]

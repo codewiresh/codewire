@@ -10,7 +10,7 @@ use codewire_server_core::connect::rpc_app_error;
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceResult, handler_fn};
 
-use crate::mesh_authorization::forwarded_mesh_credential;
+use crate::mesh_authorization::{ForwardedMeshCredential, forwarded_mesh_credential};
 use crate::product::{
     GroupView, KeyValueWrite, normalize_group_debug_policy, normalize_group_messages_policy,
     validate_group_name, validate_network_id,
@@ -749,10 +749,14 @@ async fn delete_mesh_key_value(
     connectrpc::Response::ok(DeleteMeshKeyValueResponse::default())
 }
 
-fn credential(
-    ctx: &RequestContext,
-) -> AppResult<crate::mesh_authorization::ForwardedMeshCredential> {
-    forwarded_mesh_credential(ctx.headers()).map_err(|_| AppError::Unauthorized)
+/// The caller's credential for this call, with the method an API key's
+/// permissions are checked against.
+fn credential(ctx: &RequestContext) -> AppResult<ForwardedMeshCredential> {
+    let presented = forwarded_mesh_credential(ctx.headers()).map_err(|_| AppError::Unauthorized)?;
+    Ok(ForwardedMeshCredential::for_method(
+        presented,
+        ctx.spec().map(|spec| spec.procedure),
+    ))
 }
 
 fn page(page_token: &str, page_size: i32) -> AppResult<()> {

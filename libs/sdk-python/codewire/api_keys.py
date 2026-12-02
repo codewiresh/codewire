@@ -4,6 +4,7 @@ from codewire._context import ConnectContext
 from codewire._convert import api_key_to_dict
 from codewire.v1.api_key_connect import ApiKeyServiceClientSync
 from codewire.v1.api_key_pb2 import (
+    ApiKeyPermissionList,
     CreateApiKeyRequest,
     DeleteApiKeyRequest,
     ListApiKeysRequest,
@@ -22,10 +23,19 @@ class APIKeys:
         name: str,
         scopes: list[str] | None = None,
         expires_in_days: int | None = None,
+        permissions: list[str] | None = None,
     ) -> dict:
+        """Make a key. ``permissions`` names what it may change, such as
+        ``write:environments``. ``None`` means every permission your role
+        allows, and ``[]`` means none. Every key can run commands, use files
+        and run agents in the environments you can reach."""
         request = CreateApiKeyRequest(
-            org_id=self._context.resolve_org_id(), name=name, scopes=scopes or []
+            org_id=self._context.resolve_org_id(),
+            name=name,
+            scopes=scopes or [],
         )
+        if permissions is not None:
+            request.permissions.CopyFrom(ApiKeyPermissionList(names=permissions))
         if expires_in_days is not None:
             request.expires_in_days = expires_in_days
         response = self._context.unary(self._client.create_api_key, request)

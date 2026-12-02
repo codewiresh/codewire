@@ -53,7 +53,8 @@ type ApiKeyServiceClient interface {
 	// The caller must be a member of the organization.
 	ListApiKeys(context.Context, *connect.Request[v1.ListApiKeysRequest]) (*connect.Response[v1.ListApiKeysResponse], error)
 	// CreateApiKey mints a new key acting as the calling user. The raw
-	// secret is returned exactly once in CreateApiKeyResponse.key.
+	// secret is returned exactly once in CreateApiKeyResponse.key. An API
+	// key caller is refused with permission_denied.
 	CreateApiKey(context.Context, *connect.Request[v1.CreateApiKeyRequest]) (*connect.Response[v1.CreateApiKeyResponse], error)
 	// UpdateApiKey disables or re-enables a key. A disabled key stops
 	// authenticating immediately but keeps its history.
@@ -136,7 +137,8 @@ type ApiKeyServiceHandler interface {
 	// The caller must be a member of the organization.
 	ListApiKeys(context.Context, *connect.Request[v1.ListApiKeysRequest]) (*connect.Response[v1.ListApiKeysResponse], error)
 	// CreateApiKey mints a new key acting as the calling user. The raw
-	// secret is returned exactly once in CreateApiKeyResponse.key.
+	// secret is returned exactly once in CreateApiKeyResponse.key. An API
+	// key caller is refused with permission_denied.
 	CreateApiKey(context.Context, *connect.Request[v1.CreateApiKeyRequest]) (*connect.Response[v1.CreateApiKeyResponse], error)
 	// UpdateApiKey disables or re-enables a key. A disabled key stops
 	// authenticating immediately but keeps its history.

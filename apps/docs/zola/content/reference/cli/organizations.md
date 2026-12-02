@@ -1,7 +1,7 @@
 ---
 title: Organizations
 description: setup, login, logout, whoami, auth token, org, api-keys and cost.
-updated: 2026-11-26
+updated: 2026-12-02
 weight: 7
 aliases: ["/cli/account"]
 ---
@@ -129,12 +129,17 @@ Joined Acme Labs (acme) as member.
 ## cw api-keys
 
 ```sh
-cw api-keys create [NAME] [--expires DAYS]   # 0 = never; the key is printed once
-cw api-keys list
+cw api-keys create [NAME] [--expires DAYS|never] [--permission NAME]... [--no-permissions]   # 0 = never; the key is printed once
+cw api-keys list [--output json]       # permissions, expiry and last use
 cw api-keys delete KEY_ID
 ```
 
-Keys act in the current organization. Use one with `CODEWIRE_API_KEY`.
+Keys act in the current organization. Use one with `CODEWIRE_API_KEY`. With
+no `--permission`, a key gets every permission your role allows, and
+`--no-permissions` gives it none; every key can run commands, use files and
+run agents in the environments you can reach. Keys are made only from a
+sign-in, never with another key.
+The permissions are listed in [API keys](@/organizations/api-keys.md).
 
 ## cw cost
 

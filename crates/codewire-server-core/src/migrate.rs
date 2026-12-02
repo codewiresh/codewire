@@ -47,6 +47,7 @@ mod tests {
     mod account_deletion;
     mod account_deletion_initiator;
     mod account_suspension;
+    mod api_key_permissions;
     mod automations;
     mod billing_plans_and_onboarding;
     mod billing_rate_card_storage;
@@ -135,9 +136,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0080.
+    // (which equals the 41-migration history it replaced), 0002 to 0081.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "a00e1060e9a98d725fc40c6a7574f16fcf936c46257264cbe240536b098754fd";
+        "ea4472a21859be501d386184f5d325605f63bb428c3d6b1550a3a5bfb22ed76e";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -319,6 +320,8 @@ mod tests {
     const APPLIED_CLOUD_ACTIVATION_CHECKSUM: &str = "6fb7ea7b3432f2104166b13d3419504de87366956f886c07e249ec73ba8238b5066c28e425f36df76f27d2a05c6b1690";
     // SHA-384 of 0080_environment_labels.sql (#5804).
     const APPLIED_ENVIRONMENT_LABELS_CHECKSUM: &str = "b6439a8ce1e353ff5d77088459e39f0833401a3303d4afb379a946ac1a16279a0ce674207e0e606f6cee21c62b013575";
+    // SHA-384 of 0081_api_key_permissions.sql (#5688).
+    const APPLIED_API_KEY_PERMISSIONS_CHECKSUM: &str = "8bf9ad490cbd46d1dc9e353b0c30bf209910f4020dbd68f5662c37fe58caf5abf4732b3a3c118952182a6361c4e98d52";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1480,6 +1483,7 @@ mod tests {
             (78, APPLIED_SETUP_OWNER_WORKFLOW_RUN_CHECKSUM),
             (79, APPLIED_CLOUD_ACTIVATION_CHECKSUM),
             (80, APPLIED_ENVIRONMENT_LABELS_CHECKSUM),
+            (81, APPLIED_API_KEY_PERMISSIONS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1510,13 +1514,13 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 80
+                first.len() == 81
                     && first.iter().map(|migration| migration.0).eq([
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                         22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
                         60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
-                        79, 80
+                        79, 80, 81,
                     ])
                     && first.iter().all(|migration| migration.2)
             );

@@ -75,7 +75,9 @@ workspace daemon uses to fetch its binding.
   through that round trip, so the resumed request accepts only a session
   signed in to after it (or within `max_age`), never an older one presented
   at the callback (pentest#13 T14, #4785).
-- A `cw_` API key is authorized only inside its one bound organization. It
+- A `cw_` API key is authorized only inside its one bound organization, and
+  there only for what its permissions and the method table allow
+  ([API key permissions and expiry](#api-key-permissions-and-expiry)). It
   cannot inherit its owner's global-admin authority or perform account-global
   operations. Creating an organization is one: `CreateOrganization` refuses
   an API key with `permission_denied`, "organizations are made from a
@@ -818,9 +820,8 @@ so only unsuspension brings it back.
   [Signing in from the environment](#signing-in-from-the-environment)
   specifies. Personal access profiles require the person's own bearer;
   supplying an organization API key cannot act as its owning user.
-  [API key permissions and expiry](#api-key-permissions-and-expiry-approved-not-yet-shipped)
-  and [User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped)
-  are the approved changes to these rules.
+  [User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped)
+  is the approved change to the second rule.
 - Workspace binding uses an exact-audience, Pod-bound Kubernetes token.
   Coordinator and daemon calls use distinct environment-scoped HMAC
   capabilities; the retired environment bearer is unsupported.
@@ -900,51 +901,49 @@ so it keeps working with a 1-hour token. A client retries only on
 `BEARER_REFUSED`, so against a server from before the reason it never
 retries, and only refreshes ahead of expiry.
 
-## API key permissions and expiry (approved, not yet shipped)
+## API key permissions and expiry
 
-The owner decided this on 2026-11-21 (#5688). Until each part ships, the
-rules above describe what runs. The change that ships a part rewrites the
-rule it replaces in the same change. The journey is
-[`docs/journeys/api-keys.md`](../journeys/api-keys.md).
+Decided on 2026-11-21 (#5688). The journey is
+[`docs/journeys/api-keys.md`](../journeys/api-keys.md). The dashboard's part
+and the audit rows are not yet shipped, and are marked where they appear.
 
-**What is true today.** A `cw_` key belongs to one organization and acts as
-the person who made it, with their role there (`ApiKey.user_id`).
-Authentication joins `org_members`, so the key stops working when its creator
-leaves, and leaving also disables it. Its `scopes` are stored but not
-enforced. Its expiry is optional, from 1 to 3650 days. Nothing writes an
-audit row when a key is made, refused or revoked. A key can make further
-keys in its organization.
-
-**What changes:**
-- **One organization, as today.** A key never binds a personal credential
-  profile. A person's own profiles are reached with a user token
+- **One organization.** A `cw_` key belongs to one organization and acts as
+  the person who made it, with their role there (`ApiKey.user_id`).
+  Authentication joins `org_members`, so the key stops working when its
+  creator leaves, and leaving also disables it. A key never binds a personal
+  credential profile. A person's own profiles are reached with a user token
   ([User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped)).
   Organization-owned credentials for keys are #5685.
 - **Permissions.** Each key carries a set of permissions, chosen when it is
-  made, and they are enforced. A key acts with the smaller of its
+  made and enforced on every call. A key acts with the smaller of its
   permissions and its creator's role at that moment. A key can't be made
-  with a permission its creator's role lacks: such a request is refused
-  whole, never trimmed. Existing keys get every permission, so nothing they
-  do today stops working.
-- **Expiry.** Chosen when the key is made: a date up to 3650 days ahead, or
-  never. `cw api-keys create NAME --expires DAYS` or `--expires never`, and
-  the dashboard asks. A key that never expires lives until it is revoked, so
-  its last use is always shown.
+  with a permission its creator's role lacks (only an owner or admin may give
+  `manage:members`): such a request is refused whole, never trimmed.
+  `cw api-keys create` gives every permission the role allows unless
+  `--permission NAME` names some or `--no-permissions` names none; the API's
+  `CreateApiKeyRequest.permissions` is the same, unset or an
+  `ApiKeyPermissionList`. A key made before permissions existed holds every
+  permission. `scopes` stay stored labels and are never permissions.
+- **Expiry.** Chosen when the key is made: up to 3650 days ahead, or never
+  (`cw api-keys create NAME --expires DAYS|never`; `0` also means never). A
+  key that never expires lives until it is revoked, so its last use is
+  always shown. The dashboard asking for an expiry is not yet shipped.
 - **Made only from a sign-in.** Keys are made only with a browser session or
-  a `cw login` sign-in. The power a key has today to make keys ends.
-- **Last use.** `cw api-keys list` and Settings → API keys show each key's
-  last use, its permissions and its expiry.
+  a `cw login` sign-in. `CreateApiKey` refuses any API key caller with
+  `permission_denied`.
+- **Last use.** `cw api-keys list` shows each key's last use, its permissions
+  and its expiry. Settings → API keys showing them is not yet shipped.
 
 **The permissions:**
 
 | Permission | Allows |
 | --- | --- |
-| `write:environments` | create, update, start, stop and resize environments; change their TTL, idle stop and protection; grant and revoke access to one |
+| `write:environments` | create, update, start, stop, suspend, hibernate, resume and resize environments; change their labels, TTL, idle stop/suspend/hibernate, protection and startup script; grant and revoke access to one |
 | `delete:environments` | delete environments |
 | `write:snapshots`, `delete:snapshots` | make and change snapshots; delete them |
 | `write:presets`, `delete:presets` | make and change presets; delete them |
 | `write:network_policies`, `delete:network_policies` | make and change network policies; delete them |
-| `manage:secrets` | the organization's application secrets and secret projects |
+| `manage:secrets` | the organization's application secrets, secret projects and project environments; a Sandbox's identity groups, the organization's identity audiences, and stopping or resuming identity minting |
 | `manage:mesh` | Mesh networks, groups, invites, nodes and their key-value store |
 | `manage:hosts` | enroll, rename and revoke hosts |
 | `manage:members` | invite and remove members and change their roles |
@@ -959,15 +958,43 @@ Using what runs is not a permission. A key exists to reach environments,
 so there is no read-only key (owner, 2026-11-21, #5688). `cw api-keys
 create`, the dashboard's create form and the API keys docs page say so
 plainly: every key can run commands, use files and run agents in the
-environments its creator can reach. Account services (credential profiles,
-credentials, delegation) and making keys stay refused to every key.
+environments its creator can reach.
 
-Each public method is classified in one table in code: a permission, "every
-key" or "never a key". A repository policy check fails on a public method
-missing from the table, and a key calling a method the table lacks is
-refused. A refusal names the missing permission.
+**Never a key.** These are refused to every key, those made before
+permissions existed included (owner, 2026-11-22, #5688), so a leaked key can
+never delete the account or the organization, move money, read the person's
+own secrets or manage keys:
+- making keys, and disabling, enabling or deleting them;
+- credential profiles, credentials and their delegation;
+- the person's own secrets (listing, setting, deleting and renaming them);
+- the person's Git identity, and deleting the account or reading its
+  deletion plan;
+- the person's invitations, and reading an invitation by its token;
+- creating or deleting an organization;
+- billing changes: checkout, plan switches, the billing portal, card setup and payment
+  methods, automatic top-up and credit;
+- creating, updating, deleting or running automations, and minting local
+  sandbox identity tokens;
+- the dashboard's browser-terminal ticket; a key opens sessions and terminals
+  through the API instead.
 
-**Audit.** Each of these writes a row naming the key's id, never its secret:
+**One table.** Each public method is classified in one table in code
+(`crates/codewire-server-core/src/connect/admission/method_classes.rs`): a
+permission, "every key" or "never a key". A repository policy check fails on
+a public method missing from the table, and a key calling a method the table
+lacks is refused. A refusal is `permission_denied` with the code
+`api_key_permission_denied`, and names the missing permission. The Mesh
+server, which serves the public Mesh services itself, checks a key's calls
+against the same table with the permissions orchestration returns for the
+key; a key whose permissions don't arrive gets only the every-key methods.
+
+**Outside Connect,** a key may also use what reaches an environment through
+the socket admission (the terminal, the SSH proxy and previews) and the
+coordinator's client session, all "every key". The IdP's session read
+returns a key's creator's own record, with the admin flag and the
+second-factor state read as false.
+
+**Audit** (not yet shipped). Each of these writes a row naming the key's id, never its secret:
 `api_key.created`, with its permissions and expiry; `api_key.disabled`,
 `api_key.enabled` and `api_key.deleted`, with the actor; and
 `api_key.refused`, with the method and the missing permission, at most one a

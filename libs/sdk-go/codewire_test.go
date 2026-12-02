@@ -496,6 +496,7 @@ func apiKeyProto(disabled bool) *codewirev1.ApiKey {
 		Name:           "test",
 		KeyPrefix:      "cw_abc",
 		Scopes:         []string{"read", "write"},
+		Permissions:    []string{"write:environments", "delete:environments"},
 		LastUsedAt:     timestamppb.New(time.Date(2026, 1, 1, 1, 2, 3, 0, time.UTC)),
 		ExpiresAt:      timestamppb.New(time.Date(2027, 1, 1, 1, 2, 3, 0, time.UTC)),
 		CreatedAt:      timestamppb.New(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
@@ -1271,6 +1272,9 @@ func TestAPIKeys(t *testing.T) {
 			if req.Msg.GetOrgId() != "org_test" || req.Msg.GetName() != "test" {
 				t.Errorf("unexpected create request: %#v", req.Msg)
 			}
+			if got := req.Msg.GetPermissions().GetNames(); len(got) != 1 || got[0] != "write:environments" {
+				t.Errorf("unexpected create permissions: %#v", got)
+			}
 			return connect.NewResponse(&codewirev1.CreateApiKeyResponse{ApiKey: apiKeyProto(false), Key: "cw_abc123"}), nil
 		},
 		list: func(_ context.Context, req *connect.Request[codewirev1.ListApiKeysRequest]) (*connect.Response[codewirev1.ListApiKeysResponse], error) {
@@ -1295,12 +1299,15 @@ func TestAPIKeys(t *testing.T) {
 
 	ctx := context.Background()
 
-	resp, err := client.APIKeys.Create(ctx, codewire.CreateAPIKeyBody{Name: "test"})
+	resp, err := client.APIKeys.Create(ctx, codewire.CreateAPIKeyBody{Name: "test", Permissions: &[]string{"write:environments"}})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if resp.Key != "cw_abc123" {
 		t.Errorf("expected cw_abc123, got %s", resp.Key)
+	}
+	if !reflect.DeepEqual(resp.Permissions, []string{"write:environments", "delete:environments"}) {
+		t.Errorf("unexpected created permissions: %#v", resp.Permissions)
 	}
 
 	keys, err := client.APIKeys.List(ctx)
@@ -1309,6 +1316,9 @@ func TestAPIKeys(t *testing.T) {
 	}
 	if len(keys) != 1 {
 		t.Errorf("expected 1 key, got %d", len(keys))
+	}
+	if !reflect.DeepEqual(keys[0].Permissions, []string{"write:environments", "delete:environments"}) {
+		t.Errorf("unexpected listed permissions: %#v", keys[0].Permissions)
 	}
 
 	if err := client.APIKeys.Delete(ctx, "key_1"); err != nil {

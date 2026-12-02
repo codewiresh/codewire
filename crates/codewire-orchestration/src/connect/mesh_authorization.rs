@@ -10,8 +10,9 @@ use codewire_proto::codewire::internal::v1::{
     MeshAuthorizationContext, MeshAuthorizationCredentialKind, MeshAuthorizationPrincipalKind,
     MeshAuthorizationService, ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse,
 };
-use codewire_proto::codewire::v1::OrgRole;
+use codewire_proto::codewire::v1::{ApiKeyPermissionList, OrgRole};
 use codewire_server_core::AppError;
+use codewire_server_core::auth::CredentialContext;
 use codewire_server_core::connect::{
     MeshAuthorizationPrincipal, mesh_authorization_principal, rpc_app_error,
 };
@@ -87,24 +88,35 @@ async fn resolve_mesh_authorization(
         org_id: org_id.to_owned(),
         role: proto_role(&role)?.into(),
         credential_kind: credential_kind(credential).into(),
+        api_key_permissions: key_permissions(credential).into(),
         organization_deleting,
         ..Default::default()
     })
 }
 
-fn credential_kind(
-    credential: &codewire_server_core::auth::CredentialContext,
-) -> MeshAuthorizationCredentialKind {
+/// An API key's permissions, for Mesh to check its calls against; none for
+/// a sign-in. A key with every permission (stored as NULL) lists all of them,
+/// because Mesh reads a key with the field absent as holding none.
+fn key_permissions(credential: &CredentialContext) -> Option<ApiKeyPermissionList> {
+    let CredentialContext::ApiKey { permissions, .. } = credential else {
+        return None;
+    };
+    Some(ApiKeyPermissionList {
+        names: permissions
+            .held()
+            .into_iter()
+            .map(|permission| permission.as_str().to_owned())
+            .collect(),
+        ..Default::default()
+    })
+}
+
+fn credential_kind(credential: &CredentialContext) -> MeshAuthorizationCredentialKind {
     match credential {
-        codewire_server_core::auth::CredentialContext::SessionCookie { .. } => {
-            MeshAuthorizationCredentialKind::SessionCookie
-        }
-        codewire_server_core::auth::CredentialContext::ApiKey { .. } => {
-            MeshAuthorizationCredentialKind::ApiKey
-        }
+        CredentialContext::SessionCookie { .. } => MeshAuthorizationCredentialKind::SessionCookie,
+        CredentialContext::ApiKey { .. } => MeshAuthorizationCredentialKind::ApiKey,
         // A user token acts as the `cw` sign-in it came from (#5688).
-        codewire_server_core::auth::CredentialContext::OidcAccessToken { .. }
-        | codewire_server_core::auth::CredentialContext::UserToken { .. } => {
+        CredentialContext::OidcAccessToken { .. } | CredentialContext::UserToken { .. } => {
             MeshAuthorizationCredentialKind::OauthBearer
         }
     }
@@ -132,8 +144,8 @@ mod tests {
     };
     use codewire_server_core::AppBuilder;
     use codewire_server_core::auth::{
-        AuthState, api_key_prefix, generate_api_key, hash_api_key, hash_oauth_token,
-        hash_session_token,
+        ApiKeyPermission, ApiKeyPermissions, AuthState, api_key_prefix, generate_api_key,
+        hash_api_key, hash_oauth_token, hash_session_token,
     };
     use codewire_server_core::connect::{
         MESH_FORWARDED_AUTHORIZATION_METADATA, MESH_FORWARDED_SESSION_METADATA,
@@ -156,6 +168,8 @@ mod tests {
         unrelated_org_id: String,
         session: String,
         api_key: String,
+        mesh_api_key: String,
+        no_permission_api_key: String,
         revoked_api_key: String,
         oauth: String,
         identity_oauth: String,
@@ -197,42 +211,13 @@ mod tests {
             context.credential_kind,
             MeshAuthorizationCredentialKind::SessionCookie
         );
+        assert!(context.api_key_permissions.as_option().is_none());
         let generated_debug = format!("{resolved:?}");
         assert!(!generated_debug.contains(&fixture.session));
         assert!(!generated_debug.contains(&generated_hmac));
 
         let client = reqwest::Client::new();
-        for (label, credential, expected_kind) in [
-            (
-                "OAuth bearer",
-                format!("Bearer {}", fixture.oauth),
-                "MESH_AUTHORIZATION_CREDENTIAL_KIND_OAUTH_BEARER",
-            ),
-            (
-                "exact-org API key",
-                format!("Bearer {}", fixture.api_key),
-                "MESH_AUTHORIZATION_CREDENTIAL_KIND_API_KEY",
-            ),
-        ] {
-            let response = post_receiver(
-                &client,
-                address,
-                &fixture.org_id,
-                MESH_FORWARDED_AUTHORIZATION_METADATA,
-                &credential,
-                &hmac(MESH_AUTHORIZATION_CALLER, MESH_AUTHORIZATION_METHOD),
-            )
-            .await;
-            assert_eq!(response.status(), reqwest::StatusCode::OK, "{label}");
-            let body = response.text().await.expect("response body");
-            assert!(
-                !body.contains(&credential),
-                "{label}: forwarded credential appeared in the response"
-            );
-            let body: serde_json::Value = serde_json::from_str(&body).expect("response JSON");
-            assert_eq!(body["context"]["principalId"], fixture.user_id);
-            assert_eq!(body["context"]["credentialKind"], expected_kind);
-        }
+        bearer_credentials_resolve_with_their_permissions(&client, address, &fixture).await;
 
         let retired_environment_token = format!("retired-environment-token-{}", fixture.user_id);
         let retired_environment = post_receiver(
@@ -471,6 +456,71 @@ mod tests {
             .with_default_header(AUTHORIZATION, format!("Bearer {hmac}"))
             .with_default_header(MESH_FORWARDED_SESSION_METADATA, forwarded_session);
         MeshAuthorizationServiceClient::new(HttpClient::plaintext_http2_only(), config)
+    }
+
+    /// Each bearer credential resolves to its own kind, and an API key's
+    /// permissions arrive as stored: all of them for a key made before
+    /// permissions existed, none for a sign-in.
+    async fn bearer_credentials_resolve_with_their_permissions(
+        client: &reqwest::Client,
+        address: SocketAddr,
+        fixture: &Fixture,
+    ) {
+        let every_permission = serde_json::json!(
+            ApiKeyPermission::ALL
+                .iter()
+                .map(|permission| permission.as_str())
+                .collect::<Vec<_>>()
+        );
+        for (label, credential, expected_kind, expected_permissions) in [
+            (
+                "OAuth bearer",
+                format!("Bearer {}", fixture.oauth),
+                "MESH_AUTHORIZATION_CREDENTIAL_KIND_OAUTH_BEARER",
+                serde_json::Value::Null,
+            ),
+            (
+                "exact-org API key",
+                format!("Bearer {}", fixture.api_key),
+                "MESH_AUTHORIZATION_CREDENTIAL_KIND_API_KEY",
+                serde_json::json!({ "names": every_permission }),
+            ),
+            (
+                "API key with manage:mesh",
+                format!("Bearer {}", fixture.mesh_api_key),
+                "MESH_AUTHORIZATION_CREDENTIAL_KIND_API_KEY",
+                serde_json::json!({ "names": ["manage:mesh"] }),
+            ),
+            (
+                "API key with no permissions",
+                format!("Bearer {}", fixture.no_permission_api_key),
+                "MESH_AUTHORIZATION_CREDENTIAL_KIND_API_KEY",
+                serde_json::json!({}),
+            ),
+        ] {
+            let response = post_receiver(
+                client,
+                address,
+                &fixture.org_id,
+                MESH_FORWARDED_AUTHORIZATION_METADATA,
+                &credential,
+                &hmac(MESH_AUTHORIZATION_CALLER, MESH_AUTHORIZATION_METHOD),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{label}");
+            let body = response.text().await.expect("response body");
+            assert!(
+                !body.contains(&credential),
+                "{label}: forwarded credential appeared in the response"
+            );
+            let body: serde_json::Value = serde_json::from_str(&body).expect("response JSON");
+            assert_eq!(body["context"]["principalId"], fixture.user_id);
+            assert_eq!(body["context"]["credentialKind"], expected_kind);
+            assert_eq!(
+                body["context"]["apiKeyPermissions"], expected_permissions,
+                "{label}"
+            );
+        }
     }
 
     async fn post_receiver(
@@ -713,9 +763,34 @@ mod tests {
         .await
         .expect("seed session");
 
-        let api_key = insert_api_key(pool, &user_id, &org_id, &suffix, false).await;
-        let revoked_api_key =
-            insert_api_key(pool, &user_id, &org_id, &format!("revoked-{suffix}"), true).await;
+        let api_key = insert_api_key(pool, &user_id, &org_id, &suffix, None, false).await;
+        let mesh_api_key = insert_api_key(
+            pool,
+            &user_id,
+            &org_id,
+            &format!("mesh-{suffix}"),
+            Some(&["manage:mesh"]),
+            false,
+        )
+        .await;
+        let no_permission_api_key = insert_api_key(
+            pool,
+            &user_id,
+            &org_id,
+            &format!("none-{suffix}"),
+            Some(&[]),
+            false,
+        )
+        .await;
+        let revoked_api_key = insert_api_key(
+            pool,
+            &user_id,
+            &org_id,
+            &format!("revoked-{suffix}"),
+            None,
+            true,
+        )
+        .await;
 
         sqlx::query(
             "INSERT INTO oidc_clients (id, name, application_type, auth_method, redirect_uris) VALUES ($1, $2, 'native', 'none', ARRAY['http://localhost:9878/callback'])",
@@ -752,6 +827,8 @@ mod tests {
             unrelated_org_id,
             session,
             api_key,
+            mesh_api_key,
+            no_permission_api_key,
             revoked_api_key,
             oauth,
             identity_oauth,
@@ -764,11 +841,12 @@ mod tests {
         user_id: &str,
         org_id: &str,
         suffix: &str,
+        permissions: Option<&[&str]>,
         revoked: bool,
     ) -> String {
         let key = generate_api_key();
         sqlx::query(
-            "INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix, disabled_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO api_keys (id, user_id, org_id, name, key_hash, key_prefix, permissions, disabled_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(format!("key-{suffix}"))
         .bind(user_id)
@@ -776,11 +854,50 @@ mod tests {
         .bind(format!("Mesh authorization {suffix}"))
         .bind(hash_api_key(&key))
         .bind(api_key_prefix(&key))
+        .bind(permissions)
         .bind(revoked.then(chrono::Utc::now))
         .execute(pool)
         .await
         .expect("seed API key");
         key
+    }
+
+    #[test]
+    fn a_key_carries_its_permissions_and_a_sign_in_carries_none() {
+        let key = |permissions| CredentialContext::ApiKey {
+            key_id: "key".into(),
+            scopes: Vec::new(),
+            permissions,
+        };
+        let names =
+            |credential: &CredentialContext| key_permissions(credential).map(|list| list.names);
+        let every: Vec<String> = ApiKeyPermission::ALL
+            .iter()
+            .map(|permission| permission.as_str().to_owned())
+            .collect();
+        assert_eq!(every.len(), 12);
+        assert_eq!(names(&key(ApiKeyPermissions::All)), Some(every));
+        assert_eq!(
+            names(&key(ApiKeyPermissions::Only(
+                [ApiKeyPermission::ManageMesh, ApiKeyPermission::ManageHosts].into()
+            ))),
+            Some(vec!["manage:mesh".to_owned(), "manage:hosts".to_owned()])
+        );
+        assert_eq!(
+            names(&key(ApiKeyPermissions::Only(Default::default()))),
+            Some(Vec::new())
+        );
+        for sign_in in [
+            CredentialContext::SessionCookie {
+                session_id: "session".into(),
+            },
+            CredentialContext::OidcAccessToken {
+                client_id: "client".into(),
+                scopes: Vec::new(),
+            },
+        ] {
+            assert_eq!(names(&sign_in), None);
+        }
     }
 
     #[test]

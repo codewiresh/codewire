@@ -62,6 +62,7 @@ func fromProtoAPIKey(key *codewirev1.ApiKey) (APIKey, error) {
 	}
 
 	scopes := append([]string(nil), key.GetScopes()...)
+	permissions := append([]string{}, key.GetPermissions()...)
 	return APIKey{
 		CreatedAt:      valueOrEmpty(createdAt),
 		CreatedByEmail: stringPointer(key.GetCreatedByEmail()),
@@ -73,6 +74,7 @@ func fromProtoAPIKey(key *codewirev1.ApiKey) (APIKey, error) {
 		LastUsedAt:     lastUsedAt,
 		Name:           key.GetName(),
 		OrgId:          key.GetOrgId(),
+		Permissions:    permissions,
 		Scopes:         &scopes,
 		UserId:         key.GetUserId(),
 	}, nil
@@ -95,6 +97,7 @@ func fromProtoCreateAPIKeyResponse(response *codewirev1.CreateApiKeyResponse) (C
 		LastUsedAt:     key.LastUsedAt,
 		Name:           key.Name,
 		OrgId:          key.OrgId,
+		Permissions:    key.Permissions,
 		Scopes:         key.Scopes,
 		UserId:         key.UserId,
 	}, nil
@@ -116,6 +119,7 @@ func ensureAPIKeyConverterCoverage() error {
 		expected := map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "id", 2: "user_id", 3: "org_id", 4: "name", 5: "key_prefix", 6: "scopes",
 			7: "last_used_at", 8: "expires_at", 9: "disabled_at", 10: "created_at", 11: "created_by_name", 12: "created_by_email",
+			13: "permissions",
 		}
 		fields := codewirev1.File_codewire_v1_api_key_proto.Messages().ByName("ApiKey").Fields()
 		if fields.Len() != len(expected) {

@@ -50,6 +50,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
+#[path = "connect_auth/api_key_permissions.rs"]
+mod api_key_permissions;
+
 const SERVICE: &str = "codewire.testing.v1.PingService";
 
 // --- log capture (same pattern as the WI-1 connect_mount tests) -------------

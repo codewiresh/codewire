@@ -109,6 +109,9 @@ func createAPIKeyRequest(orgID string, body CreateAPIKeyBody) (*codewirev1.Creat
 	if body.Scopes != nil {
 		req.Scopes = append([]string(nil), (*body.Scopes)...)
 	}
+	if body.Permissions != nil {
+		req.Permissions = &codewirev1.ApiKeyPermissionList{Names: append([]string(nil), (*body.Permissions)...)}
+	}
 	if body.ExpiresInDays != nil {
 		if *body.ExpiresInDays < math.MinInt32 || *body.ExpiresInDays > math.MaxInt32 {
 			return nil, fmt.Errorf("codewire: expires_in_days is outside the API integer range")

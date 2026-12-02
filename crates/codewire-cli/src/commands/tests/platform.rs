@@ -486,44 +486,145 @@ fn slugify_truncates_to_go_limit_without_trailing_dash() {
     );
 }
 
-fn test_api_key(prefix: &str, name: &str, id: &str, created_at: i64) -> ApiKey {
-    let mut key = ApiKey {
+fn test_api_key(prefix: &str, name: &str, id: &str, permissions: &[&str]) -> ApiKey {
+    ApiKey {
         key_prefix: prefix.to_string(),
         name: name.to_string(),
         id: id.to_string(),
+        permissions: permissions.iter().map(|name| (*name).to_owned()).collect(),
         ..ApiKey::default()
-    };
-    let timestamp = key.created_at.get_or_insert_default();
-    timestamp.seconds = created_at;
-    // The Connect surface preserves database microseconds, while the
-    // existing CLI table intentionally stays second-precision.
-    timestamp.nanos = 123_456_000;
-    key
+    }
+}
+
+fn at(seconds: i64) -> buffa::MessageField<buffa_types::Timestamp, buffa::Inline<buffa_types::Timestamp>> {
+    Some(buffa_types::Timestamp::from_unix(seconds, 123_456_000)).into()
 }
 
 #[test]
-fn format_api_key_list_text_matches_go_columns() {
-    let keys = vec![
-        test_api_key("cw_abcd", "automation", "key_123", 1_783_123_200),
-        test_api_key("cw_wxyz", "deploy", "key_456", 1_783_209_600),
-    ];
+fn api_key_list_shows_permissions_expiry_and_last_use() {
+    let now = DateTime::from_timestamp(1_783_209_600, 0).unwrap();
+    let mut automation = test_api_key(
+        "abcd1234",
+        "automation",
+        "key_123",
+        &["write:environments", "delete:environments"],
+    );
+    automation.expires_at = at(1_783_209_600 + 30 * 86_400);
+    automation.last_used_at = at(1_783_209_600 - 3 * 3_600);
+    let never_used = test_api_key("wxyz5678", "deploy", "key_456", &[]);
+    let mut expired = test_api_key("ffff0000", "old", "key_789", &["manage:mesh"]);
+    expired.expires_at = at(1_783_209_600 - 1);
+    let mut disabled = test_api_key("eeee0000", "off", "key_000", &["manage:hosts"]);
+    disabled.disabled_at = at(1_783_209_600 - 60);
 
     assert_eq!(
-        format_api_key_list_text(&keys),
+        format_api_key_list_text(&[automation, never_used, expired, disabled], now),
         concat!(
-            "PREFIX           NAME                     ID                                   CREATED\n",
-            "cw_abcd          automation               key_123                              2026-07-04T00:00:00Z\n",
-            "cw_wxyz          deploy                   key_456                              2026-07-05T00:00:00Z\n",
+            "ID       NAME        PREFIX    EXPIRES   LAST USED  PERMISSIONS\n",
+            "key_123  automation  abcd1234  in 30d    3h ago     write:environments, delete:environments\n",
+            "key_456  deploy      wxyz5678  never     never      none\n",
+            "key_789  old         ffff0000  expired   never      manage:mesh\n",
+            "key_000  off         eeee0000  disabled  never      manage:hosts\n",
         )
     );
 }
 
 #[test]
-fn format_api_key_list_text_keeps_empty_table_header() {
+fn an_empty_api_key_list_says_how_to_make_one() {
     assert_eq!(
-        format_api_key_list_text(&[]),
-        "PREFIX           NAME                     ID                                   CREATED\n",
+        format_api_key_list_text(&[], Utc::now()),
+        "No API keys yet. Make one with `cw api-keys create NAME`.\n",
     );
+}
+
+#[test]
+fn api_key_list_json_names_every_permission_and_time() {
+    let mut key = test_api_key("abcd1234", "automation", "key_123", &["manage:members"]);
+    key.created_at = at(1_783_123_200);
+    key.last_used_at = at(1_783_209_600);
+    let json = serde_json::to_value(api_key_list_json(&[key])).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([{
+            "id": "key_123",
+            "name": "automation",
+            "key_prefix": "abcd1234",
+            "permissions": ["manage:members"],
+            "expires_at": null,
+            "last_used_at": "2026-07-05T00:00:00Z",
+            "created_at": "2026-07-04T00:00:00Z",
+            "disabled": false,
+        }])
+    );
+}
+
+#[test]
+fn api_key_create_says_what_every_key_can_reach() {
+    assert_eq!(
+        format_created_api_key("write:environments", KeyExpiry::Days(30)),
+        "Permissions: write:environments\nExpires: in 30 days\n\
+         Every key can run commands, use files and run agents in the environments you can reach.\n"
+    );
+    assert!(format_created_api_key("", KeyExpiry::Never).starts_with("Permissions: none\nExpires: never\n"));
+}
+
+#[test]
+fn api_key_create_takes_permissions_and_an_expiry_of_days_or_never() {
+    let parse = |args: &[&str]| {
+        let Command::ApiKeys {
+            command: ApiKeyCommand::Create(create),
+        } = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("api-keys create");
+        };
+        create
+    };
+    let create = parse(&[
+        "cw",
+        "api-keys",
+        "create",
+        "ci",
+        "--permission",
+        "write:environments",
+        "--permission",
+        "delete:environments",
+        "--expires",
+        "never",
+    ]);
+    assert_eq!(create.permissions, ["write:environments", "delete:environments"]);
+    assert_eq!(create.expires, Some(KeyExpiry::Never));
+    assert_eq!(parse(&["cw", "api-keys", "create", "ci", "--expires", "0"]).expires, Some(KeyExpiry::Never));
+    assert_eq!(parse(&["cw", "api-keys", "create", "ci", "--expires", "30"]).expires, Some(KeyExpiry::Days(30)));
+    assert_eq!(
+        create.permission_list().map(|list| list.names),
+        Some(vec!["write:environments".to_owned(), "delete:environments".to_owned()])
+    );
+    // No flag asks for the role's default; --no-permissions asks for none.
+    assert_eq!(parse(&["cw", "api-keys", "create", "ci"]).permission_list(), None);
+    assert_eq!(
+        parse(&["cw", "api-keys", "create", "ci", "--no-permissions"])
+            .permission_list()
+            .map(|list| list.names),
+        Some(Vec::new())
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cw",
+            "api-keys",
+            "create",
+            "ci",
+            "--no-permissions",
+            "--permission",
+            "manage:mesh"
+        ])
+        .is_err()
+    );
+    for bad in ["-1", "soon", ""] {
+        assert!(
+            Cli::try_parse_from(["cw", "api-keys", "create", "ci", "--expires", bad]).is_err(),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]

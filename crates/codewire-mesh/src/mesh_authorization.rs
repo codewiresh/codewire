@@ -17,7 +17,8 @@ use codewire_proto::codewire::internal::v1::{
     MeshAuthorizationServiceClient, ResolveMeshAuthorizationRequest,
 };
 use codewire_proto::codewire::v1::OrgRole;
-use codewire_server_core::auth::{SESSION_COOKIE_NAME, hash_api_key};
+use codewire_server_core::AppError;
+use codewire_server_core::auth::{ApiKeyPermissions, SESSION_COOKIE_NAME, hash_api_key};
 use codewire_server_core::internal_hmac::issue_internal_hmac_token;
 use codewire_tls::ConnectOriginTransport;
 use connectrpc::client::{CallOptions, ClientConfig};
@@ -51,26 +52,56 @@ impl fmt::Debug for MeshAuthorizationClient {
     }
 }
 
+/// The one credential a Mesh caller presented, and what an API key among
+/// them is checked against.
+#[derive(Clone, Debug)]
+pub struct ForwardedMeshCredential {
+    pub presented: PresentedCredential,
+    pub key_check: KeyCheck,
+}
+
 #[derive(Clone)]
-pub enum ForwardedMeshCredential {
+pub enum PresentedCredential {
     Session(String),
     Authorization(String),
 }
 
-impl fmt::Debug for ForwardedMeshCredential {
+impl fmt::Debug for PresentedCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Session(_) => formatter.write_str("ForwardedMeshCredential::Session([redacted])"),
+            Self::Session(_) => formatter.write_str("PresentedCredential::Session([redacted])"),
             Self::Authorization(_) => {
-                formatter.write_str("ForwardedMeshCredential::Authorization([redacted])")
+                formatter.write_str("PresentedCredential::Authorization([redacted])")
             }
         }
     }
 }
 
+/// What a hosted product API key's permissions are checked against
+/// (`docs/dev/AUTH-POLICY.md`, "API key permissions and expiry").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The public Connect method called, `/package.Service/Method`, checked
+    /// against the Connect auth layer's method table. `None`, a request that
+    /// named no method, is refused to every key.
+    Method(Option<&'static str>),
+    /// The coordinate stream's dial session. It is not a public method and
+    /// the table does not classify it; a key may dial a network its creator
+    /// is a member of, as before key permissions.
+    CoordinateDial,
+}
+
 impl ForwardedMeshCredential {
+    /// The credential for one call of the public method `method`.
+    pub fn for_method(presented: PresentedCredential, method: Option<&'static str>) -> Self {
+        Self {
+            presented,
+            key_check: KeyCheck::Method(method),
+        }
+    }
+
     pub(crate) fn environment_enrollment_code(&self) -> Option<&str> {
-        let Self::Authorization(value) = self else {
+        let PresentedCredential::Authorization(value) = &self.presented else {
             return None;
         };
         value.strip_prefix("Bearer ").filter(|value| {
@@ -83,7 +114,7 @@ impl ForwardedMeshCredential {
     /// presented that exact bearer class. Callers must consume it locally and
     /// must not fall through to hosted authorization forwarding.
     pub(crate) fn node_enrollment_code(&self) -> Option<&str> {
-        let Self::Authorization(value) = self else {
+        let PresentedCredential::Authorization(value) = &self.presented else {
             return None;
         };
         value
@@ -105,7 +136,7 @@ pub enum ForwardedMeshCredentialError {
 /// rejected before any private RPC is attempted.
 pub fn forwarded_mesh_credential(
     headers: &HeaderMap,
-) -> Result<ForwardedMeshCredential, ForwardedMeshCredentialError> {
+) -> Result<PresentedCredential, ForwardedMeshCredentialError> {
     let sessions = headers
         .get_all(COOKIE)
         .iter()
@@ -134,10 +165,8 @@ pub fn forwarded_mesh_credential(
         .collect::<Result<Vec<_>, _>>()?;
 
     match (sessions.as_slice(), authorizations.as_slice()) {
-        ([session], []) => Ok(ForwardedMeshCredential::Session(session.clone())),
-        ([], [authorization]) => Ok(ForwardedMeshCredential::Authorization(
-            authorization.clone(),
-        )),
+        ([session], []) => Ok(PresentedCredential::Session(session.clone())),
+        ([], [authorization]) => Ok(PresentedCredential::Authorization(authorization.clone())),
         _ => Err(ForwardedMeshCredentialError::MissingOrAmbiguous),
     }
 }
@@ -176,6 +205,47 @@ impl MeshAuthorizationAdapter {
                 .map_err(MeshAuthorizationAdapterError::Local),
         }
     }
+
+    /// Refuses a product API key a call its permissions don't allow, with
+    /// the Connect auth layer's check and message. A session or OAuth caller
+    /// is not checked. The local adapter's one configured key stands for the
+    /// organization's owner and has no permissions to check.
+    pub fn require_key_permission(
+        &self,
+        context: &MeshAuthorizationContext,
+        check: KeyCheck,
+    ) -> Result<(), AppError> {
+        if matches!(self, Self::Local(_))
+            || context.credential_kind != MeshAuthorizationCredentialKind::ApiKey
+        {
+            return Ok(());
+        }
+        let KeyCheck::Method(method) = check else {
+            return Ok(());
+        };
+        codewire_server_core::connect::require_key_permission(
+            &key_permissions(context),
+            method.unwrap_or_default(),
+        )
+    }
+}
+
+/// A key's permissions as orchestration sent them. An absent field is none,
+/// so a key may then call only what every key may. A name this Mesh doesn't
+/// know grants nothing here.
+fn key_permissions(context: &MeshAuthorizationContext) -> ApiKeyPermissions {
+    ApiKeyPermissions::Only(
+        context
+            .api_key_permissions
+            .as_option()
+            .map(|list| {
+                list.names
+                    .iter()
+                    .filter_map(|name| name.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
 }
 
 /// Network management is a product surface and accepts only the three
@@ -280,9 +350,9 @@ fn request_options(
     hmac: &str,
     credential: ForwardedMeshCredential,
 ) -> Result<CallOptions, MeshAuthorizationClientError> {
-    let (credential_header, raw_credential) = match credential {
-        ForwardedMeshCredential::Session(value) => (FORWARDED_SESSION_HEADER, value),
-        ForwardedMeshCredential::Authorization(value) => (FORWARDED_AUTHORIZATION_HEADER, value),
+    let (credential_header, raw_credential) = match credential.presented {
+        PresentedCredential::Session(value) => (FORWARDED_SESSION_HEADER, value),
+        PresentedCredential::Authorization(value) => (FORWARDED_AUTHORIZATION_HEADER, value),
     };
     let mut hmac_value = HeaderValue::from_str(&format!("Bearer {hmac}"))
         .map_err(|_| MeshAuthorizationClientError::InvalidMetadata)?;
@@ -345,7 +415,7 @@ impl LocalMeshAuthorization {
         if org_id.trim() != self.organization_id {
             return Err(LocalMeshAuthorizationError::Forbidden);
         }
-        let ForwardedMeshCredential::Authorization(authorization) = credential else {
+        let PresentedCredential::Authorization(authorization) = credential.presented else {
             return Err(LocalMeshAuthorizationError::Unauthorized);
         };
         let token = authorization
@@ -371,6 +441,9 @@ fn hashes_equal(left: &str, right: &str) -> bool {
 }
 
 #[cfg(test)]
+mod key_permission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::Router;
@@ -378,6 +451,13 @@ mod tests {
     use axum::routing::any;
     use codewire_server_core::internal_hmac::verify_internal_hmac_token;
     use tokio::sync::mpsc;
+
+    fn bearer(authorization: &str) -> ForwardedMeshCredential {
+        ForwardedMeshCredential::for_method(
+            PresentedCredential::Authorization(authorization.to_owned()),
+            Some("/codewire.v1.MeshNetworkService/ListMeshNetworks"),
+        )
+    }
 
     #[test]
     fn credentials_are_redacted_and_exactly_one_is_required() {
@@ -405,7 +485,7 @@ mod tests {
         );
         assert!(matches!(
             forwarded_mesh_credential(&headers),
-            Ok(ForwardedMeshCredential::Session(value)) if value == "session-secret"
+            Ok(PresentedCredential::Session(value)) if value == "session-secret"
         ));
 
         headers.insert(
@@ -426,10 +506,7 @@ mod tests {
             api_key_hash: hash_api_key(api_key),
         });
         let context = local
-            .resolve(
-                "local-org",
-                ForwardedMeshCredential::Authorization(format!("Bearer {api_key}")),
-            )
+            .resolve("local-org", bearer(&format!("Bearer {api_key}")))
             .unwrap();
         assert_eq!(
             context.credential_kind,
@@ -438,21 +515,13 @@ mod tests {
         assert_eq!(context.principal_id, "local-owner:local-org");
         assert_eq!(
             local
-                .resolve(
-                    "other-org",
-                    ForwardedMeshCredential::Authorization(format!("Bearer {api_key}")),
-                )
+                .resolve("other-org", bearer(&format!("Bearer {api_key}")),)
                 .unwrap_err(),
             LocalMeshAuthorizationError::Forbidden
         );
         assert_eq!(
             local
-                .resolve(
-                    "local-org",
-                    ForwardedMeshCredential::Authorization(
-                        "Bearer retired-environment-bearer".to_owned(),
-                    ),
-                )
+                .resolve("local-org", bearer("Bearer retired-environment-bearer"),)
                 .unwrap_err(),
             LocalMeshAuthorizationError::Unauthorized
         );
@@ -498,10 +567,7 @@ mod tests {
         };
         let raw_credential = "Bearer cw_generated_client_test";
         let error = client
-            .resolve(
-                "org-header-test",
-                ForwardedMeshCredential::Authorization(raw_credential.to_owned()),
-            )
+            .resolve("org-header-test", bearer(raw_credential))
             .await
             .expect_err("capture server rejects after receiving the private request");
         assert!(matches!(error, MeshAuthorizationClientError::Rpc(_)));

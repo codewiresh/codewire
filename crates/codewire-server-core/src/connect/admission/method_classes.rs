@@ -1,0 +1,377 @@
+//! What an API key needs to call each method (`docs/dev/AUTH-POLICY.md`,
+//! "API key permissions and expiry"). One table classifies every method a
+//! product mount serves: a permission, every key, or never a key. The
+//! Connect auth layer refuses a key a method missing from it, and
+//! `scripts/checks/repo_policy/key_method_classes.py` fails when a method in
+//! `proto/codewire/v1`, `proto/codewire/console/v1` or
+//! `proto/codewire/testing/v1` is missing from it or the table names one that
+//! no longer exists.
+//!
+//! `codewire.admin.v1` is absent on purpose: its mounts refuse every key
+//! before this table is read, and a key that reached one would be refused
+//! here as missing.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use crate::auth::ApiKeyPermission;
+
+/// What a key needs to call one method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodClass {
+    /// A key holding this permission may call it.
+    Needs(ApiKeyPermission),
+    /// Every key may call it: reads, and using the environments the key's
+    /// creator can reach.
+    EveryKey,
+    /// No key may call it: making keys, account services, credentials and
+    /// anything outside the key's one organization.
+    NeverKey,
+}
+
+use ApiKeyPermission as P;
+use MethodClass::{EveryKey, Needs, NeverKey};
+
+#[rustfmt::skip]
+const METHOD_CLASSES: &[(&str, MethodClass)] = &[
+    ("/codewire.v1.AccessProfileService/ListAccessProfiles", NeverKey),
+    ("/codewire.v1.AccessProfileService/GetAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/CreateAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/UpdateAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/RenameAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/DeleteAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/SetDefaultAccessProfile", NeverKey),
+    ("/codewire.v1.AccessProfileService/ListAccessProfileRevisions", NeverKey),
+    ("/codewire.v1.AccessProfileService/GetEnvironmentAccessProfile", NeverKey),
+
+    ("/codewire.v1.ApiKeyService/ListApiKeys", EveryKey),
+    ("/codewire.v1.ApiKeyService/CreateApiKey", NeverKey),
+    // Re-enabling or deleting a key is not a permission a key can hold.
+    ("/codewire.v1.ApiKeyService/UpdateApiKey", NeverKey),
+    ("/codewire.v1.ApiKeyService/DeleteApiKey", NeverKey),
+
+    ("/codewire.v1.AuditService/ListAuditEvents", EveryKey),
+
+    ("/codewire.v1.AutomationService/ListAutomations", EveryKey),
+    ("/codewire.v1.AutomationService/GetAutomation", EveryKey),
+    ("/codewire.v1.AutomationService/ListAutomationRuns", EveryKey),
+    ("/codewire.v1.AutomationService/GetAutomationRun", EveryKey),
+    // An automation executes under its owner's identity and may bind personal
+    // credential profiles, which an API key may never do.
+    ("/codewire.v1.AutomationService/CreateAutomation", NeverKey),
+    ("/codewire.v1.AutomationService/UpdateAutomation", NeverKey),
+    ("/codewire.v1.AutomationService/DeleteAutomation", NeverKey),
+    ("/codewire.v1.AutomationService/RunAutomation", NeverKey),
+
+    ("/codewire.v1.CredentialDelegationService/DelegateCredentials", NeverKey),
+    ("/codewire.v1.CredentialDelegationService/FrontDoorDelegation", NeverKey),
+    ("/codewire.v1.CredentialDelegationService/EnvironmentCredentialPlaceholders", NeverKey),
+    ("/codewire.v1.CredentialDelegationService/EnvironmentBoundSecrets", NeverKey),
+
+    ("/codewire.v1.CredentialService/ListCredentials", NeverKey),
+    ("/codewire.v1.CredentialService/GetCredential", NeverKey),
+    ("/codewire.v1.GithubRepositoryService/ListGithubRepositories", NeverKey),
+    ("/codewire.v1.GithubRepositoryService/ListGithubPendingPermissions", NeverKey),
+    ("/codewire.v1.CredentialMutationService/EnrollCodex", NeverKey),
+    ("/codewire.v1.CredentialMutationService/EnrollGithub", NeverKey),
+    ("/codewire.v1.CredentialMutationService/CompleteGithubAppAuthorization", NeverKey),
+    ("/codewire.v1.CredentialMutationService/AddApiKeyCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/AddClaudeSubscriptionTokenCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/StartClaudeSignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/CompleteClaudeSignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/StartAntigravitySignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/CompleteAntigravitySignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/RenameCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/RotateApiKeyCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/GenerateSshCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/AddSshCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/RevokeCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/DeleteCredential", NeverKey),
+
+    ("/codewire.v1.EnvironmentAgentService/GetEnvironmentAgentInfo", EveryKey),
+    ("/codewire.v1.EnvironmentAgentService/MutateEnvironmentAgent", EveryKey),
+    ("/codewire.v1.EnvironmentAgentService/ObserveEnvironmentAgent", EveryKey),
+    ("/codewire.v1.EnvironmentAgentService/ListEnvironmentAgents", EveryKey),
+    ("/codewire.v1.EnvironmentAgentService/ReadEnvironmentAgent", EveryKey),
+
+    ("/codewire.v1.EnvironmentCwRuntimeService/GetEnvironmentCwRuntime", EveryKey),
+    ("/codewire.v1.EnvironmentCwRuntimeService/UpdateEnvironmentCwRuntime", EveryKey),
+    ("/codewire.v1.EnvironmentCwRuntimeService/RollbackEnvironmentCwRuntime", EveryKey),
+    ("/codewire.v1.EnvironmentCwRuntimeService/ObserveEnvironmentCwRuntime", EveryKey),
+
+    ("/codewire.v1.EnvironmentDesktopService/StartDesktop", EveryKey),
+    ("/codewire.v1.EnvironmentDesktopService/GetDesktop", EveryKey),
+    ("/codewire.v1.EnvironmentDesktopService/StopDesktop", EveryKey),
+
+    ("/codewire.v1.EnvironmentService/ListEnvironments", EveryKey),
+    ("/codewire.v1.EnvironmentService/CreateEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/GetEnvironment", EveryKey),
+    ("/codewire.v1.EnvironmentService/GetEnvironmentProjectSpec", EveryKey),
+    ("/codewire.v1.EnvironmentService/PlanEnvironmentResize", EveryKey),
+    ("/codewire.v1.EnvironmentService/ResizeEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/GetEnvironmentResizeOperation", EveryKey),
+    ("/codewire.v1.EnvironmentService/DeleteEnvironment", Needs(P::DeleteEnvironments)),
+    ("/codewire.v1.EnvironmentService/StopEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/StartEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SuspendEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/HibernateEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/ResumeEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/UpdateEnvironmentSources", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/UpdateEnvironmentLabels", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/ProtectEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/UnprotectEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/CancelEnvironmentDeletion", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/ExtendEnvironmentTtl", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SetEnvironmentIdleStop", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SetEnvironmentIdleSuspend", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SetEnvironmentIdleHibernate", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SetEnvironmentStartupScript", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/GetEnvironmentTrustReport", EveryKey),
+    ("/codewire.v1.EnvironmentService/GetEnvironmentHostKey", EveryKey),
+    ("/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus", EveryKey),
+    ("/codewire.v1.EnvironmentService/StreamEnvironmentDaemonLogs", EveryKey),
+    ("/codewire.v1.EnvironmentService/RepairEnvironmentDaemon", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/RetryEnvironmentSetup", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/ListEnvironmentAccess", EveryKey),
+    ("/codewire.v1.EnvironmentService/GrantEnvironmentAccess", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/RevokeEnvironmentAccess", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/WatchEnvironmentCreate", EveryKey),
+    ("/codewire.v1.EnvironmentService/StreamLogs", EveryKey),
+
+    ("/codewire.v1.EnvironmentSessionService/LaunchSession", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/ListSessions", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/GetSession", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/StopSession", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/RestartSession", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/SendSessionInput", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/ReadSessionOutput", EveryKey),
+    ("/codewire.v1.EnvironmentSessionService/AttachSession", EveryKey),
+
+    ("/codewire.v1.ExecService/Exec", EveryKey),
+    ("/codewire.v1.ExecService/StreamExec", EveryKey),
+    ("/codewire.v1.ExecService/Run", EveryKey),
+
+    // Anyone may send feedback, signed in or not.
+    ("/codewire.v1.FeedbackService/SubmitFeedback", EveryKey),
+
+    ("/codewire.v1.FileService/ListFiles", EveryKey),
+    ("/codewire.v1.FileService/StatFile", EveryKey),
+    ("/codewire.v1.FileService/DownloadFile", EveryKey),
+    ("/codewire.v1.FileService/UploadFile", EveryKey),
+    ("/codewire.v1.FileService/UploadFilePart", EveryKey),
+    ("/codewire.v1.FileService/WriteFiles", EveryKey),
+
+    // A host proves itself with its own key inside the stream; these are
+    // never mounted behind a user credential.
+    ("/codewire.v1.HostAgentService/AttachHost", NeverKey),
+    ("/codewire.v1.HostAgentService/OpenHostTunnel", NeverKey),
+
+    ("/codewire.v1.HostService/EnrollHost", Needs(P::ManageHosts)),
+    ("/codewire.v1.HostService/ListHosts", EveryKey),
+    ("/codewire.v1.HostService/GetHost", EveryKey),
+    ("/codewire.v1.HostService/UpdateHostProvide", Needs(P::ManageHosts)),
+    ("/codewire.v1.HostService/GrantHost", Needs(P::ManageHosts)),
+    ("/codewire.v1.HostService/RevokeHostGrant", Needs(P::ManageHosts)),
+    ("/codewire.v1.HostService/RevokeHost", Needs(P::ManageHosts)),
+    ("/codewire.v1.HostService/LeaveHost", Needs(P::ManageHosts)),
+
+    ("/codewire.v1.MeshGroupService/ListMeshGroups", EveryKey),
+    ("/codewire.v1.MeshGroupService/CreateMeshGroup", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshGroupService/GetMeshGroup", EveryKey),
+    ("/codewire.v1.MeshGroupService/DeleteMeshGroup", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshGroupService/SetMeshGroupPolicy", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshGroupService/AddMeshGroupMember", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshGroupService/RemoveMeshGroupMember", Needs(P::ManageMesh)),
+
+    ("/codewire.v1.MeshInviteService/ListMeshInvites", EveryKey),
+    ("/codewire.v1.MeshInviteService/CreateMeshInvite", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshInviteService/DeleteMeshInvite", Needs(P::ManageMesh)),
+
+    // The values are a network's data, not its shape, so reading them is
+    // not one of the reads every key may make.
+    ("/codewire.v1.MeshKeyValueService/ListMeshKeyValues", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshKeyValueService/GetMeshKeyValue", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshKeyValueService/SetMeshKeyValue", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshKeyValueService/DeleteMeshKeyValue", Needs(P::ManageMesh)),
+
+    ("/codewire.v1.MeshNetworkService/ListMeshNetworks", EveryKey),
+    ("/codewire.v1.MeshNetworkService/CreateMeshNetwork", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshNetworkService/DeleteMeshNetwork", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshNetworkService/JoinMeshNetwork", Needs(P::ManageMesh)),
+
+    ("/codewire.v1.MeshNodeService/ListMeshNodes", EveryKey),
+    ("/codewire.v1.MeshNodeService/RevokeMeshNode", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshNodeService/CreateMeshNodeEnrollment", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshNodeService/RedeemMeshNodeEnrollment", Needs(P::ManageMesh)),
+
+    ("/codewire.v1.NetworkPolicyService/CreateNetworkPolicy", Needs(P::WriteNetworkPolicies)),
+    ("/codewire.v1.NetworkPolicyService/ListNetworkPolicies", EveryKey),
+    ("/codewire.v1.NetworkPolicyService/GetNetworkPolicy", EveryKey),
+    ("/codewire.v1.NetworkPolicyService/UpdateNetworkPolicy", Needs(P::WriteNetworkPolicies)),
+    ("/codewire.v1.NetworkPolicyService/DeleteNetworkPolicy", Needs(P::DeleteNetworkPolicies)),
+    // Choosing an environment's policy changes what it may reach.
+    ("/codewire.v1.NetworkPolicyService/UpdateEnvironmentNetworkPolicy", Needs(P::WriteNetworkPolicies)),
+
+    // A key lists only its own organization.
+    ("/codewire.v1.OrganizationService/ListOrganizations", EveryKey),
+    ("/codewire.v1.OrganizationService/CreateOrganization", NeverKey),
+    ("/codewire.v1.OrganizationService/GetOrganization", EveryKey),
+    ("/codewire.v1.OrganizationService/DeleteOrganization", NeverKey),
+    ("/codewire.v1.OrganizationService/ListMembers", EveryKey),
+    ("/codewire.v1.OrganizationService/UpdateMemberRole", Needs(P::ManageMembers)),
+    ("/codewire.v1.OrganizationService/RemoveMember", Needs(P::ManageMembers)),
+    ("/codewire.v1.OrganizationService/GetMemberAssignments", EveryKey),
+    ("/codewire.v1.OrganizationService/UpdateMemberAssignments", Needs(P::ManageMembers)),
+    ("/codewire.v1.OrganizationService/ListInvitations", EveryKey),
+    ("/codewire.v1.OrganizationService/CreateInvitation", Needs(P::ManageMembers)),
+    ("/codewire.v1.OrganizationService/RevokeInvitation", Needs(P::ManageMembers)),
+    ("/codewire.v1.OrganizationService/ListMyInvitations", NeverKey),
+    ("/codewire.v1.OrganizationService/AcceptInvitation", NeverKey),
+    ("/codewire.v1.OrganizationService/GetInvitationByToken", NeverKey),
+
+    ("/codewire.v1.PortService/ListPorts", EveryKey),
+    ("/codewire.v1.PortService/CreatePort", EveryKey),
+    ("/codewire.v1.PortService/DeletePort", EveryKey),
+
+    ("/codewire.v1.PresetService/ListPresets", EveryKey),
+    ("/codewire.v1.PresetService/CreatePreset", Needs(P::WritePresets)),
+    ("/codewire.v1.PresetService/GetPreset", EveryKey),
+    ("/codewire.v1.PresetService/UpdatePreset", Needs(P::WritePresets)),
+    ("/codewire.v1.PresetService/DeletePreset", Needs(P::DeletePresets)),
+
+    ("/codewire.v1.SecretService/ListSecrets", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/SetSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/DeleteSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/RenameSecret", Needs(P::ManageSecrets)),
+    // A person's own secrets belong to their account, not the organization.
+    ("/codewire.v1.SecretService/ListUserSecrets", NeverKey),
+    ("/codewire.v1.SecretService/SetUserSecret", NeverKey),
+    ("/codewire.v1.SecretService/DeleteUserSecret", NeverKey),
+    ("/codewire.v1.SecretService/RenameUserSecret", NeverKey),
+    ("/codewire.v1.SecretService/ListSecretProjects", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/CreateSecretProject", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/DeleteSecretProject", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/ListProjectSecrets", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/SetProjectSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/DeleteProjectSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/RenameProjectSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/ListSecretProjectEnvironments", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/CreateSecretProjectEnvironment", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/RenameSecretProjectEnvironment", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/DeleteSecretProjectEnvironment", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/ListProjectEnvironmentSecrets", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/SetProjectEnvironmentSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/DeleteProjectEnvironmentSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/RenameProjectEnvironmentSecret", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SecretService/PreviewWorkloadSecretResolution", Needs(P::ManageSecrets)),
+
+    // A Sandbox's identity groups and the organization's audiences decide what
+    // its workload tokens can reach outside Codewire, so changing them, or
+    // stopping and resuming minting, is managing credentials.
+    ("/codewire.v1.SandboxIdentityService/GetEnvironmentIdentityGroups", EveryKey),
+    ("/codewire.v1.SandboxIdentityService/SetEnvironmentIdentityGroups", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/RegisterIdentityAudience", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/ListIdentityAudiences", EveryKey),
+    ("/codewire.v1.SandboxIdentityService/RemoveIdentityAudience", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/StopIdentityMinting", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/ResumeIdentityMinting", Needs(P::ManageSecrets)),
+    // Local identity tokens are minted only for a person's own sign-in.
+    ("/codewire.v1.SandboxIdentityService/MintLocalIdentityToken", NeverKey),
+
+    ("/codewire.v1.SnapshotService/CreateSnapshot", Needs(P::WriteSnapshots)),
+    ("/codewire.v1.SnapshotService/ListSnapshots", EveryKey),
+    ("/codewire.v1.SnapshotService/GetSnapshot", EveryKey),
+    ("/codewire.v1.SnapshotService/DeleteSnapshot", Needs(P::DeleteSnapshots)),
+
+    ("/codewire.console.v1.AccountService/GetGitIdentity", NeverKey),
+    ("/codewire.console.v1.AccountService/UpdateGitIdentity", NeverKey),
+    ("/codewire.console.v1.AccountService/GetAccountDeletionPlan", NeverKey),
+    ("/codewire.console.v1.AccountService/DeleteAccount", NeverKey),
+
+    ("/codewire.console.v1.BillingService/ListOrgPlans", EveryKey),
+    ("/codewire.console.v1.BillingService/ListResourcePlans", EveryKey),
+    ("/codewire.console.v1.BillingService/GetSignupCredit", EveryKey),
+    ("/codewire.console.v1.BillingService/GetPublicRates", EveryKey),
+    ("/codewire.console.v1.BillingService/GetBillingOverview", EveryKey),
+    ("/codewire.console.v1.BillingService/ListInvoices", EveryKey),
+    ("/codewire.console.v1.BillingService/ListBillingEvents", EveryKey),
+    ("/codewire.console.v1.BillingService/GetEnvironmentUsage", EveryKey),
+    ("/codewire.console.v1.BillingService/CreateCheckoutSession", NeverKey),
+    ("/codewire.console.v1.BillingService/ReconcilePlanCheckoutSession", NeverKey),
+    ("/codewire.console.v1.BillingService/ActivatePaygPlan", NeverKey),
+    ("/codewire.console.v1.BillingService/ActivatePendingPlan", NeverKey),
+    ("/codewire.console.v1.BillingService/ReservePlan", NeverKey),
+    ("/codewire.console.v1.BillingService/SwitchOrganizationPlan", NeverKey),
+    ("/codewire.console.v1.BillingService/CreatePortalSession", NeverKey),
+    ("/codewire.console.v1.BillingService/CreateSetupSession", NeverKey),
+    ("/codewire.console.v1.BillingService/UpdateAutoTopUp", NeverKey),
+    ("/codewire.console.v1.BillingService/AddCredit", NeverKey),
+    ("/codewire.console.v1.BillingService/ListPaymentMethods", EveryKey),
+    ("/codewire.console.v1.BillingService/BeginCardSetup", NeverKey),
+    ("/codewire.console.v1.BillingService/FinishCardSetup", NeverKey),
+    ("/codewire.console.v1.BillingService/SetDefaultPaymentMethod", NeverKey),
+    ("/codewire.console.v1.BillingService/RemovePaymentMethod", NeverKey),
+
+    ("/codewire.console.v1.EnvironmentSetupService/GetEnvironmentCreateOptions", EveryKey),
+    // Terminal tickets are for browser sessions only.
+    ("/codewire.console.v1.EnvironmentSetupService/IssueTerminalTicket", NeverKey),
+    // Change notices carry only identifiers; each fetch they lead to is
+    // checked on its own.
+    ("/codewire.console.v1.LiveService/Watch", EveryKey),
+
+    ("/codewire.testing.v1.PingService/PublicPing", EveryKey),
+    ("/codewire.testing.v1.PingService/Ping", EveryKey),
+    ("/codewire.testing.v1.PingService/AdminPing", NeverKey),
+    ("/codewire.testing.v1.PingService/StreamPing", EveryKey),
+];
+
+static BY_PATH: LazyLock<HashMap<&'static str, MethodClass>> =
+    LazyLock::new(|| METHOD_CLASSES.iter().copied().collect());
+
+/// What a key needs to call the method at `path` (`/{package}.{Service}/{Method}`),
+/// or `None` for a method the table lacks, which no key may call.
+pub fn method_class(path: &str) -> Option<MethodClass> {
+    BY_PATH.get(path).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_path_is_listed_once() {
+        assert_eq!(BY_PATH.len(), METHOD_CLASSES.len());
+        for (path, _) in METHOD_CLASSES {
+            let mut parts = path.splitn(3, '/');
+            assert_eq!(parts.next(), Some(""), "{path}");
+            let service = parts.next().unwrap_or_default();
+            let method = parts.next().unwrap_or_default();
+            assert!(
+                service.starts_with("codewire.") && !method.is_empty(),
+                "{path}"
+            );
+            assert!(!method.contains('/'), "{path}");
+        }
+    }
+
+    #[test]
+    fn making_keys_and_account_services_are_never_a_key() {
+        for path in [
+            "/codewire.v1.ApiKeyService/CreateApiKey",
+            "/codewire.v1.AccessProfileService/ListAccessProfiles",
+            "/codewire.v1.CredentialService/ListCredentials",
+            "/codewire.v1.CredentialDelegationService/DelegateCredentials",
+            "/codewire.console.v1.AccountService/DeleteAccount",
+        ] {
+            assert_eq!(method_class(path), Some(NeverKey), "{path}");
+        }
+        assert_eq!(
+            method_class("/codewire.v1.ApiKeyService/NoSuchMethod"),
+            None
+        );
+        assert_eq!(
+            method_class("/codewire.admin.v1.AdminService/GetStats"),
+            None
+        );
+    }
+}

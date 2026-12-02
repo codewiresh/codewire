@@ -228,6 +228,7 @@ def proto_package_boundary_failures(
         "org_id",
         "role",
         "credential_kind",
+        "api_key_permissions",
         # A new Mesh Dial into an organization being deleted is refused
         # (#3586, docs/dev/AUTH-POLICY.md).
         "organization_deleting",

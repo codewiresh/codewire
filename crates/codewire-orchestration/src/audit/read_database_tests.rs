@@ -466,6 +466,7 @@ database_case!(
         let key = CredentialContext::ApiKey {
             key_id: "key-1".into(),
             scopes: Vec::new(),
+            permissions: codewire_server_core::auth::ApiKeyPermissions::All,
         };
         let keyed = crate::audit::actor(pool, &user(MEMBER), Some(&key), ORG).await;
         ensure!(
