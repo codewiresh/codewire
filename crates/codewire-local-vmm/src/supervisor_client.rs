@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod cleared_disk;
 pub use cleared_disk::*;
+mod labels;
 
 const SUPERVISOR_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a failed create waits for its rollback delete to remove the
@@ -143,6 +144,9 @@ impl NativeSupervisorClient {
         observe: &mut (dyn FnMut(&v1::Operation) + Send),
     ) -> Result<v1::Environment, Status> {
         let name = request.name.clone();
+        if !request.labels.is_empty() {
+            self.require_labels()?;
+        }
         let operation = match self.inner.create_environment(request).await {
             Ok(response) => response.into_inner(),
             Err(status) if status.code() == tonic::Code::AlreadyExists => {
@@ -200,7 +204,7 @@ impl NativeSupervisorClient {
     pub async fn list(&mut self) -> Result<Vec<v1::Environment>, Status> {
         Ok(self
             .inner
-            .list_environments(v1::ListEnvironmentsRequest {})
+            .list_environments(v1::ListEnvironmentsRequest::default())
             .await?
             .into_inner()
             .environments)

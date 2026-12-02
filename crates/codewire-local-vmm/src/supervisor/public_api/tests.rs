@@ -1,6 +1,7 @@
 use super::connect_only::connect_content_type;
 use super::*;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use codewire_proto::codewire::v1::{
     EnvironmentServiceClient, EnvironmentSessionServiceClient, ExecServiceClient, FileServiceClient,
@@ -38,7 +39,7 @@ fn generated_environment_routes_have_one_explicit_local_semantic() {
             .iter()
             .filter(|entry| entry.behavior == RpcBehavior::Local)
             .count(),
-        13
+        14
     );
 }
 
@@ -97,7 +98,18 @@ fn implemented_public_messages_have_exhaustive_field_semantics() {
                 .iter()
                 .find(|field| field.number == Some(field_semantics.number))
                 .unwrap();
+            // A map's entries are its keys and values, not a message of ours.
+            let map_entry = descriptor.nested_type.iter().any(|nested| {
+                nested
+                    .options
+                    .as_ref()
+                    .and_then(|options| options.map_entry)
+                    == Some(true)
+                    && field.type_name.as_deref()
+                        == Some(format!(".{full_name}.{}", nested.name()).as_str())
+            });
             if field.r#type == Some(prost_types::field_descriptor_proto::Type::Message as i32)
+                && !map_entry
                 && field
                     .type_name
                     .as_deref()
@@ -806,6 +818,101 @@ async fn real_uds_connect_client_shares_the_owner_only_supervisor_endpoint() {
     );
 
     drop(grpc_client);
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap();
+    remove_bound_socket(&socket, &socket_identity).unwrap();
+    drop(parent);
+}
+
+#[tokio::test]
+async fn public_labels_filter_the_list_and_change_through_the_supervisor() {
+    const BOUND: Duration = Duration::from_secs(30);
+    let (parent, core) =
+        super::super::tests::test_supervisor_core(super::super::tests::project_environment());
+    let socket = core.config.supervisor_socket();
+    let service = super::super::tests::test_supervisor_service(core);
+    let namespace = service.public_namespace_id().await.unwrap().to_string();
+    let (listener, socket_identity) = bind_owner_only_listener(&socket).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_service = service.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, supervisor_router(server_service))
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let authority: http::Uri = "http://codewire-local-control".parse().unwrap();
+    let transport = Http2Connection::connect_with_connector(
+        owner_only_connector(&socket).unwrap(),
+        authority.clone(),
+    )
+    .await
+    .unwrap()
+    .shared(32);
+    let client = EnvironmentServiceClient::new(transport, ClientConfig::new(authority).proto());
+    let list = |filter: &[(&str, &str)]| {
+        let request = proto::ListEnvironmentsRequest {
+            labels: filter
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let client = client.clone();
+        async move {
+            tokio::time::timeout(BOUND, client.list_environments(request))
+                .await
+                .expect("the list finishes")
+                .unwrap()
+                .into_owned()
+                .environments
+        }
+    };
+    let environment_id = list(&[]).await[0].id.clone();
+    let change = |set: &[(&str, &str)], remove: &[&str]| proto::UpdateEnvironmentLabelsRequest {
+        org_id: namespace.clone(),
+        environment_id: environment_id.clone(),
+        set: set
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+        remove: remove.iter().map(|key| (*key).to_owned()).collect(),
+        ..Default::default()
+    };
+
+    let changed = tokio::time::timeout(
+        BOUND,
+        client.update_environment_labels(change(&[("team", "search")], &[])),
+    )
+    .await
+    .expect("the change finishes")
+    .unwrap()
+    .into_owned();
+    assert_eq!(changed.labels.len(), 1);
+    assert_eq!(changed.labels["team"], "search");
+    let listed = list(&[("team", "search")]).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].labels["team"], "search");
+    assert!(list(&[("team", "billing")]).await.is_empty());
+
+    // A refusal names the label, as the cloud's does, and changes nothing.
+    let refused = tokio::time::timeout(
+        BOUND,
+        client.update_environment_labels(change(&[("team", "x")], &["team"])),
+    )
+    .await
+    .expect("the change finishes")
+    .unwrap_err();
+    assert_eq!(refused.code, connectrpc::ErrorCode::InvalidArgument);
+    assert_eq!(
+        refused.message.as_deref(),
+        Some("label \"team\" is both set and removed")
+    );
+    assert_eq!(list(&[("team", "search")]).await.len(), 1);
+
+    drop(client);
     shutdown_tx.send(()).unwrap();
     server.await.unwrap();
     remove_bound_socket(&socket, &socket_identity).unwrap();

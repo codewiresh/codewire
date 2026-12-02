@@ -39,6 +39,7 @@ pub(super) fn proto_create_environment_request(
             })
             .into(),
         request_id: request.request_id.clone().unwrap_or_default(),
+        labels: request.labels.clone().into_iter().collect(),
         ..Default::default()
     }
 }
@@ -77,5 +78,6 @@ pub(super) fn create_environment_request_from_proto(
             .into_option()
             .map(|placement| placement.host),
         request_id: empty_to_none(value.request_id),
+        labels: value.labels.into_iter().collect(),
     })
 }

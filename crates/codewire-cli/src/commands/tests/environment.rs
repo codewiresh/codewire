@@ -2972,6 +2972,12 @@ fn format_env_info_text_uses_go_style_labels() {
     assert!(text.contains("TTL:           3600s\n"));
     assert!(text.contains("Protected:     yes\n"));
     assert!(text.contains("IdleStop:      off\n"));
+    assert!(text.contains("Labels:        none\n"));
+    environment.labels = BTreeMap::from([
+        ("team".to_owned(), "search".to_owned()),
+        ("job".to_owned(), "nightly".to_owned()),
+    ]);
+    assert!(format_env_info_text(&environment).contains("Labels:        job=nightly, team=search\n"));
     environment.idle_stop_seconds = 5400;
     environment.idle_stop_enforced = Some(true);
     assert!(format_env_info_text(&environment).contains("IdleStop:      1h30m\n"));

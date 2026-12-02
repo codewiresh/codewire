@@ -17,6 +17,7 @@ mod environment_name;
 mod idle_hibernate;
 mod idle_stop;
 mod idle_suspend;
+pub mod labels;
 mod normalize;
 mod overrides;
 mod platform_projection;

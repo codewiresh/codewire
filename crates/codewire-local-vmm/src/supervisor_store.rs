@@ -41,6 +41,8 @@ use crate::workspace_generation::WorkspaceGenerationRecord;
 use crate::workspace_plan::WorkspacePlan;
 
 mod retained_images;
+mod schema;
+use self::schema::*;
 
 pub(crate) const DATABASE_FILE: &str = "supervisor.db";
 const DATABASE_WAL_FILE: &str = "supervisor.db-wal";
@@ -48,10 +50,15 @@ const DATABASE_SHM_FILE: &str = "supervisor.db-shm";
 const HOST_REBOOT_WORKSPACE_TRANSITIONS_KEY: &str = "host_reboot_workspace_transitions";
 const DATABASE_APPLICATION_ID: i64 = 0x4357_564d; // "CWVM"
 const LEGACY_DATABASE_SCHEMA_VERSION: i64 = 11;
-const DATABASE_SCHEMA_VERSION: i64 = 12;
+const RUNTIME_BINDING_SCHEMA_VERSION: i64 = 12;
+const DATABASE_SCHEMA_VERSION: i64 = 13;
 const LINUX_PLATFORM: &str = "linux-v1";
 const RUNTIME_BINDING_COLUMN_SQL: &str = "cw_runtime_binding_json BLOB NULL";
 const MAXIMUM_RUNTIME_BINDING_BYTES: usize = 512;
+const LABELS_COLUMN_SQL: &str = "labels_json BLOB NOT NULL DEFAULT X'7B7D'";
+// 64 labels of a 63-character key and a 256-character value fit with room
+// for JSON escaping.
+const MAXIMUM_LABELS_BYTES: usize = 128 * 1024;
 // A create journal entry contains the exact canonical project JSON so replay
 // never has to reread a mutable codewire.yaml. The source document itself is
 // bounded to 256 KiB; this higher bound covers JSON string escaping.
@@ -978,196 +985,6 @@ fn configure_connection(connection: &Connection) -> Result<(), SupervisorStoreEr
     Ok(())
 }
 
-fn initialize_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    transaction.execute_batch(crate::supervisor_store_codec::SCHEMA_SQL)?;
-    add_runtime_binding_column(&transaction)?;
-    transaction.pragma_update(None, "application_id", DATABASE_APPLICATION_ID)?;
-    transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
-    validate_schema(&transaction)?;
-    validate_database(&transaction)?;
-    validate_authority_rows(&transaction)?;
-    load_state(&transaction)?;
-    transaction.commit()?;
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MigrationCheckpoint {
-    AfterAlter,
-    BeforeCommit,
-}
-
-fn upgrade_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    upgrade_schema_with_checkpoint(connection, |_, _| Ok(()))
-}
-
-fn upgrade_schema_with_checkpoint(
-    connection: &Connection,
-    checkpoint: impl Fn(MigrationCheckpoint, &Connection) -> Result<(), SupervisorStoreError>,
-) -> Result<(), SupervisorStoreError> {
-    // The writer lock fences the version, prior schema and prior state together.
-    // No authority metadata or boot reconciliation runs before this commits.
-    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    let version = readable_schema_version(&transaction)?;
-    if version == LEGACY_DATABASE_SCHEMA_VERSION {
-        validate_legacy_schema(&transaction)?;
-        validate_database(&transaction)?;
-        validate_authority_rows(&transaction)?;
-        load_state(&transaction)?;
-        add_runtime_binding_column(&transaction)?;
-        checkpoint(MigrationCheckpoint::AfterAlter, &transaction)?;
-        transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
-    }
-    validate_schema(&transaction)?;
-    validate_database(&transaction)?;
-    validate_authority_rows(&transaction)?;
-    load_state(&transaction)?;
-    if version == LEGACY_DATABASE_SCHEMA_VERSION {
-        checkpoint(MigrationCheckpoint::BeforeCommit, &transaction)?;
-    }
-    transaction.commit()?;
-    Ok(())
-}
-
-fn add_runtime_binding_column(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    connection.execute_batch(&format!(
-        "ALTER TABLE environments ADD COLUMN {RUNTIME_BINDING_COLUMN_SQL};"
-    ))?;
-    connection.execute(
-        "INSERT OR IGNORE INTO supervisor_metadata(key, value) VALUES ('platform', ?1)",
-        [LINUX_PLATFORM],
-    )?;
-    Ok(())
-}
-
-fn readable_schema_version(connection: &Connection) -> Result<i64, SupervisorStoreError> {
-    let application_id: i64 =
-        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let schema_version: i64 =
-        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if application_id != DATABASE_APPLICATION_ID
-        || ![LEGACY_DATABASE_SCHEMA_VERSION, DATABASE_SCHEMA_VERSION].contains(&schema_version)
-    {
-        return Err(SupervisorStoreError::UnsupportedSchema {
-            application_id,
-            schema_version,
-        });
-    }
-    Ok(schema_version)
-}
-
-fn validate_readable_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    match readable_schema_version(connection)? {
-        LEGACY_DATABASE_SCHEMA_VERSION => validate_legacy_schema(connection),
-        DATABASE_SCHEMA_VERSION => validate_schema(connection),
-        _ => unreachable!("readable_schema_version admits only closed versions"),
-    }
-}
-
-fn validate_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    let schema_version = readable_schema_version(connection)?;
-    if schema_version != DATABASE_SCHEMA_VERSION {
-        return Err(SupervisorStoreError::UnsupportedSchema {
-            application_id: DATABASE_APPLICATION_ID,
-            schema_version,
-        });
-    }
-    validate_schema_shape(connection, true)?;
-    if metadata_value(connection, "platform")?.as_deref() != Some(LINUX_PLATFORM) {
-        return Err(SupervisorStoreError::InvalidDatabase);
-    }
-    Ok(())
-}
-
-fn validate_legacy_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
-    let schema_version = readable_schema_version(connection)?;
-    if schema_version != LEGACY_DATABASE_SCHEMA_VERSION {
-        return Err(SupervisorStoreError::UnsupportedSchema {
-            application_id: DATABASE_APPLICATION_ID,
-            schema_version,
-        });
-    }
-    validate_schema_shape(connection, false)?;
-    if metadata_value(connection, "platform")?
-        .as_deref()
-        .is_some_and(|platform| platform != LINUX_PLATFORM)
-    {
-        return Err(SupervisorStoreError::InvalidDatabase);
-    }
-    Ok(())
-}
-
-fn validate_schema_shape(
-    connection: &Connection,
-    with_runtime_binding: bool,
-) -> Result<(), SupervisorStoreError> {
-    // Admission pins every old column, CHECK, foreign key and STRICT table. The
-    // only Linux12 schema delta is the explicit nullable runtime binding column.
-    let mut expected: BTreeMap<_, _> = crate::supervisor_store_codec::SCHEMA_SQL
-        .split(';')
-        .map(str::trim)
-        .filter_map(|sql| {
-            let tail = sql.strip_prefix("CREATE TABLE ")?;
-            Some((tail.split_whitespace().next()?, sql))
-        })
-        .collect();
-    let mut statement = connection
-        .prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (kind, name, sql) = row?;
-        let Some(expected_sql) = expected.remove(name.as_str()) else {
-            return Err(SupervisorStoreError::InvalidDatabase);
-        };
-        let mut sql = sql.ok_or(SupervisorStoreError::InvalidDatabase)?;
-        if kind != "table" {
-            return Err(SupervisorStoreError::InvalidDatabase);
-        }
-        if with_runtime_binding && name == "environments" {
-            let addition = format!(", {RUNTIME_BINDING_COLUMN_SQL}");
-            if sql.matches(addition.as_str()).count() != 1 {
-                return Err(SupervisorStoreError::InvalidDatabase);
-            }
-            sql = sql.replacen(addition.as_str(), "", 1);
-        }
-        if sql != expected_sql {
-            return Err(SupervisorStoreError::InvalidDatabase);
-        }
-    }
-    if !expected.is_empty() {
-        return Err(SupervisorStoreError::InvalidDatabase);
-    }
-    if with_runtime_binding {
-        let column = connection
-            .query_row(
-                "SELECT type, \"notnull\", dflt_value, pk, hidden
-                 FROM pragma_table_xinfo('environments') WHERE name = 'cw_runtime_binding_json'",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if column != Some(("BLOB".to_owned(), 0, None, 0, 0)) {
-            return Err(SupervisorStoreError::InvalidDatabase);
-        }
-    }
-    Ok(())
-}
-
 fn load_state(connection: &Connection) -> Result<SupervisorState, SupervisorStoreError> {
     // Readers must observe the legacy columns and independent binding from the
     // same SQLite view, including a read-only reader racing a schema upgrade.
@@ -1241,6 +1058,7 @@ fn load_state_in_transaction(
             .ok_or(SupervisorStoreError::InvalidState)?;
         environment.cw_runtime = binding;
     }
+    load_labels(connection, &mut state)?;
     state
         .validate()
         .map_err(|_| SupervisorStoreError::InvalidState)?;
@@ -1432,6 +1250,7 @@ fn write_state(
         {
             return Err(SupervisorStoreError::InvalidState);
         }
+        write_labels(transaction, environment)?;
         transaction.execute(
             "DELETE FROM owned_objects WHERE environment_id = ?1",
             [environment.id.to_string()],
@@ -2167,6 +1986,7 @@ mod tests {
             active_workspace_generation: None,
             staging_workspace_generation: None,
             rollback_workspace_generation: None,
+            labels: Default::default(),
         }
     }
 
@@ -2786,7 +2606,7 @@ mod tests {
         let expected = state(environment(StoredEnvironmentState::Running, Some("boot-a")));
         write_frozen_legacy_state(&connection, &expected);
         connection
-            .pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
+            .pragma_update(None, "user_version", RUNTIME_BINDING_SCHEMA_VERSION)
             .unwrap();
         connection
             .execute(
@@ -2843,6 +2663,93 @@ mod tests {
             )
             .unwrap();
             assert_eq!(all_retained_rows(&connection), before);
+        }
+    }
+
+    /// A schema 12 database as that supervisor left it: schema 11 with the
+    /// runtime binding column and the platform row.
+    fn schema12_database(root: &PrivateRoot, state: &SupervisorState) -> Connection {
+        let connection = legacy_database(root);
+        write_frozen_legacy_state(&connection, state);
+        add_runtime_binding_column(&connection).unwrap();
+        connection
+            .pragma_update(None, "user_version", RUNTIME_BINDING_SCHEMA_VERSION)
+            .unwrap();
+        validate_readable_schema(&connection).unwrap();
+        connection
+    }
+
+    fn labels_column(connection: &Connection) -> Vec<Vec<u8>> {
+        let mut statement = connection
+            .prepare("SELECT labels_json FROM environments ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn schema12_upgrade_keeps_every_record_and_gives_each_no_labels() {
+        let (_parent, root) = root();
+        let expected = rich_legacy_state();
+        let connection = schema12_database(&root, &expected);
+        let operation = legacy_pending_operation(&connection, &expected.environments["dev"]);
+        let before = legacy_retained_rows(&connection);
+        let (reader, inspected) = SupervisorStore::inspect(&root).unwrap();
+        assert_eq!(inspected, expected);
+        assert_eq!(
+            schema_version(&reader.unwrap().connection),
+            RUNTIME_BINDING_SCHEMA_VERSION
+        );
+        drop(connection);
+
+        let (store, admitted) = SupervisorStore::open_for_boot(&root, "boot-a").unwrap();
+        assert_eq!(admitted, expected);
+        assert!(
+            admitted
+                .environments
+                .values()
+                .all(|environment| environment.labels.is_empty())
+        );
+        assert_eq!(schema_version(&store.connection), DATABASE_SCHEMA_VERSION);
+        assert_eq!(legacy_retained_rows(&store.connection), before);
+        assert_eq!(store.pending_operations().unwrap(), vec![operation]);
+        assert_eq!(labels_column(&store.connection), [b"{}", b"{}"]);
+
+        // The new column carries a change across a reopen.
+        let mut labelled = admitted;
+        labelled.environments.get_mut("dev").unwrap().labels =
+            codewire_project::labels::Labels::from([("team".to_owned(), "search".to_owned())]);
+        store.replace_state(&labelled).unwrap();
+        drop(store);
+        let (_, reopened) = SupervisorStore::open_for_boot(&root, "boot-a").unwrap();
+        assert_eq!(reopened, labelled);
+    }
+
+    #[test]
+    fn schema13_refuses_labels_it_did_not_write() {
+        for corruption in [
+            "UPDATE environments SET labels_json = X'00'",
+            // Valid JSON, but not in key order as the store writes it.
+            "UPDATE environments SET labels_json = CAST('{\"b\":\"1\",\"a\":\"2\"}' AS BLOB)",
+            "UPDATE environments SET labels_json = CAST('{\"-a\":\"1\"}' AS BLOB)",
+        ] {
+            let (_parent, root) = root();
+            let (store, _) = SupervisorStore::open_for_boot(&root, "boot-a").unwrap();
+            store
+                .replace_state(&state(environment(StoredEnvironmentState::Stopped, None)))
+                .unwrap();
+            store.connection.execute_batch(corruption).unwrap();
+            drop(store);
+            assert!(
+                matches!(
+                    SupervisorStore::inspect(&root),
+                    Err(SupervisorStoreError::InvalidState)
+                ),
+                "admitted {corruption}"
+            );
         }
     }
 

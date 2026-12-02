@@ -6,8 +6,8 @@ environments by them, in the cloud, on a local VM and from the four SDKs
 
 ## Where it stands
 
-Updated 2026-11-22. Written before the code; nothing here has been built or
-walked.
+Updated 2026-11-22. The API, the SDKs, `cw` and local VMs are built;
+nothing here has been walked.
 
 | ID | Dev | Production |
 | --- | --- | --- |

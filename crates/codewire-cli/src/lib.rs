@@ -282,6 +282,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             "protect",
             "unprotect",
             "cancel-delete",
+            "label",
             "prune",
             "nuke",
             "refresh-skills",
@@ -799,6 +800,11 @@ enum Command {
     Daemon(EnvDaemonArgs),
     #[command(about = "Resize a local or cloud environment")]
     Resize(EnvResizeArgs),
+    #[command(
+        about = "Set or remove an environment's labels",
+        long_about = "Set or remove an environment's labels, which find and group environments with `cw ls --label`:\n  cw label ENV team=search job=nightly\n  cw label ENV --remove job\n\nOnly the keys named change, so two changes of different keys keep each other. A key is 1 to 63 letters, digits, '-', '_', '.' or '/', starting with a letter or digit; a value is up to 256 characters; an environment has at most 64 labels. Everyone who can list the environment sees its labels, so never put a credential or personal data in one."
+    )]
+    Label(LabelArgs),
     #[command(about = "Show isolation, runtime, and trust evidence (cloud)")]
     Report(EnvReportArgs),
     #[command(about = "Extend a cloud environment's TTL")]
@@ -1243,6 +1249,7 @@ where
             Ok(())
         }
         Command::Ls(args) => flat::handle_ls(&globals, args).await,
+        Command::Label(args) => handle_label(&globals, args).await,
         Command::Attach(args) => {
             let globals = globals.with_org(args.org.clone());
             handle_attach_command(&globals, args).await

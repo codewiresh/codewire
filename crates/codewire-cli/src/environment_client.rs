@@ -15,6 +15,7 @@ use crate::presentation::*;
 mod create_request;
 mod environment_wire;
 mod idle;
+mod labels;
 mod network_status;
 use create_request::{create_environment_request_from_proto, proto_create_environment_request};
 use environment_wire::environment_from_proto;
@@ -103,21 +104,9 @@ impl EnvironmentClient {
         include_destroyed: bool,
         include_failed_creates: bool,
     ) -> anyhow::Result<Vec<Environment>> {
-        let response = self
-            .inner
-            .list_environments(rpc::ListEnvironmentsRequest {
-                org_id: org_id.to_string(),
-                include_destroyed,
-                include_failed_creates,
-                ..Default::default()
-            })
+        let filter = codewire_project::labels::Labels::new();
+        self.list_labelled(org_id, include_destroyed, include_failed_creates, &filter)
             .await
-            .map_err(display_client_error)?;
-        response
-            .environments
-            .into_iter()
-            .map(environment_from_proto)
-            .collect()
     }
 
     pub async fn create_environment(

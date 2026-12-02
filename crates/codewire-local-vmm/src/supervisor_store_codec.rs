@@ -220,6 +220,8 @@ pub(crate) fn load_state(connection: &Connection) -> Result<SupervisorState, Sup
             rollback_workspace_generation: decode_workspace_generation(
                 rollback_workspace_generation_json.as_deref(),
             )?,
+            // A schema 13 store reads them from their own column.
+            labels: Default::default(),
         };
         if current_id.as_deref() == Some(id_text.as_str()) {
             current = Some(name.clone());

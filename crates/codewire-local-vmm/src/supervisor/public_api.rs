@@ -33,6 +33,7 @@ mod desktop;
 mod exec_error;
 mod file_errors;
 mod files;
+mod labels;
 mod semantics;
 mod session_error;
 use connect_only::enforce_connect_only;
@@ -161,7 +162,7 @@ impl SupervisorRpc {
     async fn public_environments(&self) -> Result<Vec<v1::Environment>, connectrpc::ConnectError> {
         LocalSupervisorService::list_environments(
             self,
-            TonicRequest::new(v1::ListEnvironmentsRequest {}),
+            TonicRequest::new(v1::ListEnvironmentsRequest::default()),
         )
         .await
         .map(tonic::Response::into_inner)
@@ -810,6 +811,7 @@ fn public_environment(
             .into(),
         hibernate_reason: environment.hibernate_reason.clone(),
         hibernate_fallback_reason: environment.hibernate_fallback_reason.clone(),
+        labels: environment.labels.clone().into_iter().collect(),
         ..Default::default()
     })
 }
@@ -1290,13 +1292,6 @@ impl proto::EnvironmentService for SupervisorRpc {
                 "local environment pagination is not supported",
             ));
         }
-        // Local VMs keep no labels until the supervisor stores them (#5804);
-        // ignoring the filter would list environments it doesn't match.
-        if !request.labels.is_empty() {
-            return Err(connectrpc::ConnectError::invalid_argument(
-                "a labels filter is not supported on local VMs yet",
-            ));
-        }
         let namespace = self.public_namespace_id().await?;
         require_namespace(namespace, request.org_id, true)?;
         let state_filter = match request.state.as_known() {
@@ -1314,7 +1309,9 @@ impl proto::EnvironmentService for SupervisorRpc {
             if !request.r#type.is_empty() && request.r#type != "local" {
                 continue;
             }
-            if state_filter.is_some_and(|state| environment.state.as_known() != Some(state)) {
+            if state_filter.is_some_and(|state| environment.state.as_known() != Some(state))
+                || !labels::listed(&environment, &request.labels)
+            {
                 continue;
             }
             environments.push(environment);
@@ -1816,9 +1813,9 @@ impl proto::EnvironmentService for SupervisorRpc {
     async fn update_environment_labels(
         &self,
         _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::UpdateEnvironmentLabelsRequest>,
+        request: ServiceRequest<'_, proto::UpdateEnvironmentLabelsRequest>,
     ) -> ServiceResult<proto::UpdateEnvironmentLabelsResponse> {
-        unsupported()
+        self.public_update_labels(request).await
     }
 
     async fn get_environment_trust_report(

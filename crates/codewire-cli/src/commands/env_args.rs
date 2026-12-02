@@ -133,6 +133,13 @@ pub(crate) struct EnvCreateArgs {
     #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
     pub(crate) env: Vec<String>,
     #[arg(
+        long = "label",
+        value_name = "KEY=VALUE",
+        value_parser = labels::parse_label,
+        help = "Label the environment, such as team=search, to find it with `cw ls --label`; repeatable"
+    )]
+    pub(crate) labels: Vec<(String, String)>,
+    #[arg(
         long,
         value_name = "PROFILE",
         help = "Credential profile, for example local:work or platform:work; otherwise uses codewire.yaml's profile, then your default profile"

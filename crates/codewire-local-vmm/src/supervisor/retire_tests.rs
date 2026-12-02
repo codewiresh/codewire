@@ -299,7 +299,7 @@ async fn a_supervisor_retires_only_for_its_protocol_or_newer_and_with_no_vm() {
     assert!(*shutdown.borrow());
     // Every later request is refused while it exits.
     let listed = service
-        .list_environments(Request::new(v1::ListEnvironmentsRequest {}))
+        .list_environments(Request::new(v1::ListEnvironmentsRequest::default()))
         .await
         .unwrap_err();
     assert_eq!(listed.code(), tonic::Code::Unavailable);

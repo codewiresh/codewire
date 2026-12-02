@@ -86,6 +86,28 @@ service LocalSupervisorService {
   // log: the owner's view, with the raw reasons the guest never sees. A VM that isn't running answers
   // FAILED_PRECONDITION and nothing else does.
   rpc GetEgressRefusals(EnvironmentSelector) returns (EgressRefusals);
+  // Sets and removes an environment's labels in one change, or with replace
+  // makes `set` the whole set (#5804, protocol 33). A change that would
+  // leave a set over a limit changes nothing. Labels stay on this host.
+  rpc UpdateEnvironmentLabels(UpdateEnvironmentLabelsRequest) returns (UpdateEnvironmentLabelsResponse);
+}
+
+message UpdateEnvironmentLabelsRequest {
+  string name = 1;
+  // Optional stable identity precondition.
+  string environment_id = 2;
+  // Keys to add or change, with their values.
+  map<string, string> set = 3;
+  // Keys to remove; a key it does not have is ignored. A key both here and
+  // in `set` is refused.
+  repeated string remove = 4;
+  // `set` becomes the whole set of labels; refused with any `remove`.
+  bool replace = 5;
+}
+
+message UpdateEnvironmentLabelsResponse {
+  // The environment's labels after the change.
+  map<string, string> labels = 1;
 }
 
 // One row of a refusal log: every refusal of one destination, protocol,
@@ -957,6 +979,10 @@ message CreateEnvironmentRequest {
   uint32 idle_suspend_seconds = 21;
   // Idle hibernate timeout in seconds (0 disables; #5529, protocol 32).
   uint32 idle_hibernate_seconds = 22;
+  // Its labels (#5804, protocol 33), checked against the same limits as a
+  // cloud environment's. A create from a snapshot or a VM checkpoint takes
+  // only these.
+  map<string, string> labels = 23;
 }
 
 // What a create from a local disk snapshot takes from it.
@@ -1185,9 +1211,16 @@ message Environment {
   // Non-empty when an automatic idle hibernate was skipped (e.g. insufficient
   // free disk space on the state root).
   string idle_hibernate_skip_reason = 42;
+  // Keys and values its user set to find and group it (#5804, protocol 33).
+  map<string, string> labels = 43;
 }
 
-message ListEnvironmentsRequest {}
+message ListEnvironmentsRequest {
+  // List an environment only when it has every given key with the given
+  // value; empty filters nothing. A supervisor older than protocol 33
+  // ignores it, so a client sends it only to protocol 33 on.
+  map<string, string> labels = 1;
+}
 
 message ListEnvironmentsResponse {
   repeated Environment environments = 1;

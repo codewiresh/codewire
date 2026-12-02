@@ -749,6 +749,7 @@ pub(crate) fn env_create_request_from_init_args(
         install: args.install.clone(),
         startup: args.startup.clone(),
         env: args.env.clone(),
+        labels: Vec::new(),
         profile: args.profile.clone(),
         no_profile: args.no_profile,
         secrets: args.secrets.clone(),

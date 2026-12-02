@@ -16,6 +16,7 @@ use codewire_access::{
     AccessProfileId, AccessProfileReference, AccessProfileScope, EnvironmentAccessBinding,
     EnvironmentId,
 };
+use codewire_project::labels::{Labels, validate_labels};
 use codewire_project::{ProjectSpec, StoragePlacement, StorageReference};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -174,6 +175,9 @@ pub(crate) struct EnvironmentRecord {
     pub(crate) staging_workspace_generation: Option<WorkspaceGenerationRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_workspace_generation: Option<WorkspaceGenerationRecord>,
+    /// Its labels (#5804); a record written before labels has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) labels: Labels,
 }
 
 impl EnvironmentRecord {
@@ -262,6 +266,7 @@ impl EnvironmentRecord {
             idle_suspend_seconds: 0,
             idle_hibernate_seconds: 0,
             idle_hibernate_skip_reason: String::new(),
+            labels: self.labels.clone().into_iter().collect(),
         }
     }
 
@@ -395,6 +400,7 @@ impl EnvironmentRecord {
                     .is_some_and(|error_code| !runner_event_error_code_valid(error_code))
             })
             || invalid_workspace_generation
+            || validate_labels(&self.labels).is_err()
             || (self.rollback_workspace_generation.is_some()
                 && self.active_workspace_generation.is_none())
             || duplicate_workspace_generation(active_storage.as_ref(), rollback_storage.as_ref())

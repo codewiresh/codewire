@@ -117,8 +117,11 @@ pub(crate) async fn run(globals: &Globals, args: EnvironmentRunArgs) -> anyhow::
 }
 pub(crate) async fn list(globals: &Globals, args: ListArgs) -> anyhow::Result<()> {
     ensure!(
-        !args.all && args.environment_type.is_none() && args.state.is_none(),
-        "member ls lists the pinned environment's sessions; --all, --type and --state are not admitted"
+        !args.all
+            && args.environment_type.is_none()
+            && args.state.is_none()
+            && args.labels.is_empty(),
+        "member ls lists the pinned environment's sessions; --all, --type, --state and --label are not admitted"
     );
     with_remote(globals, args.environment.as_deref(), async |_, remote| {
         let mut sessions = Vec::new();

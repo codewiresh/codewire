@@ -217,6 +217,8 @@ pub(crate) struct InventoryOptions {
     pub(crate) credentials: bool,
     /// Include trusted host environments.
     pub(crate) hosts: bool,
+    /// `--label`: only environments with every one of these labels.
+    pub(crate) labels: codewire_project::labels::Labels,
 }
 
 impl InventoryOptions {
@@ -229,7 +231,10 @@ impl InventoryOptions {
             failed_creates: true,
             daemon_health: true,
             credentials: false,
-            hosts: true,
+            // A trusted host environment has no labels, so a filter by them
+            // never lists one.
+            hosts: args.labels.is_empty(),
+            labels: args.labels.clone(),
         }
     }
 }
@@ -253,7 +258,7 @@ pub(crate) async fn environment_inventory(
 
     if placement != Some(EnvironmentPlacement::Platform) && sandboxes && lists_local_vms(&env) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        match local_vms().await {
+        match local_vms(&options.labels).await {
             Ok(Some(environments)) => {
                 inventory.report(Location::Local, LocationStatus::Listed);
                 inventory.entries.extend(
@@ -352,13 +357,16 @@ fn lists_local_vms(env: &impl config::Env) -> bool {
     config::sandbox_server_url(env).is_none()
 }
 
-/// The local VMs, or `None` when the local VM runtime was never set up.
+/// The local VMs with every label in `labels`, or `None` when the local VM
+/// runtime was never set up.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn local_vms() -> anyhow::Result<Option<Vec<codewire_local_vmm::control::v1::Environment>>> {
+async fn local_vms(
+    labels: &codewire_project::labels::Labels,
+) -> anyhow::Result<Option<Vec<codewire_local_vmm::control::v1::Environment>>> {
     if !native_state_exists()? {
         return Ok(None);
     }
-    native_environments().await.map(Some)
+    native_environments_labelled(labels).await.map(Some)
 }
 
 /// Whether `error` is the signed-out state, which a read reports and exits 0.
@@ -431,16 +439,15 @@ pub(crate) async fn cloud_listing(
         .await
         .context("list orgs")?;
     let organization_id = current_org_id(platform, &orgs)?;
-    let environments = if options.failed_creates {
-        environment_client
-            .list_environments_and_failed_creates(&organization_id, options.include_destroyed)
-            .await
-    } else {
-        environment_client
-            .list_environments(&organization_id, options.include_destroyed)
-            .await
-    }
-    .context("list environments")?;
+    let environments = environment_client
+        .list_labelled(
+            &organization_id,
+            options.include_destroyed,
+            options.failed_creates,
+            &options.labels,
+        )
+        .await
+        .context("list environments")?;
     let environments = filter_environments(
         &environments,
         options.environment_type.as_deref(),
@@ -511,6 +518,7 @@ pub(crate) fn local_entry(
                 "unavailable".into()
             },
             id: environment.id.clone(),
+            labels: environment.labels.clone().into_iter().collect(),
         },
         location: Location::Local,
         organization_id: None,
@@ -560,6 +568,7 @@ pub(crate) fn cloud_entry(
                 .flatten(),
             daemon_health: daemon_health.to_owned(),
             id: environment.id.clone(),
+            labels: environment.labels.clone(),
         },
         location: Location::Cloud,
         organization_id: trimmed_str(organization_id)
@@ -621,6 +630,7 @@ fn host_entry(
             hibernate_reason: None,
             daemon_health,
             id: environment.id,
+            labels: Default::default(),
         },
         location: Location::Host,
         organization_id: None,
@@ -890,6 +900,12 @@ pub(crate) async fn handle_environment_inventory(
     if args.output == OutputFormat::Json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return inventory_outcome(&unavailable);
+    }
+    // Nothing matched a labels filter everywhere it could look: an answer,
+    // not a failure (#5804).
+    if rows.is_empty() && unavailable.is_empty() && !args.labels.is_empty() {
+        super::labels::print_no_match(&args.labels);
+        return Ok(());
     }
     let caps = Capabilities::from_process(OutputMode::Text);
     // An unavailable location is not an empty list: with nothing listed,
@@ -1371,6 +1387,7 @@ mod tests {
                 "{name}-{}-id",
                 if kind == "host" { "host" } else { placement }
             ),
+            labels: BTreeMap::from([("team".to_owned(), "search".to_owned())]),
         }
     }
 
@@ -1465,8 +1482,16 @@ mod tests {
             ..Default::default()
         });
 
+        environment
+            .labels
+            .insert("team".to_owned(), "search".to_owned());
+
         // The supervisor's own `selected` flag never selects it.
         let row = local_entry(&environment, None);
+        assert_eq!(
+            row.list.labels,
+            BTreeMap::from([("team".to_owned(), "search".to_owned())])
+        );
         assert!(!row.list.selected);
         assert_eq!(row.list.state, "stopped");
         // A code left from an earlier failure is not this row's error.
@@ -1581,6 +1606,10 @@ mod tests {
         let row = cloud_entry(&environment, "", "org-1", Some(&profiles), None);
         assert_eq!(row.credentials, SourceRef::None);
         assert_eq!(row.network.text(), "cloud:team");
+        assert!(row.list.labels.is_empty());
+        environment.labels = BTreeMap::from([("job".to_owned(), "nightly".to_owned())]);
+        let row = cloud_entry(&environment, "", "org-1", None, None);
+        assert_eq!(row.list.labels, environment.labels);
     }
 
     /// The cloud half against a faked platform: one organization, its
@@ -2359,9 +2388,11 @@ mod tests {
             "sessions",
             "session_count",
             "error",
+            "labels",
         ];
         expected.sort_unstable();
         assert_eq!(fields, expected);
+        assert_eq!(json["labels"], serde_json::json!({"team": "search"}));
         inventory_outcome(&[]).unwrap();
         assert_eq!(
             inventory_outcome(&[(Location::Cloud, "unavailable")])

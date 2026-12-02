@@ -96,5 +96,6 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         network: empty_to_none(value.network),
         egress_enforcement,
         egress_failure,
+        labels: value.labels.into_iter().collect(),
     })
 }

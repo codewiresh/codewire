@@ -616,6 +616,7 @@ mod tests {
             active_workspace_generation: None,
             staging_workspace_generation: None,
             rollback_workspace_generation: None,
+            labels: Default::default(),
         }
     }
 

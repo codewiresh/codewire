@@ -76,6 +76,7 @@ pub(crate) fn validate_placement_scope(
             | Command::Agent(_)
             | Command::Daemon(_)
             | Command::Resize(_)
+            | Command::Label(_)
             | Command::Report(_)
             | Command::Extend(_)
             | Command::Access(_)

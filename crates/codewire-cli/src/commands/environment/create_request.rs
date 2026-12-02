@@ -137,6 +137,7 @@ pub(crate) fn env_create_request_from_source(
             idle_hibernate_seconds,
             isolation_tier: args.isolation.clone().unwrap_or_default(),
             project_spec,
+            labels: crate::commands::labels::labels_from_args(&args.labels)?,
             ..Default::default()
         },
         provenance,

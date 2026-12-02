@@ -26,7 +26,8 @@ pub(super) fn create_body(
         })?;
     // Refused here, before the create reads or writes anything.
     let labels = request.labels.into_iter().collect();
-    crate::api::environment_labels::validate_labels(&labels)?;
+    crate::api::environment_labels::validate_labels(&labels)
+        .map_err(crate::api::environment_labels::label_refusal)?;
     Ok(CreateEnvironmentBody {
         preset_id: request.preset_id,
         name: request.name,

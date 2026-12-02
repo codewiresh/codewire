@@ -121,6 +121,8 @@ pub struct Environment {
     /// policies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_policy: Option<EnvironmentNetworkPolicy>,
+    /// Keys and values its users set to find and group it (#5804).
+    pub labels: BTreeMap<String, String>,
 }
 
 /// A hosted environment's network policy (#4000).
@@ -494,6 +496,9 @@ pub struct CreateEnvironmentRequest {
     /// This create's request ID, so a retry returns its environment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Its labels (#5804).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]

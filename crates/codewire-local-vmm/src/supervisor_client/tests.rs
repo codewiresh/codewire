@@ -59,9 +59,13 @@ impl LocalSupervisorService for ProtocolPeer {
 
     async fn list_environments(
         &self,
-        _: Request<v1::ListEnvironmentsRequest>,
+        request: Request<v1::ListEnvironmentsRequest>,
     ) -> Result<Response<v1::ListEnvironmentsResponse>, Status> {
-        self.record("list");
+        if request.into_inner().labels.is_empty() {
+            self.record("list");
+        } else {
+            self.record("list:labelled");
+        }
         Ok(Response::new(v1::ListEnvironmentsResponse {
             environments: vec![environment()],
         }))
@@ -150,6 +154,16 @@ impl LocalSupervisorService for ProtocolPeer {
         _: Request<v1::UpdateEnvironmentNetworkPolicyRequest>,
     ) -> Result<Response<v1::Environment>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
+    }
+
+    async fn update_environment_labels(
+        &self,
+        request: Request<v1::UpdateEnvironmentLabelsRequest>,
+    ) -> Result<Response<v1::UpdateEnvironmentLabelsResponse>, Status> {
+        self.record("update_labels");
+        Ok(Response::new(v1::UpdateEnvironmentLabelsResponse {
+            labels: request.into_inner().set,
+        }))
     }
 
     async fn get_egress_refusals(
@@ -1425,6 +1439,68 @@ async fn the_refusal_log_says_a_vm_is_not_running_and_an_older_supervisor_has_no
         "your local VMs run on an older cw's supervisor, which has no refusal log; `cw upgrade --vms` moves them to this cw once they are idle"
     );
     assert_eq!(older.calls(), ["info"]);
+    drop(client);
+    older.finish().await;
+}
+
+#[tokio::test]
+async fn labels_reach_only_a_supervisor_that_keeps_them() {
+    use codewire_project::labels::{LabelChange, Labels};
+
+    let team = Labels::from([("team".to_owned(), "search".to_owned())]);
+    let change = LabelChange {
+        set: team.clone(),
+        ..Default::default()
+    };
+    let server = TestServer::start(valid_info, vec![]);
+    let mut client = bounded(NativeSupervisorClient::connect(&server.socket))
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded(client.update_labels("dev", change.clone()))
+            .await
+            .unwrap(),
+        team
+    );
+    bounded(client.list_labelled(&team)).await.unwrap();
+    assert_eq!(server.calls(), ["info", "update_labels", "list:labelled"]);
+    drop(client);
+    server.finish().await;
+
+    // An older supervisor would drop them, so nothing carrying labels is
+    // sent: each is refused before any request.
+    let older = TestServer::start(
+        |config| {
+            let mut info = valid_info(config)?;
+            info.protocol_version = SupervisorFeature::Labels.since() - 1;
+            Ok(info)
+        },
+        vec![],
+    );
+    let mut client = bounded(NativeSupervisorClient::connect(&older.socket))
+        .await
+        .unwrap();
+    let create = v1::CreateEnvironmentRequest {
+        name: "dev".to_owned(),
+        labels: team.clone().into_iter().collect(),
+        ..Default::default()
+    };
+    for refused in [
+        bounded(client.update_labels("dev", change))
+            .await
+            .unwrap_err(),
+        bounded(client.list_labelled(&team)).await.unwrap_err(),
+        bounded(client.create(create)).await.unwrap_err(),
+    ] {
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            refused.message(),
+            "your local VMs run on an older cw's supervisor, which has no labels; `cw upgrade --vms` moves them to this cw once they are idle"
+        );
+    }
+    // A list that names no labels still works there.
+    bounded(client.list_labelled(&Labels::new())).await.unwrap();
+    assert_eq!(older.calls(), ["info", "list"]);
     drop(client);
     older.finish().await;
 }

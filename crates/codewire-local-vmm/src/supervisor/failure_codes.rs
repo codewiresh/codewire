@@ -103,6 +103,7 @@ pub(super) fn lifecycle_failure_cause(error: &SupervisorError) -> &'static str {
         SupervisorError::VzHelperUnentitled(_) => "vz_helper_unentitled",
         SupervisorError::InvalidRequest => "invalid_request",
         SupervisorError::ReservedPort(_) => "reserved_port",
+        SupervisorError::Labels(_) => "invalid_labels",
         SupervisorError::AlreadyExists(_) => "already_exists",
         SupervisorError::InvalidState => "invalid_state",
         SupervisorError::UnownedWorkspaceStaging(_) => "unowned_workspace_staging",

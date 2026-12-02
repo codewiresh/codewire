@@ -1,7 +1,7 @@
 ---
 title: Environments
-description: ls, info, create, start, stop, restart, rm, retry, update, ports, local-https, cp and the environment administration commands, plus use, current, init, shell, vscode, desktop, setup ssh, setup rex, checkpoint and preset.
-updated: 2026-11-28
+description: ls, info, create, start, stop, restart, rm, retry, update, label, ports, local-https, cp and the environment administration commands, plus use, current, init, shell, vscode, desktop, setup ssh, setup rex, checkpoint and preset.
+updated: 2026-12-02
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -45,6 +45,7 @@ as positionals or with `--repo`; they replace the file's repositories.
 | `--docker-disk SIZE`, `--no-docker` | Local: the guest Docker data disk (default 8 GiB), or no Docker daemon |
 | `--install CMD`, `--startup CMD` | Install command and startup script |
 | `--env KEY=VALUE` | Cloud: plain environment variables, saved in the environment's settings (repeatable); `KEY` alone is refused, so keep a secret with `cw secrets` |
+| `--label KEY=VALUE` | A label to find the environment by, such as `team=search` (repeatable); see [cw label](#cw-label) |
 | `--profile NAME`, `--no-profile` | Credential profile: `local:NAME` or `platform:NAME`, or none. A cloud create with neither uses the `codewire.yaml` profile, then your default profile |
 | `--secrets NAME`, `--user-secrets local\|platform`, `--org-secrets` | Application-secret sources |
 | `--ttl 8h` | Cloud: delete after a lifetime |
@@ -78,7 +79,7 @@ refused. It can't be combined with `--local`, `--snapshot` or `--checkpoint`.
 ## cw ls, info, report
 
 ```sh
-cw ls [--type sandbox|host] [--state STATE] [-a|--all] [--output json]   # alias: list
+cw ls [--type sandbox|host] [--state STATE] [--label KEY=VALUE]... [-a|--all] [--output json]   # alias: list
 cw ls ENV [--output json]
 cw info ENV
 cw report ENV        # isolation, runtime and trust evidence (cloud and host)
@@ -91,6 +92,10 @@ saved network attachment (`cloud:NAME` or `local:NAME`, the Mesh it was
 attached to; not a connectivity check); `›` marks the current environment
 (`cw use`). When you are not signed in, a note says that cloud environments
 were not listed. `--all` includes destroyed cloud environments.
+`--label KEY=VALUE`, repeatable, lists only the environments that have every
+label given; when none has them, `ls` says so and exits 0. Each JSON row
+carries the environment's `labels`, `{}` when it has none, and `cw info`
+shows them on its `Labels:` line.
 An environment whose sessions cannot be read keeps its row, its SESSIONS
 marked `unavailable` (the reason is in the JSON `error`), and `ls` still
 succeeds. When a location cannot be listed at all, such as the cloud or the
@@ -131,6 +136,7 @@ Access:      none
 Install:     none
 Env vars:    none
 Docker:      8Gi
+Labels:      none
 Generation:  1
 Secrets:     none
 Credentials: none
@@ -259,6 +265,41 @@ Disk      20 Gi     20 Gi
 
 Active sessions: none
 Codewire will stop the VM, grow the disk offline if requested, and restore its prior running state. Disk growth cannot be reversed.
+```
+
+## cw label
+
+```sh
+cw label ENV KEY=VALUE... [--remove KEY]... [--output json]
+```
+
+Sets and removes an environment's labels, which find and group environments
+with `cw ls --label`, and prints the labels it has afterwards. Only the keys
+named change, in one step, so two `cw label` runs that change different keys
+both take effect. Set labels at create with `cw create --label KEY=VALUE`.
+
+An environment has at most 64 labels. A key is 1 to 63 letters, digits,
+`-`, `_`, `.` or `/`, starting with a letter or a digit; a value is up to 256
+characters, may be empty, and holds no control characters. An argument that
+is not `KEY=VALUE`, or a key given twice, is refused before anything is sent.
+A change that would break a limit, or that both sets and removes one key, is
+refused whole, naming the label, and changes nothing. Changing a cloud
+environment's labels needs the access stopping it needs; an API key needs
+`write:environments`.
+
+Everyone who can list an environment sees its labels: never put a credential
+or personal data in one. A local VM's labels are kept on this host and never
+reach the server.
+
+```sh
+cw label app team=search job=nightly
+cw label app --remove job
+cw ls --label team=search
+```
+
+```text
+Labels of app: job=nightly, team=search
+Labels of app: team=search
 ```
 
 ## cw ports
@@ -488,7 +529,10 @@ unchanged, and its saved memory is checked in full instead.
 
 After an upgrade, local VMs keep running on the `cw` that started them.
 `cw upgrade --vms` restarts them onto the selected `cw`; see
-[Update cw](@/update.md).
+[Update cw](@/update.md). Labels need the newer supervisor: until then,
+`cw create --local --label`, `cw label` on a local VM and `cw ls --label`
+are refused with that step, rather than sent to a supervisor that would drop
+them.
 
 ## cw access, runtime (advanced)
 

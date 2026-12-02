@@ -60,6 +60,11 @@ where
         "PresetID:",
         trimmed_str(&environment.preset_id).unwrap_or("--")
     ));
+    output.push_str(&format!(
+        "{:<14} {}\n",
+        "Labels:",
+        super::super::labels::labels_text(&environment.labels)
+    ));
     if let Some(network) = environment.network.as_deref().and_then(trimmed_str) {
         output.push_str(&format!("{:<14} {}\n", "Network:", network));
     }

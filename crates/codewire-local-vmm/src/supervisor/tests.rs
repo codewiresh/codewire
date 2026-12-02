@@ -333,6 +333,7 @@ pub(super) fn project_environment() -> EnvironmentRecord {
         active_workspace_generation: None,
         staging_workspace_generation: None,
         rollback_workspace_generation: None,
+        labels: Default::default(),
     }
 }
 
@@ -3524,6 +3525,7 @@ async fn native_create_rejects_each_unpinned_platform_source_before_state_mutati
             snapshot: None,
             idle_suspend_seconds: 0,
             idle_hibernate_seconds: 0,
+            labels: Default::default(),
             network_policy: String::new(),
             implicit_vm_only: Vec::new(),
             name: name.clone(),
@@ -3990,6 +3992,7 @@ fn create_journal_reconstructs_exact_canonical_project_intent() {
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "dev".to_owned(),
@@ -4096,6 +4099,30 @@ fn create_journal_reconstructs_exact_canonical_project_intent() {
     let mut empty_selection = selecting_operation.clone();
     empty_selection.payload["network_policy"] = "".into();
     assert!(create_request_from_operation(&empty_selection).is_err());
+    // #5804: labels are journaled and replay; without them the payload
+    // keeps its earlier shape, so older journals still replay.
+    assert!(operation.payload.get("labels").is_none());
+    let labelled = v1::CreateEnvironmentRequest {
+        labels: HashMap::from([("team".to_owned(), "search".to_owned())]),
+        ..request.clone()
+    };
+    let labelled_operation = OperationRecord {
+        payload: create_operation_payload(&labelled, &workspace_plan).unwrap(),
+        ..operation.clone()
+    };
+    assert_eq!(
+        labelled_operation.payload["labels"],
+        serde_json::json!({"team": "search"})
+    );
+    assert_eq!(
+        create_request_from_operation(&labelled_operation).unwrap(),
+        (labelled, workspace_plan.clone())
+    );
+    for corrupt in [serde_json::json!({}), serde_json::json!({"-team": "x"})] {
+        let mut corrupted = labelled_operation.clone();
+        corrupted.payload["labels"] = corrupt;
+        assert!(create_request_from_operation(&corrupted).is_err());
+    }
     let (binding, reference) = create_request_access_binding(
         &create_request_from_operation(&operation).unwrap().0,
         environment_id,
@@ -4335,6 +4362,7 @@ fn create_journal_reconstructs_copy_mounts_and_accepts_explicit_direct_shape() {
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "copy".to_owned(),
@@ -4422,6 +4450,7 @@ async fn create_preparation_admits_an_explicit_copy_mount_without_an_implicit_pa
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "copy".to_owned(),
@@ -4491,6 +4520,7 @@ async fn create_preparation_binds_an_explicit_direct_mount_for_durable_replay() 
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "direct".to_owned(),
@@ -4618,6 +4648,7 @@ async fn create_copies_the_implicit_source_without_its_kept_paths() {
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: vec!["node_modules".to_owned(), ".venv".to_owned()],
         name: "copy".to_owned(),
@@ -4721,6 +4752,7 @@ async fn create_revalidates_a_direct_share_before_its_first_lifecycle_effect() {
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "new-environment".to_owned(),
@@ -4798,6 +4830,7 @@ async fn replayed_create_quarantines_its_live_runner_when_private_roots_are_unre
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "dev".to_owned(),
@@ -6969,6 +7002,7 @@ async fn recovering_create_waits_at_its_latest_checkpoint_for_the_owner_authorit
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: environment.name.clone(),
@@ -7826,7 +7860,7 @@ async fn incompatible_runner_inspection_preserves_custody_and_explicit_cleanup_w
                 .await
                 .unwrap();
             let listed = service
-                .list_environments(Request::new(v1::ListEnvironmentsRequest {}))
+                .list_environments(Request::new(v1::ListEnvironmentsRequest::default()))
                 .await
                 .unwrap()
                 .into_inner();
@@ -9232,6 +9266,7 @@ async fn content_collection_retains_bundles_owned_by_pending_creates() {
         snapshot: None,
         idle_suspend_seconds: 0,
         idle_hibernate_seconds: 0,
+        labels: Default::default(),
         network_policy: String::new(),
         implicit_vm_only: Vec::new(),
         name: "pending".to_owned(),
@@ -10031,6 +10066,7 @@ fn failed_create_never_marks_a_different_environment_error() {
         active_workspace_generation: None,
         staging_workspace_generation: None,
         rollback_workspace_generation: None,
+        labels: Default::default(),
     };
     let state = SupervisorState {
         schema_version: SUPERVISOR_STATE_SCHEMA,

@@ -378,6 +378,7 @@ pub(crate) fn validate_host_create(
         || args.save_preset.is_some()
         || args.snapshot.is_some()
         || args.checkpoint.is_some()
+        || !args.labels.is_empty()
     {
         anyhow::bail!(
             "host creation accepts --name and --path; VM, image, project, network and projection options require --type sandbox"

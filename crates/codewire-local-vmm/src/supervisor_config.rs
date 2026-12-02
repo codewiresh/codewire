@@ -15,7 +15,7 @@ use crate::control::v1;
 // Bump for every detached-supervisor behavior change, even if the protobuf
 // message layout itself remains wire-compatible. Linux and Darwin serve the
 // same shared supervisor; Darwin's former stopped-state dispatcher was 8.
-pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 32;
+pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 33;
 /// The oldest supervisor protocol this cw works with: v0.3.388's (#2826). After a cw
 /// update, a supervisor in [minimum, current] keeps serving its VMs; only an
 /// idle older one is replaced (`supervisor_upgrade`).
@@ -113,6 +113,10 @@ pub const SUPERVISOR_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         32,
         "local Linux VM idle suspend and hibernate policy (#5529): UpdateEnvironmentIdlePolicy and CreateEnvironmentRequest/Environment idle_suspend_seconds, idle_hibernate_seconds and idle_hibernate_skip_reason persist per-VM idle sleep settings and monitor VMM CPU (runner protocol 18), guest daemon activity and inbound host-port/SSH/HTTPS traffic without waking sleeping VMs; an older supervisor ignores idle sleep settings",
     ),
+    (
+        33,
+        "labels (#5804): CreateEnvironmentRequest.labels, Environment.labels, ListEnvironmentsRequest.labels and UpdateEnvironmentLabels, stored in supervisor.db schema 13; an older supervisor would drop them, and cannot open the store after this one migrated it",
+    ),
 ];
 
 /// A supervisor capability newer than the minimum protocol.
@@ -155,10 +159,13 @@ pub enum SupervisorFeature {
     LocalHibernate,
     /// Local Linux VM idle suspend and hibernate policy (`UpdateEnvironmentIdlePolicy`).
     LocalIdleSleep,
+    /// Labels set at create, changed by `UpdateEnvironmentLabels` and used
+    /// to filter the list.
+    Labels,
 }
 
 impl SupervisorFeature {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Retire,
         Self::Ssh,
         Self::NetworkPolicies,
@@ -176,6 +183,7 @@ impl SupervisorFeature {
         Self::LocalSuspend,
         Self::LocalHibernate,
         Self::LocalIdleSleep,
+        Self::Labels,
     ];
 
     /// The protocol that introduced it.
@@ -198,6 +206,7 @@ impl SupervisorFeature {
             Self::LocalSuspend => 30,
             Self::LocalHibernate => 31,
             Self::LocalIdleSleep => 32,
+            Self::Labels => 33,
         }
     }
 }
@@ -513,7 +522,7 @@ mod tests {
     fn compatibility_requires_the_expected_configuration_but_not_host_effects() {
         let config = test_config();
         let info = supervisor_info(&config);
-        assert_eq!(info.protocol_version, 32);
+        assert_eq!(info.protocol_version, 33);
         assert!(admit_supervisor_info(&info, None).is_ok());
         assert!(admit_supervisor_info(&info, Some(&config.configuration_digest())).is_ok());
         assert!(matches!(

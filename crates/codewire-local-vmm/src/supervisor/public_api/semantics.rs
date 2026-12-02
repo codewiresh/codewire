@@ -114,7 +114,7 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(49, "hibernated_at", ZERO),
     field(50, "hibernate_reason", ZERO),
     field(51, "hibernate_fallback_reason", ZERO),
-    field(52, "labels", ZERO),
+    field(52, "labels", LOCAL),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
@@ -175,7 +175,7 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(5, "page_size", REJECTED),
             field(6, "page_token", REJECTED),
             field(7, "include_failed_creates", ZERO),
-            field(8, "labels", REJECTED),
+            field(8, "labels", LOCAL),
         ],
     },
     MessageSemantics {
@@ -378,6 +378,20 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
         ],
     },
     MessageSemantics {
+        full_name: "codewire.v1.UpdateEnvironmentLabelsRequest",
+        fields: &[
+            field(1, "org_id", LOCAL),
+            field(2, "environment_id", LOCAL),
+            field(3, "set", LOCAL),
+            field(4, "remove", LOCAL),
+            field(5, "replace", LOCAL),
+        ],
+    },
+    MessageSemantics {
+        full_name: "codewire.v1.UpdateEnvironmentLabelsResponse",
+        fields: &[field(1, "labels", LOCAL)],
+    },
+    MessageSemantics {
         full_name: "codewire.v1.EnvironmentResizeFailure",
         fields: &[field(1, "code", LOCAL), field(2, "message", FIXED)],
     },
@@ -470,7 +484,7 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
     ),
     rpc(
         proto::ENVIRONMENT_SERVICE_UPDATE_ENVIRONMENT_LABELS_SPEC,
-        RpcBehavior::UnimplementedPlatformOnly,
+        RpcBehavior::Local,
     ),
     rpc(
         proto::ENVIRONMENT_SERVICE_GET_ENVIRONMENT_TRUST_REPORT_SPEC,

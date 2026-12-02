@@ -62,6 +62,10 @@ pub(super) fn format_native_environment(
     for row in attention {
         output.push_str(&format!("Attention:   {row}\n"));
     }
+    output.push_str(&format!(
+        "Labels:      {}\n",
+        crate::commands::labels::labels_text(&view.labels)
+    ));
     output.push_str(&format!("Generation:  {}\n", view.generation));
     output.push_str(&format!(
         "IdleSuspend: {}\n",

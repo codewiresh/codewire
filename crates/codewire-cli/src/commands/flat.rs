@@ -297,6 +297,7 @@ pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Resu
             EnvListArgs {
                 environment_type: args.environment_type,
                 state: args.state,
+                labels: super::labels::labels_from_args(&args.labels)?,
                 all: args.all,
                 output: args.output,
             },
@@ -304,8 +305,11 @@ pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Resu
         .await;
     };
     anyhow::ensure!(
-        args.environment_type.is_none() && args.state.is_none() && !args.all,
-        "--type, --state and --all filter the environment inventory; run `cw ls` without ENV to use them"
+        args.environment_type.is_none()
+            && args.state.is_none()
+            && args.labels.is_empty()
+            && !args.all,
+        "--type, --state, --label and --all filter the environment inventory; run `cw ls` without ENV to use them"
     );
     handle_environment_sessions_list(globals, &environment, args.output).await
 }

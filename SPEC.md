@@ -179,8 +179,7 @@ validation and the server's checks.
 An environment carries **labels** (#5804): keys and values its users set to
 find and group environments, such as `team=search` or `job=nightly`.
 Codewire stores and returns them and never reads them to decide anything.
-The API and the four SDKs take them; the `cw` commands below and local VMs
-are not yet built, and a local VM refuses a labels filter until they are.
+The API, the four SDKs, the `cw` commands below and local VMs take them.
 The journey is
 [docs/journeys/environment-labels.md](docs/journeys/environment-labels.md).
 - **Limits.** Up to 64 labels. A key is 1 to 63 characters of letters,
