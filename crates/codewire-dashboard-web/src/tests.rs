@@ -979,12 +979,10 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         has_explicit_quota,
         confidential_environments: Some(false),
         effective_quota: QuotaView {
-            environments: limit(-1, "Unlimited"),
             sandboxes: limit(200, "200"),
             cpu_millicores: limit(400_000, "400 vCPU"),
             memory_mb: limit(1_600_000, "1562.5 GiB"),
         },
-        active_environments: 3,
         active_sandboxes: 3,
         used_cpu: "6 vCPU".into(),
         used_memory: "24 GiB".into(),
@@ -1062,7 +1060,6 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     assert!(body.contains("Defaults for organizations without their own quota"));
     assert!(body.contains("An organization on the Unlimited rate card has no limits."));
     for (label, name, value) in [
-        ("Concurrent environments", "environments", "-1"),
         ("Concurrent sandboxes", "sandboxes", "200"),
         ("CPU (millicores)", "cpu_millicores", "400000"),
         ("Memory (MiB)", "memory_mb", "1600000"),
@@ -1074,6 +1071,9 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
             "{name}"
         );
     }
+    assert!(!body.contains("Concurrent environments"));
+    assert!(!body.contains(r#"name="environments""#));
+    assert!(body.contains("Now 200 sandboxes, 400 vCPU and 1562.5 GiB."));
     assert!(body.contains(r#"<th scope="col">Plan</th>"#));
     assert!(body.contains("</a> <code>safe-org</code></th></tr>"));
     assert_eq!(
@@ -1160,12 +1160,11 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
         assert!(!body.contains("<plan>"));
         // Usage against the effective limits, as a description list.
         assert!(body.contains("<dt>Sandboxes</dt><dd>3 <small>of 200</small></dd>"));
-        assert!(body.contains("<dt>Environments</dt><dd>3 <small>of Unlimited</small></dd>"));
+        assert!(!body.contains("<dt>Environments</dt>"));
         assert!(body.contains("<dt>Effective plan</dt><dd>unlimited</dd>"));
         assert!(body.contains("<dt>Billing exempt</dt><dd>Yes</dd>"));
         // Every quota control is labelled and starts at the effective value.
         for (label, name, value) in [
-            ("Concurrent environments", "environments", "-1"),
             ("Concurrent sandboxes", "sandboxes", "200"),
             ("CPU (millicores)", "cpu_millicores", "400000"),
             ("Memory (MiB)", "memory_mb", "1600000"),
@@ -1177,6 +1176,8 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
                 "{name}"
             );
         }
+        assert!(!body.contains("Concurrent environments"));
+        assert!(!body.contains(r#"name="environments""#));
         assert!(body.contains(r#"action="/admin/organizations/_actions/quota/set""#));
         assert!(
             body.contains(r#"<input type="hidden" name="organization_id" value="org_safe-1">"#)

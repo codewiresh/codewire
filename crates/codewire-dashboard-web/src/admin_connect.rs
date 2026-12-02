@@ -264,7 +264,6 @@ pub(crate) struct QuotaLimitView {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct QuotaView {
-    pub(crate) environments: QuotaLimitView,
     pub(crate) sandboxes: QuotaLimitView,
     pub(crate) cpu_millicores: QuotaLimitView,
     pub(crate) memory_mb: QuotaLimitView,
@@ -328,17 +327,15 @@ pub(crate) struct AdminOrganizationView {
     /// Opted in to confidential environments (#2497); `None` while the
     /// billing service that owns the opt-in cannot be read.
     pub(crate) confidential_environments: Option<bool>,
-    pub(crate) active_environments: i64,
     pub(crate) active_sandboxes: i64,
     pub(crate) used_cpu: String,
     pub(crate) used_memory: String,
     pub(crate) api_keys: Vec<AdminApiKeyRow>,
 }
 
-/// The four limits an operator submits; each -1 (unlimited) or positive.
+/// The three limits an operator submits; each -1 (unlimited) or positive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuotaMutation {
-    pub(crate) environments: i32,
     pub(crate) sandboxes: i32,
     pub(crate) cpu_millicores: i32,
     pub(crate) memory_mb: i32,
@@ -984,7 +981,6 @@ pub(crate) async fn organization(
             .collect(),
         has_explicit_quota: quota.explicit.is_set(),
         effective_quota: quota_view(quota.effective.into_option().unwrap_or_default()),
-        active_environments: usage.active_environments,
         active_sandboxes: usage.active_sandboxes,
         used_cpu: cpu_text(usage.cpu_millicores),
         used_memory: memory_text(usage.memory_mb),
@@ -1140,7 +1136,7 @@ pub(crate) async fn set_default_quota(
 
 fn quota_message(quota: QuotaMutation) -> EnvironmentQuota {
     EnvironmentQuota {
-        max_concurrent_environments: quota.environments,
+        max_concurrent_environments: quota.sandboxes,
         max_concurrent_sandbox: quota.sandboxes,
         max_cpu_millicores: quota.cpu_millicores,
         max_memory_mb: quota.memory_mb,
@@ -1168,10 +1164,26 @@ fn timestamp_text(seconds: Option<i64>) -> String {
         .unwrap_or_else(|| "Unknown time".to_owned())
 }
 
+/// Admission enforces both `max_concurrent_environments` and
+/// `max_concurrent_sandbox` (`-1` means unlimited), so when a legacy row has
+/// different values the stricter finite limit governs.
+fn effective_concurrent_sandboxes(environments: i32, sandboxes: i32) -> i32 {
+    match (environments, sandboxes) {
+        (-1, other) | (other, -1) => other,
+        (a, b) if a > 0 && b > 0 => a.min(b),
+        (_, b) if b > 0 => b,
+        (a, _) if a > 0 => a,
+        (_, b) => b,
+    }
+}
+
 fn quota_view(quota: EnvironmentQuota) -> QuotaView {
+    let sandboxes = effective_concurrent_sandboxes(
+        quota.max_concurrent_environments,
+        quota.max_concurrent_sandbox,
+    );
     QuotaView {
-        environments: limit(quota.max_concurrent_environments, |value| value.to_string()),
-        sandboxes: limit(quota.max_concurrent_sandbox, |value| value.to_string()),
+        sandboxes: limit(sandboxes, |value| value.to_string()),
         cpu_millicores: limit(quota.max_cpu_millicores, |value| cpu_text(i64::from(value))),
         memory_mb: limit(quota.max_memory_mb, |value| memory_text(i64::from(value))),
     }
@@ -1466,12 +1478,40 @@ mod tests {
             max_memory_mb: 65_536,
             ..Default::default()
         });
-        assert_eq!(view.environments.display, "Unlimited");
-        assert_eq!(view.environments.value, -1);
+        assert_eq!(view.sandboxes.value, 50);
         assert_eq!(view.sandboxes.display, "50");
         assert_eq!(view.cpu_millicores.display, "32 vCPU");
         assert_eq!(view.memory_mb.display, "64 GiB");
         assert_eq!(cpu_text(2_500), "2.50 vCPU");
         assert_eq!(memory_text(1_536), "1.5 GiB");
+
+        // Legacy rows with different limits show the stricter effective limit.
+        for (environments, sandboxes, expected_value, expected_display) in [
+            (-1, -1, -1, "Unlimited"),
+            (10, -1, 10, "10"),
+            (10, 50, 10, "10"),
+            (50, 10, 10, "10"),
+        ] {
+            let view = quota_view(EnvironmentQuota {
+                max_concurrent_environments: environments,
+                max_concurrent_sandbox: sandboxes,
+                max_cpu_millicores: -1,
+                max_memory_mb: -1,
+                ..Default::default()
+            });
+            assert_eq!(view.sandboxes.value, expected_value);
+            assert_eq!(view.sandboxes.display, expected_display);
+        }
+
+        // Saving writes the single concurrent sandboxes limit to both RPC fields.
+        let message = quota_message(QuotaMutation {
+            sandboxes: 25,
+            cpu_millicores: 16_000,
+            memory_mb: 32_768,
+        });
+        assert_eq!(message.max_concurrent_environments, 25);
+        assert_eq!(message.max_concurrent_sandbox, 25);
+        assert_eq!(message.max_cpu_millicores, 16_000);
+        assert_eq!(message.max_memory_mb, 32_768);
     }
 }

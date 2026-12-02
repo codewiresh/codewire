@@ -158,7 +158,6 @@ pub(super) struct QuotaSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
     organization_id: String,
-    environments: i32,
     sandboxes: i32,
     cpu_millicores: i32,
     memory_mb: i32,
@@ -168,7 +167,6 @@ pub(super) struct QuotaSubmission {
 pub(super) struct DefaultQuotaSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
-    environments: i32,
     sandboxes: i32,
     cpu_millicores: i32,
     memory_mb: i32,
@@ -461,7 +459,6 @@ pub(super) async fn set_default_quota(
         Err(response) => return response,
     };
     let quota = QuotaMutation {
-        environments: submission.environments,
         sandboxes: submission.sandboxes,
         cpu_millicores: submission.cpu_millicores,
         memory_mb: submission.memory_mb,
@@ -526,7 +523,6 @@ pub(super) async fn set_organization_quota(
             Err(response) => return response,
         };
     let quota = QuotaMutation {
-        environments: submission.environments,
         sandboxes: submission.sandboxes,
         cpu_millicores: submission.cpu_millicores,
         memory_mb: submission.memory_mb,
@@ -1204,14 +1200,9 @@ pub(super) fn organization_path(organization_id: &str) -> String {
 
 /// Each limit is -1 (unlimited) or positive, as the server requires.
 fn valid_quota(quota: QuotaMutation) -> bool {
-    [
-        quota.environments,
-        quota.sandboxes,
-        quota.cpu_millicores,
-        quota.memory_mb,
-    ]
-    .into_iter()
-    .all(|value| value == -1 || value > 0)
+    [quota.sandboxes, quota.cpu_millicores, quota.memory_mb]
+        .into_iter()
+        .all(|value| value == -1 || value > 0)
 }
 
 pub(super) fn quota_response(
@@ -1365,12 +1356,15 @@ mod tests {
         }
         assert_eq!(organization_path("org_1"), "/admin/organizations/org_1/");
         let quota = QuotaMutation {
-            environments: -1,
             sandboxes: 200,
             cpu_millicores: 400_000,
             memory_mb: 1_600_000,
         };
         assert!(valid_quota(quota));
+        assert!(valid_quota(QuotaMutation {
+            sandboxes: -1,
+            ..quota
+        }));
         assert!(!valid_quota(QuotaMutation {
             sandboxes: 0,
             ..quota

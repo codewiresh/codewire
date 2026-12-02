@@ -13,11 +13,10 @@
         <section class="cw-section" aria-labelledby="defaults-heading">
           <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Defaults for organizations without their own quota</h2><p class="cw-section-description">Every organization without its own quota gets these limits. An organization on the Unlimited rate card has no limits.</p></div></header>
             <form class="cw-catalog-form" method="post" action="#" aria-labelledby="defaults-heading">
-              <label class="cw-field"><span>Concurrent environments</span><input class="cw-input" type="number" name="environments" min="-1" step="1" value="-1" required></label>
               <label class="cw-field"><span>Concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="10" required></label>
               <label class="cw-field"><span>CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="16000" required></label>
               <label class="cw-field"><span>Memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="32768" required></label>
-              <p class="cw-muted">Now unlimited environments, 10 sandboxes, 16 vCPU and 32 GiB. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
+              <p class="cw-muted">Now 10 sandboxes, 16 vCPU and 32 GiB. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
               <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
             </form>
         </section>
