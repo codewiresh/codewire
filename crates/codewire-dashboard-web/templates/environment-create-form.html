@@ -112,10 +112,12 @@
           </button>
         </div>
       <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
-        <label class="cw-label" for="environment-image">Workspace image</label>
-        <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><input id="environment-image" name="image" value="{{ form.image }}" placeholder="{{ form.default_image() }}" list="workspace-image-options" data-advanced-image{% if !form.image_error.is_empty() %} aria-invalid="true" aria-describedby="environment-image-error"{% endif %}><button class="cw-button cw-button--ghost cw-button--small" type="button" data-reset-workspace-image>Reset</button></div></div>
-        <datalist id="workspace-image-options" data-create-image-options>{% for preset in form.presets %}<option value="{{ preset.image }}" label="{{ preset.name }}" data-description="{{ preset.description }}" data-official="{{ preset.official }}"></option>{% endfor %}</datalist>
-        {% if !form.image_error.is_empty() %}<p class="cw-field-error" id="environment-image-error" role="alert">{{ form.image_error }}</p>{% else %}<p class="cw-field-help">Use the Codewire workspace image or another OCI image. Leave it blank only to use a saved configuration for the first repository.</p>{% endif %}
+        <div class="cw-field-label-row"><label class="cw-label" for="environment-image">Workspace image</label><span class="cw-badge" data-tone="info">Coming soon</span></div>
+        <input type="hidden" name="image" value="{{ form.default_image() }}">
+        <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><input id="environment-image" value="{{ form.default_image() }}" placeholder="{{ form.default_image() }}" disabled data-advanced-image aria-describedby="environment-image-notice{% if !form.image_error.is_empty() %} environment-image-error{% endif %}"{% if !form.image_error.is_empty() %} aria-invalid="true"{% endif %}></div></div>
+        <datalist id="workspace-image-options" data-create-image-options></datalist>
+        {% if !form.image_error.is_empty() %}<p class="cw-field-error" id="environment-image-error" role="alert">{{ form.image_error }}</p>{% endif %}
+        <p class="cw-alert cw-alert--info" id="environment-image-notice">Custom workspace images are coming soon. Hosted Sandboxes currently use the default Codewire workspace image.</p>
         <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
       </section>
       <details class="cw-create-panel cw-runtime-options cw-create-disclosure cw-disclosure" data-create-runtime data-sandbox-detail="runtime"{% if !form.form_error.is_empty() || !form.install_command.is_empty() || !form.startup_script.is_empty() %} open{% endif %}>

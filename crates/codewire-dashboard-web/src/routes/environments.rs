@@ -5360,6 +5360,65 @@ mod tests {
     }
 
     #[test]
+    fn create_sandbox_disables_custom_workspace_image_with_coming_soon_notice() {
+        let organization = test_organization();
+        let mut form = default_create_form("csrf-token".to_owned(), true);
+        form.presets = vec![crate::view::EnvironmentPresetOption {
+            id: "preset-custom".to_owned(),
+            name: "Custom Team Image".to_owned(),
+            description: "Custom image".to_owned(),
+            image: "ghcr.io/example/custom:1".to_owned(),
+            default_cpu_millicores: Some(2_000),
+            default_memory_mib: Some(8_192),
+            default_disk_gib: Some(120),
+            default_ttl_seconds: None,
+            default_install_command: String::new(),
+            default_startup_script: String::new(),
+            default_app_ports: Vec::new(),
+            uses_protected_secret_bindings: false,
+            official: false,
+        }];
+        let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+        let html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .expect("environment form");
+
+        assert!(html.contains(&format!(
+            "<input type=\"hidden\" name=\"image\" value=\"{default_image}\">"
+        )));
+        let visible_image_input = html
+            .split("<input id=\"environment-image\"")
+            .nth(1)
+            .and_then(|tail| tail.split('>').next())
+            .expect("visible workspace image input");
+        assert!(visible_image_input.contains(" disabled"));
+        assert!(visible_image_input.contains(&format!("value=\"{default_image}\"")));
+        assert!(!visible_image_input.contains("name=\"image\""));
+        assert!(visible_image_input.contains("aria-describedby=\"environment-image-notice\""));
+        assert!(!html.contains("data-reset-workspace-image"));
+        assert!(html.contains(
+            "<datalist id=\"workspace-image-options\" data-create-image-options></datalist>"
+        ));
+        assert!(!html.contains("ghcr.io/example/custom:1"));
+        assert!(html.contains("<span class=\"cw-badge\" data-tone=\"info\">Coming soon</span>"));
+        assert!(html.contains(
+            "Custom workspace images are coming soon. Hosted Sandboxes currently use the default Codewire workspace image."
+        ));
+
+        let sandbox_settings_script =
+            include_str!("../../../../packages/codewire-design/sandbox-settings.js");
+        assert!(sandbox_settings_script.contains("const imageLocked = Boolean(image?.disabled);"));
+        let environments_script =
+            include_str!("../../../../packages/codewire-design/environments.js");
+        assert!(environments_script.contains(
+            "if (name === \"image\" && (field.type === \"hidden\" || field.disabled)) continue;"
+        ));
+    }
+
+    #[test]
     fn save_preset_draft_ignores_stale_source_selection_errors() {
         let submission = EnvironmentSubmission::parse(
             b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3Aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&save_preset=true&preset_name=Team",

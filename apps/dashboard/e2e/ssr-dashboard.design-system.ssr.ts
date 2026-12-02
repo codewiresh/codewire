@@ -300,6 +300,11 @@ for (const fixture of fixtures) {
     for (const colorScheme of ["dark", "light"] as const) {
       await page.emulateMedia({ colorScheme });
       await page.goto(`${origin}/reference/fixtures/${fixture}`);
+      if (fixture === "edit-sandbox-sources-preview.html") {
+        // The preview module fetches fixture fragments and imports environments.js
+        // before enabling Edit; wait so dark and light inspect the same controls.
+        await expect(page.locator("#open-source-editor")).toBeEnabled();
+      }
       await page.evaluate(() => document.fonts.ready);
 
       const inspected = await inspect(page, ownScale.has(fixture));

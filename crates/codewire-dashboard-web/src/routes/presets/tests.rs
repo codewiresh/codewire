@@ -507,3 +507,155 @@ async fn non_admin_member_cannot_see_or_submit_add_preset() {
         .unwrap();
     assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
+    let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+    let organization = crate::view::OrganizationContext {
+        id: "org-safe".into(),
+        name: "Safe organization".into(),
+        slug: "safe".into(),
+        can_admin: true,
+        agent_chat: false,
+        automations: false,
+        environments_url: "/safe/".into(),
+        presets_url: "/safe/presets/".into(),
+        secrets_url: "/safe/secrets/".into(),
+        api_keys_url: "/safe/api-keys/".into(),
+        members_url: "/safe/members/".into(),
+        billing_url: "/safe/billing/".into(),
+    };
+    let page = PresetsPageView {
+        presets: vec![crate::view::PresetRow {
+            id: "preset-1".into(),
+            name: "Team preset".into(),
+            slug: "team".into(),
+            description: "Default resources".into(),
+            image: default_image.into(),
+            cpu: "2 vCPU".into(),
+            memory: "8 GiB".into(),
+            disk: "120 GB".into(),
+            ttl: "No TTL".into(),
+            official: false,
+            organization_owned: true,
+            form: PresetFormView {
+                name: "Team preset".into(),
+                image: default_image.into(),
+                cpu: "2000".into(),
+                memory: "8192".into(),
+                disk: "120".into(),
+                ..Default::default()
+            },
+        }],
+        create_form: default_preset_create_form(),
+        csrf_token: "csrf-token".into(),
+        message: String::new(),
+        error: String::new(),
+    };
+
+    let html = OrganizationPresetsContentTemplate {
+        organization: &organization,
+        page: &page,
+    }
+    .render()
+    .expect("render presets");
+
+    let edit_input = html
+        .split("<input class=\"cw-input cw-mono\" id=\"preset-image-1\"")
+        .nth(1)
+        .and_then(|tail| tail.split('>').next())
+        .expect("edit preset image input");
+    assert!(edit_input.contains(" disabled"));
+    assert!(edit_input.contains(&format!("value=\"{default_image}\"")));
+    assert!(!edit_input.contains("name=\"image\""));
+
+    let create_input = html
+        .split("<input class=\"cw-input cw-mono\" id=\"create-preset-image\"")
+        .nth(1)
+        .and_then(|tail| tail.split('>').next())
+        .expect("create preset image input");
+    assert!(create_input.contains(" disabled"));
+    assert!(create_input.contains(&format!("value=\"{default_image}\"")));
+    assert!(!create_input.contains("name=\"image\""));
+
+    assert!(html.contains(&format!(
+        "<input type=\"hidden\" name=\"image\" value=\"{default_image}\">"
+    )));
+    assert!(html.contains("<span class=\"cw-badge\" data-tone=\"info\">Coming soon</span>"));
+    assert!(html.contains(
+        "Custom workspace images are coming soon. Presets currently use the default Codewire workspace image."
+    ));
+}
+
+#[test]
+fn apply_preset_project_updates_preserves_existing_image_and_defaults_empty_image() {
+    let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+    let empty_image_form = PresetFormView {
+        install_command: "cargo build".to_owned(),
+        ..Default::default()
+    };
+
+    let mut existing = codewire_project::ProjectSpec {
+        image: "example.test/existing@sha256:abc".to_owned(),
+        ..Default::default()
+    };
+    apply_preset_project_updates(
+        &mut existing,
+        &empty_image_form,
+        Some(2_000),
+        Some(8_192),
+        Some(120),
+    )
+    .expect("preserve existing image on edit");
+    assert_eq!(existing.image, "example.test/existing@sha256:abc");
+
+    let mut fresh = codewire_project::ProjectSpec::default();
+    apply_preset_project_updates(
+        &mut fresh,
+        &empty_image_form,
+        Some(2_000),
+        Some(8_192),
+        Some(120),
+    )
+    .expect("default empty image on create");
+    assert_eq!(fresh.image, default_image);
+}
+
+#[tokio::test]
+async fn create_preset_without_image_defaults_to_canonical_workspace_image() {
+    let state = PresetUpstreamState {
+        role: OrgRole::Owner,
+        conflict: false,
+        created: Arc::default(),
+    };
+    let upstream = preset_upstream(state.clone()).await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+    let csrf = crate::security::new_csrf_token();
+
+    let response = client()
+        .post(format!(
+            "{}/synthetic/presets/_actions/create",
+            dashboard.origin
+        ))
+        .headers(authority(&csrf))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("name", "Default Workspace Preset"),
+            ("cpu", "2000"),
+            ("memory", "8192"),
+            ("disk", "120"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let created = state.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1);
+    let spec =
+        codewire_project_proto::from_proto(created[0].project_spec.clone().into_option().unwrap())
+            .unwrap();
+    assert_eq!(
+        spec.image,
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    );
+}

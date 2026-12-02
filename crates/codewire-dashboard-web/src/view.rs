@@ -1704,6 +1704,8 @@ mod sandbox_list_context_tests {
 pub(crate) struct EnvironmentPresetOption {
     pub(crate) id: String,
     pub(crate) name: String,
+    // Retained while custom workspace image selection is disabled in the UI.
+    #[allow(dead_code)]
     pub(crate) description: String,
     pub(crate) image: String,
     pub(crate) default_cpu_millicores: Option<u32>,
@@ -1714,6 +1716,8 @@ pub(crate) struct EnvironmentPresetOption {
     pub(crate) default_startup_script: String,
     pub(crate) default_app_ports: Vec<EnvironmentAppPortFormRow>,
     pub(crate) uses_protected_secret_bindings: bool,
+    // Retained while custom workspace image selection is disabled in the UI.
+    #[allow(dead_code)]
     pub(crate) official: bool,
 }
 
@@ -1978,6 +1982,8 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) preset_saved: bool,
     pub(crate) network_policy: String,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    // Retained while custom workspace image selection is disabled in the UI.
+    #[allow(dead_code)]
     pub(crate) image: String,
     pub(crate) repositories: Vec<EnvironmentRepositoryFormRow>,
     pub(crate) install_command: String,
@@ -2999,6 +3005,12 @@ pub(crate) struct PresetsPageView {
     pub(crate) csrf_token: String,
     pub(crate) message: String,
     pub(crate) error: String,
+}
+
+impl PresetsPageView {
+    pub(crate) fn default_image(&self) -> &'static str {
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    }
 }
 
 #[derive(Deserialize)]

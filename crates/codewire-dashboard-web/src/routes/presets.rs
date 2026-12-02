@@ -342,6 +342,10 @@ async fn render_preset_form_error(
     let Some(preset) = presets.iter_mut().find(|preset| preset.id == preset_id) else {
         return error_page(crate::error::WebError::NotFound);
     };
+    let mut form = form;
+    if form.image.trim().is_empty() {
+        form.image = preset.image.clone();
+    }
     preset.form = form;
     preset.form.expanded = true;
     let page = PresetsPageView {
@@ -380,6 +384,7 @@ fn render_presets_validation_response(
 
 fn default_preset_create_form() -> PresetFormView {
     PresetFormView {
+        image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
         cpu: "2000".to_owned(),
         memory: "8192".to_owned(),
         disk: "120".to_owned(),
@@ -445,7 +450,13 @@ fn apply_preset_project_updates(
     memory: Option<i32>,
     disk: Option<i32>,
 ) -> Result<(), codewire_project::ProjectError> {
-    project_spec.image = form.image.trim().to_owned();
+    let image = form.image.trim();
+    if !image.is_empty() {
+        project_spec.image = image.to_owned();
+    } else if project_spec.image.trim().is_empty() {
+        project_spec.image =
+            codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned();
+    }
     project_spec.install_command = form.install_command.clone();
     project_spec.startup_script = form.startup_script.clone();
     project_spec.resources = ResourceSpec {

@@ -224,6 +224,8 @@
       if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) throw new Error("invalid authored field");
       // A lifetime left to the default keeps the restored preset's default.
       if (name === "ttl" && defaultTtl(authored.ttl)) continue;
+      // A locked workspace image always keeps the default Codewire workspace image.
+      if (name === "image" && (field.type === "hidden" || field.disabled)) continue;
       field.value = authored[name];
     }
     const rows = form.querySelector("[data-repository-rows]");
@@ -1194,7 +1196,7 @@
       restoreEmptyAppPorts(form);
     } else if (event.target.closest("[data-reset-workspace-image]")) {
       const image = form.querySelector('[name="image"]');
-      if (image instanceof HTMLInputElement) {
+      if (image instanceof HTMLInputElement && image.type !== "hidden" && !image.disabled) {
         image.value = image.placeholder;
         image.dispatchEvent(new Event("input", { bubbles: true }));
       }

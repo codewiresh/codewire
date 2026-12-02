@@ -17,7 +17,8 @@
 
     const heading = title.textContent;
     const customs = [...form.querySelectorAll("[data-sandbox-manual]")];
-    const image = form.querySelector('[name="image"]');
+    const image = form.querySelector("[data-advanced-image]") || form.querySelector('[name="image"]');
+    const imageLocked = Boolean(image?.disabled);
     const script = form.querySelector("[data-sandbox-bash]");
     const install = form.querySelector('[name="install_command"]');
     const imageChoices = form.querySelector("[data-sandbox-image-choices]");
@@ -34,8 +35,12 @@
       for (const opener of openers) {
         const summary = opener.querySelector("[data-sandbox-summary]");
         if (opener.dataset.sandboxOpen === "image") {
-          const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === image.value);
-          summary.textContent = chosen?.firstElementChild.textContent || image.value || "From repository";
+          if (imageLocked) {
+            summary.textContent = "Codewire workspace";
+          } else {
+            const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === image.value);
+            summary.textContent = chosen?.firstElementChild.textContent || image.value || "From repository";
+          }
         }
         if (opener.dataset.sandboxOpen === "runtime") {
           summary.textContent = [install.value && "Install command", script.value && "Startup script"].filter(Boolean).join(" · ") || "Not set";
@@ -95,6 +100,11 @@
     }
 
     function populateImages() {
+      if (imageLocked) {
+        imageChoices.replaceChildren();
+        imageChoices.hidden = true;
+        return;
+      }
       const catalog = form.querySelector("[data-create-image-options]");
       const unique = new Map([[image.placeholder, "Codewire workspace"]]);
       for (const option of catalog.options) {
@@ -170,14 +180,16 @@
       if ([...row.querySelectorAll("input")].every((field) => !field.value)) row.remove();
     }
 
-    image.removeAttribute("list");
-    imageChoices.hidden = false;
-    imageChoices.addEventListener("click", (event) => {
-      const button = event.target.closest("[data-image]");
-      if (!button) return;
-      image.value = button.dataset.image;
-      image.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    if (!imageLocked) {
+      image.removeAttribute("list");
+      imageChoices.hidden = false;
+      imageChoices.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-image]");
+        if (!button) return;
+        image.value = button.dataset.image;
+        image.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
     mountBashEditor(script, { example: "#!/usr/bin/env bash\nnpm run dev", copyLabel: "Copy startup script", maxBytes: 16 * 1024 });
     panel.querySelector(".cw-bash-footer span").textContent = "Files up to 16 KB";
     form.addEventListener("input", refreshDescriptions);

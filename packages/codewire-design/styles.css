@@ -1134,7 +1134,21 @@ fieldset.cw-field > legend {
   outline: var(--focus-ring-width) solid transparent;
 }
 
+.cw-input-group:has(> :is(input, .cw-input):disabled) {
+  border-color: var(--border-subtle);
+  background: var(--bg-secondary);
+  color: var(--fg-disabled);
+  cursor: not-allowed;
+}
+
+.cw-input-group > :is(input, .cw-input):disabled {
+  color: var(--fg-disabled);
+  cursor: not-allowed;
+}
+
 .cw-input-group > .cw-icon { color: var(--fg-tertiary); }
+
+.cw-input-group:has(> :is(input, .cw-input):disabled) > .cw-icon { color: var(--fg-disabled); }
 
 .cw-input-group.cw-mono { font-size: var(--text-code); }
 
