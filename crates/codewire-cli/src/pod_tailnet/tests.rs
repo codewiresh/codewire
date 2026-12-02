@@ -335,6 +335,11 @@ impl GuestSshDialer for FakeGuestSsh {
         });
         Ok(host_end)
     }
+
+    async fn wake(&self) -> io::Result<()> {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -491,7 +496,30 @@ async fn authenticated_direct_udp_splices_into_guest_ssh_and_drops_unauthenticat
     .unwrap()
     .unwrap();
     assert_eq!(&echoed, banner);
-    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    let wakes_after_banner = wakes.load(Ordering::SeqCst);
+    assert!(
+        wakes_after_banner >= 2,
+        "connect + inbound banner must invoke wake (got {wakes_after_banner})"
+    );
+
+    // Subsequent inbound bytes on the same already-open SSH stream must also
+    // invoke wake so a VM suspended mid-session resumes on input (#6920).
+    let followup = b"keepalive\n";
+    client_stream.write_all(followup).await.unwrap();
+    client_stream.flush().await.unwrap();
+    let mut echoed_followup = vec![0_u8; followup.len()];
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client_stream.read_exact(&mut echoed_followup),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&echoed_followup, followup);
+    assert!(
+        wakes.load(Ordering::SeqCst) > wakes_after_banner,
+        "subsequent inbound bytes on an already-open spliced SSH stream must wake a suspended VM"
+    );
 
     stop_tx.send_replace(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), serve_task).await;

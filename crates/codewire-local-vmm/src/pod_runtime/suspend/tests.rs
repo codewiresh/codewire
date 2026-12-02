@@ -720,3 +720,72 @@ async fn daemon_port_7777_wake_knock_wakes_vm_without_notifying_host_tailnet_whi
     ssh_serving.abort();
     guest.abort();
 }
+
+/// Regression for #6920: an inbound connection accepted before `cw suspend`
+/// (such as `PreviewUpstream`'s pooled `ForwardTcp` HTTP/1.1 stream) must wake
+/// the suspended VM when new inbound bytes arrive, without requiring a fresh
+/// TCP `accept()`.
+#[tokio::test]
+async fn inbound_bytes_on_an_already_open_published_connection_wake_a_suspended_vm() {
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("vsock.sock");
+    let ingress_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let guest = tokio::spawn(fake_guest_ingress(ingress_listener, vm.clone()));
+
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = daemon_listener.local_addr().unwrap();
+    let daemon_serving = tokio::spawn(super::super::hosted::serve_published(
+        daemon_listener,
+        socket,
+        codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        Arc::clone(&suspender),
+        None,
+    ));
+
+    // Open one connection while running and exchange bytes so it sits inside
+    // `join_until_idle_waking`.
+    let mut pooled = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    pooled.write_all(b"ping").await.unwrap();
+    let mut echoed = [0_u8; 4];
+    tokio::time::timeout(BOUND, pooled.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
+
+    // Suspend the VM while `pooled` stays open.
+    assert_eq!(ask(&suspender, HOSTED_SUSPEND_REQUEST).await, b"ok\n");
+    assert!(suspender.is_paused().await);
+
+    // Sending more bytes on the exact same already-open connection must wake
+    // the VM before forwarding to the guest.
+    pooled.write_all(b"wake").await.unwrap();
+    tokio::time::timeout(BOUND, pooled.read_exact(&mut echoed))
+        .await
+        .expect("inbound bytes on pooled connection did not wake suspended VM")
+        .unwrap();
+    assert_eq!(&echoed, b"wake");
+    assert!(!suspender.is_paused().await);
+    assert_eq!(
+        vm.calls(),
+        [
+            format!(
+                "join CONNECT {}",
+                codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT
+            ),
+            "pause".to_owned(),
+            "resume".to_owned(),
+            "thaw".to_owned(),
+        ]
+    );
+
+    daemon_serving.abort();
+    guest.abort();
+}

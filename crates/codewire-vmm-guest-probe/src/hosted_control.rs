@@ -194,13 +194,38 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    join_until_idle_waking(a, b, idle, || std::future::ready(Ok(()))).await
+}
+
+/// Joins `a` and `b` byte for byte until both directions end or neither carries
+/// a byte for `idle`, calling `on_a_bytes` before forwarding each chunk read
+/// from `a` into `b`.
+///
+/// Host-side Pod ingress passes `Suspender::wake` here so inbound bytes on an
+/// already-open connection (pooled preview `ForwardTcp`, long-lived SSH) wake a
+/// VM suspended after the connection was accepted.
+#[cfg(target_os = "linux")]
+pub async fn join_until_idle_waking<A, B, W, Fut>(
+    a: A,
+    b: B,
+    idle: std::time::Duration,
+    on_a_bytes: W,
+) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    W: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
     let both = async {
         tokio::try_join!(
-            copy_noting_activity(&mut a_read, &mut b_write, &activity),
-            copy_noting_activity(&mut b_read, &mut a_write, &activity),
+            copy_noting_activity(&mut a_read, &mut b_write, &activity, on_a_bytes),
+            copy_noting_activity(&mut b_read, &mut a_write, &activity, || {
+                std::future::ready(Ok(()))
+            }),
         )
     };
     let idle_out = async {
@@ -219,14 +244,17 @@ where
 }
 
 #[cfg(target_os = "linux")]
-async fn copy_noting_activity<R, W>(
+async fn copy_noting_activity<R, W, F, Fut>(
     from: &mut R,
     to: &mut W,
     activity: &std::sync::Mutex<tokio::time::Instant>,
+    mut before_write: F,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut buffer = vec![0_u8; 16 * 1024];
@@ -235,6 +263,7 @@ where
         if read == 0 {
             return to.shutdown().await;
         }
+        before_write().await?;
         to.write_all(&buffer[..read]).await?;
         if let Ok(mut last) = activity.lock() {
             *last = tokio::time::Instant::now();
@@ -1124,5 +1153,64 @@ mod tests {
             HostedMessage::OciPull(empty_token).encode(&key(1), &challenge),
             Err(HostedControlError::InvalidContent)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn join_until_idle_waking_invokes_hook_on_inbound_bytes_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut client, host_a) = tokio::io::duplex(128);
+            let (host_b, mut guest) = tokio::io::duplex(128);
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let join = tokio::spawn({
+                let wakes = Arc::clone(&wakes);
+                async move {
+                    join_until_idle_waking(
+                        host_a,
+                        host_b,
+                        std::time::Duration::from_secs(5),
+                        move || {
+                            let wakes = Arc::clone(&wakes);
+                            async move {
+                                wakes.fetch_add(1, Ordering::SeqCst);
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await
+                }
+            });
+
+            // Guest -> client traffic never invokes the inbound wake hook.
+            guest.write_all(b"hi").await.unwrap();
+            let mut from_guest = [0_u8; 2];
+            client.read_exact(&mut from_guest).await.unwrap();
+            assert_eq!(&from_guest, b"hi");
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+            // Each inbound chunk from client -> guest invokes the wake hook before forwarding.
+            client.write_all(b"one").await.unwrap();
+            let mut buf = [0_u8; 3];
+            guest.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"one");
+            assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+            client.write_all(b"two").await.unwrap();
+            guest.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"two");
+            assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+            drop(client);
+            drop(guest);
+            join.await.unwrap().unwrap();
+        });
     }
 }

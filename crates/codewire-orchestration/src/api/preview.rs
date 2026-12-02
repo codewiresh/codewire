@@ -14,9 +14,11 @@ use super::ApiState;
 use super::environments::require_environment_access;
 use super::prepare::plain_error;
 use super::terminal::authenticate_socket_request;
+use crate::sandbox::template::{WORKSPACE_DAEMON_PORT, workspace_daemon_service_name};
 
 const PREVIEW_SERVICE_HEADER: &str = "x-codewire-service";
 const PREVIEW_SERVICE_NAME: &str = "codewire-orchestration";
+const SUSPEND_WAKE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) mod authorization;
 mod browser;
@@ -41,6 +43,7 @@ struct PreviewTarget {
     access: String,
     created_by: String,
     state: String,
+    suspended: bool,
     hibernated: bool,
     pod_ip: String,
     /// The Pod's namespace, which names its daemon's Service.
@@ -165,6 +168,12 @@ async fn preview_proxy_middleware(
             Err(response) => return response,
         }
     } else {
+        // Wake a suspended Sandbox before forwarding through PreviewUpstream's
+        // pooled ForwardTcp connections, which otherwise reuse an already-open
+        // TCP stream without triggering Pod port 7777 accept().
+        if target.suspended {
+            wake_suspended_preview_target(&target).await;
+        }
         target
     };
 
@@ -179,6 +188,47 @@ async fn preview_proxy_middleware(
         &target,
     )
     .await
+}
+
+/// Wakes a suspended `standard` Sandbox by opening a fresh TCP connection to
+/// its daemon Service on port 7777 so `pod-runtime`'s `accept()` resumes the VM
+/// even when `PreviewUpstream` reuses an existing pooled connection.
+async fn wake_suspended_preview_target(target: &PreviewTarget) {
+    let namespace = target.namespace.trim();
+    if namespace.is_empty() {
+        return;
+    }
+    let address = format!(
+        "{}.{namespace}.svc.cluster.local:{WORKSPACE_DAEMON_PORT}",
+        workspace_daemon_service_name(&target.env_id)
+    );
+    wake_suspended_daemon_address(&target.env_id, &address).await;
+}
+
+async fn wake_suspended_daemon_address(env_id: &str, address: &str) -> bool {
+    match tokio::time::timeout(
+        SUSPEND_WAKE_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                environment_id = %env_id,
+                error = %error,
+                "preview wake dial to suspended sandbox daemon failed"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                environment_id = %env_id,
+                "preview wake dial to suspended sandbox daemon timed out"
+            );
+            false
+        }
+    }
 }
 
 /// Starts a hibernated Sandbox for a signed-in authorized preview visitor and
@@ -537,6 +587,7 @@ async fn resolve_preview_target(
     let rows = sqlx::query(
         r#"SELECT ep.id AS port_id, ep.port, e.id,
                   ep.access, e.created_by, e.state, e.isolation_tier,
+                  e.suspended_at IS NOT NULL AS suspended,
                   e.hibernated_at IS NOT NULL AS hibernated,
                   COALESCE(b.pod_ip, '') AS pod_ip,
                   COALESCE(b.namespace, '') AS namespace,
@@ -567,6 +618,9 @@ async fn resolve_preview_target(
 
     let state_text: String = row
         .try_get("state")
+        .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+    let suspended: bool = row
+        .try_get("suspended")
         .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
     let hibernated: bool = row
         .try_get("hibernated")
@@ -605,6 +659,7 @@ async fn resolve_preview_target(
             .try_get("created_by")
             .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
         state: state_text,
+        suspended,
         hibernated,
         pod_ip,
         namespace: row
@@ -1203,6 +1258,24 @@ mod tests {
             Some(&HeaderValue::from_static(PREVIEW_SERVICE_NAME))
         );
         assert!(!response.headers().contains_key(header::CONNECTION));
+    }
+
+    #[tokio::test]
+    async fn wake_suspended_daemon_address_accepts_a_connection_and_handles_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        assert!(wake_suspended_daemon_address("env-1", &addr.to_string()).await);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), accepted)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        // Once the listener is closed, the wake dial returns false without panicking.
+        assert!(!wake_suspended_daemon_address("env-1", &addr.to_string()).await);
     }
 
     async fn next_chunk<S>(stream: &mut S) -> Bytes

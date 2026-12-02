@@ -15,6 +15,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::hosted_control::{
@@ -163,6 +164,9 @@ pub(super) struct Suspender<V> {
     generation: u64,
     read_tokens: ReadTokens,
     record: RecordSink,
+    /// True while a pause is in progress or active; lets `wake()` skip the
+    /// mutex on hot inbound reads while the VM is running.
+    paused: AtomicBool,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -191,6 +195,7 @@ impl<V: PausableVm> Suspender<V> {
             generation,
             read_tokens,
             record,
+            paused: AtomicBool::new(false),
             state: tokio::sync::Mutex::new(State {
                 paused: None,
                 delivered,
@@ -218,12 +223,20 @@ impl<V: PausableVm> Suspender<V> {
     {
         let mut state = self.state.lock().await;
         let accepted = state.paused.is_none();
+        // Mark before answering so a wake arriving between the answer and the
+        // pause serializes on `state` rather than taking the unlocked fast path.
+        if accepted {
+            self.paused.store(true, Ordering::Release);
+        }
         answer(accepted).await;
         if !accepted {
             return Ok(false);
         }
         let operation = Uuid::new_v4();
-        self.vm.freeze_and_pause(operation).await?;
+        if let Err(error) = self.vm.freeze_and_pause(operation).await {
+            self.paused.store(false, Ordering::Release);
+            return Err(error);
+        }
         state.paused = Some(operation);
         self.note(&mut state, PauseEvent::Paused);
         Ok(true)
@@ -233,8 +246,12 @@ impl<V: PausableVm> Suspender<V> {
     /// the pause while the workload is still frozen, then thaws it. A VM that
     /// isn't paused is left alone. Returns whether it woke.
     pub(super) async fn wake(&self) -> Result<bool, PodRuntimeError> {
+        if !self.paused.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let mut state = self.state.lock().await;
         let Some(operation) = state.paused else {
+            self.paused.store(false, Ordering::Release);
             return Ok(false);
         };
         self.vm.resume().await?;
@@ -243,7 +260,9 @@ impl<V: PausableVm> Suspender<V> {
         // The workload thaws whatever the delivery did; a failed delivery is
         // this wake's error, as a failed refresh is the running loop's.
         let delivered = self.deliver_if_renewed(&mut state).await;
-        self.vm.thaw(operation).await?;
+        let thawed = self.vm.thaw(operation).await;
+        self.paused.store(false, Ordering::Release);
+        thawed?;
         delivered.map(|()| true)
     }
 

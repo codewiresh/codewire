@@ -26,7 +26,7 @@ use codewire_local_vmm::pod_runtime::{
 };
 use codewire_tailnet::netstack::TcpStream as TailnetStream;
 use codewire_vmm_guest_probe::hosted_control::{
-    HOSTED_INGRESS_IDLE, HOSTED_INGRESS_MAX_JOINS, join_until_idle,
+    HOSTED_INGRESS_IDLE, HOSTED_INGRESS_MAX_JOINS, join_until_idle_waking,
 };
 use codewire_workspace_access::daemon_access::AccessControlPlane;
 use codewire_workspace_access::daemon_tailnet::{
@@ -85,6 +85,10 @@ impl HostTailnetLauncher for PodTailnetLauncher {
 #[async_trait]
 trait GuestSshDialer: Send + Sync + 'static {
     async fn connect(&self) -> io::Result<tokio::net::UnixStream>;
+
+    /// Wakes a suspended VM before forwarding inbound bytes over an already-open
+    /// spliced SSH stream.
+    async fn wake(&self) -> io::Result<()>;
 }
 
 struct VsocksGuestSshDialer {
@@ -96,6 +100,12 @@ struct VsocksGuestSshDialer {
 impl GuestSshDialer for VsocksGuestSshDialer {
     async fn connect(&self) -> io::Result<tokio::net::UnixStream> {
         connect_guest_ssh(&self.vsock_socket, &self.wake_vm).await
+    }
+
+    async fn wake(&self) -> io::Result<()> {
+        (self.wake_vm)()
+            .await
+            .map_err(|error| io::Error::other(format!("wake VM for tailnet SSH: {error}")))
     }
 }
 
@@ -155,7 +165,10 @@ impl TailnetSshServer for PodTailnetSshSplice {
         };
         tokio::select! {
             _ = shutdown.wait_for(|stopped| *stopped) => {}
-            _ = join_until_idle(stream, guest, HOSTED_INGRESS_IDLE) => {}
+            _ = join_until_idle_waking(stream, guest, HOSTED_INGRESS_IDLE, || {
+                let dialer = Arc::clone(&self.dialer);
+                async move { dialer.wake().await }
+            }) => {}
         }
     }
 }

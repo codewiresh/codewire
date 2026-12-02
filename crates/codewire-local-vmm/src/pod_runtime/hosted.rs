@@ -8,7 +8,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_ENVIRONMENT_NAMES,
     HOSTED_INGRESS_CONNECT, HOSTED_INGRESS_IDLE, HOSTED_INGRESS_MAX_JOINS,
-    HOSTED_SSH_INGRESS_VSOCK_PORT, HostedMessage, HostedSettings, HostedTokens, join_until_idle,
+    HOSTED_SSH_INGRESS_VSOCK_PORT, HostedMessage, HostedSettings, HostedTokens,
+    join_until_idle_waking,
 };
 use std::sync::Arc;
 
@@ -370,8 +371,19 @@ pub(super) async fn serve_published<V: PausableVm>(
             else {
                 return;
             };
-            // Either side closing, or an idle join, ends it.
-            let _ = join_until_idle(inbound, guest, HOSTED_INGRESS_IDLE).await;
+            // Either side closing, or an idle join, ends it. Wake the VM before
+            // forwarding inbound bytes in case it suspended while this stream
+            // was open (e.g. PreviewUpstream's pooled ForwardTcp connection).
+            let _ = join_until_idle_waking(inbound, guest, HOSTED_INGRESS_IDLE, || {
+                let suspender = Arc::clone(&suspender);
+                async move {
+                    suspender.wake().await.map(|_| ()).map_err(|error| {
+                        eprintln!("standard runtime: inbound data could not wake the VM: {error}");
+                        io::Error::other(error.to_string())
+                    })
+                }
+            })
+            .await;
         });
     }
 }
