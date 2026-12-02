@@ -34,6 +34,34 @@ pub(crate) const OAUTH_LINK_PATH: &str = "/login/link";
 /// The IdP sets this on the browser that started a sign-in needing a link
 /// confirmation; the confirmation completes only with it.
 pub(crate) const OAUTH_LINK_REQUESTER_COOKIE: &str = "codewire_oauth_link_requester";
+/// Plan selected on `/pricing` (`pro`, `max`, or `payg`), preserved across
+/// sign-up verification and OAuth so Step 2 highlights the user's choice.
+pub(crate) const ONBOARDING_PLAN_COOKIE: &str = "codewire_onboarding_plan";
+const ONBOARDING_PLAN_TTL_SECONDS: u32 = 24 * 60 * 60;
+
+pub(crate) fn valid_onboarding_plan(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pro" => Some("pro"),
+        "max" => Some("max"),
+        "payg" => Some("payg"),
+        _ => None,
+    }
+}
+
+pub(crate) fn onboarding_plan_cookie(public_origin: &str, plan: &str) -> Option<String> {
+    let valid = valid_onboarding_plan(plan)?;
+    lax_scoped_secret_cookie(
+        public_origin,
+        ONBOARDING_PLAN_COOKIE,
+        valid,
+        "/",
+        ONBOARDING_PLAN_TTL_SECONDS,
+    )
+}
+
+pub(crate) fn clear_onboarding_plan_cookie(public_origin: &str) -> String {
+    clear_scoped_cookie(public_origin, ONBOARDING_PLAN_COOKIE, "/")
+}
 
 pub(crate) fn canonical_cookie(headers: &HeaderMap) -> Result<HeaderValue, ()> {
     let token = session_cookie(headers).ok_or(())?;

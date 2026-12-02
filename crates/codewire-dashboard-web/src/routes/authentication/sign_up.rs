@@ -14,14 +14,19 @@ pub(in crate::routes) async fn signup(
     headers: HeaderMap,
     Query(query): Query<AuthQuery>,
 ) -> Response {
+    let plan_cookie = crate::security::onboarding_plan_cookie(&state.public_origin, &query.plan);
     let mode = signup_mode(&state).await;
-    auth_entry_response(
+    let response = auth_entry_response(
         &state,
         &headers,
         StatusCode::OK,
         signup_view(query, String::new(), mode),
     )
-    .await
+    .await;
+    match plan_cookie {
+        Some(cookie) => with_response_cookie(response, cookie),
+        None => response,
+    }
 }
 
 /// `POST /signup/invited`: the invitation page's Create account (#3840). The

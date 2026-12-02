@@ -26,10 +26,7 @@ use crate::{
         AdminAuditTemplate, AdminBillingTemplate, AdminOrganizationTemplate,
         AdminOrganizationsTemplate, AdminOverviewTemplate,
     },
-    view::{
-        AccountAccessView, AccountDeletionOffer, AccountOrganizationView, DashboardView,
-        LinkedIdentityView,
-    },
+    view::DashboardView,
 };
 
 mod account_activation;
@@ -63,6 +60,9 @@ pub(super) struct AdminQuery {
     /// started. Its id, never its address, is in the URL.
     #[serde(default)]
     deleted: String,
+    /// On Accounts, optional activation queue filter (`all`, `waiting`, `ready`).
+    #[serde(default)]
+    pub(super) filter: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -88,6 +88,9 @@ struct AccountAccessResponse {
     /// Whether cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
     #[serde(default = "default_cloud_activated")]
     cloud_activated: bool,
+    /// Whether this account has signed in from `cw login` at least once.
+    #[serde(default)]
+    cli_signed_in: bool,
     /// An IdP that does not say yet is read as not an admin; its delete
     /// route still refuses an admin.
     #[serde(default)]
@@ -1014,71 +1017,6 @@ pub(super) async fn admin_action_page_context_for(
     admin_context(state, headers, &continuation, selected_slug).await
 }
 
-fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> AccountAccessView {
-    let name = account
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("No name supplied")
-        .to_owned();
-    let reason = account
-        .access_reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .unwrap_or("No access request supplied")
-        .to_owned();
-    AccountAccessView {
-        id: account.id.clone(),
-        email: account.email.clone(),
-        name,
-        email_verified: account.email_verified,
-        enabled: account.enabled,
-        cloud_activated: account.cloud_activated,
-        suspended: account.suspended,
-        mail_suppressed: match account.mail_suppressed.as_deref() {
-            Some("bounce") => "Bounced",
-            Some("complaint") => "Marked as spam",
-            _ => "",
-        },
-        own: account.id == own_id,
-        reason,
-        has_reason: account.access_reason.is_some(),
-        created_at: account.created_at.clone(),
-        identities: account
-            .linked_identities
-            .iter()
-            .filter_map(|identity| {
-                Some(LinkedIdentityView {
-                    provider: super::authentication::provider_label(&identity.provider)?,
-                    subject: identity.subject.clone(),
-                    account: identity.account.clone().unwrap_or_default(),
-                    linked_at: identity.linked_at.clone(),
-                })
-            })
-            .collect(),
-        organizations: account
-            .organizations
-            .iter()
-            .map(|org| AccountOrganizationView {
-                name: org.name.clone(),
-                slug: org.slug.clone(),
-                billing_summary: account_org_billing_summary(org),
-            })
-            .collect(),
-        deletion: if account.id == own_id {
-            AccountDeletionOffer::OwnAccount
-        } else if account.deleting {
-            AccountDeletionOffer::Deleting
-        } else if account.is_admin {
-            AccountDeletionOffer::Admin
-        } else {
-            AccountDeletionOffer::Offered
-        },
-    }
-}
-
 fn plan_mutation(submission: PlanSubmission) -> Option<PlanMutation> {
     let plan = CatalogPlanView {
         resource_type: submission.resource_type.clone(),
@@ -1303,29 +1241,6 @@ fn account_message(value: &str) -> &'static str {
         "account-disabled" => "Account disabled.",
         "verification-sent" => "Verification email sent. The link works for 24 hours.",
         _ => account_suspension::message(value),
-    }
-}
-
-fn account_org_billing_summary(org: &AccountOrganizationResponse) -> String {
-    if let Some(pending) = org
-        .pending_plan
-        .as_deref()
-        .and_then(crate::billing_connect::pending_plan_display)
-    {
-        return format!("{pending} reserved ($0 charged)");
-    }
-    let plan = org.billing_plan.trim().to_ascii_lowercase();
-    if matches!(plan.as_str(), "pro" | "max" | "payg")
-        && matches!(org.billing_status.as_str(), "active" | "trialing")
-    {
-        let label =
-            crate::billing_connect::pending_plan_display(&plan).unwrap_or(&org.billing_plan);
-        return format!("{label} active");
-    }
-    if org.has_stripe_customer {
-        "Card on file".to_owned()
-    } else {
-        "No card yet".to_owned()
     }
 }
 

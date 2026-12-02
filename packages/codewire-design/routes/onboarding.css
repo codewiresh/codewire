@@ -278,6 +278,16 @@ a.cw-onboarding-step-dot:hover {
   background: var(--onboarding-card-glow), var(--bg-surface-hover);
 }
 
+.cw-onboarding-plan--selected {
+  border-color: var(--info-border);
+  background: var(--bg-selected);
+}
+
+.cw-onboarding-plan--selected:hover {
+  border-color: var(--info);
+  background: var(--bg-selected);
+}
+
 .cw-onboarding-plan-body {
   display: grid;
   min-width: 0;

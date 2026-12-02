@@ -59,6 +59,7 @@ struct SendActivationEmailRequest<'a> {
     org_slug: Option<&'a str>,
     plan_summary: Option<&'a str>,
     billing_note: Option<&'a str>,
+    payment_action_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +202,7 @@ pub(in crate::routes) async fn activate_account(
             org_slug: primary_org_slug.as_deref(),
             plan_summary: plan_summary.as_deref(),
             billing_note: billing_note.as_deref(),
+            payment_action_required,
         },
     )
     .await;

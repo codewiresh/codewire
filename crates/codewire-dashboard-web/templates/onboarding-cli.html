@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
     <script src="/assets/codewire/dashboard-v1.js" defer></script>
     <script src="/assets/codewire/live-v1.js" defer></script>
+    <script src="/assets/codewire/onboarding-v1.js" defer></script>
   </head>
   <body class="cw-body cw-onboarding-body" data-route="onboarding-cli" data-dashboard-app>
     {% include "onboarding-backdrop.html" %}
@@ -20,37 +21,35 @@
           <p class="cw-onboarding-subtitle">Create and manage local or cloud sandboxes straight from your terminal. Local VMs stay free forever.</p>
         </header>
 
-        {% if cli_signed_in %}
-        <div class="cw-onboarding-cli-status"><span class="cw-badge" data-tone="success">CLI signed in</span></div>
-        {% endif %}
+        <div class="cw-onboarding-cli-status" role="status" data-cli-status-url="/{{ chrome.org_slug }}/onboarding/cli/_status" data-cli-signed-in="{{ cli_signed_in }}"{% if !cli_signed_in %} hidden{% endif %}><span class="cw-badge" data-tone="success">CLI signed in</span></div>
 
         <ol class="cw-onboarding-cli-steps">
           <li>
             <section class="cw-copy-command" aria-label="Install command">
               <p>1. Install on macOS or Linux</p>
-              <div><code>curl -fsSL https://get.codewire.sh | sh</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy install command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+              <div><code>curl -fsSL https://get.codewire.sh | sh</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="cta-copy-install-command" data-umami-event-location="onboarding-cli" aria-label="Copy install command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
           <li>
             <section class="cw-copy-command" aria-label="Sign in command">
               <p>2. Sign in to your account</p>
-              <div><code>cw login</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy login command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+              <div><code>cw login</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="onboarding-cli-copy-step" data-umami-event-step="login" aria-label="Copy login command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
           <li>
             <section class="cw-copy-command" aria-label="Local sandbox command">
               <p>3. Try a free local sandbox right now</p>
-              <div><code>cw create --local --name app --path .</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy local sandbox command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+              <div><code>cw create --local --name app --path .</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="onboarding-cli-copy-step" data-umami-event-step="create-local" aria-label="Copy local sandbox command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
         </ol>
 
-        <p class="cw-onboarding-cli-agent">Or hand it to your agent: <button class="cw-link-button" type="button" data-copy-prompt data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then sign in with `cw login` and create a free local sandbox with `cw create --local --name app --path .`. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
+        <p class="cw-onboarding-cli-agent">Or hand it to your agent: <button class="cw-link-button" type="button" data-copy-prompt data-umami-event="cta-copy-install-prompt" data-umami-event-location="onboarding-cli" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then sign in with `cw login` and create a free local sandbox with `cw create --local --name app --path .`. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
 
         {% if waiting_activation %}
         <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/waiting">Continue</a>
         <div class="cw-onboarding-skip">
-          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/waiting">Skip for now</a>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/waiting" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">Skip for now</a>
         </div>
         {% else %}
         <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
@@ -60,7 +59,7 @@
         <div class="cw-onboarding-skip">
           <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-            <button class="cw-link-button" type="submit">Skip for now</button>
+            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">Skip for now</button>
           </form>
         </div>
         {% endif %}

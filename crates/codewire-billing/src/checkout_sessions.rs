@@ -67,6 +67,10 @@ impl FrontendOrigin {
         format!("{}/admin/organizations/", self.0.ascii_serialization())
     }
 
+    pub fn admin_accounts_url(&self) -> String {
+        format!("{}/admin/accounts/", self.0.ascii_serialization())
+    }
+
     pub fn admin_organization_url(&self, organization_id: &str) -> String {
         format!(
             "{}/admin/organizations/{organization_id}/",

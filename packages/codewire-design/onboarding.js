@@ -76,4 +76,43 @@
       }, 1800);
     });
   }
+
+  // Step 6: flip the "CLI signed in" badge automatically when the user
+  // switches back from their terminal after `cw login` (event-driven, no timer).
+  const cliStatus = document.querySelector("[data-cli-status-url]");
+  if (cliStatus && cliStatus.dataset.cliSignedIn !== "true") {
+    const statusUrl = cliStatus.dataset.cliStatusUrl || "";
+    let inFlight = false;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      checkCliStatus();
+    };
+    const checkCliStatus = async () => {
+      if (!statusUrl || inFlight || cliStatus.dataset.cliSignedIn === "true") return;
+      inFlight = true;
+      try {
+        const res = await fetch(statusUrl, {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) return;
+        const body = await res.json();
+        if (body && body.cli_signed_in === true) {
+          cliStatus.dataset.cliSignedIn = "true";
+          cliStatus.hidden = false;
+          window.removeEventListener("focus", onFocusOrVisible);
+          document.removeEventListener("visibilitychange", onFocusOrVisible);
+          if (window.umami && typeof window.umami.track === "function") {
+            window.umami.track("onboarding-cli-signed-in");
+          }
+        }
+      } catch (_) {
+        // Best-effort live badge refresh; user can always continue.
+      } finally {
+        inFlight = false;
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+  }
 })();

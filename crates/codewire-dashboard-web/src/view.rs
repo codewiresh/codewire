@@ -40,6 +40,9 @@ pub(crate) struct AuthQuery {
     /// The provider an `oauth_notice` names (`github` or `google`).
     #[serde(default)]
     pub(crate) provider: String,
+    /// Optional plan choice carried from `/pricing` (`pro`, `max`, `payg`).
+    #[serde(default)]
+    pub(crate) plan: String,
 }
 
 impl fmt::Debug for AuthQuery {
@@ -53,6 +56,7 @@ impl fmt::Debug for AuthQuery {
             .field("oauth_error", &self.oauth_error)
             .field("oauth_notice", &self.oauth_notice)
             .field("provider", &self.provider)
+            .field("plan", &self.plan)
             .finish()
     }
 }
@@ -3194,6 +3198,7 @@ mod secret_debug_tests {
             oauth_error: String::new(),
             oauth_notice: String::new(),
             provider: String::new(),
+            plan: String::new(),
         };
         let submission = AuthFormSubmission {
             csrf: MARKER.into(),

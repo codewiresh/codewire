@@ -72,7 +72,7 @@
           <form method="post" action="/setup-2fa/_actions/skip">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
             <input type="hidden" name="return_to" value="{{ return_to }}">
-            <button class="cw-link-button" type="submit">Set up later</button>
+            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="2fa">Set up later</button>
           </form>
         </div>
         {% endif %}

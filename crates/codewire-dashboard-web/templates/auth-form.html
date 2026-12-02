@@ -53,7 +53,7 @@
         {% endif %}
         {% if !view.notice.is_empty() %}
         <div class="cw-alert cw-alert--info" role="status">{{ view.notice }}
-          {%- if !view.resend_token.is_empty() %} <form class="cw-auth-resend" method="post" action="/login/_actions/resend-verification"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><input type="hidden" name="resend_token" value="{{ view.resend_token }}"><button class="cw-link-button cw-auth-resend-link" type="submit">Resend verification email</button></form>
+          {%- if !view.resend_token.is_empty() %} <form class="cw-auth-resend" method="post" action="/login/_actions/resend-verification"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><input type="hidden" name="resend_token" value="{{ view.resend_token }}"><button class="cw-link-button cw-auth-resend-link" type="submit" data-umami-event="signup-verify-resend">Resend verification email</button></form>
           {%- endif %}</div>
         {% endif %}
         {% let steps = is_signup && !view.open_signup %}
@@ -134,7 +134,7 @@
           {% if steps %}
           </fieldset>
           {% endif %}
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">{{ view.submit_label }}</button>
+          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="email"{% endif %}>{{ view.submit_label }}</button>
           {% if steps %}
           <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-back hidden>Back</button>
           {% endif %}
@@ -145,7 +145,7 @@
           <p class="cw-auth-divider">or</p>
           <ul class="cw-auth-providers">
             {% for provider in view.oauth_providers %}
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="{{ provider.href }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ provider.icon }}"/></svg><span>Continue with {{ provider.label }}</span></a></li>
+            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="{{ provider.href }}"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="{{ provider.label }}"{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ provider.icon }}"/></svg><span>Continue with {{ provider.label }}</span></a></li>
             {% endfor %}
           </ul>
         </div>

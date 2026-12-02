@@ -397,6 +397,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
                 has_payment_method: false,
                 has_credit: false,
                 waiting_activation: false,
+                selected_plan: "",
                 stripe_publishable_key: "",
                 error: "",
             }
@@ -972,7 +973,7 @@ async fn already_onboarded_new_org_routes_to_plan_only_and_finishes_on_org_home(
     assert_eq!(plan.status(), StatusCode::OK);
     let plan_html = body_string(plan).await;
     assert!(plan_html.contains(r#"aria-label="Step 2 of 2""#));
-    assert!(plan_html.contains(r#"href="/second-org/">Skip for now</a>"#));
+    assert!(plan_html.contains(r#"href="/second-org/" data-umami-event="onboarding-plan-skip" data-umami-event-location="page">Skip for now</a>"#));
     assert!(plan_html.contains(r#"name="flow" value="org""#));
     assert!(!plan_html.contains("/onboarding/2fa"));
     assert!(!plan_html.contains("/onboarding/code"));
@@ -1311,6 +1312,7 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
         has_payment_method: false,
         has_credit: false,
         waiting_activation: true,
+        selected_plan: "pro",
         stripe_publishable_key: "pk_test_synthetic",
         error: "",
     }
@@ -1319,6 +1321,11 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(plan.contains("$0 charged today"));
     assert!(plan.contains("Skip for now — don’t add a card today"));
     assert!(plan.contains("Skip adding a card"));
+    assert!(plan.contains("cw-onboarding-plan--selected"));
+    assert!(plan.contains(r#"data-tone="info">Selected</span>"#));
+    assert!(plan.contains(r#"data-umami-event="onboarding-plan-select""#));
+    assert!(plan.contains(r#"data-umami-event="onboarding-plan-skip""#));
+    assert!(plan.contains(r#"data-card-waiting="true""#));
     assert!(plan.contains(r#"data-card-plan="pro""#));
     assert!(plan.contains(r#"data-card-plan="max""#));
     assert!(plan.contains(r#"data-card-plan="payg""#));

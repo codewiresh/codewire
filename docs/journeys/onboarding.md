@@ -85,7 +85,10 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   **Max** $100/mo Recommended in green with $250 compute, unlimited sandboxes,
   16 vCPU / 32 GB RAM, unlimited teammates; **Pay as you go** $0/mo with up to
   3 sandboxes, card required) with hover/selection feedback across each plan
-  card; while waiting for cloud activation, the subtitle states *"$0 charged
+  card; when arriving from `/pricing` via `/signup?plan=pro|max|payg`, the
+  chosen plan is preserved in a short-lived cookie through email verification
+  and OAuth and highlighted with a `Selected` badge on Step 2 until chosen or
+  skipped; while waiting for cloud activation, the subtitle states *"$0 charged
   today — your card won't be billed until your account is activated. Local VMs
   stay free forever."* and choosing Pro, Max, or PAYG opens the in-page Stripe
   card modal saving the card securely with Stripe (`$0` charged today) and
@@ -197,9 +200,10 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **States to exercise:** three flat `.cw-copy-command` rows (no nested outer
   cards) left-aligned with the primary button: (1) `curl -fsSL
   https://get.codewire.sh | sh`, (2) `cw login` (shows `CLI signed in` badge
-  once `users.cli_signed_in_at` is set), (3) `cw create --local --name app
-  --path .`, plus the agent prompt copy link; **Continue** / **Finish setup**
-  and **Skip for now**.
+  once `users.cli_signed_in_at` is set, and refreshes automatically when
+  returning focus to the tab via `/{slug}/onboarding/cli/_status`), (3) `cw
+  create --local --name app --path .`, plus the agent prompt copy link;
+  **Continue** / **Finish setup** and **Skip for now**.
 - **Proof:** for an already-activated account, finishing marks
   `users.onboarding_completed_at` and lands on `/{slug}/`; for an unactivated
   account, finishing marks `users.onboarding_completed_at` and advances to
@@ -227,13 +231,16 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
     organization is waiting for cloud activation; `cw create --cloud` prints the
     structured activation refusal naming the organization, email notification,
     and `cw create --local`;
-  - Admin clicks 1-click **Enable** on `/admin/accounts/`: sets
+  - Admin `/admin/accounts/` lists waiting accounts first, highlights `CLI
+    active` accounts, and offers quick filters (`All`, `Waiting`, `Card / CLI
+    ready`) to prioritize enablement. Clicking 1-click **Enable** sets
     `users.cloud_activated_at` and `organizations.cloud_activated_at`, starts
     any reserved `pending_plan` (`payg` active; `pro`/`max` Stripe subscription
     on the saved default card, activating the org off the waitlist even if the
     card needs confirmation on Billing), emits the live SSE notification so an
     open waiting dashboard unlocks automatically, and sends the activation email
-    rendered with `codewire-email`;
+    rendered with `codewire-email` (deep-linking to `/{slug}/new/` when ready,
+    or `/{slug}/billing` when card confirmation is required);
   - once activated, zero waiting screens, banners, or locks remain.
 - **Proof:** before Enable, cloud create/start is refused on UI and CLI while
   `cw create --local` succeeds; after 1-click Enable, the activation email is

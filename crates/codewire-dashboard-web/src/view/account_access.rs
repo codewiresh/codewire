@@ -8,6 +8,10 @@ pub(crate) struct AccountAccessView {
     pub(crate) enabled: bool,
     /// Cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
     pub(crate) cloud_activated: bool,
+    /// Account has signed in from `cw login` at least once.
+    pub(crate) cli_signed_in: bool,
+    /// Waiting account with a reserved plan / card on file or active CLI sign-in.
+    pub(crate) ready_for_activation: bool,
     /// Suspended by an administrator: only Unsuspend brings it back.
     pub(crate) suspended: bool,
     /// "Bounced" or "Marked as spam" when SES suppressed the address

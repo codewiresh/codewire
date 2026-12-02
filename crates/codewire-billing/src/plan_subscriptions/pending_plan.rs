@@ -27,6 +27,7 @@ pub struct ActivatedPendingPlan {
 struct PendingPlanOrgRow {
     pending_plan: Option<String>,
     stripe_customer_id: Option<String>,
+    cloud_activated: bool,
 }
 
 /// Reserves (`payg`, `pro`, `max`) or clears (`""`) an organization's pending
@@ -55,6 +56,16 @@ pub async fn reserve_plan(
             "a saved payment method is required to reserve a plan".into(),
         ));
     }
+    let previous = sqlx::query_as::<_, PendingPlanOrgRow>(
+        r#"SELECT pending_plan,
+                  stripe_customer_id,
+                  cloud_activated_at IS NOT NULL AS cloud_activated
+             FROM organizations
+            WHERE id = $1"#,
+    )
+    .bind(org_id)
+    .fetch_optional(&state.pool)
+    .await?;
     let db_plan = (!plan.is_empty()).then_some(plan);
     sqlx::query(
         r#"UPDATE organizations
@@ -66,6 +77,23 @@ pub async fn reserve_plan(
     .bind(db_plan)
     .execute(&state.pool)
     .await?;
+    if matches!(plan, "pro" | "max")
+        && let Some(prev) = previous
+        && !prev.cloud_activated
+        && prev.pending_plan.as_deref() != Some(plan)
+    {
+        crate::operator_notice::notify_pending_plan_reserved(
+            &state.pool,
+            &state.email,
+            &state.frontend_origin,
+            state.operator_email.as_deref(),
+            crate::operator_notice::PendingPlanReservation {
+                organization_id: org_id.to_owned(),
+                plan_key: plan.to_owned(),
+                at: chrono::Utc::now(),
+            },
+        );
+    }
     Ok(plan.to_owned())
 }
 
@@ -88,7 +116,9 @@ pub async fn activate_pending_plan(
     }
 
     let Some(org_row) = sqlx::query_as::<_, PendingPlanOrgRow>(
-        r#"SELECT pending_plan, stripe_customer_id
+        r#"SELECT pending_plan,
+                  stripe_customer_id,
+                  cloud_activated_at IS NOT NULL AS cloud_activated
              FROM organizations
             WHERE id = $1"#,
     )

@@ -18,7 +18,7 @@ use axum::{
 mod activation;
 
 pub(super) use activation::{
-    ONBOARDING_WELCOME_PATH, cli_page, skip_plan_action, waiting_page, welcome_page,
+    ONBOARDING_WELCOME_PATH, cli_page, cli_status, skip_plan_action, waiting_page, welcome_page,
 };
 use codewire_proto::codewire::v1::{Credential, CredentialAuthenticationKind, CredentialStatus};
 use connectrpc::ErrorCode;
@@ -60,6 +60,8 @@ pub(super) struct PlanQuery {
     error: String,
     #[serde(default)]
     flow: String,
+    #[serde(default)]
+    plan: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -769,6 +771,12 @@ pub(super) async fn plan_page(
     let waiting_activation = !identity.cloud_activated()
         || org.cloud_activation_pending
         || facts.cloud_activation_pending;
+    let selected_plan = crate::security::valid_onboarding_plan(&query.plan)
+        .or_else(|| {
+            crate::security::cookie_value(&headers, crate::security::ONBOARDING_PLAN_COOKIE)
+                .and_then(crate::security::valid_onboarding_plan)
+        })
+        .unwrap_or("");
     let error = if !query.canceled.is_empty() {
         "Checkout was canceled. Choose a plan when you are ready."
     } else if query.error == "checkout-failed" {
@@ -787,6 +795,7 @@ pub(super) async fn plan_page(
             has_payment_method: facts.has_payment_method,
             has_credit: facts.has_credit,
             waiting_activation,
+            selected_plan,
             stripe_publishable_key: &facts.stripe_publishable_key,
             error,
         }),
@@ -833,7 +842,10 @@ pub(super) async fn choose_plan_action(
             Ok(_) => {
                 let next =
                     next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
-                redirect(next, &headers)
+                crate::security::with_response_cookie(
+                    redirect(next, &headers),
+                    crate::security::clear_onboarding_plan_cookie(&state.public_origin),
+                )
             }
             Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
                 plan_error_url(&org.slug, "error=payg-card-required", org_only),
@@ -850,7 +862,10 @@ pub(super) async fn choose_plan_action(
             Ok(()) => {
                 let next =
                     next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
-                redirect(next, &headers)
+                crate::security::with_response_cookie(
+                    redirect(next, &headers),
+                    crate::security::clear_onboarding_plan_cookie(&state.public_origin),
+                )
             }
             Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
                 plan_error_url(&org.slug, "error=payg-card-required", org_only),
@@ -1034,12 +1049,15 @@ pub(super) async fn payg_card_finish_action(
     }
     let org_only = is_org_only_flow(&identity, &query.flow);
     let location = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
-    private_card_json(
-        StatusCode::OK,
-        CardSetupAnswer {
-            location,
-            ..Default::default()
-        },
+    crate::security::with_response_cookie(
+        private_card_json(
+            StatusCode::OK,
+            CardSetupAnswer {
+                location,
+                ..Default::default()
+            },
+        ),
+        crate::security::clear_onboarding_plan_cookie(&state.public_origin),
     )
 }
 

@@ -39,6 +39,8 @@ struct AccountAccessRow {
     enabled: bool,
     /// Whether cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
     cloud_activated: bool,
+    /// Whether this account has signed in from the CLI at least once (`users.cli_signed_in_at IS NOT NULL`).
+    cli_signed_in: bool,
     /// An admin's account is not deleted until they are demoted (#4541).
     is_admin: bool,
     /// Suspended by an administrator (#3297): only unsuspending enables it.
@@ -165,6 +167,8 @@ struct SendActivationEmailRequest {
     plan_summary: Option<String>,
     #[serde(default)]
     billing_note: Option<String>,
+    #[serde(default)]
+    payment_action_required: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +204,7 @@ async fn list_accounts(
                   COALESCE(email_verified, false) AS email_verified,
                   enabled,
                   cloud_activated_at IS NOT NULL AS cloud_activated,
+                  cli_signed_in_at IS NOT NULL AS cli_signed_in,
                   COALESCE(is_admin, false) AS is_admin,
                   suspended_at IS NOT NULL AS suspended,
                   EXISTS (SELECT 1 FROM account_deletion_operations d
@@ -799,10 +804,11 @@ async fn set_account_cloud_activation(
 
     if request.active && request.send_email && mail {
         let primary = organizations.first();
-        let dashboard_url = match primary {
-            Some(org) => format!("{}/{}/", state.frontend_url.trim_end_matches('/'), org.slug),
-            None => format!("{}/dashboard/", state.frontend_url.trim_end_matches('/')),
-        };
+        let (action_label, action_url) = activation_email_cta(
+            &state.frontend_url,
+            primary.map(|org| org.slug.as_str()),
+            false,
+        );
         if let Err(error) = send_cloud_activated_email(
             &state.email,
             &account.email,
@@ -810,7 +816,8 @@ async fn set_account_cloud_activation(
             primary.map(|org| org.slug.as_str()),
             None,
             None,
-            &dashboard_url,
+            action_label,
+            &action_url,
         )
         .await
         {
@@ -827,6 +834,21 @@ async fn set_account_cloud_activation(
         email: account.email,
         organizations,
     }))
+}
+
+fn activation_email_cta(
+    frontend_url: &str,
+    org_slug: Option<&str>,
+    payment_action_required: bool,
+) -> (&'static str, String) {
+    let base = frontend_url.trim_end_matches('/');
+    match org_slug.map(str::trim).filter(|slug| !slug.is_empty()) {
+        Some(slug) if payment_action_required => {
+            ("Complete billing setup", format!("{base}/{slug}/billing"))
+        }
+        Some(slug) => ("Create your first sandbox", format!("{base}/{slug}/new/")),
+        None => ("Open Codewire Dashboard", format!("{base}/dashboard/")),
+    }
 }
 
 async fn send_account_activation_email(
@@ -851,15 +873,11 @@ async fn send_account_activation_email(
     if !state.email.is_configured() {
         return Ok(Json(SendActivationEmailResponse { sent: false }));
     }
-    let dashboard_url = match request
-        .org_slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|slug| !slug.is_empty())
-    {
-        Some(slug) => format!("{}/{slug}/", state.frontend_url.trim_end_matches('/')),
-        None => format!("{}/dashboard/", state.frontend_url.trim_end_matches('/')),
-    };
+    let (action_label, action_url) = activation_email_cta(
+        &state.frontend_url,
+        request.org_slug.as_deref(),
+        request.payment_action_required,
+    );
     send_cloud_activated_email(
         &state.email,
         &email,
@@ -867,7 +885,8 @@ async fn send_account_activation_email(
         request.org_slug.as_deref(),
         request.plan_summary.as_deref(),
         request.billing_note.as_deref(),
-        &dashboard_url,
+        action_label,
+        &action_url,
     )
     .await
     .map_err(|error| {
@@ -904,4 +923,34 @@ pub fn router(pool: PgPool, frontend_url: String, email: EmailClient, auth: Auth
             frontend_url,
             email,
         })
+}
+
+#[cfg(test)]
+mod activation_email_tests {
+    use super::activation_email_cta;
+
+    #[test]
+    fn activation_email_cta_deep_links_create_or_billing() {
+        assert_eq!(
+            activation_email_cta("https://codewire.sh/", Some("acme"), false),
+            (
+                "Create your first sandbox",
+                "https://codewire.sh/acme/new/".to_owned(),
+            )
+        );
+        assert_eq!(
+            activation_email_cta("https://codewire.sh", Some("acme"), true),
+            (
+                "Complete billing setup",
+                "https://codewire.sh/acme/billing".to_owned(),
+            )
+        );
+        assert_eq!(
+            activation_email_cta("https://codewire.sh", None, false),
+            (
+                "Open Codewire Dashboard",
+                "https://codewire.sh/dashboard/".to_owned(),
+            )
+        );
+    }
 }

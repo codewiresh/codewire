@@ -257,6 +257,12 @@
         form.submit.textContent = "Done";
         return;
       }
+      if (planInput && window.umami && typeof window.umami.track === "function") {
+        window.umami.track("onboarding-plan-card-saved", {
+          plan: planInput.value || "payg",
+          waiting: setup.dataset.cardWaiting === "true",
+        });
+      }
       window.location.assign(next);
     } catch (error) {
       say(form, "");

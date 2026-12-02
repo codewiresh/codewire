@@ -2,11 +2,12 @@
 //! summary screen (docs/journeys/onboarding.md).
 
 use axum::{
-    Form,
+    Form, Json,
     extract::{Path, State},
-    http::HeaderMap,
-    response::Response,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
+use serde::Serialize;
 
 use super::{
     CredentialFlags, chrome, mark_onboarding_completed_best_effort, next_after_plan_live,
@@ -97,7 +98,10 @@ pub(in crate::routes) async fn skip_plan_action(
         return error_page(WebError::CsrfRejected);
     }
     let next = next_after_plan_live(&state, &identity, cookie, &org.slug, false).await;
-    redirect(next, &headers)
+    crate::security::with_response_cookie(
+        redirect(next, &headers),
+        crate::security::clear_onboarding_plan_cookie(&state.public_origin),
+    )
 }
 
 /// Step 6: Install the Codewire CLI (`GET /{slug}/onboarding/cli`), shown at
@@ -142,6 +146,37 @@ pub(in crate::routes) async fn cli_page(
         }),
         csrf_cookie(&state.public_origin, &csrf),
     )
+}
+
+#[derive(Serialize)]
+struct CliStatusResponse {
+    cli_signed_in: bool,
+}
+
+/// Lightweight live status check (`GET /{slug}/onboarding/cli/_status`) called
+/// when the browser tab regains focus after running `cw login` in a terminal.
+pub(in crate::routes) async fn cli_status(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !valid_organization_slug(&slug) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let identity = match authenticated_identity(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(WebError::Unauthorized) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let mut response = Json(CliStatusResponse {
+        cli_signed_in: identity.cli_signed_in(),
+    })
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(crate::security::PRIVATE_CACHE_CONTROL),
+    );
+    response
 }
 
 /// Onboarding completion waiting state (`GET /{slug}/onboarding/waiting`),

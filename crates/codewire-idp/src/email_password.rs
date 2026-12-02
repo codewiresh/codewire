@@ -487,7 +487,8 @@ pub(crate) fn cloud_activated_email(
     org_slug: Option<&str>,
     plan_summary: Option<&str>,
     billing_note: Option<&str>,
-    dashboard_url: &str,
+    action_label: &str,
+    action_url: &str,
 ) -> Email {
     let intro = match org_name
         .map(str::trim)
@@ -522,13 +523,14 @@ pub(crate) fn cloud_activated_email(
         email = email.details(details);
     }
     email
-        .button("Open Codewire Dashboard", dashboard_url)
+        .button(action_label, action_url)
         .code(["cw create --cloud --name my-sandbox".to_owned()])
         .reason(format!(
             "You got this email because {to} was waiting for cloud activation on Codewire."
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_cloud_activated_email(
     email: &EmailClient,
     to: &str,
@@ -536,7 +538,8 @@ pub(crate) async fn send_cloud_activated_email(
     org_slug: Option<&str>,
     plan_summary: Option<&str>,
     billing_note: Option<&str>,
-    dashboard_url: &str,
+    action_label: &str,
+    action_url: &str,
 ) -> anyhow::Result<()> {
     email
         .send(
@@ -547,7 +550,8 @@ pub(crate) async fn send_cloud_activated_email(
                 org_slug,
                 plan_summary,
                 billing_note,
-                dashboard_url,
+                action_label,
+                action_url,
             ),
         )
         .await

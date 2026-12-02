@@ -11,7 +11,7 @@
 <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>accounts</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
         <header class="cw-admin-heading"><div><h1 class="cw-page-title">Manage account access</h1><p>Activate waiting accounts, review organizations and billing setup, and control access to Codewire.</p></div></header>
         <section class="cw-section" aria-labelledby="account-access-heading">
-          <header class="cw-section-header"><div><h2 id="account-access-heading" class="cw-section-title">Accounts</h2><p class="cw-section-description">7 accounts</p></div></header>
+          <header class="cw-section-header"><div><h2 id="account-access-heading" class="cw-section-title">Accounts</h2><p class="cw-section-description">7 of 7 accounts</p></div><nav class="cw-badge-row" aria-label="Account filter"><a class="cw-button cw-button--small cw-button--pill cw-button--accent" href="/admin/accounts/" aria-current="page">All (7)</a><a class="cw-button cw-button--small cw-button--pill cw-button--outline" href="/admin/accounts/?filter=waiting">Waiting (1)</a><a class="cw-button cw-button--small cw-button--pill cw-button--outline" href="/admin/accounts/?filter=ready">Card / CLI ready (1)</a></nav></header>
           <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table cw-access-table"><thead><tr><th scope="col">Account</th><th scope="col">Organization &amp; request</th><th scope="col">Email</th><th scope="col">Sign-in providers</th><th scope="col">Created</th><th scope="col">Access</th><th scope="col">Delete</th></tr></thead><tbody>
             <tr>
               <td><strong>Grace Hopper</strong><span class="cw-access-email">grace@example.test</span></td>
@@ -41,7 +41,7 @@
               <td><a class="cw-text-action cw-text-action--danger" href="admin-account-delete.html"><span>Delete account</span><span class="cw-sr-only"> ada@example.test</span></a></td>
             </tr>
             <tr>
-              <td><strong>Alan Turing</strong><span class="cw-access-email">alan@example.test</span></td>
+              <td><strong>Alan Turing</strong><span class="cw-access-email">alan@example.test</span><span class="cw-badge" data-tone="info">CLI active</span></td>
               <td><ul class="cw-access-identities"><li><strong>Bletchley Labs</strong><span class="cw-access-email"><code>/bletchley</code> · Pro reserved ($0 charged)</span></li></ul></td>
               <td><span class="cw-status cw-status--quiet" data-tone="success">Verified</span></td>
               <td><ul class="cw-access-identities"><li><strong>Google</strong><span class="cw-access-email">alan@example.test · <code>104392811771230055512</code> · linked <time datetime="2026-11-19T08:40:00Z">2026-11-19T08:40:00Z</time></span></li></ul></td>

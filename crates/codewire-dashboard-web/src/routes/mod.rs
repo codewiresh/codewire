@@ -229,6 +229,10 @@ fn onboarding_routes() -> Router<AppState> {
         )
         .route("/{slug}/onboarding/ai", get(onboarding::ai_page))
         .route("/{slug}/onboarding/cli", get(onboarding::cli_page))
+        .route(
+            "/{slug}/onboarding/cli/_status",
+            get(onboarding::cli_status),
+        )
         .route("/{slug}/onboarding/waiting", get(onboarding::waiting_page))
         .route(
             "/{slug}/onboarding/_actions/complete",

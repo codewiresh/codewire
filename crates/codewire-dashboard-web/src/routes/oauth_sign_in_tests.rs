@@ -597,7 +597,7 @@ async fn an_account_waiting_for_access_is_told_it_is_on_the_list() {
         );
         assert_eq!(body.matches(RESEND_TOKEN).count(), usize::from(unverified));
         assert_eq!(
-            body.contains("<button class=\"cw-link-button cw-auth-resend-link\" type=\"submit\">Resend verification email</button></form></div>"),
+            body.contains("<button class=\"cw-link-button cw-auth-resend-link\" type=\"submit\" data-umami-event=\"signup-verify-resend\">Resend verification email</button></form></div>"),
             unverified,
             "{password}"
         );

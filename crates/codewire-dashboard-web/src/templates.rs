@@ -124,6 +124,10 @@ pub(crate) struct AdminAccountsTemplate<'a> {
     pub(crate) accounts: &'a [AccountAccessView],
     /// Narrowed to one account, as from a feedback row.
     pub(crate) one_account: bool,
+    pub(crate) filter: &'a str,
+    pub(crate) total_count: usize,
+    pub(crate) waiting_count: usize,
+    pub(crate) ready_count: usize,
     pub(crate) csrf_token: &'a str,
     pub(crate) message: &'a str,
     pub(crate) error: &'a str,
@@ -640,6 +644,7 @@ pub(crate) struct OnboardingPlanTemplate<'a> {
     pub(crate) has_payment_method: bool,
     pub(crate) has_credit: bool,
     pub(crate) waiting_activation: bool,
+    pub(crate) selected_plan: &'a str,
     pub(crate) stripe_publishable_key: &'a str,
     pub(crate) error: &'a str,
 }

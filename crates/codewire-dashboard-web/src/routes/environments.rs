@@ -3887,12 +3887,12 @@ mod tests {
         let html = render_start(Some(metered(true)), true);
         assert!(html.contains("$0.2091 / hour"));
         assert!(!html.contains("charges nothing"));
-        assert!(html.contains(r#"href="/test/new/" data-drawer-trigger>"#));
+        assert!(html.contains(r#"href="/test/new/" data-drawer-trigger data-umami-event="dashboard-create-sandbox" data-umami-event-surface="ready">"#));
         // Unmetered, or billing unavailable: no price, Create Sandbox.
         let html = render_start(Some(SandboxStartView::default()), true);
         assert!(!html.contains(" / hour"));
         assert!(!html.contains("at that price"));
-        assert!(html.contains(r#"href="/test/new/" data-drawer-trigger>"#));
+        assert!(html.contains(r#"href="/test/new/" data-drawer-trigger data-umami-event="dashboard-create-sandbox" data-umami-event-surface="ready">"#));
         // No start panel (a search that matches nothing): the table says so.
         let html = render_start(None, true);
         assert!(html.contains("No Sandboxes found"));

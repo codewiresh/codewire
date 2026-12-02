@@ -573,9 +573,16 @@ and the Admin → Organizations link. A failed send is logged with the
 invoice's ID and a fixed reason, is not retried, and never fails the
 delivery, so Stripe never redelivers a purchase for its notice.
 
+Billing also sends a short operator notice when a waiting organization
+(`organizations.cloud_activated_at IS NULL`) reserves a paid plan (`Pro` or
+`Max`) with a card on file via `ReservePlan`. It shares the same
+`OPERATOR_PURCHASE_NOTICE` hourly cap, names only the organization (name and
+slug), reserved plan, and UTC time, links to `<FRONTEND_URL>/admin/accounts/`,
+and never blocks or fails the reservation.
+
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
-| `CODEWIRE_OPERATOR_EMAIL` | No | Where the IdP sends the operator's sign-up notices and feedback emails, and billing its credit purchase notices. Unset or empty sends none of them, the default. Any value that is not one email address stops the service that reads it at startup. | `operator@example.com` |
+| `CODEWIRE_OPERATOR_EMAIL` | No | Where the IdP sends the operator's sign-up notices and feedback emails, and billing its credit purchase and waiting paid-plan reservation notices. Unset or empty sends none of them, the default. Any value that is not one email address stops the service that reads it at startup. | `operator@example.com` |
 
 ## Browser origins
 

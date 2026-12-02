@@ -191,6 +191,121 @@ pub(crate) fn purchase_notice(
     .reason(REASON)
 }
 
+/// A waiting organization's paid-plan reservation with a card on file.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPlanReservation {
+    pub organization_id: String,
+    pub plan_key: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Sends the operator's notice of a waiting organization's paid-plan
+/// reservation in its own task, sharing `OPERATOR_PURCHASE_NOTICE`. Never
+/// waits for the send and never fails the caller.
+pub(crate) fn notify_pending_plan_reserved(
+    pool: &PgPool,
+    email: &EmailClient,
+    origin: &FrontendOrigin,
+    operator: Option<&str>,
+    reservation: PendingPlanReservation,
+) {
+    let Some(operator) = operator else {
+        return;
+    };
+    if !email.is_configured() {
+        return;
+    }
+    let pool = pool.clone();
+    let email = email.clone();
+    let origin = origin.clone();
+    let operator = operator.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = send_pending_plan(&pool, &email, &origin, &operator, &reservation).await
+        {
+            tracing::warn!(
+                %error,
+                organization_id = %reservation.organization_id,
+                "operator pending-plan reservation notice not sent"
+            );
+        }
+    });
+}
+
+async fn send_pending_plan(
+    pool: &PgPool,
+    email: &EmailClient,
+    origin: &FrontendOrigin,
+    operator: &str,
+    reservation: &PendingPlanReservation,
+) -> anyhow::Result<()> {
+    let mut connection = pool.acquire().await?;
+    let decision =
+        rate_limit::take_fixed(&mut connection, &rate_limit::OPERATOR_PURCHASE_NOTICE, SITE)
+            .await?;
+    let notice = if decision.allowed {
+        let organization: Option<(String, String)> =
+            sqlx::query_as("SELECT name, slug FROM organizations WHERE id = $1")
+                .bind(&reservation.organization_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+        let (name, slug) = organization.unwrap_or_default();
+        pending_plan_notice(reservation, &name, &slug, &origin.admin_accounts_url())
+    } else if decision.count == decision.max + 1 {
+        more_purchases_notice(
+            decision.count,
+            decision.resets_at,
+            &origin.admin_organizations_url(),
+        )
+    } else {
+        return Ok(());
+    };
+    drop(connection);
+    email.send_to_operator(operator, &notice).await
+}
+
+fn plan_display_label(plan_key: &str) -> &'static str {
+    match plan_key.trim().to_ascii_lowercase().as_str() {
+        "pro" => "Pro ($40/month)",
+        "max" => "Max ($100/month)",
+        "payg" => "Pay as you go ($0/month)",
+        _ => "Cloud",
+    }
+}
+
+/// The notice of a waiting organization reserving a paid plan with a card on
+/// file. The organization's name and slug go only in the body.
+pub(crate) fn pending_plan_notice(
+    reservation: &PendingPlanReservation,
+    name: &str,
+    slug: &str,
+    accounts_url: &str,
+) -> Email {
+    let plan = plan_display_label(&reservation.plan_key);
+    let organization = match (name.is_empty(), slug.is_empty()) {
+        (false, false) => format!("{name} ({slug})"),
+        (false, true) => name.to_owned(),
+        (true, false) => slug.to_owned(),
+        (true, true) => reservation.organization_id.clone(),
+    };
+    Email::new(
+        format!("Codewire: waiting org reserved {plan}"),
+        "A waiting organization reserved a paid plan",
+    )
+    .details([
+        ("Organization".to_owned(), organization),
+        ("Reserved plan".to_owned(), plan.to_owned()),
+        (
+            "When".to_owned(),
+            format!("{} UTC", reservation.at.format("%Y-%m-%d %H:%M:%S")),
+        ),
+    ])
+    .paragraph(
+        "A card is saved on file ($0 charged until you click Enable in Manage account access).",
+    )
+    .button("Manage account access", accounts_url)
+    .reason(REASON)
+}
+
 /// The one notice past the hour's count.
 pub(crate) fn more_purchases_notice(
     paid: i32,
@@ -315,5 +430,35 @@ mod tests {
         );
         assert!(text.contains("Notices stop until 16:47 UTC"), "{text}");
         assert!(text.contains("https://codewire.sh/admin/organizations/"));
+    }
+
+    #[test]
+    fn pending_plan_notice_names_org_plan_and_admin_accounts_link() {
+        let notice = pending_plan_notice(
+            &PendingPlanReservation {
+                organization_id: "org_1".into(),
+                plan_key: "max".into(),
+                at: at(),
+            },
+            "Acme Labs",
+            "acme-labs",
+            "https://codewire.sh/admin/accounts/",
+        );
+        assert_eq!(
+            notice.subject,
+            "Codewire: waiting org reserved Max ($100/month)"
+        );
+        let text = notice.text();
+        for expected in [
+            "Organization: Acme Labs (acme-labs)",
+            "Reserved plan: Max ($100/month)",
+            "When: 2026-11-21 16:47:55 UTC",
+            "https://codewire.sh/admin/accounts/",
+        ] {
+            assert!(text.contains(expected), "{expected:?} in {text}");
+        }
+        for absent in ["cus_", "pm_", "in_1"] {
+            assert!(!text.contains(absent), "{absent:?} in {text}");
+        }
     }
 }

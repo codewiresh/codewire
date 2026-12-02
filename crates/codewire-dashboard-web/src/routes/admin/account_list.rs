@@ -8,8 +8,8 @@ use axum::{
 };
 
 use super::{
-    ACCOUNTS_PATH, AccountAccessListResponse, AdminQuery, account_access_view, account_error,
-    account_message, admin_context,
+    ACCOUNTS_PATH, AccountAccessListResponse, AccountAccessResponse, AccountOrganizationResponse,
+    AdminQuery, account_error, account_message, admin_context,
 };
 use crate::{
     error::WebError,
@@ -18,6 +18,7 @@ use crate::{
     security::{csrf_cookie, new_csrf_token, page_csrf_token, with_csrf_cookie},
     state::AppState,
     templates::AdminAccountsTemplate,
+    view::{AccountAccessView, AccountDeletionOffer, AccountOrganizationView, LinkedIdentityView},
 };
 
 pub(in crate::routes) async fn list(
@@ -59,11 +60,36 @@ pub(in crate::routes) async fn list(
     };
     // An IdP that predates the account filter lists everyone; keep only the
     // one asked for.
-    let accounts = body
+    let mut all_accounts = body
         .accounts
         .iter()
         .filter(|row| account.is_none_or(|account| row.id == account))
         .map(|row| account_access_view(row, &dashboard.account_id))
+        .collect::<Vec<_>>();
+    // Among waiting accounts, surface high-intent accounts (reserved plan /
+    // card on file or active CLI sign-in) first for capacity prioritization.
+    prioritize_waiting_accounts(&mut all_accounts);
+    let total_count = all_accounts.len();
+    let waiting_count = all_accounts
+        .iter()
+        .filter(|row| is_waiting_activation(row))
+        .count();
+    let ready_count = all_accounts
+        .iter()
+        .filter(|row| row.ready_for_activation)
+        .count();
+    let filter = if account.is_some() {
+        "all"
+    } else {
+        normalize_filter(&query.filter)
+    };
+    let accounts = all_accounts
+        .into_iter()
+        .filter(|row| match filter {
+            "waiting" => is_waiting_activation(row),
+            "ready" => row.ready_for_activation,
+            _ => true,
+        })
         .collect::<Vec<_>>();
     let message = deletion_started(&query, &accounts)
         .unwrap_or_else(|| account_message(&query.message).to_owned());
@@ -79,6 +105,10 @@ pub(in crate::routes) async fn list(
             view: &dashboard,
             accounts: &accounts,
             one_account: account.is_some(),
+            filter,
+            total_count,
+            waiting_count,
+            ready_count,
             csrf_token: &token,
             message: &message,
             error: account_error(&query.error),
@@ -86,6 +116,126 @@ pub(in crate::routes) async fn list(
         csrf_cookie(&state.public_origin, &token),
     );
     append_session_cookies(response, &identity)
+}
+
+fn normalize_filter(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "waiting" => "waiting",
+        "ready" => "ready",
+        _ => "all",
+    }
+}
+
+fn is_waiting_activation(account: &AccountAccessView) -> bool {
+    account.enabled && !account.cloud_activated && !account.suspended
+}
+
+fn prioritize_waiting_accounts(accounts: &mut [AccountAccessView]) {
+    accounts.sort_by_key(|account| {
+        let waiting = is_waiting_activation(account);
+        if waiting {
+            (0u8, !account.ready_for_activation, !account.cli_signed_in)
+        } else {
+            (1u8, false, false)
+        }
+    });
+}
+
+fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> AccountAccessView {
+    let name = account
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("No name supplied")
+        .to_owned();
+    let reason = account
+        .access_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("No access request supplied")
+        .to_owned();
+    let has_reserved_or_card = account.organizations.iter().any(|org| {
+        org.pending_plan
+            .as_deref()
+            .is_some_and(|plan| !plan.trim().is_empty())
+            || org.has_stripe_customer
+    });
+    let waiting = account.enabled && !account.cloud_activated && !account.suspended;
+    AccountAccessView {
+        id: account.id.clone(),
+        email: account.email.clone(),
+        name,
+        email_verified: account.email_verified,
+        enabled: account.enabled,
+        cloud_activated: account.cloud_activated,
+        cli_signed_in: account.cli_signed_in,
+        ready_for_activation: waiting && (has_reserved_or_card || account.cli_signed_in),
+        suspended: account.suspended,
+        mail_suppressed: match account.mail_suppressed.as_deref() {
+            Some("bounce") => "Bounced",
+            Some("complaint") => "Marked as spam",
+            _ => "",
+        },
+        own: account.id == own_id,
+        reason,
+        has_reason: account.access_reason.is_some(),
+        created_at: account.created_at.clone(),
+        identities: account
+            .linked_identities
+            .iter()
+            .filter_map(|identity| {
+                Some(LinkedIdentityView {
+                    provider: crate::routes::authentication::provider_label(&identity.provider)?,
+                    subject: identity.subject.clone(),
+                    account: identity.account.clone().unwrap_or_default(),
+                    linked_at: identity.linked_at.clone(),
+                })
+            })
+            .collect(),
+        organizations: account
+            .organizations
+            .iter()
+            .map(|org| AccountOrganizationView {
+                name: org.name.clone(),
+                slug: org.slug.clone(),
+                billing_summary: account_org_billing_summary(org),
+            })
+            .collect(),
+        deletion: if account.id == own_id {
+            AccountDeletionOffer::OwnAccount
+        } else if account.deleting {
+            AccountDeletionOffer::Deleting
+        } else if account.is_admin {
+            AccountDeletionOffer::Admin
+        } else {
+            AccountDeletionOffer::Offered
+        },
+    }
+}
+
+fn account_org_billing_summary(org: &AccountOrganizationResponse) -> String {
+    if let Some(pending) = org
+        .pending_plan
+        .as_deref()
+        .and_then(crate::billing_connect::pending_plan_display)
+    {
+        return format!("{pending} reserved ($0 charged)");
+    }
+    let plan = org.billing_plan.trim().to_ascii_lowercase();
+    if matches!(plan.as_str(), "pro" | "max" | "payg")
+        && matches!(org.billing_status.as_str(), "active" | "trialing")
+    {
+        let label =
+            crate::billing_connect::pending_plan_display(&plan).unwrap_or(&org.billing_plan);
+        return format!("{label} active");
+    }
+    if org.has_stripe_customer {
+        "Card on file".to_owned()
+    } else {
+        "No card yet".to_owned()
+    }
 }
 
 /// "Deletion started for <email>" after "Delete account". The URL names the
@@ -125,5 +275,46 @@ mod tests {
         for other in ["", "a b", "a&account=b", "<script>", &"a".repeat(65)] {
             assert!(!valid_account_id(other), "{other}");
         }
+    }
+
+    #[test]
+    fn prioritize_waiting_accounts_puts_ready_and_cli_active_first() {
+        let mk =
+            |id: &str, cloud_activated: bool, cli_signed_in: bool, ready: bool| AccountAccessView {
+                id: id.into(),
+                email: format!("{id}@example.test"),
+                name: id.into(),
+                email_verified: true,
+                enabled: true,
+                cloud_activated,
+                cli_signed_in,
+                ready_for_activation: ready,
+                suspended: false,
+                mail_suppressed: "",
+                own: false,
+                reason: String::new(),
+                has_reason: false,
+                created_at: String::new(),
+                identities: Vec::new(),
+                organizations: Vec::new(),
+                deletion: AccountDeletionOffer::Offered,
+            };
+        let mut rows = vec![
+            mk("active", true, true, false),
+            mk("waiting-idle", false, false, false),
+            mk("waiting-card", false, false, true),
+            mk("waiting-card-and-cli", false, true, true),
+        ];
+        prioritize_waiting_accounts(&mut rows);
+        let order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "waiting-card-and-cli",
+                "waiting-card",
+                "waiting-idle",
+                "active"
+            ]
+        );
     }
 }
