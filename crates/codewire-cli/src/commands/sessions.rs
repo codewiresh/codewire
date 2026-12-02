@@ -12,9 +12,10 @@ mod navigation;
 mod place;
 mod platform_attach;
 mod reattach;
-use attach_mode::{AttachKind, attaches_interactively, session_is_terminal};
+pub(crate) use attach_mode::platform_session_is_terminal;
+use attach_mode::{AttachKind, session_is_terminal};
 use place::{SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_reference};
-use platform_attach::attach_platform_environment_session;
+use platform_attach::{carry_platform_attachment, follow_platform_attachment};
 pub(crate) mod setup;
 mod short_id;
 mod table;
@@ -2262,18 +2263,22 @@ async fn attach_session_until_detached(
             EnvironmentSessionTarget::NativeLocal { environment_id, .. } => {
                 let client = native_environment_session_client(environment_id).await?;
                 let attachment = client.attach(&session.session_id, output_offset).await?;
-                attach_platform_environment_session(
+                let Some(exit) = carry_platform_attachment(
+                    &target,
+                    &mut session,
                     attachment,
-                    output_offset,
+                    &mut output_offset,
                     &mut input_stream,
-                    attaches_interactively(&session),
                     kind,
-                    true,
                     &mut screen,
                     std::future::pending(),
                     lost_output,
                 )
                 .await?
+                else {
+                    continue;
+                };
+                exit
             }
             EnvironmentSessionTarget::Platform {
                 org_id,
@@ -2317,18 +2322,22 @@ async fn attach_session_until_detached(
                                 .await,
                             );
                         };
-                        attach_platform_environment_session(
+                        let Some(exit) = carry_platform_attachment(
+                            &target,
+                            &mut session,
                             attachment,
-                            output_offset,
+                            &mut output_offset,
                             &mut input_stream,
-                            attaches_interactively(&session),
                             kind,
-                            true,
                             &mut screen,
                             back,
                             lost_output,
                         )
                         .await?
+                        else {
+                            continue;
+                        };
+                        exit
                     }
                     Err(error) => {
                         let environment = SessionPlace::of(&target).environment;
@@ -2385,15 +2394,16 @@ async fn attach_session_until_detached(
                 let refreshed = target.get_unless_unreachable(&session.session_id).await?;
                 let unreachable = refreshed.is_none();
                 if let Some(refreshed) = refreshed {
-                    if session_is_terminal(&refreshed) {
-                        // An ended session's output past this offset is
-                        // still retained: attach again to read it, unless
-                        // two attachments in a row brought nothing (#4427).
-                        if output_offset >= refreshed.output_end_offset || stalled >= 2 {
-                            *lost_output +=
-                                refreshed.output_end_offset.saturating_sub(output_offset);
-                            return Ok(Some(refreshed));
-                        }
+                    if session_is_terminal(&refreshed)
+                        && attach_mode::stop_after_stream_end(
+                            &refreshed,
+                            kind,
+                            output_offset,
+                            stalled,
+                        )
+                    {
+                        *lost_output += refreshed.output_end_offset.saturating_sub(output_offset);
+                        return Ok(Some(refreshed));
                     }
                     session = refreshed;
                 }
@@ -2483,7 +2493,7 @@ pub(crate) fn ensure_environment_session_succeeded(
 }
 
 pub(super) fn write_session_output(
-    stdout: &mut std::io::Stdout,
+    stdout: &mut impl std::io::Write,
     data: &[u8],
     raw_output: bool,
 ) -> anyhow::Result<()> {
@@ -2574,10 +2584,6 @@ async fn adjacent_environment_target(
     };
     environment_session_target_from_current(globals, &paths, &env, targets[next_index].clone())
         .await
-}
-
-pub(crate) fn platform_session_is_terminal(session: &codewire_client::EnvironmentSession) -> bool {
-    codewire_client::hosted_shell::session_has_ended(session)
 }
 
 fn strip_ansi_escapes(data: &[u8]) -> Vec<u8> {
@@ -2949,15 +2955,11 @@ async fn follow_session_output(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             EnvironmentSessionTarget::NativeLocal { environment_id, .. } => {
                 let client = native_environment_session_client(environment_id).await?;
-                attach_platform_environment_session(
+                follow_platform_attachment(
                     client.attach(&session.session_id, output_offset).await?,
                     output_offset,
                     &mut input_stream,
-                    false,
-                    AttachKind::Attach,
                     raw_output,
-                    &mut SessionScreen::new(false),
-                    std::future::pending(),
                     &mut lost_output,
                 )
                 .await?
@@ -2984,15 +2986,11 @@ async fn follow_session_output(
                 {
                     Ok(attachment) => {
                         pacing.attached();
-                        attach_platform_environment_session(
+                        follow_platform_attachment(
                             attachment,
                             output_offset,
                             &mut input_stream,
-                            false,
-                            AttachKind::Attach,
                             raw_output,
-                            &mut SessionScreen::new(false),
-                            std::future::pending(),
                             &mut lost_output,
                         )
                         .await?
@@ -3222,11 +3220,11 @@ mod attach_offset_tests {
         start_offset: u64,
         tailnet_back: impl std::future::Future<Output = ()>,
     ) -> AttachExit {
-        attach_platform_environment_session(
+        platform_attach::attach_platform_environment_session(
             codewire_client::EnvironmentSessionAttachment::from_output(outputs),
             start_offset,
             &mut InputStream::default(),
-            false,
+            attach_mode::TerminalMode::OutputOnly,
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),
@@ -3260,11 +3258,11 @@ mod attach_offset_tests {
         sender.send(output(5100)).await.unwrap();
         drop(sender);
         let mut lost = 0;
-        let exit = attach_platform_environment_session(
+        let exit = platform_attach::attach_platform_environment_session(
             codewire_client::EnvironmentSessionAttachment::from_output(outputs),
             0,
             &mut InputStream::default(),
-            false,
+            attach_mode::TerminalMode::OutputOnly,
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),

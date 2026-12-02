@@ -1201,7 +1201,7 @@ async fn run_attach_session<S>(
                             // replay is safe and it cannot replace this
                             // control's state with an older clone.
                             read = None;
-                            match attach_control(&tx, engine.resize(&session_id, resize.width, resize.height)).await {
+                            match attach_resize::apply_attach_resize(&engine, &tx, &session_id, resize).await {
                                 Ok(updated) => {
                                     // Apply first, then coalesce the informational
                                     // acknowledgement. Output capacity never holds
@@ -1369,14 +1369,7 @@ fn session_status(record: &v1::SessionRecord, message: Option<&str>) -> v1::Sess
     }
 }
 
-fn is_attached_session_live(state: i32) -> bool {
-    matches!(
-        v1::SessionLifecycleState::try_from(state),
-        Ok(v1::SessionLifecycleState::Starting
-            | v1::SessionLifecycleState::Running
-            | v1::SessionLifecycleState::Stopping)
-    )
-}
+use attach_resize::is_attached_session_live;
 
 impl DaemonServiceImpl {
     fn capabilities(&self, request: v1::GetCapabilitiesRequest) -> v1::GetCapabilitiesResponse {
@@ -1503,6 +1496,8 @@ fn validate_timestamp(timestamp: Option<&prost_types::Timestamp>) -> Result<(), 
     }
     Ok(())
 }
+
+mod attach_resize;
 
 #[cfg(test)]
 mod unattended_tests;

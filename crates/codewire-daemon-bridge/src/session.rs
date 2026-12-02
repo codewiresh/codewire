@@ -474,6 +474,31 @@ where
     }
 }
 
+enum BridgeInbound {
+    Open,
+    Closed,
+    Failed(connectrpc::ConnectError),
+}
+
+fn response_is_terminal(response: &proto::AttachSessionResponse) -> bool {
+    let Some(proto::attach_session_response::Event::Status(status)) = response.event.as_ref()
+    else {
+        return false;
+    };
+    let Some(session) = status.session.as_option() else {
+        return false;
+    };
+    matches!(
+        session.state.as_known(),
+        Some(
+            proto::EnvironmentSessionState::Stopped
+                | proto::EnvironmentSessionState::Exited
+                | proto::EnvironmentSessionState::Failed
+                | proto::EnvironmentSessionState::Interrupted
+        )
+    )
+}
+
 async fn bridge_attachment<B>(
     backend: B,
     mut requests: InboundStream<proto::AttachSessionRequest>,
@@ -484,17 +509,19 @@ async fn bridge_attachment<B>(
 ) where
     B: EnvironmentSessionBackend,
 {
-    let mut inbound_closed = false;
+    let mut inbound = BridgeInbound::Open;
+    let mut terminal_seen = false;
     loop {
         tokio::select! {
-            request = requests.next(), if !inbound_closed => {
+            request = requests.next(), if matches!(inbound, BridgeInbound::Open) => {
                 let Some(request) = request else {
-                    inbound_closed = true;
+                    inbound = BridgeInbound::Closed;
                     continue;
                 };
                 let request = match request {
                     Ok(request) => request.to_owned_message(),
                     Err(error) => {
+                        // A closed consumer already ended this attachment.
                         let _ = tx.send(Err(error)).await;
                         return;
                     }
@@ -503,20 +530,35 @@ async fn bridge_attachment<B>(
                     Ok(message) => message,
                     Err(violations) => {
                         let error = backend.validation_error(violations, request_id.as_deref());
+                        // A closed consumer already ended this attachment.
                         let _ = tx.send(Err(error)).await;
                         return;
                     }
                 };
                 if let Err(error) = attachment.send_input(message).await {
-                    let _ = tx.send(Err(error)).await;
-                    return;
+                    // The daemon may have already finished an ended session and
+                    // closed its request half while output and terminal status
+                    // remain queued on its response stream. Drain output first,
+                    // and surface this error only if the stream ends without a
+                    // terminal status or its own error.
+                    inbound = BridgeInbound::Failed(error);
+                    continue;
                 }
             }
             output = attachment.next_output() => {
                 let output = match output {
                     Ok(Some(output)) => output,
-                    Ok(None) => return,
+                    Ok(None) => {
+                        if !terminal_seen
+                            && let BridgeInbound::Failed(error) = inbound
+                        {
+                            // A closed consumer already ended this attachment.
+                            let _ = tx.send(Err(error)).await;
+                        }
+                        return;
+                    }
                     Err(error) => {
+                        // A closed consumer already ended this attachment.
                         let _ = tx.send(Err(error)).await;
                         return;
                     }
@@ -524,15 +566,20 @@ async fn bridge_attachment<B>(
                 let response = match public_attach_output(output, &mut attachment, &session_id).await {
                     Ok(response) => response,
                     Err(AttachOutputError::Backend(error)) => {
+                        // A closed consumer already ended this attachment.
                         let _ = tx.send(Err(error)).await;
                         return;
                     }
                     Err(AttachOutputError::InvalidFrame) => {
                         let error = backend.invalid_daemon_frame(request_id.as_deref());
+                        // A closed consumer already ended this attachment.
                         let _ = tx.send(Err(error)).await;
                         return;
                     }
                 };
+                if response_is_terminal(&response) {
+                    terminal_seen = true;
+                }
                 if tx.send(Ok(response)).await.is_err() {
                     return;
                 }
@@ -1037,6 +1084,25 @@ mod tests {
         half_close_notify: Arc<Notify>,
         outputs: VecDeque<v1::SessionAttachMessage>,
         session_result: Result<v1::SessionRecord, connectrpc::ConnectError>,
+        input_error: Option<connectrpc::ConnectError>,
+    }
+
+    impl RecordingAttachment {
+        fn with_closed_input(
+            outputs: VecDeque<v1::SessionAttachMessage>,
+            session_result: Result<v1::SessionRecord, connectrpc::ConnectError>,
+        ) -> Self {
+            Self {
+                inputs: Arc::new(Mutex::new(Vec::new())),
+                half_closed: Arc::new(AtomicBool::new(false)),
+                half_close_notify: Arc::new(Notify::new()),
+                outputs,
+                session_result,
+                input_error: Some(connectrpc::ConnectError::unavailable(
+                    "local environment session transport was lost",
+                )),
+            }
+        }
     }
 
     #[async_trait]
@@ -1045,6 +1111,13 @@ mod tests {
             &self,
             message: v1::SessionAttachMessage,
         ) -> Result<(), connectrpc::ConnectError> {
+            if let Some(error) = &self.input_error {
+                // Release queued outputs only after `send_input` has failed, so
+                // the test deterministically exercises the post-failure drain.
+                self.half_closed.store(true, Ordering::SeqCst);
+                self.half_close_notify.notify_waiters();
+                return Err(error.clone());
+            }
             self.inputs.lock().await.push(message);
             Ok(())
         }
@@ -1406,6 +1479,7 @@ mod tests {
                 output_end_offset: 12,
                 ..Default::default()
             }),
+            input_error: None,
         };
         let requests = VecDeque::from([
             proto::AttachSessionRequest {
@@ -1548,6 +1622,7 @@ mod tests {
                 finished_at: Some(prost_types::Timestamp::default()),
                 ..Default::default()
             }),
+            input_error: None,
         };
         let output = v1::SessionAttachMessage {
             payload: Some(v1::session_attach_message::Payload::Status(
@@ -1659,6 +1734,7 @@ mod tests {
                     state: v1::SessionLifecycleState::Running as i32,
                     ..Default::default()
                 }),
+                input_error: None,
             };
             let status = v1::SessionAttachMessage {
                 payload: Some(v1::session_attach_message::Payload::Status(
@@ -1694,6 +1770,7 @@ mod tests {
                 ErrorCode::Unavailable,
                 "unused lookup",
             )),
+            input_error: None,
         };
         for (requested_offset, retained_start_offset, valid) in
             [(0, 4096, true), (4096, 4096, false), (4097, 4096, false)]
@@ -1736,6 +1813,7 @@ mod tests {
                 ErrorCode::Unavailable,
                 "daemon disconnected",
             )),
+            input_error: None,
         };
         let output = v1::SessionAttachMessage {
             payload: Some(v1::session_attach_message::Payload::Status(
@@ -1889,5 +1967,130 @@ mod tests {
         );
         assert_eq!(public.output_end_offset, 41);
         assert_eq!(public.output_start_offset, 19);
+    }
+
+    /// #6371: if the daemon already finished an ended session and closed its
+    /// request stream before a client resize arrived, draining the queued
+    /// output and terminal status must succeed instead of aborting the bridge.
+    #[tokio::test]
+    async fn bidi_bridge_drains_ended_output_and_status_when_input_send_fails() {
+        let attachment = RecordingAttachment::with_closed_input(
+            VecDeque::from([
+                v1::SessionAttachMessage {
+                    payload: Some(v1::session_attach_message::Payload::Output(
+                        v1::SessionOutputChunk {
+                            offset: 0,
+                            next_offset: 13,
+                            stream: v1::SessionOutputStream::Pty as i32,
+                            data: b"run-output-1\n".to_vec(),
+                        },
+                    )),
+                },
+                v1::SessionAttachMessage {
+                    payload: Some(v1::session_attach_message::Payload::Status(
+                        v1::SessionStatus {
+                            session_id: "session-1".into(),
+                            state: v1::SessionLifecycleState::Exited as i32,
+                            exit_code: Some(3),
+                            output_end_offset: 13,
+                            output_start_offset: 0,
+                            message: "session exited with status 3".into(),
+                            input_end_offset: None,
+                        },
+                    )),
+                },
+            ]),
+            Ok(v1::SessionRecord {
+                session_id: "session-1".into(),
+                state: v1::SessionLifecycleState::Exited as i32,
+                exit_code: Some(3),
+                output_end_offset: 13,
+                ..Default::default()
+            }),
+        );
+        let resize = proto::AttachSessionRequest {
+            input: Some(
+                proto::AttachSessionResize {
+                    columns: 120,
+                    rows: 40,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let inbound: InboundStream<proto::AttachSessionRequest> = Box::pin(futures::stream::iter(
+            [Ok(StreamMessage::from_message(&resize))],
+        ));
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+
+        bridge_attachment(
+            TestBackend::allowed(),
+            inbound,
+            attachment,
+            "session-1".into(),
+            None,
+            tx,
+        )
+        .await;
+
+        let mut responses = Vec::new();
+        while let Some(item) = rx.recv().await {
+            responses.push(item.expect("ended output and status must drain cleanly"));
+        }
+        assert_eq!(responses.len(), 2);
+        assert!(matches!(
+            responses[0].event.as_ref(),
+            Some(proto::attach_session_response::Event::Output(output))
+                if output.data == b"run-output-1\n"
+        ));
+        assert!(matches!(
+            responses[1].event.as_ref(),
+            Some(proto::attach_session_response::Event::Status(status))
+                if status.session.as_option().is_some_and(|session| {
+                    session.state.as_known() == Some(proto::EnvironmentSessionState::Exited)
+                        && session.exit_code == Some(3)
+                })
+        ));
+    }
+
+    #[tokio::test]
+    async fn bidi_bridge_surfaces_input_error_when_output_closes_without_terminal_status() {
+        let attachment = RecordingAttachment::with_closed_input(
+            VecDeque::new(),
+            Err(connectrpc::ConnectError::unavailable("unused")),
+        );
+        let resize = proto::AttachSessionRequest {
+            input: Some(
+                proto::AttachSessionResize {
+                    columns: 80,
+                    rows: 24,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let inbound: InboundStream<proto::AttachSessionRequest> = Box::pin(futures::stream::iter(
+            [Ok(StreamMessage::from_message(&resize))],
+        ));
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+
+        bridge_attachment(
+            TestBackend::allowed(),
+            inbound,
+            attachment,
+            "session-1".into(),
+            None,
+            tx,
+        )
+        .await;
+
+        let error = rx
+            .recv()
+            .await
+            .expect("input send error must surface")
+            .expect_err("expected error");
+        assert_eq!(error.code, ErrorCode::Unavailable);
     }
 }

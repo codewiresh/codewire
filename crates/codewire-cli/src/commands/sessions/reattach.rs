@@ -27,11 +27,9 @@ impl AttachExit {
 pub(super) async fn send_keys(
     input: &codewire_client::EnvironmentSessionAttachmentInput,
     request: codewire_client::AttachSessionRequest,
-) -> anyhow::Result<()> {
+) -> Result<(), codewire_client::ClientError> {
     match input.send(request).await {
-        Err(error) if !error.is_retryable_transport_interruption() => {
-            Err(super::display_client_error(error))
-        }
+        Err(error) if !error.is_retryable_transport_interruption() => Err(error),
         _ => Ok(()),
     }
 }

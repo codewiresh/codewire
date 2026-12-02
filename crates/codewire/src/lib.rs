@@ -30,6 +30,7 @@
 //! (sign-in, tailnet, hosted shell) is `codewire-client`, which builds on it.
 
 mod access_profiles;
+mod attach_stream;
 pub mod audit;
 mod auth;
 mod config;
@@ -1185,7 +1186,7 @@ where
     let (input_tx, input_rx) = tokio::sync::mpsc::channel(32);
     let (output_tx, output_rx) = tokio::sync::mpsc::channel(32);
     let (terminal_error_tx, terminal_error_rx) = tokio::sync::watch::channel(None);
-    let driver = tokio::spawn(attach_session_stream_driver(
+    let driver = tokio::spawn(attach_stream::attach_session_stream_driver(
         stream,
         input_rx,
         output_tx,
@@ -1412,112 +1413,6 @@ async fn run_stream_driver(
             }
         }
     }
-}
-
-async fn attach_session_stream_driver<B>(
-    mut stream: connectrpc::client::BidiStream<
-        B,
-        AttachSessionRequest,
-        AttachSessionResponseView<'static>,
-    >,
-    mut input: tokio::sync::mpsc::Receiver<AttachSessionRequest>,
-    output: tokio::sync::mpsc::Sender<Result<AttachSessionResponse, ClientError>>,
-    terminal_error: tokio::sync::watch::Sender<Option<ClientError>>,
-) where
-    B: connectrpc::http_body::Body<Data = bytes::Bytes> + Send + Unpin + 'static,
-    B::Error: std::fmt::Display,
-{
-    let mut input_closed = false;
-    loop {
-        tokio::select! {
-            request = input.recv(), if !input_closed => {
-                let Some(request) = request else {
-                    stream.close_send();
-                    input_closed = true;
-                    continue;
-                };
-                let detach = matches!(
-                    request.input.as_ref(),
-                    Some(attach_session_request::Input::Detach(_))
-                );
-                if let Err(error) = stream.send(request).await {
-                    report_attachment_stream_error(&output, &terminal_error, error).await;
-                    return;
-                }
-                if detach {
-                    stream.close_send();
-                    input_closed = true;
-                }
-            }
-            response = stream.message::<AttachSessionResponse>() => {
-                match response {
-                    Ok(Some(response)) => {
-                        let response = response.to_owned_message();
-                        let terminal = attachment_response_is_terminal(&response);
-                        if terminal {
-                            stream.close_send();
-                        }
-                        if output.send(Ok(response)).await.is_err() {
-                            return;
-                        }
-                        if terminal {
-                            match stream.message::<AttachSessionResponse>().await {
-                                Ok(None) => return,
-                                Ok(Some(_)) => {
-                                    report_attachment_stream_error(
-                                        &output,
-                                        &terminal_error,
-                                        ConnectError::internal(
-                                            "environment session attachment emitted data after terminal status",
-                                        ),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                Err(error) => {
-                                    report_attachment_stream_error(&output, &terminal_error, error).await;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => return,
-                    Err(error) => {
-                        report_attachment_stream_error(&output, &terminal_error, error).await;
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn attachment_response_is_terminal(response: &AttachSessionResponse) -> bool {
-    let Some(attach_session_response::Event::Status(status)) = response.event.as_ref() else {
-        return false;
-    };
-    let Some(session) = status.session.as_option() else {
-        return false;
-    };
-    matches!(
-        session.state.as_known(),
-        Some(
-            EnvironmentSessionState::Stopped
-                | EnvironmentSessionState::Exited
-                | EnvironmentSessionState::Failed
-                | EnvironmentSessionState::Interrupted
-        )
-    )
-}
-
-async fn report_attachment_stream_error(
-    output: &tokio::sync::mpsc::Sender<Result<AttachSessionResponse, ClientError>>,
-    terminal_error: &tokio::sync::watch::Sender<Option<ClientError>>,
-    error: impl Into<ClientError>,
-) {
-    let error = error.into();
-    let _ = terminal_error.send(Some(error.clone()));
-    let _ = output.send(Err(error)).await;
 }
 
 async fn report_run_stream_error(
@@ -2150,12 +2045,12 @@ mod tests {
             ))),
             ..Default::default()
         };
-        assert!(!attachment_response_is_terminal(&response));
+        assert!(!attach_stream::attachment_response_is_terminal(&response));
         let Some(attach_session_response::Event::Status(status)) = response.event.as_mut() else {
             panic!("status response")
         };
         status.session.get_or_insert_default().state = EnvironmentSessionState::Exited.into();
-        assert!(attachment_response_is_terminal(&response));
+        assert!(attach_stream::attachment_response_is_terminal(&response));
     }
 
     #[tokio::test]
