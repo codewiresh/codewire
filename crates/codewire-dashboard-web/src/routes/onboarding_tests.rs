@@ -1241,6 +1241,10 @@ async fn onboarding_entry_and_dashboard_route_deterministically_from_live_state(
     let ai_html = ai_page_res.text().await.unwrap();
     assert_eq!(ai_html.matches(r#"data-state="done""#).count(), 4);
     assert_eq!(ai_html.matches(r#"data-state="current""#).count(), 1);
+    assert!(ai_html.contains(
+        r#"href="/settings/credentials/?scope=personal&amp;dialog=add-claude-subscription-token""#
+    ));
+    assert!(!ai_html.contains("add-claude-sign-in"));
 
     // POST /{slug}/onboarding/_actions/complete lands on /example-org/ (real 200 OK route, NOT /sandboxes/).
     let completed = client

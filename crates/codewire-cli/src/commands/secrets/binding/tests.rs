@@ -278,7 +278,7 @@ fn the_rules_refuse_in_their_own_words_and_name_the_provider_step() {
     assert_eq!(
         refused(&["--host", "api.anthropic.com"], plain_key()),
         "✗ api.anthropic.com is a provider host Codewire connects for you\n\
-         → cw credentials connect claude\n"
+         → cw credentials connect claude-token\n"
     );
     assert_eq!(
         refused(&["--host", "github.com"], plain_key()),

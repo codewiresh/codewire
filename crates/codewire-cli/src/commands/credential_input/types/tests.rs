@@ -50,10 +50,12 @@ fn both_verbs_hand_every_type_to_its_own_flow() {
     }
 }
 
-/// The picker the owner approved on #6286: every type, in this order.
+/// The picker offers every enabled credential type in order, hiding native
+/// `Claude (sign-in)` while keeping `Claude (token)` and `Anthropic API key`.
 #[test]
 fn the_picker_shows_every_type_as_approved() {
-    let rows = CREDENTIAL_TYPES
+    let picker = picker_credential_types();
+    let rows = picker
         .iter()
         .map(|row| (row.label, row.detail))
         .collect::<Vec<_>>();
@@ -62,10 +64,6 @@ fn the_picker_shows_every_type_as_approved() {
         [
             ("Codex", "sign in with your ChatGPT account"),
             ("GitHub", "sign in with your GitHub account"),
-            (
-                "Claude (sign-in)",
-                "your subscription; shows your plan and usage"
-            ),
             (
                 "Claude (token)",
                 "your subscription; uses claude setup-token"
@@ -80,12 +78,22 @@ fn the_picker_shows_every_type_as_approved() {
             ("SSH key", "generate one, or import an OpenSSH key file"),
         ]
     );
-    let words = CREDENTIAL_TYPES
-        .iter()
-        .map(|row| row.word)
-        .collect::<Vec<_>>();
-    assert_eq!(TYPE_HELP, format!("{} or ssh", words[..8].join(", ")));
-    assert_eq!(words[8], "ssh");
+    let words = picker.iter().map(|row| row.word).collect::<Vec<_>>();
+    assert_eq!(TYPE_HELP, format!("{} or ssh", words[..7].join(", ")));
+    assert_eq!(words[7], "ssh");
+    // Help output hides native `claude` while explicit `connect claude` still parses.
+    for verb in ["add", "connect"] {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let help = command
+            .find_subcommand_mut("credentials")
+            .unwrap()
+            .find_subcommand_mut(verb)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("Claude (sign-in)"), "{verb} help:\n{help}");
+        assert!(help.contains("Claude (token)"), "{verb} help:\n{help}");
+    }
 }
 
 /// A flag the type's flow doesn't take is refused, naming the flag and the

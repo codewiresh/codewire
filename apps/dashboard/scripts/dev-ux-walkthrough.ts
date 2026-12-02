@@ -444,7 +444,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   });
   await stage(`credentials-chooser-${width}`, async () => {
     await add.click();
-    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
+    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(8);
     await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
     await fits(page, chooser);
   });
@@ -452,7 +452,6 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     ["github", "Connect GitHub", "Connect GitHub"],
     ["codex", "Connect Codex", "Connect Codex"],
     ["antigravity", "Connect Antigravity", "Connect Antigravity"],
-    ["claude-sign-in", "Connect Claude", "Connect Claude"],
     ["claude", "Add Claude token", "Connect Claude (token)"],
     ["gemini", "Add Gemini key", "Add Gemini API key"],
     ["openai", "Add OpenAI key", "Add OpenAI API key"],

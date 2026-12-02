@@ -80,7 +80,7 @@ pub(super) async fn complete(
                 .iter()
                 .map(|slot| {
                     let detail = if *slot == "anthropic" {
-                        "Claude (sign-in), Claude (token), or Anthropic API key"
+                        "Claude (token) or Anthropic API key"
                     } else {
                         ""
                     };
@@ -336,24 +336,13 @@ async fn enroll_for_profile(
             guided: false,
         }),
         "anthropic" => {
-            let options = [
-                (Some(CredentialConnectProviderArg::Claude), "anthropic"),
-                (Some(CredentialConnectProviderArg::ClaudeToken), "anthropic"),
-                (None, "anthropic"),
-            ];
-            let labels = [
-                Choice::new(
-                    "Claude (sign-in)",
-                    "your subscription; shows your plan and usage",
-                ),
-                Choice::new(
-                    "Claude (token)",
-                    "your subscription; uses claude setup-token",
-                ),
-                Choice::new("Anthropic API key", "Paste an API key"),
-            ];
+            let options = anthropic_enroll_options();
+            let labels = options
+                .iter()
+                .map(|(_, _, label, detail)| Choice::new(*label, *detail))
+                .collect::<Vec<_>>();
             match options[guided::choose("Connect Anthropic access", &labels)?] {
-                (Some(provider), _) => CredentialsCommand::Connect(CredentialConnectArgs {
+                (Some(provider), _, _, _) => CredentialsCommand::Connect(CredentialConnectArgs {
                     credential_type: None,
                     provider: Some(provider),
                     name: None,
@@ -364,7 +353,7 @@ async fn enroll_for_profile(
                     account_hint: None,
                     guided: false,
                 }),
-                (None, provider) => CredentialsCommand::Add(CredentialAddArgs {
+                (None, provider, _, _) => CredentialsCommand::Add(CredentialAddArgs {
                     provider: Some(provider.into()),
                     name: None,
                     account_hint: None,
@@ -415,6 +404,23 @@ async fn enroll_for_profile(
             anyhow::bail!(super::credentials::output::refusal::CANCELLED)
         }
     }
+}
+
+fn anthropic_enroll_options() -> [(
+    Option<CredentialConnectProviderArg>,
+    &'static str,
+    &'static str,
+    &'static str,
+); 2] {
+    [
+        (
+            Some(CredentialConnectProviderArg::ClaudeToken),
+            "anthropic",
+            "Claude (token)",
+            "your subscription; uses claude setup-token",
+        ),
+        (None, "anthropic", "Anthropic API key", "Paste an API key"),
+    ]
 }
 
 pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
@@ -763,6 +769,24 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("JSON commands never prompt")
+        );
+    }
+
+    #[test]
+    fn anthropic_enroll_picker_offers_only_token_and_api_key() {
+        let labels = anthropic_enroll_options()
+            .into_iter()
+            .map(|(_, _, label, detail)| (label, detail))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                (
+                    "Claude (token)",
+                    "your subscription; uses claude setup-token",
+                ),
+                ("Anthropic API key", "Paste an API key"),
+            ]
         );
     }
 

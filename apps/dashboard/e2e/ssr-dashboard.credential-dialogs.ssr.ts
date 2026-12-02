@@ -58,7 +58,7 @@ const footer = async (owner: Locator, primary?: string, destructive = false) => 
   }
 };
 
-test("nine full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
+test("eight full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
   const errors: string[] = [];
   const posts: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -66,7 +66,8 @@ test("nine full-row choices open focused provider editors with Back and one foot
   const add = action(page, "Add credential");
   await add.click();
   const chooser = dialog(page, "Add credential");
-  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
+  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(8);
+  await expect(action(chooser, "Connect Claude")).toHaveCount(0);
   for (const icon of ["icon-github", "icon-antigravity", "icon-codex", "icon-claude", "icon-openai", "icon-gemini"]) {
     await expect(chooser.locator(`use[href*="#${icon}"]`).first()).toBeAttached();
   }
@@ -79,7 +80,6 @@ test("nine full-row choices open focused provider editors with Back and one foot
     ["Connect GitHub", "Connect GitHub", "", ""],
     ["Connect Antigravity", "Connect Antigravity", "Continue", ""],
     ["Connect Codex", "Connect Codex", "Connect Codex", "codex"],
-    ["Connect Claude", "Connect Claude", "Continue", ""],
     ["Add Claude token", "Connect Claude (token)", "Add token", ""],
     ["Add OpenAI key", "Add OpenAI API key", "Add API key", "openai"],
     ["Add Anthropic key", "Add Anthropic API key", "Add API key", "anthropic"],
@@ -112,15 +112,10 @@ test("nine full-row choices open focused provider editors with Back and one foot
       await expect(editor.getByLabel("Credential name", { exact: true })).toBeFocused();
       await expect(editor.getByLabel("Hard expiry (UTC)", { exact: true })).not.toBeVisible();
     }
-    if (name === "Connect Claude" || name === "Connect Antigravity") {
+    if (name === "Connect Antigravity") {
       // The name first; the sign-in starts on Continue, so no code field yet.
       await expect(editor.getByLabel("Credential name", { exact: true })).toBeFocused();
       await expect(editor.locator('[name="code"], [name="provider"], [name="credential_id"]')).toHaveCount(0);
-      if (name === "Connect Claude") {
-        // A name and Continue, and no text: Claude's own page says the rest.
-        await expect(editor.locator(".cw-dialog-body > p")).toHaveCount(0);
-        await artifactScreenshot(page, "claude-sign-in-dialog.png");
-      }
     }
     if (name === "Add Claude token") {
       // Paste only: the owner runs claude setup-token; the service sets the expiry.
@@ -780,8 +775,8 @@ test("Add credential renders its providers directly inside the modal with separa
       hasDescription: (node.querySelector("div > span")?.textContent?.trim().length ?? 0) > 0,
     };
   }));
-  expect(rows).toHaveLength(9);
-  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(8).fill(true)]);
+  expect(rows).toHaveLength(8);
+  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(7).fill(true)]);
   expect(rows.every((r) => r.hasDescription)).toBe(true);
   await fits(page, add);
 });

@@ -9,7 +9,10 @@ use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{Args, ValueEnum as _};
-use codewire_access::{CREDENTIAL_TYPES, CredentialFlow, CredentialVerb, credential_type};
+use codewire_access::{
+    CREDENTIAL_TYPES, CredentialAuthKind, CredentialFlow, CredentialType, CredentialVerb,
+    credential_type,
+};
 
 use super::connect::{
     CLAUDE_SUBSCRIPTION_ALIAS, CredentialConnectArgs, CredentialConnectProviderArg,
@@ -19,10 +22,10 @@ use super::{EXPIRES_AT_HELP, NAME_HELP, expiry_arg};
 use crate::commands::guided::{self, Choice};
 use crate::commands::{CredentialGenerateArgs, CredentialsCommand, OutputFormat};
 
-/// The type positional's help, the same for both verbs: every type's word,
-/// in picker order.
+/// The type positional's help, the same for both verbs: every picker type's
+/// word, in picker order.
 pub(in crate::commands) const TYPE_HELP: &str =
-    "codex, github, claude, claude-token, anthropic, openai, gemini, antigravity or ssh";
+    "codex, github, claude-token, anthropic, openai, gemini, antigravity or ssh";
 pub(in crate::commands) const KEY_FILE_HELP: &str = "OpenSSH private-key file to import, for ssh";
 pub(in crate::commands) const YES_HELP: &str = "Confirm reconnecting an existing named credential";
 /// `add`'s and `connect`'s one help line: what each of the registry's flows
@@ -51,22 +54,38 @@ pub(crate) struct CredentialAddArgs {
     pub(crate) guided: bool,
 }
 
+/// The credential types shown in user-facing pickers and help. Native
+/// `claude` (`ClaudeSignIn`) remains accepted when named explicitly and for
+/// existing stored credentials.
+pub(super) fn picker_credential_types() -> Vec<&'static CredentialType> {
+    CREDENTIAL_TYPES
+        .iter()
+        .filter(|row| row.form != CredentialAuthKind::ClaudeSignIn)
+        .collect()
+}
+
 /// The words both verbs take: every type's, with `connect`'s help for a
 /// sign-in or token, and for `add` the hidden one-release alias
-/// `claude-subscription` (#4945).
+/// `claude-subscription` (#4945). Native `claude` stays accepted but hidden
+/// from help output while only `claude-token` and `anthropic` are offered.
 pub(in crate::commands) fn type_parser(alias: bool) -> PossibleValuesParser {
     let words = CREDENTIAL_TYPES.iter().map(|row| {
-        CredentialConnectProviderArg::from_str(row.word, false)
+        let value = CredentialConnectProviderArg::from_str(row.word, false)
             .ok()
             .and_then(|provider| provider.to_possible_value())
-            .unwrap_or_else(|| PossibleValue::new(row.word))
+            .unwrap_or_else(|| PossibleValue::new(row.word));
+        if row.form == CredentialAuthKind::ClaudeSignIn {
+            value.hide(true)
+        } else {
+            value
+        }
     });
     let alias = alias.then(|| PossibleValue::new(CLAUDE_SUBSCRIPTION_ALIAS).hide(true));
     PossibleValuesParser::new(words.chain(alias))
 }
 
-/// The picker both verbs show when no type is named: every type, its label
-/// and detail, as the owner approved it on #6286.
+/// The picker both verbs show when no type is named: every offered type, its
+/// label and detail.
 pub(in crate::commands) fn choose_missing_type(
     command: &mut CredentialsCommand,
 ) -> anyhow::Result<()> {
@@ -79,12 +98,13 @@ pub(in crate::commands) fn choose_missing_type(
         }
         _ => return Ok(()),
     };
-    let choices = CREDENTIAL_TYPES
+    let rows = picker_credential_types();
+    let choices = rows
         .iter()
         .map(|row| Choice::new(row.label, row.detail))
         .collect::<Vec<_>>();
     *word = Some(
-        CREDENTIAL_TYPES[guided::choose("Which credential?", &choices)?]
+        rows[guided::choose("Which credential?", &choices)?]
             .word
             .into(),
     );

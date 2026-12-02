@@ -467,7 +467,7 @@ pub(crate) fn refused_binding(error: BindingError) -> anyhow::Error {
 /// The credential that serves a provider's host.
 fn provider_step(host: &str) -> Option<&'static str> {
     if host == ANTHROPIC_API_HOST || host == CLAUDE_TOKEN_HOST {
-        Some("cw credentials connect claude")
+        Some("cw credentials connect claude-token")
     } else if host == OPENAI_API_HOST
         || host == CODEX_TOKEN_HOST
         || host == codewire_access::CHATGPT_HOST

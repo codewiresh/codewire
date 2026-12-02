@@ -150,17 +150,13 @@ mod rendered {
     }
 
     #[test]
-    fn the_sign_in_is_offered_before_the_subscription_token() {
+    fn the_native_sign_in_is_hidden_from_the_add_credential_picker() {
         let html = rendered("", "", None);
-        let sign_in = html
-            .find("id=\"add-claude-sign-in-choice-name\">Claude<")
-            .unwrap();
-        let token = html
-            .find("id=\"add-claude-subscription-token-choice-name\">Claude (token)<")
-            .unwrap();
-        assert!(sign_in < token);
-        assert!(html.contains("<span>Connect Claude</span>"));
+        assert!(!html.contains("id=\"add-claude-sign-in-choice-name\""));
+        assert!(!html.contains("<span>Connect Claude</span>"));
+        assert!(html.contains("id=\"add-claude-subscription-token-choice-name\">Claude (token)<"));
         assert!(html.contains("Your subscription; uses claude setup-token."));
+        assert!(html.contains("id=\"add-anthropic-api-key-choice-name\">Anthropic API key<"));
     }
 
     #[test]
