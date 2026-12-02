@@ -11,12 +11,16 @@ readonly SESSION_TOKEN_FIXTURE="synthetic-session-token-billing-roundtrip-5688"
 readonly API_KEY_FIXTURE="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly BAO_TOKEN_FIXTURE="synthetic-bao-token-billing-5688"
 
-TMPFS_BASE="${XDG_RUNTIME_DIR:-/dev/shm}"
-[[ -d "$TMPFS_BASE" && -w "$TMPFS_BASE" ]] || TMPFS_BASE=/dev/shm
-TEST_TMP="$(mktemp -d "$TMPFS_BASE/codewire-billing-roundtrip-tests.XXXXXX")"
+mkdir -p "$ROOT/.tmp"
+TEST_TMP="$(mktemp -d "$ROOT/.tmp/codewire-billing-roundtrip-tests.XXXXXX")"
 chmod 0700 "$TEST_TMP"
 
-cleanup() { rm -rf -- "$TEST_TMP"; }
+TMPFS_BASE="${XDG_RUNTIME_DIR:-/dev/shm}"
+[[ -d "$TMPFS_BASE" && -w "$TMPFS_BASE" ]] || TMPFS_BASE=/dev/shm
+TMPFS_TMP="$(mktemp -d "$TMPFS_BASE/codewire-billing-roundtrip-runtime.XXXXXX")"
+chmod 0700 "$TMPFS_TMP"
+
+cleanup() { rm -rf -- "$TEST_TMP" "$TMPFS_TMP"; }
 trap cleanup EXIT
 
 fail() { printf 'smoke-dev-billing-roundtrip tests: %s\n' "$*" >&2; exit 1; }
@@ -198,22 +202,22 @@ FAKE_ACCESS
 run_case() {
   local name="$1" mode="$2" expected="$3" expected_err="$4" stdin_payload="$5"
   shift 5
-  local dir="$TEST_TMP/$name" rc
-  mkdir -p "$dir/bin" "$dir/state" "$dir/runtime"
-  chmod 0700 "$dir/state" "$dir/runtime"
+  local dir="$TEST_TMP/$name" runtime="$TMPFS_TMP/$name" rc
+  mkdir -p "$dir/bin" "$dir/state" "$runtime"
+  chmod 0700 "$dir/state" "$runtime"
   : >"$dir/state/events"
   make_fake_tools "$dir/bin"
 
   set +e
   if [[ -n "$stdin_payload" ]]; then
     PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" \
-      XDG_RUNTIME_DIR="$dir/runtime" \
+      XDG_RUNTIME_DIR="$runtime" \
       CODEWIRE_ACCESS_CLIENT="$dir/access" \
       CODEWIRE_DEV_SMOKE_API_KEY="$API_KEY_FIXTURE" \
       "$SCRIPT" "$@" <<<"$stdin_payload" >"$dir/out" 2>"$dir/err"
   else
     PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" \
-      XDG_RUNTIME_DIR="$dir/runtime" \
+      XDG_RUNTIME_DIR="$runtime" \
       CODEWIRE_ACCESS_CLIENT="$dir/access" \
       CODEWIRE_DEV_SMOKE_API_KEY="$API_KEY_FIXTURE" \
       "$SCRIPT" "$@" </dev/null >"$dir/out" 2>"$dir/err"
@@ -231,7 +235,7 @@ run_case() {
   fi
   [[ ! -e "$dir/state/session-active" || "$mode" == sign_out_stuck ]] ||
     fail "$name left Dev session active"
-  find "$dir/runtime" -mindepth 1 -print -quit | grep -q . &&
+  find "$runtime" -mindepth 1 -print -quit | grep -q . &&
     fail "$name left private tmpfs files behind"
   assert_redacted "$dir/out"
   assert_redacted "$dir/err"

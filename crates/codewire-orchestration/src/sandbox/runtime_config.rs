@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::runtime_images::RuntimeImages;
 use super::template::{
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_NONE,
-    RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, StandardRuntime,
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, StandardRuntime,
 };
 use super::warm_pool::{ConfiguredShape, MAX_POOL_MEMBERS, WorkspaceShape};
 
@@ -255,7 +255,8 @@ impl SandboxRuntimeConfig {
         if !is_known_profile(&self.default_profile) {
             return Err(RuntimeConfigError::Validation(format!(
                 "default_profile {:?} must be one of {RUNTIME_PROFILE_COMMODITY}, \
-                 {RUNTIME_PROFILE_STANDARD}, {RUNTIME_PROFILE_CONFIDENTIAL}, \
+                 {RUNTIME_PROFILE_STANDARD}, {RUNTIME_PROFILE_GVISOR}, \
+                 {RUNTIME_PROFILE_CONFIDENTIAL}, \
                  {RUNTIME_PROFILE_RUNC}, or {RUNTIME_PROFILE_NONE}",
                 self.default_profile
             )));
@@ -336,6 +337,7 @@ fn is_known_profile(profile: &str) -> bool {
         RUNTIME_PROFILE_COMMODITY
             | RUNTIME_PROFILE_CONFIDENTIAL
             | RUNTIME_PROFILE_STANDARD
+            | RUNTIME_PROFILE_GVISOR
             | RUNTIME_PROFILE_RUNC
             | RUNTIME_PROFILE_NONE
     )

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
-use codewire_daemon_proto::{CLUSTER_DNS_IP_ENV, EGRESS_TOKEN_PATH};
+use codewire_daemon_proto::{CLUSTER_DNS_IP_ENV, EGRESS_SIDECAR_ENV, EGRESS_TOKEN_PATH};
 use codewire_network_session::guest::hosted::{
     EgressEvents, HostedEgressConfig, PodConnector, RoundEnd, VersionRefused, run,
 };
@@ -26,8 +26,9 @@ use uuid::Uuid;
 
 mod derp_roots;
 pub(crate) use derp_roots::derp_extra_roots;
+pub mod gvisor_tunnel;
 mod trust;
-pub(crate) use trust::install_trust;
+pub(crate) use trust::{install_trust, verify_sidecar_trust};
 
 /// What the Pod template gives a broker-mode daemon: the Pod's egress and the
 /// address it reaches the binding at.
@@ -137,6 +138,48 @@ pub(crate) fn standard_guest() -> anyhow::Result<bool> {
     Ok(codewire_vmm_guest_probe::hosted_control::hosted_guest(
         &command_line,
     ))
+}
+
+/// Whether this daemon runs in a `gvisor` Pod whose pinned `egress-tunnel`
+/// native sidecar owns `cwegress0` and the egress JWT (#6935). Refuses to
+/// start if the sidecar marker is set without broker addresses, alongside a
+/// guest-carried VM boot, or while the egress JWT is unexpectedly mounted into
+/// `workspace`.
+pub(crate) fn sidecar_egress(broker: bool, carried: bool) -> anyhow::Result<bool> {
+    sidecar_egress_from(
+        std::env::var(EGRESS_SIDECAR_ENV).ok().as_deref(),
+        broker,
+        carried,
+        std::path::Path::new(EGRESS_TOKEN_PATH).exists(),
+    )
+}
+
+fn sidecar_egress_from(
+    raw: Option<&str>,
+    broker: bool,
+    carried: bool,
+    egress_token_present: bool,
+) -> anyhow::Result<bool> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        value == "1",
+        "invalid {EGRESS_SIDECAR_ENV} value {value:?}; expected \"1\""
+    );
+    anyhow::ensure!(
+        broker,
+        "a sidecar-egress daemon needs broker mode's platform addresses; it never dials names"
+    );
+    anyhow::ensure!(
+        !carried,
+        "a sidecar-egress daemon cannot also run guest-carried"
+    );
+    anyhow::ensure!(
+        !egress_token_present,
+        "the egress token must never be mounted in a sidecar-egress workspace container"
+    );
+    Ok(true)
 }
 
 /// Whether this daemon runs guest-carried, in a standard Pod's guest

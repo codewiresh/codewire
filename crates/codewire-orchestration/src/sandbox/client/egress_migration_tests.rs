@@ -949,6 +949,9 @@ const WHOLE_BROKER_CEL: &str = "variables.broker && \
     'codewire.sh/egress-fence-revision' in object.spec.podTemplate.metadata.annotations && \
     has(object.spec.podTemplate.spec) && \
     (has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'standard' || \
+    has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'gvisor' && \
+    has(object.spec.podTemplate.spec.initContainers) && \
+    object.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') || \
     has(object.spec.podTemplate.spec.initContainers) && \
     object.spec.podTemplate.spec.initContainers.exists(c, c.name == 'hosted-egress-tun'))";
 

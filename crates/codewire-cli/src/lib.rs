@@ -857,6 +857,15 @@ pub async fn run() -> anyhow::Result<()> {
 /// async runtime or loading normal CLI configuration. Errors are deliberately
 /// finite: neither command arguments nor child-visible values are diagnostics.
 #[cfg(target_os = "linux")]
+pub async fn run_gvisor_egress_tunnel_from<I, T>(args: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    hosted_egress::gvisor_tunnel::run_from(args).await
+}
+
+#[cfg(target_os = "linux")]
 pub fn run_environment_launcher_from<I, T>(args: I) -> std::io::Result<()>
 where
     I: IntoIterator<Item = T>,

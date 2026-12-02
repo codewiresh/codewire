@@ -167,6 +167,32 @@ fn main() {
         }
         return;
     }
+    // A gVisor Sandbox's pinned native egress-tunnel sidecar (#6935): runs
+    // before any CLI config or Store lookup with no extra arguments.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "__gvisor-egress-tunnel")
+    {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            eprintln!("gVisor egress tunnel: failed to build tokio runtime");
+            std::process::exit(1);
+        };
+        if let Err(error) = runtime.block_on(codewire_cli::run_gvisor_egress_tunnel_from(
+            std::env::args_os(),
+        )) {
+            eprintln!("gVisor egress tunnel: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // This only redirects ordinary invocations through admitted fixed image
     // aliases. Private roles (including the later hosted-daemon dispatch) and
     // explicit immutable version paths never consult the writable Store.

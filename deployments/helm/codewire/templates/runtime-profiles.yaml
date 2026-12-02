@@ -141,5 +141,30 @@ scheduling:
       value: "true"
       effect: NoSchedule
 {{- end }}
+---
+{{- if .gvisor }}
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/name: codewire-runtime-profile
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-handler: runsc
+    codewire.sh/runtime-tier: gvisor
+handler: runsc
+overhead:
+  podFixed:
+    cpu: 100m
+    memory: 128Mi
+scheduling:
+  nodeSelector:
+    codewire.sh/gvisor-runtime: "true"
+  tolerations:
+    - key: node.codewire.sh/runtime-candidate
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+{{- end }}
 {{- end }}
 {{- end }}

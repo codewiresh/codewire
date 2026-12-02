@@ -88,7 +88,18 @@ pub(super) fn mount_addresses(
 }
 
 fn mount_token(ws: &mut Value, volumes: &mut Vec<Value>) {
-    volumes.push(json!({
+    volumes.push(egress_token_volume());
+    ws["volumeMounts"]
+        .as_array_mut()
+        .expect("workspace mounts")
+        .push(egress_token_mount());
+}
+
+/// The projected `workspace-egress-identity` token volume. Mounted into
+/// `workspace` on Kata/`standard`, and mounted **only** into the pinned
+/// `egress-tunnel` native sidecar on `gvisor` (#6935).
+pub(super) fn egress_token_volume() -> Value {
+    json!({
         "name": EGRESS_TOKEN_VOLUME,
         "projected": {
             "defaultMode": 0o440,
@@ -100,15 +111,15 @@ fn mount_token(ws: &mut Value, volumes: &mut Vec<Value>) {
                 },
             }],
         },
-    }));
-    ws["volumeMounts"]
-        .as_array_mut()
-        .expect("workspace mounts")
-        .push(json!({
-            "name": EGRESS_TOKEN_VOLUME,
-            "mountPath": EGRESS_TOKEN_MOUNT_PATH,
-            "readOnly": true,
-        }));
+    })
+}
+
+pub(super) fn egress_token_mount() -> Value {
+    json!({
+        "name": EGRESS_TOKEN_VOLUME,
+        "mountPath": EGRESS_TOKEN_MOUNT_PATH,
+        "readOnly": true,
+    })
 }
 
 /// The netstack as the only resolver: no cluster DNS, no search list.

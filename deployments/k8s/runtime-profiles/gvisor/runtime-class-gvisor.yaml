@@ -1,0 +1,26 @@
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/name: codewire-runtime-profile
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-tier: gvisor
+    codewire.sh/runtime-handler: runsc
+handler: runsc
+# gVisor (`runsc` user-space Sentry kernel, `systrap` platform, #6935):
+# measured on local Kind at ~95 MiB total host RSS across `gvisor_sentry`,
+# `containerd-shim-runsc-v1` and `runsc-gofer`. `podFixed` reserves 100m CPU
+# and 128Mi memory for the scheduler with no `/dev/kvm` requirement.
+overhead:
+  podFixed:
+    cpu: 100m
+    memory: 128Mi
+scheduling:
+  nodeSelector:
+    codewire.sh/gvisor-runtime: "true"
+  tolerations:
+    - key: node.codewire.sh/runtime-candidate
+      operator: Equal
+      value: "true"
+      effect: NoSchedule

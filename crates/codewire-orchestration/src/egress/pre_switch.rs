@@ -23,8 +23,8 @@ use serde_json::Value;
 
 use super::admission::{EGRESS_MODE_BROKER, EGRESS_MODE_LABEL};
 use crate::sandbox::template::{
-    HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, HOSTED_EGRESS_TUN_CONTAINER, RUNTIME_CLASS_RUNC,
-    RUNTIME_CLASS_STANDARD,
+    GVISOR_EGRESS_TUNNEL_CONTAINER, HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
+    HOSTED_EGRESS_TUN_CONTAINER, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
 };
 
 /// A repair or replacement refused because the Sandbox was made before
@@ -99,18 +99,18 @@ fn broker_required(runtime_class_name: &str) -> bool {
 /// (`deployments/k8s/orchestration/warm-pool-authz.yaml`), which
 /// `sandbox::client::egress_migration`'s tests pin.
 fn whole_broker(labelled: bool, fenced: bool, spec: Option<&Value>) -> bool {
-    let tun = spec
+    let runtime_class = spec
         .and_then(|spec| spec.get("runtimeClassName"))
-        .and_then(Value::as_str)
-        == Some(RUNTIME_CLASS_STANDARD)
-        || spec
-            .and_then(|spec| spec.get("initContainers"))
+        .and_then(Value::as_str);
+    let init_has = |name: &str| {
+        spec.and_then(|spec| spec.get("initContainers"))
             .and_then(Value::as_array)
-            .is_some_and(|inits| {
-                inits
-                    .iter()
-                    .any(|init| init["name"] == HOSTED_EGRESS_TUN_CONTAINER)
-            });
+            .is_some_and(|inits| inits.iter().any(|init| init["name"] == name))
+    };
+    let tun = runtime_class == Some(RUNTIME_CLASS_STANDARD)
+        || (runtime_class == Some(RUNTIME_CLASS_GVISOR)
+            && init_has(GVISOR_EGRESS_TUNNEL_CONTAINER))
+        || init_has(HOSTED_EGRESS_TUN_CONTAINER);
     labelled && fenced && tun
 }
 

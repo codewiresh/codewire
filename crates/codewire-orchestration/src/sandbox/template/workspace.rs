@@ -81,6 +81,9 @@ pub(super) fn render_sandbox_blueprint(opts: &TemplateOpts) -> Value {
     if let Some((runtime, egress)) = opts.standard_pod() {
         return build_template_spec(opts, super::standard::pod_spec(opts, runtime, egress));
     }
+    if let Some(egress) = opts.gvisor_pod() {
+        return build_template_spec(opts, super::gvisor::pod_spec(opts, egress));
+    }
     let support_image = opts.effective_support_image();
 
     const ENSURE_USER_CMD: &str = "user_shell=/bin/bash; [ -x /bin/bash ] || user_shell=/bin/sh; grep -q '^[^:]*:[^:]*:1000:' /etc/passwd || echo \"codewire:x:1000:1000:codewire:/home/codewire:${user_shell}\" >> /etc/passwd; grep -q '^[^:]*:[^:]*:1000:' /etc/group || echo 'codewire:x:1000:' >> /etc/group;";
@@ -1080,7 +1083,7 @@ fn bootstrap_resources() -> Value {
     })
 }
 
-fn daemon_init_container(support_image: &str, profile: &str) -> Value {
+pub(super) fn daemon_init_container(support_image: &str, profile: &str) -> Value {
     let mounts = json!([
         { "name": DAEMON_VOLUME, "mountPath": "/codewire/bin" },
         { "name": "codewire-run", "mountPath": "/codewire/run" },
@@ -1461,7 +1464,7 @@ pub(super) fn build_workspace_env(opts: &TemplateOpts) -> Vec<Value> {
     environment
 }
 
-fn shell_quote(value: &str) -> String {
+pub(super) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 

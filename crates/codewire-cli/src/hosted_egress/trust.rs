@@ -22,9 +22,48 @@ use anyhow::Context as _;
 use codewire_access::Interception;
 use codewire_daemon_proto::{
     HOSTED_EGRESS_TRUST_BUNDLE_PATH, HOSTED_EGRESS_TRUST_CA_DIR, HOSTED_EGRESS_TRUST_CA_PATH,
+    HOSTED_EGRESS_TRUST_READY_PATH,
 };
 use codewire_network_session::EgressTrust;
 use codewire_vmm_guest_probe::EgressCaCertificate;
+
+/// Verify the read-only trust files already published by a `gvisor` Pod's
+/// pinned `egress-tunnel` native sidecar (#6935), and mark `interception` when
+/// a CA certificate is present.
+pub(crate) fn verify_sidecar_trust(interception: &mut Option<Interception>) -> anyhow::Result<()> {
+    verify_sidecar_trust_at(
+        interception,
+        Path::new(HOSTED_EGRESS_TRUST_READY_PATH),
+        Path::new(HOSTED_EGRESS_TRUST_CA_PATH),
+    )
+}
+
+fn verify_sidecar_trust_at(
+    interception: &mut Option<Interception>,
+    ready_path: &Path,
+    ca_path: &Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ready_path.is_file(),
+        "gVisor egress sidecar ready marker {} is missing; refusing to serve",
+        ready_path.display()
+    );
+    let ca_text = std::fs::read_to_string(ca_path)
+        .with_context(|| format!("read sidecar egress trust file {}", ca_path.display()))?;
+    let has_cert = ca_text.contains("-----BEGIN CERTIFICATE-----");
+    match (interception.take(), has_cert) {
+        (Some(intercepted), true) => {
+            *interception = Some(intercepted.with_hosted_ca_installed());
+            tracing::info!("gVisor sidecar egress CA verified; launches trust the front door");
+            Ok(())
+        }
+        (Some(_), false) => anyhow::bail!(
+            "this Sandbox is intercepted, but the gVisor egress sidecar installed no CA in {}; refusing to serve",
+            ca_path.display()
+        ),
+        (None, _) => Ok(()),
+    }
+}
 
 /// Install `trust` at the hosted trust paths and mark the bind's
 /// `interception` when it carries a CA.
@@ -239,5 +278,36 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!installed(&interception));
+    }
+
+    #[test]
+    fn sidecar_trust_verifies_ready_marker_and_installed_ca() {
+        let paths = paths();
+        let ready = paths.ca.parent().unwrap().join("ready");
+        let mut no_interception = None;
+        install(&EgressTrust::Ca(ca_der()), &mut no_interception, &paths).unwrap();
+        // Missing ready marker fails closed.
+        let mut interception = intercepted();
+        assert!(verify_sidecar_trust_at(&mut interception, &ready, &paths.ca).is_err());
+        assert!(!installed(&interception));
+        // With ready marker and CA certificate, interception is marked installed.
+        std::fs::write(&ready, b"ready\n").unwrap();
+        verify_sidecar_trust_at(&mut interception, &ready, &paths.ca).unwrap();
+        assert!(installed(&interception));
+    }
+
+    #[test]
+    fn sidecar_trust_fails_closed_when_intercepted_without_ca() {
+        let paths = paths();
+        let ready = paths.ca.parent().unwrap().join("ready");
+        let mut no_interception = None;
+        install(&EgressTrust::None, &mut no_interception, &paths).unwrap();
+        std::fs::write(&ready, b"ready\n").unwrap();
+        let mut interception = intercepted();
+        assert!(verify_sidecar_trust_at(&mut interception, &ready, &paths.ca).is_err());
+        assert!(!installed(&interception));
+        // Non-intercepted bind succeeds with comment-only trust file.
+        let mut plain = None;
+        verify_sidecar_trust_at(&mut plain, &ready, &paths.ca).unwrap();
     }
 }

@@ -34,7 +34,8 @@ pub fn tcp_socket() -> io::Result<TcpSocket> {
 
 /// A UDP socket at `local`, bound to the Pod's interface.
 pub async fn bind_udp(local: SocketAddrV4) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(local).await?;
+    let bind_addr = bind_local_addr(HOSTED_POD_INTERFACE, local);
+    let socket = UdpSocket::bind(bind_addr).await?;
     socket
         .bind_device(Some(HOSTED_POD_INTERFACE.as_bytes()))
         .map_err(|error| refused(HOSTED_POD_INTERFACE, error))?;
@@ -52,7 +53,31 @@ fn tcp_socket_by(interface: &str) -> io::Result<TcpSocket> {
     socket
         .bind_device(Some(interface.as_bytes()))
         .map_err(|error| refused(interface, error))?;
+    if let Some(local_ip) = interface_ipv4(interface) {
+        socket
+            .bind(SocketAddrV4::new(local_ip, 0).into())
+            .map_err(|error| refused(interface, error))?;
+    }
     Ok(socket)
+}
+
+fn bind_local_addr(interface: &str, local: SocketAddrV4) -> SocketAddrV4 {
+    if local.ip().is_unspecified()
+        && let Some(local_ip) = interface_ipv4(interface)
+    {
+        return SocketAddrV4::new(local_ip, local.port());
+    }
+    local
+}
+
+#[cfg(feature = "hosted-routing")]
+fn interface_ipv4(interface: &str) -> Option<std::net::Ipv4Addr> {
+    super::routing::interface_ipv4(interface).ok().flatten()
+}
+
+#[cfg(not(feature = "hosted-routing"))]
+fn interface_ipv4(_interface: &str) -> Option<std::net::Ipv4Addr> {
+    None
 }
 
 fn refused(interface: &str, error: io::Error) -> io::Error {

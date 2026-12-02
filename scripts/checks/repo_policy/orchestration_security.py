@@ -409,16 +409,20 @@ SANDBOX_BROKER_WRITER_VARIABLES = ("broker", "wasBroker", "wholeBroker", "wasWho
 # but for these, which a Sandbox decides for itself; its `broker` reads the
 # same label (SANDBOX_PRE_SWITCH).
 MEMBER_BROKER_SHAPE_GATE = "!variables.addsBroker || ( "
-MEMBER_BROKER_SHAPE_RULES = 9
+MEMBER_BROKER_SHAPE_RULES = 12
 # The whole broker shape: the label, the fence revision annotation, and the
-# TUN init or a standard VM. It must match hollow_broker_mode
-# (crates/codewire-orchestration/src/sandbox/client/egress_migration.rs),
-# whose test pins the same text.
+# TUN init, a standard VM, or a gVisor Pod with egress-tunnel. It must match
+# hollow_broker_mode (crates/codewire-orchestration/src/sandbox/client/
+# egress_migration.rs), whose test pins the same text.
 def whole_broker(side: str, label: str) -> str:
     return (f"variables.{label} && has({side}.spec.podTemplate.metadata.annotations) && "
             f"'codewire.sh/egress-fence-revision' in {side}.spec.podTemplate.metadata.annotations && "
             f"has({side}.spec.podTemplate.spec) && (has({side}.spec.podTemplate.spec.runtimeClassName) && "
             f"{side}.spec.podTemplate.spec.runtimeClassName == 'standard' || "
+            f"has({side}.spec.podTemplate.spec.runtimeClassName) && "
+            f"{side}.spec.podTemplate.spec.runtimeClassName == 'gvisor' && "
+            f"has({side}.spec.podTemplate.spec.initContainers) && "
+            f"{side}.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') || "
             f"has({side}.spec.podTemplate.spec.initContainers) && "
             f"{side}.spec.podTemplate.spec.initContainers.exists(c, c.name == 'hosted-egress-tun'))")
 
@@ -616,7 +620,10 @@ RUN_MOUNT_RULE = (
     f"variables.containers.map(c, has(c.volumeMounts) ? c.volumeMounts.filter(m, {RUN_MOUNT_TOUCHES}) : []) || "
     "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, "
     f"!({RUN_MOUNT_TOUCHES}) || "
-    "dyn(m).all(k, k in ['name', 'mountPath']) && m.name == 'codewire-run' && m.mountPath == '/codewire/run')) && "
+    "dyn(m).all(k, k in ['name', 'mountPath']) && m.name == 'codewire-run' && m.mountPath == '/codewire/run' || "
+    "variables.gvisorTemplate && m.name == 'egress-trust' && m.mountPath == '/codewire/run/egress-trust' && "
+    "(c.name == 'egress-tunnel' && dyn(m).all(k, k in ['name', 'mountPath']) || "
+    "c.name == 'workspace' && dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) && has(m.readOnly) && m.readOnly))) && "
     "variables.pod.containers.exists(c, c.name == 'workspace' && has(c.volumeMounts) && "
     "c.volumeMounts.exists(m, m.name == 'codewire-run' && m.mountPath == '/codewire/run'))"
 )
@@ -690,32 +697,80 @@ HOSTED_EGRESS_FRAGMENTS = [
     # the switch on and always then, mounted at exactly /dev/net by the TUN
     # init and the workspace container only.
     "variables.volumes.all(v, v.name != 'egress-devnet' || "
-    "variables.hostedEgress && !variables.standardTemplate && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) && "
+    "variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) && "
     "dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) && "
     "has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && "
     "has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') && "
     "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-devnet' || "
     "(c.name == 'workspace' || c.name == 'hosted-egress-tun') && "
     "dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) && "
-    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.volumes.exists(v, v.name == 'egress-devnet'))",
+    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.volumes.exists(v, v.name == 'egress-devnet'))",
     # The broker arm's privilege: root only for the TUN init, mount-workspace
-    # ordered before it, and dind from the official DinD image; no added
-    # capability or escalation anywhere.
+    # ordered before it, dind from the official DinD image, and gvisor's pinned
+    # egress-tunnel / codewire-daemon-init; no added capability (except
+    # egress-tunnel NET_ADMIN) or escalation anywhere.
     "variables.pod.initContainers.map(i, i.name).indexOf('mount-workspace') < "
     "variables.pod.initContainers.map(i, i.name).indexOf('hosted-egress-tun')",
     "size(c.securityContext.capabilities.add) == 0",
     # Neither root init container is a sidecar, and a broker template has the TUN init.
     "c.name == 'hosted-egress-tun' && !has(c.restartPolicy) || c.name == 'mount-workspace' && !has(c.restartPolicy) &&",
-    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || has(variables.pod.initContainers) && "
+    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || has(variables.pod.initContainers) && "
     "variables.pod.initContainers.exists(c, c.name == 'hosted-egress-tun'))",
-    # codewire#5602: only a `standard` template goes without the TUN init and
-    # its device; the TUN rule's VM classes still refuse a TUN init under
-    # `standard`.
+    # codewire#5602, #6935: standard and gvisor go without hosted-egress-tun
+    # and egress-devnet; gvisor requires its pinned CAP_NET_ADMIN-only
+    # egress-tunnel native sidecar and rootless workspace without egress JWT.
     "expression: variables.environmentTemplate && has(variables.pod.runtimeClassName) && "
     "variables.pod.runtimeClassName == 'standard' name: standardEnvironment",
     "expression: '!variables.environmentTemplate && has(variables.pod.runtimeClassName) && "
     "variables.pod.runtimeClassName == 'standard'' name: standardPool",
     "expression: variables.standardEnvironment || variables.standardPool name: standardTemplate",
+    "expression: variables.gvisorEnvironment || variables.gvisorPool name: gvisorTemplate",
+    # codewire#6935: `egress-trust` is a Memory-backed emptyDir (`1Mi`) only on
+    # `gvisor` templates with hosted egress on, mounted at `/codewire/run/egress-trust`
+    # rw by `egress-tunnel` and readOnly by `workspace` only.
+    "variables.volumes.all(v, v.name != 'egress-trust' || "
+    "variables.hostedEgress && variables.gvisorTemplate && "
+    "dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) && "
+    "dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) && "
+    "has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && "
+    "has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') && "
+    "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-trust' || "
+    "variables.gvisorTemplate && "
+    "(c.name == 'egress-tunnel' && dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/codewire/run/egress-trust' || "
+    "c.name == 'workspace' && dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) && "
+    "m.mountPath == '/codewire/run/egress-trust' && has(m.readOnly) && m.readOnly))) && "
+    "(!variables.gvisorTemplate || variables.volumes.exists(v, v.name == 'egress-trust'))",
+    # codewire#6935: `egress-tunnel` runs only on gvisor, from the digest-pinned
+    # daemon repository, with exact env names and `/var/run/secrets/codewire/egress` mount.
+    "variables.pod.containers.all(c, c.name != 'egress-tunnel') && "
+    "(!has(variables.pod.initContainers) || "
+    "variables.pod.initContainers.all(c, c.name != 'egress-tunnel' || variables.gvisorTemplate))",
+    "c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') && "
+    "c.image.split('@')[0] in variables.daemonRepositories && "
+    "has(c.command) && c.command == ['/usr/local/bin/cw', '__gvisor-egress-tunnel'] && "
+    "!has(c.args) && !has(c.envFrom) && !has(c.volumeDevices) && "
+    "has(c.env) && size(c.env) == 3 && "
+    "c.env.all(e, e.name in ['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_CLUSTER_DNS_IP', 'CODEWIRE_POD_UID'])",
+    "c.volumeMounts.exists(m, dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) && "
+    "m.name == 'workspace-egress-identity' && m.mountPath == '/var/run/secrets/codewire/egress' && has(m.readOnly) && m.readOnly)",
+    # codewire#6935: root `codewire-daemon-init` on gvisor uses the same digest-pinned
+    # daemon image as `egress-tunnel`, adds no args/env/capabilities/escalation,
+    # and mounts only `codewire-bin` and `codewire-run`.
+    "variables.pod.initContainers.all(c, c.name != 'codewire-daemon-init' || "
+    "(c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') && "
+    "c.image.split('@')[0] in variables.daemonRepositories && "
+    "variables.pod.initContainers.exists(e, e.name == 'egress-tunnel' && e.image == c.image) && "
+    "!has(c.restartPolicy) && !has(c.args) && !has(c.env) && !has(c.envFrom) && !has(c.volumeDevices) && "
+    "has(c.securityContext) && "
+    "!(has(c.securityContext.privileged) && c.securityContext.privileged) && "
+    "has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && "
+    "(!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) && "
+    "has(c.volumeMounts) && size(c.volumeMounts) == 2 && "
+    "c.volumeMounts.all(m, dyn(m).all(k, k in ['name', 'mountPath']) && "
+    "(m.name == 'codewire-bin' && m.mountPath == '/codewire/bin' || "
+    "m.name == 'codewire-run' && m.mountPath == '/codewire/run')) && "
+    "c.volumeMounts.exists(m, m.name == 'codewire-bin') && "
+    "c.volumeMounts.exists(m, m.name == 'codewire-run')))",
     # codewire#5602: the egress mode is a standard template's own, literal,
     # one of two values (guest-carried or broker), and always present on one.
     "variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_VM_EGRESS_MODE' || "
@@ -723,8 +778,8 @@ HOSTED_EGRESS_FRAGMENTS = [
     "variables.standardTemplate && e.value in ['guest-carried', 'broker'])) && "
     "(!variables.standardTemplate || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) && "
     "c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))",
-    # codewire#5602: a standard pool is admitted only in the standard shape.
-    "variables.environmentTemplate || variables.standardPool || "
+    # codewire#5602, #6935: a standard or gvisor pool is admitted only in its shape.
+    "variables.environmentTemplate || variables.standardPool || variables.gvisorPool || "
     "(has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses",
     "!variables.standardPool || size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' && "
     "!has(variables.pod.initContainers) && size(variables.volumes.filter(v, has(v.image))) == 1 &&",

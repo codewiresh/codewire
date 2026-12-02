@@ -12,12 +12,16 @@ pub const RUNTIME_CLASS_CONFIDENTIAL: &str = "confidential";
 /// The node's ordinary handler, with the Pod overhead of the VM process
 /// ([`STANDARD_VMM_CPU_MILLICORES`], [`STANDARD_VMM_MEMORY_MIB`]).
 pub const RUNTIME_CLASS_STANDARD: &str = "standard";
+/// gVisor (`runsc` user-space Sentry kernel) runtime class (#6935).
+pub const RUNTIME_CLASS_GVISOR: &str = "gvisor";
 pub const RUNTIME_PROFILE_NONE: &str = "none";
 pub const RUNTIME_PROFILE_RUNC: &str = "runc";
 pub const RUNTIME_PROFILE_COMMODITY: &str = "commodity";
 pub const RUNTIME_PROFILE_CONFIDENTIAL: &str = "confidential";
 /// Codewire's own VM runtime in the Pod (#5602; `SPEC.md` section 4).
 pub const RUNTIME_PROFILE_STANDARD: &str = "standard";
+/// Organization opt-in, discounted gVisor (`runsc`) runtime profile (#6935).
+pub const RUNTIME_PROFILE_GVISOR: &str = "gvisor";
 /// What a `standard` workspace container's limits hold beyond the user's
 /// size: the VM process and the runtime beside the guest. The request stays
 /// the user's size, and billing subtracts this from the CPU limit, so a
@@ -64,6 +68,12 @@ pub fn validate_managed_runtime_profile(
             spec.docker_mode
         )),
         RUNTIME_PROFILE_STANDARD => Ok(()),
+        // gVisor disallows Docker (`docker_mode: none`); any other mode is refused (#6935).
+        RUNTIME_PROFILE_GVISOR if spec.docker_mode != DOCKER_MODE_NONE => Err(format!(
+            "the gvisor runtime profile does not support Docker; Docker mode {:?} is refused",
+            spec.docker_mode
+        )),
+        RUNTIME_PROFILE_GVISOR => Ok(()),
         RUNTIME_PROFILE_RUNC | RUNTIME_PROFILE_NONE => {
             if allow_diagnostic {
                 Ok(())
@@ -117,6 +127,7 @@ fn runtime_class_for_profile(profile: &str) -> String {
         RUNTIME_PROFILE_COMMODITY => RUNTIME_CLASS_COMMODITY.to_string(),
         RUNTIME_PROFILE_CONFIDENTIAL => RUNTIME_CLASS_CONFIDENTIAL.to_string(),
         RUNTIME_PROFILE_STANDARD => RUNTIME_CLASS_STANDARD.to_string(),
+        RUNTIME_PROFILE_GVISOR => RUNTIME_CLASS_GVISOR.to_string(),
         _ => profile.to_string(),
     }
 }

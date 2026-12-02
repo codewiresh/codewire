@@ -60,6 +60,11 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     // platform dials keep broker mode's literal routes, with no egress loop.
     #[cfg(target_os = "linux")]
     let carried = hosted_egress::guest_carried(config.broker().is_some())?;
+    // A gvisor Pod's pinned `egress-tunnel` native sidecar owns `cwegress0`
+    // and the egress JWT (#6935); `workspace` keeps broker platform dials via
+    // `eth0` and trusts the sidecar's read-only trust files.
+    #[cfg(target_os = "linux")]
+    let sidecar_egress = hosted_egress::sidecar_egress(config.broker().is_some(), carried)?;
     // Either way it carries the daemon, which only a standard guest's can
     // suspend (#5529).
     #[cfg(target_os = "linux")]
@@ -138,6 +143,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                 // Its host key carries the result, which orchestration checks.
                 client.set_guest_carried_self_check(passed);
                 Ok(None)
+            } else if sidecar_egress {
+                Ok(None)
             } else if let Some(egress) = egress {
                 let (trust, handle) =
                     hosted_egress::start(egress, health.unwrap_or_default()).await?;
@@ -195,6 +202,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         serve_bound(BoundServe {
             #[cfg(target_os = "linux")]
             trust,
+            #[cfg(target_os = "linux")]
+            sidecar_egress,
             #[cfg(target_os = "linux")]
             egress_handle,
             #[cfg(target_os = "linux")]
@@ -412,6 +421,8 @@ struct BoundServe {
     #[cfg(target_os = "linux")]
     trust: Option<codewire_network_session::EgressTrust>,
     #[cfg(target_os = "linux")]
+    sidecar_egress: bool,
+    #[cfg(target_os = "linux")]
     egress_handle: Option<hosted_egress::EgressHandle>,
     #[cfg(target_os = "linux")]
     refusal: Option<codewire_daemon::platform_refusal::PlatformRefusal>,
@@ -449,6 +460,8 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         trust,
         #[cfg(target_os = "linux")]
+        sidecar_egress,
+        #[cfg(target_os = "linux")]
         egress_handle,
         #[cfg(target_os = "linux")]
         refusal,
@@ -481,6 +494,8 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
     if let Some(trust) = trust {
         // The egress trust is installed here, before serving (#4001, #6072).
         hosted_egress::install_trust(&trust, &mut daemon_config.interception)?;
+    } else if sidecar_egress {
+        hosted_egress::verify_sidecar_trust(&mut daemon_config.interception)?;
     }
     // Workspace access (#2460): the daemon serves SSH itself, reaching its
     // own gRPC service in-process, and the environment's application ports

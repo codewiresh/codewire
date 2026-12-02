@@ -14,12 +14,16 @@ use super::{EXTENSIONS_API_VERSION, LABEL_ENV_ID, LABEL_TYPE};
 mod credentials;
 mod dind;
 mod encoding;
+mod gvisor;
+#[cfg(test)]
+mod gvisor_tests;
 mod hosted_egress;
 mod identity;
 mod kbs;
 /// The hosted-egress TUN init container, which runs as root from the support
 /// image, and its device volume; the bind's isolation check admits them only
 /// while hosted egress is on.
+pub(crate) use gvisor::EGRESS_TUNNEL_CONTAINER as GVISOR_EGRESS_TUNNEL_CONTAINER;
 pub(crate) use hosted_egress::{
     DEVNET_VOLUME as HOSTED_EGRESS_DEVNET_VOLUME,
     FENCE_REVISION_ANNOTATION as HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
@@ -56,9 +60,9 @@ pub use network::{
 pub use runtime_policy::{
     DOCKER_MODE_GUEST_DIND, DOCKER_MODE_LOCAL_DIND_DIRECT, DOCKER_MODE_NONE,
     DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_COMMODITY_32G,
-    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_NONE,
-    RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
+    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
     STANDARD_VMM_CPU_MILLICORES, commodity_runtime_class, confidential_workspace_storage_class,
     is_commodity_runtime_class, required_workspace_storage_class, runtime_profile_spec,
     validate_managed_runtime_profile,
@@ -588,8 +592,9 @@ impl TemplateOpts {
                     RUNTIME_PROFILE_COMMODITY
                         | RUNTIME_PROFILE_CONFIDENTIAL
                         | RUNTIME_PROFILE_STANDARD
+                        | RUNTIME_PROFILE_GVISOR
                 ),
-                "hosted egress runs only on a VM runtime profile, not {profile:?}"
+                "hosted egress runs only on an isolated runtime profile, not {profile:?}"
             );
             // The gateway Service is where deployment says, read recently.
             crate::egress::gateway_check::verified()?;
@@ -610,11 +615,29 @@ impl TemplateOpts {
         ))
     }
 
+    /// A `gvisor` workspace's hosted egress configuration, `None` on any other
+    /// profile (#6935).
+    pub(crate) fn gvisor_pod(&self) -> Option<&HostedEgressTemplate> {
+        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_GVISOR {
+            return None;
+        }
+        self.hosted_egress.as_ref()
+    }
+
     /// Every check an environment's template passes before it is written.
     pub fn validate_environment_template(&self) -> anyhow::Result<()> {
         self.validate_confidential_storage_manifest()?;
         self.validate_hosted_egress()?;
-        self.validate_standard_runtime()
+        self.validate_standard_runtime()?;
+        self.validate_gvisor_runtime()
+    }
+
+    /// A `gvisor` workspace requires hosted egress and forbids Docker and systemd (#6935).
+    pub fn validate_gvisor_runtime(&self) -> anyhow::Result<()> {
+        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_GVISOR {
+            return Ok(());
+        }
+        gvisor::validate(self)
     }
 
     /// A `standard` workspace renders only with its runtime, with hosted

@@ -91,6 +91,16 @@ pub const HOSTED_EGRESS_TRUST_BUNDLE_PATH: &str = "/codewire/run/egress-trust/ca
 /// which a launch adds to `SSL_CERT_DIR` while GitHub's hosts are bound, so
 /// `gh` trusts the front door beside the image's roots (#4001).
 pub const HOSTED_EGRESS_TRUST_CA_DIR: &str = "/codewire/run/egress-trust/ca.d";
+/// Marker written by the pinned `egress-tunnel` native sidecar in a `gvisor`
+/// Pod once its first self-check has passed and the egress trust files are in
+/// place (#6935). The sidecar's `startupProbe` checks this file so `workspace`
+/// does not start before the tunnel and trust roots are ready.
+pub const HOSTED_EGRESS_TRUST_READY_PATH: &str = "/codewire/run/egress-trust/ready";
+/// Set to `1` on the `workspace` container of a `gvisor` Pod (#6935) when the
+/// pinned `egress-tunnel` native sidecar owns `cwegress0` and the egress JWT,
+/// instructing `cw __hosted-daemon` to keep broker platform dials via `eth0`
+/// and read the read-only trust files without spawning a duplicate TUN loop.
+pub const EGRESS_SIDECAR_ENV: &str = "CODEWIRE_EGRESS_SIDECAR";
 /// Exact projected-token purpose for cw-egress calling orchestration's
 /// `EgressService`. Orchestration accepts it only for
 /// [`EGRESS_NODE_SERVICE_ACCOUNT`] in its own (server) namespace, and reads

@@ -18,6 +18,7 @@
 //! wrong, at the next self-check. Its errors name which part, never what the
 //! kernel read back.
 
+pub mod gvisor;
 mod netlink;
 
 use std::io;
@@ -76,6 +77,47 @@ const IPV6_DISABLED: [&str; 2] = [
     "/proc/sys/net/ipv6/conf/all/disable_ipv6",
     "/proc/sys/net/ipv6/conf/default/disable_ipv6",
 ];
+
+/// The single IPv4 address on `interface`, or `None` when the interface does
+/// not exist or has none. Used by [`super::pod_interface`] and the egress
+/// self-check so sockets bound to the Pod interface also bind its local IPv4
+/// address — required on gVisor's netstack where `SO_BINDTODEVICE` alone does
+/// not override a higher-priority default route in the main table (#6935).
+pub(crate) fn interface_ipv4(interface: &str) -> Result<Option<Ipv4Addr>, io::Error> {
+    let Ok(mut socket) = RouteSocket::open(Instant::now() + VERIFY_BOUND) else {
+        return Ok(None);
+    };
+    let Ok(links) = socket.dump(RouteNetlinkMessage::GetLink(LinkMessage::default())) else {
+        return Ok(None);
+    };
+    let Some(index) = links.iter().find_map(|message| match message {
+        RouteNetlinkMessage::NewLink(link)
+            if link.attributes.iter().any(
+                |attribute| matches!(attribute, LinkAttribute::IfName(name) if name == interface),
+            ) =>
+        {
+            Some(link.header.index)
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let mut request = AddressMessage::default();
+    request.header.family = AddressFamily::Inet;
+    let Ok(addresses) = socket.dump(RouteNetlinkMessage::GetAddress(request)) else {
+        return Ok(None);
+    };
+    Ok(addresses.iter().find_map(|message| match message {
+        RouteNetlinkMessage::NewAddress(address) if address.header.index == index => address
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                AddressAttribute::Local(IpAddr::V4(ip)) => Some(*ip),
+                _ => None,
+            }),
+        _ => None,
+    }))
+}
 
 /// Make the routing, the TUN already created, then read it all back.
 pub fn configure() -> Result<(), RoutingError> {

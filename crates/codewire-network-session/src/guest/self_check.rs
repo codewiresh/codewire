@@ -102,6 +102,13 @@ impl InterfaceProbes {
         socket
             .bind_device(Some(self.interface.as_bytes()))
             .map_err(|_| ProbeError::Setup)?;
+        if matches!(self.dial_target, SocketAddr::V4(_))
+            && let Some(local_ip) = interface_ipv4(&self.interface)
+        {
+            socket
+                .bind(SocketAddr::V4(SocketAddrV4::new(local_ip, 0)))
+                .map_err(|_| ProbeError::Setup)?;
+        }
         socket
             .connect(self.dial_target)
             .await
@@ -111,7 +118,11 @@ impl InterfaceProbes {
 
     async fn query(&self) -> Result<(), ProbeError> {
         let local: SocketAddr = match self.resolver {
-            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V4(_) => (
+                interface_ipv4(&self.interface).unwrap_or(Ipv4Addr::UNSPECIFIED),
+                0,
+            )
+                .into(),
             SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
         };
         let socket = std::net::UdpSocket::bind(local).map_err(|_| ProbeError::Setup)?;
@@ -141,6 +152,18 @@ impl InterfaceProbes {
             }
         }
     }
+}
+
+#[cfg(feature = "hosted-routing")]
+fn interface_ipv4(interface: &str) -> Option<Ipv4Addr> {
+    crate::hosted::routing::interface_ipv4(interface)
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(feature = "hosted-routing"))]
+fn interface_ipv4(_interface: &str) -> Option<Ipv4Addr> {
+    None
 }
 
 /// Where a probe stopped short of an answer.
