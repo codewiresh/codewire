@@ -22,6 +22,21 @@ use zeroize::Zeroizing;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Write the current span's W3C trace context into gRPC metadata for
+/// orchestration's private TLS calls to the credential service
+/// (docs/CONFIGURATION.md, "Tracing"). Never called for an external address.
+pub(crate) fn inject_broker_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
+    let mut headers = axum::http::HeaderMap::new();
+    codewire_server_core::obs::inject_http_headers(&mut headers);
+    for name in ["traceparent", "tracestate"] {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok())
+            && let Ok(parsed) = tonic::metadata::MetadataValue::try_from(value)
+        {
+            metadata.insert(name, parsed);
+        }
+    }
+}
+
 /// The bound Pod's daemon and the credential of exactly that Pod.
 #[derive(Clone)]
 pub(super) struct DaemonTarget {
@@ -152,5 +167,42 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
         drop(peer);
+    }
+
+    #[tokio::test]
+    async fn broker_trace_metadata_propagates_w3c_traceparent_only_when_exporting() {
+        use codewire_server_core::obs::test_support::SpanCapture;
+        use tonic::metadata::MetadataMap;
+
+        let mut off = MetadataMap::new();
+        inject_broker_trace_metadata(&mut off);
+        assert!(off.get("traceparent").is_none());
+
+        let capture = SpanCapture::install("codewire-orchestration").await;
+        let span = tracing::debug_span!(
+            "credential_relay.admit_epoch",
+            otel.name = "credential_relay.admit_epoch",
+            otel.kind = "producer",
+            environment_id = "00000000-0000-0000-0000-000000000001",
+        );
+        let mut metadata = MetadataMap::new();
+        span.in_scope(|| {
+            inject_broker_trace_metadata(&mut metadata);
+        });
+        drop(span);
+
+        let spans = capture.spans();
+        let admit = spans
+            .iter()
+            .find(|s| s.name == "credential_relay.admit_epoch")
+            .expect("producer span exported");
+        let traceparent = metadata
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .expect("traceparent injected into gRPC metadata");
+        assert_eq!(
+            traceparent,
+            format!("00-{}-{}-01", admit.trace_id, admit.span_id)
+        );
     }
 }

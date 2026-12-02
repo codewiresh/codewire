@@ -61,7 +61,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
-codewire-server-core = { workspace = true }
+codewire-server-core = { workspace = true, features = ["otel-test-support"] }
 codewire-tls = { workspace = true, features = ["test-support"] }
 codewire-credential-bridge = { workspace = true, features = ["test-support"] }
 hyper = { workspace = true }

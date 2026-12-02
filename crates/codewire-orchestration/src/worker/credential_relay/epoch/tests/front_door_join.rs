@@ -98,7 +98,10 @@ fn ask(epoch: mpsc::Sender<EpochRequest>) -> tokio::task::JoinHandle<Result<Join
     tokio::spawn(async move {
         let (reply, answer) = oneshot::channel();
         epoch
-            .send(EpochRequest::Join(Join { reply }))
+            .send(EpochRequest::Join(Join {
+                trace_context: codewire_server_core::obs::TraceContext::default(),
+                reply,
+            }))
             .await
             .map_err(|_| Status::unavailable("no epoch"))?;
         answer.await.map_err(|_| Status::unavailable("no epoch"))?
@@ -343,6 +346,7 @@ fn ask_to_sign(
         epoch
             .send(EpochRequest::Sign(Sign {
                 leaf_public_key,
+                trace_context: codewire_server_core::obs::TraceContext::default(),
                 reply,
             }))
             .await

@@ -889,117 +889,132 @@ impl EgressService for EgressConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, AdmitRequest>,
     ) -> ServiceResult<AdmitResponse> {
-        let node = self.state.caller_node(&ctx, CallerUse::NewStream).await?;
-        let request = request.view();
-        let peer: IpAddr = request.peer_ip.parse().map_err(|_| denied())?;
-        if !self.state.allow_start(&node, peer) {
-            tracing::info!(%peer, %node, "egress stream starts limited");
-            return Err(ConnectError::resource_exhausted(
-                "egress stream starts are limited; retry shortly",
-            ));
-        }
-        let identity = self
-            .state
-            .attestation
-            .review_egress_guest(request.guest_token, &self.state.sandbox_namespace)
-            .await
-            .map_err(|error| match error {
-                PodIdentityError::Unavailable => unavailable("review the guest", "TokenReview"),
-                _ => denied(),
-            })?;
-        let guest = GuestPod {
-            namespace: identity.namespace().to_owned(),
-            name: identity.pod_name().to_owned(),
-            uid: identity.pod_uid().to_owned(),
-        };
-        let facts = self
-            .state
-            .attestation
-            .attested_pod(&guest.namespace, &guest.name)
-            .await
-            .map_err(|error| unavailable("read the guest Pod", error))?
-            .ok_or_else(denied)?;
-        admission::admit_guest(
-            guest.reviewed(),
-            &facts,
-            &node,
-            peer,
-            &self.state.sandbox_namespace,
-        )
-        .map_err(|refusal| {
-            tracing::info!(?refusal, pod = %guest.name, "egress stream refused");
-            denied()
-        })?;
-        if request.image_pull {
-            admission::admit_image_pull(&facts).map_err(|refusal| {
-                tracing::info!(?refusal, pod = %guest.name, "image-pull egress stream refused");
+        use tracing::Instrument as _;
+
+        let span = tracing::debug_span!(
+            "egress_service.admit",
+            otel.name = "egress_service.admit",
+            pod_uid = tracing::field::Empty,
+            environment_id = tracing::field::Empty,
+            image_pull = request.view().image_pull,
+        );
+        async move {
+            let node = self.state.caller_node(&ctx, CallerUse::NewStream).await?;
+            let request = request.view();
+            let peer: IpAddr = request.peer_ip.parse().map_err(|_| denied())?;
+            if !self.state.allow_start(&node, peer) {
+                tracing::info!(%peer, %node, "egress stream starts limited");
+                return Err(ConnectError::resource_exhausted(
+                    "egress stream starts are limited; retry shortly",
+                ));
+            }
+            let identity = self
+                .state
+                .attestation
+                .review_egress_guest(request.guest_token, &self.state.sandbox_namespace)
+                .await
+                .map_err(|error| match error {
+                    PodIdentityError::Unavailable => unavailable("review the guest", "TokenReview"),
+                    _ => denied(),
+                })?;
+            let guest = GuestPod {
+                namespace: identity.namespace().to_owned(),
+                name: identity.pod_name().to_owned(),
+                uid: identity.pod_uid().to_owned(),
+            };
+            tracing::Span::current().record("pod_uid", guest.uid.as_str());
+            let facts = self
+                .state
+                .attestation
+                .attested_pod(&guest.namespace, &guest.name)
+                .await
+                .map_err(|error| unavailable("read the guest Pod", error))?
+                .ok_or_else(denied)?;
+            admission::admit_guest(
+                guest.reviewed(),
+                &facts,
+                &node,
+                peer,
+                &self.state.sandbox_namespace,
+            )
+            .map_err(|refusal| {
+                tracing::info!(?refusal, pod = %guest.name, "egress stream refused");
                 denied()
             })?;
-            if self.state.live_binding(&guest).await?.is_some() {
-                tracing::info!(pod = %guest.name, "image-pull egress stream refused for bound Pod");
-                return Err(denied());
+            if request.image_pull {
+                admission::admit_image_pull(&facts).map_err(|refusal| {
+                    tracing::info!(?refusal, pod = %guest.name, "image-pull egress stream refused");
+                    denied()
+                })?;
+                if self.state.live_binding(&guest).await?.is_some() {
+                    tracing::info!(pod = %guest.name, "image-pull egress stream refused for bound Pod");
+                    return Err(denied());
+                }
+                let policy = image_pull_policy()
+                    .map_err(|error| unavailable("compile the image-pull policy", error))?;
+                // Phase 1 image-pull streams never touch front-door host reports
+                // or the Pod's interception trust record; Phase 2 owns both.
+                return connectrpc::Response::ok(AdmitResponse {
+                    pod_uid: guest.uid,
+                    pod_name: guest.name,
+                    assignment: Some(self.state.proto(&Assignment::ImagePull(policy))).into(),
+                    ca_certificate_der: Vec::new(),
+                    ..Default::default()
+                });
             }
-            let policy = image_pull_policy()
-                .map_err(|error| unavailable("compile the image-pull policy", error))?;
-            // Phase 1 image-pull streams never touch front-door host reports
-            // or the Pod's interception trust record; Phase 2 owns both.
-            return connectrpc::Response::ok(AdmitResponse {
+            // What this cw-egress's front door serves (#6290), and whether it
+            // serves bound-secret routes (#4003), kept for the Pod's first bind;
+            // an unreadable report keeps nothing, so that bind waits.
+            match front_door_hosts::reported(
+                request
+                    .front_door_hosts
+                    .iter()
+                    .map(|binding| (binding.host, binding.port, binding.suffix)),
+            ) {
+                Some(hosts) => self
+                    .state
+                    .bindings
+                    .record_front_door_hosts(
+                        &guest.uid,
+                        &front_door_hosts::FrontDoorReport {
+                            hosts,
+                            bound_routes: request.bound_routes,
+                        },
+                    )
+                    .await
+                    .map_err(|_| unavailable("record the front door's hosts", "the binding store"))?,
+                None => {
+                    tracing::warn!(pod = %guest.name, "egress admission reported unreadable front-door hosts")
+                }
+            }
+            let binding = self.state.live_binding(&guest).await?;
+            let binding = self
+                .state
+                .wait_for_interception_decision(&guest, binding, FIRST_BIND_DECISION_WAIT)
+                .await?;
+            // An unbound warm member has no environment policy yet: its lockdown
+            // is the shared template's, and it is assigned nothing of an
+            // environment's. Its watch checks the lockdown before its first
+            // bound assignment.
+            if let Some(binding) = &binding {
+                tracing::Span::current().record("environment_id", binding.environment_id.as_str());
+                self.state.lockdown_applied(&guest, &facts, binding).await?;
+            }
+            let ca_certificate_der = self
+                .state
+                .interception_ca(&guest, &facts, binding.as_ref())
+                .await?;
+            let assignment = self.state.assignment_of(binding).await?;
+            connectrpc::Response::ok(AdmitResponse {
                 pod_uid: guest.uid,
                 pod_name: guest.name,
-                assignment: Some(self.state.proto(&Assignment::ImagePull(policy))).into(),
-                ca_certificate_der: Vec::new(),
+                assignment: Some(self.state.proto(&assignment)).into(),
+                ca_certificate_der,
                 ..Default::default()
-            });
+            })
         }
-        // What this cw-egress's front door serves (#6290), and whether it
-        // serves bound-secret routes (#4003), kept for the Pod's first bind;
-        // an unreadable report keeps nothing, so that bind waits.
-        match front_door_hosts::reported(
-            request
-                .front_door_hosts
-                .iter()
-                .map(|binding| (binding.host, binding.port, binding.suffix)),
-        ) {
-            Some(hosts) => self
-                .state
-                .bindings
-                .record_front_door_hosts(
-                    &guest.uid,
-                    &front_door_hosts::FrontDoorReport {
-                        hosts,
-                        bound_routes: request.bound_routes,
-                    },
-                )
-                .await
-                .map_err(|_| unavailable("record the front door's hosts", "the binding store"))?,
-            None => {
-                tracing::warn!(pod = %guest.name, "egress admission reported unreadable front-door hosts")
-            }
-        }
-        let binding = self.state.live_binding(&guest).await?;
-        let binding = self
-            .state
-            .wait_for_interception_decision(&guest, binding, FIRST_BIND_DECISION_WAIT)
-            .await?;
-        // An unbound warm member has no environment policy yet: its lockdown
-        // is the shared template's, and it is assigned nothing of an
-        // environment's. Its watch checks the lockdown before its first
-        // bound assignment.
-        if let Some(binding) = &binding {
-            self.state.lockdown_applied(&guest, &facts, binding).await?;
-        }
-        let ca_certificate_der = self
-            .state
-            .interception_ca(&guest, &facts, binding.as_ref())
-            .await?;
-        let assignment = self.state.assignment_of(binding).await?;
-        connectrpc::Response::ok(AdmitResponse {
-            pod_uid: guest.uid,
-            pod_name: guest.name,
-            assignment: Some(self.state.proto(&assignment)).into(),
-            ca_certificate_der,
-            ..Default::default()
-        })
+        .instrument(span)
+        .await
     }
 
     async fn watch_assignment(
@@ -1036,21 +1051,35 @@ impl EgressService for EgressConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, ReportEnforcementRequest>,
     ) -> ServiceResult<ReportEnforcementResponse> {
-        let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
+        use tracing::Instrument as _;
+
         let request = request.to_owned_message();
-        let guest = self.state.named_guest(&request.pod_name, &request.pod_uid);
-        self.state.guest_on_node(&guest, &node).await?;
-        let enforcement = wire::enforcement(&request).ok_or_else(invalid_report)?;
-        reports::record_enforcement(&self.state.pool, &guest.uid, &node, &enforcement)
-            .await
-            .map_err(|error| match error {
-                reports::ReportError::Store(error) => {
-                    unavailable("store the enforcement report", error)
-                }
-                // A retry cannot fix it.
-                _ => invalid_report(),
-            })?;
-        connectrpc::Response::ok(ReportEnforcementResponse::default())
+        let span = tracing::debug_span!(
+            "egress_service.report_enforcement",
+            otel.name = "egress_service.report_enforcement",
+            pod_uid = tracing::field::Empty,
+        );
+        async move {
+            let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
+            let guest = self.state.named_guest(&request.pod_name, &request.pod_uid);
+            if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
+                tracing::Span::current().record("pod_uid", tracing::field::display(uid));
+            }
+            self.state.guest_on_node(&guest, &node).await?;
+            let enforcement = wire::enforcement(&request).ok_or_else(invalid_report)?;
+            reports::record_enforcement(&self.state.pool, &guest.uid, &node, &enforcement)
+                .await
+                .map_err(|error| match error {
+                    reports::ReportError::Store(error) => {
+                        unavailable("store the enforcement report", error)
+                    }
+                    // A retry cannot fix it.
+                    _ => invalid_report(),
+                })?;
+            connectrpc::Response::ok(ReportEnforcementResponse::default())
+        }
+        .instrument(span)
+        .await
     }
 
     async fn report_records(
@@ -1058,48 +1087,63 @@ impl EgressService for EgressConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, ReportRecordsRequest>,
     ) -> ServiceResult<ReportRecordsResponse> {
-        let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
+        use tracing::Instrument as _;
+
         let request = request.to_owned_message();
-        let guest = self.state.named_guest(&request.pod_name, &request.pod_uid);
-        self.state.guest_on_node(&guest, &node).await?;
-        if request.records.len() > reports::MAX_RECORDS_PER_REPORT {
-            return Err(invalid_report());
-        }
-        let parsed = request
-            .records
-            .iter()
-            .map(wire::record)
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(invalid_report)?;
-        let mut unknown = 0_u64;
-        let records: Vec<_> = parsed
-            .into_iter()
-            .filter_map(|parsed| match parsed {
-                wire::Parsed::Record(record) => Some(record),
-                wire::Parsed::UnknownReason { count } => {
-                    unknown = unknown.saturating_add(count);
-                    None
+        let span = tracing::debug_span!(
+            "egress_service.report_records",
+            otel.name = "egress_service.report_records",
+            pod_uid = tracing::field::Empty,
+            record_count = request.records.len(),
+        );
+        async move {
+            let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
+            let guest = self.state.named_guest(&request.pod_name, &request.pod_uid);
+            if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
+                tracing::Span::current().record("pod_uid", tracing::field::display(uid));
+            }
+            self.state.guest_on_node(&guest, &node).await?;
+            if request.records.len() > reports::MAX_RECORDS_PER_REPORT {
+                return Err(invalid_report());
+            }
+            let parsed = request
+                .records
+                .iter()
+                .map(wire::record)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(invalid_report)?;
+            let mut unknown = 0_u64;
+            let records: Vec<_> = parsed
+                .into_iter()
+                .filter_map(|parsed| match parsed {
+                    wire::Parsed::Record(record) => Some(record),
+                    wire::Parsed::UnknownReason { count } => {
+                        unknown = unknown.saturating_add(count);
+                        None
+                    }
+                })
+                .collect();
+            if unknown > 0 {
+                tracing::warn!(
+                    pod_uid = %guest.uid,
+                    refusals = unknown,
+                    "egress records dropped: a refusal reason this orchestration doesn't know"
+                );
+            }
+            match reports::record_records(&self.state.pool, &guest.uid, &records).await {
+                // An unbound warm member has no log; its records are dropped.
+                Ok(_) => connectrpc::Response::ok(ReportRecordsResponse::default()),
+                Err(reports::ReportError::Store(error)) => {
+                    Err(unavailable("store the egress records", error))
                 }
-            })
-            .collect();
-        if unknown > 0 {
-            tracing::warn!(
-                pod_uid = %guest.uid,
-                refusals = unknown,
-                "egress records dropped: a refusal reason this orchestration doesn't know"
-            );
-        }
-        match reports::record_records(&self.state.pool, &guest.uid, &records).await {
-            // An unbound warm member has no log; its records are dropped.
-            Ok(_) => connectrpc::Response::ok(ReportRecordsResponse::default()),
-            Err(reports::ReportError::Store(error)) => {
-                Err(unavailable("store the egress records", error))
+                Err(reports::ReportError::Audit(error)) => {
+                    Err(unavailable("record the refusals in the audit log", error))
+                }
+                Err(_) => Err(invalid_report()),
             }
-            Err(reports::ReportError::Audit(error)) => {
-                Err(unavailable("record the refusals in the audit log", error))
-            }
-            Err(_) => Err(invalid_report()),
         }
+        .instrument(span)
+        .await
     }
 
     async fn front_door_session(
@@ -1115,20 +1159,36 @@ impl EgressService for EgressConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, SignInterceptionLeavesRequest>,
     ) -> ServiceResult<SignInterceptionLeavesResponse> {
-        let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
-        let request = request.view();
-        let guest = self.state.named_guest(request.pod_name, request.pod_uid);
-        self.state.guest_on_node(&guest, &node).await?;
-        let Some(binding) = self.state.live_binding(&guest).await? else {
-            return Err(denied());
-        };
-        if !self.state.intercepts(Some(&binding))? {
-            return Err(denied());
+        use tracing::Instrument as _;
+
+        let span = tracing::debug_span!(
+            "egress_service.sign_interception_leaves",
+            otel.name = "egress_service.sign_interception_leaves",
+            pod_uid = tracing::field::Empty,
+            environment_id = tracing::field::Empty,
+        );
+        async move {
+            let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
+            let request = request.view();
+            let guest = self.state.named_guest(request.pod_name, request.pod_uid);
+            if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
+                tracing::Span::current().record("pod_uid", tracing::field::display(uid));
+            }
+            self.state.guest_on_node(&guest, &node).await?;
+            let Some(binding) = self.state.live_binding(&guest).await? else {
+                return Err(denied());
+            };
+            tracing::Span::current().record("environment_id", binding.environment_id.as_str());
+            if !self.state.intercepts(Some(&binding))? {
+                return Err(denied());
+            }
+            let signed = self
+                .state
+                .sign_leaves(&guest, &binding, request.leaf_public_key.to_vec())
+                .await?;
+            connectrpc::Response::ok(signed)
         }
-        let signed = self
-            .state
-            .sign_leaves(&guest, &binding, request.leaf_public_key.to_vec())
-            .await?;
-        connectrpc::Response::ok(signed)
+        .instrument(span)
+        .await
     }
 }

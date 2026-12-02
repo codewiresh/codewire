@@ -114,12 +114,40 @@ impl<S: LeafSigner> Renewal<S> {
     /// Waits until the next ask is due, then asks. Dropping it loses
     /// nothing: the next call waits for the same moment and asks again.
     pub async fn ask(&self) -> Result<IssuedLeaves, CallError> {
+        use tracing::Instrument as _;
+
         if Instant::now() < self.due {
             tokio::time::sleep_until(self.due).await;
         }
-        self.signer
-            .sign(&self.pod_uid, &self.pod_name, &self.public_key)
-            .await
+        // Start the span after sleeping so a 50-minute renewal wait never
+        // holds a span open (docs/CONFIGURATION.md, "Tracing").
+        let span = tracing::debug_span!(
+            "egress.sign_leaves",
+            otel.name = "egress.sign_leaves",
+            otel.kind = "producer",
+            pod_uid = %self.pod_uid,
+            leaves = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+        );
+        async {
+            let result = self
+                .signer
+                .sign(&self.pod_uid, &self.pod_name, &self.public_key)
+                .await;
+            match &result {
+                Ok(issued) => {
+                    tracing::Span::current()
+                        .record("leaves", issued.certificates.len())
+                        .record("outcome", "signed");
+                }
+                Err(_) => {
+                    tracing::Span::current().record("outcome", "error");
+                }
+            }
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     /// `issued` is installed: the next ask is at its `renew_at`, or after

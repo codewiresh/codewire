@@ -33,6 +33,8 @@ pub mod replacement;
 pub mod reporter;
 pub mod settings;
 pub mod supervisor;
+#[cfg(test)]
+mod tracing_tests;
 
 /// The stream's hello and key are the session protocol's, shared with the
 /// guest that dials cw-egress.

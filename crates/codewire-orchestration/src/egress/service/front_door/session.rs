@@ -63,7 +63,10 @@ pub(super) async fn join(
     let (id, epoch) = front_doors.current(key).ok_or_else(no_epoch)?;
     let (reply, joined) = oneshot::channel();
     epoch
-        .send(EpochRequest::Join(Join { reply }))
+        .send(EpochRequest::Join(Join {
+            trace_context: codewire_server_core::obs::TraceContext::current(),
+            reply,
+        }))
         .await
         .map_err(|_| no_epoch())?;
     let joined = tokio::time::timeout(JOIN_TIMEOUT, joined)

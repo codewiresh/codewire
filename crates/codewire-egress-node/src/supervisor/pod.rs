@@ -222,11 +222,22 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
             trust,
             changes,
             events,
+            trace_context,
         } = admitted;
         let started = match Enforcing::of(assignment, pod_uid) {
             // Logged where it was decided; no process is started.
             Err(_) => Err(End::Lost),
             Ok(enforcing) => {
+                use tracing::Instrument as _;
+
+                let start_span = tracing::debug_span!(
+                    "egress.start_pair",
+                    otel.name = "egress.start_pair",
+                    %pod_uid,
+                    environment_id = enforcing.environment.as_deref(),
+                    policy_revision = enforcing.revision,
+                );
+                trace_context.attach_to(&start_span);
                 let spec = PairSpec {
                     pod_uid,
                     pod_name: pod_name.clone(),
@@ -239,7 +250,7 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
                 tokio::select! {
                     () = self.stop.cancelled() => Err(End::Told),
                     () = self.signals.shutdown.cancelled() => Err(shut_down(&self.signals)),
-                    started = self.launch.start(spec) => started
+                    started = self.launch.start(spec).instrument(start_span) => started
                         .map(|pair| (pair, enforcing))
                         .map_err(|error| {
                             tracing::warn!(%pod_uid, %pod_name, %peer, %error, "an egress pair did not start");
@@ -276,7 +287,7 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
                     sent,
                     lost: Lost::default(),
                 }
-                .run()
+                .run(trace_context)
                 .await;
                 // The pair goes first, so a failed check is reported for a
                 // sandbox that already has no egress.
@@ -334,8 +345,8 @@ async fn report_end(
 }
 
 impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
-    async fn run(mut self) -> End {
-        if let Err(end) = self.self_check().await {
+    async fn run(mut self, admission_trace: codewire_server_core::obs::TraceContext) -> End {
+        if let Err(end) = self.self_check(admission_trace).await {
             return end;
         }
         loop {
@@ -388,26 +399,47 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
 
     /// Reports the first assignment enforced, only once the guest's
     /// self-check has passed, then applies whatever changed meanwhile.
-    async fn self_check(&mut self) -> Result<(), End> {
-        let checked = tokio::select! {
-            () = self.stop.cancelled() => return Err(End::Told),
-            () = self.signals.shutdown.cancelled() => return Err(shut_down(self.signals)),
-            checked = tokio::time::timeout(SELF_CHECK_TIMEOUT, self.pair.status()) => checked,
-        };
-        let reason = match checked {
-            Ok(PairStatus::SelfCheckPassed) => None,
-            Ok(PairStatus::SelfCheckFailed(probe)) => Some(probe.code()),
-            // A guest that cannot finish its check sends no result and drops
-            // the stream, so an end here is a failed check, not a disconnect.
-            Ok(PairStatus::Ended) | Err(_) => Some("no_result"),
-            Ok(status @ PairStatus::NoFlow) => return self.on_status(status),
-        };
-        if let Some(reason) = reason {
-            tracing::warn!(pod_uid = %self.pod_uid, reason, "a guest's egress self-check did not pass");
-            return Err(End::Failed(FailureCode::SelfCheckFailed));
+    async fn self_check(
+        &mut self,
+        admission_trace: codewire_server_core::obs::TraceContext,
+    ) -> Result<(), End> {
+        use tracing::Instrument as _;
+
+        let span = tracing::debug_span!(
+            "egress.self_check",
+            otel.name = "egress.self_check",
+            pod_uid = %self.pod_uid,
+            outcome = tracing::field::Empty,
+            reason = tracing::field::Empty,
+        );
+        admission_trace.attach_to(&span);
+        async {
+            let checked = tokio::select! {
+                () = self.stop.cancelled() => return Err(End::Told),
+                () = self.signals.shutdown.cancelled() => return Err(shut_down(self.signals)),
+                checked = tokio::time::timeout(SELF_CHECK_TIMEOUT, self.pair.status()) => checked,
+            };
+            let reason = match checked {
+                Ok(PairStatus::SelfCheckPassed) => None,
+                Ok(PairStatus::SelfCheckFailed(probe)) => Some(probe.code()),
+                // A guest that cannot finish its check sends no result and drops
+                // the stream, so an end here is a failed check, not a disconnect.
+                Ok(PairStatus::Ended) | Err(_) => Some("no_result"),
+                Ok(status @ PairStatus::NoFlow) => return self.on_status(status),
+            };
+            if let Some(reason) = reason {
+                tracing::Span::current()
+                    .record("outcome", "failed")
+                    .record("reason", reason);
+                tracing::warn!(pod_uid = %self.pod_uid, reason, "a guest's egress self-check did not pass");
+                return Err(End::Failed(FailureCode::SelfCheckFailed));
+            }
+            tracing::Span::current().record("outcome", "passed");
+            self.report().await?;
+            self.apply_latest().await
         }
-        self.report().await?;
-        self.apply_latest().await
+        .instrument(span)
+        .await
     }
 
     // `&mut self`: a shared borrow held across the send would need the pair
@@ -423,63 +455,106 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
     /// Sends the broker's report on as records, labelled with what it was
     /// sent. What it cannot carry is counted and logged.
     async fn file_refusals(&mut self, batch: RefusalBatch) -> Result<(), End> {
+        use tracing::Instrument as _;
+
         let broker_rows = batch.dropped;
         let labelled = refusals::label(batch, &self.sent, now_unix_ms());
-        if broker_rows > 0 || labelled.unbound > 0 || labelled.unknown > 0 {
-            let lost = &mut self.lost;
-            lost.broker_rows = lost.broker_rows.saturating_add(broker_rows);
-            lost.unbound = lost.unbound.saturating_add(labelled.unbound);
-            lost.unknown = lost.unknown.saturating_add(labelled.unknown);
-            tracing::warn!(
-                pod_uid = %self.pod_uid,
-                broker_rows,
-                unbound = labelled.unbound,
-                unknown = labelled.unknown,
-                total_broker_rows = lost.broker_rows,
-                total_unbound = lost.unbound,
-                total_unknown = lost.unknown,
-                "egress refusals not reported: rows the broker dropped, or refused under no environment's policy or one never sent"
-            );
+        let record_count = labelled.records.len();
+        let dropped_count = broker_rows
+            .saturating_add(labelled.unbound)
+            .saturating_add(labelled.unknown);
+        let span = tracing::debug_span!(
+            "egress.report_refusals",
+            otel.name = "egress.report_refusals",
+            otel.kind = "producer",
+            pod_uid = %self.pod_uid,
+            record_count,
+            dropped_count,
+        );
+        async move {
+            if broker_rows > 0 || labelled.unbound > 0 || labelled.unknown > 0 {
+                let lost = &mut self.lost;
+                lost.broker_rows = lost.broker_rows.saturating_add(broker_rows);
+                lost.unbound = lost.unbound.saturating_add(labelled.unbound);
+                lost.unknown = lost.unknown.saturating_add(labelled.unknown);
+                tracing::warn!(
+                    pod_uid = %self.pod_uid,
+                    broker_rows,
+                    unbound = labelled.unbound,
+                    unknown = labelled.unknown,
+                    total_broker_rows = lost.broker_rows,
+                    total_unbound = lost.unbound,
+                    total_unknown = lost.unknown,
+                    "egress refusals not reported: rows the broker dropped, or refused under no environment's policy or one never sent"
+                );
+            }
+            if labelled.records.is_empty() {
+                return Ok(());
+            }
+            if self.events.send(PodEvent::Records(labelled.records)).await {
+                Ok(())
+            } else {
+                Err(End::ReporterGone)
+            }
         }
-        if labelled.records.is_empty() {
-            return Ok(());
-        }
-        if self.events.send(PodEvent::Records(labelled.records)).await {
-            Ok(())
-        } else {
-            Err(End::ReporterGone)
-        }
+        .instrument(span)
+        .await
     }
 
     async fn apply_latest(&mut self) -> Result<(), End> {
+        use tracing::Instrument as _;
+
         let latest = self.changes.borrow_and_update().clone();
         let next = match latest {
             // Logged where it was decided.
             Ok(assignment) => Enforcing::of(assignment, self.pod_uid).map_err(|_| End::Lost)?,
             Err(_) => return Err(End::Failed(FailureCode::PolicyDigestMismatch)),
         };
-        match self.enforcing.change_to(&next) {
-            Change::None => return Ok(()),
-            Change::End => return Err(End::Told),
-            Change::Report => {}
-            Change::Replace => {
-                let enforced = self
-                    .pair
-                    .replace(&next.policy)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(pod_uid = %self.pod_uid, %error, "an egress pair did not take its new policy");
-                        End::Lost
-                    })?;
-                if enforced != next.policy.digest() {
-                    tracing::warn!(pod_uid = %self.pod_uid, "an egress broker acknowledged another policy than the one it was sent");
-                    return Err(End::Lost);
+        let change = self.enforcing.change_to(&next);
+        if matches!(change, Change::None) {
+            return Ok(());
+        }
+        let change_label = match change {
+            Change::None => "none",
+            Change::Report => "report",
+            Change::Replace => "replace",
+            Change::End => "end",
+        };
+        let span = tracing::debug_span!(
+            "egress.apply_policy",
+            otel.name = "egress.apply_policy",
+            otel.kind = "consumer",
+            pod_uid = %self.pod_uid,
+            environment_id = next.environment.as_deref(),
+            policy_revision = next.revision,
+            change = change_label,
+        );
+        async move {
+            match change {
+                Change::None => return Ok(()),
+                Change::End => return Err(End::Told),
+                Change::Report => {}
+                Change::Replace => {
+                    let enforced = self
+                        .pair
+                        .replace(&next.policy)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(pod_uid = %self.pod_uid, %error, "an egress pair did not take its new policy");
+                            End::Lost
+                        })?;
+                    if enforced != next.policy.digest() {
+                        tracing::warn!(pod_uid = %self.pod_uid, "an egress broker acknowledged another policy than the one it was sent");
+                        return Err(End::Lost);
+                    }
                 }
             }
+            next.sent_to(&mut self.sent);
+            self.enforcing = next;
+            self.report().await
         }
-        next.sent_to(&mut self.sent);
-        self.enforcing = next;
-        self.report().await
+        .instrument(span)
+        .await
     }
 
     async fn start_draining(&mut self) -> Result<(), End> {

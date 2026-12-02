@@ -27,6 +27,10 @@ codewire-egress-policy = { workspace = true }
 codewire-egress-worker = { workspace = true }
 codewire-network-session = { workspace = true }
 codewire-proto = { workspace = true, features = ["client"] }
+# `otel`: the unconfined cw-egress supervisor exports OpenTelemetry spans when
+# OTEL_EXPORTER_OTLP_ENDPOINT is set; confined children never initialize it
+# (docs/CONFIGURATION.md, "Tracing").
+codewire-server-core = { workspace = true, features = ["otel"] }
 codewire-tls = { workspace = true }
 connectrpc = { workspace = true, features = ["client"] }
 http = { workspace = true }
@@ -43,6 +47,8 @@ x509-parser = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+codewire-server-core = { workspace = true, features = ["otel-test-support"] }
+tempfile = { workspace = true }
 # A test signer's CA and a TLS client that trusts only it, on the front
 # door's own ring-only Rustls.
 rcgen = "0.13"

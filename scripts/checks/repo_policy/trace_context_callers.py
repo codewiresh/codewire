@@ -1,18 +1,22 @@
-"""Our trace context is written into outgoing requests only by the dashboard's transport.
+"""Our trace context is written into outgoing requests only by reviewed internal transports.
 
 `codewire_server_core::obs::inject_http_headers` writes the current span's W3C
-`traceparent` and `tracestate` into a request. The dashboard's transport calls
-it for the services inside the deployment, and nothing else may: a second
-caller could send our trace ids to an outside address or into a user's app
-through the preview proxy (docs/CONFIGURATION.md, "Tracing"; #5628). A new
-caller is reviewed first, then added to CALLERS.
+`traceparent` and `tracestate` into a request. Only the reviewed internal
+service transports listed in CALLERS may call it, and nothing else may: an
+unreviewed caller could send our trace ids to an outside address, a credential
+provider or a user's app through the preview proxy (docs/CONFIGURATION.md,
+"Tracing"; #5628, #5634). A new caller is reviewed first, then added to CALLERS.
 """
 
 from .database_pools import TEST_FILE, production_source
 from .shared import *
 
 DEFINITION_OWNER = "crates/codewire-server-core/src/obs.rs"
-CALLERS = ("crates/codewire-dashboard-web/src/transport.rs",)
+CALLERS = (
+    "crates/codewire-dashboard-web/src/transport.rs",
+    "crates/codewire-egress-node/src/orchestration.rs",
+    "crates/codewire-orchestration/src/worker/credential_relay/connection.rs",
+)
 NAME = re.compile(r"\binject_http_headers\b")
 DEFINITION = re.compile(r"\bfn\s+(inject_http_headers)\b")
 
@@ -33,9 +37,9 @@ def violations_from(sources: dict[str, str]) -> list[str]:
                 seen.add(path)
                 continue
             failures.append(
-                f"{path}:{line_number(production, match.start())}: only the dashboard's "
-                "transport writes our trace context into a request; a new caller is "
-                "reviewed and added to CALLERS first (#5628)")
+                f"{path}:{line_number(production, match.start())}: only reviewed internal "
+                "transports write our trace context into a request; a new caller is "
+                "reviewed and added to CALLERS first (#5628, #5634)")
     failures.extend(
         f"{path}: listed in CALLERS but no longer calls inject_http_headers"
         for path in sorted(set(CALLERS) - seen))
@@ -43,20 +47,21 @@ def violations_from(sources: dict[str, str]) -> list[str]:
 
 
 def self_test() -> None:
-    caller = {CALLERS[0]: "obs::inject_http_headers(&mut parts.headers);"}
+    callers = {path: "obs::inject_http_headers(&mut parts.headers);" for path in CALLERS}
     other = "crates/codewire-orchestration/src/api/preview.rs"
+    stale = {**callers, CALLERS[0]: "fn send() {}"}
     for label, sources, expected in [
-        ("the transport", {**caller}, 0),
-        ("the definition", {**caller, DEFINITION_OWNER: "pub fn inject_http_headers(h: &mut H) {}"}, 0),
-        ("another call in the owner", {**caller, DEFINITION_OWNER: "fn f() { inject_http_headers(&mut h); }"}, 1),
-        ("another crate", {**caller, other: "obs::inject_http_headers(&mut headers);"}, 1),
-        ("an import", {**caller, other: "use codewire_server_core::obs::inject_http_headers;"}, 1),
-        ("a function value", {**caller, other: "headers.map(inject_http_headers)"}, 1),
-        ("comment", {**caller, other: "// inject_http_headers(&mut h)"}, 0),
-        ("string", {**caller, other: 'let s = "inject_http_headers";'}, 0),
-        ("test module", {**caller, other: "#[cfg(test)]\nmod tests { fn f() { inject_http_headers(&mut h); } }"}, 0),
-        ("test file", {**caller, "crates/codewire-orchestration/src/api/preview_trace_tests.rs": "inject_http_headers(&mut h);"}, 0),
-        ("stale caller", {CALLERS[0]: "fn send() {}"}, 1),
+        ("the reviewed callers", {**callers}, 0),
+        ("the definition", {**callers, DEFINITION_OWNER: "pub fn inject_http_headers(h: &mut H) {}"}, 0),
+        ("another call in the owner", {**callers, DEFINITION_OWNER: "fn f() { inject_http_headers(&mut h); }"}, 1),
+        ("another crate", {**callers, other: "obs::inject_http_headers(&mut headers);"}, 1),
+        ("an import", {**callers, other: "use codewire_server_core::obs::inject_http_headers;"}, 1),
+        ("a function value", {**callers, other: "headers.map(inject_http_headers)"}, 1),
+        ("comment", {**callers, other: "// inject_http_headers(&mut h)"}, 0),
+        ("string", {**callers, other: 'let s = "inject_http_headers";'}, 0),
+        ("test module", {**callers, other: "#[cfg(test)]\nmod tests { fn f() { inject_http_headers(&mut h); } }"}, 0),
+        ("test file", {**callers, "crates/codewire-orchestration/src/api/preview_trace_tests.rs": "inject_http_headers(&mut h);"}, 0),
+        ("stale caller", stale, 1),
     ]:
         failures = violations_from(sources)
         assert len(failures) == expected, f"{label}: {failures}"
@@ -77,5 +82,5 @@ def check_trace_context_callers(args: argparse.Namespace) -> int:
         print(f"::error::trace context callers: {failure}", file=sys.stderr)
     if failures:
         return 1
-    print(f"trace context callers: OK ({len(sources)} Rust files, {len(CALLERS)} caller)")
+    print(f"trace context callers: OK ({len(sources)} Rust files, {len(CALLERS)} callers)")
     return 0

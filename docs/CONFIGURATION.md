@@ -754,17 +754,18 @@ changes that rule too.
 ## Tracing
 
 Orchestration (its API and its Temporal worker), the dashboard server, the
-identity service, billing and the coordinator export OpenTelemetry traces over
-OTLP/gRPC when an endpoint is set. Each reads its own environment, so export
-is switched on one service at a time. One environment
+identity service, billing, the coordinator, the credential service (with its
+embedded credential broker) and `cw-egress`'s supervisor export OpenTelemetry
+traces over OTLP/gRPC when an endpoint is set. Each reads its own environment,
+so export is switched on one service at a time. One environment
 create is then one trace: the dashboard request, the orchestration
 `CreateEnvironment` handler, the Temporal signal, and the claim-authority,
 create and setup activities, with the claim, bind, access-ready and setup-phase
 functions, each Kubernetes API request and each Postgres statement as child
 spans. The trace context crosses HTTP and gRPC as the W3C `traceparent` header
 and crosses Temporal inside the signal and activity inputs. No other service
-exports traces, whatever its environment says; the credential service, Mesh
-and the other services only log.
+exports traces, whatever its environment says; Mesh, the UDP relay, DERP and
+`cw-egress`'s confined child processes only log or stay silent.
 
 A sign-in is one trace across the dashboard and the identity service: the
 dashboard sends `traceparent` on every call it makes to the identity service,
@@ -825,10 +826,10 @@ server's share of a slow page reads apart from the network's.
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | The OTLP/gRPC endpoint (a collector or Tempo's OTLP receiver) that a service sends spans to. Unset or empty means no exporter is installed and tracing costs nothing beyond the compiled-in code. Orchestration, the identity service, billing and the coordinator each log one line at startup saying whether export is on, naming the endpoint's scheme, host and port only. | `http://tempo.observability.svc:4317` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | The OTLP/gRPC endpoint (a collector or Tempo's OTLP receiver) that a service sends spans to. Unset or empty means no exporter is installed and tracing costs nothing beyond the compiled-in code. Orchestration, the identity service, billing, the coordinator, the credential service and `cw-egress` each log one line at startup saying whether export is on, naming the endpoint's scheme, host and port only. | `http://tempo.observability.svc:4317` |
 | `OTEL_TRACES_SAMPLER` | No | The standard OpenTelemetry sampler: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Unset means `parentbased_always_on`, every trace. | `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | No | The ratio, from `0.0` to `1.0`, for the two `traceidratio` samplers. Unset means `1.0`. | `0.1` |
-| `OTEL_SERVICE_NAME` | No | Overrides the service name, which is otherwise `codewire-` and the service: `orchestration`, `dashboard`, `idp`, `billing` or `coordinator`. | `codewire-orchestration` |
+| `OTEL_SERVICE_NAME` | No | Overrides the service name, which is otherwise `codewire-` and the service: `orchestration`, `dashboard`, `idp`, `billing`, `coordinator`, `credential-service` or `egress`. | `codewire-orchestration` |
 | `OTEL_RESOURCE_ATTRIBUTES` | No | Extra resource attributes. Set `deployment.environment.name` here; without it the `ENVIRONMENT` variable is used when set. `service.version` is the build's version. | `deployment.environment.name=dev` |
 
 What is exported is fixed in code (`crates/codewire-server-core/src/obs.rs`).
@@ -865,11 +866,14 @@ is the app's to read. Orchestration's preview proxy sends the visitor's
 its own. It starts no span for a preview request and continues no trace from
 one, and no header of a preview request reaches the API's request span.
 
-Our own trace context is written into an outgoing request in one place: the
-dashboard's transport, for its calls to the services inside the deployment
-(`inject_http_headers` in `obs.rs`). A repository check
+Our own trace context is written into an outgoing request in three reviewed
+internal transports only (`inject_http_headers` in `obs.rs`): the dashboard's
+transport for calls to services inside the deployment, orchestration's private
+TLS broker calls to the credential service, and `cw-egress`'s calls to
+orchestration's internal `EgressService`. A repository check
 (`trace-context-callers`) refuses a call from anywhere else, so a new caller is
-reviewed before our trace ids can reach an outside address or a user's app.
+reviewed before our trace ids can reach an outside address, a credential
+provider or a user's app.
 
 A trace starts at an incoming request or a message, never in a background
 loop. A span with no parent is exported only when it is a server span (a
@@ -983,3 +987,49 @@ listener refuses or fails one of the daemon's calls, the daemon logs a line
 with that id; a `not_found` while it waits for its binding is not logged. Each
 of these traces is one call and its statements, so the volume follows binds
 and refreshes.
+
+The credential service exports traces from both its public HTTP/Connect
+listener (port 8086: credential mutations, GitHub repository reads and
+owner-local delegation) and its private TLS gRPC broker listener (port 9443:
+`EnsureInterceptionCa`, `SignInterceptionLeaves`, `CredentialBridge` and
+`FrontDoorBridge`). Calls from the dashboard on port 8086 and from
+orchestration on port 9443 continue the caller's `traceparent`. Streaming RPCs
+(`CredentialBridge` and `FrontDoorBridge`) hold their request span open only
+through admission until response headers start, never for the lifetime of the
+epoch. Each proxied credential delivery on a bridge stream runs inside its own
+server span (`credential_broker.proxy_request`) until response headers start,
+with child phase spans (`broker.authority`, `broker.grants`, `broker.record`,
+`broker.material_read`, `broker.unwrap`, `broker.provider`, `broker.refresh`,
+`broker.token_review`, `broker.ready`, `broker.lease_wait`) so a slow wait can
+be attributed to its phase. Background loops (OAuth keep-alive, interception CA
+sweeps and periodic credential-use flushes) start no root trace. Every span
+attribute on the credential service and broker is a canonical opaque UUID
+(`request_id`, `environment_id`, `pod_uid`), a count (`count`, `host_count`,
+`http.response.status_code`) or a closed static label (`slot`, `route`,
+`phase`, `outcome`, `intercepted`). No span ever carries a secret, a token, a
+credential identifier, an account or owner identity, a placeholder value or
+target host, a certificate, a header or a request body, and no trace header is
+ever sent to an upstream credential provider.
+
+`cw-egress` exports traces only from its unconfined per-node supervisor
+process. Its confined child processes (`__egress-broker`, `__egress-worker` and
+`__egress-front-door`) initialize no OpenTelemetry exporter and gain no new
+socket, thread or syscall; every egress span is emitted by the supervisor and
+by orchestration's `EgressService`, which continues the supervisor's
+`traceparent`. The supervisor emits server/producer/consumer spans for guest
+stream admission (`egress.admit`, continuing into `EgressService.Admit` and
+`EnsureInterceptionCa`), pair start and self-check (`egress.start_pair`,
+`egress.self_check`), policy replacement (`egress.apply_policy`, continuing
+into `ReportEnforcement`), leaf signing (`egress.sign_leaves`, continuing into
+`EgressService.SignInterceptionLeaves` and the credential service's
+`SignInterceptionLeaves`), front-door session setup
+(`egress.open_front_door_session`, continuing into
+`EgressService.FrontDoorSession` and `FrontDoorBridge` until attached, with no
+span held open during the relay) and refusal batch reporting
+(`egress.report_refusals`, continuing into `ReportRecords`). Periodic
+five-minute enforcement refreshes and assignment watch ticks start no root
+trace. Every egress span attribute is an identifier (`pod_uid`,
+`environment_id`), a count (`policy_revision`, `record_count`, `dropped_count`,
+`leaves`) or a closed static label (`purpose`, `change`, `outcome`, `reason`);
+no span carries a guest token, a secret, a placeholder target, a certificate, a
+public key or a traffic destination host or address.

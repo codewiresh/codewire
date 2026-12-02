@@ -14,6 +14,8 @@ mod kind;
 mod ssh;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tracing_tests;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -655,6 +657,7 @@ where
         let private_stop = stop.clone();
         servers.spawn(async move {
             tonic::transport::Server::builder()
+                .layer(codewire_server_core::http::grpc_request_trace_layer())
                 .add_service(grpc)
                 .serve_with_incoming_shutdown(incoming, private_stop.cancelled_owned())
                 .await

@@ -369,6 +369,7 @@ impl Harness {
                 assignment,
                 changes: watched,
                 events: PodEvents::new(events),
+                trace_context: Default::default(),
             })
             .await
             .unwrap();

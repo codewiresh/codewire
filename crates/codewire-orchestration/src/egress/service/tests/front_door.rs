@@ -329,7 +329,7 @@ fn upstream() -> (Joined, Upstream) {
 /// An epoch that answers its first join with `joined`.
 fn serving(mut asked: mpsc::Receiver<EpochRequest>, joined: Joined) {
     tokio::spawn(async move {
-        let EpochRequest::Join(Join { reply }) = asked.recv().await.unwrap() else {
+        let EpochRequest::Join(Join { reply, .. }) = asked.recv().await.unwrap() else {
             panic!("the epoch was asked to join");
         };
         assert!(reply.send(Ok(joined)).is_ok());
@@ -800,7 +800,7 @@ async fn a_successor_whose_join_fails_is_tried_again_after_a_backoff() {
     let (_new_epoch, mut new_asked) = epoch(&front_doors, key());
     let (new_joined, mut new) = upstream();
     live.send_message(&request("a")).await;
-    let EpochRequest::Join(Join { reply }) = new_asked.recv().await.unwrap() else {
+    let EpochRequest::Join(Join { reply, .. }) = new_asked.recv().await.unwrap() else {
         panic!("the epoch was asked to join");
     };
     assert!(reply.send(Err(Status::unavailable("busy"))).is_ok());
@@ -816,7 +816,7 @@ async fn a_successor_whose_join_fails_is_tried_again_after_a_backoff() {
     // After it, the successor is joined and takes the next request.
     tokio::time::sleep(Duration::from_secs(2)).await;
     live.send_message(&request("c")).await;
-    let EpochRequest::Join(Join { reply }) = new_asked.recv().await.unwrap() else {
+    let EpochRequest::Join(Join { reply, .. }) = new_asked.recv().await.unwrap() else {
         panic!("the epoch was asked to join");
     };
     assert!(reply.send(Ok(new_joined)).is_ok());
@@ -1088,7 +1088,7 @@ async fn a_newer_session_for_the_same_pod_replaces_the_older() {
     let (second_joined, mut second) = upstream();
     tokio::spawn(async move {
         for joined in [first_joined, second_joined] {
-            let EpochRequest::Join(Join { reply }) = asked.recv().await.unwrap() else {
+            let EpochRequest::Join(Join { reply, .. }) = asked.recv().await.unwrap() else {
                 panic!("the epoch was asked to join");
             };
             assert!(reply.send(Ok(joined)).is_ok());

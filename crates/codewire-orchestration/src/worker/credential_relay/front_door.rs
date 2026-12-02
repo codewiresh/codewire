@@ -75,23 +75,43 @@ pub(super) async fn serve(
         };
         match request {
             None => return,
-            Some(EpochRequest::Join(Join { reply })) => {
+            Some(EpochRequest::Join(Join {
+                trace_context,
+                reply,
+            })) => {
+                use tracing::Instrument as _;
+
+                let span = tracing::debug_span!(
+                    "credential_relay.join_front_door",
+                    otel.name = "credential_relay.join_front_door",
+                    environment_id = %epoch.environment_id,
+                );
+                trace_context.attach_to(&span);
                 let joined = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => return,
-                    joined = epoch.open(cancellation.child_token()) => joined,
+                    joined = epoch.open(cancellation.child_token()).instrument(span) => joined,
                 };
                 // A session that gave up waiting has nothing to be told.
                 let _ = reply.send(joined);
             }
             Some(EpochRequest::Sign(Sign {
                 leaf_public_key,
+                trace_context,
                 reply,
             })) => {
+                use tracing::Instrument as _;
+
+                let span = tracing::debug_span!(
+                    "credential_relay.sign_interception_leaves",
+                    otel.name = "credential_relay.sign_interception_leaves",
+                    environment_id = %epoch.environment_id,
+                );
+                trace_context.attach_to(&span);
                 let signed = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => return,
-                    signed = epoch.sign(leaf_public_key) => signed,
+                    signed = epoch.sign(leaf_public_key).instrument(span) => signed,
                 };
                 let _ = reply.send(signed);
             }
@@ -119,6 +139,7 @@ impl EpochJoins {
         let body = futures::stream::once(async move { ready }).chain(held(queue, session.clone()));
         let mut request = tonic::Request::new(body);
         *request.metadata_mut() = self.metadata.clone();
+        super::connection::inject_broker_trace_metadata(request.metadata_mut());
         let mut broker = tonic::client::Grpc::new(self.channel.clone())
             .max_decoding_message_size(CREDENTIAL_BRIDGE_MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(CREDENTIAL_BRIDGE_MAX_GRPC_MESSAGE_BYTES);
@@ -161,6 +182,7 @@ impl EpochJoins {
     ) -> Result<SignInterceptionLeavesResponse, Status> {
         let mut request = tonic::Request::new(SignInterceptionLeavesRequest { leaf_public_key });
         *request.metadata_mut() = self.metadata.clone();
+        super::connection::inject_broker_trace_metadata(request.metadata_mut());
         let mut broker = CredentialBrokerServiceClient::new(self.channel.clone());
         tokio::time::timeout(
             self.admission_timeout,

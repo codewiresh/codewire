@@ -9,8 +9,9 @@
 //!   exported over OTLP/gRPC. Trace export is a per-service opt-in in code:
 //!   the shared services image compiles the feature into every binary, and a
 //!   service that calls [`init`] stays log-only whatever its environment says.
-//!   Orchestration, the identity service, billing and the coordinator call
-//!   it (docs/CONFIGURATION.md, "Tracing").
+//!   Orchestration, the identity service, billing, the coordinator, the
+//!   credential service and `cw-egress`'s supervisor call it
+//!   (docs/CONFIGURATION.md, "Tracing").
 //! - [`init_traces_with_logs_from`]: the same trace export, with JSON logs
 //!   from a fixed list of targets only, each at its own level, whatever
 //!   `RUST_LOG` says. It is for the dashboard, which logs nothing else: its
@@ -57,6 +58,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ServiceConfig;
 
+#[cfg(feature = "otel-test-support")]
+pub mod test_support;
+
 static EXPORT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether this process exports traces. False until an initializer installs
@@ -90,7 +94,19 @@ pub fn init_logs() {
 /// is on. Keep the returned guard alive for the life of the process and call
 /// [`TracingGuard::shutdown`] on the way out so queued spans are flushed.
 pub fn init_with_traces(cfg: &ServiceConfig) -> anyhow::Result<TracingGuard> {
-    init_service(&cfg.name, cfg.otlp_endpoint.as_deref(), Logs::All)
+    init_service(&cfg.name, cfg.otlp_endpoint.as_deref(), Logs::All("info"))
+}
+
+/// [`init_with_traces`] for an isolated service that does not load the shared
+/// [`ServiceConfig`] (such as `codewire-credential-service` and `cw-egress`'s
+/// supervisor; docs/CONFIGURATION.md, "Tracing"). Uses `default_log_filter`
+/// when `RUST_LOG` is unset.
+pub fn init_with_traces_for_service(
+    service_name: &str,
+    otlp_endpoint: Option<&str>,
+    default_log_filter: &'static str,
+) -> anyhow::Result<TracingGuard> {
+    init_service(service_name, otlp_endpoint, Logs::All(default_log_filter))
 }
 
 /// [`init_with_traces`]' trace export, with JSON logs written only for
@@ -107,8 +123,8 @@ pub fn init_traces_with_logs_from(
 /// Which log lines a process writes.
 #[derive(Clone, Copy)]
 enum Logs {
-    /// Every target, at `RUST_LOG`'s level (default `info`).
-    All,
+    /// Every target, at `RUST_LOG`'s level (falling back to the given filter).
+    All(&'static str),
     /// Only these targets, each at its level and above.
     Only(&'static [(&'static str, tracing::Level)]),
 }
@@ -128,7 +144,9 @@ where
     use tracing_subscriber::Layer as _;
 
     match logs {
-        Logs::All => json_log_layer_to(writer).with_filter(log_filter()).boxed(),
+        Logs::All(default_filter) => json_log_layer_to(writer)
+            .with_filter(log_filter_with_default(default_filter))
+            .boxed(),
         Logs::Only(targets) => json_log_layer_to(writer)
             .with_filter(targets.iter().fold(
                 tracing_subscriber::filter::Targets::new(),
@@ -139,8 +157,12 @@ where
 }
 
 fn log_filter() -> tracing_subscriber::EnvFilter {
+    log_filter_with_default("info")
+}
+
+fn log_filter_with_default(default: &str) -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default))
 }
 
 fn json_log_layer_to<S, W>(writer: W) -> impl tracing_subscriber::Layer<S>
@@ -243,9 +265,9 @@ fn init_service(
     }
 
     match logs {
-        Logs::All => {
+        Logs::All(default_filter) => {
             tracing_subscriber::registry()
-                .with(log_filter())
+                .with(log_filter_with_default(default_filter))
                 .with(json_log_layer_to(std::io::stdout))
                 .try_init()
                 .ok();
@@ -532,7 +554,7 @@ mod otel {
             spans.and_then(statements)
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "otel-test-support"))]
         pub(super) fn provider(&self) -> &SdkTracerProvider {
             &self.provider
         }
@@ -1951,6 +1973,11 @@ mod tests {
                 service_resource_name("codewire-dashboard"),
                 "codewire-dashboard"
             );
+            assert_eq!(
+                service_resource_name("codewire-credential-service"),
+                "codewire-credential-service"
+            );
+            assert_eq!(service_resource_name("codewire-egress"), "codewire-egress");
             let resource = resource("orchestration");
             let get = |key: &'static str| {
                 resource
@@ -1967,6 +1994,107 @@ mod tests {
                 get("service.version").as_deref(),
                 Some(env!("CARGO_PKG_VERSION"))
             );
+        }
+
+        /// `grpc_request_trace_layer` continues incoming W3C `traceparent`
+        /// headers, answers with `x-codewire-trace-id`, strips query strings
+        /// and ends the span as soon as response headers start so streaming
+        /// RPCs never hold a span open.
+        #[tokio::test]
+        async fn grpc_request_trace_layer_continues_traceparent_and_ends_before_streaming() {
+            use tower::{Layer as _, ServiceExt as _};
+            use tracing_subscriber::layer::SubscriberExt as _;
+
+            let collected = Collected::default();
+            let exporter = super::super::otel::Exporter::with_processor(
+                "codewire-credential-service",
+                opentelemetry_sdk::trace::SimpleSpanProcessor::new(collected.clone()),
+            );
+            let subscriber = tracing_subscriber::registry().with(exporter.layers());
+            let _default = tracing::subscriber::set_default(subscriber);
+            opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+            let _export_active = EXPORT_ACTIVE_TESTS.lock().await;
+            EXPORT_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+
+            let service = crate::http::grpc_request_trace_layer().layer(tower::service_fn(
+                move |_request: http::Request<axum::body::Body>| async move {
+                    let _child = tracing::debug_span!(
+                        "credential_broker.admit_epoch",
+                        otel.name = "credential_broker.admit_epoch",
+                        environment_id = "00000000-0000-0000-0000-000000000001",
+                    )
+                    .entered();
+                    let open_stream =
+                        futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .body(axum::body::Body::from_stream(open_stream))
+                            .unwrap(),
+                    )
+                },
+            ));
+
+            let request = http::Request::post(
+                "/broker.v1.CredentialBrokerService/CredentialBridge?secret=SYNTHETIC_SECRET",
+            )
+            .header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+            let response = service.oneshot(request).await.unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(crate::http::TRACE_ID_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("4bf92f3577b34da6a3ce929d0e0e4736")
+            );
+            // Response stream is still open (`response` not dropped), yet both
+            // spans have already ended and flushed.
+            exporter.provider().force_flush().unwrap();
+            let spans = collected.0.lock().unwrap().clone();
+            drop(response);
+            EXPORT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+
+            let trace_id = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+            let remote_parent = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+            assert_eq!(spans.len(), 2, "{spans:?}");
+            for span in &spans {
+                assert_eq!(span.span_context.trace_id(), trace_id);
+                for kv in &span.attributes {
+                    assert!(
+                        !kv.value.as_str().contains("SYNTHETIC_SECRET"),
+                        "leaked query secret in {kv:?}"
+                    );
+                }
+            }
+            let server = spans
+                .iter()
+                .find(|s| {
+                    s.name.as_ref() == "POST /broker.v1.CredentialBrokerService/CredentialBridge"
+                })
+                .expect("gRPC server span exported");
+            assert_eq!(server.parent_span_id, remote_parent);
+            let child = spans
+                .iter()
+                .find(|s| s.name.as_ref() == "credential_broker.admit_epoch")
+                .expect("broker admission child span exported");
+            assert_eq!(child.parent_span_id, server.span_context.span_id());
+        }
+
+        #[tokio::test]
+        async fn init_with_traces_for_service_without_endpoint_installs_no_exporter() {
+            let guard = init_with_traces_for_service(
+                "codewire-credential-service",
+                None,
+                "info,codewire_credential_broker::timing=info",
+            )
+            .unwrap();
+            assert!(!guard.exporting());
+            guard.shutdown().await;
         }
     }
 }

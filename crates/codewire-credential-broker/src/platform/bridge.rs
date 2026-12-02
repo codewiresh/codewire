@@ -62,6 +62,7 @@ pub use front_door::FrontDoorScope;
 use front_door::{EpochBounds, EpochHandle, Registry as FrontDoorRegistry};
 mod interception;
 pub use interception::{InterceptionCaError, InterceptionCas, LeafRequest, SignedLeaf};
+mod spans;
 
 /// A joined front-door stream with nothing in flight ends after this long;
 /// cw-egress opens another on demand (#4963).
@@ -846,6 +847,7 @@ where
         let session = &provider.session;
         let environment_id =
             Uuid::parse_str(session.context.environment_id.as_str()).map_err(|_| denied())?;
+        tracing::Span::current().record("environment_id", tracing::field::display(environment_id));
         let generation = session.context.environment_generation;
         let expiry = session.identity_expires_at_unix;
         let epoch = Epoch {
@@ -1022,156 +1024,35 @@ where
         &self,
         request: Request<EnsureInterceptionCaRequest>,
     ) -> Result<Response<EnsureInterceptionCaResponse>, Status> {
-        let interception = self.state.interception.clone().ok_or_else(unavailable)?;
-        let (metadata, _, request) = request.into_parts();
-        let caller = self
-            .state
-            .authenticator
-            .authenticate_relay(&metadata)
-            .await
-            .map_err(PlatformBridgeAuthenticationError::status)?;
-        interception
-            .ensure(caller.pod_uid, &request)
-            .await
-            .map(Response::new)
+        spans::in_span(
+            spans::ensure_interception_ca(&request.get_ref().pod_uid),
+            async move {
+                let interception = self.state.interception.clone().ok_or_else(unavailable)?;
+                let (metadata, _, request) = request.into_parts();
+                let caller = self
+                    .state
+                    .authenticator
+                    .authenticate_relay(&metadata)
+                    .await
+                    .map_err(PlatformBridgeAuthenticationError::status)?;
+                interception
+                    .ensure(caller.pod_uid, &request)
+                    .await
+                    .map(Response::new)
+            },
+        )
+        .await
     }
 
     async fn sign_interception_leaves(
         &self,
         request: Request<SignInterceptionLeavesRequest>,
     ) -> Result<Response<SignInterceptionLeavesResponse>, Status> {
-        let interception = self.state.interception.clone().ok_or_else(unavailable)?;
-        let (metadata, _, request) = request.into_parts();
-        // The relay token and the workspace authorization, then the epoch's
-        // handle, as a front-door stream presents them.
-        let authority = self
-            .state
-            .authenticator
-            .authenticate(&metadata)
-            .await
-            .map_err(PlatformBridgeAuthenticationError::status)?;
-        let session = authority.current_session().await.map_err(runtime_status)?;
-        let pod_uid = interception::workspace_pod_uid(&session).ok_or_else(denied)?;
-        let environment_id =
-            Uuid::parse_str(session.context.environment_id.as_str()).map_err(|_| denied())?;
-        let generation = session.context.environment_generation;
-        let presented = EpochHandle::presented(&metadata).ok_or_else(denied)?;
-        let bounds = self
-            .state
-            .front_doors
-            .bounds(environment_id, generation, &presented)?;
-        let grants = self
-            .state
-            .profiles
-            .evaluate_grants(&session.context)
-            .await
-            .map_err(|_| unavailable())?;
-        let projection_config = authority
-            .epoch_projection_config()
-            .await
-            .map_err(runtime_status)?;
-        // A bound secret's hosts, as its Pod's first bind recorded them and
-        // only for a secret its selection holds (#4003).
-        let bound = authority.bound_secrets().await.map_err(runtime_status)?;
-        let hosts = interception_leaf_hosts(&grants, projection_config, &bound);
-        interception
-            .sign(interception::LeavesFor {
-                pod_uid,
-                environment_id,
-                generation,
-                epoch_digest: presented.digest(),
-                epoch_expires_at_unix: bounds.expires_at_unix,
-                public_key: &request.leaf_public_key,
-                hosts: &hosts,
-            })
-            .await
-            .map(Response::new)
-    }
-
-    async fn credential_bridge(
-        &self,
-        request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
-    ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
-        let intercepted = Arc::new(AtomicBool::new(false));
-        let said = Arc::clone(&intercepted);
-        let (stream, expires_at_unix, handle, projected, projection_config) = self
-            .serve(
-                async move {
-                    let (metadata, _, input) = request.into_parts();
-                    // Preserve the private Pod path: no frame consumption, domain
-                    // lookup or material access precedes its existing authenticator.
-                    let authority = self.state.authenticator.authenticate(&metadata).await?;
-                    // Read only on the relay-authenticated stream, after its
-                    // authentication; anything but one exact value refuses the epoch.
-                    let is_intercepted =
-                        self::intercepted(&metadata, self.state.hosted_placeholders)
-                            .ok_or(PlatformBridgeAuthenticationError::Denied)?;
-                    said.store(is_intercepted, Ordering::Release);
-                    Ok((authority, input))
-                },
-                Joinable::Binding(intercepted),
-            )
-            .await?;
-        let mut response = Response::new(stream);
-        for capability in PLATFORM_CREDENTIAL_BRIDGE_CAPABILITIES {
-            response.metadata_mut().append(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
-                tonic::metadata::MetadataValue::from_static(capability),
-            );
-        }
-        // The verified expiry at which this epoch ends, so the relay can
-        // admit the next one first. Not a credential; digits only.
-        response.metadata_mut().insert(
-            codewire_daemon_proto::CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER,
-            tonic::metadata::MetadataValue::from(expires_at_unix),
-        );
-        // For the relay only, and only for an intercepted epoch: the
-        // handle never reaches the daemon or the guest, and the relay
-        // copies the placeholders into the daemon's Open. Exactly one
-        // placeholders value, empty when the binding grants no projected
-        // slot. Neither is logged.
-        if let (Some(handle), Some(placeholders)) = (handle, projected) {
-            response.metadata_mut().insert_bin(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
-                handle.header_value(),
-            );
-            insert_placeholders(response.metadata_mut(), &placeholders)?;
-        }
-        // Hot-synced managed clients and projection selection digest (#6736).
-        if let Some(config) = projection_config {
-            let clients_value = tonic::metadata::MetadataValue::try_from(
-                config.managed_credential_clients.encode(),
-            )
-            .map_err(|_| unavailable())?;
-            response.metadata_mut().insert(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
-                clients_value,
-            );
-            let digest_hex: String = config
-                .projection_selection_sha256
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let digest_value = tonic::metadata::MetadataValue::try_from(digest_hex.as_str())
-                .map_err(|_| unavailable())?;
-            response.metadata_mut().insert(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
-                digest_value,
-            );
-        }
-        Ok(response)
-    }
-
-    async fn front_door_bridge(
-        &self,
-        request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
-    ) -> Result<Response<Self::FrontDoorBridgeStream>, Status> {
-        let permit = self.acquire()?;
-        let (metadata, _, input) = request.into_parts();
-        let deadline = Instant::now() + ADMISSION_TIMEOUT;
-        let joined = tokio::time::timeout_at(deadline, async {
-            // The relay token and the workspace authorization, exactly as the
-            // epoch's own CredentialBridge, before anything else is read.
+        spans::in_span(spans::sign_interception_leaves(), async move {
+            let interception = self.state.interception.clone().ok_or_else(unavailable)?;
+            let (metadata, _, request) = request.into_parts();
+            // The relay token and the workspace authorization, then the epoch's
+            // handle, as a front-door stream presents them.
             let authority = self
                 .state
                 .authenticator
@@ -1179,28 +1060,171 @@ where
                 .await
                 .map_err(PlatformBridgeAuthenticationError::status)?;
             let session = authority.current_session().await.map_err(runtime_status)?;
+            let pod_uid = interception::workspace_pod_uid(&session).ok_or_else(denied)?;
             let environment_id =
                 Uuid::parse_str(session.context.environment_id.as_str()).map_err(|_| denied())?;
             let generation = session.context.environment_generation;
-            // Then the handle, only among this binding's live epochs.
-            let presented =
-                EpochHandle::presented(&metadata).ok_or_else(front_door::handle_refused)?;
-            let scope = FrontDoorScope::Binding {
-                environment_id,
-                generation,
-            };
-            self.join(scope, &presented, input.boxed(), permit).await
+            tracing::Span::current()
+                .record("environment_id", tracing::field::display(environment_id))
+                .record("pod_uid", tracing::field::display(pod_uid));
+            let presented = EpochHandle::presented(&metadata).ok_or_else(denied)?;
+            let bounds = self
+                .state
+                .front_doors
+                .bounds(environment_id, generation, &presented)?;
+            let grants = self
+                .state
+                .profiles
+                .evaluate_grants(&session.context)
+                .await
+                .map_err(|_| unavailable())?;
+            let projection_config = authority
+                .epoch_projection_config()
+                .await
+                .map_err(runtime_status)?;
+            // A bound secret's hosts, as its Pod's first bind recorded them and
+            // only for a secret its selection holds (#4003).
+            let bound = authority.bound_secrets().await.map_err(runtime_status)?;
+            let hosts = interception_leaf_hosts(&grants, projection_config, &bound);
+            tracing::Span::current().record("host_count", hosts.len());
+            interception
+                .sign(interception::LeavesFor {
+                    pod_uid,
+                    environment_id,
+                    generation,
+                    epoch_digest: presented.digest(),
+                    epoch_expires_at_unix: bounds.expires_at_unix,
+                    public_key: &request.leaf_public_key,
+                    hosts: &hosts,
+                })
+                .await
+                .map(Response::new)
         })
         .await
-        .map_err(|_| Status::deadline_exceeded("front-door bridge admission timed out"))??;
-        let mut response = Response::new(joined);
-        for capability in FRONT_DOOR_CAPABILITIES {
-            response.metadata_mut().append(
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
-                tonic::metadata::MetadataValue::from_static(capability),
+    }
+
+    async fn credential_bridge(
+        &self,
+        request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
+    ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
+        spans::in_span(spans::admit_epoch(), async move {
+            let intercepted = Arc::new(AtomicBool::new(false));
+            let said = Arc::clone(&intercepted);
+            let (stream, expires_at_unix, handle, projected, projection_config) = self
+                .serve(
+                    async move {
+                        let (metadata, _, input) = request.into_parts();
+                        // Preserve the private Pod path: no frame consumption, domain
+                        // lookup or material access precedes its existing authenticator.
+                        let authority = self.state.authenticator.authenticate(&metadata).await?;
+                        // Read only on the relay-authenticated stream, after its
+                        // authentication; anything but one exact value refuses the epoch.
+                        let is_intercepted =
+                            self::intercepted(&metadata, self.state.hosted_placeholders)
+                                .ok_or(PlatformBridgeAuthenticationError::Denied)?;
+                        said.store(is_intercepted, Ordering::Release);
+                        tracing::Span::current().record("intercepted", is_intercepted);
+                        Ok((authority, input))
+                    },
+                    Joinable::Binding(intercepted),
+                )
+                .await?;
+            let mut response = Response::new(stream);
+            for capability in PLATFORM_CREDENTIAL_BRIDGE_CAPABILITIES {
+                response.metadata_mut().append(
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
+                    tonic::metadata::MetadataValue::from_static(capability),
+                );
+            }
+            // The verified expiry at which this epoch ends, so the relay can
+            // admit the next one first. Not a credential; digits only.
+            response.metadata_mut().insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER,
+                tonic::metadata::MetadataValue::from(expires_at_unix),
             );
-        }
-        Ok(response)
+            // For the relay only, and only for an intercepted epoch: the
+            // handle never reaches the daemon or the guest, and the relay
+            // copies the placeholders into the daemon's Open. Exactly one
+            // placeholders value, empty when the binding grants no projected
+            // slot. Neither is logged.
+            if let (Some(handle), Some(placeholders)) = (handle, projected) {
+                response.metadata_mut().insert_bin(
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
+                    handle.header_value(),
+                );
+                insert_placeholders(response.metadata_mut(), &placeholders)?;
+            }
+            // Hot-synced managed clients and projection selection digest (#6736).
+            if let Some(config) = projection_config {
+                let clients_value = tonic::metadata::MetadataValue::try_from(
+                    config.managed_credential_clients.encode(),
+                )
+                .map_err(|_| unavailable())?;
+                response.metadata_mut().insert(
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
+                    clients_value,
+                );
+                let digest_hex: String = config
+                    .projection_selection_sha256
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let digest_value = tonic::metadata::MetadataValue::try_from(digest_hex.as_str())
+                    .map_err(|_| unavailable())?;
+                response.metadata_mut().insert(
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
+                    digest_value,
+                );
+            }
+            Ok(response)
+        })
+        .await
+    }
+
+    async fn front_door_bridge(
+        &self,
+        request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
+    ) -> Result<Response<Self::FrontDoorBridgeStream>, Status> {
+        spans::in_span(spans::join_front_door(), async move {
+            let permit = self.acquire()?;
+            let (metadata, _, input) = request.into_parts();
+            let deadline = Instant::now() + ADMISSION_TIMEOUT;
+            let joined = tokio::time::timeout_at(deadline, async {
+                // The relay token and the workspace authorization, exactly as the
+                // epoch's own CredentialBridge, before anything else is read.
+                let authority = self
+                    .state
+                    .authenticator
+                    .authenticate(&metadata)
+                    .await
+                    .map_err(PlatformBridgeAuthenticationError::status)?;
+                let session = authority.current_session().await.map_err(runtime_status)?;
+                let environment_id = Uuid::parse_str(session.context.environment_id.as_str())
+                    .map_err(|_| denied())?;
+                let generation = session.context.environment_generation;
+                tracing::Span::current()
+                    .record("environment_id", tracing::field::display(environment_id));
+                // Then the handle, only among this binding's live epochs.
+                let presented =
+                    EpochHandle::presented(&metadata).ok_or_else(front_door::handle_refused)?;
+                let scope = FrontDoorScope::Binding {
+                    environment_id,
+                    generation,
+                };
+                self.join(scope, &presented, input.boxed(), permit).await
+            })
+            .await
+            .map_err(|_| Status::deadline_exceeded("front-door bridge admission timed out"))??;
+            let mut response = Response::new(joined);
+            for capability in FRONT_DOOR_CAPABILITIES {
+                response.metadata_mut().append(
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER,
+                    tonic::metadata::MetadataValue::from_static(capability),
+                );
+            }
+            Ok(response)
+        })
+        .await
     }
 }
 

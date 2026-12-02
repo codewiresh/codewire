@@ -45,6 +45,7 @@ pub enum EpochRequest {
 
 /// A front-door session asking an epoch for one upstream stream.
 pub struct Join {
+    pub trace_context: codewire_server_core::obs::TraceContext,
     pub reply: oneshot::Sender<Result<Joined, Status>>,
 }
 
@@ -54,6 +55,7 @@ pub struct Join {
 pub struct Sign {
     /// The front door's P-256 public key, a DER SubjectPublicKeyInfo.
     pub leaf_public_key: Vec<u8>,
+    pub trace_context: codewire_server_core::obs::TraceContext,
     pub reply: oneshot::Sender<Result<SignInterceptionLeavesResponse, Status>>,
 }
 

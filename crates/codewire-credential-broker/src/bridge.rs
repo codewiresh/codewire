@@ -34,6 +34,8 @@ mod projection_answer;
 mod relay;
 mod request_body;
 mod ssh;
+#[cfg(test)]
+mod tracing_tests;
 mod websocket;
 mod wire_refusal;
 use login_answer::send_login_response;
@@ -1080,9 +1082,14 @@ where
     E: BrokerRequestExecutor,
     S: CredentialBridgeResponseSink,
 {
+    use tracing::Instrument as _;
+
     let slot = timing::slot_label(&request.capability_slot);
     let route = timing::route_label(&request.route);
     let idle = request_body::response_idle(frames.is_some());
+    // Covers until response headers are ready; response body streaming runs
+    // outside the span (docs/CONFIGURATION.md, "Tracing").
+    let span = timing::proxied_request_span(request_id, slot, route);
     let execute = async {
         match frames {
             None => broker.execute_request(request).await,
@@ -1091,8 +1098,12 @@ where
             }
         }
     };
-    let (response, timings) = timing::measure(crate::credential_uses::scoped(execute)).await;
-    timing::proxied_request(request_id, slot, route, &response, &timings);
+    let (response, timings) = timing::measure(crate::credential_uses::scoped(execute))
+        .instrument(span.clone())
+        .await;
+    timing::record_proxied_request_outcome(&span, &response);
+    span.in_scope(|| timing::proxied_request(request_id, slot, route, &response, &timings));
+    drop(span);
     let response = match response {
         Ok(response) => response,
         Err(error) => return finish_with_failure(sender, request_id.to_owned(), error).await,

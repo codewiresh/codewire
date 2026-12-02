@@ -12,6 +12,7 @@ use codewire_egress_policy::PolicyDigest;
 use codewire_egress_policy::record::EgressRecord;
 use codewire_network_session::EgressTrust;
 use codewire_network_session::NetworkKey;
+use codewire_server_core::obs::TraceContext;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -36,6 +37,9 @@ pub struct AdmittedStream {
     /// channel means the Pod ended.
     pub changes: watch::Receiver<Result<Assignment, AssignmentError>>,
     pub events: PodEvents,
+    /// Trace context from admission so pair start and self-check continue the
+    /// same trace (docs/CONFIGURATION.md, "Tracing").
+    pub trace_context: TraceContext,
 }
 
 /// Why a Pod has no egress though its stream was admitted. The code is what
@@ -76,15 +80,30 @@ pub enum PodEvent {
 
 /// Where the supervisor reports one admitted stream's events.
 #[derive(Clone, Debug)]
-pub struct PodEvents(mpsc::Sender<PodEvent>);
+pub struct PodEvents(PodEventsSink);
+
+#[derive(Clone, Debug)]
+enum PodEventsSink {
+    Plain(mpsc::Sender<PodEvent>),
+    Traced(mpsc::Sender<(PodEvent, TraceContext)>),
+}
 
 impl PodEvents {
     pub fn new(sender: mpsc::Sender<PodEvent>) -> Self {
-        Self(sender)
+        Self(PodEventsSink::Plain(sender))
+    }
+
+    pub(crate) fn with_trace(sender: mpsc::Sender<(PodEvent, TraceContext)>) -> Self {
+        Self(PodEventsSink::Traced(sender))
     }
 
     /// False when the reporter is gone.
     pub(crate) async fn send(&self, event: PodEvent) -> bool {
-        self.0.send(event).await.is_ok()
+        match &self.0 {
+            PodEventsSink::Plain(sender) => sender.send(event).await.is_ok(),
+            PodEventsSink::Traced(sender) => {
+                sender.send((event, TraceContext::current())).await.is_ok()
+            }
+        }
     }
 }

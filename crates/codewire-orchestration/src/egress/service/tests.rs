@@ -2053,6 +2053,7 @@ fn signing_epoch(
         let Some(crate::front_door::EpochRequest::Sign(crate::front_door::Sign {
             leaf_public_key,
             reply,
+            ..
         })) = asked.recv().await
         else {
             panic!("the epoch was asked to sign");

@@ -22,6 +22,9 @@ kubernetes-identity = ["dep:async-trait", "dep:kube", "dep:k8s-openapi", "dep:co
 # transitive tree; services that don't ship traces upstream skip the
 # feature and tracing-subscriber alone handles structured logs.
 otel = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+# Dev/test-only in-memory OTel span capture for verifying propagation and
+# secret-free span attributes across crates. Never enabled in shipped builds.
+otel-test-support = ["otel"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }

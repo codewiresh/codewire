@@ -5,15 +5,22 @@ use codewire_credential_service::runtime::{
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     // Keep the isolated service independent of shared SESSION_SECRET/DB
-    // defaults. Structured diagnostics below contain closed failure classes.
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
-        )
-        .with_current_span(false)
-        .init();
+    // defaults. Structured diagnostics below contain closed failure classes,
+    // and OTLP trace export joins when OTEL_EXPORTER_OTLP_ENDPOINT is set
+    // (docs/CONFIGURATION.md, "Tracing").
+    let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+    let tracing_guard = match codewire_server_core::obs::init_with_traces_for_service(
+        "codewire-credential-service",
+        otlp_endpoint.as_deref(),
+        DEFAULT_LOG_FILTER,
+    ) {
+        Ok(guard) => guard,
+        Err(_) => {
+            codewire_server_core::obs::init_logs();
+            tracing::error!("isolated credential service tracing setup failed");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let result = async {
         // Before any configuration, database or provider material: this
         // process is never dumpable and never writes a core file.
@@ -44,11 +51,13 @@ async fn main() -> std::process::ExitCode {
         .await
     }
     .await;
-    match result {
+    let exit = match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(failure = %error, "isolated credential service stopped");
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    tracing_guard.shutdown().await;
+    exit
 }

@@ -858,10 +858,24 @@ async fn run_epoch_on(
         });
         let lifetime_ends = Instant::now() + lifetime;
         let exchange = async {
-            let response =
-                tokio::time::timeout(BROKER_ADMISSION_TIMEOUT, broker.credential_bridge(request))
-                    .await
-                    .map_err(|_| Some(Unadmitted::BrokerTimeout))?;
+            use tracing::Instrument as _;
+
+            let admit_span = tracing::debug_span!(
+                "credential_relay.admit_epoch",
+                otel.name = "credential_relay.admit_epoch",
+                otel.kind = "producer",
+                environment_id = %config.environment_id,
+                intercepted = config.interception,
+            );
+            admit_span.in_scope(|| {
+                super::connection::inject_broker_trace_metadata(request.metadata_mut());
+            });
+            let response = tokio::time::timeout(
+                BROKER_ADMISSION_TIMEOUT,
+                broker.credential_bridge(request).instrument(admit_span),
+            )
+            .await
+            .map_err(|_| Some(Unadmitted::BrokerTimeout))?;
             let response = refused_to_daemon(response, &prepared, config).await?;
             // Successful TLS/RPC headers certify the broker's dual TokenReview,
             // live Ready Pods, Running DB state, exact generation and real Ready.

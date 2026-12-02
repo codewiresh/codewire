@@ -23,6 +23,11 @@ use crate::{BrokerHttpResponse, BrokerRequestError};
 /// The dedicated tracing target of every timing line.
 pub const TARGET: &str = "codewire_credential_broker::timing";
 
+/// Target of broker phase child spans (docs/CONFIGURATION.md, "Tracing").
+/// Kept separate from [`TARGET`] so `DEBUG` spans stay out of the timing log
+/// filter while still exporting under `codewire*`.
+pub const PHASE_TARGET: &str = "codewire_credential_broker::phase";
+
 /// One measured phase of a proxied request or an epoch admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -50,6 +55,40 @@ pub enum Phase {
     Ready,
     /// One lease's wait for a slot in the service's concurrent-lease budget.
     LeaseWait,
+}
+
+impl Phase {
+    /// Closed static label for this phase, safe for spans and metrics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Grants => "grants",
+            Self::Record => "record",
+            Self::MaterialRead => "material_read",
+            Self::Unwrap => "unwrap",
+            Self::Provider => "provider",
+            Self::Refresh => "refresh",
+            Self::TokenReview => "token_review",
+            Self::Ready => "ready",
+            Self::LeaseWait => "lease_wait",
+        }
+    }
+
+    /// OpenTelemetry span name for this phase (docs/CONFIGURATION.md, "Tracing").
+    pub const fn span_name(self) -> &'static str {
+        match self {
+            Self::Authority => "broker.authority",
+            Self::Grants => "broker.grants",
+            Self::Record => "broker.record",
+            Self::MaterialRead => "broker.material_read",
+            Self::Unwrap => "broker.unwrap",
+            Self::Provider => "broker.provider",
+            Self::Refresh => "broker.refresh",
+            Self::TokenReview => "broker.token_review",
+            Self::Ready => "broker.ready",
+            Self::LeaseWait => "broker.lease_wait",
+        }
+    }
 }
 
 /// Whether a request's material came from its bridge epoch's cache. A
@@ -254,12 +293,61 @@ pub async fn timed<F: Future>(phase: Phase, future: F) -> F::Output {
     timed_count(phase, 1, future).await
 }
 
-/// Await `future` and record it as `count` concurrent runs of `phase`.
+/// Await `future` and record it as `count` concurrent runs of `phase`,
+/// wrapped in a secret-free `DEBUG` child span (docs/CONFIGURATION.md,
+/// "Tracing"). Outside a traced entry-point span, `EntryPointRoots` drops it.
 pub async fn timed_count<F: Future>(phase: Phase, count: u32, future: F) -> F::Output {
+    use tracing::Instrument as _;
+
+    let span = tracing::debug_span!(
+        target: PHASE_TARGET,
+        "broker.phase",
+        otel.name = phase.span_name(),
+        phase = phase.label(),
+        count,
+    );
     let started = Instant::now();
-    let output = future.await;
+    let output = future.instrument(span).await;
     record(phase, count, started.elapsed());
     output
+}
+
+/// Server span for one proxied credential request on a bridge stream, covering
+/// execution until response headers are ready (docs/CONFIGURATION.md,
+/// "Tracing"). Carries only a canonical opaque UUID and closed static labels.
+pub(crate) fn proxied_request_span(
+    request_id: &str,
+    slot: &'static str,
+    route: &'static str,
+) -> tracing::Span {
+    let request_id = Uuid::parse_str(request_id).unwrap_or_default();
+    tracing::debug_span!(
+        target: "codewire_credential_broker::bridge",
+        "credential_broker.proxy_request",
+        otel.name = "credential_broker.proxy_request",
+        otel.kind = "server",
+        request_id = %request_id,
+        slot,
+        route,
+        outcome = tracing::field::Empty,
+        http.response.status_code = tracing::field::Empty,
+    )
+}
+
+/// Record the closed outcome and numeric status on a [`proxied_request_span`].
+pub(crate) fn record_proxied_request_outcome(
+    span: &tracing::Span,
+    result: &Result<BrokerHttpResponse, BrokerRequestError>,
+) {
+    match result {
+        Ok(response) => {
+            span.record("outcome", "response");
+            span.record("http.response.status_code", response.status().as_u16());
+        }
+        Err(error) => {
+            span.record("outcome", error_label(*error));
+        }
+    }
 }
 
 /// Run `future` with a fresh record and return what it recorded. Tasks it
@@ -1045,5 +1133,76 @@ pub(crate) mod tests {
             heard.contains(&("codex", "deadline_passed_before_seal")),
             "{heard:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn phase_spans_export_inside_proxied_request_and_drop_outside_entry_points() {
+        use codewire_server_core::obs::test_support::{SpanCapture, assert_no_secret_in_spans};
+        use tracing::Instrument as _;
+
+        let capture = SpanCapture::install("codewire-credential-service").await;
+
+        // Background phase work without an entry-point span exports nothing.
+        timed(Phase::Unwrap, async {}).await;
+        timed(Phase::Refresh, async {}).await;
+        assert!(capture.spans().is_empty(), "background phase exported");
+
+        // A proxied credential request starts a server span and exports child
+        // phase spans without leaking a non-UUID request_id or secrets.
+        let secret_req_id = "SYNTHETIC_SECRET_BEARER_VALUE";
+        let span = proxied_request_span(
+            secret_req_id,
+            slot_label("openai"),
+            route_label("openai-api"),
+        );
+        async {
+            timed(Phase::Authority, async {}).await;
+            timed(Phase::Record, async {}).await;
+            timed(Phase::MaterialRead, async {
+                timed(Phase::Unwrap, async {}).await;
+            })
+            .await;
+            timed(Phase::Provider, async {}).await;
+        }
+        .instrument(span.clone())
+        .await;
+        let response = BrokerHttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            Box::pin(stream::once(async {
+                Ok(Bytes::from_static(b"SYNTHETIC_RESPONSE_BODY"))
+            })),
+        );
+        record_proxied_request_outcome(&span, &Ok(response));
+        drop(span);
+
+        let spans = capture.spans();
+        assert_no_secret_in_spans(&spans, &[secret_req_id, "SYNTHETIC_RESPONSE_BODY"]);
+        let root = spans
+            .iter()
+            .find(|s| s.name == "credential_broker.proxy_request")
+            .expect("proxied request server span");
+        assert_eq!(root.kind, "Server");
+        assert_eq!(
+            root.attr("request_id"),
+            Some("00000000-0000-0000-0000-000000000000")
+        );
+        assert_eq!(root.attr("slot"), Some("openai"));
+        assert_eq!(root.attr("route"), Some("openai-api"));
+        assert_eq!(root.attr("outcome"), Some("response"));
+        assert_eq!(root.attr("http.response.status_code"), Some("200"));
+        for expected in [
+            "broker.authority",
+            "broker.record",
+            "broker.material_read",
+            "broker.unwrap",
+            "broker.provider",
+        ] {
+            let phase = spans
+                .iter()
+                .find(|s| s.name == expected)
+                .unwrap_or_else(|| panic!("missing phase span {expected}: {spans:?}"));
+            assert_eq!(phase.trace_id, root.trace_id);
+        }
     }
 }

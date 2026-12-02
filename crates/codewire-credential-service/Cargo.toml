@@ -43,7 +43,10 @@ codewire-platform-credentials = { workspace = true, features = ["interception-ca
 codewire-project = { workspace = true }
 codewire-protected-store = { workspace = true, features = ["platform", "ssh-material"] }
 codewire-proto = { workspace = true, optional = true }
-codewire-server-core = { workspace = true, features = ["kubernetes-identity"] }
+# `otel`: public HTTP/Connect mutations, delegation and private broker RPCs
+# export OpenTelemetry spans when OTEL_EXPORTER_OTLP_ENDPOINT is set
+# (docs/CONFIGURATION.md, "Tracing").
+codewire-server-core = { workspace = true, features = ["kubernetes-identity", "otel"] }
 codewire-tls = { workspace = true }
 codewire-workload-secrets = { workspace = true }
 connectrpc = { workspace = true, features = ["axum"], optional = true }
@@ -74,6 +77,7 @@ base64 = { workspace = true }
 codewire-client = { workspace = true }
 codewire-daemon-proto = { workspace = true }
 codewire-protected-store = { workspace = true, features = ["platform-test-support"] }
+codewire-server-core = { workspace = true, features = ["otel-test-support"] }
 flate2 = { workspace = true }
 rcgen = "0.13"
 reqwest = { workspace = true }

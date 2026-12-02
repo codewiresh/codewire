@@ -98,14 +98,46 @@ pub async fn run(
 ) -> SessionTaskError {
     let mut backoff = Backoff::default();
     loop {
-        let (end, attached_for) = match opener.open(pod_uid, pod_name).await {
-            Err(end) => (end, None),
-            Ok(attached) => {
+        // Cover setup only (open + hand-off); the relay runs outside the span
+        // so a long-lived session never holds a trace open (docs/CONFIGURATION.md,
+        // "Tracing").
+        let setup = {
+            use tracing::Instrument as _;
+
+            let span = tracing::debug_span!(
+                "egress.open_front_door_session",
+                otel.name = "egress.open_front_door_session",
+                otel.kind = "producer",
+                pod_uid,
+                outcome = tracing::field::Empty,
+            );
+            async {
+                match opener.open(pod_uid, pod_name).await {
+                    Err(end) => {
+                        tracing::Span::current().record("outcome", end.code());
+                        Ok(Err(end))
+                    }
+                    Ok(attached) => match handed(sessions).await {
+                        Ok(ours) => {
+                            tracing::Span::current().record("outcome", "attached");
+                            Ok(Ok((attached, ours)))
+                        }
+                        Err(error) => {
+                            tracing::Span::current().record("outcome", "hand_failed");
+                            Err(error)
+                        }
+                    },
+                }
+            }
+            .instrument(span)
+            .await
+        };
+        let (end, attached_for) = match setup {
+            Err(error) => return error,
+            Ok(Err(end)) => (end, None),
+            Ok(Ok((attached, ours))) => {
                 let started = Instant::now();
-                let end = match handed(sessions).await {
-                    Ok(ours) => relay(attached, ours).await,
-                    Err(error) => return error,
-                };
+                let end = relay(attached, ours).await;
                 (end, Some(started.elapsed()))
             }
         };

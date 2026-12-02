@@ -49,6 +49,7 @@ impl EgressServiceState {
         epoch
             .send(EpochRequest::Sign(Sign {
                 leaf_public_key,
+                trace_context: codewire_server_core::obs::TraceContext::current(),
                 reply,
             }))
             .await

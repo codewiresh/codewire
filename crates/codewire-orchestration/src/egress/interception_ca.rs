@@ -73,6 +73,7 @@ impl InterceptionCaSource for RelayInterceptionCas {
                 pod_name: pod_name.to_owned(),
             });
             request.metadata_mut().insert("authorization", bearer);
+            crate::worker::credential_relay::inject_broker_trace_metadata(request.metadata_mut());
             CredentialBrokerServiceClient::new(channel)
                 .ensure_interception_ca(request)
                 .await

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use codewire_proto::codewire::internal::v1::EgressRecord as WireRecord;
+use codewire_server_core::obs::TraceContext;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -81,6 +82,7 @@ enum Message {
         pod: Uuid,
         admission: u64,
         event: PodEvent,
+        trace_context: TraceContext,
     },
 }
 
@@ -113,21 +115,22 @@ impl Reporter {
             name,
             admission,
         });
-        let (sender, mut events) = mpsc::channel(EVENTS_PER_ADMISSION);
+        let (sender, mut events) = mpsc::channel::<(PodEvent, TraceContext)>(EVENTS_PER_ADMISSION);
         let messages = self.messages.clone();
         tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
+            while let Some((event, trace_context)) = events.recv().await {
                 let message = Message::Event {
                     pod,
                     admission,
                     event,
+                    trace_context,
                 };
                 if messages.send(message).is_err() {
                     return;
                 }
             }
         });
-        PodEvents::new(sender)
+        PodEvents::with_trace(sender)
     }
 }
 
@@ -136,6 +139,9 @@ struct PodState {
     admission: u64,
     last: Option<Enforcement>,
     records: Vec<WireRecord>,
+    /// Most recent refusal batch's trace context, carried to the next
+    /// `ReportRecords` flush (docs/CONFIGURATION.md, "Tracing").
+    records_trace: TraceContext,
 }
 
 async fn report<R: Reports>(sink: Arc<R>, mut inbox: mpsc::UnboundedReceiver<Message>) {
@@ -156,7 +162,8 @@ async fn report<R: Reports>(sink: Arc<R>, mut inbox: mpsc::UnboundedReceiver<Mes
             _ = refresh.tick() => {
                 for (pod, state) in &pods {
                     if let Some(last) = &state.last {
-                        send_enforcement(&*sink, pod, &state.name, last).await;
+                        // Periodic refresh starts no trace (docs/CONFIGURATION.md, "Tracing").
+                        send_enforcement(&*sink, pod, &state.name, last, &TraceContext::default()).await;
                     }
                 }
             }
@@ -179,6 +186,7 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                 admission,
                 last: None,
                 records: Vec::new(),
+                records_trace: TraceContext::default(),
             });
             if admission >= state.admission {
                 // The newer stream reports for itself; the older pair's last
@@ -192,6 +200,7 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
             pod,
             admission,
             event,
+            trace_context,
         } => {
             let Some(state) = pods.get_mut(&pod) else {
                 return;
@@ -203,14 +212,14 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
             match event {
                 PodEvent::Enforced { revision, digest } => {
                     let enforced = Enforcement::Enforced { revision, digest };
-                    send_enforcement(sink, &pod, &state.name, &enforced).await;
+                    send_enforcement(sink, &pod, &state.name, &enforced, &trace_context).await;
                     state.last = Some(enforced);
                 }
                 PodEvent::FailedClosed(code) => {
                     let failed = Enforcement::FailedClosed {
                         detail: code.code(),
                     };
-                    send_enforcement(sink, &pod, &state.name, &failed).await;
+                    send_enforcement(sink, &pod, &state.name, &failed, &trace_context).await;
                     state.last = Some(failed);
                 }
                 PodEvent::Records(records) => {
@@ -218,6 +227,9 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                     let refused = records.len() - wire.len();
                     if refused > 0 {
                         tracing::warn!(pod = %pod, refused, "egress records orchestration would refuse were not sent");
+                    }
+                    if !trace_context.is_empty() {
+                        state.records_trace = trace_context;
                     }
                     state.records.extend(wire);
                     let over = state.records.len().saturating_sub(RECORDS_WAITING);
@@ -235,7 +247,14 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                     // another cw-egress's to report.
                     let failed = matches!(state.last, Some(Enforcement::FailedClosed { .. }));
                     if !moved && !failed {
-                        send_enforcement(sink, &pod, &state.name, &Enforcement::Disconnected).await;
+                        send_enforcement(
+                            sink,
+                            &pod,
+                            &state.name,
+                            &Enforcement::Disconnected,
+                            &trace_context,
+                        )
+                        .await;
                     }
                 }
             }
@@ -243,20 +262,56 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
     }
 }
 
-async fn send_enforcement<R: Reports>(sink: &R, pod: &Uuid, name: &str, enforcement: &Enforcement) {
-    if let Err(error) = sink.enforcement(&pod.to_string(), name, enforcement).await {
-        // The next change or refresh reports it again.
-        tracing::warn!(pod = %pod, %error, "reporting enforcement to orchestration failed");
+async fn send_enforcement<R: Reports>(
+    sink: &R,
+    pod: &Uuid,
+    name: &str,
+    enforcement: &Enforcement,
+    trace_context: &TraceContext,
+) {
+    use tracing::Instrument as _;
+
+    let send = async {
+        if let Err(error) = sink.enforcement(&pod.to_string(), name, enforcement).await {
+            // The next change or refresh reports it again.
+            tracing::warn!(pod = %pod, %error, "reporting enforcement to orchestration failed");
+        }
+    };
+    if trace_context.is_empty() {
+        send.await;
+    } else {
+        let span = tracing::debug_span!(
+            "egress.report_enforcement",
+            otel.name = "egress.report_enforcement",
+            pod_uid = %pod,
+        );
+        trace_context.attach_to(&span);
+        send.instrument(span).await;
     }
 }
 
 async fn send_records<R: Reports>(sink: &R, pod: &Uuid, state: &mut PodState) {
+    use tracing::Instrument as _;
+
+    let trace_context = std::mem::take(&mut state.records_trace);
     while !state.records.is_empty() {
         let batch: Vec<WireRecord> = state
             .records
             .drain(..state.records.len().min(RECORDS_PER_CALL))
             .collect();
-        if let Err(error) = sink.records(&pod.to_string(), &state.name, batch).await {
+        let record_count = batch.len();
+        let span = tracing::debug_span!(
+            "egress.flush_records",
+            otel.name = "egress.flush_records",
+            pod_uid = %pod,
+            record_count,
+        );
+        trace_context.attach_to(&span);
+        if let Err(error) = sink
+            .records(&pod.to_string(), &state.name, batch)
+            .instrument(span)
+            .await
+        {
             tracing::warn!(pod = %pod, %error, "reporting egress records to orchestration failed");
             return;
         }

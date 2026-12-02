@@ -22,13 +22,42 @@ pub const STREAM_PORT: u16 = 8089;
 const ADMITTED_QUEUE: usize = 64;
 
 /// Runs the node service; returns when it has drained and shut down.
+///
+/// Only the unconfined supervisor reaches this function; confined children
+/// (`crate::children::run_child`) never initialize an exporter and gain no
+/// socket, thread or syscall (docs/CONFIGURATION.md, "Tracing").
 pub fn run() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cw-egress could not start its runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async {
+        let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+        let tracing_guard = match codewire_server_core::obs::init_with_traces_for_service(
+            "codewire-egress",
+            otlp_endpoint.as_deref(),
+            "info",
+        ) {
+            Ok(guard) => guard,
+            Err(error) => {
+                codewire_server_core::obs::init_logs();
+                tracing::error!(%error, "cw-egress tracing setup failed");
+                return ExitCode::FAILURE;
+            }
+        };
+        let exit = start().await;
+        tracing_guard.shutdown().await;
+        exit
+    })
+}
+
+async fn start() -> ExitCode {
     let settings = match NodeSettings::from_env() {
         Ok(settings) => settings,
         Err(error) => {
@@ -45,17 +74,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::error!(%error, "cw-egress could not start its runtime");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(serve(settings, image))
+    serve(settings, image).await
 }
 
 async fn serve(settings: NodeSettings, image: OwnImage) -> ExitCode {

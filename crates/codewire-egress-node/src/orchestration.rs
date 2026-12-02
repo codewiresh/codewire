@@ -238,9 +238,24 @@ impl Orchestration {
         let mut value = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
             .map_err(|_| CallError::Unavailable("egress-node token".into()))?;
         value.set_sensitive(true);
-        CallOptions::default()
+        let mut options = CallOptions::default()
             .try_with_header(AUTHORIZATION, value)
-            .map_err(|_| CallError::Unavailable("egress-node token".into()))
+            .map_err(|_| CallError::Unavailable("egress-node token".into()))?;
+        // Propagate the current span's W3C traceparent to orchestration's
+        // internal EgressService only (docs/CONFIGURATION.md, "Tracing").
+        let mut trace_headers = http::HeaderMap::new();
+        codewire_server_core::obs::inject_http_headers(&mut trace_headers);
+        for (name, value) in &trace_headers {
+            if let Ok(updated) = options.clone().try_with_header(name.clone(), value.clone()) {
+                options = updated;
+            }
+        }
+        Ok(options)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn options_for_test(&self) -> Result<CallOptions, CallError> {
+        self.options()
     }
 
     /// Asks orchestration to admit a guest's stream from `peer`.

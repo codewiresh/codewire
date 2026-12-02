@@ -123,93 +123,132 @@ async fn admit_one<A: Admits>(
     reporter: Reporter,
     admitted: mpsc::Sender<AdmittedStream>,
 ) {
-    let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut stream)).await {
-        Ok(Ok(hello)) => hello,
-        Ok(Err(hello::HelloError::Version(version))) => {
-            tracing::info!(%peer, version, "a guest stream speaks a session version cw-egress does not accept");
-            // The guest learns why only if the answer arrives; it is closed
-            // either way.
-            let _ = tokio::time::timeout(HELLO_TIMEOUT, stream.write_all(&VERSION_ANSWER)).await;
-            return;
-        }
-        _ => {
-            tracing::info!(%peer, "a guest stream sent no valid hello");
-            return;
-        }
-    };
-    let admission = match admits.admit(&hello.token, peer.ip(), hello.purpose).await {
-        Ok(admission) => admission,
-        Err(error) => {
-            tracing::info!(%peer, %error, "orchestration did not admit a guest stream");
-            return;
-        }
-    };
-    let (assignment, pod_uid) = match (admission.assignment, Uuid::parse_str(&admission.pod_uid)) {
-        (Ok(assignment), Ok(pod_uid)) => (assignment, pod_uid),
-        (Err(error), _) => {
-            tracing::warn!(%peer, pod = %admission.pod_uid, %error, "an admitted Pod's assignment does not parse");
-            return;
-        }
-        (_, Err(_)) => {
-            tracing::warn!(%peer, "orchestration admitted a stream without a Pod UID");
-            return;
-        }
-    };
-    // An ImagePull hello may only carry an ImagePull assignment, and a Workload
-    // hello must never carry an ImagePull assignment.
-    let purpose_matches = matches!(
-        (hello.purpose, &assignment),
-        (StreamPurpose::ImagePull, Assignment::ImagePull { .. })
-            | (
-                StreamPurpose::Workload,
-                Assignment::Unbound { .. } | Assignment::Bound { .. }
-            )
+    use tracing::Instrument as _;
+
+    let span = tracing::debug_span!(
+        "egress.admit",
+        otel.name = "egress.admit",
+        otel.kind = "server",
+        purpose = tracing::field::Empty,
+        pod_uid = tracing::field::Empty,
+        environment_id = tracing::field::Empty,
+        outcome = tracing::field::Empty,
     );
-    if !purpose_matches {
-        tracing::warn!(%peer, %pod_uid, purpose = ?hello.purpose, "assignment did not match stream purpose");
-        return;
+    async move {
+        let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut stream)).await {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(hello::HelloError::Version(version))) => {
+                tracing::Span::current().record("outcome", "unsupported_version");
+                tracing::info!(%peer, version, "a guest stream speaks a session version cw-egress does not accept");
+                // The guest learns why only if the answer arrives; it is closed
+                // either way.
+                let _ = tokio::time::timeout(HELLO_TIMEOUT, stream.write_all(&VERSION_ANSWER)).await;
+                return;
+            }
+            _ => {
+                tracing::Span::current().record("outcome", "invalid_hello");
+                tracing::info!(%peer, "a guest stream sent no valid hello");
+                return;
+            }
+        };
+        let purpose = match hello.purpose {
+            StreamPurpose::Workload => "workload",
+            StreamPurpose::ImagePull => "image_pull",
+        };
+        tracing::Span::current().record("purpose", purpose);
+        let admission = match admits.admit(&hello.token, peer.ip(), hello.purpose).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::Span::current().record("outcome", "refused");
+                tracing::info!(%peer, %error, "orchestration did not admit a guest stream");
+                return;
+            }
+        };
+        let (assignment, pod_uid) = match (admission.assignment, Uuid::parse_str(&admission.pod_uid)) {
+            (Ok(assignment), Ok(pod_uid)) => (assignment, pod_uid),
+            (Err(error), _) => {
+                tracing::Span::current().record("outcome", "invalid_assignment");
+                tracing::warn!(%peer, pod = %admission.pod_uid, %error, "an admitted Pod's assignment does not parse");
+                return;
+            }
+            (_, Err(_)) => {
+                tracing::Span::current().record("outcome", "missing_pod_uid");
+                tracing::warn!(%peer, "orchestration admitted a stream without a Pod UID");
+                return;
+            }
+        };
+        tracing::Span::current().record("pod_uid", tracing::field::display(pod_uid));
+        if let Assignment::Bound { environment_id, .. } = &assignment {
+            tracing::Span::current().record("environment_id", environment_id.as_str());
+        }
+        // An ImagePull hello may only carry an ImagePull assignment, and a Workload
+        // hello must never carry an ImagePull assignment.
+        let purpose_matches = matches!(
+            (hello.purpose, &assignment),
+            (StreamPurpose::ImagePull, Assignment::ImagePull { .. })
+                | (
+                    StreamPurpose::Workload,
+                    Assignment::Unbound { .. } | Assignment::Bound { .. }
+                )
+        );
+        if !purpose_matches {
+            tracing::Span::current().record("outcome", "purpose_mismatch");
+            tracing::warn!(%peer, %pod_uid, purpose = ?hello.purpose, "assignment did not match stream purpose");
+            return;
+        }
+        let Ok(node_nonce) = nonce() else {
+            tracing::Span::current().record("outcome", "nonce_failed");
+            tracing::warn!(%peer, "no nonce could be drawn for a guest stream");
+            return;
+        };
+        let key = match stream_key(&StreamKeyInput {
+            token: &hello.token,
+            guest_nonce: &hello.nonce,
+            node_nonce: &node_nonce,
+            pod_uid,
+        }) {
+            Ok(key) => key,
+            Err(_) => {
+                tracing::Span::current().record("outcome", "key_failed");
+                return;
+            }
+        };
+        let answer = encode_answer(&node_nonce);
+        let answered = tokio::time::timeout(HELLO_TIMEOUT, stream.write_all(&answer)).await;
+        if !matches!(answered, Ok(Ok(()))) {
+            tracing::Span::current().record("outcome", "answer_failed");
+            return;
+        }
+        tracing::Span::current().record("outcome", "admitted");
+        // The watch starts from the assignment `Admit` returned and runs
+        // outside this span so it never holds the admission trace open.
+        let (changes, assignment_changes) = watch::channel(Ok(assignment.clone()));
+        tokio::spawn(follow_assignment(
+            admits,
+            admission.pod_uid,
+            admission.pod_name.clone(),
+            hello.purpose,
+            changes,
+        ));
+        let events = reporter.admit(pod_uid, admission.pod_name.clone());
+        let trace_context = codewire_server_core::obs::TraceContext::current();
+        let stream_admitted = AdmittedStream {
+            pod_uid,
+            pod_name: admission.pod_name,
+            peer,
+            stream,
+            key,
+            assignment,
+            trust: admission.trust,
+            changes: assignment_changes,
+            events,
+            trace_context,
+        };
+        // A supervisor that stopped taking streams closes the guest's.
+        let _ = admitted.send(stream_admitted).await;
     }
-    let Ok(node_nonce) = nonce() else {
-        tracing::warn!(%peer, "no nonce could be drawn for a guest stream");
-        return;
-    };
-    let key = match stream_key(&StreamKeyInput {
-        token: &hello.token,
-        guest_nonce: &hello.nonce,
-        node_nonce: &node_nonce,
-        pod_uid,
-    }) {
-        Ok(key) => key,
-        Err(_) => return,
-    };
-    let answer = encode_answer(&node_nonce);
-    let answered = tokio::time::timeout(HELLO_TIMEOUT, stream.write_all(&answer)).await;
-    if !matches!(answered, Ok(Ok(()))) {
-        return;
-    }
-    // The watch starts from the assignment `Admit` returned.
-    let (changes, assignment_changes) = watch::channel(Ok(assignment.clone()));
-    tokio::spawn(follow_assignment(
-        admits,
-        admission.pod_uid,
-        admission.pod_name.clone(),
-        hello.purpose,
-        changes,
-    ));
-    let events = reporter.admit(pod_uid, admission.pod_name.clone());
-    let stream_admitted = AdmittedStream {
-        pod_uid,
-        pod_name: admission.pod_name,
-        peer,
-        stream,
-        key,
-        assignment,
-        trust: admission.trust,
-        changes: assignment_changes,
-        events,
-    };
-    // A supervisor that stopped taking streams closes the guest's.
-    let _ = admitted.send(stream_admitted).await;
+    .instrument(span)
+    .await
 }
 
 /// Reads the prefix alone before deciding on the version, so a version

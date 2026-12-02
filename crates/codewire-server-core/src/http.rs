@@ -361,9 +361,31 @@ pub fn request_trace_layer() -> RequestTraceLayer {
     RequestTraceLayer
 }
 
+/// Request span and [`TRACE_ID_HEADER`] for a gRPC (`tonic`) server, without
+/// `tower-http`'s HTTP request/response log lines. Continues incoming W3C
+/// `traceparent` headers and ends the span when response headers start, so
+/// streaming RPCs hold no span open (docs/CONFIGURATION.md, "Tracing").
+pub fn grpc_request_trace_layer() -> GrpcRequestTraceLayer {
+    GrpcRequestTraceLayer
+}
+
 /// The response header that names the request's trace: the server's own id,
 /// never one a caller sent (docs/CONFIGURATION.md, "Tracing").
 pub const TRACE_ID_HEADER: http::HeaderName = http::HeaderName::from_static("x-codewire-trace-id");
+
+/// See [`grpc_request_trace_layer`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GrpcRequestTraceLayer;
+
+impl<S> tower::Layer<S> for GrpcRequestTraceLayer {
+    type Service = RequestTrace<SetResponseHeader<S, TraceIdHeader>>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RequestTrace {
+            inner: SetResponseHeader::overriding(inner, TRACE_ID_HEADER, TraceIdHeader),
+        }
+    }
+}
 
 /// See [`request_trace_layer`].
 #[derive(Clone, Copy, Debug, Default)]
