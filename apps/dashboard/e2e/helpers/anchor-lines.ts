@@ -7,11 +7,10 @@ import { expect, type Page } from "@playwright/test";
 // - "centre": the element's box centres on the line (an icon, a badge, a dot);
 // - "text": its first visible character starts on the line;
 // - "start": its box starts on the line.
-// `plus` (a CSS length) is added to the point measured: the wordmark's c sits
-// --sidebar-logo-anchor into the logo, and an icon's visible glyph starts
-// --icon-glyph-inset into its box. Every selector must match at least one
-// visible element, so a renamed class fails instead of passing on nothing.
-// Only the first visible match counts.
+// `plus` (a CSS length) is added to the point measured, such as an icon's
+// visible glyph inset when aligning a glyph edge to a line. Every selector
+// must match at least one visible element, so a renamed class fails instead of
+// passing on nothing. Only the first visible match counts.
 export type AnchorCheck = { selector: string; at: "centre" | "text" | "start"; plus?: string; side?: "left" | "right" };
 
 export async function anchorDistances(page: Page, container: string, line: string, checks: AnchorCheck[]) {
@@ -61,14 +60,15 @@ export async function expectOnAnchorLines(page: Page, label: string, container: 
 }
 
 // The sidebar's grid (routes/dashboard.css) puts every mark on one of two
-// anchor lines: on the left the logo's c, the organization badge, the create
-// plus, the sort icon, the rail's dots, the footer icons and the account
+// anchor lines: on the left the collapse icon, the organization badge, the
+// create plus, the sort icon, the rail's dots, the footer icons and the account
 // badge, with the Admin label and links starting on it; on the right the
-// collapse icon, the chevrons, the view-all icon and the region labels. The
-// Admin rows render only for an administrator, so a check on a live page
-// leaves them out unless its account is one.
+// chevrons, the view-all icon and the region labels. The wordmark starts on
+// the text column line beside the collapse icon. The Admin rows render only
+// for an administrator, so a check on a live page leaves them out unless its
+// account is one.
 export const sidebarLeftAnchors: AnchorCheck[] = [
-  { selector: ".cw-console-brand img", at: "start", plus: "var(--sidebar-logo-anchor)" },
+  { selector: "[data-sidebar-close] .cw-icon", at: "centre" },
   { selector: ".cw-org-switcher > summary .cw-org-initial", at: "centre" },
   { selector: ".cw-console-create > .cw-icon", at: "centre" },
   { selector: "[data-rail-sort] .cw-icon", at: "centre" },
@@ -81,7 +81,6 @@ export const sidebarAdminAnchors: AnchorCheck[] = [
   { selector: ".cw-console-admin .cw-nav-link", at: "text" },
 ];
 export const sidebarRightAnchors: AnchorCheck[] = [
-  { selector: "[data-sidebar-close] .cw-icon", at: "centre", side: "right" },
   { selector: ".cw-org-chevron", at: "centre", side: "right" },
   { selector: "[aria-label='View all sandboxes'] .cw-icon", at: "centre", side: "right" },
   { selector: ".cw-rail-state", at: "centre", side: "right" },

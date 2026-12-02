@@ -18,6 +18,17 @@
     const copyButton = copyControl ?? section?.querySelector("[data-terminal-copy]");
     const feedback = copyStatus ?? section?.querySelector("[data-terminal-copy-status]");
     const fontFamily = view.getComputedStyle(root).getPropertyValue("--font-mono").trim() || "monospace";
+    const readTerminalTheme = () => {
+      const styles = view.getComputedStyle(root);
+      const token = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+      // Leave xterm's default ANSI 16 palette intact so terminal colours remain standard.
+      return {
+        background: token("--terminal-bg", "#141414"),
+        foreground: token("--terminal-fg", "#ede8d9"),
+        cursor: token("--terminal-cursor", "#dbd1ad"),
+        selectionBackground: token("--terminal-selection", "#423e30"),
+      };
+    };
     const fit = new globalThis.FitAddon.FitAddon();
     const terminal = globalThis.CodewireTerminalRenderer.open(root, {
       cursorBlink: true,
@@ -25,12 +36,7 @@
       fontFamily,
       fontWeight: 400,
       fontWeightBold: 600,
-      theme: {
-        background: "#0a0a0a",
-        foreground: "#e4e4e7",
-        cursor: "#e4e4e7",
-        selectionBackground: "#3f3f46",
-      },
+      theme: readTerminalTheme(),
     }, styleNonce, (instance) => {
       instance.loadAddon(fit);
       instance.loadAddon(new globalThis.WebLinksAddon.WebLinksAddon());
@@ -123,6 +129,13 @@
     const observer = new view.ResizeObserver(scheduleFit);
     observer.observe(root);
 
+    const syncTerminalTheme = () => {
+      if (!disposed) terminal.options.theme = readTerminalTheme();
+    };
+    document.addEventListener("codewire:themechange", syncTerminalTheme);
+    const schemeQuery = view.matchMedia?.("(prefers-color-scheme: light)") ?? null;
+    schemeQuery?.addEventListener?.("change", syncTerminalTheme);
+
     // fonts.ready can resolve before xterm first requests its face. Load both
     // shipped weights explicitly, then fit against their settled metrics.
     void Promise.all([
@@ -143,6 +156,8 @@
       disposed = true;
       copyRevision += 1;
       observer.disconnect();
+      document.removeEventListener("codewire:themechange", syncTerminalTheme);
+      schemeQuery?.removeEventListener?.("change", syncTerminalTheme);
       if (pendingFit !== null) view.cancelAnimationFrame(pendingFit);
       selectionSubscription.dispose();
       resizeSubscription.dispose();

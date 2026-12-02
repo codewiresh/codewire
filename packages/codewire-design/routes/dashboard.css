@@ -8,11 +8,12 @@
 
 /* The sidebar grid. A section owns the edge gutter; each row inside it has
    its padding and three columns: a leading mark, the text, a trailing mark.
-   The centre of each mark column is an anchor line: on the left the logo's
-   c, the organization badge, the create plus, the rail's dots and the footer
-   icons; on the right the collapse icon, the chevron and the region labels.
-   A label beside a mark starts on the text line; a row with no mark, such as
-   the Admin label and links, starts on the left anchor itself. */
+   The centre of each mark column is an anchor line: on the left the collapse
+   icon, the organization badge, the create plus, the rail's dots and the footer
+   icons; on the right the chevron, the view-all icon and the region labels.
+   A label (and the wordmark beside the collapse icon) starts on the text line;
+   a row with no mark, such as the Admin label and links, starts on the left
+   anchor itself. */
 .cw-console-sidebar {
   --cw-sidebar-gutter: var(--space-2);
   --cw-sidebar-row-padding: var(--space-3);
@@ -43,8 +44,13 @@
 .cw-console-rail-heading > h2 { justify-self: start; }
 .cw-rail-filter[data-active="true"] > summary { color: var(--accent-text); }
 .cw-rail-filter [data-rail-filter-value][aria-pressed="false"] > .cw-icon { visibility: hidden; }
-/* The logo's c and the collapse button's centre sit on the anchors. */
-.cw-console-brand-row { display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 calc(var(--cw-sidebar-anchor) - var(--control-height-sm) / 2) 0 calc(var(--cw-sidebar-anchor) - var(--sidebar-logo-anchor)); border-bottom: 1px solid var(--border-subtle); }
+/* The sidebar toggle sits on the upper-left anchor line beside the wordmark,
+   so it aligns vertically with every icon below it and never jumps horizontally
+   when collapsing or expanding. */
+.cw-console-brand-row { display: grid; height: var(--console-header); grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr); align-items: center; justify-content: start; column-gap: var(--cw-sidebar-gap); padding: 0 calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-row-padding)); border-bottom: 1px solid var(--border-subtle); }
+.cw-console-brand-row > [data-sidebar-close],
+.cw-console-brand-row > .cw-sidebar-expand { grid-column: 1; grid-row: 1; justify-self: center; }
+.cw-console-brand-row > .cw-console-brand { grid-column: 2; grid-row: 1; justify-self: start; }
 /* A collapsed sidebar keeps a rail holding only the button that expands it;
    the page takes the rest. Phones use the drawer instead. */
 .cw-console-brand-row > .cw-sidebar-expand { display: none; }
@@ -52,10 +58,10 @@
   .cw-app[data-sidebar-collapsed="true"] { --sidebar-width: var(--sidebar-rail-width); }
   .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar > :not(.cw-console-brand-row),
   .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row > :not(.cw-sidebar-expand) { display: none; }
-  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row { justify-content: center; padding: 0; }
+  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row { grid-template-columns: var(--cw-sidebar-mark); justify-content: center; padding: 0; }
   .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar-expand { display: inline-grid; }
 }
-.cw-console-brand img { width: 6.5rem; height: 1.5rem; object-fit: contain; object-position: left center; }
+.cw-console-brand img { display: block; width: 6.5rem; height: 1.5rem; object-fit: contain; object-position: left center; transform: translateY(var(--sidebar-logo-optical-y)); }
 .cw-console-brand > span:not(.cw-sr-only) { display: none; }
 .cw-mobile-bar .cw-brand img { width: 6.5rem; }
 .cw-console-org-switcher { display: grid; gap: var(--space-2); padding: var(--space-3) var(--cw-sidebar-gutter) var(--space-2); }
@@ -71,7 +77,7 @@
 .cw-console-sandboxes { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 var(--cw-sidebar-gutter) var(--space-3); }
 .cw-console-create.cw-button { width: 100%; justify-content: flex-start; margin-bottom: var(--space-2); }
 .cw-console-rail-heading { padding-block: var(--space-0-5) var(--space-2); color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-ui); }
-.cw-console-rail-heading h2 { margin: 0; font: inherit; }
+.cw-console-rail-heading h2 { margin: 0; color: var(--fg-tertiary); font: inherit; }
 .cw-console-rail { min-height: var(--space-12); flex: 1; overflow-y: auto; }
 .cw-rail-list { display: grid; gap: var(--space-0-5); margin: 0; padding: 0; list-style: none; }
 .cw-rail-item { position: relative; }
@@ -127,7 +133,7 @@
 
 .cw-console-header { position: relative; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: 1px solid var(--border-subtle); color: var(--fg-tertiary); }
 .cw-console-breadcrumb { display: flex; align-items: center; gap: var(--space-3); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-ui); }
-.cw-console-header strong { color: var(--fg-primary); font-weight: var(--weight-medium); }
+.cw-console-header strong { color: var(--fg-heading); font-weight: var(--weight-medium); }
 .cw-console-account { display: flex; align-items: center; gap: var(--space-4); }
 .cw-console-support { color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-ui); }
 .cw-console-support:hover { color: var(--fg-primary); }

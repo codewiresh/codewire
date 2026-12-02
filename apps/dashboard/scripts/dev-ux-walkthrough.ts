@@ -785,11 +785,22 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   if (width === 1440) await credentialLink(page, slug);
 }
 
-// What each theme paints. The terminal keeps its own dark surface and text in
-// both, so the surface holding its text is what shows the output stays readable.
+// What each theme paints for the default Enterprise Cream palette. The terminal
+// keeps its own dark surface and text in both modes, so the surface holding its
+// text is what shows the output stays readable.
 const THEMES = {
-  light: { background: "rgb(255, 255, 255)", text: "rgb(0, 0, 0)" },
-  dark: { background: "rgb(10, 10, 10)", text: "rgb(219, 209, 173)" },
+  light: {
+    background: "rgb(255, 255, 255)",
+    text: "rgb(56, 55, 51)",
+    terminalBackground: "rgb(15, 15, 14)",
+    terminalText: "rgb(244, 242, 236)",
+  },
+  dark: {
+    background: "rgb(25, 25, 25)",
+    text: "rgb(237, 232, 217)",
+    terminalBackground: "rgb(20, 20, 20)",
+    terminalText: "rgb(237, 232, 217)",
+  },
 } as const;
 
 // The account menu's switch on the live workspace: each choice repaints the
@@ -819,8 +830,8 @@ async function themes(page: Page, terminal: Locator, rows: Locator, options: {
   };
   const terminalPainted = async (theme: keyof typeof THEMES) => {
     await painted(theme);
-    await expect(terminal.locator(".xterm-scrollable-element")).toHaveCSS("background-color", "rgb(10, 10, 10)");
-    await expect(rows).toHaveCSS("color", "rgb(228, 228, 231)");
+    await expect(terminal.locator(".xterm-scrollable-element")).toHaveCSS("background-color", THEMES[theme].terminalBackground);
+    await expect(rows).toHaveCSS("color", THEMES[theme].terminalText);
     await expect(page.getByRole("tabpanel")).toHaveAttribute("data-terminal-session-id", sessionId);
     await attachedTerminal(page, TERMINAL_ATTACH_MS);
   };

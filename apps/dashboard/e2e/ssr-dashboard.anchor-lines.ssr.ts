@@ -26,12 +26,56 @@ test("the sidebar's marks and plain rows sit on its two anchor lines, in the sid
   const sidebar = ".cw-sidebar-slot .cw-console-sidebar";
   await expect(page.locator(sidebar)).toBeVisible();
   await expectOnAnchorLines(page, "sidebar at 1440", sidebar, "var(--cw-sidebar-anchor)", sidebarChecks);
+  await expectOnAnchorLines(
+    page,
+    "sidebar wordmark on text line at 1440",
+    sidebar,
+    "calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-text))",
+    [{ selector: ".cw-console-brand img", at: "start" }],
+  );
+
+  // The lowercase x-height optical centre of console-logo.svg (viewBox 495x89,
+  // lowercase band y=33..80.5 -> centre 56.75) aligns with the collapse icon's
+  // vertical centre, and collapsing keeps the toggle icon horizontally fixed.
+  const brandAlignment = await page.evaluate((rootSelector) => {
+    const root = document.querySelector(rootSelector)!;
+    const icon = root.querySelector("[data-sidebar-close] .cw-icon")!.getBoundingClientRect();
+    const logo = root.querySelector(".cw-console-brand img")!.getBoundingClientRect();
+    const renderedLogoHeight = logo.width * (89 / 495);
+    const renderedLogoTop = logo.top + (logo.height - renderedLogoHeight) / 2;
+    const lowercaseCentreY = renderedLogoTop + renderedLogoHeight * (56.75 / 89);
+    const iconCentreY = icon.top + icon.height / 2;
+    return {
+      verticalDeltaPx: Math.abs(lowercaseCentreY - iconCentreY),
+      expandedIconCentreX: icon.left + icon.width / 2,
+    };
+  }, sidebar);
+  expect(brandAlignment.verticalDeltaPx, "wordmark lowercase centre aligns with sidebar toggle").toBeLessThanOrEqual(1);
+
+  await page.locator(`${sidebar} [data-sidebar-close]`).click();
+  await expect(page.locator(`${sidebar} [data-sidebar-expand]`)).toBeVisible();
+  const collapsedIconCentreX = await page.locator(`${sidebar} [data-sidebar-expand] .cw-icon`).evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.left + rect.width / 2;
+  });
+  expect(
+    Math.abs(collapsedIconCentreX - brandAlignment.expandedIconCentreX),
+    "collapsed expand icon stays horizontally locked to the expanded collapse icon",
+  ).toBeLessThanOrEqual(1);
+  await page.locator(`${sidebar} [data-sidebar-expand]`).click();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Toggle sidebar" }).click();
   const drawer = ".cw-mobile-drawer .cw-console-sidebar";
   await expect(page.locator(drawer)).toBeVisible();
   await expectOnAnchorLines(page, "drawer at 390", drawer, "var(--cw-sidebar-anchor)", sidebarChecks);
+  await expectOnAnchorLines(
+    page,
+    "drawer wordmark on text line at 390",
+    drawer,
+    "calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-text))",
+    [{ selector: ".cw-console-brand img", at: "start" }],
+  );
 });
 
 test("the sign-in column's provider buttons, rule, fields and submit share its two edges", async ({ page }) => {

@@ -289,6 +289,87 @@ test("the account menu's theme switch cycles system, light and dark and is kept 
   await expect(theme).toHaveText("Theme: System");
 });
 
+test("Settings Appearance selects palettes and colour mode and persists across navigation", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-check");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.goto(`${origin}/reference/fixtures/settings-account.html`);
+  const html = page.locator("html");
+  const status = page.locator("[data-appearance-status]");
+
+  await expect(html).not.toHaveAttribute("data-palette", /./);
+  await expect(html).not.toHaveAttribute("data-theme", /./);
+  await expect(page.locator('[data-palette-choice="enterprise-cream"]')).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator('[data-theme-mode="system"]')).toHaveAttribute("aria-pressed", "true");
+  await expect(status).toContainText("Enterprise Cream");
+
+  const defaultAccent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
+  const defaultSidebar = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg-sidebar").trim());
+  const defaultBase = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg-base").trim());
+  expect(defaultSidebar, "sidebar surface separates from canvas").not.toBe(defaultBase);
+
+  // Switch to Enterprise Teal and verify CSS token update + persistence.
+  await page.locator('[data-palette-choice="enterprise-teal"]').click();
+  await expect(html).toHaveAttribute("data-palette", "enterprise-teal");
+  await expect(page.locator('[data-palette-choice="enterprise-teal"]')).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator('[data-palette-choice="enterprise-cream"]')).toHaveAttribute("aria-pressed", "false");
+  await expect(status).toContainText("Enterprise Teal");
+  const tealAccent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
+  expect(tealAccent).not.toBe(defaultAccent);
+
+  // Switch to Redline and explicit Light mode.
+  await page.locator('[data-palette-choice="redline"]').click();
+  await page.locator('[data-theme-mode="light"]').click();
+  await expect(html).toHaveAttribute("data-palette", "redline");
+  await expect(html).toHaveAttribute("data-theme", "light");
+
+  // Navigate to another page: palette, colour mode and sidebar toggle stay in sync.
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  await expect(html).toHaveAttribute("data-palette", "redline");
+  await expect(html).toHaveAttribute("data-theme", "light");
+  await expect(page.locator(".cw-sidebar-slot [data-theme-switch]")).toHaveAttribute("data-theme-current", "light");
+
+  // Return to Settings and restore defaults (Enterprise Cream + System).
+  await page.goto(`${origin}/reference/fixtures/settings-account.html`);
+  await expect(page.locator('[data-palette-choice="redline"]')).toHaveAttribute("aria-pressed", "true");
+  await page.locator('[data-palette-choice="enterprise-cream"]').click();
+  await page.locator('[data-theme-mode="system"]').click();
+  await expect(html).not.toHaveAttribute("data-palette", /./);
+  await expect(html).not.toHaveAttribute("data-theme", /./);
+});
+
+test("terminal surface paints --terminal-bg edge to edge in both dark and light modes", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-check");
+  for (const colorScheme of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.goto(`${origin}/reference/fixtures/terminal.html`);
+    await expect(page.locator(".cw-terminal-panel .xterm-viewport")).toBeVisible({ timeout: 15_000 });
+    const result = await page.evaluate(() => {
+      const panel = document.querySelector(".cw-terminal-panel")!;
+      const inner = document.querySelector(".cw-terminal-panel .terminal")!;
+      const viewport = document.querySelector(".cw-terminal-panel .xterm-viewport")!;
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = "var(--terminal-bg)";
+      document.body.append(probe);
+      const expectedBg = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      const panelStyle = getComputedStyle(panel);
+      return {
+        expectedBg,
+        panelBg: panelStyle.backgroundColor,
+        innerBg: getComputedStyle(inner).backgroundColor,
+        viewportBg: getComputedStyle(viewport).backgroundColor,
+        panelScheme: panelStyle.colorScheme,
+      };
+    });
+    expect(result.panelBg, `${colorScheme}: panel paints --terminal-bg`).toBe(result.expectedBg);
+    expect(result.innerBg, `${colorScheme}: terminal padding holder paints --terminal-bg`).toBe(result.expectedBg);
+    expect(result.viewportBg, `${colorScheme}: xterm viewport paints --terminal-bg`).toBe(result.expectedBg);
+    expect(result.panelScheme, `${colorScheme}: terminal panel forces dark scrollbars`).toContain("dark");
+  }
+});
+
 
 for (const fixture of fixtures) {
   test(`${fixture} renders within the design contract`, { tag: "@mobile" }, async ({ page }, testInfo) => {
