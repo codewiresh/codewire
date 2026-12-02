@@ -289,6 +289,7 @@ impl HostedHibernate {
                 platform,
                 identity_tokens,
                 recorded_host_key: None,
+                notify_host_tailnet: false,
             },
             client,
         });

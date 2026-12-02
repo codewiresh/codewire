@@ -528,6 +528,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                 platform,
                 identity_tokens: identity_tokens.clone(),
                 recorded_host_key: recorded_host_key.clone(),
+                notify_host_tailnet: true,
             },
             connector.clone(),
             client.clone(),
@@ -540,9 +541,6 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                 tracing::error!(error = %format!("{error:#}"), "workspace access stopped");
             }
         });
-        if hosted_access::tailnet_host_terminated_from_env() {
-            tokio::spawn(hosted_access::notify_host_tailnet_bound());
-        }
         if standard_guest {
             codewire_daemon::suspend::install(std::sync::Arc::new(
                 crate::hosted_suspend::HostedSuspend::new(quiet.clone(), client.clone()),

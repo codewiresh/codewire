@@ -289,6 +289,25 @@ pub(super) fn open_control_channels<V: PausableVm>(
     ])
 }
 
+/// Returns `bound_notify` only for the SSH ingress port (`2222`).
+///
+/// Orchestration knocks port `7777` right after `write_binding` to wake a
+/// paused warm-pool VM before the guest daemon has called `BindWorkspace`.
+/// Triggering `bound_notify` on port `7777` lets `pod-runtime`'s host tailnet
+/// seize orchestration's single per-Pod binding slot while the guest is still
+/// waking, forcing the guest's `BindWorkspace` into `429 ResourceExhausted`
+/// backoff. Current guests send `bound\n` on vsock `7784` once bound; older
+/// guests still wake host tailnet on port `2222`, which orchestration dials
+/// only after the guest's host key is recorded.
+pub(super) fn bound_notify_for_published_port(
+    published: u16,
+    bound_notify: Option<&Arc<tokio::sync::Notify>>,
+) -> Option<Arc<tokio::sync::Notify>> {
+    (published == codewire_daemon_proto::WORKSPACE_SSH_PORT)
+        .then(|| bound_notify.cloned())
+        .flatten()
+}
+
 /// The Pod's two published TCP ports (`7777` and `2222`), each waking a
 /// suspended VM first. On a restored boot these are opened ONLY after the
 /// restored daemon signals `rebind-ok\n` (`docs/dev/SANDBOX-SLEEP.md`, #6647).
@@ -305,7 +324,7 @@ pub(super) async fn open_published_ports<V: PausableVm>(
             vsock_socket.to_owned(),
             ingress,
             Arc::clone(&suspender),
-            bound_notify.clone(),
+            bound_notify_for_published_port(published, bound_notify.as_ref()),
         )));
     }
     Ok(tasks)
@@ -462,6 +481,25 @@ mod tests {
             [7_777, codewire_daemon_proto::WORKSPACE_SSH_PORT]
         );
         assert_ne!(PUBLISHED_PORTS[0].1, PUBLISHED_PORTS[1].1);
+    }
+
+    #[test]
+    fn published_port_bound_notify_skips_daemon_wake_port_and_keeps_ssh_port() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert!(
+            bound_notify_for_published_port(7_777, Some(&notify)).is_none(),
+            "port 7777 receives claim wake knocks before the guest binds and must not wake pod_tailnet"
+        );
+        let ssh_notify = bound_notify_for_published_port(
+            codewire_daemon_proto::WORKSPACE_SSH_PORT,
+            Some(&notify),
+        )
+        .expect("port 2222 must still notify host tailnet as fallback for older guests");
+        assert!(Arc::ptr_eq(&ssh_notify, &notify));
+        assert!(
+            bound_notify_for_published_port(codewire_daemon_proto::WORKSPACE_SSH_PORT, None)
+                .is_none()
+        );
     }
 
     #[test]

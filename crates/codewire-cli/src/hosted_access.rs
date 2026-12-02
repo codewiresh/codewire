@@ -140,6 +140,10 @@ pub(crate) struct BoundAccess {
     pub identity_tokens: crate::hosted_identity::SandboxTokens,
     /// The host key line the bind already recorded for this Pod (#6790).
     pub recorded_host_key: Option<String>,
+    /// Notify `pod-runtime` (`bound\n` on vsock `7784`) once SSH is listening
+    /// and the host key is recorded, so host-terminated tailnet never contends
+    /// with `BindWorkspace` or `RecordHostKey` on orchestration's per-Pod slot.
+    pub notify_host_tailnet: bool,
 }
 
 /// Serve workspace access for the accepted binding until `shutdown`.
@@ -288,6 +292,9 @@ pub(crate) async fn serve(
             .mark_access_ready()
             .context("mark workspace access ready")?;
         access_ready.send_replace(true);
+        if bound.notify_host_tailnet && tailnet_host_terminated_from_env() {
+            tokio::spawn(notify_host_tailnet_bound());
+        }
         tracing::info!("workspace SSH host key recorded; access ready");
     } else {
         // Another key is recorded for this Pod: clients would refuse this

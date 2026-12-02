@@ -646,3 +646,77 @@ async fn vsock_7784_bound_request_notifies_host_tailnet_including_stored_permit_
         b"no\n"
     );
 }
+
+/// #6790: orchestration knocks port `7777` to wake a paused warm-pool VM before
+/// the guest daemon calls `BindWorkspace`. That knock must wake the VM without
+/// notifying `bound_notify`, so `pod-runtime` does not race the guest on
+/// orchestration's single per-Pod binding slot; port `2222` (dialed only after
+/// the guest records its host key) still notifies `bound_notify` as fallback.
+#[tokio::test]
+async fn daemon_port_7777_wake_knock_wakes_vm_without_notifying_host_tailnet_while_ssh_port_notifies()
+ {
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    assert_eq!(ask(&suspender, HOSTED_SUSPEND_REQUEST).await, b"ok\n");
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("vsock.sock");
+    let ingress_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let guest = tokio::spawn(fake_guest_ingress(ingress_listener, vm.clone()));
+
+    let bound_notify = Arc::new(tokio::sync::Notify::new());
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = daemon_listener.local_addr().unwrap();
+    let daemon_serving = tokio::spawn(super::super::hosted::serve_published(
+        daemon_listener,
+        socket.clone(),
+        codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        Arc::clone(&suspender),
+        super::super::hosted::bound_notify_for_published_port(7_777, Some(&bound_notify)),
+    ));
+
+    let mut wake_client = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    wake_client.write_all(b"wake").await.unwrap();
+    let mut echoed = [0_u8; 4];
+    tokio::time::timeout(BOUND, wake_client.read_exact(&mut echoed))
+        .await
+        .expect("wake knock did not wake paused VM")
+        .unwrap();
+    assert_eq!(&echoed, b"wake");
+    assert!(!suspender.is_paused().await);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), bound_notify.notified())
+            .await
+            .is_err(),
+        "port 7777 wake knock must not notify host tailnet before the guest binds"
+    );
+
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+    let ssh_serving = tokio::spawn(super::super::hosted::serve_published(
+        ssh_listener,
+        socket,
+        codewire_vmm_guest_probe::hosted_control::HOSTED_SSH_INGRESS_VSOCK_PORT,
+        Arc::clone(&suspender),
+        super::super::hosted::bound_notify_for_published_port(
+            codewire_daemon_proto::WORKSPACE_SSH_PORT,
+            Some(&bound_notify),
+        ),
+    ));
+
+    let _ssh_client = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(ssh_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(BOUND, bound_notify.notified())
+        .await
+        .expect("port 2222 ingress must notify host tailnet");
+
+    daemon_serving.abort();
+    ssh_serving.abort();
+    guest.abort();
+}

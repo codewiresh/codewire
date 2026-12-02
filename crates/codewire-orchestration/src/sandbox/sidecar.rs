@@ -35,10 +35,24 @@ const ACCESS_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCESS_DIRECT_ONLY_WINDOW: Duration = Duration::from_secs(5);
 /// How long one access readiness attempt may take, connect to key exchange.
 const ACCESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Between attempts while the bound daemon is opening its SSH listener: the
+/// Adaptive pauses while the bound daemon is opening its SSH listener: the
 /// host key is recorded in the bind's own round trip, so the listener follows
-/// within milliseconds.
-const ACCESS_REFUSED_RETRY: Duration = Duration::from_millis(2);
+/// within milliseconds, while a broken Pod backs off to [`ACCESS_READY_POLL`]
+/// rather than spinning indefinitely.
+const ACCESS_REFUSED_RETRY_STEPS: [Duration; 12] = [
+    Duration::from_millis(2),
+    Duration::from_millis(3),
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+    Duration::from_millis(8),
+    Duration::from_millis(8),
+    Duration::from_millis(10),
+    Duration::from_millis(10),
+    Duration::from_millis(15),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+];
 
 /// What wakes an access readiness attempt early, and where the bound Pod is
 /// (#6790). Without either, attempts are paced by [`ACCESS_READY_POLL`] and
@@ -47,6 +61,7 @@ const ACCESS_REFUSED_RETRY: Duration = Duration::from_millis(2);
 struct AccessWakeups {
     host_keys: Option<crate::workspace_binding::store::BindingSubscription>,
     bound_pod: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+    transport_retries: usize,
 }
 
 impl AccessWakeups {
@@ -54,16 +69,26 @@ impl AccessWakeups {
         self.bound_pod.as_ref().and_then(|rx| rx.borrow().clone())
     }
 
+    fn next_transport_retry(&mut self) -> Duration {
+        let delay = ACCESS_REFUSED_RETRY_STEPS
+            .get(self.transport_retries)
+            .copied()
+            .unwrap_or(ACCESS_READY_POLL);
+        self.transport_retries = self.transport_retries.saturating_add(1);
+        delay
+    }
+
     /// Waits before the next attempt: at most [`ACCESS_READY_POLL`], less
-    /// once the key lands or the bound Pod is known, and only
-    /// [`ACCESS_REFUSED_RETRY`] when the key is recorded and only the
-    /// listener is missing.
+    /// once the key lands or the bound Pod is known, and short adaptive pauses
+    /// ([`ACCESS_REFUSED_RETRY_STEPS`]) when the key is recorded and only the
+    /// guest SSH listener is not ready yet.
     async fn pause(&mut self, last: &ProbeFailure) {
         let key_missing = matches!(last, ProbeFailure::Key(_));
         if !key_missing && self.bound_pod().is_some() {
-            tokio::time::sleep(ACCESS_REFUSED_RETRY).await;
+            tokio::time::sleep(self.next_transport_retry()).await;
             return;
         }
+        self.transport_retries = 0;
         let host_keys = async {
             match (&self.host_keys, key_missing) {
                 (Some(subscription), true) => subscription.notified().await,
@@ -406,6 +431,7 @@ impl SandboxClient {
         let wakeups = AccessWakeups {
             host_keys: host_key_notifications.map(|hub| hub.subscribe(env_id)),
             bound_pod,
+            transport_retries: 0,
         };
         let probe = AccessProbe {
             env_id,
@@ -580,6 +606,25 @@ impl SandboxClient {
     }
 }
 
+/// Classifies an SSH handshake error so an early proxy disconnect on a
+/// `standard` Pod's published `:2222` listener (closed before the guest daemon
+/// binds SSH) retries on the fast transport cadence instead of sleeping for
+/// [`ACCESS_READY_POLL`] waiting on an already-recorded host key.
+fn classify_handshake_error(error: russh::Error) -> ProbeFailure {
+    match error {
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::IO(_)
+        | russh::Error::ConnectionTimeout
+        | russh::Error::Elapsed(_) => ProbeFailure::Transport(anyhow::anyhow!(
+            "SSH transport closed before key exchange: {error}"
+        )),
+        other => ProbeFailure::Key(anyhow::anyhow!(
+            "SSH key exchange with the recorded host key: {other}"
+        )),
+    }
+}
+
 /// The pinned key exchange on `stream`, then the login and SFTP exchange
 /// when `proof` asks for them.
 async fn finish_key_exchange(
@@ -589,11 +634,7 @@ async fn finish_key_exchange(
 ) -> Result<(), ProbeFailure> {
     let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
         .await
-        .map_err(|e| {
-            ProbeFailure::Key(anyhow::anyhow!(
-                "SSH key exchange with the recorded host key: {e}"
-            ))
-        })?;
+        .map_err(classify_handshake_error)?;
     if proof == AccessProof::LoginAndSftp {
         login_and_sftp(&mut handle, "workspace access")
             .await
@@ -640,6 +681,10 @@ async fn login_and_sftp<H: russh::client::Handler>(
     let _ = session.close().await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "sidecar_access_ready_tests.rs"]
+mod access_ready_tests;
 
 #[cfg(test)]
 mod tests {

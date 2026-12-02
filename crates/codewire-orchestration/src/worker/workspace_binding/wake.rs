@@ -16,6 +16,10 @@ use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, WORKSPACE_DAEMON_PORT};
 /// Bound on one best-effort claim wake knock so an unreachable Pod never
 /// leaks a background task.
 const CLAIM_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-attempt connect bound so a SYN dropped during warm-member policy
+/// regeneration retries on a fresh socket instead of waiting for the kernel's
+/// 1 s TCP SYN RTO.
+const CLAIM_WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Non-running bindable states in which an already-recorded
 /// (`WriteOutcome::Unchanged`) `standard` binding still wakes on retry or
@@ -191,19 +195,42 @@ pub(super) fn spawn_claim_wake_knock(
     target: SocketAddr,
 ) -> tokio::task::JoinHandle<bool> {
     tokio::spawn(async move {
-        match tokio::time::timeout(
+        send_claim_wake_knock(
+            &environment_id,
+            target,
+            CLAIM_WAKE_ATTEMPT_TIMEOUT,
             CLAIM_WAKE_CONNECT_TIMEOUT,
-            tokio::net::TcpStream::connect(target),
         )
         .await
-        {
+    })
+}
+
+async fn send_claim_wake_knock(
+    environment_id: &str,
+    target: SocketAddr,
+    attempt_timeout: Duration,
+    total_timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::debug!(
+                environment_id,
+                %target,
+                "claim wake knock timed out connecting to bound standard pod"
+            );
+            return false;
+        }
+        let step = attempt_timeout.min(remaining);
+        match tokio::time::timeout(step, tokio::net::TcpStream::connect(target)).await {
             Ok(Ok(_stream)) => {
                 tracing::debug!(
                     environment_id,
                     %target,
                     "sent claim wake knock to bound standard pod"
                 );
-                true
+                return true;
             }
             Ok(Err(error)) => {
                 tracing::debug!(
@@ -212,18 +239,19 @@ pub(super) fn spawn_claim_wake_knock(
                     %error,
                     "claim wake knock could not connect to bound standard pod"
                 );
-                false
+                return false;
             }
             Err(_) => {
+                // Dropped SYN: close the half-open socket and try a fresh SYN
+                // instead of waiting for the kernel's 1 s retransmission timer.
                 tracing::debug!(
                     environment_id,
                     %target,
-                    "claim wake knock timed out connecting to bound standard pod"
+                    "claim wake knock attempt timed out; retrying connect"
                 );
-                false
             }
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -393,5 +421,27 @@ mod tests {
             .is_none(),
             "commodity create reconcile must not dispatch a wake knock"
         );
+    }
+
+    #[tokio::test]
+    async fn claim_wake_knock_attempt_timeout_bounds_single_syn_below_rto() {
+        assert!(CLAIM_WAKE_ATTEMPT_TIMEOUT < Duration::from_secs(1));
+        assert!(CLAIM_WAKE_ATTEMPT_TIMEOUT < CLAIM_WAKE_CONNECT_TIMEOUT);
+
+        // An immediate connection refusal stops on the first attempt without
+        // waiting out the full 5 s wake budget.
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let started = std::time::Instant::now();
+        let knocked = send_claim_wake_knock(
+            "env-closed",
+            closed_addr,
+            CLAIM_WAKE_ATTEMPT_TIMEOUT,
+            CLAIM_WAKE_CONNECT_TIMEOUT,
+        )
+        .await;
+        assert!(!knocked);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
