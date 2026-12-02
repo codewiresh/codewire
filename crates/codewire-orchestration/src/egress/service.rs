@@ -631,6 +631,33 @@ impl EgressServiceState {
         }
     }
 
+    /// Records what this cw-egress's front door serves (#6290), and whether it
+    /// serves bound-secret routes (#4003), kept for the Pod's first bind; an
+    /// unreadable report keeps nothing, so that bind waits.
+    async fn record_front_door_report<'a>(
+        &self,
+        guest: &GuestPod,
+        bindings: impl IntoIterator<Item = (&'a str, u32, bool)>,
+        bound_routes: bool,
+    ) -> Result<Option<front_door_hosts::FrontDoorReport>, ConnectError> {
+        let reported =
+            front_door_hosts::reported(bindings).map(|hosts| front_door_hosts::FrontDoorReport {
+                hosts,
+                bound_routes,
+            });
+        match &reported {
+            Some(report) => self
+                .bindings
+                .record_front_door_hosts(&guest.uid, report)
+                .await
+                .map_err(|_| unavailable("record the front door's hosts", "the binding store"))?,
+            None => {
+                tracing::warn!(pod = %guest.name, "egress admission reported unreadable front-door hosts");
+            }
+        }
+        Ok(reported)
+    }
+
     async fn assignment_of(
         &self,
         binding: Option<LiveBinding>,
@@ -962,31 +989,17 @@ impl EgressService for EgressConnectService {
                     ..Default::default()
                 });
             }
-            // What this cw-egress's front door serves (#6290), and whether it
-            // serves bound-secret routes (#4003), kept for the Pod's first bind;
-            // an unreadable report keeps nothing, so that bind waits.
-            match front_door_hosts::reported(
-                request
-                    .front_door_hosts
-                    .iter()
-                    .map(|binding| (binding.host, binding.port, binding.suffix)),
-            ) {
-                Some(hosts) => self
-                    .state
-                    .bindings
-                    .record_front_door_hosts(
-                        &guest.uid,
-                        &front_door_hosts::FrontDoorReport {
-                            hosts,
-                            bound_routes: request.bound_routes,
-                        },
-                    )
-                    .await
-                    .map_err(|_| unavailable("record the front door's hosts", "the binding store"))?,
-                None => {
-                    tracing::warn!(pod = %guest.name, "egress admission reported unreadable front-door hosts")
-                }
-            }
+            let reported = self
+                .state
+                .record_front_door_report(
+                    &guest,
+                    request
+                        .front_door_hosts
+                        .iter()
+                        .map(|binding| (binding.host, binding.port, binding.suffix)),
+                    request.bound_routes,
+                )
+                .await?;
             let binding = self.state.live_binding(&guest).await?;
             let binding = self
                 .state
@@ -1004,7 +1017,30 @@ impl EgressService for EgressConnectService {
                 .state
                 .interception_ca(&guest, &facts, binding.as_ref())
                 .await?;
+            let bound_hosts = binding
+                .as_ref()
+                .map(|b| b.bound_hosts.clone())
+                .unwrap_or_default();
             let assignment = self.state.assignment_of(binding).await?;
+            // A front door that reports fewer names than the Pod is intercepted
+            // for keeps every binding, and refuses the lost ones by name (#6421).
+            if let (
+                Some(report),
+                Assignment::Bound {
+                    environment_id,
+                    intercepts,
+                    ..
+                },
+            ) = (&reported, &assignment)
+            {
+                front_door_hosts::note_shrink(
+                    environment_id,
+                    &guest.uid,
+                    intercepts,
+                    &bound_hosts,
+                    report,
+                );
+            }
             connectrpc::Response::ok(AdmitResponse {
                 pod_uid: guest.uid,
                 pod_name: guest.name,

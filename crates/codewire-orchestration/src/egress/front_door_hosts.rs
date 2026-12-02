@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 
+use codewire_access::INTERCEPT_PORT;
 use codewire_egress_policy::intercept::InterceptBinding;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::Api;
@@ -90,6 +91,53 @@ pub fn missing(needed: &BTreeSet<String>, reported: &BTreeSet<String>) -> Vec<St
 pub struct FrontDoorReport {
     pub hosts: BTreeSet<String>,
     pub bound_routes: bool,
+}
+
+/// Re-admissions whose report lacks a name the Pod is already intercepted
+/// for (#6421, `front_door_hosts_shrank`).
+static SHRANK: std::sync::OnceLock<prometheus::IntCounter> = std::sync::OnceLock::new();
+
+/// The names an already-intercepted Pod's `intercepts` bind that its front
+/// door's latest report, `reported`, lacks: its cw-egress lost them after
+/// the first bind (#6421). Bound-secret hosts (`bound_hosts`, #4003) are in
+/// no fixed table and are served whenever `reported.bound_routes` is true.
+/// Lost names stay bound, so that front door refuses each by name
+/// (`route_not_served`) and nothing leaves for the provider; this logs them,
+/// naming only the environment, the Pod and the hosts, and counts the
+/// admission.
+pub fn note_shrink(
+    environment_id: &str,
+    pod_uid: &str,
+    intercepts: &[Intercept],
+    bound_hosts: &[String],
+    reported: &FrontDoorReport,
+) -> Vec<String> {
+    let mut needed = needed(intercepts);
+    if reported.bound_routes {
+        for host in bound_hosts {
+            needed.remove(&entry(host, u32::from(INTERCEPT_PORT), false));
+        }
+    }
+    let missing = missing(&needed, &reported.hosts);
+    if !missing.is_empty() {
+        SHRANK
+            .get_or_init(|| {
+                prometheus::register_int_counter!(
+                    "codewire_egress_front_door_hosts_shrank_total",
+                    "Egress admissions whose front door no longer reports a host the Pod is intercepted for."
+                )
+                .expect("front-door shrink metric registration must be unique")
+            })
+            .inc();
+        tracing::warn!(
+            environment_id,
+            pod_uid,
+            missing = ?missing,
+            reason = "front_door_hosts_shrank",
+            "the Pod's front door no longer reports every host it is intercepted for; they stay bound and are refused by name"
+        );
+    }
+    missing
 }
 
 /// Replaces `pod_uid`'s reported set and capability.

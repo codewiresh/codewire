@@ -4471,10 +4471,17 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   a first bind whose selection binds a secret's host is refused
   `front_door_hosts_unserved`, naming that host, unless it does. Current
   `cw-egress` reports `bound_routes: true`
-  (`crates/codewire-egress-node/src/orchestration.rs`). After first bind, a
-  later `cw-egress` that lacks a bound host's route refuses requests to that
-  host with `route_not_served` (#6421); a host the `bound` credential kind
-  names (#5043) isn't checked against the report yet.
+  (`crates/codewire-egress-node/src/orchestration.rs`). A later admission
+  that reports fewer names (or `bound_routes: false`) for an
+  already-intercepted Pod, as when its `cw-egress` rolls to a build that
+  lost a route (#6421), keeps every binding: unbinding would send the
+  request, placeholder and all, straight to the provider. Instead
+  orchestration logs and counts it (`front_door_hosts_shrank`, naming the
+  environment, the Pod and the hosts), and that front door answers each lost
+  host 403 `route_not_served`, so nothing leaves for the provider. The next
+  start is a new Pod, whose first bind is checked as above. Not covered yet:
+  a host the `bound` credential kind names (#5043) isn't checked against the
+  report.
 - **Off is the base default.** With the switch off (the default in base
   manifests and on Production until its rollout), every hosted path uses the
   loopback routes and direct delivery exceptions as before.
