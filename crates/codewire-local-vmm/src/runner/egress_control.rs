@@ -3,11 +3,12 @@
 //! reports, which the runner keeps for this run of the VM (#5058).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use codewire_egress_policy::CompiledPolicy;
 use codewire_egress_policy::host_addresses::HostAddressSet;
 
-use crate::broker_control::RunnerRefusalLog;
+use crate::broker_control::{RunnerControlRequest, RunnerRefusalLog};
 use crate::control::v1;
 
 use super::{EgressBrokerProcess, HostAddressTask, RunnerError, RunningVm};
@@ -27,7 +28,7 @@ impl EgressBrokerProcess {
         control: tokio::net::UnixStream,
     ) {
         let (address_updates, addresses) = tokio::sync::mpsc::channel(1);
-        let (replace, replacements) = tokio::sync::mpsc::channel(1);
+        let (control_requests, requests) = tokio::sync::mpsc::channel(8);
         let refusals = Arc::new(RunnerRefusalLog::new(crate::broker_control::now_unix_ms()));
         self.refusals = Some(Arc::clone(&refusals));
         self.host_addresses = Some(HostAddressTask(tokio::spawn(async move {
@@ -36,13 +37,13 @@ impl EgressBrokerProcess {
                 _ = crate::broker_control::serve_runner_control(
                     control,
                     addresses,
-                    replacements,
+                    requests,
                     crate::broker_control::POLICY_ACK_TIMEOUT,
                     refusals,
                 ) => {}
             }
         })));
-        self.policy_control = Some(replace);
+        self.policy_control = Some(control_requests);
     }
 }
 
@@ -68,10 +69,12 @@ impl RunningVm {
         self.label_policy(&policy, label);
         let (reply, acknowledged) = tokio::sync::oneshot::channel();
         control
-            .send(crate::broker_control::PolicyReplacementRequest {
-                policy: policy.clone(),
-                reply,
-            })
+            .send(RunnerControlRequest::ReplacePolicy(
+                crate::broker_control::PolicyReplacementRequest {
+                    policy: policy.clone(),
+                    reply,
+                },
+            ))
             .await
             .map_err(|_| RunnerError::EgressPolicyControl)?;
         let enforced = acknowledged
@@ -87,6 +90,15 @@ impl RunningVm {
             .as_ref()
             .and_then(|worker| worker.broker.as_ref())
             .and_then(|broker| broker.refusals.as_ref())
+    }
+
+    /// Control channel sender for this run's egress broker, used to flush
+    /// pending refusals ahead of a log read.
+    pub(crate) fn egress_control(&self) -> Option<tokio::sync::mpsc::Sender<RunnerControlRequest>> {
+        self.network_worker
+            .as_ref()
+            .and_then(|worker| worker.broker.as_ref())
+            .and_then(|broker| broker.policy_control.clone())
     }
 
     /// Names in its refusal log the policy this boot started with, and the
@@ -120,4 +132,24 @@ impl RunningVm {
             );
         }
     }
+}
+
+/// Ask the running egress broker to flush every folded refusal onto the
+/// runner's log, waiting at most `timeout`. Returns `true` once the runner
+/// has filed everything the broker had folded.
+pub(crate) async fn flush_egress_refusals(
+    control: &tokio::sync::mpsc::Sender<RunnerControlRequest>,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (reply, flushed) = tokio::sync::oneshot::channel();
+    let sent = tokio::time::timeout_at(
+        deadline,
+        control.send(RunnerControlRequest::FlushRefusals(reply)),
+    )
+    .await;
+    if !matches!(sent, Ok(Ok(()))) {
+        return false;
+    }
+    matches!(tokio::time::timeout_at(deadline, flushed).await, Ok(Ok(())))
 }

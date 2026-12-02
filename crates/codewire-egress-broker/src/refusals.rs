@@ -145,11 +145,14 @@ impl<K: Eq + Hash + Clone, V> Fold<K, V> {
         self.changed.notify_one();
     }
 
-    /// Everything since the last call, which starts the fold empty.
+    /// Everything since the last call, oldest refusal first, which starts the
+    /// fold empty.
     pub fn take(&self) -> FoldBatch<K, V> {
         let mut pending = self.lock();
         let rows = std::mem::take(&mut pending.rows);
         let dropped = std::mem::take(&mut pending.dropped);
+        let mut rows: Vec<(K, PendingRow<V>)> = rows.into_iter().collect();
+        rows.sort_by_key(|(_, row)| row.last_seen);
         FoldBatch {
             rows: rows
                 .into_iter()
@@ -188,9 +191,10 @@ where
     loop {
         fold.changed().await;
         let batch = fold.take();
-        if !batch.is_empty() {
-            send(batch).await?;
+        if batch.is_empty() {
+            continue;
         }
+        send(batch).await?;
         tokio::time::sleep(REFUSAL_REPORT_INTERVAL).await;
     }
 }
@@ -422,5 +426,67 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), fold.changed())
             .await
             .expect("a refusal recorded before the wait wakes it");
+    }
+
+    #[test]
+    fn take_returns_rows_in_chronological_refusal_order() {
+        let fold = RefusalFold::new();
+        refuse(&fold, "first.example.com", 443, 1);
+        refuse(&fold, "second.example.com", 443, 1);
+        refuse(&fold, "third.example.com", 443, 1);
+        // Refusing first again moves it to the most recent position.
+        refuse(&fold, "first.example.com", 443, 1);
+        let names: Vec<_> = fold
+            .take()
+            .rows
+            .into_iter()
+            .map(|row| row.destination)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Destination::Name("second.example.com".to_owned()),
+                Destination::Name("third.example.com".to_owned()),
+                Destination::Name("first.example.com".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn report_folded_does_not_sleep_after_an_empty_wake() {
+        let fold = std::sync::Arc::new(RefusalFold::new());
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reporter = tokio::spawn({
+            let fold = std::sync::Arc::clone(&fold);
+            async move {
+                // The test aborts this reporter once assertions finish.
+                let _ = report_folded(fold.fold(), |batch| {
+                    let sent_tx = sent_tx.clone();
+                    async move { sent_tx.send(RefusalBatch::from(batch)).map_err(|_| ()) }
+                })
+                .await;
+            }
+        });
+
+        // Two refusals before take leave a stored Notify permit after an
+        // external drain, which used to trigger a spurious 1 s sleep.
+        refuse(&fold, "drained.example.com", 443, 1);
+        assert_eq!(fold.take().rows.len(), 1);
+        tokio::task::yield_now().await;
+        assert!(sent_rx.try_recv().is_err());
+
+        // The next refusal must be sent immediately, not delayed by
+        // REFUSAL_REPORT_INTERVAL.
+        refuse(&fold, "immediate.example.com", 443, 1);
+        let batch = tokio::time::timeout(Duration::from_millis(50), sent_rx.recv())
+            .await
+            .expect("empty wake must not impose a report cooldown")
+            .unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(
+            batch.rows[0].destination,
+            Destination::Name("immediate.example.com".to_owned())
+        );
+        reporter.abort();
     }
 }

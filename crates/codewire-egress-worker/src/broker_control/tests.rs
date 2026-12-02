@@ -32,6 +32,27 @@ async fn frames_round_trip_and_a_wrong_digest_or_unknown_frame_is_refused() {
         read_policy_ack(&mut ack.as_slice()).await.unwrap(),
         work.digest()
     );
+    let flush = encode_refusal_flush_frame();
+    assert!(matches!(
+        read_control_frame(&mut flush.as_slice()).await.unwrap(),
+        ControlFrame::FlushRefusals
+    ));
+    let flush_ack = encode_refusal_flush_ack();
+    assert!(matches!(
+        read_broker_frame(&mut flush_ack.as_slice()).await.unwrap(),
+        BrokerFrame::RefusalFlushAck
+    ));
+    assert!(read_policy_ack(&mut flush_ack.as_slice()).await.is_err());
+    let mut bad_flush = flush;
+    bad_flush[4] = 2;
+    assert!(read_control_frame(&mut bad_flush.as_slice()).await.is_err());
+    let mut bad_flush_ack = flush_ack;
+    bad_flush_ack[4] = 2;
+    assert!(
+        read_broker_frame(&mut bad_flush_ack.as_slice())
+            .await
+            .is_err()
+    );
 
     let mut wrong_digest = frame.clone();
     wrong_digest[5] ^= 1;
@@ -157,10 +178,12 @@ async fn the_runner_waits_for_each_acknowledgement_and_carries_host_addresses() 
     let work = policy("github.com");
     let (reply, acknowledged) = oneshot::channel();
     replace
-        .send(PolicyReplacementRequest {
-            policy: work.clone(),
-            reply,
-        })
+        .send(RunnerControlRequest::ReplacePolicy(
+            PolicyReplacementRequest {
+                policy: work.clone(),
+                reply,
+            },
+        ))
         .await
         .unwrap();
     let ControlFrame::ReplacePolicy(read) = read_control_frame(&mut broker).await.unwrap() else {
@@ -176,10 +199,12 @@ async fn the_runner_waits_for_each_acknowledgement_and_carries_host_addresses() 
     // caller hears nothing.
     let (reply, unanswered) = oneshot::channel();
     replace
-        .send(PolicyReplacementRequest {
-            policy: policy("pypi.org"),
-            reply,
-        })
+        .send(RunnerControlRequest::ReplacePolicy(
+            PolicyReplacementRequest {
+                policy: policy("pypi.org"),
+                reply,
+            },
+        ))
         .await
         .unwrap();
     read_control_frame(&mut broker).await.unwrap();
@@ -205,10 +230,12 @@ async fn a_late_acknowledgement_ends_the_channel() {
     ));
     let (reply, unanswered) = oneshot::channel();
     replace
-        .send(PolicyReplacementRequest {
-            policy: policy("github.com"),
-            reply,
-        })
+        .send(RunnerControlRequest::ReplacePolicy(
+            PolicyReplacementRequest {
+                policy: policy("github.com"),
+                reply,
+            },
+        ))
         .await
         .unwrap();
     read_control_frame(&mut broker).await.unwrap();
@@ -317,11 +344,429 @@ async fn an_acknowledgement_nobody_asked_for_ends_the_channel() {
     let (reply, unanswered) = oneshot::channel();
     // The channel may already have ended on the second acknowledgement.
     let _ = replace
-        .send(PolicyReplacementRequest {
-            policy: work,
-            reply,
-        })
+        .send(RunnerControlRequest::ReplacePolicy(
+            PolicyReplacementRequest {
+                policy: work,
+                reply,
+            },
+        ))
         .await;
     assert!(served.await.unwrap().is_err());
     assert!(unanswered.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsolicited_or_late_flush_acknowledgement_ends_the_channel() {
+    let (runner, mut broker) = tokio::io::duplex(1 << 20);
+    let (_address_updates, address_receiver) = mpsc::channel(1);
+    let (requests, request_receiver) = mpsc::channel(4);
+    let served = tokio::spawn(serve_runner_control(
+        runner,
+        address_receiver,
+        request_receiver,
+        POLICY_ACK_TIMEOUT,
+        Arc::new(RunnerRefusalLog::new(0)),
+    ));
+    broker.write_all(&encode_refusal_flush_ack()).await.unwrap();
+    assert_eq!(
+        served.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    drop(requests);
+
+    let (runner, mut broker) = tokio::io::duplex(1 << 20);
+    let (_address_updates, address_receiver) = mpsc::channel(1);
+    let (requests, request_receiver) = mpsc::channel(4);
+    let served = tokio::spawn(serve_runner_control(
+        runner,
+        address_receiver,
+        request_receiver,
+        POLICY_ACK_TIMEOUT,
+        Arc::new(RunnerRefusalLog::new(0)),
+    ));
+    let (reply, unanswered) = oneshot::channel();
+    requests
+        .send(RunnerControlRequest::FlushRefusals(reply))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_control_frame(&mut broker).await.unwrap(),
+        ControlFrame::FlushRefusals
+    ));
+    assert_eq!(
+        served.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(unanswered.await.is_err());
+}
+
+mod end_to_end {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use codewire_egress_broker::refusals::RefusalFold;
+    use codewire_egress_broker::{
+        BrokerAdapterFailure, BrokerClock, DnsRecordFamily, DnsResolver, DnsResolverOutcome,
+        DnsResolverRequest, PolicyEgressBroker, TcpConnector,
+    };
+    use codewire_egress_policy::lease::{DnsAddress, DnsResolution, LeaseInstant, RefusalReason};
+    use codewire_egress_policy::record::{Destination, Transport};
+    use codewire_egress_policy::{BuiltinPolicy, CompiledPolicy, RouteClass};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    const EXAMPLE_COM_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    const METADATA_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+
+    struct FixedResolver;
+
+    #[async_trait]
+    impl DnsResolver for FixedResolver {
+        async fn resolve(
+            &self,
+            _request: DnsResolverRequest,
+        ) -> Result<DnsResolverOutcome, BrokerAdapterFailure> {
+            Ok(DnsResolverOutcome::Positive(
+                DnsResolution::new(vec![], vec![DnsAddress::new(EXAMPLE_COM_IP, 60).unwrap()])
+                    .unwrap(),
+            ))
+        }
+    }
+
+    struct UnusedConnector;
+
+    #[async_trait]
+    impl TcpConnector for UnusedConnector {
+        type Stream = ();
+
+        async fn connect(
+            &self,
+            _destination: SocketAddr,
+        ) -> Result<Self::Stream, BrokerAdapterFailure> {
+            Err(BrokerAdapterFailure::Unavailable)
+        }
+    }
+
+    struct FixedClock;
+
+    impl BrokerClock for FixedClock {
+        fn now(&self) -> LeaseInstant {
+            LeaseInstant::from_millis(1_000)
+        }
+    }
+
+    async fn flush(requests: &mpsc::Sender<RunnerControlRequest>) {
+        let (reply, flushed) = oneshot::channel();
+        requests
+            .send(RunnerControlRequest::FlushRefusals(reply))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), flushed)
+            .await
+            .expect("refusal flush timed out")
+            .unwrap();
+    }
+
+    async fn replace(
+        requests: &mpsc::Sender<RunnerControlRequest>,
+        log: &RunnerRefusalLog,
+        policy: CompiledPolicy,
+        name: &str,
+        revision: u64,
+    ) {
+        log.label(policy.digest(), name.to_owned(), revision);
+        let expected = policy.digest();
+        let (reply, acknowledged) = oneshot::channel();
+        requests
+            .send(RunnerControlRequest::ReplacePolicy(
+                PolicyReplacementRequest { policy, reply },
+            ))
+            .await
+            .unwrap();
+        let enforced = tokio::time::timeout(Duration::from_secs(2), acknowledged)
+            .await
+            .expect("policy replacement timed out")
+            .unwrap();
+        assert_eq!(enforced, expected);
+    }
+
+    /// Reproduces #6205 symptom 1 over real UnixStream sockets: after an initial
+    /// DNS refusal triggers the reporter's 1 s cooldown, immediate TCP refusals
+    /// are flushed and visible at once when the log is read.
+    #[tokio::test]
+    async fn tcp_refusals_during_cooldown_are_logged_immediately_on_flush() {
+        let initial = policy("example.com");
+        let fold = Arc::new(RefusalFold::new());
+        let broker = Arc::new(
+            PolicyEgressBroker::new(
+                initial.clone(),
+                RouteClass::General,
+                Arc::new(FixedResolver),
+                Arc::new(UnusedConnector),
+                Arc::new(FixedClock),
+            )
+            .with_refusal_fold(Arc::clone(&fold)),
+        );
+        let (runner_stream, broker_stream) = tokio::net::UnixStream::pair().unwrap();
+        let (_address_updates, addresses) = mpsc::channel(1);
+        let (requests, request_receiver) = mpsc::channel(8);
+        let log = Arc::new(RunnerRefusalLog::new(1_000));
+        log.label(initial.digest(), "walk-log".to_owned(), 1);
+
+        let broker_task = tokio::spawn({
+            let broker = Arc::clone(&broker);
+            let fold = Arc::clone(&fold);
+            async move {
+                let (reader, writer) = broker_stream.into_split();
+                crate::broker::serve_control_io(reader, writer, &*broker, Some(fold)).await;
+            }
+        });
+        let runner_task = tokio::spawn(serve_runner_control(
+            runner_stream,
+            addresses,
+            request_receiver,
+            POLICY_ACK_TIMEOUT,
+            Arc::clone(&log),
+        ));
+
+        // First refusal pushes immediately and starts the 1 s background pace.
+        assert!(
+            broker
+                .resolve_dns("example.org", DnsRecordFamily::Ipv4)
+                .await
+                .is_err()
+        );
+        // Resolve example.com so TCP refusals attribute to its name, then refuse
+        // port 8080 six times and the metadata address once right away.
+        assert!(
+            broker
+                .resolve_dns("example.com", DnsRecordFamily::Ipv4)
+                .await
+                .is_ok()
+        );
+        for _ in 0..6 {
+            assert!(
+                broker
+                    .authorize_tcp(SocketAddr::new(EXAMPLE_COM_IP, 8080))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            broker
+                .authorize_tcp(SocketAddr::new(METADATA_IP, 80))
+                .await
+                .is_err()
+        );
+
+        let started = tokio::time::Instant::now();
+        flush(&requests).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "flush must not wait for the 1 s background report interval"
+        );
+
+        let snapshot = log.snapshot();
+        assert_eq!(snapshot.dropped, 0);
+        assert_eq!(snapshot.refused, 8);
+        assert_eq!(snapshot.records.len(), 3);
+        let find = |destination: Destination, transport: Transport| {
+            snapshot
+                .records
+                .iter()
+                .find(|row| row.destination == destination && row.transport == transport)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing row for {destination:?} {transport:?}"))
+        };
+        let dns = find(Destination::Name("example.org".to_owned()), Transport::Dns);
+        assert_eq!(dns.count, 1);
+        assert_eq!(
+            dns.outcome,
+            LoggedRefusal::Network(RefusalReason::NameNotAllowed)
+        );
+
+        let port = find(
+            Destination::Name("example.com".to_owned()),
+            Transport::Tcp { port: 8080 },
+        );
+        assert_eq!(port.count, 6);
+        assert_eq!(
+            port.outcome,
+            LoggedRefusal::Network(RefusalReason::PortNotAllowed)
+        );
+        assert_eq!(
+            (port.policy.name.as_str(), port.policy.revision),
+            ("walk-log", 1)
+        );
+
+        let protected = find(
+            Destination::Address(METADATA_IP),
+            Transport::Tcp { port: 80 },
+        );
+        assert_eq!(protected.count, 1);
+        assert_eq!(
+            protected.outcome,
+            LoggedRefusal::Network(RefusalReason::ProtectedAddress)
+        );
+
+        broker_task.abort();
+        runner_task.abort();
+    }
+
+    /// Reproduces #6205 symptoms 2 and 3 over a tight 4 KiB stream (smaller
+    /// than macOS's 8 KiB AF_UNIX buffer): 1,100 distinct refused lookups keep
+    /// 1,000 rows with an exact drop count, and post-update refusals under
+    /// `locked` and `web` appear at the top immediately with their new labels.
+    #[tokio::test]
+    async fn overflow_keeps_1000_rows_with_drop_count_and_post_update_refusals_appear_immediately()
+    {
+        let initial = policy("example.com");
+        let fold = Arc::new(RefusalFold::new());
+        let broker = Arc::new(
+            PolicyEgressBroker::new(
+                initial.clone(),
+                RouteClass::General,
+                Arc::new(FixedResolver),
+                Arc::new(UnusedConnector),
+                Arc::new(FixedClock),
+            )
+            .with_refusal_fold(Arc::clone(&fold)),
+        );
+        // 4 KiB duplex exercises multi-chunk writes for a 1,000-row (~73 KiB) frame.
+        let (runner_stream, broker_stream) = tokio::io::duplex(4 * 1024);
+        let (_address_updates, addresses) = mpsc::channel(1);
+        let (requests, request_receiver) = mpsc::channel(8);
+        let log = Arc::new(RunnerRefusalLog::new(1_000));
+        log.label(initial.digest(), "walk-log".to_owned(), 1);
+
+        let broker_task = tokio::spawn({
+            let broker = Arc::clone(&broker);
+            let fold = Arc::clone(&fold);
+            async move {
+                let (reader, writer) = tokio::io::split(broker_stream);
+                crate::broker::serve_control_io(reader, writer, &*broker, Some(fold)).await;
+            }
+        });
+        let runner_task = tokio::spawn(serve_runner_control(
+            runner_stream,
+            addresses,
+            request_receiver,
+            POLICY_ACK_TIMEOUT,
+            Arc::clone(&log),
+        ));
+
+        for index in 0..1_100_u64 {
+            assert!(
+                broker
+                    .resolve_dns(
+                        &format!("n{index}.walk-overflow.example"),
+                        DnsRecordFamily::Ipv4,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        flush(&requests).await;
+        let overflow = log.snapshot();
+        assert_eq!(overflow.records.len(), 1_000);
+        assert_eq!(overflow.dropped, 100);
+        assert_eq!(
+            overflow.records[0].destination,
+            Destination::Name("n1099.walk-overflow.example".to_owned())
+        );
+
+        // Policy update to `locked`: a lookup of example.com is refused and
+        // surfaces immediately at the top with the `locked` label.
+        replace(&requests, &log, CompiledPolicy::locked(), "locked", 0).await;
+        assert!(
+            broker
+                .resolve_dns("example.com", DnsRecordFamily::Ipv4)
+                .await
+                .is_err()
+        );
+        flush(&requests).await;
+        let under_locked = log.snapshot();
+        assert_eq!(under_locked.records.len(), 1_000);
+        assert_eq!(under_locked.dropped, 101);
+        assert_eq!(
+            under_locked.records[0].destination,
+            Destination::Name("example.com".to_owned())
+        );
+        assert_eq!(under_locked.records[0].transport, Transport::Dns);
+        assert_eq!(
+            under_locked.records[0].outcome,
+            LoggedRefusal::Network(RefusalReason::NameNotAllowed)
+        );
+        assert_eq!(
+            (
+                under_locked.records[0].policy.name.as_str(),
+                under_locked.records[0].policy.revision,
+            ),
+            ("locked", 0)
+        );
+
+        // Policy update to `web`: first record one more refusal under `locked`
+        // without flushing, then replace the policy and verify the pre-update
+        // refusal was flushed ahead of the policy acknowledgement.
+        assert!(
+            broker
+                .resolve_dns("pre-update.example.com", DnsRecordFamily::Ipv4)
+                .await
+                .is_err()
+        );
+        replace(&requests, &log, BuiltinPolicy::Web.compile(), "web", 0).await;
+        let pre_update = log.snapshot();
+        assert_eq!(
+            pre_update.records[0].destination,
+            Destination::Name("pre-update.example.com".to_owned())
+        );
+        assert_eq!(
+            (
+                pre_update.records[0].policy.name.as_str(),
+                pre_update.records[0].policy.revision,
+            ),
+            ("locked", 0)
+        );
+        assert!(
+            broker
+                .resolve_dns("example.com", DnsRecordFamily::Ipv4)
+                .await
+                .is_ok()
+        );
+        assert!(
+            broker
+                .authorize_tcp(SocketAddr::new(EXAMPLE_COM_IP, 8443))
+                .await
+                .is_err()
+        );
+        flush(&requests).await;
+        let under_web = log.snapshot();
+        assert_eq!(under_web.records.len(), 1_000);
+        assert_eq!(under_web.dropped, 103);
+        assert_eq!(
+            under_web.records[0].destination,
+            Destination::Name("example.com".to_owned())
+        );
+        assert_eq!(
+            under_web.records[0].transport,
+            Transport::Tcp { port: 8443 }
+        );
+        assert_eq!(
+            under_web.records[0].outcome,
+            LoggedRefusal::Network(RefusalReason::PortNotAllowed)
+        );
+        assert_eq!(
+            (
+                under_web.records[0].policy.name.as_str(),
+                under_web.records[0].policy.revision,
+            ),
+            ("web", 0)
+        );
+
+        broker_task.abort();
+        runner_task.abort();
+    }
 }

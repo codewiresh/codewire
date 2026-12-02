@@ -101,7 +101,7 @@ use crate::state::{
 mod boot_seed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod checkpoint;
-mod egress_control;
+pub(crate) mod egress_control;
 mod egress_status;
 mod front_door;
 #[cfg(target_os = "linux")]
@@ -2006,9 +2006,8 @@ struct EgressBrokerProcess {
     /// The runner's host-address monitor and control channel for this broker
     /// (#2614, #2537).
     host_addresses: Option<HostAddressTask>,
-    /// Policy replacements for the control channel (#2537).
-    policy_control:
-        Option<tokio::sync::mpsc::Sender<crate::broker_control::PolicyReplacementRequest>>,
+    /// Policy replacements and refusal flushes for the control channel (#2537).
+    policy_control: Option<tokio::sync::mpsc::Sender<crate::broker_control::RunnerControlRequest>>,
     /// The broker's refusals for this run (#5058).
     refusals: Option<Arc<crate::broker_control::RunnerRefusalLog>>,
     /// The front door's end of the hand-off socket (#3999), present only when

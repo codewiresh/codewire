@@ -368,3 +368,34 @@ fn guest_records_order_newest_first_whatever_the_input_order() {
         ]
     );
 }
+
+#[test]
+fn same_millisecond_observations_keep_newest_first_order_and_evict_oldest_first() {
+    let mut log = EgressRecordLog::new(label(1));
+    for index in 0..1_100_u64 {
+        log.fold(
+            refused(
+                &format!("n{index}.walk-overflow.example"),
+                443,
+                RefusalReason::NameNotAllowed,
+            ),
+            label(1),
+            1,
+            5_000,
+        );
+    }
+    assert_eq!(log.len(), 1_000);
+    assert_eq!(log.dropped(), 100);
+    let records = log.list(EGRESS_RECORD_LIMIT);
+    assert_eq!(
+        records[0].destination,
+        Destination::Name("n1099.walk-overflow.example".to_owned())
+    );
+    assert_eq!(
+        records[999].destination,
+        Destination::Name("n100.walk-overflow.example".to_owned())
+    );
+    assert!(records.iter().all(
+        |record| record.destination != Destination::Name("n0.walk-overflow.example".to_owned())
+    ));
+}

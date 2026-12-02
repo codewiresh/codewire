@@ -573,7 +573,23 @@ async fn serve_control<R, C, K>(
     C: codewire_egress_broker::TcpConnector,
     K: codewire_egress_broker::BrokerClock,
 {
-    let (mut reader, writer) = control.into_split();
+    let (reader, writer) = control.into_split();
+    serve_control_io(reader, writer, broker, refusals).await;
+}
+
+/// [`serve_control`] over split halves, testable with any stream pair.
+pub(crate) async fn serve_control_io<Rd, Wr, R, C, K>(
+    mut reader: Rd,
+    writer: Wr,
+    broker: &PolicyEgressBroker<R, C, K>,
+    refusals: Option<Arc<RefusalFold>>,
+) where
+    Rd: tokio::io::AsyncRead + Unpin,
+    Wr: tokio::io::AsyncWrite + Unpin,
+    R: codewire_egress_broker::DnsResolver,
+    C: codewire_egress_broker::TcpConnector,
+    K: codewire_egress_broker::BrokerClock,
+{
     let writer = tokio::sync::Mutex::new(writer);
     let updates = async {
         loop {
@@ -586,11 +602,35 @@ async fn serve_control<R, C, K>(
                     broker.replace_intercepts(intercepts).await;
                 }
                 // A new revision applies at once, and every flow it refuses
-                // ends before the runner hears it is enforced (#2537).
+                // ends before the runner hears it is enforced (#2537). Any
+                // refusal folded before the swap is flushed ahead of the ack.
                 Ok(ControlFrame::ReplacePolicy(policy)) => {
                     let enforced = broker.replace_policy(policy).await.current_digest();
                     let ack = crate::broker_control::encode_policy_ack(enforced);
                     let mut writer = writer.lock().await;
+                    if let Some(fold) = refusals.as_deref()
+                        && crate::broker_control::flush_refusals_locked(fold, &mut *writer)
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    if writer.write_all(&ack).await.is_err() || writer.flush().await.is_err() {
+                        break;
+                    }
+                }
+                // Runner-initiated flush: drain every refusal folded so far
+                // ahead of the flush ack so reads never wait on the 1 s pace.
+                Ok(ControlFrame::FlushRefusals) => {
+                    let ack = crate::broker_control::encode_refusal_flush_ack();
+                    let mut writer = writer.lock().await;
+                    if let Some(fold) = refusals.as_deref()
+                        && crate::broker_control::flush_refusals_locked(fold, &mut *writer)
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
                     if writer.write_all(&ack).await.is_err() || writer.flush().await.is_err() {
                         break;
                     }

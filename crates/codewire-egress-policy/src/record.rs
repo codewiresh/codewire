@@ -123,16 +123,25 @@ struct RecordKey<O> {
     outcome: O,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry<O> {
+    record: EgressRecord<O>,
+    /// Monotonic recency counter so observations filed within the same wall-clock
+    /// millisecond keep their arrival order for listing and LRU eviction.
+    last_seen_seq: u64,
+}
+
 /// One environment's bounded log. Refusals are always recorded; passes only
 /// while learning, so a lock can propose exactly what was reached since
 /// learning began.
 #[derive(Debug)]
 pub struct EgressRecordLog<O = Outcome> {
-    records: HashMap<RecordKey<O>, EgressRecord<O>>,
+    records: HashMap<RecordKey<O>, Entry<O>>,
     policy: PolicyLabel,
     learning_since_unix_ms: Option<u64>,
     generation: u64,
     dropped: u64,
+    next_seq: u64,
 }
 
 impl EgressRecordLog {
@@ -150,6 +159,7 @@ impl<O: RecordOutcome> EgressRecordLog<O> {
             learning_since_unix_ms: None,
             generation: 0,
             dropped: 0,
+            next_seq: 0,
         }
     }
 
@@ -203,11 +213,14 @@ impl<O: RecordOutcome> EgressRecordLog<O> {
             transport: observation.transport,
             outcome: observation.outcome,
         };
-        if let Some(record) = self.records.get_mut(&key) {
-            record.address = observation.address.or(record.address);
-            record.policy = policy;
-            record.last_seen_unix_ms = record.last_seen_unix_ms.max(now_unix_ms);
-            record.count = record.count.saturating_add(count);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(entry) = self.records.get_mut(&key) {
+            entry.record.address = observation.address.or(entry.record.address);
+            entry.record.policy = policy;
+            entry.record.last_seen_unix_ms = entry.record.last_seen_unix_ms.max(now_unix_ms);
+            entry.record.count = entry.record.count.saturating_add(count);
+            entry.last_seen_seq = seq;
         } else {
             if self.records.len() >= EGRESS_RECORD_LIMIT {
                 self.evict_least_recent();
@@ -222,7 +235,13 @@ impl<O: RecordOutcome> EgressRecordLog<O> {
                 last_seen_unix_ms: now_unix_ms,
                 count,
             };
-            self.records.insert(key, record);
+            self.records.insert(
+                key,
+                Entry {
+                    record,
+                    last_seen_seq: seq,
+                },
+            );
         }
         self.bump();
         true
@@ -230,15 +249,21 @@ impl<O: RecordOutcome> EgressRecordLog<O> {
 
     /// At most `limit` records, the most recently seen first.
     pub fn list(&self, limit: usize) -> Vec<EgressRecord<O>> {
-        let mut records: Vec<&EgressRecord<O>> = self.records.values().collect();
-        records.sort_by(|a, b| {
-            b.last_seen_unix_ms
-                .cmp(&a.last_seen_unix_ms)
-                .then_with(|| a.destination.cmp(&b.destination))
-                .then_with(|| a.transport.cmp(&b.transport))
-                .then_with(|| a.outcome.cmp(&b.outcome))
+        let mut entries: Vec<&Entry<O>> = self.records.values().collect();
+        entries.sort_by(|a, b| {
+            b.record
+                .last_seen_unix_ms
+                .cmp(&a.record.last_seen_unix_ms)
+                .then_with(|| b.last_seen_seq.cmp(&a.last_seen_seq))
+                .then_with(|| a.record.destination.cmp(&b.record.destination))
+                .then_with(|| a.record.transport.cmp(&b.record.transport))
+                .then_with(|| a.record.outcome.cmp(&b.record.outcome))
         });
-        records.into_iter().take(limit).cloned().collect()
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|entry| entry.record.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -281,7 +306,7 @@ impl<O: RecordOutcome> EgressRecordLog<O> {
         let oldest = self
             .records
             .iter()
-            .min_by_key(|(_, record)| record.last_seen_unix_ms)
+            .min_by_key(|(_, entry)| (entry.record.last_seen_unix_ms, entry.last_seen_seq))
             .map(|(key, _)| key.clone());
         if let Some(key) = oldest {
             self.records.remove(&key);

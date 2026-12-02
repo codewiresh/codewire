@@ -845,28 +845,7 @@ impl EnvironmentRunnerService for RunnerRpc {
         &self,
         _request: Request<v1::GetRunnerInfoRequest>,
     ) -> Result<Response<v1::RunnerInfo>, Status> {
-        let mut state = self.state.lock().await;
-        let prior = state.state;
-        let exit_reason = state
-            .observe_exit_with_reason()
-            .await
-            .map_err(|_| Status::internal("observe VMM state failed"))?;
-        if state.state != prior {
-            let stage = if state.state == v1::EnvironmentState::Stopped {
-                v1::RunnerStage::Stopped
-            } else {
-                v1::RunnerStage::Error
-            };
-            self.events.publish(
-                state.state,
-                state.generation,
-                stage,
-                None,
-                (stage == v1::RunnerStage::Error).then_some(exit_reason.unwrap_or("runtime_exit")),
-                state.cw_runtime_catalog_generation(),
-            )?;
-        }
-        Ok(Response::new(state.info()))
+        self.runner_info().await.map(Response::new)
     }
 
     type WatchRunnerStream =

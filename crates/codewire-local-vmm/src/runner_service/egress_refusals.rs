@@ -4,10 +4,21 @@
 //! a process it started for this boot, so the log is this environment's and
 //! no other.
 
+use std::time::Duration;
+
 use codewire_egress_policy::record::{Destination, EgressRecord, Transport};
 
 use super::*;
 use crate::broker_control::{LoggedRefusal, RefusalLogSnapshot};
+use crate::runner::egress_control::flush_egress_refusals;
+
+/// Bounded wait for `GetEgressRefusals` to flush pending broker refusals; a
+/// healthy broker answers in under a millisecond, well inside the supervisor's
+/// 2 s read timeout.
+const EGRESS_REFUSAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Shorter best-effort flush bound for `GetRunnerInfo`, which `cw info` reads
+/// under a 500 ms timeout.
+const RUNNER_INFO_REFUSAL_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 
 impl RunnerClient {
     /// The running `generation`'s refusal log; FailedPrecondition when the
@@ -34,19 +45,73 @@ impl RunnerRpc {
         request: v1::GetEgressRefusalsRequest,
     ) -> Result<v1::EgressRefusals, Status> {
         let environment_id = parse_environment_id(&request.environment_id)?;
-        let mut state = self.state.lock().await;
-        state.retirement.require_active()?;
-        state.require_adopted(environment_id)?;
-        state
-            .observe_exit()
-            .await
-            .map_err(|_| Status::internal("observe VMM state failed"))?;
-        let log = (state.generation == request.generation
-            && state.state == v1::EnvironmentState::Running)
-            .then(|| state.running.as_ref().and_then(RunningVm::egress_refusals))
-            .flatten()
-            .ok_or_else(|| Status::failed_precondition("environment is not running"))?;
+        let (control, log) = {
+            let mut state = self.state.lock().await;
+            state.retirement.require_active()?;
+            state.require_adopted(environment_id)?;
+            state
+                .observe_exit()
+                .await
+                .map_err(|_| Status::internal("observe VMM state failed"))?;
+            let running = (state.generation == request.generation
+                && state.state == v1::EnvironmentState::Running)
+                .then(|| state.running.as_ref())
+                .flatten()
+                .ok_or_else(|| Status::failed_precondition("environment is not running"))?;
+            let log = running
+                .egress_refusals()
+                .cloned()
+                .ok_or_else(|| Status::failed_precondition("environment is not running"))?;
+            (running.egress_control(), log)
+        };
+        if let Some(control) = control {
+            // Best-effort flush: a stalled broker falls back to the already-filed snapshot.
+            let _ = flush_egress_refusals(&control, EGRESS_REFUSAL_FLUSH_TIMEOUT).await;
+        }
         Ok(refusals_proto(&log.snapshot()))
+    }
+
+    pub(super) async fn runner_info(&self) -> Result<v1::RunnerInfo, Status> {
+        let (mut info, flush) = {
+            let mut state = self.state.lock().await;
+            let prior = state.state;
+            let exit_reason = state
+                .observe_exit_with_reason()
+                .await
+                .map_err(|_| Status::internal("observe VMM state failed"))?;
+            if state.state != prior {
+                let stage = if state.state == v1::EnvironmentState::Stopped {
+                    v1::RunnerStage::Stopped
+                } else {
+                    v1::RunnerStage::Error
+                };
+                self.events.publish(
+                    state.state,
+                    state.generation,
+                    stage,
+                    None,
+                    (stage == v1::RunnerStage::Error)
+                        .then_some(exit_reason.unwrap_or("runtime_exit")),
+                    state.cw_runtime_catalog_generation(),
+                )?;
+            }
+            let flush = (state.state == v1::EnvironmentState::Running)
+                .then(|| {
+                    let running = state.running.as_ref()?;
+                    Some((
+                        running.egress_control()?,
+                        Arc::clone(running.egress_refusals()?),
+                    ))
+                })
+                .flatten();
+            (state.info(), flush)
+        };
+        if let Some((control, log)) = flush {
+            // Best-effort flush: even on timeout, refresh from whatever arrived so far.
+            let _ = flush_egress_refusals(&control, RUNNER_INFO_REFUSAL_FLUSH_TIMEOUT).await;
+            info.egress_refusals = summary(&log.snapshot());
+        }
+        Ok(info)
     }
 }
 
@@ -276,5 +341,28 @@ mod tests {
         let proto = refusals_proto(&RunnerRefusalLog::new(5).snapshot());
         assert!(proto.refusals.is_empty());
         assert_eq!(proto.summary, None);
+    }
+
+    #[tokio::test]
+    async fn flush_egress_refusals_succeeds_when_answered_and_returns_false_on_timeout_or_close() {
+        use crate::broker_control::RunnerControlRequest;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let responder = tokio::spawn(async move {
+            if let Some(RunnerControlRequest::FlushRefusals(reply)) = rx.recv().await {
+                // The test caller awaits this reply immediately below.
+                let _ = reply.send(());
+            }
+            // Hold the second request unanswered until dropped.
+            let _held = rx.recv().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert!(flush_egress_refusals(&tx, Duration::from_secs(1)).await);
+        assert!(!flush_egress_refusals(&tx, Duration::from_millis(20)).await);
+        responder.abort();
+
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::channel(1);
+        drop(closed_rx);
+        assert!(!flush_egress_refusals(&closed_tx, Duration::from_secs(1)).await);
     }
 }

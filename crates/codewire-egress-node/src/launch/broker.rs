@@ -308,6 +308,10 @@ async fn read_from_broker<R: AsyncRead + Unpin>(
                     );
                 }
             }
+            Ok(BrokerFrame::RefusalFlushAck) => {
+                tracing::warn!("an egress broker acknowledged a refusal flush nobody asked for");
+                return;
+            }
             Err(_) => return,
         }
     }

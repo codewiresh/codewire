@@ -7,7 +7,9 @@
 //! (`CWIR`, #3999) replace the broker's set; a broker started with a
 //! front-door hand-off reads one right after the first host addresses.
 //! Up the channel, besides each acknowledgement, the broker reports its
-//! refusals (`CWRL`, [`refusals`], #5058) at most once a second.
+//! refusals (`CWRL`, [`refusals`], #5058) at most once a second unsolicited,
+//! and flushes any folded refusals immediately on a runner flush request
+//! (`CWRF` answered with `CWFA`) or ahead of a policy replacement `CWPA`.
 //! Anything malformed ends the channel, and the broker fails closed with it.
 
 use std::io;
@@ -31,7 +33,8 @@ mod refusals;
 pub use refusals::{
     INTERCEPTED_ROW_LIMIT, InterceptedRow, LoggedRefusal, MAX_REFUSAL_FRAME_BYTES,
     MAX_REFUSAL_FRAME_ROWS, REFUSAL_REPORT_INTERVAL, RefusalLogSnapshot, RunnerRefusalLog,
-    decode_refusal_body, encode_refusal_frame, now_unix_ms, report_refusals,
+    decode_refusal_body, encode_refusal_flush_ack, encode_refusal_flush_frame,
+    encode_refusal_frame, flush_refusals_locked, now_unix_ms, report_refusals,
 };
 
 const POLICY_FRAME_MAGIC: [u8; 4] = *b"CWPR";
@@ -50,6 +53,8 @@ pub enum ControlFrame {
     HostAddresses(HostAddressSet),
     ReplacePolicy(CompiledPolicy),
     ReplaceIntercepts(InterceptSet),
+    /// Flush every refusal folded so far ahead of a [`BrokerFrame::RefusalFlushAck`].
+    FlushRefusals,
 }
 
 /// An interception frame: magic, version, the binding count, then each
@@ -184,6 +189,11 @@ pub async fn read_control_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Res
             .await
             .map(ControlFrame::ReplaceIntercepts);
     }
+    if magic == refusals::REFUSAL_FLUSH_MAGIC {
+        return refusals::read_refusal_flush_after_magic(reader)
+            .await
+            .map(|()| ControlFrame::FlushRefusals);
+    }
     if magic != POLICY_FRAME_MAGIC {
         return Err(invalid("control frame has an unknown header"));
     }
@@ -231,7 +241,7 @@ pub fn encode_policy_ack(digest: PolicyDigest) -> Vec<u8> {
 pub async fn read_policy_ack<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<PolicyDigest> {
     match read_broker_frame(reader).await? {
         BrokerFrame::PolicyAck(digest) => Ok(digest),
-        BrokerFrame::Refusals(_) => {
+        BrokerFrame::Refusals(_) | BrokerFrame::RefusalFlushAck => {
             Err(invalid("broker sent a frame other than an acknowledgement"))
         }
     }
@@ -242,6 +252,7 @@ pub async fn read_policy_ack<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result
 pub enum BrokerFrame {
     PolicyAck(PolicyDigest),
     Refusals(codewire_egress_broker::refusals::RefusalBatch),
+    RefusalFlushAck,
 }
 
 pub async fn read_broker_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<BrokerFrame> {
@@ -251,6 +262,11 @@ pub async fn read_broker_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
         return refusals::read_refusal_frame_after_magic(reader)
             .await
             .map(BrokerFrame::Refusals);
+    }
+    if magic == refusals::REFUSAL_FLUSH_ACK_MAGIC {
+        return refusals::read_refusal_flush_ack_after_magic(reader)
+            .await
+            .map(|()| BrokerFrame::RefusalFlushAck);
     }
     let mut frame = [0_u8; 1 + DIGEST_LEN];
     reader.read_exact(&mut frame).await?;
@@ -270,40 +286,73 @@ pub struct PolicyReplacementRequest {
     pub reply: oneshot::Sender<PolicyDigest>,
 }
 
-/// The runner's end of the channel: send each host address update and each
-/// replacement in turn, and wait for every replacement's acknowledgement
-/// before the next frame, while every refusal report the broker sends is
-/// filed in `refusals`, the log of the environment this runner serves. It
-/// ends when the host address monitor stops, the broker closes the channel,
-/// sends a malformed or oversized frame, or an acknowledgement is late,
-/// wrong or unasked for; the channel then closes and the broker fails
+/// One acknowledged control request from the runner to its egress broker.
+pub enum RunnerControlRequest {
+    ReplacePolicy(PolicyReplacementRequest),
+    /// Flush every pending refusal report from the broker; answered once the
+    /// runner has read and filed them all.
+    FlushRefusals(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct PendingAcks {
+    policy: Option<oneshot::Sender<PolicyDigest>>,
+    flush: Option<oneshot::Sender<()>>,
+}
+
+/// The runner's end of the channel: send each host address update, policy
+/// replacement and refusal flush in turn, waiting for each request's
+/// acknowledgement before the next frame, while every refusal report the
+/// broker sends is filed in `refusals`, the log of the environment this runner
+/// serves. It ends when the host address monitor stops, the broker closes the
+/// channel, sends a malformed or oversized frame, or an acknowledgement is
+/// late, wrong or unasked for; the channel then closes and the broker fails
 /// closed.
 pub async fn serve_runner_control<S: AsyncRead + AsyncWrite + Unpin>(
     control: S,
     addresses: mpsc::Receiver<HostAddressSet>,
-    replacements: mpsc::Receiver<PolicyReplacementRequest>,
+    requests: mpsc::Receiver<RunnerControlRequest>,
     ack_timeout: Duration,
     refusals: Arc<RunnerRefusalLog>,
 ) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(control);
-    let (acks, acknowledged) = mpsc::channel(1);
+    let pending = std::sync::Mutex::new(PendingAcks::default());
     tokio::select! {
-        result = read_from_broker(reader, acks, &refusals) => result,
-        result = write_to_broker(writer, addresses, replacements, acknowledged, ack_timeout) => result,
+        result = read_from_broker(reader, &pending, &refusals) => result,
+        result = write_to_broker(writer, addresses, requests, &pending, ack_timeout) => result,
     }
 }
 
 async fn read_from_broker<R: AsyncRead + Unpin>(
     mut reader: R,
-    acks: mpsc::Sender<PolicyDigest>,
+    pending: &std::sync::Mutex<PendingAcks>,
     refusals: &RunnerRefusalLog,
 ) -> io::Result<()> {
     loop {
         match read_broker_frame(&mut reader).await? {
-            BrokerFrame::PolicyAck(digest) => acks
-                .try_send(digest)
-                .map_err(|_| invalid("broker acknowledged a replacement twice"))?,
+            BrokerFrame::PolicyAck(digest) => {
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .policy
+                    .take()
+                    .ok_or_else(|| invalid("broker acknowledged a replacement nobody sent"))?;
+                // The writer may have timed out before this arrived.
+                let _ = waiter.send(digest);
+            }
             BrokerFrame::Refusals(batch) => refusals.file(batch, now_unix_ms()),
+            BrokerFrame::RefusalFlushAck => {
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .flush
+                    .take()
+                    .ok_or_else(|| {
+                        invalid("broker acknowledged a refusal flush nobody asked for")
+                    })?;
+                // The writer may have timed out before this arrived.
+                let _ = waiter.send(());
+            }
         }
     }
 }
@@ -311,11 +360,11 @@ async fn read_from_broker<R: AsyncRead + Unpin>(
 async fn write_to_broker<W: AsyncWrite + Unpin>(
     mut control: W,
     mut addresses: mpsc::Receiver<HostAddressSet>,
-    mut replacements: mpsc::Receiver<PolicyReplacementRequest>,
-    mut acknowledged: mpsc::Receiver<PolicyDigest>,
+    mut requests: mpsc::Receiver<RunnerControlRequest>,
+    pending: &std::sync::Mutex<PendingAcks>,
     ack_timeout: Duration,
 ) -> io::Result<()> {
-    let mut replacements_open = true;
+    let mut requests_open = true;
     loop {
         tokio::select! {
             set = addresses.recv() => {
@@ -323,25 +372,47 @@ async fn write_to_broker<W: AsyncWrite + Unpin>(
                 control.write_all(&encode_frame(&set)).await?;
                 control.flush().await?;
             }
-            request = replacements.recv(), if replacements_open => {
+            request = requests.recv(), if requests_open => {
                 let Some(request) = request else {
-                    replacements_open = false;
+                    requests_open = false;
                     continue;
                 };
-                if acknowledged.try_recv().is_ok() {
-                    return Err(invalid("broker acknowledged a replacement nobody sent"));
+                match request {
+                    RunnerControlRequest::ReplacePolicy(request) => {
+                        let expected = request.policy.digest();
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .policy = Some(ack_tx);
+                        control.write_all(&encode_policy_frame(&request.policy)?).await?;
+                        control.flush().await?;
+                        let enforced = tokio::time::timeout(ack_timeout, ack_rx)
+                            .await
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "policy acknowledgement timed out"))?
+                            .map_err(|_| invalid("broker control channel closed"))?;
+                        if enforced != expected {
+                            return Err(invalid("broker acknowledged another policy"));
+                        }
+                        // The caller may have stopped waiting before the broker answered.
+                        let _ = request.reply.send(enforced);
+                    }
+                    RunnerControlRequest::FlushRefusals(reply) => {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .flush = Some(ack_tx);
+                        control.write_all(&encode_refusal_flush_frame()).await?;
+                        control.flush().await?;
+                        tokio::time::timeout(ack_timeout, ack_rx)
+                            .await
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "refusal flush acknowledgement timed out"))?
+                            .map_err(|_| invalid("broker control channel closed"))?;
+                        // The caller may have timed out before the broker answered.
+                        let _ = reply.send(());
+                    }
                 }
-                let expected = request.policy.digest();
-                control.write_all(&encode_policy_frame(&request.policy)?).await?;
-                control.flush().await?;
-                let enforced = tokio::time::timeout(ack_timeout, acknowledged.recv())
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "policy acknowledgement timed out"))?
-                    .ok_or_else(|| invalid("broker control channel closed"))?;
-                if enforced != expected {
-                    return Err(invalid("broker acknowledged another policy"));
-                }
-                let _ = request.reply.send(enforced);
             }
         }
     }

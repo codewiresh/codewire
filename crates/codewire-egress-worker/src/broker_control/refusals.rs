@@ -1,11 +1,14 @@
-//! The broker's refusal reports to its runner (#5058), the one frame that
-//! goes up the control channel besides the policy acknowledgement.
+//! The broker's refusal reports to its runner (#5058), carried on the control
+//! channel alongside policy acknowledgements and runner-initiated flush
+//! requests (`CWRF` / `CWFA`).
 //!
 //! A report (`CWRL`) carries the rows that changed since the last one, each
 //! with a count delta, and how many rows the broker dropped to stay within
-//! its bound. The broker sends at most one a second. A report carries no
-//! environment: the runner files every report under the environment it
-//! serves, the only one whose broker holds this channel.
+//! its bound. Unsolicited reports run at most once a second; a runner flush
+//! (`CWRF`) or policy replacement drains folded refusals immediately ahead of
+//! its acknowledgement. A report carries no environment: the runner files every
+//! report under the environment it serves, the only one whose broker holds this
+//! channel.
 //!
 //! Frame: magic, version, the body's length (big-endian `u32`, at most
 //! [`MAX_REFUSAL_FRAME_BYTES`]), then the body: the dropped count (`u64`),
@@ -35,6 +38,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use super::invalid;
 
 pub(super) const REFUSAL_FRAME_MAGIC: [u8; 4] = *b"CWRL";
+pub(super) const REFUSAL_FLUSH_MAGIC: [u8; 4] = *b"CWRF";
+pub(super) const REFUSAL_FLUSH_ACK_MAGIC: [u8; 4] = *b"CWFA";
 const REFUSAL_FRAME_VERSION: u8 = 1;
 /// The most rows one report carries: every row the broker's fold holds.
 pub const MAX_REFUSAL_FRAME_ROWS: usize = EGRESS_RECORD_LIMIT;
@@ -271,21 +276,81 @@ impl<'a> Body<'a> {
     }
 }
 
+/// A flush request from the runner: asks the broker to send every refusal
+/// folded so far before answering with [`encode_refusal_flush_ack`].
+pub fn encode_refusal_flush_frame() -> [u8; 5] {
+    let mut frame = [0_u8; 5];
+    frame[..4].copy_from_slice(&REFUSAL_FLUSH_MAGIC);
+    frame[4] = REFUSAL_FRAME_VERSION;
+    frame
+}
+
+/// The broker's acknowledgement that every refusal folded before the flush
+/// request has been written ahead of this frame.
+pub fn encode_refusal_flush_ack() -> [u8; 5] {
+    let mut frame = [0_u8; 5];
+    frame[..4].copy_from_slice(&REFUSAL_FLUSH_ACK_MAGIC);
+    frame[4] = REFUSAL_FRAME_VERSION;
+    frame
+}
+
+pub(super) async fn read_refusal_flush_after_magic<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<()> {
+    if reader.read_u8().await? != REFUSAL_FRAME_VERSION {
+        return Err(invalid("refusal flush frame has an unknown version"));
+    }
+    Ok(())
+}
+
+pub(super) async fn read_refusal_flush_ack_after_magic<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<()> {
+    if reader.read_u8().await? != REFUSAL_FRAME_VERSION {
+        return Err(invalid("refusal flush ack has an unknown version"));
+    }
+    Ok(())
+}
+
+/// Drains `fold` and writes one refusal report onto `writer` if anything was
+/// folded, returning whether a report was written. Callers hold the broker's
+/// writer mutex so `fold.take()` and the write stay ordered with acknowledgements.
+pub async fn flush_refusals_locked<W: AsyncWrite + Unpin>(
+    fold: &RefusalFold,
+    writer: &mut W,
+) -> io::Result<bool> {
+    let batch = fold.take();
+    if batch.is_empty() {
+        return Ok(false);
+    }
+    let frame = encode_refusal_frame(&batch)?;
+    writer.write_all(&frame).await?;
+    Ok(true)
+}
+
 /// The broker's reporter: each time a refusal is folded, send everything
-/// folded since the last report, at most once a second
-/// ([`codewire_egress_broker::refusals::report_folded`]). It ends when the
+/// folded since the last report, at most once a second. Taking the fold inside
+/// `writer`'s lock keeps unsolicited reports strictly ordered with
+/// runner-initiated flushes and policy acknowledgements. It ends when the
 /// channel fails.
 pub async fn report_refusals<W: AsyncWrite + Unpin>(
     fold: &RefusalFold,
     writer: &tokio::sync::Mutex<W>,
 ) -> io::Result<()> {
-    codewire_egress_broker::refusals::report_folded(fold.fold(), |batch| async move {
-        let frame = encode_refusal_frame(&RefusalBatch::from(batch))?;
-        let mut writer = writer.lock().await;
-        writer.write_all(&frame).await?;
-        writer.flush().await
-    })
-    .await
+    loop {
+        fold.changed().await;
+        let sent = {
+            let mut writer = writer.lock().await;
+            let sent = flush_refusals_locked(fold, &mut *writer).await?;
+            if sent {
+                writer.flush().await?;
+            }
+            sent
+        };
+        if sent {
+            tokio::time::sleep(REFUSAL_REPORT_INTERVAL).await;
+        }
+    }
 }
 
 /// The most rows an intercepted host's front door may hold in the log
