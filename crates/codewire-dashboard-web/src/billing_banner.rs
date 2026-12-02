@@ -49,6 +49,10 @@ pub(crate) struct CreditFacts {
     /// from the live balance, and only while it enforces credit, so it means
     /// creates and starts are refused.
     pub(crate) exhausted_at: Option<i64>,
+    /// Whether this organization is waiting for capacity activation.
+    pub(crate) cloud_activation_pending: bool,
+    /// Reserved plan key while waiting (`payg`, `pro`, `max`).
+    pub(crate) pending_plan: Option<String>,
 }
 
 impl CreditFacts {
@@ -177,6 +181,13 @@ pub(crate) fn billing_banner(
         .as_deref()
         .filter(|_| viewer.can_admin)
         .unwrap_or(SAVED_CARD);
+    if facts.cloud_activation_pending {
+        return Some(BillingBannerView {
+            tone: "warning",
+            text: "Your account is waiting for cloud activation while we scale up capacity. We’ll email you as soon as your account is activated — local sandboxes stay free now.".to_owned(),
+            action: action("Billing"),
+        });
+    }
     if let Some(exhausted_at) = facts.out_of_credit_since() {
         if facts.top_up_charging_cents > 0 {
             return Some(BillingBannerView {
@@ -356,6 +367,8 @@ mod tests {
             memory_nano_eur_per_gib_hour: 14_100_000,
             disk_nano_eur_per_gib_hour: 87_000,
             exhausted_at: None,
+            cloud_activation_pending: false,
+            pending_plan: None,
         }
     }
     /// A Visa with automatic top-up at $20.

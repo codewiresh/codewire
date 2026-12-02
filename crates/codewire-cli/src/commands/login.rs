@@ -260,6 +260,12 @@ pub(super) fn login_outcome(
     style: crate::output::Style,
 ) -> String {
     match resolution {
+        LoginOrgResolution::Selected(org) if org.cloud_activation_pending => format!(
+            "Default org: {} ({}).\n{} Cloud sandboxes are waiting for capacity activation; local sandboxes work now: cw create --local",
+            org.name,
+            org.slug,
+            style.status(crate::output::Status::Next),
+        ),
         LoginOrgResolution::Selected(org) => format!("Default org: {} ({}).", org.name, org.slug),
         // The same words as `cw ls`, `cw org list` and a cloud create (#4592).
         LoginOrgResolution::NoOrganizations => {

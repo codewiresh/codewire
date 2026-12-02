@@ -26,9 +26,9 @@ test("onboarding overlay places the X close button in the upper right and render
   expect(closeBox.y).toBeGreaterThanOrEqual(shellBox.y);
   expect(closeBox.x).toBeGreaterThanOrEqual(headingBox.x + headingBox.width - 1);
 
-  const stepper = page.getByRole("navigation", { name: "Step 1 of 5", exact: true });
+  const stepper = page.getByRole("navigation", { name: "Step 1 of 6", exact: true });
   const dots = stepper.locator("a.cw-onboarding-step-dot");
-  await expect(dots).toHaveCount(5);
+  await expect(dots).toHaveCount(6);
   expect(
     await dots.evaluateAll((nodes) => nodes.map((node) => node.getAttribute("href"))),
   ).toEqual([
@@ -37,6 +37,7 @@ test("onboarding overlay places the X close button in the upper right and render
     "/example-org/onboarding/2fa",
     "/example-org/onboarding/code",
     "/example-org/onboarding/ai",
+    "/example-org/onboarding/cli",
   ]);
   await expect(dots.first()).toHaveAttribute("aria-current", "step");
   await expect(dots.first()).toHaveAttribute("data-state", "current");

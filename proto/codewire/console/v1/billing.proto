@@ -63,6 +63,15 @@ service BillingService {
   // organization has a default payment method on file.
   rpc ActivatePaygPlan(ActivatePaygPlanRequest) returns (ActivatePaygPlanResponse);
 
+  // ReservePlan records an organization's chosen plan ("payg", "pro", "max",
+  // or "" to clear) while waiting for cloud activation ($0 billed today).
+  // Organization owners and admins only.
+  rpc ReservePlan(ReservePlanRequest) returns (ReservePlanResponse);
+
+  // ActivatePendingPlan starts an organization's reserved plan once a global
+  // administrator activates the organization. Global administrators only.
+  rpc ActivatePendingPlan(ActivatePendingPlanRequest) returns (ActivatePendingPlanResponse);
+
   // SwitchOrganizationPlan switches an organization between payg, pro, and
   // max: updates an active Stripe subscription in place, schedules cancellation
   // at period end when moving to payg, or returns a Stripe Checkout URL when a
@@ -259,6 +268,11 @@ message GetBillingOverviewResponse {
   int32 max_concurrent_sandboxes = 35;
   // Maximum team members allowed by the active plan (-1 for unlimited, 0 when no plan).
   int32 max_team_members = 36;
+  // Reserved plan key ("payg", "pro", or "max") saved during waiting
+  // onboarding ($0 billed until cloud activation); empty when none.
+  string pending_plan = 37;
+  // True while the organization is waiting for cloud capacity activation.
+  bool cloud_activation_pending = 38;
 }
 
 // What a receipt shows of a card: never its number or fingerprint.
@@ -560,6 +574,27 @@ message ActivatePaygPlanRequest {
 message ActivatePaygPlanResponse {
   string plan = 1;
   string status = 2;
+}
+
+message ReservePlanRequest {
+  string org_id = 1;
+  // "payg", "pro", "max", or "" to clear a reserved plan.
+  string plan = 2;
+}
+
+message ReservePlanResponse {
+  string pending_plan = 1;
+}
+
+message ActivatePendingPlanRequest {
+  string org_id = 1;
+}
+
+message ActivatePendingPlanResponse {
+  string plan = 1;
+  string status = 2;
+  // True when a paid subscription requires customer payment confirmation on Billing.
+  bool payment_action_required = 3;
 }
 
 message SwitchOrganizationPlanRequest {

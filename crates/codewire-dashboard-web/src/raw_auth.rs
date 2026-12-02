@@ -152,12 +152,14 @@ pub(crate) async fn oauth_providers(state: &AppState) -> Vec<&'static str> {
 pub(crate) struct SignupMode {
     pub(crate) open: bool,
     pub(crate) reason: bool,
+    pub(crate) capacity_gated: bool,
 }
 
 impl SignupMode {
     pub(crate) const REVIEW: Self = Self {
         open: false,
         reason: true,
+        capacity_gated: false,
     };
 }
 
@@ -200,8 +202,9 @@ pub(crate) async fn signup_mode(state: &AppState) -> SignupMode {
         Some(body) => (
             OAUTH_PROVIDERS_TTL,
             SignupMode {
-                open: body.mode == "open",
+                open: matches!(body.mode.as_str(), "open" | "capacity-gated"),
                 reason: body.reason,
+                capacity_gated: body.mode == "capacity-gated",
             },
         ),
         None => (OAUTH_PROVIDERS_FAILURE_TTL, SignupMode::REVIEW),

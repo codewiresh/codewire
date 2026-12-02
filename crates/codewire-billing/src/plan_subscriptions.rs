@@ -18,6 +18,10 @@ use crate::stripe_client::{
     PLAN_SUBSCRIPTION_KIND, PlanCheckout, StripeHandle, SubscriptionPlanUpdate,
 };
 
+mod pending_plan;
+
+pub use pending_plan::{ActivatedPendingPlan, activate_pending_plan, reserve_plan};
+
 /// One row from `billing_plan_definitions`.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PlanDefinition {

@@ -5,6 +5,7 @@ mod build_record;
 mod command_line;
 pub mod completion;
 use command_line::requested_json_output;
+mod activation_refusal;
 pub mod config;
 mod console_client;
 mod credit_refusal;

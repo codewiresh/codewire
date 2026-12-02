@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Install the Codewire CLI · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body cw-onboarding-body" data-route="onboarding-cli" data-dashboard-app>
+    {% include "onboarding-backdrop.html" %}
+      <section class="cw-onboarding-shell" aria-labelledby="onboarding-cli-title">
+        {% include "onboarding-close.html" %}
+        <header class="cw-onboarding-header">
+          <h1 id="onboarding-cli-title">Install the Codewire CLI</h1>
+          <p class="cw-onboarding-subtitle">Create and manage local or cloud sandboxes straight from your terminal. Local VMs stay free forever.</p>
+        </header>
+
+        {% if cli_signed_in %}
+        <div class="cw-onboarding-cli-status"><span class="cw-badge" data-tone="success">CLI signed in</span></div>
+        {% endif %}
+
+        <ol class="cw-onboarding-cli-steps">
+          <li>
+            <section class="cw-copy-command" aria-label="Install command">
+              <p>1. Install on macOS or Linux</p>
+              <div><code>curl -fsSL https://get.codewire.sh | sh</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy install command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+            </section>
+          </li>
+          <li>
+            <section class="cw-copy-command" aria-label="Sign in command">
+              <p>2. Sign in to your account</p>
+              <div><code>cw login</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy login command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+            </section>
+          </li>
+          <li>
+            <section class="cw-copy-command" aria-label="Local sandbox command">
+              <p>3. Try a free local sandbox right now</p>
+              <div><code>cw create --local --name app --path .</code><button class="cw-icon-button" type="button" data-copy-command aria-label="Copy local sandbox command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
+            </section>
+          </li>
+        </ol>
+
+        <p class="cw-onboarding-cli-agent">Or hand it to your agent: <button class="cw-link-button" type="button" data-copy-prompt data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then sign in with `cw login` and create a free local sandbox with `cw create --local --name app --path .`. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
+
+        {% if waiting_activation %}
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/waiting">Continue</a>
+        <div class="cw-onboarding-skip">
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/waiting">Skip for now</a>
+        </div>
+        {% else %}
+        <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
+          <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">Finish setup</button>
+        </form>
+        <div class="cw-onboarding-skip">
+          <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
+            <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+            <button class="cw-link-button" type="submit">Skip for now</button>
+          </form>
+        </div>
+        {% endif %}
+      </section>
+    {% include "onboarding-footer.html" %}
+  </body>
+</html>

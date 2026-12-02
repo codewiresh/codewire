@@ -17,8 +17,12 @@
       <section class="cw-onboarding-shell cw-onboarding-shell--wide" aria-labelledby="onboarding-plan-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-plan-title">Choose a plan to unlock Cloud</h1>
+          <h1 id="onboarding-plan-title">{% if waiting_activation %}Choose your plan{% else %}Choose a plan to unlock Cloud{% endif %}</h1>
+          {% if waiting_activation %}
+          <p class="cw-onboarding-subtitle">$0 charged today — your card won’t be billed until your account is activated. Local VMs stay free forever.</p>
+          {% else %}
           <p class="cw-onboarding-subtitle">Every plan includes monthly cloud compute. Local VMs stay free forever.</p>
+          {% endif %}
         </header>
         {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
         <div class="cw-onboarding-plans">
@@ -35,12 +39,18 @@
                 <li>Up to 5 teammates</li>
               </ul>
             </div>
+            {% if waiting_activation && billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
+            <div class="cw-onboarding-plan-action">
+              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="pro" data-card-title="Save a card for Pro" data-card-subtitle="$0 charged today. Your card is saved securely with Stripe and won’t be billed ($40/month) until your account is activated." data-card-show-top-up="false">Choose Pro</button>
+            </div>
+            {% else %}
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="pro">
               {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
               <button class="cw-button cw-button--outline cw-button--pill" type="submit">Choose Pro</button>
             </form>
+            {% endif %}
           </article>
 
           <article class="cw-onboarding-plan cw-onboarding-plan--featured">
@@ -57,12 +67,18 @@
                 <li>Unlimited teammates</li>
               </ul>
             </div>
+            {% if waiting_activation && billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
+            <div class="cw-onboarding-plan-action">
+              <button class="cw-button cw-button--success cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="max" data-card-title="Save a card for Max" data-card-subtitle="$0 charged today. Your card is saved securely with Stripe and won’t be billed ($100/month) until your account is activated." data-card-show-top-up="false">Choose Max</button>
+            </div>
+            {% else %}
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="max">
               {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
               <button class="cw-button cw-button--success cw-button--pill" type="submit">Choose Max</button>
             </form>
+            {% endif %}
           </article>
 
           <article class="cw-onboarding-plan">
@@ -75,10 +91,10 @@
                 <li><strong>Pay per second</strong></li>
                 <li>Up to 3 sandboxes</li>
                 <li>No monthly fee</li>
-                <li>Card required</li>
+                <li>{% if has_credit %}Credits on file{% else %}Card optional today{% endif %}</li>
               </ul>
             </div>
-            {% if !billing_enabled || has_payment_method || stripe_publishable_key.is_empty() %}
+            {% if !billing_enabled || has_payment_method || has_credit || stripe_publishable_key.is_empty() %}
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="payg">
@@ -87,32 +103,38 @@
             </form>
             {% else %}
             <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog">Choose PAYG</button>
+              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="payg" data-card-title="{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}" data-card-subtitle="{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated and you run cloud sandboxes.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second, or skip adding a card for now.{% endif %}" data-card-show-top-up="true">Choose PAYG</button>
             </div>
             {% endif %}
           </article>
         </div>
 
-        {% if chrome.org_only %}
         <div class="cw-onboarding-skip">
+          {% if chrome.org_only %}
           <a class="cw-link-button" href="/{{ chrome.org_slug }}/">Skip for now</a>
+          {% else %}
+          <form method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/skip">
+            <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+            <button class="cw-link-button" type="submit">Skip for now — don’t add a card today</button>
+          </form>
+          {% endif %}
         </div>
-        {% endif %}
         <p class="cw-onboarding-enterprise">Need higher concurrency, self-hosted support, or SSO? <a href="mailto:hello@codewire.sh">Contact us</a></p>
       </section>
     {% include "onboarding-footer.html" %}
     {% if billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
     <dialog class="cw-dialog" id="payg-card-dialog" data-dialog aria-labelledby="payg-card-title">
       <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
+        <input type="hidden" name="plan" value="payg" data-card-plan-input>
         <header class="cw-dialog-header">
-          <h2 id="payg-card-title">Add a card for Pay as you go</h2>
-          <p class="cw-muted">No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.</p>
+          <h2 id="payg-card-title" data-card-dialog-title>{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}</h2>
+          <p class="cw-muted" data-card-dialog-subtitle>{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
         </header>
         <div class="cw-dialog-body">
           <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>
           <div class="cw-card-element" data-card-element></div>
           <p class="cw-field-error" role="alert" data-card-error hidden></p>
-          <div class="cw-top-up-line">
+          <div class="cw-top-up-line" data-card-top-up-row>
             <input class="cw-switch" type="checkbox" role="switch" id="payg-top-up" name="top_up" value="true" data-card-top-up checked>
             <label class="cw-label" for="payg-top-up">Automatic top-up ($20)</label>
             <input type="hidden" name="top_up_amount" value="20" data-card-top-up-amount>
@@ -120,10 +142,18 @@
           <p class="cw-muted" role="status" data-card-status hidden></p>
         </div>
         <footer class="cw-dialog-actions">
+          {% if !chrome.org_only %}
+          <button class="cw-link-button cw-onboarding-modal-skip" type="submit" form="onboarding-plan-skip-form">Skip adding a card</button>
+          {% endif %}
           <button class="cw-button cw-button--outline" type="button" data-dialog-close data-card-cancel>Cancel</button>
           <button class="cw-button" type="submit" data-card-submit>Save card &amp; continue</button>
         </footer>
       </form>
+      {% if !chrome.org_only %}
+      <form id="onboarding-plan-skip-form" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/skip" hidden>
+        <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+      </form>
+      {% endif %}
     </dialog>
     <div hidden data-card-setup data-card-stripe="https://js.stripe.com/v3/" data-card-key="{{ stripe_publishable_key }}" data-card-begin="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-begin" data-card-finish="/{{ chrome.org_slug }}/onboarding/plan/_actions/payg-card-finish{% if chrome.org_only %}?flow=org{% endif %}"><input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}"></div>
     {% endif %}

@@ -324,3 +324,32 @@ async fn unreachable_revocation_endpoint_reports_unconfirmed_and_preserves_origi
         }
     );
 }
+
+#[test]
+fn login_outcome_notes_waiting_for_activation_only_when_pending() {
+    let style = crate::output::Style::new(false, crate::output::Charset::Ascii);
+    let active = test_org("org_1", "Acme", "acme", "owner");
+    let active_text = login_outcome(
+        &LoginOrgResolution::Selected(active.clone()),
+        std::slice::from_ref(&active),
+        style,
+    );
+    assert_eq!(active_text, "Default org: Acme (acme).");
+
+    let mut waiting = active;
+    waiting.cloud_activation_pending = true;
+    let waiting_text = login_outcome(
+        &LoginOrgResolution::Selected(waiting.clone()),
+        std::slice::from_ref(&waiting),
+        style,
+    );
+    assert!(
+        waiting_text.contains("Default org: Acme (acme)."),
+        "{waiting_text}"
+    );
+    assert!(
+        waiting_text.contains("waiting for capacity activation")
+            && waiting_text.contains("cw create --local"),
+        "{waiting_text}"
+    );
+}

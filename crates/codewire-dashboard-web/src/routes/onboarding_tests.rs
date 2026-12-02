@@ -370,7 +370,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         email: "user@example.test".into(),
         org_slug: "example-org".into(),
         csrf_token: "csrf-token".into(),
-        step_done: [true, true, true, false, false],
+        step_done: [true, true, true, false, false, false],
         org_only: false,
     };
     let form = OrganizationFormView::default();
@@ -395,6 +395,8 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
                 chrome: &c2,
                 billing_enabled: true,
                 has_payment_method: false,
+                has_credit: false,
+                waiting_activation: false,
                 stripe_publishable_key: "",
                 error: "",
             }
@@ -453,8 +455,8 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         );
         assert_eq!(
             html.matches(r#"<a class="cw-onboarding-step-dot""#).count(),
-            5,
-            "step {step} expected 5 clickable step dot links"
+            6,
+            "step {step} expected 6 clickable step dot links"
         );
         for href in [
             r#"href="/onboarding/workspace""#,
@@ -462,6 +464,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
             r#"href="/example-org/onboarding/2fa""#,
             r#"href="/example-org/onboarding/code""#,
             r#"href="/example-org/onboarding/ai""#,
+            r#"href="/example-org/onboarding/cli""#,
         ] {
             assert!(html.contains(href), "step {step} missing {href}");
         }
@@ -472,13 +475,13 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         );
     }
 
-    // A brand-new user with no organization yet gets a clickable Step 1 dot and <span> fallbacks for Steps 2-5.
+    // A brand-new user with no organization yet gets a clickable Step 1 dot and <span> fallbacks for Steps 2-6.
     let no_org = OnboardingChrome {
         step: 1,
         email: "new@example.test".into(),
         org_slug: String::new(),
         csrf_token: "csrf-token".into(),
-        step_done: [false; 5],
+        step_done: [false; 6],
         org_only: false,
     };
     let html = OnboardingWorkspaceTemplate {
@@ -494,7 +497,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
     assert_eq!(
         html.matches(r#"<span class="cw-onboarding-step-dot""#)
             .count(),
-        4
+        5
     );
 
     // Step 3 dot stays unfinished on Step 4/5 while two_factor_enabled is false.
@@ -503,7 +506,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         email: "user@example.test".into(),
         org_slug: "example-org".into(),
         csrf_token: "csrf-token".into(),
-        step_done: [true, true, false, false, false],
+        step_done: [true, true, false, false, false, false],
         org_only: false,
     };
     let step4_html = OnboardingCodeTemplate {
@@ -1278,4 +1281,87 @@ async fn onboarding_entry_and_dashboard_route_deterministically_from_live_state(
 
     web.abort();
     mock.abort();
+}
+
+#[test]
+fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
+    use crate::templates::{
+        OnboardingCliTemplate, OnboardingWaitingTemplate, OnboardingWelcomeTemplate,
+    };
+    let make_chrome = |step| OnboardingChrome {
+        step,
+        email: "founder@example.test".into(),
+        org_slug: "acme".into(),
+        csrf_token: "csrf-token".into(),
+        step_done: [false; 6],
+        org_only: false,
+    };
+
+    let c0 = make_chrome(0);
+    let welcome = OnboardingWelcomeTemplate { chrome: &c0 }.render().unwrap();
+    assert!(welcome.contains("Welcome to Codewire"));
+    assert!(welcome.contains("scaling up our capacity"));
+    assert!(welcome.contains("founder@example.test"));
+    assert!(!welcome.contains("cw-badge"));
+
+    let c2 = make_chrome(2);
+    let plan = OnboardingPlanTemplate {
+        chrome: &c2,
+        billing_enabled: true,
+        has_payment_method: false,
+        has_credit: false,
+        waiting_activation: true,
+        stripe_publishable_key: "pk_test_synthetic",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(plan.contains("$0 charged today"));
+    assert!(plan.contains("Skip for now — don’t add a card today"));
+    assert!(plan.contains("Skip adding a card"));
+    assert!(plan.contains(r#"data-card-plan="pro""#));
+    assert!(plan.contains(r#"data-card-plan="max""#));
+    assert!(plan.contains(r#"data-card-plan="payg""#));
+    assert!(!plan.contains("SetupIntent"));
+    assert!(!plan.contains("setup intent"));
+
+    let c6 = make_chrome(6);
+    let cli_waiting = OnboardingCliTemplate {
+        chrome: &c6,
+        cli_signed_in: true,
+        waiting_activation: true,
+    }
+    .render()
+    .unwrap();
+    assert!(cli_waiting.contains("Install the Codewire CLI"));
+    assert!(cli_waiting.contains("CLI signed in"));
+    assert!(cli_waiting.contains("curl -fsSL https://get.codewire.sh | sh"));
+    assert!(cli_waiting.contains("cw login"));
+    assert!(cli_waiting.contains("cw create --local --name app --path ."));
+    assert!(cli_waiting.contains(r#"href="/acme/onboarding/waiting""#));
+
+    let cli_active = OnboardingCliTemplate {
+        chrome: &c6,
+        cli_signed_in: false,
+        waiting_activation: false,
+    }
+    .render()
+    .unwrap();
+    assert!(cli_active.contains("Finish setup"));
+    assert!(!cli_active.contains("/onboarding/waiting"));
+
+    let c7 = make_chrome(7);
+    let waiting = OnboardingWaitingTemplate {
+        chrome: &c7,
+        org_name: "Acme Labs",
+        billing_summary: "Pro reserved ($0 charged today)",
+        billing_badge_label: "Saved",
+        billing_badge_tone: "success",
+    }
+    .render()
+    .unwrap();
+    assert!(waiting.contains("Your account is waiting for activation"));
+    assert!(waiting.contains("Email confirmed"));
+    assert!(waiting.contains("Waiting for activation"));
+    assert!(waiting.contains("Go to Dashboard"));
 }

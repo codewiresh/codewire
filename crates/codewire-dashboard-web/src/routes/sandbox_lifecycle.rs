@@ -629,6 +629,7 @@ pub(super) fn snapshot_error(error: &ConnectError) -> &'static str {
         Some("SNAPSHOT_NOT_FOUND") => "snapshot-not-found",
         Some("SNAPSHOT_IN_USE" | "SNAPSHOT_CAPTURING") => "snapshot-busy",
         Some("CREDIT_EXHAUSTED") => "credit",
+        Some("ORG_NOT_ACTIVATED") => "activation-pending",
         _ => match error.code {
             ErrorCode::PermissionDenied => "snapshot-not-authorized",
             ErrorCode::NotFound => "snapshot-not-found",
@@ -646,6 +647,7 @@ pub(super) fn fork_error(error: &ConnectError) -> &'static str {
         Some("SNAPSHOT_NOT_READY") => "snapshot-not-ready",
         Some("SNAPSHOTS_UNAVAILABLE") => "snapshot-unavailable",
         Some("CREDIT_EXHAUSTED") => "credit",
+        Some("ORG_NOT_ACTIVATED") => "activation-pending",
         _ => match error.code {
             ErrorCode::NotFound => "snapshot-not-found",
             ErrorCode::AlreadyExists => "name-taken",

@@ -12,7 +12,9 @@ mod account_access;
 mod invitation;
 mod profile_delivery;
 
-pub(crate) use account_access::{AccountAccessView, AccountDeletionOffer, LinkedIdentityView};
+pub(crate) use account_access::{
+    AccountAccessView, AccountDeletionOffer, AccountOrganizationView, LinkedIdentityView,
+};
 pub(crate) use invitation::{
     InvitationOpenSubmission, InvitationPageView, InvitationState, InvitationView,
 };
@@ -1032,6 +1034,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) agent_chat: bool,
     /// Organization opted in to Automations (#6750).
     pub(crate) automations: bool,
+    /// Organization is waiting for cloud capacity activation.
+    pub(crate) cloud_activation_pending: bool,
 }
 
 impl OrganizationRow {
@@ -1064,6 +1068,7 @@ mod organization_row_tests {
             only_owner: false,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1079,6 +1084,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) can_admin: bool,
     pub(crate) agent_chat: bool,
     pub(crate) automations: bool,
+    pub(crate) cloud_activation_pending: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1097,6 +1103,7 @@ impl OrganizationContext {
             can_admin: row.can_admin,
             agent_chat: row.agent_chat,
             automations: row.automations,
+            cloud_activation_pending: row.cloud_activation_pending,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),
@@ -2199,6 +2206,10 @@ pub(crate) struct SandboxStartView {
     pub(crate) has_card: bool,
     /// The organization pays for cloud use (billing on and not unmetered).
     pub(crate) metered: bool,
+    /// Organization is waiting for cloud capacity activation.
+    pub(crate) cloud_activation_pending: bool,
+    /// Reserved plan display label while waiting (e.g. "Pro", "Max", "Pay as you go").
+    pub(crate) pending_plan: Option<String>,
 }
 
 impl EnvironmentsPageView {

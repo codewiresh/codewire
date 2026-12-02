@@ -9,15 +9,18 @@ format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
+Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activation); every step is **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
+| `onboarding-welcome` | not yet observed | not yet observed | not yet observed |
 | `onboarding-workspace` | not yet observed | not yet observed | not yet observed |
 | `onboarding-plan` | not yet observed | not yet observed | not yet observed |
 | `onboarding-2fa` | not yet observed | not yet observed | not yet observed |
 | `onboarding-code` | not yet observed | not yet observed | not yet observed |
 | `onboarding-ai` | not yet observed | not yet observed | not yet observed |
+| `onboarding-cli` | not yet observed | not yet observed | not yet observed |
+| `onboarding-waiting-and-activation` | not yet observed | not yet observed | not yet observed |
 | `onboarding-resume-and-bypass` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
@@ -27,6 +30,26 @@ Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
 - For hosted Cloud plan checks, run with Stripe test keys configured; for
   self-hosted bypass checks, run with billing disabled.
 - Remove scratch organizations and accounts after the walk.
+
+## 0. `onboarding-welcome`: capacity-scaling welcome (unactivated accounts only)
+
+- **Entry points:** first sign-in after verification (or OAuth sign-up) when the
+  account is waiting for cloud activation (`users.cloud_activated_at IS NULL`);
+  `/onboarding/welcome`.
+- **States to exercise:**
+  - unactivated new sign-up: opens on **Welcome to Codewire** explaining *"We're
+    just getting started and scaling up our capacity. Please finish setting up
+    your organization and billing, and we'll email `<email>` the moment your
+    account is activated."*, with the 3-item setup overview and **Continue
+    setup** advancing to `/onboarding/workspace`;
+  - already-activated account (invited to an active org, existing account,
+    admin-enabled account, or `IDP_SIGNUP=open`): skips `/onboarding/welcome`
+    completely and lands directly on `/onboarding/workspace` (or the next
+    incomplete step).
+- **Proof:** an unactivated account sees no pre-signup Request Access wall,
+  signs in directly after email verification, sees `/onboarding/welcome` once,
+  and an activated/invited account never sees it.
+- **Observed:** not yet observed.
 
 ## 1. `onboarding-workspace`: name your organization
 
@@ -61,10 +84,17 @@ Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
   with $100 compute, up to 10 sandboxes, 8 vCPU / 16 GB RAM, up to 5 teammates;
   **Max** $100/mo Recommended in green with $250 compute, unlimited sandboxes,
   16 vCPU / 32 GB RAM, unlimited teammates; **Pay as you go** $0/mo with up to
-  3 sandboxes, card required); Stripe Hosted Checkout return for Pro or Max;
-  cancelling Checkout returns to Step 2 without activating a plan; Pay as you
-  go completing through the in-page Stripe card setup modal; `Delete
-  organization` from the bottom-left escape bar.
+  3 sandboxes, card required) with hover/selection feedback across each plan
+  card; while waiting for cloud activation, the subtitle states *"$0 charged
+  today — your card won't be billed until your account is activated. Local VMs
+  stay free forever."* and choosing Pro, Max, or PAYG opens the in-page Stripe
+  card modal saving the card securely with Stripe (`$0` charged today) and
+  recording `organizations.pending_plan` without starting a Stripe charge; when
+  already activated, Pro/Max use Stripe Hosted Checkout and PAYG uses the
+  in-page card modal; **Skip for now — don't add a card today** (below the
+  plans) and **Skip adding a card** (inside the PAYG card modal) advance
+  without requiring a card; cancelling Checkout returns to Step 2 without
+  activating a plan; `Delete organization` from the bottom-left escape bar.
 - **Driving it:**
   1. On Step 2, confirm all 3 plan cards stack vertically with aligned 2×2
      non-wrapping spec grids and normal sans numerals (`tabular-nums`).
@@ -160,7 +190,58 @@ Updated 2026-11-27. Written first (#6659); every step is **not yet observed**.
   with a synthetic key.
 - **Observed:** not yet observed.
 
-## 6. `onboarding-resume-and-bypass`: resume, second org, invitations and self-hosted
+## 6. `onboarding-cli`: install the Codewire CLI
+
+- **Entry points:** Step after AI credentials (`/{slug}/onboarding/cli`) for
+  both waiting and activated accounts.
+- **States to exercise:** three flat `.cw-copy-command` rows (no nested outer
+  cards) left-aligned with the primary button: (1) `curl -fsSL
+  https://get.codewire.sh | sh`, (2) `cw login` (shows `CLI signed in` badge
+  once `users.cli_signed_in_at` is set), (3) `cw create --local --name app
+  --path .`, plus the agent prompt copy link; **Continue** / **Finish setup**
+  and **Skip for now**.
+- **Proof:** for an already-activated account, finishing marks
+  `users.onboarding_completed_at` and lands on `/{slug}/`; for an unactivated
+  account, finishing marks `users.onboarding_completed_at` and advances to
+  `/{slug}/onboarding/waiting`.
+- **Observed:** not yet observed.
+
+## 7. `onboarding-waiting-and-activation`: waiting confirmation, dashboard gate, CLI refusal, and Admin 1-click Enable
+
+- **Entry points:** `/{slug}/onboarding/waiting` (onboarding end for unactivated
+  accounts), `/{slug}/` while `organizations.cloud_activated_at IS NULL`,
+  `cw login` / `cw create --cloud` / `cw start`, and `/admin/accounts/`.
+- **States to exercise:**
+  - onboarding end confirmation summarizes organization, reserved plan / card
+    status (or skipped card), CLI status, and activation email address, with
+    **Go to Dashboard**;
+  - dashboard waiting state shows the warning banner, locked **Create Sandbox**
+    controls, and the two-column `.cw-start` layout (**On your machine** ready
+    now for free; **In the cloud** with **Email confirmed** and **Waiting for
+    activation**);
+  - backend `CreateEnvironment` and `StartEnvironment` for cloud compute
+    (`backend.platform_compute()`) fail closed with `403` /
+    `ConnectCode::FailedPrecondition` (`ORG_NOT_ACTIVATED` / CLI JSON code
+    `waiting_for_activation`), while local VMs and BYO hosts stay allowed;
+  - `cw login` succeeds and prints a soft status note when the selected
+    organization is waiting for cloud activation; `cw create --cloud` prints the
+    structured activation refusal naming the organization, email notification,
+    and `cw create --local`;
+  - Admin clicks 1-click **Enable** on `/admin/accounts/`: sets
+    `users.cloud_activated_at` and `organizations.cloud_activated_at`, starts
+    any reserved `pending_plan` (`payg` active; `pro`/`max` Stripe subscription
+    on the saved default card, activating the org off the waitlist even if the
+    card needs confirmation on Billing), emits the live SSE notification so an
+    open waiting dashboard unlocks automatically, and sends the activation email
+    rendered with `codewire-email`;
+  - once activated, zero waiting screens, banners, or locks remain.
+- **Proof:** before Enable, cloud create/start is refused on UI and CLI while
+  `cw create --local` succeeds; after 1-click Enable, the activation email is
+  delivered, the reserved plan starts (when saved), and cloud create/start
+  succeeds.
+- **Observed:** not yet observed.
+
+## 8. `onboarding-resume-and-bypass`: resume, second org, invitations and self-hosted
 
 - **Entry points:** `/onboarding` and `/onboarding/` (deterministic live-state
   resume), reloading mid-onboarding; visiting `/dashboard/` mid-onboarding;

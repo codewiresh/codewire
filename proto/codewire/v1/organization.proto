@@ -108,6 +108,9 @@ message Organization {
   bool agent_chat = 10;
   // Whether this organization has access to Automations.
   bool automations = 11;
+  // True while this organization is waiting for cloud capacity activation
+  // (organizations.cloud_activated_at IS NULL).
+  bool cloud_activation_pending = 12;
 }
 
 message OrganizationMembership {

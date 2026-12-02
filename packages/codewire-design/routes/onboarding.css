@@ -259,11 +259,23 @@ a.cw-onboarding-step-dot:hover {
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.cw-onboarding-plan:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-surface-hover);
 }
 
 .cw-onboarding-plan--featured {
   border-color: var(--success-border);
   background: var(--onboarding-card-glow), var(--bg-surface);
+}
+
+.cw-onboarding-plan--featured:hover {
+  border-color: var(--success);
+  background: var(--onboarding-card-glow), var(--bg-surface-hover);
 }
 
 .cw-onboarding-plan-body {
@@ -581,6 +593,42 @@ a.cw-onboarding-step-dot:hover {
 
 .cw-onboarding-copy-done {
   color: var(--success);
+}
+
+/* Step 6: CLI install commands (flush, no nested boxes) and agent prompt. */
+.cw-onboarding-cli-steps {
+  display: grid;
+  gap: var(--space-4);
+  margin: 0 0 var(--space-5);
+  padding: 0;
+  list-style: none;
+}
+
+.cw-onboarding-cli-steps > li {
+  min-width: 0;
+}
+
+.cw-onboarding-cli-agent {
+  margin: 0 0 var(--space-5);
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  text-align: center;
+}
+
+.cw-onboarding-cli-status {
+  display: flex;
+  justify-content: center;
+  margin-bottom: var(--space-4);
+}
+
+.cw-onboarding-modal-skip {
+  margin-right: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cw-onboarding-plan {
+    transition: none;
+  }
 }
 
 @media (max-width: 48rem) {

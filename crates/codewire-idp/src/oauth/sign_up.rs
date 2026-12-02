@@ -234,14 +234,19 @@ async fn complete_signup(
     }
 
     let user_id = hex_id();
+    let cloud_activated = enabled
+        && session
+            .signup_invite_policy
+            .cloud_activates_at_once(&request.invite_code);
     let stored_access_reason = (!enabled).then_some(access_reason);
     // The provider verified the email, so the account starts verified and
-    // has no password; `enabled` follows the sign-up mode.
+    // has no password; `enabled` and `cloud_activated_at` follow the sign-up mode.
     let created_at: NaiveDateTime = sqlx::query_scalar(
         r#"
         INSERT INTO users
-            (id, email, email_verified, name, enabled, access_reason, created_at, updated_at)
-        VALUES ($1, $2, true, $3, $4, $5, NOW(), NOW())
+            (id, email, email_verified, name, enabled, cloud_activated_at, access_reason,
+             created_at, updated_at)
+        VALUES ($1, $2, true, $3, $4, CASE WHEN $5 THEN NOW() ELSE NULL END, $6, NOW(), NOW())
         RETURNING created_at
         "#,
     )
@@ -249,6 +254,7 @@ async fn complete_signup(
     .bind(&identity.email)
     .bind(&identity.name)
     .bind(enabled)
+    .bind(cloud_activated)
     .bind(stored_access_reason)
     .fetch_one(&mut *tx)
     .await
@@ -316,6 +322,7 @@ async fn complete_signup(
         two_factor_enabled: false,
         cli_signed_in: false,
         onboarding_completed: false,
+        cloud_activated,
         created_at: format_time(created_at),
     };
 

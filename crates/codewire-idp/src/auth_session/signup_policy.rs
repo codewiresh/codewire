@@ -30,18 +30,26 @@ pub struct SignupInvitePolicy {
     reason_required: bool,
 }
 
-/// How sign-up admits an account (#4121).
+/// How sign-up admits an account (#4121, docs/journeys/onboarding.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SignupMode {
-    /// Human verification, then immediate access for an accepted invite code
-    /// and access review without one. The hosted default.
+    /// Open sign-up with capacity-gated cloud activation (hosted default):
+    /// every sign-up gets an enabled account (`users.enabled = true`) with no
+    /// pre-signup access-request wall, verifies its email, logs in, and sets up
+    /// its organization and billing right away. Cloud compute stays gated
+    /// (`cloud_activated_at IS NULL`) until an admin enables it, unless an
+    /// accepted invite code or an invitation to an active organization admits
+    /// cloud access immediately.
+    CapacityGated,
+    /// Legacy pre-signup access review: human verification, then immediate
+    /// access for an accepted invite code and disabled review without one.
     #[default]
     Review,
     /// Only a person with an organization invitation for their address, or
     /// the first-account link, is admitted; anyone else waits for the admin.
     InviteOnly,
-    /// Every sign-up is admitted and verifies its address before it signs
-    /// in. Hosted at launch, with review off.
+    /// Every sign-up is admitted and cloud-activated immediately, skipping all
+    /// capacity waiting screens.
     Open,
 }
 
@@ -49,20 +57,23 @@ impl SignupMode {
     /// The mode as `IDP_SIGNUP` names it.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::CapacityGated => "capacity-gated",
             Self::Review => "review",
             Self::InviteOnly => "invite-only",
             Self::Open => "open",
         }
     }
 
-    /// `IDP_SIGNUP`: unset, empty or `review`, `invite-only`, or `open`.
+    /// `IDP_SIGNUP`: unset, empty or `capacity-gated`, `review`, `invite-only`,
+    /// or `open`.
     pub fn from_env_value(value: Option<&str>) -> anyhow::Result<Self> {
         match value.map(str::trim).unwrap_or_default() {
-            "" | "review" => Ok(Self::Review),
+            "" | "capacity-gated" => Ok(Self::CapacityGated),
+            "review" => Ok(Self::Review),
             "invite-only" => Ok(Self::InviteOnly),
             "open" => Ok(Self::Open),
             other => anyhow::bail!(
-                "{SIGNUP_MODE_ENV} must be `review`, `invite-only` or `open`, not `{other}`"
+                "{SIGNUP_MODE_ENV} must be `capacity-gated`, `review`, `invite-only` or `open`, not `{other}`"
             ),
         }
     }
@@ -167,7 +178,7 @@ impl SignupInvitePolicy {
         match self.mode {
             SignupMode::Review => true,
             SignupMode::InviteOnly => self.reason_required,
-            SignupMode::Open => false,
+            SignupMode::Open | SignupMode::CapacityGated => false,
         }
     }
 
@@ -188,11 +199,13 @@ impl SignupInvitePolicy {
             mode => mode,
         };
         match mode {
-            SignupMode::Review | SignupMode::Open if !verified => {
+            SignupMode::Review | SignupMode::Open | SignupMode::CapacityGated if !verified => {
                 Some(SignInRefusal::EmailUnverified)
             }
-            SignupMode::Review | SignupMode::Open if !enabled => Some(SignInRefusal::Disabled),
-            SignupMode::Review | SignupMode::Open => None,
+            SignupMode::Review | SignupMode::Open | SignupMode::CapacityGated if !enabled => {
+                Some(SignInRefusal::Disabled)
+            }
+            SignupMode::Review | SignupMode::Open | SignupMode::CapacityGated => None,
             SignupMode::InviteOnly if enabled && (verified || vouched) => None,
             SignupMode::InviteOnly => Some(SignInRefusal::Disabled),
         }
@@ -203,15 +216,26 @@ impl SignupInvitePolicy {
         !self.accepted_hashes.is_empty()
     }
 
-    /// Whether a sign-up, by email or a provider, is admitted before anything
-    /// is written: everyone in open mode, an accepted invite code in review
-    /// mode. An invite-only server admits only by invitation, which email
-    /// sign-up reads in its transaction.
+    /// Whether a sign-up, by email or a provider, is admitted to an enabled
+    /// account before anything is written: everyone in open or capacity-gated
+    /// mode, an accepted invite code in review mode. An invite-only server
+    /// admits only by invitation, which email sign-up reads in its transaction.
     pub(crate) fn admits_at_once(&self, invite_code: &str) -> bool {
         match self.mode {
-            SignupMode::Open => true,
+            SignupMode::Open | SignupMode::CapacityGated => true,
             SignupMode::Review => self.accepts(invite_code),
             SignupMode::InviteOnly => false,
+        }
+    }
+
+    /// Whether a sign-up starts with cloud activation enabled immediately
+    /// (`users.cloud_activated_at = NOW()`). In capacity-gated mode only a
+    /// matching invite code (or an invitation to an active org, checked in the
+    /// sign-up transaction) skips the waiting state.
+    pub(crate) fn cloud_activates_at_once(&self, invite_code: &str) -> bool {
+        match self.mode {
+            SignupMode::Open | SignupMode::Review | SignupMode::InviteOnly => true,
+            SignupMode::CapacityGated => self.accepts(invite_code),
         }
     }
 
@@ -323,6 +347,7 @@ mod tests {
         let digest = invite_digest(code);
         let hashes = SignupInvitePolicy::from_sha256_hashes(Some(&digest)).unwrap();
         for (mode, no_code, accepted, wrong) in [
+            (SignupMode::CapacityGated, true, true, true),
             (SignupMode::Review, false, true, false),
             (SignupMode::Open, true, true, true),
             (SignupMode::InviteOnly, false, false, false),
@@ -336,6 +361,10 @@ mod tests {
                 "{mode:?}"
             );
         }
+        let gated = hashes.with_mode(SignupMode::CapacityGated);
+        assert!(!gated.cloud_activates_at_once(""));
+        assert!(gated.cloud_activates_at_once(code));
+        assert!(!gated.cloud_activates_at_once("synthetic-invite-two"));
     }
 
     #[test]
@@ -355,13 +384,17 @@ mod tests {
     }
 
     #[test]
-    fn signup_mode_parses_only_the_three_modes() {
-        for value in [None, Some(""), Some(" "), Some("review")] {
+    fn signup_mode_parses_only_the_supported_modes() {
+        for value in [None, Some(""), Some(" "), Some("capacity-gated")] {
             assert_eq!(
                 SignupMode::from_env_value(value).unwrap(),
-                SignupMode::Review
+                SignupMode::CapacityGated
             );
         }
+        assert_eq!(
+            SignupMode::from_env_value(Some("review")).unwrap(),
+            SignupMode::Review
+        );
         assert_eq!(
             SignupMode::from_env_value(Some(" invite-only ")).unwrap(),
             SignupMode::InviteOnly
@@ -384,6 +417,7 @@ mod tests {
         use axum::http::StatusCode;
         use tower::ServiceExt as _;
         for (mode, reason) in [
+            (SignupMode::CapacityGated, false),
             (SignupMode::Review, true),
             (SignupMode::InviteOnly, false),
             (SignupMode::Open, false),

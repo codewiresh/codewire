@@ -210,6 +210,7 @@
 .cw-start-features { display: grid; align-content: start; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
 .cw-start-features > li { display: flex; align-items: center; gap: var(--space-2); }
 .cw-start-check { display: inline-flex; color: var(--success); }
+.cw-start-check--waiting { color: var(--warning); }
 .cw-start-note { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-start-option > footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-4); border-top: var(--border-width) solid var(--border-subtle); }
 .cw-start-agent, .cw-start-or { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); }

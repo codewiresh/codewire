@@ -470,6 +470,7 @@ fn proto_organization(organization: Organization) -> AppResult<ProtoOrganization
         created_by: organization.created_by,
         created_at: Some(proto_timestamp(&organization.created_at)?).into(),
         updated_at: Some(proto_timestamp(&organization.updated_at)?).into(),
+        cloud_activation_pending: organization.cloud_activation_pending,
         ..Default::default()
     })
 }
@@ -484,6 +485,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         updated_at: Some(proto_timestamp(&membership.updated_at)?).into(),
         agent_chat: membership.agent_chat,
         automations: membership.automations,
+        cloud_activation_pending: membership.cloud_activation_pending,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -531,6 +533,7 @@ fn proto_organization_with_members(
         deletion_failure_code: organization.deletion_failure_code,
         agent_chat: organization.agent_chat,
         automations: organization.automations,
+        cloud_activation_pending: organization.cloud_activation_pending,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -673,6 +676,7 @@ mod tests {
             deletion_failure_code: Some("billing_unavailable".into()),
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

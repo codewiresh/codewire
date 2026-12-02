@@ -3,19 +3,21 @@
         <span class="cw-onboarding-step-dot" aria-label="Step 1: Name your organization" data-state="done"></span>
         <span class="cw-onboarding-step-dot" aria-label="Step 2: Choose a plan" data-state="current" aria-current="step"></span>
       </nav>
-      {% else %}
-      <nav class="cw-onboarding-stepper" aria-label="Step {{ chrome.step }} of 5">
+      {% else if chrome.step >= 1 && chrome.step <= 6 %}
+      <nav class="cw-onboarding-stepper" aria-label="Step {{ chrome.step }} of 6">
         <a class="cw-onboarding-step-dot" href="/onboarding/workspace" aria-label="Step 1: Name your organization"{% if chrome.step == 1 %} data-state="current" aria-current="step"{% else if chrome.step_done[0] %} data-state="done"{% endif %}></a>
         {% if !chrome.org_slug.is_empty() %}
         <a class="cw-onboarding-step-dot" href="/{{ chrome.org_slug }}/onboarding/plan" aria-label="Step 2: Choose a plan"{% if chrome.step == 2 %} data-state="current" aria-current="step"{% else if chrome.step_done[1] %} data-state="done"{% endif %}></a>
         <a class="cw-onboarding-step-dot" href="/{{ chrome.org_slug }}/onboarding/2fa" aria-label="Step 3: Secure your account"{% if chrome.step == 3 %} data-state="current" aria-current="step"{% else if chrome.step_done[2] %} data-state="done"{% endif %}></a>
         <a class="cw-onboarding-step-dot" href="/{{ chrome.org_slug }}/onboarding/code" aria-label="Step 4: Connect GitHub, Git, and SSH"{% if chrome.step == 4 %} data-state="current" aria-current="step"{% else if chrome.step_done[3] %} data-state="done"{% endif %}></a>
         <a class="cw-onboarding-step-dot" href="/{{ chrome.org_slug }}/onboarding/ai" aria-label="Step 5: Bring your AI subscription"{% if chrome.step == 5 %} data-state="current" aria-current="step"{% else if chrome.step_done[4] %} data-state="done"{% endif %}></a>
+        <a class="cw-onboarding-step-dot" href="/{{ chrome.org_slug }}/onboarding/cli" aria-label="Step 6: Install the CLI"{% if chrome.step == 6 %} data-state="current" aria-current="step"{% else if chrome.step_done[5] %} data-state="done"{% endif %}></a>
         {% else %}
         <span class="cw-onboarding-step-dot"{% if chrome.step == 2 %} data-state="current" aria-current="step"{% else if chrome.step_done[1] %} data-state="done"{% endif %}></span>
         <span class="cw-onboarding-step-dot"{% if chrome.step == 3 %} data-state="current" aria-current="step"{% else if chrome.step_done[2] %} data-state="done"{% endif %}></span>
         <span class="cw-onboarding-step-dot"{% if chrome.step == 4 %} data-state="current" aria-current="step"{% else if chrome.step_done[3] %} data-state="done"{% endif %}></span>
         <span class="cw-onboarding-step-dot"{% if chrome.step == 5 %} data-state="current" aria-current="step"{% else if chrome.step_done[4] %} data-state="done"{% endif %}></span>
+        <span class="cw-onboarding-step-dot"{% if chrome.step == 6 %} data-state="current" aria-current="step"{% else if chrome.step_done[5] %} data-state="done"{% endif %}></span>
         {% endif %}
       </nav>
       {% endif %}

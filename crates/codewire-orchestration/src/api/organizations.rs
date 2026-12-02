@@ -142,6 +142,7 @@ pub struct OrgWithMembers {
     pub deletion_failure_code: Option<String>,
     pub agent_chat: bool,
     pub automations: bool,
+    pub cloud_activation_pending: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -156,7 +157,8 @@ pub(crate) async fn get_organization_core(
     let org_row = sqlx::query(
         r#"SELECT id, name, slug, created_by, created_at, updated_at,
                   deletion_state, deletion_operation_id, deletion_failure_code,
-                  agent_chat, automations_enabled
+                  agent_chat, automations_enabled,
+                  cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
     .bind(&org_id)
@@ -227,6 +229,9 @@ pub(crate) async fn get_organization_core(
         agent_chat: org_row.try_get("agent_chat").map_err(AppError::from)?,
         automations: org_row
             .try_get("automations_enabled")
+            .map_err(AppError::from)?,
+        cloud_activation_pending: org_row
+            .try_get("cloud_activation_pending")
             .map_err(AppError::from)?,
     })
 }
@@ -1220,6 +1225,7 @@ pub struct OrgWithRole {
     pub only_owner: bool,
     pub agent_chat: bool,
     pub automations: bool,
+    pub cloud_activation_pending: bool,
 }
 
 #[derive(Debug)]
@@ -1230,6 +1236,7 @@ pub struct Organization {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    pub cloud_activation_pending: bool,
 }
 
 #[derive(Debug)]
@@ -1300,6 +1307,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                              WHERE other.org_id = o.id AND other.role = 'owner'
                                AND other.user_id <> m.user_id)) AS only_owner,
                          o.billing_status, o.trial_ends_at, o.agent_chat, o.automations_enabled,
+                         o.cloud_activated_at IS NULL AS cloud_activation_pending,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1343,6 +1351,9 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             only_owner: r.try_get("only_owner").map_err(AppError::from)?,
             agent_chat: r.try_get("agent_chat").map_err(AppError::from)?,
             automations: r.try_get("automations_enabled").map_err(AppError::from)?,
+            cloud_activation_pending: r
+                .try_get("cloud_activation_pending")
+                .map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1425,6 +1436,7 @@ mod tests {
             only_owner: false,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
         }
     }
 

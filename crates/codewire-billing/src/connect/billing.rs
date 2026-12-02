@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use buffa_types::Timestamp;
 use codewire_proto::codewire::console::v1::{
-    ActivatePaygPlanRequest, ActivatePaygPlanResponse, AddCreditOutcome as ProtoAddCreditOutcome,
-    AddCreditRefusal, AddCreditRequest, AddCreditResponse, BeginCardSetupRequest,
-    BeginCardSetupResponse, BillingEvent as ProtoBillingEvent,
-    BillingLimitUsage as ProtoBillingLimitUsage, BillingLimits as ProtoBillingLimits,
-    BillingService, CardSetupSettlement, CreateCheckoutSessionRequest,
-    CreateCheckoutSessionResponse, CreatePortalSessionRequest, CreatePortalSessionResponse,
-    CreateSetupSessionRequest, CreateSetupSessionResponse, CreditRates as ProtoCreditRates,
-    EnvironmentUsageEntry as ProtoEnvironmentUsageEntry,
+    ActivatePaygPlanRequest, ActivatePaygPlanResponse, ActivatePendingPlanRequest,
+    ActivatePendingPlanResponse, AddCreditOutcome as ProtoAddCreditOutcome, AddCreditRefusal,
+    AddCreditRequest, AddCreditResponse, BeginCardSetupRequest, BeginCardSetupResponse,
+    BillingEvent as ProtoBillingEvent, BillingLimitUsage as ProtoBillingLimitUsage,
+    BillingLimits as ProtoBillingLimits, BillingService, CardSetupSettlement,
+    CreateCheckoutSessionRequest, CreateCheckoutSessionResponse, CreatePortalSessionRequest,
+    CreatePortalSessionResponse, CreateSetupSessionRequest, CreateSetupSessionResponse,
+    CreditRates as ProtoCreditRates, EnvironmentUsageEntry as ProtoEnvironmentUsageEntry,
     EnvironmentUsageHour as ProtoEnvironmentUsageHour,
     EnvironmentUsageMonth as ProtoEnvironmentUsageMonth, FinishCardSetupRequest,
     FinishCardSetupResponse, GetBillingOverviewRequest, GetBillingOverviewResponse,
@@ -25,7 +25,8 @@ use codewire_proto::codewire::console::v1::{
     ListPaymentMethodsRequest, ListPaymentMethodsResponse, ListResourcePlansRequest,
     ListResourcePlansResponse, OrgPlan as ProtoOrgPlan, PaymentCard as ProtoPaymentCard,
     ReconcilePlanCheckoutSessionRequest, ReconcilePlanCheckoutSessionResponse,
-    RemovePaymentMethodRequest, RemovePaymentMethodResponse, ResourcePlan as ProtoResourcePlan,
+    RemovePaymentMethodRequest, RemovePaymentMethodResponse, ReservePlanRequest,
+    ReservePlanResponse, ResourcePlan as ProtoResourcePlan,
     SavedPaymentMethod as ProtoSavedPaymentMethod, SetDefaultPaymentMethodRequest,
     SetDefaultPaymentMethodResponse, SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse,
     UpdateAutoTopUpRequest, UpdateAutoTopUpResponse, UsageSummary as ProtoUsageSummary,
@@ -263,6 +264,46 @@ impl BillingService for BillingConnectService {
         connectrpc::Response::ok(ActivatePaygPlanResponse {
             plan,
             status,
+            ..Default::default()
+        })
+    }
+
+    async fn reserve_plan(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReservePlanRequest>,
+    ) -> ServiceResult<ReservePlanResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let pending_plan = crate::plan_subscriptions::reserve_plan(
+            &self.state,
+            &user,
+            request.org_id,
+            request.plan,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ReservePlanResponse {
+            pending_plan,
+            ..Default::default()
+        })
+    }
+
+    async fn activate_pending_plan(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ActivatePendingPlanRequest>,
+    ) -> ServiceResult<ActivatePendingPlanResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let activated =
+            crate::plan_subscriptions::activate_pending_plan(&self.state, &user, request.org_id)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ActivatePendingPlanResponse {
+            plan: activated.plan,
+            status: activated.status,
+            payment_action_required: activated.payment_action_required,
             ..Default::default()
         })
     }
@@ -665,6 +706,8 @@ fn proto_billing_overview(value: BillingOverviewResponse) -> AppResult<GetBillin
         max_disk_gib: value.max_disk_gib,
         max_concurrent_sandboxes: value.max_concurrent_sandboxes,
         max_team_members: value.max_team_members,
+        pending_plan: value.pending_plan.unwrap_or_default(),
+        cloud_activation_pending: value.cloud_activation_pending,
         ..Default::default()
     })
 }

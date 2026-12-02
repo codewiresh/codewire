@@ -159,11 +159,22 @@ same sign-up; the mode decides only what admits an account and what a
 sign-up that nothing admits does. With mail, every address is verified by
 email before it can sign in (#4481).
 
-- `review`, the default: a Turnstile challenge; a code whose SHA-256 digest
-  is in `IDP_SIGNUP_INVITE_CODE_HASHES` admits at once, and anyone else waits
-  for access review with a reason.
-- `open`: a Turnstile challenge; everyone is admitted, including a sign-up
-  with GitHub or Google, which signs in at once.
+- `capacity-gated`, the default: a Turnstile challenge; everyone signs up with
+  an open sign-up form (no access-request reason), verifies their email, logs
+  in, creates an organization, and completes onboarding & billing setup right
+  away. Accounts without an invite code (`IDP_SIGNUP_INVITE_CODE_HASHES`) or an
+  invitation to an already-activated organization start with
+  `cloud_activated_at = NULL` (`waiting_for_activation`): local VMs work
+  immediately, saved cards are not charged for monthly plans while waiting, and
+  cloud Sandbox create/start stays gated on the backend until a global admin
+  clicks **Enable** in Admin → Manage account access (which activates the
+  account and its waiting organizations, starts any reserved plan on the saved
+  card, and emails the user).
+- `review`: legacy pre-signup access review; a code whose SHA-256 digest is in
+  `IDP_SIGNUP_INVITE_CODE_HASHES` admits at once, and anyone else waits,
+  disabled before login, for access review with a reason.
+- `open`: a Turnstile challenge; everyone is admitted and cloud-activated at
+  once, including a sign-up with GitHub or Google, skipping all waiting screens.
 - `invite-only`, for a self-hosted server: setup creates the admin
   (`codewire-idp create-admin`, below), and no sign-up is taken before it
   has. Then an organization invitation for the person's exact address admits;
@@ -185,7 +196,7 @@ before it signs in, and the invitee then accepts the invitation signed in.
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
-| `IDP_SIGNUP` | No | `review` (the default), `open` or `invite-only`. Any other value stops the IdP from starting. | `invite-only` |
+| `IDP_SIGNUP` | No | `capacity-gated` (the default), `open`, `review` or `invite-only`. Any other value stops the IdP from starting. | `invite-only` |
 | `IDP_SIGNUP_REASON` | No | `required` asks a sign-up that waits for the admin what they want to build; the admin reads it on Admin → Manage account access. Review mode always asks. | `required` |
 | `IDP_METRICS_ADDR` | No | Where the IdP serves `/metrics` on its own, default `0.0.0.0:8092`. The port Prometheus scrapes is named `http`; the API port is `api` (8091). A NetworkPolicy admits the metrics port from every source, because Prometheus runs on host networking, and the API port only from the edge and the dashboard. | `0.0.0.0:8092` |
 

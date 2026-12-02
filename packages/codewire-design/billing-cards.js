@@ -234,7 +234,10 @@
         form.confirmed = setupIntent.id;
       }
       say(form, "Finishing…");
-      const answer = await post(setup.dataset.cardFinish, { setup_intent: form.confirmed });
+      const planInput = form.region.querySelector("[data-card-plan-input]");
+      const finishFields = { setup_intent: form.confirmed };
+      if (planInput && planInput.value) finishFields.plan = planInput.value;
+      const answer = await post(setup.dataset.cardFinish, finishFields);
       const next = safeLocation(answer.location);
       if (!next) throw new Error(UNAVAILABLE);
       if (typeof answer.declined === "string" && answer.declined && form.submit && !form.owner) {
@@ -299,6 +302,32 @@
   document.addEventListener("click", (event) => {
     const item = event.target instanceof Element ? event.target.closest(".cw-menu [data-dialog-open]") : null;
     item?.closest("details.cw-menu")?.removeAttribute("open");
+
+    // Clicking anywhere on an onboarding plan card activates its plan button.
+    const planCard = event.target instanceof Element ? event.target.closest(".cw-onboarding-plan") : null;
+    if (planCard && !event.target.closest("button, a, input, form")) {
+      const action = planCard.querySelector(".cw-onboarding-plan-action button");
+      if (action instanceof HTMLButtonElement) action.click();
+    }
+
+    // Dynamic plan metadata for unified onboarding card modal (Pro / Max / PAYG).
+    const trigger = event.target instanceof Element ? event.target.closest("[data-card-plan]") : null;
+    if (trigger instanceof HTMLElement) {
+      const targetId = trigger.getAttribute("data-dialog-open");
+      const dialog = targetId ? document.getElementById(targetId) : null;
+      if (dialog) {
+        const planInput = dialog.querySelector("[data-card-plan-input]");
+        const titleEl = dialog.querySelector("[data-card-dialog-title]");
+        const subtitleEl = dialog.querySelector("[data-card-dialog-subtitle]");
+        const topUpRow = dialog.querySelector("[data-card-top-up-row]");
+        if (planInput instanceof HTMLInputElement) planInput.value = trigger.dataset.cardPlan || "payg";
+        if (titleEl && trigger.dataset.cardTitle) titleEl.textContent = trigger.dataset.cardTitle;
+        if (subtitleEl && trigger.dataset.cardSubtitle) subtitleEl.textContent = trigger.dataset.cardSubtitle;
+        if (topUpRow instanceof HTMLElement) {
+          topUpRow.hidden = trigger.dataset.cardShowTopUp === "false";
+        }
+      }
+    }
   });
 
   // The Add card dialog mounts Stripe's form when it opens.

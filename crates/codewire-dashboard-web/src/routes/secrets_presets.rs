@@ -1124,6 +1124,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/environments".into(),
             presets_url: "/presets".into(),
             secrets_url: "/secrets".into(),

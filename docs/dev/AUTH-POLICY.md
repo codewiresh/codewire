@@ -322,6 +322,37 @@ Email sign-up is one path for every `IDP_SIGNUP` mode
   time, so an admin who gave a link to the wrong person can disable the
   account there.
 
+## Open sign-up with capacity-gated cloud activation
+
+Under the hosted default `IDP_SIGNUP=capacity-gated`, every new sign-up is
+admitted to the account (`users.enabled = true`) with no pre-signup access
+request wall; email sign-ups still verify their address before signing in
+(#4481), and provider sign-ups sign in immediately.
+
+Capacity activation is tracked separately from `users.enabled` via
+`users.cloud_activated_at` and `organizations.cloud_activated_at`:
+
+- **Sign-up eligibility:** A new user starts with `users.cloud_activated_at =
+  NULL` under `capacity-gated` unless they present a configured invite code or
+  sign up through a live invitation to an already-activated organization.
+- **Organization inheritance:** Creating an organization sets
+  `organizations.cloud_activated_at` from the creator's `users.cloud_activated_at`
+  (or `NOW()` for global admins). Accepting an invitation to an already-activated
+  organization sets `users.cloud_activated_at = COALESCE(cloud_activated_at,
+  NOW())`. Inviting a teammate to a waiting organization keeps the organization
+  unactivated until an admin enables it.
+- **Backend compute gate:** Orchestration's `check_quota_in` checks
+  `organizations.cloud_activated_at IS NOT NULL` for platform cloud compute
+  (`backend.platform_compute()`) on both `CreateEnvironment` and
+  `StartEnvironment`, failing closed with `403` /
+  `ConnectCode::FailedPrecondition` (`ORG_NOT_ACTIVATED`). Local VMs and BYO
+  hosts do not use cloud compute and stay available immediately.
+- **Admin activation:** Enabling a waiting account on Admin → Manage account
+  access sets `users.cloud_activated_at = NOW()` and
+  `organizations.cloud_activated_at = NOW()` for its waiting owned
+  organizations, triggers any deferred `pending_plan` subscription on the saved
+  default card, emits a live change notification, and emails the user.
+
 ## Accounts waiting for access
 
 Every email sign-up verifies its address before it signs in, invite code or

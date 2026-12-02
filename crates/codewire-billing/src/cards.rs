@@ -389,15 +389,30 @@ pub async fn finish_card_setup(
         choices.auto_top_up_cents,
     )
     .await?;
-    let settlement = crate::credit::settle_organization(
-        &state.pool,
-        &state.stripe,
-        state.credit_enforcement,
-        org_id,
-        true,
-    )
-    .await
-    .map_err(|error| AppError::InternalMsg(format!("settle after a new card: {error:#}").into()))?;
+    let waiting_activation: bool =
+        sqlx::query_scalar("SELECT cloud_activated_at IS NULL FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .unwrap_or(false);
+    // While an organization is waiting for capacity activation, saving a card
+    // charges $0 today (docs/journeys/onboarding.md) — auto top-up settlement
+    // begins only after an administrator activates the account.
+    let settlement = if waiting_activation {
+        crate::credit::Settlement::NotEnforced
+    } else {
+        crate::credit::settle_organization(
+            &state.pool,
+            &state.stripe,
+            state.credit_enforcement,
+            org_id,
+            true,
+        )
+        .await
+        .map_err(|error| {
+            AppError::InternalMsg(format!("settle after a new card: {error:#}").into())
+        })?
+    };
     // Marked last, so a finish that failed part-way can be retried.
     if let Err(error) = state
         .stripe

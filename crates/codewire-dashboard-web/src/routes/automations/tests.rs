@@ -116,6 +116,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 name: "Enabled Org".into(),
                                 slug: "org-on".into(),
                                 automations: true,
+                                cloud_activation_pending: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -128,6 +129,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 name: "Disabled Org".into(),
                                 slug: "org-off".into(),
                                 automations: false,
+                                cloud_activation_pending: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -237,6 +239,7 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             only_owner: false,
             agent_chat: false,
             automations: enabled,
+            cloud_activation_pending: false,
         };
         let org = OrganizationContext::from_row(&row);
         let mut view = DashboardView::default();

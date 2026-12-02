@@ -190,6 +190,7 @@ fn onboarding_routes() -> Router<AppState> {
     Router::new()
         .route("/onboarding", get(onboarding::entry_page))
         .route("/onboarding/", get(onboarding::entry_page))
+        .route("/onboarding/welcome", get(onboarding::welcome_page))
         .route("/onboarding/workspace", get(onboarding::workspace_page))
         .route(
             "/onboarding/workspace/_actions/create",
@@ -203,6 +204,10 @@ fn onboarding_routes() -> Router<AppState> {
         .route(
             "/{slug}/onboarding/plan/_actions/choose",
             post(onboarding::choose_plan_action).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/onboarding/plan/_actions/skip",
+            post(onboarding::skip_plan_action).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/{slug}/onboarding/plan/_actions/payg-card-begin",
@@ -223,6 +228,8 @@ fn onboarding_routes() -> Router<AppState> {
             post(onboarding::github_authorize_action).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{slug}/onboarding/ai", get(onboarding::ai_page))
+        .route("/{slug}/onboarding/cli", get(onboarding::cli_page))
+        .route("/{slug}/onboarding/waiting", get(onboarding::waiting_page))
         .route(
             "/{slug}/onboarding/_actions/complete",
             post(onboarding::complete_action).layer(DefaultBodyLimit::max(2048)),
@@ -238,6 +245,10 @@ fn admin_routes() -> Router<AppState> {
         .route(
             "/admin/accounts/_actions/enabled",
             post(admin::set_account_enabled),
+        )
+        .route(
+            "/admin/accounts/_actions/activate",
+            post(admin::activate_account),
         )
         .route(
             "/admin/accounts/_actions/resend-verification",

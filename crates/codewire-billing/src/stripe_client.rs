@@ -119,6 +119,10 @@ const IDEMPOTENT_CALLS: &[(&str, IdempotencyKind)] = &[
         IdempotencyKind::Operation,
     ),
     ("update_subscription_plan", IdempotencyKind::Operation),
+    (
+        "create_off_session_plan_subscription",
+        IdempotencyKind::Operation,
+    ),
     ("create_portal_session", IdempotencyKind::Parameters),
     ("create_setup_session", IdempotencyKind::Parameters),
     (

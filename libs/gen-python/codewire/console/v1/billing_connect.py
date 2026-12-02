@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .billing_pb2 import ActivatePaygPlanRequest, ActivatePaygPlanResponse, AddCreditRequest, AddCreditResponse, BeginCardSetupRequest, BeginCardSetupResponse, CreateCheckoutSessionRequest, CreateCheckoutSessionResponse, CreatePortalSessionRequest, CreatePortalSessionResponse, CreateSetupSessionRequest, CreateSetupSessionResponse, FinishCardSetupRequest, FinishCardSetupResponse, GetBillingOverviewRequest, GetBillingOverviewResponse, GetEnvironmentUsageRequest, GetEnvironmentUsageResponse, GetPublicRatesRequest, GetPublicRatesResponse, GetSignupCreditRequest, GetSignupCreditResponse, ListBillingEventsRequest, ListBillingEventsResponse, ListInvoicesRequest, ListInvoicesResponse, ListOrgPlansRequest, ListOrgPlansResponse, ListPaymentMethodsRequest, ListPaymentMethodsResponse, ListResourcePlansRequest, ListResourcePlansResponse, ReconcilePlanCheckoutSessionRequest, ReconcilePlanCheckoutSessionResponse, RemovePaymentMethodRequest, RemovePaymentMethodResponse, SetDefaultPaymentMethodRequest, SetDefaultPaymentMethodResponse, SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse, UpdateAutoTopUpRequest, UpdateAutoTopUpResponse
+from .billing_pb2 import ActivatePaygPlanRequest, ActivatePaygPlanResponse, ActivatePendingPlanRequest, ActivatePendingPlanResponse, AddCreditRequest, AddCreditResponse, BeginCardSetupRequest, BeginCardSetupResponse, CreateCheckoutSessionRequest, CreateCheckoutSessionResponse, CreatePortalSessionRequest, CreatePortalSessionResponse, CreateSetupSessionRequest, CreateSetupSessionResponse, FinishCardSetupRequest, FinishCardSetupResponse, GetBillingOverviewRequest, GetBillingOverviewResponse, GetEnvironmentUsageRequest, GetEnvironmentUsageResponse, GetPublicRatesRequest, GetPublicRatesResponse, GetSignupCreditRequest, GetSignupCreditResponse, ListBillingEventsRequest, ListBillingEventsResponse, ListInvoicesRequest, ListInvoicesResponse, ListOrgPlansRequest, ListOrgPlansResponse, ListPaymentMethodsRequest, ListPaymentMethodsResponse, ListResourcePlansRequest, ListResourcePlansResponse, ReconcilePlanCheckoutSessionRequest, ReconcilePlanCheckoutSessionResponse, RemovePaymentMethodRequest, RemovePaymentMethodResponse, ReservePlanRequest, ReservePlanResponse, SetDefaultPaymentMethodRequest, SetDefaultPaymentMethodResponse, SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse, UpdateAutoTopUpRequest, UpdateAutoTopUpResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -66,6 +66,12 @@ class BillingService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def activate_payg_plan(self, request: ActivatePaygPlanRequest, ctx: RequestContext[ActivatePaygPlanRequest, ActivatePaygPlanResponse]) -> ActivatePaygPlanResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def reserve_plan(self, request: ReservePlanRequest, ctx: RequestContext[ReservePlanRequest, ReservePlanResponse]) -> ReservePlanResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def activate_pending_plan(self, request: ActivatePendingPlanRequest, ctx: RequestContext[ActivatePendingPlanRequest, ActivatePendingPlanResponse]) -> ActivatePendingPlanResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def switch_organization_plan(self, request: SwitchOrganizationPlanRequest, ctx: RequestContext[SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse]) -> SwitchOrganizationPlanResponse:
@@ -221,6 +227,26 @@ class BillingServiceASGIApplication(ConnectASGIApplication[BillingService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.activate_payg_plan,
+                ),
+                "/codewire.console.v1.BillingService/ReservePlan": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ReservePlan",
+                        service_name="codewire.console.v1.BillingService",
+                        input=ReservePlanRequest,
+                        output=ReservePlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.reserve_plan,
+                ),
+                "/codewire.console.v1.BillingService/ActivatePendingPlan": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ActivatePendingPlan",
+                        service_name="codewire.console.v1.BillingService",
+                        input=ActivatePendingPlanRequest,
+                        output=ActivatePendingPlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.activate_pending_plan,
                 ),
                 "/codewire.console.v1.BillingService/SwitchOrganizationPlan": Endpoint.unary(
                     method=MethodInfo(
@@ -596,6 +622,46 @@ class BillingServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def reserve_plan(
+        self,
+        request: ReservePlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReservePlanResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReservePlan",
+                service_name="codewire.console.v1.BillingService",
+                input=ReservePlanRequest,
+                output=ReservePlanResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def activate_pending_plan(
+        self,
+        request: ActivatePendingPlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ActivatePendingPlanResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ActivatePendingPlan",
+                service_name="codewire.console.v1.BillingService",
+                input=ActivatePendingPlanRequest,
+                output=ActivatePendingPlanResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def switch_organization_plan(
         self,
         request: SwitchOrganizationPlanRequest,
@@ -832,6 +898,12 @@ class BillingServiceSync(Protocol):
     def activate_payg_plan(self, request: ActivatePaygPlanRequest, ctx: RequestContext[ActivatePaygPlanRequest, ActivatePaygPlanResponse]) -> ActivatePaygPlanResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def reserve_plan(self, request: ReservePlanRequest, ctx: RequestContext[ReservePlanRequest, ReservePlanResponse]) -> ReservePlanResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def activate_pending_plan(self, request: ActivatePendingPlanRequest, ctx: RequestContext[ActivatePendingPlanRequest, ActivatePendingPlanResponse]) -> ActivatePendingPlanResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def switch_organization_plan(self, request: SwitchOrganizationPlanRequest, ctx: RequestContext[SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse]) -> SwitchOrganizationPlanResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -983,6 +1055,26 @@ class BillingServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.activate_payg_plan,
+                ),
+                "/codewire.console.v1.BillingService/ReservePlan": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ReservePlan",
+                        service_name="codewire.console.v1.BillingService",
+                        input=ReservePlanRequest,
+                        output=ReservePlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.reserve_plan,
+                ),
+                "/codewire.console.v1.BillingService/ActivatePendingPlan": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ActivatePendingPlan",
+                        service_name="codewire.console.v1.BillingService",
+                        input=ActivatePendingPlanRequest,
+                        output=ActivatePendingPlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.activate_pending_plan,
                 ),
                 "/codewire.console.v1.BillingService/SwitchOrganizationPlan": EndpointSync.unary(
                     method=MethodInfo(
@@ -1342,6 +1434,44 @@ class BillingServiceClientSync(ConnectClientSync):
                 service_name="codewire.console.v1.BillingService",
                 input=ActivatePaygPlanRequest,
                 output=ActivatePaygPlanResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def reserve_plan(
+        self,
+        request: ReservePlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReservePlanResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReservePlan",
+                service_name="codewire.console.v1.BillingService",
+                input=ReservePlanRequest,
+                output=ReservePlanResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def activate_pending_plan(
+        self,
+        request: ActivatePendingPlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ActivatePendingPlanResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ActivatePendingPlan",
+                service_name="codewire.console.v1.BillingService",
+                input=ActivatePendingPlanRequest,
+                output=ActivatePendingPlanResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

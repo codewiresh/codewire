@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use crate::auth_session::{hex_id, request_info};
 use crate::email_password::{
     VerificationPurpose, create_verification_in_transaction, send_access_enabled_email,
-    send_verification_email,
+    send_cloud_activated_email, send_verification_email,
 };
 use crate::oauth::LINKED_ACCOUNT_SQL;
 
@@ -37,6 +37,8 @@ struct AccountAccessRow {
     name: Option<String>,
     email_verified: bool,
     enabled: bool,
+    /// Whether cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
+    cloud_activated: bool,
     /// An admin's account is not deleted until they are demoted (#4541).
     is_admin: bool,
     /// Suspended by an administrator (#3297): only unsuspending enables it.
@@ -60,6 +62,25 @@ struct AccountAccessRow {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     mail_suppressed: Option<&'static str>,
+    /// Organizations owned by this account, so Admin → Accounts shows org slug
+    /// and reserved billing right next to the 1-click Enable button.
+    #[sqlx(skip)]
+    organizations: Vec<AccountOrganizationRow>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct AccountOrganizationRow {
+    #[serde(skip)]
+    user_id: String,
+    id: String,
+    name: String,
+    slug: String,
+    cloud_activated: bool,
+    pending_plan: Option<String>,
+    billing_plan: String,
+    billing_status: String,
+    has_stripe_customer: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -108,6 +129,49 @@ struct ResendVerificationResponse {
     sent: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SetCloudActivationRequest {
+    active: bool,
+    #[serde(default)]
+    send_email: bool,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct ActivatedOrganizationRow {
+    id: String,
+    name: String,
+    slug: String,
+    pending_plan: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetCloudActivationResponse {
+    activated: bool,
+    email: String,
+    organizations: Vec<ActivatedOrganizationRow>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SendActivationEmailRequest {
+    #[serde(default)]
+    org_name: Option<String>,
+    #[serde(default)]
+    org_slug: Option<String>,
+    #[serde(default)]
+    plan_summary: Option<String>,
+    #[serde(default)]
+    billing_note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SendActivationEmailResponse {
+    sent: bool,
+}
+
 #[derive(sqlx::FromRow)]
 struct LockedAccount {
     email: String,
@@ -135,6 +199,7 @@ async fn list_accounts(
                   name,
                   COALESCE(email_verified, false) AS email_verified,
                   enabled,
+                  cloud_activated_at IS NOT NULL AS cloud_activated,
                   COALESCE(is_admin, false) AS is_admin,
                   suspended_at IS NOT NULL AS suspended,
                   EXISTS (SELECT 1 FROM account_deletion_operations d
@@ -144,7 +209,8 @@ async fn list_accounts(
                   email_vouched_by AS vouched_by
            FROM users
            WHERE id <> $1 AND ($2::text IS NULL OR id = $2)
-           ORDER BY enabled ASC,
+           ORDER BY (enabled AND cloud_activated_at IS NULL) DESC,
+                    enabled ASC,
                     (access_reason IS NOT NULL) DESC,
                     created_at DESC NULLS LAST
            LIMIT 500"#,
@@ -191,6 +257,24 @@ async fn list_accounts(
         tracing::error!(%error, "failed to list how accounts joined");
         AppError::InternalMsg("Failed to list accounts".into())
     })?;
+    let owned_orgs = sqlx::query_as::<_, AccountOrganizationRow>(
+        "SELECT m.user_id, o.id, o.name, o.slug, \
+                o.cloud_activated_at IS NOT NULL AS cloud_activated, \
+                o.pending_plan, o.billing_plan, o.billing_status, \
+                o.stripe_customer_id IS NOT NULL AS has_stripe_customer \
+           FROM org_members m \
+           JOIN organizations o ON o.id = m.org_id \
+          WHERE m.user_id = ANY($1) AND m.role = 'owner' \
+            AND o.deletion_state = 'active' \
+          ORDER BY o.created_at ASC",
+    )
+    .bind(&ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to list account organizations");
+        AppError::InternalMsg("Failed to list accounts".into())
+    })?;
     for identity in identities {
         if let Some(account) = accounts
             .iter_mut()
@@ -205,6 +289,14 @@ async fn list_accounts(
             .find(|account| account.id == joined_via.user_id)
         {
             account.joined_via = Some(joined_via);
+        }
+    }
+    for org in owned_orgs {
+        if let Some(account) = accounts
+            .iter_mut()
+            .find(|account| account.id == org.user_id)
+        {
+            account.organizations.push(org);
         }
     }
     mark_suppressed(&state.email, &mut accounts).await;
@@ -349,6 +441,8 @@ async fn set_account_enabled(
     if account.enabled != request.enabled {
         sqlx::query(
             "UPDATE users SET enabled = $1, updated_at = NOW(), \
+             cloud_activated_at = CASE WHEN $1 THEN COALESCE(cloud_activated_at, NOW()) \
+                                       ELSE cloud_activated_at END, \
              email_vouched_by = CASE WHEN $3 THEN COALESCE(email_vouched_by, 'admin') \
                                      ELSE email_vouched_by END \
              WHERE id = $2",
@@ -549,12 +643,256 @@ async fn resend_account_verification(
     ))
 }
 
+async fn set_account_cloud_activation(
+    State(state): State<AccessAdminState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    actor: AuthUser,
+    ValidatedJson(request): ValidatedJson<SetCloudActivationRequest>,
+) -> Result<Json<SetCloudActivationResponse>, AppError> {
+    actor.require_global_admin()?;
+    if user_id == DELETED_USER_ID {
+        return Err(account_not_found());
+    }
+    if !request.active && actor.user_id == user_id {
+        return Err(AppError::BadRequest(
+            "You cannot pause cloud activation on your own account".into(),
+        ));
+    }
+
+    let (ip, user_agent) = request_info(&headers);
+    let mut tx = state.pool.begin().await.map_err(|error| {
+        tracing::error!(%error, "failed to begin cloud activation update");
+        AppError::InternalMsg("Failed to update cloud activation".into())
+    })?;
+    let account = sqlx::query_as::<_, LockedAccount>(
+        r#"SELECT email,
+                  COALESCE(email_verified, false) AS email_verified,
+                  enabled,
+                  access_reason
+           FROM users
+           WHERE id = $1
+           FOR UPDATE"#,
+    )
+    .bind(&user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to load account for cloud activation");
+        AppError::InternalMsg("Failed to update cloud activation".into())
+    })?
+    .ok_or_else(account_not_found)?;
+
+    if request.active {
+        refuse_enabling(&mut tx, &user_id).await?;
+    }
+    let mail = state.email.is_configured();
+    if request.active && mail && !account.email_verified {
+        return Err(AppError::BadRequest(
+            "Verify the account email before activating cloud access".into(),
+        ));
+    }
+
+    let organizations = if request.active {
+        sqlx::query(
+            "UPDATE users \
+                SET cloud_activated_at = COALESCE(cloud_activated_at, NOW()), \
+                    enabled = true, \
+                    updated_at = NOW() \
+              WHERE id = $1",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to activate account cloud access");
+            AppError::InternalMsg("Failed to update cloud activation".into())
+        })?;
+
+        sqlx::query_as::<_, ActivatedOrganizationRow>(
+            "UPDATE organizations \
+                SET cloud_activated_at = COALESCE(cloud_activated_at, NOW()), \
+                    updated_at = NOW() \
+              WHERE id IN (SELECT org_id FROM org_members WHERE user_id = $1 AND role = 'owner') \
+                AND deletion_state = 'active' \
+             RETURNING id, name, slug, pending_plan",
+        )
+        .bind(&user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to activate account organizations");
+            AppError::InternalMsg("Failed to update cloud activation".into())
+        })?
+    } else {
+        sqlx::query(
+            "UPDATE users \
+                SET cloud_activated_at = NULL, \
+                    updated_at = NOW() \
+              WHERE id = $1",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to pause account cloud access");
+            AppError::InternalMsg("Failed to update cloud activation".into())
+        })?;
+
+        sqlx::query(
+            "UPDATE organizations \
+                SET cloud_activated_at = NULL, \
+                    updated_at = NOW() \
+              WHERE id IN ( \
+                  SELECT m.org_id FROM org_members m \
+                   WHERE m.user_id = $1 AND m.role = 'owner' \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM org_members other \
+                          WHERE other.org_id = m.org_id \
+                            AND other.role = 'owner' \
+                            AND other.user_id <> $1 \
+                     ) \
+              )",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to pause owned organizations");
+            AppError::InternalMsg("Failed to update cloud activation".into())
+        })?;
+        Vec::new()
+    };
+
+    sqlx::query(
+        r#"INSERT INTO audit_logs
+               (id, timestamp, action, user_id, target_user_id, ip_address,
+                user_agent, metadata, severity)
+           VALUES ($1, NOW(), $2, $3, $4, $5, $6, $7, 'info')"#,
+    )
+    .bind(hex_id())
+    .bind(if request.active {
+        "admin.account.cloud_activated"
+    } else {
+        "admin.account.cloud_paused"
+    })
+    .bind(&actor.user_id)
+    .bind(&user_id)
+    .bind(&ip)
+    .bind(&user_agent)
+    .bind(json!({
+        "active": request.active,
+        "email": &account.email,
+        "org_ids": organizations.iter().map(|org| org.id.as_str()).collect::<Vec<_>>(),
+    }))
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to audit cloud activation update");
+        AppError::InternalMsg("Failed to update cloud activation".into())
+    })?;
+
+    tx.commit().await.map_err(|error| {
+        tracing::error!(%error, "failed to commit cloud activation update");
+        AppError::InternalMsg("Failed to update cloud activation".into())
+    })?;
+
+    if request.active && request.send_email && mail {
+        let primary = organizations.first();
+        let dashboard_url = match primary {
+            Some(org) => format!("{}/{}/", state.frontend_url.trim_end_matches('/'), org.slug),
+            None => format!("{}/dashboard/", state.frontend_url.trim_end_matches('/')),
+        };
+        if let Err(error) = send_cloud_activated_email(
+            &state.email,
+            &account.email,
+            primary.map(|org| org.name.as_str()),
+            primary.map(|org| org.slug.as_str()),
+            None,
+            None,
+            &dashboard_url,
+        )
+        .await
+        {
+            tracing::error!(%error, target_user_id = %user_id, "failed to send cloud activation email");
+            return Err(AppError::ServiceUnavailable(
+                "Account cloud access was activated, but the activation email could not be sent."
+                    .into(),
+            ));
+        }
+    }
+
+    Ok(Json(SetCloudActivationResponse {
+        activated: request.active,
+        email: account.email,
+        organizations,
+    }))
+}
+
+async fn send_account_activation_email(
+    State(state): State<AccessAdminState>,
+    Path(user_id): Path<String>,
+    actor: AuthUser,
+    ValidatedJson(request): ValidatedJson<SendActivationEmailRequest>,
+) -> Result<Json<SendActivationEmailResponse>, AppError> {
+    actor.require_global_admin()?;
+    if user_id == DELETED_USER_ID {
+        return Err(account_not_found());
+    }
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(&user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to load user for activation email");
+            AppError::InternalMsg("Failed to send activation email".into())
+        })?
+        .ok_or_else(account_not_found)?;
+    if !state.email.is_configured() {
+        return Ok(Json(SendActivationEmailResponse { sent: false }));
+    }
+    let dashboard_url = match request
+        .org_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+    {
+        Some(slug) => format!("{}/{slug}/", state.frontend_url.trim_end_matches('/')),
+        None => format!("{}/dashboard/", state.frontend_url.trim_end_matches('/')),
+    };
+    send_cloud_activated_email(
+        &state.email,
+        &email,
+        request.org_name.as_deref(),
+        request.org_slug.as_deref(),
+        request.plan_summary.as_deref(),
+        request.billing_note.as_deref(),
+        &dashboard_url,
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, target_user_id = %user_id, "failed to send activation email");
+        AppError::ServiceUnavailable(
+            "Cloud access was activated, but the activation email could not be sent.".into(),
+        )
+    })?;
+    Ok(Json(SendActivationEmailResponse { sent: true }))
+}
+
 pub fn router(pool: PgPool, frontend_url: String, email: EmailClient, auth: AuthState) -> Router {
     Router::new()
         .route("/api/admin/accounts", get(list_accounts))
         .route(
             "/api/admin/accounts/{user_id}/enabled",
             post(set_account_enabled),
+        )
+        .route(
+            "/api/admin/accounts/{user_id}/activation",
+            post(set_account_cloud_activation),
+        )
+        .route(
+            "/api/admin/accounts/{user_id}/activation-email",
+            post(send_account_activation_email),
         )
         .route(
             "/api/admin/accounts/{user_id}/resend-verification",

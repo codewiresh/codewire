@@ -66,6 +66,12 @@ const (
 	// BillingServiceActivatePaygPlanProcedure is the fully-qualified name of the BillingService's
 	// ActivatePaygPlan RPC.
 	BillingServiceActivatePaygPlanProcedure = "/codewire.console.v1.BillingService/ActivatePaygPlan"
+	// BillingServiceReservePlanProcedure is the fully-qualified name of the BillingService's
+	// ReservePlan RPC.
+	BillingServiceReservePlanProcedure = "/codewire.console.v1.BillingService/ReservePlan"
+	// BillingServiceActivatePendingPlanProcedure is the fully-qualified name of the BillingService's
+	// ActivatePendingPlan RPC.
+	BillingServiceActivatePendingPlanProcedure = "/codewire.console.v1.BillingService/ActivatePendingPlan"
 	// BillingServiceSwitchOrganizationPlanProcedure is the fully-qualified name of the BillingService's
 	// SwitchOrganizationPlan RPC.
 	BillingServiceSwitchOrganizationPlanProcedure = "/codewire.console.v1.BillingService/SwitchOrganizationPlan"
@@ -128,6 +134,13 @@ type BillingServiceClient interface {
 	// ActivatePaygPlan activates the Pay as you go ($0/mo) plan once the
 	// organization has a default payment method on file.
 	ActivatePaygPlan(context.Context, *connect.Request[v1.ActivatePaygPlanRequest]) (*connect.Response[v1.ActivatePaygPlanResponse], error)
+	// ReservePlan records an organization's chosen plan ("payg", "pro", "max",
+	// or "" to clear) while waiting for cloud activation ($0 billed today).
+	// Organization owners and admins only.
+	ReservePlan(context.Context, *connect.Request[v1.ReservePlanRequest]) (*connect.Response[v1.ReservePlanResponse], error)
+	// ActivatePendingPlan starts an organization's reserved plan once a global
+	// administrator activates the organization. Global administrators only.
+	ActivatePendingPlan(context.Context, *connect.Request[v1.ActivatePendingPlanRequest]) (*connect.Response[v1.ActivatePendingPlanResponse], error)
 	// SwitchOrganizationPlan switches an organization between payg, pro, and
 	// max: updates an active Stripe subscription in place, schedules cancellation
 	// at period end when moving to payg, or returns a Stripe Checkout URL when a
@@ -259,6 +272,18 @@ func NewBillingServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(billingServiceMethods.ByName("ActivatePaygPlan")),
 			connect.WithClientOptions(opts...),
 		),
+		reservePlan: connect.NewClient[v1.ReservePlanRequest, v1.ReservePlanResponse](
+			httpClient,
+			baseURL+BillingServiceReservePlanProcedure,
+			connect.WithSchema(billingServiceMethods.ByName("ReservePlan")),
+			connect.WithClientOptions(opts...),
+		),
+		activatePendingPlan: connect.NewClient[v1.ActivatePendingPlanRequest, v1.ActivatePendingPlanResponse](
+			httpClient,
+			baseURL+BillingServiceActivatePendingPlanProcedure,
+			connect.WithSchema(billingServiceMethods.ByName("ActivatePendingPlan")),
+			connect.WithClientOptions(opts...),
+		),
 		switchOrganizationPlan: connect.NewClient[v1.SwitchOrganizationPlanRequest, v1.SwitchOrganizationPlanResponse](
 			httpClient,
 			baseURL+BillingServiceSwitchOrganizationPlanProcedure,
@@ -336,6 +361,8 @@ type billingServiceClient struct {
 	createCheckoutSession        *connect.Client[v1.CreateCheckoutSessionRequest, v1.CreateCheckoutSessionResponse]
 	reconcilePlanCheckoutSession *connect.Client[v1.ReconcilePlanCheckoutSessionRequest, v1.ReconcilePlanCheckoutSessionResponse]
 	activatePaygPlan             *connect.Client[v1.ActivatePaygPlanRequest, v1.ActivatePaygPlanResponse]
+	reservePlan                  *connect.Client[v1.ReservePlanRequest, v1.ReservePlanResponse]
+	activatePendingPlan          *connect.Client[v1.ActivatePendingPlanRequest, v1.ActivatePendingPlanResponse]
 	switchOrganizationPlan       *connect.Client[v1.SwitchOrganizationPlanRequest, v1.SwitchOrganizationPlanResponse]
 	createPortalSession          *connect.Client[v1.CreatePortalSessionRequest, v1.CreatePortalSessionResponse]
 	createSetupSession           *connect.Client[v1.CreateSetupSessionRequest, v1.CreateSetupSessionResponse]
@@ -402,6 +429,16 @@ func (c *billingServiceClient) ReconcilePlanCheckoutSession(ctx context.Context,
 // ActivatePaygPlan calls codewire.console.v1.BillingService.ActivatePaygPlan.
 func (c *billingServiceClient) ActivatePaygPlan(ctx context.Context, req *connect.Request[v1.ActivatePaygPlanRequest]) (*connect.Response[v1.ActivatePaygPlanResponse], error) {
 	return c.activatePaygPlan.CallUnary(ctx, req)
+}
+
+// ReservePlan calls codewire.console.v1.BillingService.ReservePlan.
+func (c *billingServiceClient) ReservePlan(ctx context.Context, req *connect.Request[v1.ReservePlanRequest]) (*connect.Response[v1.ReservePlanResponse], error) {
+	return c.reservePlan.CallUnary(ctx, req)
+}
+
+// ActivatePendingPlan calls codewire.console.v1.BillingService.ActivatePendingPlan.
+func (c *billingServiceClient) ActivatePendingPlan(ctx context.Context, req *connect.Request[v1.ActivatePendingPlanRequest]) (*connect.Response[v1.ActivatePendingPlanResponse], error) {
+	return c.activatePendingPlan.CallUnary(ctx, req)
 }
 
 // SwitchOrganizationPlan calls codewire.console.v1.BillingService.SwitchOrganizationPlan.
@@ -484,6 +521,13 @@ type BillingServiceHandler interface {
 	// ActivatePaygPlan activates the Pay as you go ($0/mo) plan once the
 	// organization has a default payment method on file.
 	ActivatePaygPlan(context.Context, *connect.Request[v1.ActivatePaygPlanRequest]) (*connect.Response[v1.ActivatePaygPlanResponse], error)
+	// ReservePlan records an organization's chosen plan ("payg", "pro", "max",
+	// or "" to clear) while waiting for cloud activation ($0 billed today).
+	// Organization owners and admins only.
+	ReservePlan(context.Context, *connect.Request[v1.ReservePlanRequest]) (*connect.Response[v1.ReservePlanResponse], error)
+	// ActivatePendingPlan starts an organization's reserved plan once a global
+	// administrator activates the organization. Global administrators only.
+	ActivatePendingPlan(context.Context, *connect.Request[v1.ActivatePendingPlanRequest]) (*connect.Response[v1.ActivatePendingPlanResponse], error)
 	// SwitchOrganizationPlan switches an organization between payg, pro, and
 	// max: updates an active Stripe subscription in place, schedules cancellation
 	// at period end when moving to payg, or returns a Stripe Checkout URL when a
@@ -611,6 +655,18 @@ func NewBillingServiceHandler(svc BillingServiceHandler, opts ...connect.Handler
 		connect.WithSchema(billingServiceMethods.ByName("ActivatePaygPlan")),
 		connect.WithHandlerOptions(opts...),
 	)
+	billingServiceReservePlanHandler := connect.NewUnaryHandler(
+		BillingServiceReservePlanProcedure,
+		svc.ReservePlan,
+		connect.WithSchema(billingServiceMethods.ByName("ReservePlan")),
+		connect.WithHandlerOptions(opts...),
+	)
+	billingServiceActivatePendingPlanHandler := connect.NewUnaryHandler(
+		BillingServiceActivatePendingPlanProcedure,
+		svc.ActivatePendingPlan,
+		connect.WithSchema(billingServiceMethods.ByName("ActivatePendingPlan")),
+		connect.WithHandlerOptions(opts...),
+	)
 	billingServiceSwitchOrganizationPlanHandler := connect.NewUnaryHandler(
 		BillingServiceSwitchOrganizationPlanProcedure,
 		svc.SwitchOrganizationPlan,
@@ -696,6 +752,10 @@ func NewBillingServiceHandler(svc BillingServiceHandler, opts ...connect.Handler
 			billingServiceReconcilePlanCheckoutSessionHandler.ServeHTTP(w, r)
 		case BillingServiceActivatePaygPlanProcedure:
 			billingServiceActivatePaygPlanHandler.ServeHTTP(w, r)
+		case BillingServiceReservePlanProcedure:
+			billingServiceReservePlanHandler.ServeHTTP(w, r)
+		case BillingServiceActivatePendingPlanProcedure:
+			billingServiceActivatePendingPlanHandler.ServeHTTP(w, r)
 		case BillingServiceSwitchOrganizationPlanProcedure:
 			billingServiceSwitchOrganizationPlanHandler.ServeHTTP(w, r)
 		case BillingServiceCreatePortalSessionProcedure:
@@ -767,6 +827,14 @@ func (UnimplementedBillingServiceHandler) ReconcilePlanCheckoutSession(context.C
 
 func (UnimplementedBillingServiceHandler) ActivatePaygPlan(context.Context, *connect.Request[v1.ActivatePaygPlanRequest]) (*connect.Response[v1.ActivatePaygPlanResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.console.v1.BillingService.ActivatePaygPlan is not implemented"))
+}
+
+func (UnimplementedBillingServiceHandler) ReservePlan(context.Context, *connect.Request[v1.ReservePlanRequest]) (*connect.Response[v1.ReservePlanResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.console.v1.BillingService.ReservePlan is not implemented"))
+}
+
+func (UnimplementedBillingServiceHandler) ActivatePendingPlan(context.Context, *connect.Request[v1.ActivatePendingPlanRequest]) (*connect.Response[v1.ActivatePendingPlanResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.console.v1.BillingService.ActivatePendingPlan is not implemented"))
 }
 
 func (UnimplementedBillingServiceHandler) SwitchOrganizationPlan(context.Context, *connect.Request[v1.SwitchOrganizationPlanRequest]) (*connect.Response[v1.SwitchOrganizationPlanResponse], error) {

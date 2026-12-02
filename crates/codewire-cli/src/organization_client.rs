@@ -313,6 +313,12 @@ pub struct OrgWithRole {
     pub billing_status: String,
     #[serde(rename = "trialEndsAt", skip_serializing_if = "Option::is_none")]
     pub trial_ends_at: Option<String>,
+    #[serde(
+        rename = "cloudActivationPending",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub cloud_activation_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -445,6 +451,7 @@ fn legacy_org_with_role(value: rpc::OrganizationMembership) -> anyhow::Result<Or
         billing_plan: value.billing_plan,
         billing_status: value.billing_status,
         trial_ends_at: value.trial_ends_at.into_option().map(timestamp_to_rfc3339),
+        cloud_activation_pending: organization.cloud_activation_pending,
     })
 }
 

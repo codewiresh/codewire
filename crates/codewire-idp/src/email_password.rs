@@ -479,6 +479,80 @@ pub(crate) async fn send_access_enabled_email(
     email.send(to, &access_enabled_email(login_url)).await
 }
 
+/// The notice sent when a global administrator activates a waiting account for
+/// cloud sandboxes (docs/journeys/onboarding.md, `onboarding-waiting-and-activation`).
+pub(crate) fn cloud_activated_email(
+    to: &str,
+    org_name: Option<&str>,
+    org_slug: Option<&str>,
+    plan_summary: Option<&str>,
+    billing_note: Option<&str>,
+    dashboard_url: &str,
+) -> Email {
+    let intro = match org_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.trim_end_matches('.'))
+    {
+        Some(name) => format!(
+            "Cloud capacity is ready for {name}. You can now create and start cloud sandboxes from the dashboard or the CLI."
+        ),
+        None => "Cloud capacity is ready for your account. You can now create and start cloud sandboxes from the dashboard or the CLI.".to_owned(),
+    };
+    let mut email = Email::new(
+        "Your Codewire account is activated",
+        "Your Codewire account is activated",
+    )
+    .paragraph(intro);
+    if let Some(note) = billing_note.map(str::trim).filter(|note| !note.is_empty()) {
+        email = email.paragraph(note);
+    }
+    let mut details = Vec::new();
+    if let Some(name) = org_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let value = match org_slug.map(str::trim).filter(|slug| !slug.is_empty()) {
+            Some(slug) => format!("{name} (codewire.sh/{slug})"),
+            None => name.to_owned(),
+        };
+        details.push(("Organization".to_owned(), value));
+    }
+    if let Some(plan) = plan_summary.map(str::trim).filter(|plan| !plan.is_empty()) {
+        details.push(("Plan".to_owned(), plan.to_owned()));
+    }
+    if !details.is_empty() {
+        email = email.details(details);
+    }
+    email
+        .button("Open Codewire Dashboard", dashboard_url)
+        .code(["cw create --cloud --name my-sandbox".to_owned()])
+        .reason(format!(
+            "You got this email because {to} was waiting for cloud activation on Codewire."
+        ))
+}
+
+pub(crate) async fn send_cloud_activated_email(
+    email: &EmailClient,
+    to: &str,
+    org_name: Option<&str>,
+    org_slug: Option<&str>,
+    plan_summary: Option<&str>,
+    billing_note: Option<&str>,
+    dashboard_url: &str,
+) -> anyhow::Result<()> {
+    email
+        .send(
+            to,
+            &cloud_activated_email(
+                to,
+                org_name,
+                org_slug,
+                plan_summary,
+                billing_note,
+                dashboard_url,
+            ),
+        )
+        .await
+}
+
 async fn verify_email(
     State(state): State<EmailPasswordState>,
     Query(query): Query<VerifyEmailQuery>,
@@ -509,15 +583,22 @@ async fn verify_email(
     // and the two are never set together. The first verification of an
     // account nobody vouched for and that isn't the admin is an email
     // sign-up becoming real, which the operator hears about (#5358).
-    let (access_pending, signed_up): (bool, bool) = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct VerifyOutcome {
+        access_pending: bool,
+        waiting_activation: bool,
+        signed_up: bool,
+    }
+    let outcome: VerifyOutcome = sqlx::query_as(
         "WITH before AS ( \
              SELECT id, email_verified, email_vouched_by FROM users WHERE email = $1 FOR UPDATE \
          ) \
          UPDATE users SET email_verified = true, email_vouched_by = NULL, updated_at = NOW() \
            FROM before WHERE users.id = before.id \
-         RETURNING NOT users.enabled AND users.access_reason IS NOT NULL, \
-                   NOT before.email_verified AND before.email_vouched_by IS NULL \
-                   AND NOT users.is_admin",
+         RETURNING (NOT users.enabled AND users.access_reason IS NOT NULL) AS access_pending, \
+                   (users.enabled AND users.cloud_activated_at IS NULL) AS waiting_activation, \
+                   (NOT before.email_verified AND before.email_vouched_by IS NULL \
+                    AND NOT users.is_admin) AS signed_up",
     )
     .bind(&row.identifier)
     .fetch_optional(&mut *tx)
@@ -527,6 +608,8 @@ async fn verify_email(
         AppError::InternalMsg("Failed to verify email".into())
     })?
     .ok_or_else(|| bad_request("Invalid or expired verification token"))?;
+    let access_pending = outcome.access_pending;
+    let signed_up = outcome.signed_up;
     tx.commit().await.map_err(|e| {
         tracing::error!(error = %e, "failed to commit email verification");
         AppError::InternalMsg("Failed to verify email".into())
@@ -547,7 +630,7 @@ async fn verify_email(
             crate::operator_notice::SignUp {
                 address: row.identifier.clone(),
                 method: crate::operator_notice::Method::Email,
-                waiting: access_pending,
+                waiting: access_pending || outcome.waiting_activation,
                 at: Utc::now(),
             },
         );

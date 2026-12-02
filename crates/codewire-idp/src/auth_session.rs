@@ -172,6 +172,9 @@ pub(crate) struct UserResponse {
     /// The account has completed (or predates) the first-run onboarding overlay
     /// (`users.onboarding_completed_at IS NOT NULL`) (#6659).
     pub(crate) onboarding_completed: bool,
+    /// The account is cloud-activated (`users.cloud_activated_at IS NOT NULL`);
+    /// false while waiting for capacity activation (docs/journeys/onboarding.md).
+    pub(crate) cloud_activated: bool,
     pub(crate) created_at: String,
 }
 
@@ -279,6 +282,8 @@ pub(crate) struct UserAuthRow {
     pub(crate) cli_signed_in: bool,
     #[sqlx(default)]
     pub(crate) onboarding_completed: bool,
+    #[sqlx(default)]
+    pub(crate) cloud_activated: bool,
     pub(crate) enabled: bool,
     pub(crate) locked_until: Option<NaiveDateTime>,
     pub(crate) created_at: Option<NaiveDateTime>,
@@ -319,6 +324,8 @@ struct ApiKeySessionRow {
     cli_signed_in: bool,
     #[sqlx(default)]
     onboarding_completed: bool,
+    #[sqlx(default)]
+    cloud_activated: bool,
     enabled: bool,
     locked_until: Option<NaiveDateTime>,
     created_at: Option<NaiveDateTime>,
@@ -748,6 +755,7 @@ pub(crate) fn user_response(r: UserAuthRow) -> UserResponse {
         two_factor_enabled: r.two_factor_enabled.unwrap_or(false),
         cli_signed_in: r.cli_signed_in,
         onboarding_completed: r.onboarding_completed,
+        cloud_activated: r.cloud_activated,
         created_at: r.created_at.map(format_time).unwrap_or_default(),
     }
 }
@@ -846,6 +854,7 @@ fn pending_access_user_response(row: &PendingAccessSignupRow) -> UserResponse {
         // Waiting for review, so disabled: no device grant was redeemed.
         cli_signed_in: false,
         onboarding_completed: false,
+        cloud_activated: false,
         created_at: format_time(row.created_at),
     }
 }
@@ -994,6 +1003,7 @@ async fn sign_in_checked(
         SELECT id, email, email_verified, name, image, is_admin,
                two_factor_enabled, cli_signed_in_at IS NOT NULL AS cli_signed_in,
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
+               cloud_activated_at IS NOT NULL AS cloud_activated,
                enabled, locked_until, created_at,
                email_vouched_by IS NOT NULL AS email_vouched
         FROM users WHERE email = $1
@@ -1221,6 +1231,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
                    u.id, u.email, u.email_verified, u.name, u.image, u.is_admin,
                    u.two_factor_enabled, u.cli_signed_in_at IS NOT NULL AS cli_signed_in,
                    u.onboarding_completed_at IS NOT NULL AS onboarding_completed,
+                   u.cloud_activated_at IS NOT NULL AS cloud_activated,
                    u.enabled, u.locked_until, u.created_at
               FROM api_keys ak
               JOIN users u ON u.id = ak.user_id
@@ -1261,6 +1272,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
             two_factor_enabled: row.two_factor_enabled,
             cli_signed_in: row.cli_signed_in,
             onboarding_completed: row.onboarding_completed,
+            cloud_activated: row.cloud_activated,
             enabled: row.enabled,
             locked_until: row.locked_until,
             created_at: row.created_at,
@@ -1315,6 +1327,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
         SELECT id, email, email_verified, name, image, is_admin,
                two_factor_enabled, cli_signed_in_at IS NOT NULL AS cli_signed_in,
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
+               cloud_activated_at IS NOT NULL AS cloud_activated,
                enabled, locked_until, created_at
         FROM users WHERE id = $1 AND enabled
         "#,
@@ -1859,6 +1872,7 @@ mod tests {
                 two_factor_enabled: false,
                 cli_signed_in: false,
                 onboarding_completed: false,
+                cloud_activated: true,
                 created_at: "2021-01-01T00:00:00Z".into(),
             },
             session: SessionResponse {

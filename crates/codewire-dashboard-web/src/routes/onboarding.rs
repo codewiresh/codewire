@@ -14,6 +14,12 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+
+mod activation;
+
+pub(super) use activation::{
+    ONBOARDING_WELCOME_PATH, cli_page, skip_plan_action, waiting_page, welcome_page,
+};
 use codewire_proto::codewire::v1::{Credential, CredentialAuthenticationKind, CredentialStatus};
 use connectrpc::ErrorCode;
 use serde::{Deserialize, Serialize};
@@ -108,6 +114,8 @@ pub(super) struct PaygCardFinishSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
     setup_intent: String,
+    #[serde(default)]
+    plan: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -212,7 +220,7 @@ fn chrome(
     identity: &IdentityUser,
     org_slug: &str,
     csrf_token: String,
-    step_done: [bool; 5],
+    step_done: [bool; 6],
     org_only: bool,
 ) -> OnboardingChrome {
     OnboardingChrome {
@@ -291,6 +299,7 @@ pub(super) struct OnboardingProgress {
     pub(super) two_factor_done: bool,
     pub(super) code_done: bool,
     pub(super) ai_done: bool,
+    pub(super) waiting_activation: bool,
 }
 
 impl OnboardingProgress {
@@ -298,7 +307,11 @@ impl OnboardingProgress {
     /// every step is already complete.
     pub(super) fn first_incomplete_path(&self) -> Option<String> {
         if !self.has_org {
-            return Some(ONBOARDING_WORKSPACE_PATH.to_owned());
+            return Some(if self.waiting_activation {
+                ONBOARDING_WELCOME_PATH.to_owned()
+            } else {
+                ONBOARDING_WORKSPACE_PATH.to_owned()
+            });
         }
         if !self.plan_done {
             return Some(format!("/{}/onboarding/plan", self.org_slug));
@@ -335,6 +348,7 @@ pub(super) async fn resolve_onboarding_progress(
             two_factor_done: identity.two_factor_enabled(),
             code_done: false,
             ai_done: false,
+            waiting_activation: !identity.cloud_activated(),
         };
     };
     let can_list_credentials = enforce_two_factor(identity).is_ok();
@@ -358,6 +372,7 @@ pub(super) async fn resolve_onboarding_progress(
         two_factor_done: identity.two_factor_enabled(),
         code_done: flags.code_done(),
         ai_done: flags.ai_done(),
+        waiting_activation: !identity.cloud_activated() || org.cloud_activation_pending,
     }
 }
 
@@ -568,7 +583,14 @@ pub(super) async fn workspace_page(State(state): State<AppState>, headers: Heade
     }
     let csrf = page_csrf_token(&headers);
     let form = OrganizationFormView::default();
-    let step_done = [false, false, identity.two_factor_enabled(), false, false];
+    let step_done = [
+        false,
+        false,
+        identity.two_factor_enabled(),
+        false,
+        false,
+        identity.cli_signed_in(),
+    ];
     let chrome = chrome(1, &identity, "", csrf.clone(), step_done, false);
     with_csrf_cookie(
         render_page(OnboardingWorkspaceTemplate {
@@ -607,6 +629,7 @@ pub(super) async fn create_workspace_action(
         identity.two_factor_enabled(),
         false,
         false,
+        identity.cli_signed_in(),
     ];
     let chrome = chrome(1, &identity, &org_slug, csrf.clone(), step_done, false);
     if form.has_errors() {
@@ -734,14 +757,24 @@ pub(super) async fn plan_page(
         return redirect(next, &headers);
     }
     let csrf = page_csrf_token(&headers);
-    let step_done = [true, false, identity.two_factor_enabled(), false, false];
+    let step_done = [
+        true,
+        false,
+        identity.two_factor_enabled(),
+        false,
+        false,
+        identity.cli_signed_in(),
+    ];
     let chrome = chrome(2, &identity, &org.slug, csrf.clone(), step_done, org_only);
+    let waiting_activation = !identity.cloud_activated()
+        || org.cloud_activation_pending
+        || facts.cloud_activation_pending;
     let error = if !query.canceled.is_empty() {
         "Checkout was canceled. Choose a plan when you are ready."
     } else if query.error == "checkout-failed" {
         "Unable to start checkout right now. Please try again."
     } else if query.error == "payg-card-required" {
-        "Add a card to activate Pay as you go."
+        "Add a card to continue with that plan, or skip adding a card for now."
     } else if query.error == "reconcile-failed" {
         "We could not verify your subscription yet. Refresh or choose a plan again."
     } else {
@@ -752,6 +785,8 @@ pub(super) async fn plan_page(
             chrome: &chrome,
             billing_enabled: facts.billing_enabled,
             has_payment_method: facts.has_payment_method,
+            has_credit: facts.has_credit,
+            waiting_activation,
             stripe_publishable_key: &facts.stripe_publishable_key,
             error,
         }),
@@ -790,6 +825,26 @@ pub(super) async fn choose_plan_action(
         return redirect(next, &headers);
     }
     let plan = form.plan.trim().to_ascii_lowercase();
+    let waiting_activation = !identity.cloud_activated()
+        || org.cloud_activation_pending
+        || facts.cloud_activation_pending;
+    if waiting_activation && matches!(plan.as_str(), "payg" | "pro" | "max") {
+        return match billing_connect::reserve_plan(&state, cookie.clone(), org.id, plan).await {
+            Ok(_) => {
+                let next =
+                    next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+                redirect(next, &headers)
+            }
+            Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
+                plan_error_url(&org.slug, "error=payg-card-required", org_only),
+                &headers,
+            ),
+            Err(_) => redirect(
+                plan_error_url(&org.slug, "error=checkout-failed", org_only),
+                &headers,
+            ),
+        };
+    }
     match plan.as_str() {
         "payg" => match billing_connect::activate_payg_plan(&state, cookie.clone(), org.id).await {
             Ok(()) => {
@@ -941,7 +996,31 @@ pub(super) async fn payg_card_finish_action(
             "Could not save your card right now.",
         );
     }
-    if let Err(error) = billing_connect::activate_payg_plan(&state, cookie.clone(), org.id).await {
+    let waiting_activation = !identity.cloud_activated() || org.cloud_activation_pending;
+    let chosen_plan = match form.plan.trim().to_ascii_lowercase().as_str() {
+        "pro" => "pro",
+        "max" => "max",
+        _ => "payg",
+    };
+    if waiting_activation {
+        if let Err(error) =
+            billing_connect::reserve_plan(&state, cookie.clone(), org.id, chosen_plan.to_owned())
+                .await
+        {
+            if error.code == ErrorCode::Unauthenticated {
+                return private_card_error(
+                    StatusCode::UNAUTHORIZED,
+                    "Sign in again to continue card verification.",
+                );
+            }
+            return private_card_error(
+                StatusCode::BAD_GATEWAY,
+                "Card saved, but saving your plan choice failed. Please try again.",
+            );
+        }
+    } else if let Err(error) =
+        billing_connect::activate_payg_plan(&state, cookie.clone(), org.id).await
+    {
         if error.code == ErrorCode::Unauthenticated {
             return private_card_error(
                 StatusCode::UNAUTHORIZED,
@@ -1035,7 +1114,14 @@ pub(super) async fn two_factor_page(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("/{}/onboarding/code", org.slug));
     let csrf = page_csrf_token(&headers);
-    let step_done = [true, plan_done, false, false, false];
+    let step_done = [
+        true,
+        plan_done,
+        false,
+        false,
+        false,
+        identity.cli_signed_in(),
+    ];
     let chrome = chrome(3, &identity, &org.slug, csrf.clone(), step_done, false);
     let setup = match post_json::<_, TwoFactorEnableResponse>(
         &state,
@@ -1133,6 +1219,7 @@ pub(super) async fn code_page(
         identity.two_factor_enabled(),
         flags.code_done(),
         flags.ai_done(),
+        identity.cli_signed_in(),
     ];
     let chrome = chrome(4, &identity, &org.slug, csrf.clone(), step_done, false);
     with_csrf_cookie(
@@ -1238,6 +1325,7 @@ pub(super) async fn ai_page(
         identity.two_factor_enabled(),
         flags.code_done(),
         flags.ai_done(),
+        identity.cli_signed_in(),
     ];
     let chrome = chrome(5, &identity, &org.slug, csrf.clone(), step_done, false);
     with_csrf_cookie(

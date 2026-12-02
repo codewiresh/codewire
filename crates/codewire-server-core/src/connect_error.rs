@@ -243,9 +243,11 @@ fn connect_code_for(status: StatusCode, reason: Option<&str>) -> ConnectCode {
         Some("quota_exceeded" | "resource_limit_exceeded") => {
             return ConnectCode::ResourceExhausted;
         }
-        // No compute credit left (#3381): the organization must add a card
-        // or credit before the request can succeed.
-        Some("credit_exhausted") => return ConnectCode::FailedPrecondition,
+        // No compute credit left (#3381), inactive plan (#6659), or waiting for
+        // cloud capacity activation (docs/journeys/onboarding.md).
+        Some("credit_exhausted" | "plan_required" | "org_not_activated") => {
+            return ConnectCode::FailedPrecondition;
+        }
         _ => {}
     }
 

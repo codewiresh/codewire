@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Waiting for activation · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
+  </head>
+  <body class="cw-body cw-onboarding-body" data-route="onboarding-waiting">
+    {% include "onboarding-backdrop.html" %}
+      <section class="cw-onboarding-shell" aria-labelledby="onboarding-waiting-title">
+        {% include "onboarding-close.html" %}
+        <header class="cw-onboarding-header">
+          <h1 id="onboarding-waiting-title">Your account is waiting for activation</h1>
+          <p class="cw-onboarding-subtitle">Everything is set up for <strong>{{ org_name }}</strong>. We’ll email <strong>{{ chrome.email }}</strong> the moment your account is activated.</p>
+        </header>
+
+        <div class="cw-onboarding-providers">
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Organization</h2>
+              <p class="cw-onboarding-provider-desc">{{ org_name }}</p>
+            </div>
+            <span class="cw-badge" data-tone="success">Ready</span>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Billing</h2>
+              <p class="cw-onboarding-provider-desc">{{ billing_summary }}</p>
+            </div>
+            <span class="cw-badge" data-tone="{{ billing_badge_tone }}">{{ billing_badge_label }}</span>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Email confirmed</h2>
+              <p class="cw-onboarding-provider-desc">{{ chrome.email }}</p>
+            </div>
+            <span class="cw-badge" data-tone="success">Confirmed</span>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Cloud sandboxes</h2>
+              <p class="cw-onboarding-provider-desc">Unlocks automatically when we enable your account.</p>
+            </div>
+            <span class="cw-badge" data-tone="warning">Waiting for activation</span>
+          </div>
+        </div>
+
+        <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
+          <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">Go to Dashboard</button>
+        </form>
+      </section>
+    {% include "onboarding-footer.html" %}
+  </body>
+</html>

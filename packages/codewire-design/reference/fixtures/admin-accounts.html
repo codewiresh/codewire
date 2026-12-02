@@ -9,10 +9,10 @@
 </head>
 <body class="cw-body" data-route="admin" data-dashboard-app>
 <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>accounts</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Manage account access</h1><p>Review verified access requests and control who can sign in to Codewire.</p></div></header>
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Manage account access</h1><p>Activate waiting accounts, review organizations and billing setup, and control access to Codewire.</p></div></header>
         <section class="cw-section" aria-labelledby="account-access-heading">
           <header class="cw-section-header"><div><h2 id="account-access-heading" class="cw-section-title">Accounts</h2><p class="cw-section-description">7 accounts</p></div></header>
-          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table cw-access-table"><thead><tr><th scope="col">Account</th><th scope="col">Request</th><th scope="col">Email</th><th scope="col">Sign-in providers</th><th scope="col">Created</th><th scope="col">Access</th><th scope="col">Delete</th></tr></thead><tbody>
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table cw-access-table"><thead><tr><th scope="col">Account</th><th scope="col">Organization &amp; request</th><th scope="col">Email</th><th scope="col">Sign-in providers</th><th scope="col">Created</th><th scope="col">Access</th><th scope="col">Delete</th></tr></thead><tbody>
             <tr>
               <td><strong>Grace Hopper</strong><span class="cw-access-email">grace@example.test</span></td>
               <td><span class="cw-muted">No access request supplied</span></td>
@@ -42,11 +42,11 @@
             </tr>
             <tr>
               <td><strong>Alan Turing</strong><span class="cw-access-email">alan@example.test</span></td>
-              <td><p class="cw-access-reason">Trying cloud sandboxes for a course.</p></td>
+              <td><ul class="cw-access-identities"><li><strong>Bletchley Labs</strong><span class="cw-access-email"><code>/bletchley</code> · Pro reserved ($0 charged)</span></li></ul></td>
               <td><span class="cw-status cw-status--quiet" data-tone="success">Verified</span></td>
               <td><ul class="cw-access-identities"><li><strong>Google</strong><span class="cw-access-email">alan@example.test · <code>104392811771230055512</code> · linked <time datetime="2026-11-19T08:40:00Z">2026-11-19T08:40:00Z</time></span></li></ul></td>
               <td><time datetime="2026-11-19T08:40:00Z">2026-11-19T08:40:00Z</time></td>
-              <td><form class="cw-access-action" method="post" action="/admin/accounts/_actions/enabled"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="user_id" value="33333333333333333333333333333333"><input type="hidden" name="enabled" value="true"><span class="cw-status cw-status--quiet" data-tone="warning">Disabled</span><button class="cw-button cw-button--accent cw-button--pill" type="submit">Enable</button></form><button class="cw-text-action cw-text-action--danger cw-access-suspend" type="button" data-dialog-open="account-4-suspend" aria-haspopup="dialog" aria-controls="account-4-suspend"><span>Suspend</span><span class="cw-sr-only"> alan@example.test</span></button></td>
+              <td><form class="cw-access-action" method="post" action="/admin/accounts/_actions/activate"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="user_id" value="33333333333333333333333333333333"><span class="cw-status cw-status--quiet" data-tone="warning">Waiting for activation</span><button class="cw-button cw-button--accent cw-button--pill" type="submit">Enable</button></form><button class="cw-text-action cw-text-action--danger cw-access-suspend" type="button" data-dialog-open="account-4-suspend" aria-haspopup="dialog" aria-controls="account-4-suspend"><span>Suspend</span><span class="cw-sr-only"> alan@example.test</span></button></td>
               <td><a class="cw-text-action cw-text-action--danger" href="admin-account-delete.html"><span>Delete account</span><span class="cw-sr-only"> alan@example.test</span></a></td>
             </tr>
             <tr>

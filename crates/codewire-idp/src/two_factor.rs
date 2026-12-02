@@ -477,6 +477,7 @@ async fn complete_login(
         SELECT id, email, email_verified, name, image, is_admin,
                two_factor_enabled, cli_signed_in_at IS NOT NULL AS cli_signed_in,
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
+               cloud_activated_at IS NOT NULL AS cloud_activated,
                enabled, failed_login_attempts, locked_until, created_at
         FROM users WHERE id = $1 AND enabled
         "#,

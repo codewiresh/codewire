@@ -6,6 +6,7 @@ use codewire_client::{self as rpc, ClientError, CodewireClient, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::CLI_VERSION;
+use crate::activation_refusal::{self, WaitingForActivation};
 use crate::config::ResolvedPlatformConfig;
 use crate::credit_refusal::{self, CreditExhausted, RefusedOrganization};
 use crate::organization_client::preset_from_proto;
@@ -58,7 +59,11 @@ impl EnvironmentClient {
     /// empty for the caller's only one, as the server resolves it) and links
     /// its billing page; when the lookup fails it is still a credit refusal.
     async fn refusal(&self, error: ClientError, selector: &str) -> anyhow::Error {
-        if error.reason() != Some(credit_refusal::REASON) {
+        let reason = error.reason();
+        if !matches!(
+            reason,
+            Some(credit_refusal::REASON | activation_refusal::REASON)
+        ) {
             return display_client_error(error);
         }
         let organization = self
@@ -67,6 +72,9 @@ impl EnvironmentClient {
             .await
             .ok()
             .and_then(|response| refused_organization(response.organizations, selector));
+        if reason == Some(activation_refusal::REASON) {
+            return WaitingForActivation::new(organization).into();
+        }
         CreditExhausted::new(organization, self.inner.server_url()).into()
     }
 
@@ -146,7 +154,12 @@ impl EnvironmentClient {
         message.organization = Some(selector.to_owned());
         let response = match self.inner.create_environment(message).await {
             Ok(response) => response,
-            Err(error) if error.reason() == Some(credit_refusal::REASON) => {
+            Err(error)
+                if matches!(
+                    error.reason(),
+                    Some(credit_refusal::REASON | activation_refusal::REASON)
+                ) =>
+            {
                 return Err(ResolvingCreateError::Other(
                     self.refusal(error, selector).await,
                 ));
@@ -1203,6 +1216,9 @@ pub(crate) fn display_client_error(error: ClientError) -> anyhow::Error {
     }
     if error.reason() == Some(credit_refusal::REASON) {
         return CreditExhausted::unnamed().into();
+    }
+    if error.reason() == Some(activation_refusal::REASON) {
+        return WaitingForActivation::unnamed().into();
     }
     crate::commands::refusal::typed(error)
 }

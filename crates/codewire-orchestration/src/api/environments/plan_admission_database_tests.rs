@@ -497,3 +497,188 @@ async fn db_plan_team_member_cap_enforces_payg_pro_and_max() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL; run by the database capability gate"]
+async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
+    let fixture = LeaseFixture::seed("synthetic-cloud-activation").await;
+    let pool = &fixture.pool;
+    let active_org_id = fixture.id.as_str();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let short = &nonce[..10];
+    let waiting_user_id = format!("cloud-wait-user-{short}");
+    let waiting_email = format!("{waiting_user_id}@example.test");
+    let invited_user_id = format!("cloud-inv-user-{short}");
+    let invited_email = format!("{invited_user_id}@example.test");
+    let waiting_slug = format!("wait-org-{short}");
+
+    sqlx::query(
+        "INSERT INTO users (id, email, name, email_verified, enabled, cloud_activated_at) \
+         VALUES ($1, $2, 'Waiting Owner', true, true, NULL)",
+    )
+    .bind(&waiting_user_id)
+    .bind(&waiting_email)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // 1. Waiting user creates a waiting organization.
+    let (waiting_org, _) = crate::api::organizations::create_organization(
+        pool,
+        &waiting_user_id,
+        "Waiting Org",
+        &waiting_slug,
+    )
+    .await
+    .expect("waiting user must be allowed to create an organization");
+    assert!(
+        waiting_org.cloud_activation_pending,
+        "org created by waiting user must inherit cloud_activation_pending = true"
+    );
+
+    let unlimited_quota = OrgQuota {
+        max_concurrent_environments: -1,
+        max_concurrent_sandbox: -1,
+        max_cpu_millicores: -1,
+        max_memory_mb: -1,
+    };
+
+    // 2. Cloud compute is refused with org_not_activated (403) before credit/plan checks.
+    let mut tx = pool.begin().await.unwrap();
+    let err = admission::check_quota_in(
+        &mut tx,
+        &waiting_org.id,
+        admission::QuotaRequest {
+            credit_enforcement: CreditEnforcement::On,
+            quota: unlimited_quota,
+            env_type: "sandbox",
+            backend: RuntimeBackend::Kubernetes,
+            cpu_millicores: 1_000,
+            memory_mb: 1_024,
+            disk_gb: 20,
+        },
+    )
+    .await
+    .expect_err("waiting org must refuse cloud sandbox admission");
+    assert_eq!(coded_code(&err), Some("org_not_activated"));
+    assert!(
+        coded_detail(&err).is_some_and(|detail| detail.contains("cw create --local")),
+        "refusal detail should include local sandbox hint: {err:?}"
+    );
+    tx.rollback().await.unwrap();
+
+    // 3. Non-cloud (host/local) runtime stays allowed while waiting.
+    let mut tx = pool.begin().await.unwrap();
+    admission::check_quota_in(
+        &mut tx,
+        &waiting_org.id,
+        admission::QuotaRequest {
+            credit_enforcement: CreditEnforcement::On,
+            quota: unlimited_quota,
+            env_type: "sandbox",
+            backend: RuntimeBackend::Host,
+            cpu_millicores: 1_000,
+            memory_mb: 1_024,
+            disk_gb: 20,
+        },
+    )
+    .await
+    .expect("host/local backend must not be blocked while waiting for cloud activation");
+    tx.rollback().await.unwrap();
+
+    // 4. Once activated, cloud admission passes (with unlimited card / credit enforcement off).
+    sqlx::query("UPDATE organizations SET cloud_activated_at = NOW() WHERE id = $1")
+        .bind(&waiting_org.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    admission::check_quota_in(
+        &mut tx,
+        &waiting_org.id,
+        admission::QuotaRequest {
+            credit_enforcement: CreditEnforcement::Off,
+            quota: unlimited_quota,
+            env_type: "sandbox",
+            backend: RuntimeBackend::Kubernetes,
+            cpu_millicores: 1_000,
+            memory_mb: 1_024,
+            disk_gb: 20,
+        },
+    )
+    .await
+    .expect("activated org must pass cloud admission");
+    tx.rollback().await.unwrap();
+
+    // 5. Accepting an invitation into an active org activates a waiting invitee.
+    sqlx::query(
+        "INSERT INTO users (id, email, name, email_verified, enabled, cloud_activated_at) \
+         VALUES ($1, $2, 'Waiting Invitee', true, true, NULL)",
+    )
+    .bind(&invited_user_id)
+    .bind(&invited_email)
+    .execute(pool)
+    .await
+    .unwrap();
+    let inv_id = format!("cloud-act-inv-{short}");
+    sqlx::query(
+        "INSERT INTO org_invitations (id, org_id, email, role, token_hash, invited_by, status, expires_at) \
+         VALUES ($1, $2, $3, 'member', $4, $5, 'pending', NOW() + interval '1 day')",
+    )
+    .bind(&inv_id)
+    .bind(active_org_id)
+    .bind(&invited_email)
+    .bind(format!("{nonce}{nonce}"))
+    .bind(active_org_id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let invitee = AuthUser {
+        user_id: invited_user_id.clone(),
+        org_id: None,
+        is_admin: false,
+        via_api_key: false,
+    };
+    crate::api::organizations::accept_invitation(
+        pool,
+        &invitee,
+        crate::api::organizations::AcceptInvitationBy::Id(inv_id.clone()),
+    )
+    .await
+    .expect("verified invitee must accept invitation");
+
+    let invitee_activated: bool =
+        sqlx::query_scalar("SELECT cloud_activated_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(&invited_user_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        invitee_activated,
+        "accepting an invitation to an active org must activate the user"
+    );
+
+    sqlx::query("DELETE FROM org_invitations WHERE id = $1")
+        .bind(&inv_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(&waiting_org.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM rate_limit WHERE key = $1")
+        .bind(format!("org_create:{waiting_user_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(&waiting_user_id)
+        .bind(&invited_user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

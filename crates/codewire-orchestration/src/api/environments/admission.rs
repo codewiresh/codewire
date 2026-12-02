@@ -321,6 +321,34 @@ pub(crate) async fn check_not_suspended_in(
     }
 }
 
+/// Refuses cloud compute creation or start while an organization is waiting for
+/// capacity activation (`organizations.cloud_activated_at IS NULL`,
+/// docs/journeys/onboarding.md). Local VMs and BYO hosts use no platform
+/// compute and are never blocked.
+pub(crate) async fn check_cloud_activated_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    backend: crate::runtime::RuntimeBackend,
+) -> Result<(), AppError> {
+    if !backend.platform_compute() {
+        return Ok(());
+    }
+    let waiting: Option<bool> =
+        sqlx::query_scalar("SELECT cloud_activated_at IS NULL FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|error| quota_unavailable(org_id, &error))?;
+    match waiting {
+        Some(true) => Err(coded(
+            StatusCode::FORBIDDEN,
+            "org_not_activated",
+            "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Mirrors `checkQuota`, with usage counted inside `transaction`, after the
 /// organization's credit where this deployment enforces it (#3381). The
 /// caller holds the organization row lock
@@ -334,6 +362,7 @@ pub(crate) async fn check_quota_in(
     request: QuotaRequest<'_>,
 ) -> Result<(), AppError> {
     check_not_suspended_in(transaction, org_id).await?;
+    check_cloud_activated_in(transaction, org_id, request.backend).await?;
     let usage = count_active_environments(&mut **transaction, org_id)
         .await
         .map_err(|error| quota_unavailable(org_id, &error))?;

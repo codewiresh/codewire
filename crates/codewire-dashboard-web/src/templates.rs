@@ -612,11 +612,17 @@ pub(crate) struct OnboardingChrome {
     pub(crate) email: String,
     pub(crate) org_slug: String,
     pub(crate) csrf_token: String,
-    /// Live completion state of Steps 1..=5: `[workspace, plan, 2fa, code, ai]`.
-    pub(crate) step_done: [bool; 5],
+    /// Live completion state of Steps 1..=6: `[workspace, plan, 2fa, code, ai, cli]`.
+    pub(crate) step_done: [bool; 6],
     /// When true (creating a new org as an already-onboarded user), show only
     /// the 2-step org-creation progress bar and finish directly on `/{slug}/`.
     pub(crate) org_only: bool,
+}
+
+#[derive(Template)]
+#[template(path = "onboarding-welcome.html")]
+pub(crate) struct OnboardingWelcomeTemplate<'a> {
+    pub(crate) chrome: &'a OnboardingChrome,
 }
 
 #[derive(Template)]
@@ -632,6 +638,8 @@ pub(crate) struct OnboardingPlanTemplate<'a> {
     pub(crate) chrome: &'a OnboardingChrome,
     pub(crate) billing_enabled: bool,
     pub(crate) has_payment_method: bool,
+    pub(crate) has_credit: bool,
+    pub(crate) waiting_activation: bool,
     pub(crate) stripe_publishable_key: &'a str,
     pub(crate) error: &'a str,
 }
@@ -666,6 +674,24 @@ pub(crate) struct OnboardingAiTemplate<'a> {
     pub(crate) codex_connected: bool,
     pub(crate) antigravity_connected: bool,
     pub(crate) api_key_connected: bool,
+}
+
+#[derive(Template)]
+#[template(path = "onboarding-cli.html")]
+pub(crate) struct OnboardingCliTemplate<'a> {
+    pub(crate) chrome: &'a OnboardingChrome,
+    pub(crate) cli_signed_in: bool,
+    pub(crate) waiting_activation: bool,
+}
+
+#[derive(Template)]
+#[template(path = "onboarding-waiting.html")]
+pub(crate) struct OnboardingWaitingTemplate<'a> {
+    pub(crate) chrome: &'a OnboardingChrome,
+    pub(crate) org_name: &'a str,
+    pub(crate) billing_summary: &'a str,
+    pub(crate) billing_badge_label: &'a str,
+    pub(crate) billing_badge_tone: &'a str,
 }
 
 #[derive(Template)]

@@ -2,12 +2,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::console::v1::{
-    ActivatePaygPlanRequest, AddCreditRequest, AddCreditResponse, BeginCardSetupRequest,
-    BillingServiceClient, CardSetupSettlement, CreateCheckoutSessionRequest,
-    CreatePortalSessionRequest, FinishCardSetupRequest, GetBillingOverviewRequest,
-    GetBillingOverviewResponse, GetEnvironmentUsageRequest, GetSignupCreditRequest,
-    ListBillingEventsRequest, ListInvoicesRequest, ListPaymentMethodsRequest,
-    ReconcilePlanCheckoutSessionRequest, RemovePaymentMethodRequest, SavedPaymentMethod,
+    ActivatePaygPlanRequest, ActivatePendingPlanRequest, ActivatePendingPlanResponse,
+    AddCreditRequest, AddCreditResponse, BeginCardSetupRequest, BillingServiceClient,
+    CardSetupSettlement, CreateCheckoutSessionRequest, CreatePortalSessionRequest,
+    FinishCardSetupRequest, GetBillingOverviewRequest, GetBillingOverviewResponse,
+    GetEnvironmentUsageRequest, GetSignupCreditRequest, ListBillingEventsRequest,
+    ListInvoicesRequest, ListPaymentMethodsRequest, ReconcilePlanCheckoutSessionRequest,
+    RemovePaymentMethodRequest, ReservePlanRequest, SavedPaymentMethod,
     SetDefaultPaymentMethodRequest, SwitchOrganizationPlanRequest, SwitchOrganizationPlanResponse,
     UpdateAutoTopUpRequest,
 };
@@ -130,6 +131,9 @@ fn facts_of(overview: &GetBillingOverviewResponse) -> CreditFacts {
             .credit_exhausted_at
             .as_option()
             .map(|value| value.seconds),
+        cloud_activation_pending: overview.cloud_activation_pending,
+        pending_plan: (!overview.pending_plan.trim().is_empty())
+            .then(|| overview.pending_plan.clone()),
     }
 }
 
@@ -387,6 +391,17 @@ pub(crate) fn sandbox_start_from_overview(
         hourly: (metered && hourly > 0).then(|| euro_text(hourly)),
         has_card: overview.has_payment_method || overview.credit_balance_nano_eur > 0,
         metered,
+        cloud_activation_pending: overview.cloud_activation_pending,
+        pending_plan: pending_plan_display(&overview.pending_plan).map(str::to_owned),
+    }
+}
+
+pub(crate) fn pending_plan_display(plan: &str) -> Option<&'static str> {
+    match plan.trim().to_ascii_lowercase().as_str() {
+        "pro" => Some("Pro"),
+        "max" => Some("Max"),
+        "payg" => Some("Pay as you go"),
+        _ => None,
     }
 }
 
@@ -951,6 +966,41 @@ pub(crate) async fn activate_payg_plan(
     Ok(())
 }
 
+/// Reserves (or clears with `""`) an organization's pending plan while waiting
+/// for cloud activation, charging $0 today (docs/journeys/onboarding.md).
+pub(crate) async fn reserve_plan(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    plan: String,
+) -> Result<String, ConnectError> {
+    let response = client(state, cookie)
+        .reserve_plan(ReservePlanRequest {
+            org_id,
+            plan,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.pending_plan)
+}
+
+/// Global-admin activation of an organization's reserved pending plan.
+pub(crate) async fn activate_pending_plan(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+) -> Result<ActivatePendingPlanResponse, ConnectError> {
+    let response = client(state, cookie)
+        .activate_pending_plan(ActivatePendingPlanRequest {
+            org_id,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response)
+}
+
 /// Switches an organization between `payg`, `pro`, and `max` (#6659).
 pub(crate) async fn switch_organization_plan(
     state: &AppState,
@@ -1123,6 +1173,9 @@ pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) ->
     if !overview.billing_enabled || overview.unmetered {
         return true;
     }
+    if !overview.pending_plan.trim().is_empty() {
+        return true;
+    }
     let plan = overview.plan.trim().to_ascii_lowercase();
     let status = overview.status.trim().to_ascii_lowercase();
     let has_named_plan = matches!(plan.as_str(), "payg" | "pro" | "max")
@@ -1157,6 +1210,9 @@ pub(crate) struct OnboardingBillingFacts {
     pub(crate) billing_enabled: bool,
     pub(crate) has_active_plan: bool,
     pub(crate) has_payment_method: bool,
+    pub(crate) has_credit: bool,
+    pub(crate) pending_plan: String,
+    pub(crate) cloud_activation_pending: bool,
     pub(crate) stripe_publishable_key: String,
 }
 
@@ -1182,11 +1238,15 @@ pub(crate) async fn onboarding_billing_facts(
         })?
         .into_owned();
     let has_active_plan = overview_has_active_plan(&overview);
+    let has_credit = overview.credit_balance_nano_eur > 0;
     if !overview.billing_enabled {
         return Ok(OnboardingBillingFacts {
             billing_enabled: false,
             has_active_plan,
             has_payment_method: false,
+            has_credit,
+            pending_plan: overview.pending_plan,
+            cloud_activation_pending: overview.cloud_activation_pending,
             stripe_publishable_key: String::new(),
         });
     }
@@ -1209,6 +1269,9 @@ pub(crate) async fn onboarding_billing_facts(
         billing_enabled: overview.billing_enabled,
         has_active_plan,
         has_payment_method: overview.has_payment_method,
+        has_credit,
+        pending_plan: overview.pending_plan,
+        cloud_activation_pending: overview.cloud_activation_pending,
         stripe_publishable_key: publishable_key,
     })
 }
@@ -1503,6 +1566,7 @@ mod tests {
             only_owner: false,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
         })
     }
 

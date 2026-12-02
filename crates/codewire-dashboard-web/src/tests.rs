@@ -32,7 +32,7 @@ fn two_factor_template_exposes_an_escaped_manual_setup_key() {
         email: "user@example.test".into(),
         org_slug: "example-org".into(),
         csrf_token: "csrf-token".into(),
-        step_done: [true, true, false, false, false],
+        step_done: [true, true, false, false, false, false],
         org_only: false,
     };
     let body = OnboardingTwoFactorTemplate {
@@ -479,6 +479,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
         name: "<script>alert('name')</script>".into(),
         email_verified: true,
         enabled: false,
+        cloud_activated: true,
         suspended: false,
         mail_suppressed: "",
         own: false,
@@ -491,6 +492,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
             account: "<script>alert('login')</script>".into(),
             linked_at: "2026-11-12T09:30:00".into(),
         }],
+        organizations: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     }];
     let body = AdminAccountsTemplate {
@@ -553,6 +555,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         name: id.into(),
         email_verified,
         enabled: false,
+        cloud_activated: true,
         suspended: false,
         mail_suppressed: "",
         own: false,
@@ -560,6 +563,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         has_reason: true,
         created_at: "2026-11-12T12:00:00".into(),
         identities: Vec::new(),
+        organizations: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     };
     // An address SES suppressed is marked beside its verification (#4548).
@@ -641,6 +645,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         name: id.into(),
         email_verified: true,
         enabled: !suspended,
+        cloud_activated: true,
         suspended,
         mail_suppressed: "",
         own,
@@ -648,6 +653,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         has_reason: true,
         created_at: "2026-11-12T12:00:00".into(),
         identities: Vec::new(),
+        organizations: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     };
     let accounts = vec![
@@ -724,6 +730,7 @@ fn organization_template_escapes_upstream_data() {
         only_owner: false,
         agent_chat: false,
         automations: false,
+        cloud_activation_pending: false,
     }];
     let body = OrganizationListTemplate {
         organizations: &organizations,

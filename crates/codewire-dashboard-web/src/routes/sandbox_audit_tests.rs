@@ -28,6 +28,7 @@ fn organization(can_admin: bool) -> OrganizationContext {
         only_owner: false,
         agent_chat: false,
         automations: false,
+        cloud_activation_pending: false,
     })
 }
 

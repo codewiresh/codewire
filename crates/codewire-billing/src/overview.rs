@@ -123,6 +123,10 @@ pub struct BillingOverviewResponse {
     pub max_concurrent_sandboxes: i32,
     /// -1 for unlimited, 0 when no active plan.
     pub max_team_members: i32,
+    /// Optional plan reserved while waiting for cloud activation (`payg`, `pro`, `max`).
+    pub pending_plan: Option<String>,
+    /// Whether this organization is waiting for capacity activation.
+    pub cloud_activation_pending: bool,
 }
 
 // ── Catalog lookups (DB-backed, see module docs) ───────────────────
@@ -199,6 +203,17 @@ struct EffectiveOrgBilling {
     current_period_end: Option<NaiveDateTime>,
     seat_count: i32,
     cancel_at_period_end: bool,
+    pending_plan: Option<String>,
+    cloud_activation_pending: bool,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct OrgBillingColumnsRow {
+    billing_plan: String,
+    billing_status: String,
+    trial_ends_at: Option<NaiveDateTime>,
+    pending_plan: Option<String>,
+    cloud_activation_pending: bool,
 }
 
 /// Mirrors `billing.ResolveEffectiveOrgEnvironmentPlan` +
@@ -211,19 +226,20 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
         ..Default::default()
     };
 
-    if let Some((plan, status, trial_end)) = sqlx::query_as::<
-        _,
-        (String, String, Option<NaiveDateTime>),
-    >(
-        r#"SELECT billing_plan, billing_status, trial_ends_at FROM organizations WHERE id = $1"#,
+    if let Some(row) = sqlx::query_as::<_, OrgBillingColumnsRow>(
+        r#"SELECT billing_plan, billing_status, trial_ends_at,
+                  pending_plan, cloud_activated_at IS NULL AS cloud_activation_pending
+           FROM organizations WHERE id = $1"#,
     )
     .bind(org_id)
     .fetch_optional(pool)
     .await?
     {
-        state.plan = plan;
-        state.status = status;
-        state.trial_end = trial_end;
+        state.plan = row.billing_plan;
+        state.status = row.billing_status;
+        state.trial_end = row.trial_ends_at;
+        state.pending_plan = row.pending_plan;
+        state.cloud_activation_pending = row.cloud_activation_pending;
     }
 
     if let Some((seats, period_end, cancel_at_period_end)) =
@@ -633,6 +649,8 @@ pub async fn billing_overview(
         max_disk_gib,
         max_concurrent_sandboxes,
         max_team_members,
+        pending_plan: effective.pending_plan,
+        cloud_activation_pending: effective.cloud_activation_pending,
     })
 }
 

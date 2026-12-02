@@ -169,7 +169,7 @@ class GetBillingOverviewRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ...) -> None: ...
 
 class GetBillingOverviewResponse(_message.Message):
-    __slots__ = ("billing_enabled", "has_payment_method", "plan", "plan_display_name", "status", "trial_end", "trial_days", "seat_count", "included_devs", "extra_seat_price_cents", "limits", "current_period_end", "active_subscriptions", "total_monthly_cost_cents", "current_month_usage", "credit_balance_nano_eur", "rates", "unmetered", "auto_top_up_enabled", "auto_top_up_cents", "credit_exhausted_at", "month_usage_nano_eur", "default_card", "top_up_charging_cents", "credit_enforced", "plan_price_cents", "allowance_granted_nano_usd", "allowance_drawn_nano_usd", "allowance_period_end", "cancel_at_period_end", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_concurrent_sandboxes", "max_team_members")
+    __slots__ = ("billing_enabled", "has_payment_method", "plan", "plan_display_name", "status", "trial_end", "trial_days", "seat_count", "included_devs", "extra_seat_price_cents", "limits", "current_period_end", "active_subscriptions", "total_monthly_cost_cents", "current_month_usage", "credit_balance_nano_eur", "rates", "unmetered", "auto_top_up_enabled", "auto_top_up_cents", "credit_exhausted_at", "month_usage_nano_eur", "default_card", "top_up_charging_cents", "credit_enforced", "plan_price_cents", "allowance_granted_nano_usd", "allowance_drawn_nano_usd", "allowance_period_end", "cancel_at_period_end", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_concurrent_sandboxes", "max_team_members", "pending_plan", "cloud_activation_pending")
     BILLING_ENABLED_FIELD_NUMBER: _ClassVar[int]
     HAS_PAYMENT_METHOD_FIELD_NUMBER: _ClassVar[int]
     PLAN_FIELD_NUMBER: _ClassVar[int]
@@ -205,6 +205,8 @@ class GetBillingOverviewResponse(_message.Message):
     MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
     MAX_CONCURRENT_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
     MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    PENDING_PLAN_FIELD_NUMBER: _ClassVar[int]
+    CLOUD_ACTIVATION_PENDING_FIELD_NUMBER: _ClassVar[int]
     billing_enabled: bool
     has_payment_method: bool
     plan: str
@@ -240,7 +242,9 @@ class GetBillingOverviewResponse(_message.Message):
     max_disk_gib: int
     max_concurrent_sandboxes: int
     max_team_members: int
-    def __init__(self, billing_enabled: _Optional[bool] = ..., has_payment_method: _Optional[bool] = ..., plan: _Optional[str] = ..., plan_display_name: _Optional[str] = ..., status: _Optional[str] = ..., trial_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., trial_days: _Optional[int] = ..., seat_count: _Optional[int] = ..., included_devs: _Optional[int] = ..., extra_seat_price_cents: _Optional[int] = ..., limits: _Optional[_Union[BillingLimits, _Mapping]] = ..., current_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., active_subscriptions: _Optional[int] = ..., total_monthly_cost_cents: _Optional[int] = ..., current_month_usage: _Optional[_Union[UsageSummary, _Mapping]] = ..., credit_balance_nano_eur: _Optional[int] = ..., rates: _Optional[_Union[CreditRates, _Mapping]] = ..., unmetered: _Optional[bool] = ..., auto_top_up_enabled: _Optional[bool] = ..., auto_top_up_cents: _Optional[int] = ..., credit_exhausted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., month_usage_nano_eur: _Optional[int] = ..., default_card: _Optional[_Union[PaymentCard, _Mapping]] = ..., top_up_charging_cents: _Optional[int] = ..., credit_enforced: _Optional[bool] = ..., plan_price_cents: _Optional[int] = ..., allowance_granted_nano_usd: _Optional[int] = ..., allowance_drawn_nano_usd: _Optional[int] = ..., allowance_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., cancel_at_period_end: _Optional[bool] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_team_members: _Optional[int] = ...) -> None: ...
+    pending_plan: str
+    cloud_activation_pending: bool
+    def __init__(self, billing_enabled: _Optional[bool] = ..., has_payment_method: _Optional[bool] = ..., plan: _Optional[str] = ..., plan_display_name: _Optional[str] = ..., status: _Optional[str] = ..., trial_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., trial_days: _Optional[int] = ..., seat_count: _Optional[int] = ..., included_devs: _Optional[int] = ..., extra_seat_price_cents: _Optional[int] = ..., limits: _Optional[_Union[BillingLimits, _Mapping]] = ..., current_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., active_subscriptions: _Optional[int] = ..., total_monthly_cost_cents: _Optional[int] = ..., current_month_usage: _Optional[_Union[UsageSummary, _Mapping]] = ..., credit_balance_nano_eur: _Optional[int] = ..., rates: _Optional[_Union[CreditRates, _Mapping]] = ..., unmetered: _Optional[bool] = ..., auto_top_up_enabled: _Optional[bool] = ..., auto_top_up_cents: _Optional[int] = ..., credit_exhausted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., month_usage_nano_eur: _Optional[int] = ..., default_card: _Optional[_Union[PaymentCard, _Mapping]] = ..., top_up_charging_cents: _Optional[int] = ..., credit_enforced: _Optional[bool] = ..., plan_price_cents: _Optional[int] = ..., allowance_granted_nano_usd: _Optional[int] = ..., allowance_drawn_nano_usd: _Optional[int] = ..., allowance_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., cancel_at_period_end: _Optional[bool] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_team_members: _Optional[int] = ..., pending_plan: _Optional[str] = ..., cloud_activation_pending: _Optional[bool] = ...) -> None: ...
 
 class PaymentCard(_message.Message):
     __slots__ = ("brand", "last4", "exp_month", "exp_year")
@@ -613,6 +617,36 @@ class ActivatePaygPlanResponse(_message.Message):
     plan: str
     status: str
     def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ...) -> None: ...
+
+class ReservePlanRequest(_message.Message):
+    __slots__ = ("org_id", "plan")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    plan: str
+    def __init__(self, org_id: _Optional[str] = ..., plan: _Optional[str] = ...) -> None: ...
+
+class ReservePlanResponse(_message.Message):
+    __slots__ = ("pending_plan",)
+    PENDING_PLAN_FIELD_NUMBER: _ClassVar[int]
+    pending_plan: str
+    def __init__(self, pending_plan: _Optional[str] = ...) -> None: ...
+
+class ActivatePendingPlanRequest(_message.Message):
+    __slots__ = ("org_id",)
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    def __init__(self, org_id: _Optional[str] = ...) -> None: ...
+
+class ActivatePendingPlanResponse(_message.Message):
+    __slots__ = ("plan", "status", "payment_action_required")
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    PAYMENT_ACTION_REQUIRED_FIELD_NUMBER: _ClassVar[int]
+    plan: str
+    status: str
+    payment_action_required: bool
+    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., payment_action_required: _Optional[bool] = ...) -> None: ...
 
 class SwitchOrganizationPlanRequest(_message.Message):
     __slots__ = ("org_id", "plan", "success_url", "cancel_url")

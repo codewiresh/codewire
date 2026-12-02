@@ -81,6 +81,23 @@ struct UpdateSubscriptionPlanParams<'a> {
     plan_key: &'a str,
 }
 
+#[derive(serde::Serialize)]
+struct CreateOffSessionSubscriptionParams<'a> {
+    customer: &'a str,
+    #[serde(rename = "items[0][price]")]
+    price_id: &'a str,
+    #[serde(rename = "items[0][quantity]")]
+    quantity: u64,
+    payment_behavior: &'a str,
+    off_session: bool,
+    #[serde(rename = "metadata[kind]")]
+    kind: &'a str,
+    #[serde(rename = "metadata[org_id]")]
+    org_id: &'a str,
+    #[serde(rename = "metadata[plan_key]")]
+    plan_key: &'a str,
+}
+
 pub(super) fn plan_checkout_request(
     checkout: &PlanCheckout<'_>,
     window: &str,
@@ -347,5 +364,38 @@ impl StripeHandle {
         .send(client)
         .await
         .map_err(stripe_err)
+    }
+
+    /// Creates a monthly plan subscription off-session on a customer's saved
+    /// default payment method when an administrator activates a waiting
+    /// organization (docs/journeys/onboarding.md). Uses `allow_incomplete` so
+    /// an SCA/3DS challenge or card decline returns an `incomplete`
+    /// subscription instead of failing the activation request.
+    pub async fn create_off_session_plan_subscription(
+        &self,
+        customer_id: &str,
+        org_id: &str,
+        plan_key: &str,
+        price_id: &str,
+        idempotency_key: &str,
+    ) -> Result<stripe_shared::Subscription, AppError> {
+        let client = self.client()?;
+        let key = IdempotencyKey::new(idempotency_key).map_err(stripe_err)?;
+        RequestBuilder::new(StripeMethod::Post, "/subscriptions")
+            .form(&CreateOffSessionSubscriptionParams {
+                customer: customer_id,
+                price_id,
+                quantity: 1,
+                payment_behavior: "allow_incomplete",
+                off_session: true,
+                kind: PLAN_SUBSCRIPTION_KIND,
+                org_id,
+                plan_key,
+            })
+            .customize()
+            .request_strategy(RequestStrategy::Idempotent(key))
+            .send(client)
+            .await
+            .map_err(stripe_err)
     }
 }

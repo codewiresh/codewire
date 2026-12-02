@@ -85,15 +85,9 @@
           </div>
         </div>
 
-        <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
-          <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">Finish setup</button>
-        </form>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/cli">Continue</a>
         <div class="cw-onboarding-skip">
-          <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
-            <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-            <button class="cw-link-button" type="submit">Skip for now</button>
-          </form>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/cli">Skip for now</a>
         </div>
       </section>
     {% include "onboarding-footer.html" %}

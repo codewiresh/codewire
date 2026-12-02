@@ -6,6 +6,8 @@
     "/.well-known/oauth-authorization-server",
     "/.well-known/openid-configuration",
     "/api/admin/accounts",
+    "/api/admin/accounts/{user_id}/activation",
+    "/api/admin/accounts/{user_id}/activation-email",
     "/api/admin/accounts/{user_id}/delete",
     "/api/admin/accounts/{user_id}/deletion-plan",
     "/api/admin/accounts/{user_id}/enabled",

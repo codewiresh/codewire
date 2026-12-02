@@ -77,6 +77,14 @@ pub(super) async fn invitation_is_live(
 #[derive(Debug)]
 pub(super) struct SignUpInvitation {
     pub(super) id: String,
+    /// Whether the invited organization is already cloud-activated.
+    pub(super) org_cloud_activated: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct SignUpInvitationRow {
+    id: String,
+    org_cloud_activated: bool,
 }
 
 /// Reads the invitation `token` names in the sign-up's own transaction, `FOR
@@ -102,19 +110,36 @@ pub(super) async fn invitation_for_sign_up(
     if token.is_empty() {
         return Err(refusal());
     }
-    let id: Option<String> = sqlx::query_scalar(&format!("{LIVE_INVITATION} FOR SHARE"))
-        .bind(hash_oauth_token(token))
-        .bind(email)
-        .bind(mail_configured)
-        .bind(NO_MAIL_INVITATION_HOURS)
-        .bind(link_hash(token))
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "failed to read a sign-up invitation");
-            AppError::InternalMsg("Failed to create account".into())
-        })?;
-    id.map(|id| SignUpInvitation { id }).ok_or_else(refusal)
+    let row: Option<SignUpInvitationRow> = sqlx::query_as(
+        "SELECT i.id, (o.cloud_activated_at IS NOT NULL) AS org_cloud_activated \
+           FROM org_invitations i \
+           JOIN organizations o ON o.id = i.org_id \
+          WHERE (i.token_hash = $1 \
+                 OR i.id IN (SELECT identifier FROM verifications \
+                              WHERE purpose = 'invitation_link' AND token_hash = $5 \
+                                AND expires_at > NOW())) \
+            AND i.status = 'pending' \
+            AND i.expires_at > NOW() \
+            AND lower(i.email) = lower($2) \
+            AND ($3 OR i.created_at > NOW() - make_interval(hours => $4)) \
+          FOR SHARE OF i",
+    )
+    .bind(hash_oauth_token(token))
+    .bind(email)
+    .bind(mail_configured)
+    .bind(NO_MAIL_INVITATION_HOURS)
+    .bind(link_hash(token))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to read a sign-up invitation");
+        AppError::InternalMsg("Failed to create account".into())
+    })?;
+    row.map(|row| SignUpInvitation {
+        id: row.id,
+        org_cloud_activated: row.org_cloud_activated,
+    })
+    .ok_or_else(refusal)
 }
 
 /// Whether an account already has this address, in any case. Sign-up never

@@ -6,6 +6,8 @@ pub(crate) struct AccountAccessView {
     pub(crate) name: String,
     pub(crate) email_verified: bool,
     pub(crate) enabled: bool,
+    /// Cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
+    pub(crate) cloud_activated: bool,
     /// Suspended by an administrator: only Unsuspend brings it back.
     pub(crate) suspended: bool,
     /// "Bounced" or "Marked as spam" when SES suppressed the address
@@ -17,7 +19,15 @@ pub(crate) struct AccountAccessView {
     pub(crate) has_reason: bool,
     pub(crate) created_at: String,
     pub(crate) identities: Vec<LinkedIdentityView>,
+    pub(crate) organizations: Vec<AccountOrganizationView>,
     pub(crate) deletion: AccountDeletionOffer,
+}
+
+#[derive(Debug)]
+pub(crate) struct AccountOrganizationView {
+    pub(crate) name: String,
+    pub(crate) slug: String,
+    pub(crate) billing_summary: String,
 }
 
 /// Whether an account row offers "Delete account" (#4541).

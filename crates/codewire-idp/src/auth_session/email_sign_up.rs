@@ -31,10 +31,10 @@ const TURNSTILE_FOR_INVITED: bool = false;
 /// What admitted a sign-up, or that nothing did.
 enum Admission {
     /// Decided before anything is written: an invite code in review mode, or
-    /// everyone in open mode.
-    AtOnce,
-    /// An organization invitation, by id.
-    Invitation(String),
+    /// everyone in open / capacity-gated mode.
+    AtOnce { cloud_activated: bool },
+    /// An organization invitation, by id and whether that org is already active.
+    Invitation { id: String, cloud_activated: bool },
     /// Nothing: the account waits for review or for the admin.
     Waiting,
 }
@@ -44,11 +44,21 @@ impl Admission {
         !matches!(self, Self::Waiting)
     }
 
+    fn cloud_activated(&self) -> bool {
+        match self {
+            Self::AtOnce { cloud_activated }
+            | Self::Invitation {
+                cloud_activated, ..
+            } => *cloud_activated,
+            Self::Waiting => false,
+        }
+    }
+
     /// Who vouched for the address on a server with no mail.
     fn vouched_by(&self, mail: bool) -> Option<&'static str> {
         match self {
             _ if mail => None,
-            Self::Invitation(_) => Some("invitation"),
+            Self::Invitation { .. } => Some("invitation"),
             _ => None,
         }
     }
@@ -111,7 +121,9 @@ async fn admit_checks(
     let decided = match mode {
         _ if !req.invitation_token.is_empty() => None,
         SignupMode::InviteOnly => None,
-        _ if policy.admits_at_once(&req.invite_code) => Some(Admission::AtOnce),
+        _ if policy.admits_at_once(&req.invite_code) => Some(Admission::AtOnce {
+            cloud_activated: policy.cloud_activates_at_once(&req.invite_code),
+        }),
         _ => Some(Admission::Waiting),
     };
     if decided
@@ -195,7 +207,7 @@ pub(super) async fn sign_up(
     let enabled = admission.enabled();
     let (ip, ua) = request_info(&headers);
     let invitation_id = match &admission {
-        Admission::Invitation(id) => Some(id.as_str()),
+        Admission::Invitation { id, .. } => Some(id.as_str()),
         _ => None,
     };
     log_audit(
@@ -290,14 +302,15 @@ async fn create_account(
         return Err(reason_missing());
     }
     let enabled = admission.enabled();
+    let cloud_activated = admission.cloud_activated();
     let stored_access_reason = (!enabled && !reason.is_empty()).then_some(reason);
 
     let created_at: NaiveDateTime = sqlx::query_scalar(
         r#"
         INSERT INTO users
-            (id, email, email_verified, name, enabled, access_reason, email_vouched_by,
-             created_at, updated_at)
-        VALUES ($1, $2, false, $3, $4, $5, $6, NOW(), NOW())
+            (id, email, email_verified, name, enabled, cloud_activated_at, access_reason,
+             email_vouched_by, created_at, updated_at)
+        VALUES ($1, $2, false, $3, $4, CASE WHEN $5 THEN NOW() ELSE NULL END, $6, $7, NOW(), NOW())
         RETURNING created_at
         "#,
     )
@@ -305,6 +318,7 @@ async fn create_account(
     .bind(&req.email)
     .bind(name)
     .bind(enabled)
+    .bind(cloud_activated)
     .bind(stored_access_reason)
     .bind(admission.vouched_by(mail))
     .fetch_one(&mut *tx)
@@ -362,6 +376,7 @@ async fn create_account(
             two_factor_enabled: false,
             cli_signed_in: false,
             onboarding_completed: false,
+            cloud_activated,
             created_at: format_time(created_at),
         },
         admission,
@@ -405,7 +420,10 @@ async fn invitation_admission(
         let invitation =
             invitation_for_sign_up(tx, &req.invitation_token, &req.email, mail, invite_only)
                 .await?;
-        Admission::Invitation(invitation.id)
+        Admission::Invitation {
+            id: invitation.id,
+            cloud_activated: invitation.org_cloud_activated,
+        }
     };
     if address_taken(tx, &req.email).await? {
         return Err(AppError::Conflict(
@@ -446,6 +464,7 @@ mod tests {
             two_factor_enabled: false,
             cli_signed_in: false,
             onboarding_completed: false,
+            cloud_activated: true,
             created_at: String::new(),
         };
 

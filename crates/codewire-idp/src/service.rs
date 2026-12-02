@@ -496,7 +496,8 @@ mod tests {
             })
         };
         for (value, mode) in [
-            (None, SignupMode::Review),
+            (None, SignupMode::CapacityGated),
+            (Some("capacity-gated"), SignupMode::CapacityGated),
             (Some("review"), SignupMode::Review),
             (Some("invite-only"), SignupMode::InviteOnly),
             (Some("open"), SignupMode::Open),

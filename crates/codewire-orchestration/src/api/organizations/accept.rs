@@ -261,6 +261,27 @@ pub(super) async fn accept_invitation_transaction(
             AppError::InternalMsg("failed to insert assignment".into())
         })?;
     }
+    // Joining an already-activated organization activates the invited account
+    // too so they skip all capacity waiting screens (docs/journeys/onboarding.md).
+    sqlx::query(
+        r#"UPDATE users
+              SET cloud_activated_at = COALESCE(cloud_activated_at, NOW()),
+                  updated_at = NOW()
+            WHERE id = $1
+              AND cloud_activated_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM organizations
+                   WHERE id = $2 AND cloud_activated_at IS NOT NULL
+              )"#,
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "organizations: propagate cloud activation failed");
+        AppError::InternalMsg("failed to accept invitation".into())
+    })?;
     tx.commit().await.map_err(|e| {
         tracing::error!(error = %e, "organizations: accept commit failed");
         AppError::InternalMsg("failed to commit transaction".into())

@@ -2209,6 +2209,7 @@ fn create_error_message(error: &ConnectError) -> &'static str {
             return "The repository could not be read. Check its URL and repository access.";
         }
         Some("CREDIT_EXHAUSTED") => return page_error("credit"),
+        Some("ORG_NOT_ACTIVATED") => return page_error("activation-pending"),
         _ => {}
     }
     match error.code {
@@ -2284,6 +2285,11 @@ pub(super) fn mutation_error(error: &ConnectError) -> &'static str {
             if connect_error_reason(error).as_deref() == Some("CREDIT_EXHAUSTED") =>
         {
             "credit"
+        }
+        ErrorCode::FailedPrecondition
+            if connect_error_reason(error).as_deref() == Some("ORG_NOT_ACTIVATED") =>
+        {
+            "activation-pending"
         }
         ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition => "invalid",
         ErrorCode::PermissionDenied => "not-authorized",
@@ -2395,6 +2401,9 @@ pub(super) fn page_error(value: &str) -> &'static str {
         }
         "credit" => {
             "This organization has no compute credit left. Add a card or credit on the Billing page, then try again."
+        }
+        "activation-pending" => {
+            "This organization is waiting for cloud activation while we scale up capacity. Local sandboxes stay free: cw create --local"
         }
         "rate-limited" => "Too many Sandbox changes at once. Wait a moment, then try again.",
         "unconfirmed" => {
@@ -3125,6 +3134,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/test/".into(),
             presets_url: "/test/presets/".into(),
             secrets_url: "/test/secrets/".into(),
@@ -3847,6 +3857,8 @@ mod tests {
             hourly: Some("$0.2091".into()),
             has_card,
             metered: true,
+            cloud_activation_pending: false,
+            pending_plan: None,
         };
         // No card yet: the price, and Add a card for an owner or admin.
         let html = render_start(Some(metered(false)), true);
@@ -4944,6 +4956,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),
             secrets_url: "/organization/secrets/".to_owned(),
@@ -5003,6 +5016,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: String::new(),
             secrets_url: String::new(),
@@ -5083,6 +5097,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: String::new(),
             presets_url: String::new(),
             secrets_url: String::new(),
@@ -5140,6 +5155,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),
             secrets_url: "/organization/secrets/".to_owned(),
@@ -5232,6 +5248,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),
             secrets_url: "/organization/secrets/".to_owned(),

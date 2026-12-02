@@ -14,6 +14,10 @@ fn default_onboarding_completed() -> bool {
     true
 }
 
+fn default_cloud_activated() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct IdentityUser {
     pub(crate) id: String,
@@ -34,6 +38,11 @@ pub(crate) struct IdentityUser {
     /// fixtures keep landing directly on the dashboard.
     #[serde(default = "default_onboarding_completed")]
     onboarding_completed: bool,
+    /// Whether cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
+    /// Defaults to `true` when omitted so older IdP responses and existing test
+    /// fixtures skip capacity waiting screens.
+    #[serde(default = "default_cloud_activated")]
+    cloud_activated: bool,
     #[serde(default)]
     created_at: String,
     #[serde(skip)]
@@ -66,6 +75,10 @@ impl IdentityUser {
 
     pub(crate) fn onboarding_completed(&self) -> bool {
         self.onboarding_completed
+    }
+
+    pub(crate) fn cloud_activated(&self) -> bool {
+        self.cloud_activated
     }
 
     pub(crate) fn created_at(&self) -> &str {
@@ -217,6 +230,7 @@ mod tests {
             email_verified: false,
             cli_signed_in: false,
             onboarding_completed: true,
+            cloud_activated: true,
             created_at: String::new(),
             skip_2fa_setup: false,
         };

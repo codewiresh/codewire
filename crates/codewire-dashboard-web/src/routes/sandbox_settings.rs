@@ -191,6 +191,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            cloud_activation_pending: false,
             environments_url: "/synthetic/".into(),
             presets_url: "/synthetic/presets/".into(),
             secrets_url: "/synthetic/secrets/".into(),

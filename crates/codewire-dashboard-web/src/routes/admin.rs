@@ -26,9 +26,14 @@ use crate::{
         AdminAuditTemplate, AdminBillingTemplate, AdminOrganizationTemplate,
         AdminOrganizationsTemplate, AdminOverviewTemplate,
     },
-    view::{AccountAccessView, AccountDeletionOffer, DashboardView, LinkedIdentityView},
+    view::{
+        AccountAccessView, AccountDeletionOffer, AccountOrganizationView, DashboardView,
+        LinkedIdentityView,
+    },
 };
 
+mod account_activation;
+pub(super) use account_activation::activate_account;
 pub(super) mod account_delete;
 mod account_suspension;
 pub(super) use account_suspension::{suspend_account, unsuspend_account};
@@ -80,6 +85,9 @@ struct AccountAccessResponse {
     name: Option<String>,
     email_verified: bool,
     enabled: bool,
+    /// Whether cloud sandboxes are activated (`users.cloud_activated_at IS NOT NULL`).
+    #[serde(default = "default_cloud_activated")]
+    cloud_activated: bool,
     /// An IdP that does not say yet is read as not an admin; its delete
     /// route still refuses an admin.
     #[serde(default)]
@@ -99,6 +107,27 @@ struct AccountAccessResponse {
     /// An IdP that does not list identities yet is read as none.
     #[serde(default)]
     linked_identities: Vec<LinkedIdentityResponse>,
+    #[serde(default)]
+    organizations: Vec<AccountOrganizationResponse>,
+}
+
+fn default_cloud_activated() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountOrganizationResponse {
+    name: String,
+    slug: String,
+    #[serde(default)]
+    pending_plan: Option<String>,
+    #[serde(default)]
+    billing_plan: String,
+    #[serde(default)]
+    billing_status: String,
+    #[serde(default)]
+    has_stripe_customer: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1006,6 +1035,7 @@ fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> Account
         name,
         email_verified: account.email_verified,
         enabled: account.enabled,
+        cloud_activated: account.cloud_activated,
         suspended: account.suspended,
         mail_suppressed: match account.mail_suppressed.as_deref() {
             Some("bounce") => "Bounced",
@@ -1026,6 +1056,15 @@ fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> Account
                     account: identity.account.clone().unwrap_or_default(),
                     linked_at: identity.linked_at.clone(),
                 })
+            })
+            .collect(),
+        organizations: account
+            .organizations
+            .iter()
+            .map(|org| AccountOrganizationView {
+                name: org.name.clone(),
+                slug: org.slug.clone(),
+                billing_summary: account_org_billing_summary(org),
             })
             .collect(),
         deletion: if account.id == own_id {
@@ -1257,9 +1296,36 @@ fn quota_error(value: &str) -> &'static str {
 fn account_message(value: &str) -> &'static str {
     match value {
         "account-enabled" => "Account enabled and access email sent.",
+        "account-activated" => "Account activated and activation email sent.",
+        "account-activated-payment-action" => {
+            "Account activated and email sent; reserved card needs confirmation on Billing."
+        }
         "account-disabled" => "Account disabled.",
         "verification-sent" => "Verification email sent. The link works for 24 hours.",
         _ => account_suspension::message(value),
+    }
+}
+
+fn account_org_billing_summary(org: &AccountOrganizationResponse) -> String {
+    if let Some(pending) = org
+        .pending_plan
+        .as_deref()
+        .and_then(crate::billing_connect::pending_plan_display)
+    {
+        return format!("{pending} reserved ($0 charged)");
+    }
+    let plan = org.billing_plan.trim().to_ascii_lowercase();
+    if matches!(plan.as_str(), "pro" | "max" | "payg")
+        && matches!(org.billing_status.as_str(), "active" | "trialing")
+    {
+        let label =
+            crate::billing_connect::pending_plan_display(&plan).unwrap_or(&org.billing_plan);
+        return format!("{label} active");
+    }
+    if org.has_stripe_customer {
+        "Card on file".to_owned()
+    } else {
+        "No card yet".to_owned()
     }
 }
 

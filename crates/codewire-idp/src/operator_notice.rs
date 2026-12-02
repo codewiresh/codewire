@@ -94,7 +94,9 @@ async fn send(
     } else if decision.count == decision.max + 1 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM users \
-              WHERE NOT enabled AND email_verified AND access_reason IS NOT NULL",
+              WHERE email_verified \
+                AND ((NOT enabled AND access_reason IS NOT NULL) \
+                     OR (enabled AND cloud_activated_at IS NULL))",
         )
         .fetch_one(&mut *connection)
         .await?;
