@@ -1170,4 +1170,135 @@ GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/head BUILD_ONCE_DF="$work/
 [ "$(probe_dir "$work/dir-disk/build")" = "$work/dir-disk/build/tools/dir-probe" ] ||
   fail "a target built before the move still names the old path: $(probe_dir "$work/dir-disk/build")"
 
-echo 'test-build-once: shallow checkouts sync into the persistent clone; the leg table, the one build folder and its kind, the archive fetch and its build fallback, interrupted folders and lockfile changes kept warm, the disk bound (idle folders first, live ones kept, the folders a job uses never removed), the corrupt-output rebuild and publish hold, the local compiler cache stays local and reads only the shared level its job selected, and main and pull request builds share one path; bad input refused'
+# Pinned tools (protoc and cargo-nextest) go through pinned-tool.sh (#6410):
+# each job copies the kept download from $work/tools into its own RUNNER_TEMP,
+# checks the copy's SHA-256, and extracts only from that copy, so a kept file
+# swapped on the shared build disk after the check never reaches the extracted
+# tool. Symlinks on the tools folder or kept file are refused/replaced.
+tool_body="$(awk '/^tool\(\) \{/,/^\}/' "$SCRIPT")"
+grep -Fq 'BUILD_ONCE_TREE="$work" "$ROOT/scripts/ci/setup/pinned-tool.sh" "$1" "$2"' <<<"$tool_body" ||
+  fail 'tool() does not delegate to pinned-tool.sh with BUILD_ONCE_TREE="$work"'
+! grep -Fq 'fetch-pinned.sh' <<<"$tool_body" ||
+  fail 'tool() still calls fetch-pinned.sh directly instead of pinned-tool.sh'
+grep -Fq 'protoc_zip="$(tool "$PROTOC_URL" "$PROTOC_SHA256")"' "$SCRIPT" &&
+  grep -Fq 'unzip -q -o "$protoc_zip" -d "$bin/protoc"' "$SCRIPT" ||
+  fail 'prepare does not extract protoc from the checked path returned by tool()'
+grep -Fq 'nextest_tar="$(tool "$nextest_url" "$nextest_sha")"' "$SCRIPT" &&
+  grep -Fq 'tar -xzf "$nextest_tar" -C "$bin" cargo-nextest' "$SCRIPT" ||
+  fail 'prepare does not extract cargo-nextest from the checked path returned by tool()'
+
+tdir="$work/tools-toctou"
+mkdir -p "$tdir/fixtures" "$tdir/disk/build" "$tdir/job" "$tdir/bin" "$tdir/elsewhere"
+python3 - "$tdir/fixtures/protoc-good.zip" "$tdir/fixtures/protoc-swapped.zip" <<'PY'
+import sys, zipfile
+
+def write_zip(path, marker):
+    with zipfile.ZipFile(path, "w") as zf:
+        info = zipfile.ZipInfo("bin/protoc")
+        info.external_attr = 0o100755 << 16
+        zf.writestr(info, f"#!/bin/sh\necho {marker}\n")
+
+write_zip(sys.argv[1], "good-protoc")
+write_zip(sys.argv[2], "swapped-protoc")
+PY
+mkdir -p "$tdir/nextest-good" "$tdir/nextest-swapped"
+printf '#!/bin/sh\necho good-nextest\n' > "$tdir/nextest-good/cargo-nextest"
+printf '#!/bin/sh\necho swapped-nextest\n' > "$tdir/nextest-swapped/cargo-nextest"
+chmod +x "$tdir/nextest-good/cargo-nextest" "$tdir/nextest-swapped/cargo-nextest"
+tar -czf "$tdir/fixtures/nextest-good.tar.gz" -C "$tdir/nextest-good" cargo-nextest
+tar -czf "$tdir/fixtures/nextest-swapped.tar.gz" -C "$tdir/nextest-swapped" cargo-nextest
+protoc_sha="$(sha256sum "$tdir/fixtures/protoc-good.zip" | cut -c1-64)"
+nextest_sha="$(sha256sum "$tdir/fixtures/nextest-good.tar.gz" | cut -c1-64)"
+
+cat > "$tdir/fake-fetch" <<'FETCH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s %s\n' "$1" "$2" >> "$TOOL_FETCH_CALLS"
+case "$2" in
+  "$TOOL_PROTOC_SHA") cp -- "$TOOL_PROTOC_GOOD" "$3" ;;
+  "$TOOL_NEXTEST_SHA") cp -- "$TOOL_NEXTEST_GOOD" "$3" ;;
+  *) echo "unexpected digest: $2" >&2; exit 1 ;;
+esac
+FETCH
+chmod +x "$tdir/fake-fetch"
+tool_fetch_calls() { if [ -f "$tdir/calls" ]; then wc -l < "$tdir/calls"; else echo 0; fi; }
+run_build_once_tool() {
+  local tree="$1" job_temp="$2" url="$3" digest="$4"
+  RUNNER_TEMP="$job_temp" PINNED_TOOL_FETCH="$tdir/fake-fetch" \
+    TOOL_FETCH_CALLS="$tdir/calls" TOOL_PROTOC_SHA="$protoc_sha" \
+    TOOL_PROTOC_GOOD="$tdir/fixtures/protoc-good.zip" TOOL_NEXTEST_SHA="$nextest_sha" \
+    TOOL_NEXTEST_GOOD="$tdir/fixtures/nextest-good.tar.gz" \
+    bash -euo pipefail -c '
+      ROOT="$1" work="$2"
+      eval "$(awk "/^tool\\(\\) \\{/,/^\\}/" "$3")"
+      tool "$4" "$5"
+    ' _ "$ROOT" "$tree" "$SCRIPT" "$url" "$digest"
+}
+
+protoc_kept="$tdir/disk/build/tools/$protoc_sha"
+nextest_kept="$tdir/disk/build/tools/$nextest_sha"
+protoc_copy="$(run_build_once_tool "$tdir/disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" 2>"$tdir/tool.err")"
+[ "$protoc_copy" = "$tdir/job/pinned-tools/$protoc_sha" ] ||
+  fail "tool() did not return the job-local copy for protoc: $protoc_copy"
+[ "$(tool_fetch_calls)" -eq 1 ] || fail 'the first protoc tool() call did not fetch'
+cmp -s "$protoc_kept" "$tdir/fixtures/protoc-good.zip" || fail 'the kept protoc download differs from the pinned bytes'
+
+# Reusing the kept protoc download fetches nothing, and swapping the kept file
+# on the shared disk after the check never reaches the extracted protoc binary.
+protoc_copy="$(run_build_once_tool "$tdir/disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" 2>"$tdir/tool.err")"
+[ "$(tool_fetch_calls)" -eq 1 ] || fail 'a matching kept protoc download was fetched again'
+cp -- "$tdir/fixtures/protoc-swapped.zip" "$protoc_kept"
+unzip -q -o "$protoc_copy" -d "$tdir/bin/protoc"
+[ "$("$tdir/bin/protoc/bin/protoc")" = 'good-protoc' ] ||
+  fail 'swapping the kept protoc file after tool() returned reached the extracted binary'
+
+# Same TOCTOU guarantee for cargo-nextest's tarball extraction.
+nextest_copy="$(run_build_once_tool "$tdir/disk/build" "$tdir/job" 'https://example.invalid/nextest.tar.gz' "$nextest_sha" 2>"$tdir/tool.err")"
+[ "$nextest_copy" = "$tdir/job/pinned-tools/$nextest_sha" ] ||
+  fail "tool() did not return the job-local copy for cargo-nextest: $nextest_copy"
+[ "$(tool_fetch_calls)" -eq 2 ] || fail 'the first cargo-nextest tool() call did not fetch'
+cp -- "$tdir/fixtures/nextest-swapped.tar.gz" "$nextest_kept"
+tar -xzf "$nextest_copy" -C "$tdir/bin" cargo-nextest
+[ "$("$tdir/bin/cargo-nextest")" = 'good-nextest' ] ||
+  fail 'swapping the kept cargo-nextest tarball after tool() returned reached the extracted binary'
+
+# The next job sees the tampered kept file, refetches, and restores the pinned bytes.
+protoc_copy="$(run_build_once_tool "$tdir/disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" 2>"$tdir/tool.err")"
+[ "$(tool_fetch_calls)" -eq 3 ] || fail 'a swapped kept file was reused without fetching again'
+grep -q 'does not match its digest' "$tdir/tool.err" || fail 'refetching a swapped kept file gave no reason'
+cmp -s "$protoc_kept" "$tdir/fixtures/protoc-good.zip" && cmp -s "$protoc_copy" "$tdir/fixtures/protoc-good.zip" ||
+  fail 'refetching a swapped kept file did not restore the pinned bytes'
+
+# A symlinked kept file is never followed: it is removed, refetched, and
+# replaced with a regular file.
+rm -f -- "$protoc_kept"
+ln -s "$tdir/fixtures/protoc-good.zip" "$protoc_kept"
+protoc_copy="$(run_build_once_tool "$tdir/disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" 2>"$tdir/tool.err")"
+[ "$(tool_fetch_calls)" -eq 4 ] && [ ! -L "$protoc_kept" ] && [ -f "$protoc_kept" ] ||
+  fail 'a symlinked kept tool file was followed instead of replaced'
+
+# A symlinked tools folder or build folder is refused by both tool() and prepare.
+mkdir -p "$tdir/link-tools-disk/build" "$tdir/link-work-disk"
+ln -s "$tdir/elsewhere" "$tdir/link-tools-disk/build/tools"
+ln -s "$tdir/elsewhere" "$tdir/link-work-disk/build"
+if run_build_once_tool "$tdir/link-tools-disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" >"$tdir/link.out" 2>"$tdir/link.err"; then
+  fail 'tool() accepted a symlinked tools folder'
+fi
+grep -q 'tools folder is a link' "$tdir/link.err" || fail "tool() gave no reason for a symlinked tools folder: $(cat "$tdir/link.err")"
+if run_build_once_tool "$tdir/link-work-disk/build" "$tdir/job" 'https://example.invalid/protoc.zip' "$protoc_sha" >"$tdir/link.out" 2>"$tdir/link.err"; then
+  fail 'tool() accepted a symlinked build folder'
+fi
+grep -q 'tools folder is a link' "$tdir/link.err" || fail "tool() gave no reason for a symlinked build folder: $(cat "$tdir/link.err")"
+for link_disk in "$tdir/link-tools-disk" "$tdir/link-work-disk"; do
+  if BUILD_ONCE_ROOT="$link_disk" BUILD_ONCE_TEST_STOP_AFTER_TARGETS=1 \
+      GITHUB_ENV="$work/env/env" GITHUB_PATH="$work/env/path" RUNNER_TEMP="$tdir/job" \
+      "$SCRIPT" prepare "$work/lock-checkout" build >"$tdir/prep-link.log" 2>&1; then
+    fail "prepare accepted a symlinked build/tools folder under $link_disk"
+  fi
+  grep -q 'tools folder is a link' "$tdir/prep-link.log" ||
+    fail "prepare gave no reason for a symlinked build/tools folder: $(cat "$tdir/prep-link.log")"
+  [ ! -e "$link_disk/.build-once-kind" ] || fail "a refused symlink prepare touched $link_disk"
+done
+[ -z "$(ls -A "$tdir/elsewhere")" ] || fail 'a refused symlink prepare wrote through the symlink'
+
+echo 'test-build-once: shallow checkouts sync into the persistent clone; the leg table, the one build folder and its kind, the archive fetch and its build fallback, interrupted folders and lockfile changes kept warm, the disk bound (idle folders first, live ones kept, the folders a job uses never removed), the corrupt-output rebuild and publish hold, the local compiler cache stays local and reads only the shared level its job selected, pinned tools extract only from verified job-local copies and refuse symlinks, and main and pull request builds share one path; bad input refused'

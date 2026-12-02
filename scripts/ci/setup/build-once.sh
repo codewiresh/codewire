@@ -51,7 +51,8 @@
 #   .build-once-used mark names the last run that used it (GITHUB_RUN_ID),
 #   and its time orders the disk bound's removals (bound_targets).
 # - cargo-home: the registry index and downloaded crates.
-# - tools: downloads of SHA-256-pinned tools, checked on every use.
+# - tools: downloads of SHA-256-pinned tools, copied into RUNNER_TEMP and
+#   checked on every use (pinned-tool.sh).
 # - layout: the folder's layout version. Raising it wipes the target folders
 #   once. Nothing else does: a lockfile or toolchain change leaves them to
 #   Cargo, whose fingerprints rebuild exactly the units it changed (a wipe
@@ -178,13 +179,9 @@ pin() {
 }
 
 tool() {
-  # tool URL SHA256: the path of the kept download, fetched when missing or changed.
-  local url="$1" digest="$2" file="$work/tools/$2"
-  if [ ! -f "$file" ] || [ "$(sha256sum "$file" | cut -d' ' -f1)" != "$digest" ]; then
-    rm -f -- "$file"
-    "$ROOT/scripts/ci/release/fetch-pinned.sh" "$url" "$digest" "$file" >&2
-  fi
-  printf '%s\n' "$file"
+  # tool URL SHA256: the job-local checked copy of a pinned download, kept in
+  # $work/tools for reuse (pinned-tool.sh).
+  BUILD_ONCE_TREE="$work" "$ROOT/scripts/ci/setup/pinned-tool.sh" "$1" "$2"
 }
 
 merge_onto_base() {
@@ -221,7 +218,7 @@ merge_onto_base() {
 }
 
 prepare() {
-  local checkout commit entry bin nextest_version nextest_url nextest_sha share job="$2"
+  local checkout commit entry bin protoc_zip nextest_version nextest_url nextest_sha nextest_tar share job="$2"
   case "$job" in build|checks) ;; *) die "prepare is for the build or the checks job, not: $job" ;; esac
   checkout="$(cd "$1" && pwd)"
   [ "$(git -C "$checkout" rev-parse --show-toplevel 2>/dev/null)" = "$checkout" ] ||
@@ -253,11 +250,13 @@ prepare() {
   # (env!("CARGO_MANIFEST_DIR"), CARGO_BIN_EXE_*), so the tests would look for
   # their fixtures under a folder the test jobs never create. The first build
   # after the move is cold, once per disk.
+  [ ! -L "$work" ] || die 'the build disk tools folder is a link'
   if [ -d "$cache_root/$kind" ] && [ ! -e "$work" ]; then
     mv -- "$cache_root/$kind" "$work"
     rm -rf -- "$work/targets"
     echo "build-once: the build folder moved from $cache_root/$kind to $work; its targets, which name the old path, are dropped"
   fi
+  [ ! -L "$work" ] && [ ! -L "$work/tools" ] || die 'the build disk tools folder is a link'
   mkdir -p "$work"
   printf '%s\n' "$kind" > "$kind_file.new"
   mv -f -- "$kind_file.new" "$kind_file"
@@ -275,7 +274,7 @@ prepare() {
     esac
   done
   shopt -u dotglob nullglob
-  mkdir -p "$work/targets" "$work/cargo-home" "$work/tools"
+  mkdir -p "$work/targets" "$work/cargo-home"
 
   commit="$(git -C "$checkout" rev-parse HEAD)"
   local git_src=(git -c core.hooksPath=/dev/null -c advice.detachedHead=false -C "$src")
@@ -347,14 +346,16 @@ prepare() {
   bin="${RUNNER_TEMP:?RUNNER_TEMP is required}/build-once-bin"
   rm -rf -- "$bin"
   mkdir -p "$bin"
-  unzip -q -o "$(tool "$PROTOC_URL" "$PROTOC_SHA256")" -d "$bin/protoc"
+  protoc_zip="$(tool "$PROTOC_URL" "$PROTOC_SHA256")"
+  unzip -q -o "$protoc_zip" -d "$bin/protoc"
   nextest_version="$(pin NEXTEST_VERSION)"
   nextest_url="$(pin NEXTEST_URL)"
   nextest_url="${nextest_url//\$\{NEXTEST_VERSION\}/$nextest_version}"
   nextest_sha="$(pin NEXTEST_SHA256)"
   [[ "$nextest_sha" =~ ^[0-9a-f]{64}$ ]] && [[ "$nextest_url" == https://* ]] ||
     die 'cannot read the cargo-nextest pin'
-  tar -xzf "$(tool "$nextest_url" "$nextest_sha")" -C "$bin" cargo-nextest
+  nextest_tar="$(tool "$nextest_url" "$nextest_sha")"
+  tar -xzf "$nextest_tar" -C "$bin" cargo-nextest
   "$bin/protoc/bin/protoc" --version
   "$bin/cargo-nextest" nextest --version | head -n 1
   if sccache_on; then
