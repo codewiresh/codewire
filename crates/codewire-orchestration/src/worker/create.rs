@@ -11,10 +11,7 @@ use super::activity_authority::{ActivityAuthority, AuthorityLost, await_external
 use super::env_data::{
     BackendRow, EnvironmentRow, load_backend_row, load_environment, load_environment_in,
 };
-use super::env_log::{
-    PendingEnvironmentLog, emit_authoritative_environment_log_for_states,
-    emit_environment_logs_batch_in_transaction,
-};
+use super::env_log::emit_authoritative_environment_log_for_states;
 use super::start_timing::{
     POD_STAGE_PHASES, bind_stage_path, create_milestone_path, duration_ms, pod_stage_timings,
     record_create_milestone, since_accepted, start_profile, with_since_accepted,
@@ -952,9 +949,8 @@ where
     {
         return Err(AuthorityLost.into());
     }
-    let mut guard = authority.begin_external_mutation(states).await?;
+    let (guard, current) = authority.begin_external_mutation_with_env(states).await?;
     let result = await_external_mutation(async {
-        let current = load_environment_in(guard.transaction(), authority.environment_id()).await?;
         validate_template_metadata(&current, intent)?;
         mutation.await
     })
@@ -1896,11 +1892,11 @@ async fn run_environment_create(
                     }
                 }
                 let mut claim_revision = None;
+                let mut claim_freshly_created = false;
                 let claim_result = async {
-                    let mut guard = authority
-                        .begin_external_mutation(CREATE_MUTATION_STATES)
+                    let (mut guard, current) = authority
+                        .begin_external_mutation_with_env(CREATE_MUTATION_STATES)
                         .await?;
-                    let current = load_environment_in(guard.transaction(), env_id).await?;
                     validate_template_metadata(&current, &intent)?;
                     let created = await_external_mutation(runtime.claim_with_details(
                         &placement,
@@ -1909,6 +1905,7 @@ async fn run_environment_create(
                     ))
                     .await?;
                     let claim = created.claim;
+                    claim_freshly_created = created.freshly_created;
                     if !created.freshly_created {
                         await_external_mutation(runtime.reconcile_identity(&claim)).await?;
                     }
@@ -1921,42 +1918,31 @@ async fn run_environment_create(
                         &claim_uid,
                     )
                     .await?;
-                    let result = sqlx::query(
-                        "UPDATE sandbox_environment_backend
-                            SET sandbox_claim_name = $1, sandbox_claim_uid = $2
-                          WHERE environment_id = $3",
-                    )
-                    .bind(&created_claim_name)
-                    .bind(&claim_uid)
-                    .bind(env_id)
-                    .execute(&mut **guard.transaction())
-                    .await?;
-                    if result.rows_affected() != 1 {
-                        anyhow::bail!("sandbox backend row missing during claim bookkeeping");
-                    }
                     let claim_elapsed = started.elapsed();
                     if claim_path == StartPath::Warm {
-                        // Batch both phase logs into this fenced transaction so
-                        // the adoption watch opens without extra Postgres round trips.
-                        emit_environment_logs_batch_in_transaction(
+                        inline_warm::record_warm_claim_bookkeeping(
                             guard.transaction(),
                             env_id,
-                            &[
-                                PendingEnvironmentLog {
-                                    phase: "create_claim",
-                                    status: "completed",
-                                    message: "",
-                                    metadata: elapsed_meta(claim_elapsed),
-                                },
-                                PendingEnvironmentLog {
-                                    phase: "access_ready",
-                                    status: "started",
-                                    message: ACCESS_READY_STARTED_MESSAGE,
-                                    metadata: None,
-                                },
-                            ],
+                            &created_claim_name,
+                            &claim_uid,
+                            elapsed_meta(claim_elapsed),
+                            ACCESS_READY_STARTED_MESSAGE,
                         )
                         .await?;
+                    } else {
+                        let result = sqlx::query(
+                            "UPDATE sandbox_environment_backend
+                                SET sandbox_claim_name = $1, sandbox_claim_uid = $2
+                              WHERE environment_id = $3",
+                        )
+                        .bind(&created_claim_name)
+                        .bind(&claim_uid)
+                        .bind(env_id)
+                        .execute(&mut **guard.transaction())
+                        .await?;
+                        if result.rows_affected() != 1 {
+                            anyhow::bail!("sandbox backend row missing during claim bookkeeping");
+                        }
                     }
                     guard.commit().await?;
                     Ok::<_, anyhow::Error>((created_claim_name, claim_uid, claim_elapsed))
@@ -1987,12 +1973,12 @@ async fn run_environment_create(
                 let (pre_bind_access, post_bind_tx, mut concurrent_bridge) =
                     match warm_bridge::start_create_access_and_bridge(
                         ctx,
-                        env_id,
                         authority,
                         &intent,
                         &placement,
                         CREATE_MUTATION_STATES,
                         claim_path,
+                        claim_freshly_created,
                     )
                     .await
                     {

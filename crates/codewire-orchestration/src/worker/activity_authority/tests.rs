@@ -1028,3 +1028,103 @@ async fn generation_claim_and_external_mutation_locking_are_fenced() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn claim_inline_creating_and_locked_env_reads_are_atomic_and_fenced() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let environment_id = seed_environment(&pool).await;
+    // Reset seeded environment to fresh `pending` generation 0 as `insert_environment` leaves it.
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'pending', desired_state = 'started', environment_operation_generation = 0
+          WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let run_id = inline_create_active_run_id(&environment_id);
+    let authority = ActivityAuthority::claim_inline_creating(
+        &pool,
+        &environment_id,
+        &run_id,
+        1,
+        "dev-sandboxes",
+    )
+    .await
+    .unwrap();
+    assert_eq!(authority.operation_generation(), 1);
+    assert_eq!(authority.desired_state(), "started");
+
+    // Second claim on generation 1 must fail with AuthorityLost.
+    let duplicate = ActivityAuthority::claim_inline_creating(
+        &pool,
+        &environment_id,
+        &run_id,
+        1,
+        "dev-sandboxes",
+    )
+    .await
+    .unwrap_err();
+    assert!(is_authority_lost(&duplicate));
+
+    // Verify all CTE side effects landed atomically.
+    let log_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM environment_logs WHERE environment_id = $1")
+            .bind(&environment_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(log_count, 3);
+    let namespace: String = sqlx::query_scalar(
+        "SELECT namespace FROM sandbox_environment_backend WHERE environment_id = $1",
+    )
+    .bind(&environment_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(namespace, "dev-sandboxes");
+
+    // `begin_external_mutation_with_env` locks the row and returns the live row.
+    let (guard, env) = authority
+        .begin_external_mutation_with_env(&["creating"])
+        .await
+        .unwrap();
+    assert_eq!(env.id, environment_id);
+    assert_eq!(env.state, "creating");
+    assert_eq!(env.operation_generation, 1);
+
+    let mut competing = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '50ms'")
+        .execute(&mut *competing)
+        .await
+        .unwrap();
+    let blocked = sqlx::query("UPDATE environments SET desired_state = 'stopped' WHERE id = $1")
+        .bind(&environment_id)
+        .execute(&mut *competing)
+        .await
+        .unwrap_err();
+    match blocked {
+        sqlx::Error::Database(database) => assert_eq!(database.code().as_deref(), Some("55P03")),
+        other => panic!("expected lock timeout, got {other}"),
+    }
+    competing.rollback().await.unwrap();
+    guard.commit().await.unwrap();
+
+    // `lock_transaction_for_states_with_env` enforces the state predicate.
+    let mut tx = pool.begin().await.unwrap();
+    let locked = authority
+        .lock_transaction_for_states_with_env(&mut tx, &["creating"])
+        .await
+        .unwrap();
+    assert_eq!(locked.state, "creating");
+    let refused = authority
+        .lock_transaction_for_states_with_env(&mut tx, &["running"])
+        .await
+        .unwrap_err();
+    assert!(is_authority_lost(&refused));
+    tx.rollback().await.unwrap();
+}

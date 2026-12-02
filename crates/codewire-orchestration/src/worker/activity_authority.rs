@@ -537,60 +537,61 @@ impl ActivityAuthority {
         {
             return Err(AuthorityLost.into());
         }
-        let mut tx = pool.begin().await?;
-        let current: Option<(i64, String, String)> = sqlx::query_as(
-            "SELECT environment_operation_generation, state, desired_state
-               FROM environments
-              WHERE id = $1
-                FOR UPDATE",
-        )
-        .bind(environment_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((0, state, desired_state)) = current else {
-            return Err(AuthorityLost.into());
-        };
-        if state != "pending" || desired_state != "started" {
-            return Err(AuthorityLost.into());
-        }
         let generation = 1_i64;
-        sqlx::query(
-            r#"WITH env_upd AS (
+        // Single auto-commit CTE statement: locks the row `FOR UPDATE`,
+        // verifies generation/state/intent, performs every write atomically,
+        // and fires `pg_notify` in one Postgres round trip instead of four.
+        let claimed: i64 = sqlx::query_scalar(
+            r#"WITH locked AS (
+                   SELECT id
+                     FROM environments
+                    WHERE id = $1
+                      AND environment_operation_generation = 0
+                      AND state = 'pending'
+                      AND desired_state = 'started'
+                      FOR UPDATE
+               ),
+               env_upd AS (
                    UPDATE environments
                       SET environment_operation_generation = $2,
                           state = 'creating',
                           state_changed_at = NOW()
-                    WHERE id = $1
+                    WHERE id IN (SELECT id FROM locked)
+                   RETURNING id
                ),
                claim_ins AS (
                    INSERT INTO environment_operation_generation_claims
                        (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
-                   VALUES ($1, $3, $2, $4)
+                   SELECT id, $3, $2, $4 FROM env_upd
                ),
                backend_ins AS (
                    INSERT INTO sandbox_environment_backend (environment_id, namespace)
-                   VALUES ($1, $5)
+                   SELECT id, $5 FROM env_upd
                    ON CONFLICT (environment_id) DO UPDATE SET namespace = EXCLUDED.namespace
                ),
                log_ins AS (
                    INSERT INTO environment_logs
                        (id, environment_id, phase, status, message, metadata)
-                   VALUES
-                       ($6, $1, 'ensure_namespace', 'completed', 'Namespace ready', NULL),
-                       ($7, $1, 'create_claim', 'started', 'Requesting sandbox', NULL),
-                       ($8, $1, 'lifecycle_transition', 'completed',
-                        'state transition pending -> creating', $9)
+                   SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
+                     FROM env_upd e
+                     CROSS JOIN (VALUES
+                         ($6, 'ensure_namespace', 'completed', 'Namespace ready', NULL::jsonb),
+                         ($7, 'create_claim', 'started', 'Requesting sandbox', NULL::jsonb),
+                         ($8, 'lifecycle_transition', 'completed',
+                          'state transition pending -> creating', $9::jsonb)
+                     ) AS l(id, phase, status, message, metadata)
                ),
                journal_ins AS (
                    INSERT INTO environment_lifecycle_journal
                        (id, environment_id, kind, actor, phase, status,
                         from_state, to_state, checkpoint, reason, metadata)
-                   VALUES
-                       ($10, $1, 'transition', 'lifecycle_service', 'lifecycle_transition',
-                        'completed', 'pending', 'creating', NULL,
-                        'state transition pending -> creating', $9)
+                   SELECT $10, e.id, 'transition', 'lifecycle_service', 'lifecycle_transition',
+                          'completed', 'pending', 'creating', NULL,
+                          'state transition pending -> creating', $9::jsonb
+                     FROM env_upd e
                )
-               SELECT pg_notify('environment_logs', $1)"#,
+               SELECT COUNT(*)::bigint
+                 FROM (SELECT pg_notify('environment_logs', id) FROM env_upd) AS notified"#,
         )
         .bind(environment_id)
         .bind(generation)
@@ -606,13 +607,15 @@ impl ActivityAuthority {
             "to": "creating",
         }))
         .bind(uuid::Uuid::new_v4().to_string())
-        .execute(&mut *tx)
+        .fetch_one(pool)
         .await?;
-        tx.commit().await?;
+        if claimed != 1 {
+            return Err(AuthorityLost.into());
+        }
         Ok(Self {
             pool: pool.clone(),
             environment_id: environment_id.to_owned(),
-            desired_state,
+            desired_state: "started".to_owned(),
             operation_generation: generation,
             claim_run: Some(workflow_run_id.to_owned()),
         })
@@ -687,6 +690,29 @@ impl ActivityAuthority {
         Ok(())
     }
 
+    /// As [`Self::lock_transaction_for_states`], loading and returning the
+    /// locked [`crate::worker::env_data::EnvironmentRow`] in the same query.
+    pub(crate) async fn lock_transaction_for_states_with_env(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        states: &[&str],
+    ) -> anyhow::Result<crate::worker::env_data::EnvironmentRow> {
+        self.lock_claim(tx).await?;
+        let Some(env) =
+            crate::worker::env_data::load_environment_for_update_in(tx, &self.environment_id)
+                .await?
+        else {
+            return Err(AuthorityLost.into());
+        };
+        if env.desired_state != self.desired_state
+            || env.operation_generation != self.operation_generation
+            || !states.contains(&env.state.as_str())
+        {
+            return Err(AuthorityLost.into());
+        }
+        Ok(env)
+    }
+
     /// Lock lifecycle intent while allowing a separate provider connection to
     /// insert rows that reference this immutable environment identifier.
     ///
@@ -717,6 +743,35 @@ impl ActivityAuthority {
             return Err(AuthorityLost.into());
         }
         Ok(())
+    }
+
+    /// As [`Self::begin_external_mutation`], returning the locked
+    /// [`crate::worker::env_data::EnvironmentRow`] from the same
+    /// `FOR NO KEY UPDATE` read so callers skip a second `environments` query.
+    pub(crate) async fn begin_external_mutation_with_env(
+        &self,
+        states: &[&str],
+    ) -> anyhow::Result<(
+        ExternalMutationGuard,
+        crate::worker::env_data::EnvironmentRow,
+    )> {
+        let mut tx = self.pool.begin().await?;
+        self.lock_claim(&mut tx).await?;
+        let Some(env) = crate::worker::env_data::load_environment_for_no_key_update_in(
+            &mut tx,
+            &self.environment_id,
+        )
+        .await?
+        else {
+            return Err(AuthorityLost.into());
+        };
+        if env.desired_state != self.desired_state
+            || env.operation_generation != self.operation_generation
+            || !states.contains(&env.state.as_str())
+        {
+            return Err(AuthorityLost.into());
+        }
+        Ok((ExternalMutationGuard { tx }, env))
     }
 
     /// Execute one durable mutation under the environment authority lock.

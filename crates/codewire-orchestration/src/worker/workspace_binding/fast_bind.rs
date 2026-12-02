@@ -205,35 +205,122 @@ pub(super) async fn resolve_backend_facts(
     Ok(facts)
 }
 
+/// Inserts a fresh binding row, updates `sandbox_environment_backend`, records
+/// hosted egress enforcement, and fires `pg_notify` in one SQL CTE (#6790).
+/// Caller must already hold the backend and Pod-UID locks and have released
+/// any prior live binding for `record.environment_id`. Returns `true` when the
+/// insert won, `false` on a concurrent `pod_uid` conflict.
+pub(super) async fn insert_fresh_binding_and_notify(
+    tx: &mut sqlx::PgConnection,
+    record: &super::BindingRecord,
+) -> anyhow::Result<bool> {
+    let inserted: Option<(String,)> = sqlx::query_as(
+        r#"WITH ins AS (
+               INSERT INTO sandbox_workspace_bindings
+                   (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                    workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                    managed_credential_clients, credential_scope)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+               ON CONFLICT (pod_uid) DO NOTHING
+               RETURNING pod_uid
+           ),
+           backend_upd AS (
+               UPDATE sandbox_environment_backend
+                  SET pod_uid = $1, bound_at = now(),
+                      workspace_pvc_uid = COALESCE(workspace_pvc_uid, $7)
+                WHERE environment_id = $2
+                  AND EXISTS (SELECT 1 FROM ins)
+           ),
+           egress_del AS (
+               DELETE FROM sandbox_egress_enforcement
+                WHERE environment_id = $2 AND pod_uid <> $1
+                  AND EXISTS (SELECT 1 FROM ins)
+           ),
+           egress_ins AS (
+               INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+               SELECT pod_uid, $2, '', 'disconnected' FROM ins
+               ON CONFLICT (pod_uid) DO UPDATE SET environment_id = EXCLUDED.environment_id,
+                  lockdown_refusal = CASE
+                      WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                      THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+               RETURNING pod_uid
+           ),
+           notified AS (
+               SELECT pg_notify($12, pod_uid) FROM egress_ins
+           )
+           SELECT ins.pod_uid FROM ins LEFT JOIN notified ON true"#,
+    )
+    .bind(&record.pod_uid)
+    .bind(&record.environment_id)
+    .bind(&record.namespace)
+    .bind(&record.pod_name)
+    .bind(&record.claim_uid)
+    .bind(&record.sandbox_uid)
+    .bind(&record.workspace_pvc_uid)
+    .bind(record.operation_generation)
+    .bind(&record.projection_selection_sha256)
+    .bind(&record.managed_credential_clients)
+    .bind(record.credential_scope.as_str())
+    .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(inserted.is_some())
+}
+
 /// Computes `since_accepted` inside `tx` and inserts the `workspace_bind`
-/// completed log row atomically with `write_binding`.
+/// completed log row + `pg_notify` in one SQL CTE atomically with `write_binding`.
 pub(super) async fn record_bind_log_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     env: &EnvironmentRow,
     path: crate::start_metrics::StartPath,
     started: std::time::Instant,
 ) -> anyhow::Result<Option<(crate::start_metrics::StartPath, std::time::Duration)>> {
-    use crate::worker::env_log::emit_environment_log_in_transaction;
-    use crate::worker::start_timing::{create_milestone_path, since_accepted, with_since_accepted};
+    use crate::worker::start_timing::create_milestone_path;
 
-    let milestone = match create_milestone_path(&env.state, path) {
-        Some(path) => since_accepted(&mut **tx, &env.id)
-            .await
-            .map(|since| (path, since)),
-        None => None,
-    };
-    let metadata = Some(serde_json::json!({
+    let milestone_path = create_milestone_path(&env.state, path);
+    let base_meta = serde_json::json!({
         "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-    }));
-    emit_environment_log_in_transaction(
-        tx,
-        &env.id,
-        "workspace_bind",
-        "completed",
-        "",
-        with_since_accepted(metadata, milestone.map(|(_, since)| since)),
+    });
+    let elapsed_secs: Option<Option<f64>> = sqlx::query_scalar(
+        r#"WITH timing AS (
+               SELECT CASE WHEN $5
+                           THEN GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - created_at)))::float8
+                           ELSE NULL
+                      END AS secs
+                 FROM environments
+                WHERE id = $1
+           ),
+           ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata)
+               SELECT $2, $1, 'workspace_bind', 'completed', '',
+                      CASE WHEN t.secs IS NOT NULL
+                           THEN $3::jsonb || jsonb_build_object(
+                               'since_accepted_ms',
+                               FLOOR(t.secs * 1000.0)::bigint
+                           )
+                           ELSE $3::jsonb
+                      END
+                 FROM timing t
+               RETURNING environment_id
+           ),
+           notified AS (
+               SELECT pg_notify($4, environment_id) FROM ins
+           )
+           SELECT timing.secs FROM timing LEFT JOIN notified ON true"#,
     )
+    .bind(&env.id)
+    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(&base_meta)
+    .bind(crate::api::log_notifications::ENVIRONMENT_LOGS_CHANNEL)
+    .bind(milestone_path.is_some())
+    .fetch_optional(&mut **tx)
     .await?;
+    let milestone = milestone_path.and_then(|path| {
+        let secs = elapsed_secs.flatten()?;
+        let since = std::time::Duration::try_from_secs_f64(secs.max(0.0)).ok()?;
+        Some((path, since))
+    });
     Ok(milestone)
 }
 
@@ -392,13 +479,35 @@ pub(crate) async fn bind_before_ready_with(
                     .await;
             }
             Some((placement, observation)) => {
-                // Once adoption has named a Sandbox, `SandboxReconciler` patches
-                // Pod labels and updates `Sandbox.status.observedGeneration`
-                // within milliseconds. Short adaptive retries of `observe_known`
-                // (1 parallel HTTP/2 RTT) catch whichever object finishes last
-                // without a 10–25 ms blind sleep or a throwaway Claim watch per
-                // tick.
-                if known_runtime_name.is_some() && waited < std::time::Duration::from_millis(200) {
+                // Once adoption has named a Sandbox, watch the Pod directly
+                // while its environment-id label is still missing so we wake
+                // the millisecond `SandboxReconciler`'s `PATCH Pod` lands
+                // without burning `observe_known` GETs. Once the label has
+                // landed (only `Sandbox.status.observedGeneration` lagging by
+                // a few ms), short adaptive retries catch convergence without
+                // opening another watch stream.
+                let pod_labeled = observation
+                    .member
+                    .labels
+                    .get(crate::sandbox::LABEL_ENV_ID)
+                    .map(String::as_str)
+                    == Some(authority.environment_id());
+                if known_runtime_name.is_some()
+                    && !pod_labeled
+                    && observation.has_member_revision()
+                    && waited < std::time::Duration::from_millis(500)
+                {
+                    runtime
+                        .wait_member_change(
+                            &placement,
+                            &observation,
+                            std::time::Duration::from_millis(5),
+                            std::time::Duration::from_millis(250),
+                        )
+                        .await;
+                } else if known_runtime_name.is_some()
+                    && waited < std::time::Duration::from_millis(200)
+                {
                     let delay = POST_ADOPTION_FAST_POLLS
                         [post_adoption_polls.min(POST_ADOPTION_FAST_POLLS.len() - 1)];
                     post_adoption_polls = post_adoption_polls.saturating_add(1);

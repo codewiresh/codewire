@@ -117,29 +117,26 @@ pub async fn record_bind(
     environment_id: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM sandbox_egress_enforcement WHERE environment_id = $2 AND pod_uid <> $1",
+        "WITH del AS (
+             DELETE FROM sandbox_egress_enforcement
+              WHERE environment_id = $2 AND pod_uid <> $1
+         ),
+         ins AS (
+             INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+             VALUES ($1, $2, '', 'disconnected')
+             ON CONFLICT (pod_uid) DO UPDATE SET environment_id = EXCLUDED.environment_id,
+                lockdown_refusal = CASE
+                    WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                    THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+             RETURNING pod_uid
+         )
+         SELECT pg_notify($3, pod_uid) FROM ins",
     )
     .bind(pod_uid)
     .bind(environment_id)
+    .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
-         VALUES ($1, $2, '', 'disconnected')
-         ON CONFLICT (pod_uid) DO UPDATE SET environment_id = EXCLUDED.environment_id,
-            lockdown_refusal = CASE
-                WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
-                THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END",
-    )
-    .bind(pod_uid)
-    .bind(environment_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
-        .bind(pod_uid)
-        .execute(&mut *tx)
-        .await?;
     Ok(())
 }
 

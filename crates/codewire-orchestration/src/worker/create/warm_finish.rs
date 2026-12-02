@@ -13,7 +13,6 @@
 //! `Ok(None)` so the caller falls through cleanly to the ordinary create loop.
 
 use super::super::activity_authority::ActivityAuthority;
-use super::super::env_data::load_environment_in;
 use super::super::workspace_binding::claim_of;
 use super::{CreateHandover, DaemonRead, FreshWarmBind, ready_timeout_for_isolation};
 use crate::runtime::RuntimeDriver;
@@ -84,10 +83,9 @@ pub(super) async fn finish_fresh_warm_bind_inline(
     }
 
     let mut tx = authority.pool().begin().await?;
-    authority
-        .lock_transaction_for_states(&mut tx, &["creating"])
+    let current_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, &["creating"])
         .await?;
-    let current_env = load_environment_in(&mut tx, &env_id).await?;
     if current_env != fresh.runtime.environment {
         tx.commit().await?;
         return Ok(None);

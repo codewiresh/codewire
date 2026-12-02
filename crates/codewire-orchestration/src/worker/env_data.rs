@@ -101,6 +101,34 @@ pub(crate) async fn load_environment_in(
     decode_environment(row, None)
 }
 
+/// Locks `environments` `FOR UPDATE` and loads the full [`EnvironmentRow`] in
+/// one round trip. Caller must already hold the generation claim lock in the
+/// same transaction.
+pub(crate) async fn load_environment_for_update_in(
+    connection: &mut sqlx::PgConnection,
+    env_id: &str,
+) -> anyhow::Result<Option<EnvironmentRow>> {
+    let row = sqlx::query(projection::ENVIRONMENT_QUERY_FOR_UPDATE)
+        .bind(env_id)
+        .fetch_optional(connection)
+        .await?;
+    row.map(|row| decode_environment(row, None)).transpose()
+}
+
+/// Locks `environments` `FOR NO KEY UPDATE` and loads the full
+/// [`EnvironmentRow`] in one round trip for external-mutation guards. Caller
+/// must already hold the generation claim lock in the same transaction.
+pub(crate) async fn load_environment_for_no_key_update_in(
+    connection: &mut sqlx::PgConnection,
+    env_id: &str,
+) -> anyhow::Result<Option<EnvironmentRow>> {
+    let row = sqlx::query(projection::ENVIRONMENT_QUERY_FOR_NO_KEY_UPDATE)
+        .bind(env_id)
+        .fetch_optional(connection)
+        .await?;
+    row.map(|row| decode_environment(row, None)).transpose()
+}
+
 fn decode_environment(
     row: sqlx::postgres::PgRow,
     generation_override: Option<i64>,

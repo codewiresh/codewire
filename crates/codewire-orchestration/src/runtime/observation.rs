@@ -205,3 +205,11 @@ pub struct RuntimeObservation {
     pub(in crate::runtime) claim_revision: String,
     pub(in crate::runtime) member_revision: String,
 }
+
+impl RuntimeObservation {
+    /// Whether this observation carries a Pod resourceVersion that
+    /// `wait_member_change` can watch from directly.
+    pub(crate) fn has_member_revision(&self) -> bool {
+        !self.member_revision.is_empty()
+    }
+}

@@ -1132,6 +1132,17 @@ pub trait RuntimeAccess: Send + Sync {
         intent: &RenderingIntent,
     ) -> anyhow::Result<()>;
 
+    /// Fast path for a freshly created claim where no pre-existing Sandbox is
+    /// bound yet: renders directly as a create and uses the warm-pool cache's
+    /// direct-UDP port table when fresh (#6790).
+    async fn ensure_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.ensure_access(placement, intent).await
+    }
+
     async fn delete_access(
         &self,
         placement: &Placement,

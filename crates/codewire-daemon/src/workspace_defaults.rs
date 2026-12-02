@@ -130,6 +130,9 @@ async fn set_git_author(
         .collect();
     let process = crate::env::build_process_env_in(config, &extra, "", daemon_environment)
         .map_err(|_| "no session environment")?;
+    if try_write_fresh_gitconfig(&process.entries, git) {
+        return Ok(());
+    }
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .args([
@@ -160,6 +163,58 @@ async fn set_git_author(
     } else {
         Err("git refused")
     }
+}
+
+/// Fast path for a fresh workspace with no existing global Git config (#6790):
+/// writes `$HOME/.gitconfig` directly instead of spawning `/bin/sh` and two
+/// `git` subprocesses between `BindWorkspace` and SSH readiness. Any existing
+/// config file, `GIT_CONFIG_GLOBAL` override, or value needing Git quoting
+/// falls back to `git config --global`.
+fn try_write_fresh_gitconfig(env_entries: &[String], git: &GitAuthor) -> bool {
+    if !is_plain_git_config_value(&git.email) || !is_plain_git_config_value(&git.name) {
+        return false;
+    }
+    let mut home: Option<&str> = None;
+    let mut xdg: Option<&str> = None;
+    for entry in env_entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        match key {
+            "GIT_CONFIG_GLOBAL" if !value.is_empty() => return false,
+            "HOME" if !value.is_empty() => home = Some(value),
+            "XDG_CONFIG_HOME" if !value.is_empty() => xdg = Some(value),
+            _ => {}
+        }
+    }
+    let Some(home) = home.map(std::path::Path::new) else {
+        return false;
+    };
+    let xdg_config = xdg
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("git/config");
+    let gitconfig = home.join(".gitconfig");
+    if !path_absent(&xdg_config) || !path_absent(&gitconfig) {
+        return false;
+    }
+    let contents = format!("[user]\n\temail = {}\n\tname = {}\n", git.email, git.name);
+    write_atomically(&gitconfig, contents.as_bytes(), 0o644).is_ok()
+}
+
+fn path_absent(path: &std::path::Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn is_plain_git_config_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '#' | ';'))
 }
 
 #[cfg(test)]
@@ -364,5 +419,69 @@ mod tests {
         for secret in ["synthetic", "dev@example", "Synthetic Dev", "APP_MODE"] {
             assert!(!shown.contains(secret), "{shown}");
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_home_writes_gitconfig_without_spawning_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let empty_bin = home.join("no-git-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let config = config(home.clone());
+        // A PATH directory with no `git` binary proves the fast path never
+        // invokes `/bin/sh` + `git`.
+        let environment = [
+            ("HOME".to_owned(), home.display().to_string()),
+            ("PATH".to_owned(), empty_bin.display().to_string()),
+        ];
+        let outcome = apply_in(&config, 10, &defaults(Some(author())), environment)
+            .await
+            .0;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert_eq!(git_value(&home, "user.email"), "dev@example.invalid");
+        assert_eq!(git_value(&home, "user.name"), "Synthetic Dev");
+    }
+
+    #[tokio::test]
+    async fn existing_gitconfig_and_special_characters_fall_back_to_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        fs::write(home.join(".gitconfig"), "[core]\n\teditor = vim\n").unwrap();
+        let special = GitAuthor {
+            email: "dev@example.invalid".to_owned(),
+            name: r#"Synthetic "Quoted" #1"#.to_owned(),
+        };
+        let outcome = apply_at(&config(home.clone()), 11, &defaults(Some(special))).await;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert_eq!(git_value(&home, "core.editor"), "vim");
+        assert_eq!(git_value(&home, "user.name"), r#"Synthetic "Quoted" #1"#);
+    }
+
+    #[tokio::test]
+    async fn existing_xdg_git_config_falls_back_to_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let xdg_dir = home.join("xdg/git");
+        fs::create_dir_all(&xdg_dir).unwrap();
+        let xdg_file = xdg_dir.join("config");
+        fs::write(&xdg_file, "[core]\n\tautocrlf = false\n").unwrap();
+        let mut project = defaults(Some(author()));
+        project.environment.insert(
+            "XDG_CONFIG_HOME".to_owned(),
+            home.join("xdg").display().to_string(),
+        );
+        let outcome = apply_at(&config(home.clone()), 12, &project).await;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert!(!home.join(".gitconfig").exists());
+        let output = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&xdg_file)
+            .arg("user.email")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "dev@example.invalid"
+        );
     }
 }

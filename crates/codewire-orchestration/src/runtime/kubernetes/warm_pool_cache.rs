@@ -8,7 +8,7 @@
 //! cached PVC is used only for the exact Sandbox UID the bind's live chain
 //! read names; every other bind check still runs on live objects (#2034).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,10 @@ use kube::api::DynamicObject;
 
 use super::pools::{live_pool_current, members_current};
 use super::warm_pools::pool_observed_by_capable_controller;
-use crate::sandbox::client::{SandboxClient, WorkspacePvc};
+use crate::sandbox::client::{
+    SandboxClient, WorkspacePvc, direct_udp_port_range, pick_free_direct_udp_port,
+};
+use crate::sandbox::template::TemplateOpts;
 use crate::sandbox::warm_pool::WarmPoolObjects;
 
 /// Age past which a cached pool readiness answer is read live again. Set to 3x
@@ -31,6 +34,16 @@ const NAMESPACE_VERIFIED_TTL: Duration = Duration::from_secs(30);
 const TRANSPORT_ZONE_TTL: Duration = Duration::from_secs(60);
 /// Concurrent refreshes of one pool closer together than this are dropped.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Age past which cached direct-UDP Service ports are re-listed live.
+const DIRECT_UDP_PORTS_TTL: Duration = Duration::from_secs(10);
+/// Refresh cached direct-UDP Service ports in the background once older than this.
+const DIRECT_UDP_PORTS_REFRESH_AGE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+struct CachedDirectUdpPorts {
+    used: BTreeSet<u16>,
+    checked_at: Instant,
+}
 
 /// The workspace PVC an idle member's Sandbox controls, resolved by UID.
 #[derive(Clone, Debug)]
@@ -68,6 +81,7 @@ pub(crate) struct WarmPoolCache {
     pools: Mutex<HashMap<PoolKey, CachedPool>>,
     verified_namespaces: Mutex<HashMap<String, Instant>>,
     transport_zones: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    direct_udp_ports: Mutex<HashMap<PoolKey, CachedDirectUdpPorts>>,
     refreshing: Mutex<HashMap<PoolKey, Instant>>,
 }
 
@@ -172,6 +186,64 @@ impl WarmPoolCache {
             );
     }
 
+    /// Stores the live set of allocated direct-UDP Service ports for `(namespace, lb_ip)`.
+    pub(crate) fn store_direct_udp_ports(&self, namespace: &str, lb_ip: &str, used: BTreeSet<u16>) {
+        self.direct_udp_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key(namespace, lb_ip),
+                CachedDirectUdpPorts {
+                    used,
+                    checked_at: Instant::now(),
+                },
+            );
+    }
+
+    /// Picks and locally reserves a free direct-UDP port from the cached
+    /// Service port set when fresh, avoiding a live `GET`+`LIST` on fresh
+    /// creates (#6790). Returns `None` on cold, stale, or full cache so the
+    /// caller reads live.
+    pub(crate) fn reserve_direct_udp_port(
+        &self,
+        namespace: &str,
+        lb_ip: &str,
+        environment_id: &str,
+        start: u16,
+        end: u16,
+    ) -> Option<u16> {
+        let mut guard = self
+            .direct_udp_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get_mut(&key(namespace, lb_ip))?;
+        if entry.checked_at.elapsed() >= DIRECT_UDP_PORTS_TTL {
+            return None;
+        }
+        let port = pick_free_direct_udp_port(environment_id, start, end, &entry.used).ok()?;
+        entry.used.insert(port);
+        Some(port)
+    }
+
+    /// Whether the direct-UDP port cache for `(namespace, lb_ip)` should be
+    /// refreshed in the background.
+    pub(crate) fn direct_udp_ports_need_refresh(&self, namespace: &str, lb_ip: &str) -> bool {
+        self.direct_udp_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(namespace, lb_ip))
+            .is_none_or(|entry| entry.checked_at.elapsed() >= DIRECT_UDP_PORTS_REFRESH_AGE)
+    }
+
+    /// Drops cached direct-UDP Service ports for `namespace` after a Service
+    /// deletion so freed ports are immediately reusable.
+    pub(crate) fn invalidate_direct_udp_ports(&self, namespace: &str) {
+        self.direct_udp_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(ns, _), _| ns != namespace);
+    }
+
     /// Whether a refresh of the pool may start now.
     pub(crate) fn begin_refresh(&self, namespace: &str, pool: &str) -> bool {
         let mut refreshing = self
@@ -191,14 +263,28 @@ impl WarmPoolCache {
 }
 
 /// Reads the pool as `pools::pool_state` does and, when it is claimable,
-/// resolves each ready member's workspace PVC.
+/// resolves each ready member's workspace PVC. Also keeps cached direct-UDP
+/// Service ports warm in the background when `direct_udp_lb_ip` is set.
 pub(crate) async fn refresh_pool(
     cache: &Arc<WarmPoolCache>,
     client: &kube::Client,
     namespace: &str,
     objects: &WarmPoolObjects,
+    direct_udp_lb_ip: Option<&str>,
 ) -> anyhow::Result<()> {
     let sandboxes = SandboxClient::new(client.clone(), namespace);
+    if let Some(lb_ip) = direct_udp_lb_ip.map(str::trim).filter(|ip| !ip.is_empty())
+        && cache.direct_udp_ports_need_refresh(namespace, lb_ip)
+    {
+        let probe = TemplateOpts {
+            direct_udp_lb_enabled: true,
+            direct_udp_lb_ip: lb_ip.to_owned(),
+            ..Default::default()
+        };
+        if let Ok(used) = sandboxes.used_direct_udp_ports(&probe).await {
+            cache.store_direct_udp_ports(namespace, lb_ip, used);
+        }
+    }
     let (pool, template) = sandboxes.warm_pool_objects(&objects.name).await?;
     let current = pool.as_ref().is_some_and(|pool| {
         pool_observed_by_capable_controller(pool)
@@ -245,6 +331,48 @@ pub(crate) async fn refresh_pool(
     }
     cache.store(namespace, &objects.name, &objects.revision, true, cached);
     Ok(())
+}
+
+/// Ensures the access stack for a brand-new create, allocating its direct-UDP
+/// LoadBalancer port from `cache` when fresh so `ensure_access_stack` executes
+/// as one parallel K8s round-trip instead of `GET`+`LIST`+`POST` (#6790).
+pub(crate) async fn ensure_create_access(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    namespace: &str,
+    mut rendering: TemplateOpts,
+) -> anyhow::Result<()> {
+    let sandboxes = SandboxClient::new(client.clone(), namespace);
+    if rendering.direct_udp_lb_enabled && rendering.direct_udp_lb_port == 0 {
+        let lb_ip = rendering.direct_udp_lb_ip.trim().to_owned();
+        if !lb_ip.is_empty() {
+            let (start, end) = direct_udp_port_range(&rendering)?;
+            let port = match cache.reserve_direct_udp_port(
+                namespace,
+                &lb_ip,
+                &rendering.environment_id,
+                start,
+                end,
+            ) {
+                Some(port) => Some(port),
+                None => {
+                    let used = sandboxes.used_direct_udp_ports(&rendering).await?;
+                    cache.store_direct_udp_ports(namespace, &lb_ip, used);
+                    cache.reserve_direct_udp_port(
+                        namespace,
+                        &lb_ip,
+                        &rendering.environment_id,
+                        start,
+                        end,
+                    )
+                }
+            };
+            if let Some(port) = port {
+                rendering.direct_udp_lb_port = i64::from(port);
+            }
+        }
+    }
+    sandboxes.ensure_access_stack(&rendering).await
 }
 
 /// A live, Ready member Sandbox.
@@ -323,5 +451,42 @@ mod tests {
         cache.consume(NS, POOL, "m1");
         assert!(cache.member(NS, POOL, "m1").is_none());
         assert!(!cache.reserve_slot(NS, POOL, "r1"));
+    }
+
+    #[test]
+    fn direct_udp_port_cache_reserves_unique_ports_and_invalidates_on_delete() {
+        let cache = WarmPoolCache::default();
+        // Cold cache returns None and signals refresh needed.
+        assert!(cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
+        assert_eq!(
+            cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002),
+            None
+        );
+
+        cache.store_direct_udp_ports(NS, "203.0.113.10", BTreeSet::from([41001]));
+        assert!(!cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
+
+        let p1 = cache
+            .reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002)
+            .expect("first free port");
+        let p2 = cache
+            .reserve_direct_udp_port(NS, "203.0.113.10", "env-b", 41000, 41002)
+            .expect("second free port");
+        assert_ne!(p1, 41001);
+        assert_ne!(p2, 41001);
+        assert_ne!(p1, p2);
+        // Range exhausted returns None so caller falls back to live LIST.
+        assert_eq!(
+            cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-c", 41000, 41002),
+            None
+        );
+
+        // Deleting a Service invalidates that namespace's cached ports.
+        cache.invalidate_direct_udp_ports(NS);
+        assert!(cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
+        assert_eq!(
+            cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002),
+            None
+        );
     }
 }

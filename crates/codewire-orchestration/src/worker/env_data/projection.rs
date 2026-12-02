@@ -23,7 +23,9 @@ use codewire_project::{
 // Claude Code's subscription mode, in which the broker injects the stored
 // token. A credential's kind never changes, so this is as immutable as the
 // revision's slots; it is client configuration, not authority.
-pub(super) const ENVIRONMENT_QUERY: &str = r#"
+macro_rules! environment_query_sql {
+    () => {
+        r#"
     SELECT e.id, e.org_id, e.preset_id, e.type, e.state, e.desired_state,
            e.external_cleanup_completed_at,
            e.state IN ('pending', 'creating') AND e.retry_count = 0
@@ -89,7 +91,15 @@ pub(super) const ENVIRONMENT_QUERY: &str = r#"
         ON r.profile_id = b.profile_id AND r.revision = b.profile_revision
     LEFT JOIN platform_access_profiles AS p ON p.id = r.profile_id
     WHERE e.id = $1
-"#;
+"#
+    };
+}
+
+pub(super) const ENVIRONMENT_QUERY: &str = environment_query_sql!();
+pub(super) const ENVIRONMENT_QUERY_FOR_UPDATE: &str =
+    concat!(environment_query_sql!(), " FOR UPDATE OF e");
+pub(super) const ENVIRONMENT_QUERY_FOR_NO_KEY_UPDATE: &str =
+    concat!(environment_query_sql!(), " FOR NO KEY UPDATE OF e");
 
 pub(super) struct ProjectionCapture {
     pub creator: Option<String>,

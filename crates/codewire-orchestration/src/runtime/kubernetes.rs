@@ -147,9 +147,19 @@ impl KubernetesDriver {
         let cache = self.warm_pool_cache.clone();
         let client = self.client.clone();
         let namespace = placement.namespace.clone();
+        let direct_udp_lb_ip = self
+            .rendering
+            .direct_udp_lb_enabled
+            .then(|| self.rendering.direct_udp_lb_ip.clone());
         tokio::spawn(async move {
-            if let Err(error) =
-                warm_pool_cache::refresh_pool(&cache, &client, &namespace, &desired.objects).await
+            if let Err(error) = warm_pool_cache::refresh_pool(
+                &cache,
+                &client,
+                &namespace,
+                &desired.objects,
+                direct_udp_lb_ip.as_deref(),
+            )
+            .await
             {
                 tracing::debug!(pool = %desired.objects.name, error = %error, "warm pool cache refresh failed");
             }
@@ -1384,6 +1394,21 @@ impl RuntimeAccess for KubernetesDriver {
             .await
     }
 
+    async fn ensure_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render(intent)?;
+        warm_pool_cache::ensure_create_access(
+            &self.warm_pool_cache,
+            &self.client,
+            &placement.namespace,
+            rendering,
+        )
+        .await
+    }
+
     async fn reapply_broker_policy(
         &self,
         placement: &Placement,
@@ -1399,7 +1424,10 @@ impl RuntimeAccess for KubernetesDriver {
     ) -> anyhow::Result<()> {
         self.sandbox_client(placement)
             .delete_access_stack(environment_id)
-            .await
+            .await?;
+        self.warm_pool_cache
+            .invalidate_direct_udp_ports(&placement.namespace);
+        Ok(())
     }
 
     async fn wait_access_ready(

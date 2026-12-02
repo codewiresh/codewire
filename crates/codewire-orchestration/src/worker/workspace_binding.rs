@@ -32,7 +32,7 @@ use sqlx::{PgConnection, PgPool};
 use super::WorkerContext;
 use super::activity_authority::{ActivityAuthority, await_external_mutation, is_authority_lost};
 use super::create::SandboxWorkerCfg;
-use super::env_data::{BackendRow, EnvironmentRow, load_environment, load_environment_in};
+use super::env_data::{BackendRow, EnvironmentRow, load_environment};
 use super::env_log::emit_authoritative_environment_log_for_states;
 use super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
 use super::start_timing::{record_create_milestone, start_profile};
@@ -156,13 +156,15 @@ pub(crate) enum WriteRefused {
     PvcMismatch,
 }
 
-/// namespace, claim UID, organization, binding pointer, workspace PVC UID.
+/// namespace, claim UID, organization, binding pointer, workspace PVC UID,
+/// and whether a live binding row exists for this environment.
 type LockedBackendRow = (
     String,
     Option<String>,
     String,
     Option<String>,
     Option<String>,
+    bool,
 );
 
 /// Records `record` inside the caller's transaction, which must already hold
@@ -174,7 +176,9 @@ pub(crate) async fn write_binding(
     record: &BindingRecord,
 ) -> anyhow::Result<WriteOutcome> {
     let backend: Option<LockedBackendRow> = sqlx::query_as(
-        "SELECT b.namespace, b.sandbox_claim_uid, e.org_id, b.pod_uid, b.workspace_pvc_uid
+        "SELECT b.namespace, b.sandbox_claim_uid, e.org_id, b.pod_uid, b.workspace_pvc_uid,
+                EXISTS(SELECT 1 FROM sandbox_workspace_bindings sb
+                        WHERE sb.environment_id = b.environment_id AND sb.released_at IS NULL)
                FROM sandbox_environment_backend b
                JOIN environments e ON e.id = b.environment_id
               WHERE b.environment_id = $1
@@ -183,7 +187,9 @@ pub(crate) async fn write_binding(
     .bind(&record.environment_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((namespace, claim_uid, organization, pointer, recorded_pvc)) = backend else {
+    let Some((namespace, claim_uid, organization, pointer, recorded_pvc, has_live_binding)) =
+        backend
+    else {
         return Err(WriteRefused::BackendChanged.into());
     };
     if namespace != record.namespace
@@ -229,40 +235,21 @@ pub(crate) async fn write_binding(
         Some((_, false)) => {}
         None => {
             // The partial unique index allows one live binding per
-            // environment, so release the previous one first.
-            sqlx::query(
-                "UPDATE sandbox_workspace_bindings SET released_at = GREATEST(now(), bound_at)
-                  WHERE environment_id = $1 AND released_at IS NULL",
-            )
-            .bind(&record.environment_id)
-            .execute(&mut *tx)
-            .await?;
-            let inserted: Option<(String,)> = sqlx::query_as(
-                "INSERT INTO sandbox_workspace_bindings
-                    (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
-                     workspace_pvc_uid, operation_generation, projection_selection_sha256,
-                     managed_credential_clients, credential_scope)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                 ON CONFLICT (pod_uid) DO NOTHING
-                 RETURNING pod_uid",
-            )
-            .bind(&record.pod_uid)
-            .bind(&record.environment_id)
-            .bind(&record.namespace)
-            .bind(&record.pod_name)
-            .bind(&record.claim_uid)
-            .bind(&record.sandbox_uid)
-            .bind(&record.workspace_pvc_uid)
-            .bind(record.operation_generation)
-            .bind(&record.projection_selection_sha256)
-            .bind(&record.managed_credential_clients)
-            .bind(record.credential_scope.as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if inserted.is_none() {
+            // environment, so release any existing live row first.
+            if has_live_binding {
+                sqlx::query(
+                    "UPDATE sandbox_workspace_bindings SET released_at = GREATEST(now(), bound_at)
+                      WHERE environment_id = $1 AND released_at IS NULL",
+                )
+                .bind(&record.environment_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if !fast_bind::insert_fresh_binding_and_notify(&mut *tx, record).await? {
                 // A concurrent insert won; the caller's transaction rolls back.
                 return Err(WriteRefused::BoundElsewhere.into());
             }
+            return Ok(WriteOutcome::Recorded);
         }
     }
     sqlx::query(
@@ -1022,13 +1009,12 @@ async fn record_workspace_binding_with_notify(
             return Err(reason.into());
         }
     };
-    let mut guard = authority.begin_external_mutation(states).await?;
+    let (mut guard, current) = authority.begin_external_mutation_with_env(states).await?;
     let outcome = await_external_mutation(async {
         // A Pod-scope capture must still equal the environment row this
         // fenced transaction locked: the selection can be republished within
         // one operation generation.
         if checked.record.credential_scope == WorkspaceCredentialScope::Pod {
-            let current = load_environment_in(guard.transaction(), &env.id).await?;
             let recaptured = pod_scope_capture(&current);
             anyhow::ensure!(
                 recaptured.as_ref().is_some_and(|recaptured| {

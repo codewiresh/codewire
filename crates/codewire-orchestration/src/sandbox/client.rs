@@ -3821,21 +3821,13 @@ impl SandboxClient {
 
         let (start, end) = direct_udp_port_range(opts)?;
         let used = used_res?;
-        let width = u32::from(end) - u32::from(start) + 1;
-        let mut hasher = Crc32Hasher::new();
-        hasher.update(opts.environment_id.as_bytes());
-        let offset = hasher.finalize() % width;
-        for step in 0..width {
-            let port = u32::from(start) + ((offset + step) % width);
-            let port = u16::try_from(port).expect("port range is u16");
-            if !used.contains(&port) {
-                return Ok(port);
-            }
-        }
-        anyhow::bail!("no free direct UDP LoadBalancer ports in configured range {start}-{end}")
+        pick_free_direct_udp_port(&opts.environment_id, start, end, &used)
     }
 
-    async fn used_direct_udp_ports(&self, opts: &TemplateOpts) -> anyhow::Result<BTreeSet<u16>> {
+    pub(crate) async fn used_direct_udp_ports(
+        &self,
+        opts: &TemplateOpts,
+    ) -> anyhow::Result<BTreeSet<u16>> {
         let ip = opts.direct_udp_lb_ip.trim();
         let list = self
             .services()
@@ -3954,7 +3946,27 @@ fn delete_params_for_observed_uid(uid: &str) -> DeleteParams {
     }
 }
 
-fn direct_udp_port_range(opts: &TemplateOpts) -> anyhow::Result<(u16, u16)> {
+pub(crate) fn pick_free_direct_udp_port(
+    environment_id: &str,
+    start: u16,
+    end: u16,
+    used: &BTreeSet<u16>,
+) -> anyhow::Result<u16> {
+    let width = u32::from(end) - u32::from(start) + 1;
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(environment_id.as_bytes());
+    let offset = hasher.finalize() % width;
+    for step in 0..width {
+        let port = u32::from(start) + ((offset + step) % width);
+        let port = u16::try_from(port).expect("port range is u16");
+        if !used.contains(&port) {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("no free direct UDP LoadBalancer ports in configured range {start}-{end}")
+}
+
+pub(crate) fn direct_udp_port_range(opts: &TemplateOpts) -> anyhow::Result<(u16, u16)> {
     let start = if opts.direct_udp_lb_port_start == 0 {
         DEFAULT_DIRECT_UDP_LB_PORT_START
     } else {

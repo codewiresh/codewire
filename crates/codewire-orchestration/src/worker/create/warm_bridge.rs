@@ -135,19 +135,19 @@ pub(super) struct WarmAccessAndBridge {
 /// `run_environment_create`.
 pub(super) async fn start_create_access_and_bridge(
     ctx: &WorkerContext,
-    env_id: &str,
     authority: &ActivityAuthority,
     intent: &RenderingIntent,
     placement: &Placement,
     states: &'static [&'static str],
     claim_path: StartPath,
+    fresh_claim: bool,
 ) -> anyhow::Result<WarmAccessAndBridge> {
     let access_runtime = ctx.runtime.clone();
     let access_authority = authority.clone();
     let access_intent = intent.clone();
     let access_placement = placement.clone();
     let bridge_runtime = ctx.runtime.clone();
-    let bridge_env_id = env_id.to_owned();
+    let bridge_env_id = authority.environment_id().to_owned();
     let bridge_authority = authority.clone();
     let bridge_intent = intent.clone();
     start_access_and_warm_bridge(
@@ -156,13 +156,18 @@ pub(super) async fn start_create_access_and_bridge(
             let Some(runtime_arc) = access_runtime else {
                 return Ok(());
             };
-            super::run_template_mutation(
-                &access_authority,
-                &access_intent,
-                states,
-                runtime_arc.ensure_access(&access_placement, &access_intent),
-            )
-            .await
+            let ensure = async {
+                if fresh_claim {
+                    runtime_arc
+                        .ensure_access_for_create(&access_placement, &access_intent)
+                        .await
+                } else {
+                    runtime_arc
+                        .ensure_access(&access_placement, &access_intent)
+                        .await
+                }
+            };
+            super::run_template_mutation(&access_authority, &access_intent, states, ensure).await
         },
         move |recorded| async move {
             if let Some(runtime_arc) = bridge_runtime {
