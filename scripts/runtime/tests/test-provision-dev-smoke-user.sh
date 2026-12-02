@@ -11,6 +11,7 @@ chmod 0700 "$TEST_TMP"
 readonly OLD_KEY="cw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 readonly CANDIDATE_KEY="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly CONCURRENT_KEY="cw_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+readonly REHEARSAL_PASSWORD="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE"
 readonly EMAIL="codewire-dev-smoke@codewire-dev.sh"
 readonly SMOKE_PATH="apps/codewire/dev/ci-smoke"
 readonly REHEARSAL_PATH="apps/codewire/dev/ci-billing-rehearsal"
@@ -33,9 +34,9 @@ fail() { printf 'dev smoke provisioning tests: %s\n' "$*" >&2; exit 1; }
 assert_redacted() {
   local file="$1" marker
   [[ -f "$file" ]] || return 0
-  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY"; do
+  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY" "$REHEARSAL_PASSWORD"; do
     if grep -F "$marker" "$file" >/dev/null; then
-      fail 'API-key fixture reached output'
+      fail 'secret fixture reached output'
     fi
   done
 }
@@ -186,9 +187,15 @@ prepare_case() {
     else
       printf '1' >"$dir/state/active-keys"
     fi
-    jq -n --arg apiKey "$OLD_KEY" --arg userEmail "$EMAIL" \
-      '{data:{metadata:{version:7},data:{apiKey:$apiKey,userEmail:$userEmail}}}' \
-      >"$dir/state/openbao.json"
+    if [[ "${CASE_WITH_PASSWORD:-false}" == true ]]; then
+      jq -n --arg apiKey "$OLD_KEY" --arg password "$REHEARSAL_PASSWORD" --arg userEmail "$EMAIL" \
+        '{data:{metadata:{version:7},data:{apiKey:$apiKey,password:$password,userEmail:$userEmail}}}' \
+        >"$dir/state/openbao.json"
+    else
+      jq -n --arg apiKey "$OLD_KEY" --arg userEmail "$EMAIL" \
+        '{data:{metadata:{version:7},data:{apiKey:$apiKey,userEmail:$userEmail}}}' \
+        >"$dir/state/openbao.json"
+    fi
   fi
   make_fake_tools "$dir/bin"
 }
@@ -289,6 +296,15 @@ CASE_DOCUMENT=absent CASE_OPENBAO_PATH="$REHEARSAL_PATH" CASE_ORG_SLUG="$REHEARS
   "${REHEARSAL_ARGS[@]}" --create-document
 CASE_OPENBAO_PATH="$REHEARSAL_PATH" CASE_ORG_SLUG="$REHEARSAL_SLUG" \
   run_case rehearsal_rotate success success "$success_events" '' "${REHEARSAL_ARGS[@]}"
+# Rotating ci-billing-rehearsal preserves its existing password field (#5688),
+# while ci-smoke still rejects any password field.
+CASE_WITH_PASSWORD=true CASE_OPENBAO_PATH="$REHEARSAL_PATH" CASE_ORG_SLUG="$REHEARSAL_SLUG" \
+  run_case rehearsal_rotate_with_password success success "$success_events" '' "${REHEARSAL_ARGS[@]}"
+jq -e --arg key "$CANDIDATE_KEY" --arg password "$REHEARSAL_PASSWORD" \
+  '.data.data.apiKey == $key and .data.data.password == $password' \
+  "$TEST_TMP/rehearsal_rotate_with_password/state/openbao.json" >/dev/null ||
+  fail 'rehearsal rotation did not preserve existing password field'
+CASE_WITH_PASSWORD=true run_case smoke_with_password success failure 'bao-get' 'unexpected shape'
 CASE_OPENBAO_PATH="$REHEARSAL_PATH" CASE_ORG_SLUG="$REHEARSAL_SLUG" \
   run_case rehearsal_create_existing success failure 'bao-get' \
   "OpenBao $REHEARSAL_PATH already exists; rerun without --create-document" \

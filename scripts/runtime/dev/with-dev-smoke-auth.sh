@@ -122,9 +122,13 @@ fi
 openbao_access_revoke "$AUTH_TMPDIR" "$OPENBAO_ADDR" ||
   die 'the OpenBao token was not confirmed revoked; the command does not run'
 
-jq -e '
+jq -e --arg path "$OPENBAO_PATH" '
   (.data.metadata.version | type == "number" and . > 0) and
-  (.data.data | type == "object" and keys == ["apiKey", "userEmail"]) and
+  (.data.data | type == "object" and
+    (keys == ["apiKey", "userEmail"] or
+      ($path == "apps/codewire/dev/ci-billing-rehearsal" and
+        keys == ["apiKey", "password", "userEmail"] and
+        (.password | type == "string" and test("^[A-Za-z0-9_-]{43}$"))))) and
   (.data.data.apiKey | type == "string" and test("^cw_[0-9a-f]{64}$")) and
   (.data.data.userEmail | type == "string" and
     test("^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$"))

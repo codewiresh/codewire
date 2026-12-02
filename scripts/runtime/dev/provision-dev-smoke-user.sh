@@ -264,9 +264,13 @@ fetch_openbao_document() {
     fi
     die "unable to read the canonical Dev document $OPENBAO_PATH; protected output suppressed"
   fi
-  jq -e '
+  jq -e --arg path "$OPENBAO_PATH" --arg rehearsal "$REHEARSAL_OPENBAO_PATH" '
     (.data.metadata.version | type == "number" and . > 0) and
-    (.data.data | type == "object" and keys == ["apiKey", "userEmail"]) and
+    (.data.data | type == "object" and
+      (keys == ["apiKey", "userEmail"] or
+        ($path == $rehearsal and
+          keys == ["apiKey", "password", "userEmail"] and
+          (.password | type == "string" and test("^[A-Za-z0-9_-]{43}$"))))) and
     (.data.data.apiKey | type == "string" and test("^cw_[0-9a-f]{64}$")) and
     (.data.data.userEmail | type == "string" and
       test("^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$"))
@@ -392,9 +396,17 @@ awk 'NR == 1 && /^cw_[0-9a-f]{64}$/ { ok=1; next } { ok=0; exit }
 candidate_key="$(awk 'NR == 1 { print; exit }' "$KEY_FILE")"
 CANDIDATE_HASH="$(printf '%s' "$candidate_key" | sha256sum | awk '{print $1}')"
 [[ "$CANDIDATE_HASH" =~ ^[0-9a-f]{64}$ ]] || die 'candidate fingerprint failed'
-jq -n --rawfile apiKey "$KEY_FILE" --arg userEmail "$SMOKE_EMAIL" '
-  {apiKey: ($apiKey | rtrimstr("\n")), userEmail: $userEmail}
-' >"$CANDIDATE_PAYLOAD"
+if [[ "$CREATE_DOCUMENT" == false && "$OPENBAO_PATH" == "$REHEARSAL_OPENBAO_PATH" ]] &&
+  jq -e '.data.data | has("password")' "$OLD_DOCUMENT" >/dev/null; then
+  jq -n --rawfile apiKey "$KEY_FILE" --arg userEmail "$SMOKE_EMAIL" \
+    --slurpfile old "$OLD_DOCUMENT" '
+    {apiKey: ($apiKey | rtrimstr("\n")), password: $old[0].data.data.password, userEmail: $userEmail}
+  ' >"$CANDIDATE_PAYLOAD"
+else
+  jq -n --rawfile apiKey "$KEY_FILE" --arg userEmail "$SMOKE_EMAIL" '
+    {apiKey: ($apiKey | rtrimstr("\n")), userEmail: $userEmail}
+  ' >"$CANDIDATE_PAYLOAD"
+fi
 
 # In create mode old_version is 0: OpenBao writes only if the path is absent.
 log 'CAS-publishing the candidate to canonical OpenBao'

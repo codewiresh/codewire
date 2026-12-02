@@ -10,6 +10,7 @@ chmod 0700 "$TEST_TMP"
 
 readonly API_KEY="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly EMAIL="smoke-user-sensitive@example.test"
+readonly PASSWORD_FIXTURE="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE"
 readonly STALE_API_KEY="cw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 readonly BAO_TOKEN_FIXTURE="synthetic-bao-token-4060"
 readonly STALE_EMAIL="stale-smoke-sensitive@example.test"
@@ -22,7 +23,7 @@ fail() { printf 'with-dev-smoke-auth tests: %s\n' "$*" >&2; exit 1; }
 assert_redacted() {
   local file="$1" marker
   [[ -f "$file" ]] || return 0
-  for marker in "$API_KEY" "$EMAIL" "$STALE_API_KEY" "$STALE_EMAIL" "$BAO_TOKEN_FIXTURE"; do
+  for marker in "$API_KEY" "$EMAIL" "$PASSWORD_FIXTURE" "$STALE_API_KEY" "$STALE_EMAIL" "$BAO_TOKEN_FIXTURE"; do
     if grep -F "$marker" "$file" >/dev/null; then
       fail 'sensitive fixture reached output'
     fi
@@ -46,6 +47,7 @@ case "$MOCK_MODE" in
   permission) printf 'permission denied (status code: 403)\n' >&2; exit 2 ;;
   wrong_shape) printf '%s\n' '{"data":{"metadata":{"version":1},"data":[]}}' ;;
   extra_field) printf '%s\n' '{"data":{"metadata":{"version":1},"data":{"apiKey":"cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","userEmail":"smoke-user-sensitive@example.test","other":"x"}}}' ;;
+  with_password|smoke_with_password) printf '%s\n' '{"data":{"metadata":{"version":4},"data":{"apiKey":"cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","password":"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE","userEmail":"smoke-user-sensitive@example.test"}}}' ;;
   invalid_key) printf '%s\n' '{"data":{"metadata":{"version":1},"data":{"apiKey":"bad","userEmail":"smoke-user-sensitive@example.test"}}}' ;;
   invalid_email) printf '%s\n' '{"data":{"metadata":{"version":1},"data":{"apiKey":"cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","userEmail":"bad"}}}' ;;
   *) printf '%s\n' '{"data":{"metadata":{"version":3},"data":{"apiKey":"cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","userEmail":"smoke-user-sensitive@example.test"}}}' ;;
@@ -195,6 +197,11 @@ CASE_OPENBAO_PATH=apps/codewire/dev/ci-billing-rehearsal run_case rehearsal_path
   --openbao-path apps/codewire/dev/ci-billing-rehearsal
 grep -F 'loaded the two Dev identity values from canonical OpenBao apps/codewire/dev/ci-billing-rehearsal' \
   "$TEST_TMP/rehearsal_path/err" >/dev/null || fail 'rehearsal_path did not name the document it read'
+# ci-billing-rehearsal may also hold a password field for session-only billing
+# calls (#5688), while ci-smoke continues to refuse any extra field.
+CASE_OPENBAO_PATH=apps/codewire/dev/ci-billing-rehearsal run_case with_password success '' 1 \
+  --openbao-path apps/codewire/dev/ci-billing-rehearsal
+run_case smoke_with_password failure 'unexpected shape'
 run_case prod_path failure 'OpenBao path must be apps/codewire/dev/<lowercase-slug>' 0 \
   --openbao-path apps/codewire/prod/ci-smoke
 run_case traversal_path failure 'OpenBao path must be apps/codewire/dev/<lowercase-slug>' 0 \
