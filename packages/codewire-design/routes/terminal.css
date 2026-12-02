@@ -66,6 +66,20 @@
 .cw-durable-terminal > .cw-sandbox-notice { grid-row: 6; grid-column: 1; z-index: 2; }
 .cw-durable-terminal > .cw-sandbox-notice[data-kind="banner"] { grid-row: 1; }
 .cw-durable-terminal:has(> .cw-sandbox-notice:not([hidden], [data-kind="banner"])) > .cw-terminal-empty { display: none; }
+/* Cryo-Frost suspend layer and minimal Resume screen (#6945): explicit row/col
+   end lines keep the absolutely positioned layer locked to the viewport cell. */
+.cw-durable-terminal > .cw-suspend-fx { position: absolute; inset: 0; grid-row: 6 / 7; grid-column: 1 / 2; z-index: 3; overflow: hidden; background: var(--bg-base); pointer-events: none; }
+.cw-durable-terminal > .cw-suspend-fx[hidden] { display: none; }
+.cw-suspend-fx-canvas { display: block; width: 100%; height: 100%; }
+.cw-durable-terminal > .cw-suspend-overlay { position: absolute; inset: 0; grid-row: 6 / 7; grid-column: 1 / 2; z-index: 4; display: grid; place-content: center; justify-items: center; gap: var(--space-3); padding: var(--space-6) var(--space-4); background: var(--bg-base); text-align: center; opacity: 0; transition: opacity 220ms ease; }
+.cw-durable-terminal > .cw-suspend-overlay[hidden] { display: none; }
+.cw-durable-terminal > .cw-suspend-overlay[data-visible="true"] { opacity: 1; }
+.cw-durable-terminal:has(> .cw-suspend-fx:not([hidden])) > .cw-suspend-overlay { background: transparent; }
+.cw-durable-terminal[data-suspend-stage] > :is(.cw-terminal-panels, .cw-desktop, .cw-terminal-empty) { visibility: hidden; }
+.cw-suspend-play-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); flex: none; }
+.cw-suspend-meta { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-tight); }
+.cw-suspend-error { max-inline-size: var(--measure); margin: 0; text-align: start; }
+.cw-suspend-error[hidden] { display: none; }
 
 /* Tabs scroll inside the bar, never the page. New terminal stays in reach
    after the last tab, and the terminal menu stays at the end. */
@@ -180,6 +194,7 @@
   [data-state="completed"] > .cw-setup-row .cw-setup-mark-check { animation: none; stroke-dashoffset: 0; fill-opacity: 1; }
   .cw-setup-window { scroll-behavior: auto; }
   .cw-setup-bar > span { transition: none; }
+  .cw-suspend-overlay { transition: none; }
 }
 /* While the list or a centred message shows, the page says that one thing:
    no tab bar and no session line. */

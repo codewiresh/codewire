@@ -56,6 +56,7 @@ pub(crate) const TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/terminal-v1.js";
 pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-terminal-v3.js";
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
 pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v7.js";
+pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v1.js";
 pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v8.js";
 pub(crate) const SANDBOX_RESIZE_SCRIPT_PATH: &str = "/assets/codewire/sandbox-resize-v3.js";
 /// The Billing page's card form, over Stripe's Payment Element (#4750).
@@ -152,6 +153,8 @@ const TERMINAL_PROTOCOL_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/terminal-protocol.js");
 const TERMINAL_READINESS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/terminal-readiness.js");
+const SUSPEND_SCREEN_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/suspend-screen.js");
 const SETUP_PROGRESS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/setup-progress.js");
 const SANDBOX_RESIZE_SCRIPT: &str =
@@ -301,6 +304,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         TERMINAL_READINESS_SCRIPT_PATH,
         JS,
         TERMINAL_READINESS_SCRIPT.as_bytes(),
+    ),
+    (
+        SUSPEND_SCREEN_SCRIPT_PATH,
+        JS,
+        SUSPEND_SCREEN_SCRIPT.as_bytes(),
     ),
     (
         SETUP_PROGRESS_SCRIPT_PATH,
@@ -982,6 +990,14 @@ mod tests {
                 "data-home-tab-template",
                 "data-desktop-tab-template",
                 "data-agent-tab-template",
+                "data-suspend-fx",
+                "data-suspend-fx-canvas",
+                "data-suspend-overlay",
+                "data-suspend-resume",
+                "data-suspend-meta",
+                "data-suspend-error",
+                "Resume Sandbox",
+                "#icon-play",
                 // The empty state's text and the Retry beside a failure.
                 "<div class=\"cw-terminal-empty\" data-terminal-empty-state><p role=\"status\" data-terminal-empty>",
                 "<button class=\"cw-button cw-button--outline cw-button--small\" type=\"button\" data-terminal-retry hidden>Retry</button>",

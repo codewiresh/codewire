@@ -202,6 +202,23 @@ waiting for an idle timeout, and any operator may wake it explicitly:
   - stopped: refused with `invalid_state` directing the user to `cw start`;
   - non-`standard` runtime: refused with `suspend_unsupported`;
   - local VM: refused with a message directing the user to `cw start`.
+- **Dashboard Sandbox workspace (`#6945`):**
+  - clicking **Suspend** from the Sandbox's overflow menu runs in-place without
+    reloading the page: it captures the live workspace viewport, detaches
+    terminal and desktop transports so nothing immediately wakes the VM, calls
+    `SuspendEnvironment`, and animates a Cryo-Frost dissolve over the viewport;
+  - while `suspended` is true (whether suspended live or opened cold while
+    already suspended), `durable-terminal.js` and `desktop-viewer.js` do not
+    connect or query the daemon, keeping the VM asleep; the viewport presents
+    a minimal centered **Resume Sandbox** button (with a bare play icon, no
+    card/box) and a quiet `Paused …` timestamp beneath it;
+  - clicking **Resume Sandbox** keeps keyboard focus (`aria-disabled="true"`),
+    calls `ResumeEnvironment`, waits for readiness (`!suspended`), reconnects
+    the active workspace tab, undissolves the Cryo-Frost layer, and restores
+    focus to the active terminal or composer so the user can type immediately;
+  - under `prefers-reduced-motion: reduce` (or when WebGL is unavailable), the
+    state swaps cleanly without shader motion; without JavaScript, the native
+    Suspend and Resume forms still submit with their existing redirect flow.
 
 Idle stop keeps its own clock. A suspended Sandbox that reaches its idle
 stop timeout is stopped as above, and the stop resumes the VM first so the

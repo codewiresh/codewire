@@ -599,7 +599,12 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
             .await
             .unwrap();
         assert!(detail_html.contains("data-sandbox-state data-tone=\"neutral\">suspended</span>"));
-        assert!(detail_html.contains("Processes and open files are paused in memory."));
+        assert!(detail_html.contains("data-terminal-suspended=\"true\""));
+        assert!(detail_html.contains("data-suspend-overlay data-visible=\"true\""));
+        assert!(detail_html.contains("data-suspend-resume"));
+        assert!(detail_html.contains("#icon-play"));
+        assert!(detail_html.contains(">Resume Sandbox</span>"));
+        assert!(detail_html.contains("data-suspend-meta>Paused "));
     }
 
     // Hibernated standard Sandbox: pill reads hibernated, restore-on-Start shown, Snapshot & Fork offered.
@@ -664,4 +669,63 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
             assert!(!list_html.contains(forbidden), "unexpected {forbidden}");
         }
     }
+}
+
+#[tokio::test]
+async fn suspend_and_resume_return_no_store_json_when_requested_and_preserve_csrf() {
+    let (upstream, calls) = mock_upstream("running").await;
+    let dashboard = serve(crate::app(test_config(&upstream.origin))).await;
+    let client = http_client();
+    let csrf = crate::security::new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}");
+
+    // Bad CSRF still returns 403 JSON without touching upstream.
+    let bad_csrf = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/suspend",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "application/json")
+        .form(&[("_csrf", "wrong"), ("environment_id", SANDBOX)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        bad_csrf.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    // Valid JSON suspend & resume return 200 OK JSON without a 303 redirect.
+    for (action, expected_status) in [("suspend", "suspended"), ("resume", "resumed")] {
+        let resp = client
+            .post(format!(
+                "{}/synthetic/_actions/sandboxes/{action}",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT, "application/json")
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("environment_id", SANDBOX),
+                ("return_to", "detail"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{action}");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], expected_status);
+    }
+
+    let seen = calls.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.ends_with("/SuspendEnvironment")));
+    assert!(seen.iter().any(|p| p.ends_with("/ResumeEnvironment")));
 }

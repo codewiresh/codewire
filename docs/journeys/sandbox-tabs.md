@@ -20,6 +20,7 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
 | `sandbox-tabs-desktop` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-composer` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-streaming` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
 
 ## `sandbox-tabs-home`: Tab Home Page on empty Sandbox and `+`
 
@@ -112,4 +113,28 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
   - closing an Agent tab calls `EventSource.close()` so the server detaches the upstream session stream promptly;
   - every `/_fragments/agents*`, `/_actions/agents/*`, and `/_events/agents/*` route rejects organizations with `agent_chat == false` with `403`.
 - **Gotchas:** managed `pi` execution wires up in Slice 4; selecting it keeps the honest fallback notice directing the user to a Terminal tab.
+- **Observed:** not yet observed.
+
+## `sandbox-tabs-suspend-screen`: Cryo-Frost suspend screen and explicit Resume flow
+
+- **Entry points:** a running `standard` hosted Sandbox's workspace page → `More actions` → **Suspend**, and the suspended viewport's **Resume Sandbox** button (#6945).
+- **States to exercise:**
+  - clicking **Suspend** while a Terminal, Agent, or Desktop tab is open (in-place suspend, no full-page reload, Cryo-Frost dissolve over the viewport);
+  - remaining suspended without terminal/desktop reconnects waking the VM;
+  - opening an already-suspended Sandbox cold (clean minimal **Resume Sandbox** button + `Paused …` line, zero terminal WebSocket or `/desktop` requests);
+  - clicking **Resume Sandbox** (focus preserved on the button with `aria-disabled="true"` while resuming, Cryo-Frost undissolves once ready, active terminal reconnects and takes focus for typing);
+  - Resume failure (inline error alert shown beneath `Paused …`, focus stays on **Resume Sandbox** for retry);
+  - `prefers-reduced-motion: reduce`, light and dark themes, desktop (1440 px) and mobile (390 px).
+- **Driving it:**
+  1. Open a running `standard` Sandbox with an active Terminal tab and run a command.
+  2. Open `More actions` and click **Suspend**.
+  3. Verify the page stays in place (no reload), the terminal WebSocket closes without reconnecting, the viewport freezes through the Cryo-Frost canvas layer, the status pill reads `suspended`, and the viewport shows only a centered **Resume Sandbox** button (bare play icon, no box) with quiet `Paused …` text below it.
+  4. Reload the page while suspended; verify no terminal session list, terminal WebSocket, or `/desktop` request fires, keeping the Sandbox suspended.
+  5. Click **Resume Sandbox**; verify the button stays focused while resuming, the Sandbox wakes, Cryo-Frost clears, the terminal reconnects, and typing works immediately.
+- **Proof:**
+  - zero terminal WebSocket or `/desktop` requests while `lifecycle.suspended === true`, both after live Suspend and on cold reload;
+  - **Resume Sandbox** uses a bare play icon (`#icon-play`) with symmetric horizontal spacing and `capitalsOffset` within 0.75 px at 1440 px and 390 px, and no surrounding card box;
+  - focus remains on **Resume Sandbox** during held Resume requests (success and error) and moves to the resumed terminal once ready;
+  - zero CSP violations under `style-src-attr 'none'`.
+- **Gotchas:** non-`standard` Sandboxes (`commodity`, `confidential`) do not offer Suspend or Resume.
 - **Observed:** not yet observed.

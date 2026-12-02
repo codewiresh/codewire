@@ -618,8 +618,8 @@ mod tests {
         assert_eq!(lifecycle["lifecycle"]["hibernateEligible"], true);
         assert_eq!(lifecycle["lifecycle"]["snapshotEligible"], false);
         assert_eq!(lifecycle["lifecycle"]["forkEligible"], true);
-        assert_eq!(lifecycle["notice"]["action"], "resume");
-        assert_eq!(lifecycle["notice"]["label"], "Resume");
+        assert_eq!(lifecycle["notice"]["kind"], "none");
+        assert_eq!(lifecycle["notice"]["action"], "");
         assert!(serde_json::to_vec(&lifecycle).unwrap().len() <= 2048);
 
         for fields in [

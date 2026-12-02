@@ -28,6 +28,7 @@
   <symbol id="icon-sort-asc" viewBox="0 0 24 24"><path d="m3 8 4-4 4 4M7 4v16M21 16h-8M18 11h-5"/></symbol>
   <symbol id="icon-auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none"/></symbol>
   <symbol id="icon-log-out" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+  <symbol id="icon-play" viewBox="0 0 12 12" fill="currentColor" stroke="none"><path d="M2.2 1.3a.7.7 0 0 1 1.07-.6l7.5 4.7a.7.7 0 0 1 0 1.2l-7.5 4.7a.7.7 0 0 1-1.07-.6V1.3Z"/></symbol>
   <symbol id="icon-play-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m10 8.5 5 3.5-5 3.5Z"/></symbol>
   <symbol id="icon-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
   <symbol id="icon-expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>

@@ -112,9 +112,19 @@
     // Deletion is final: once observed, the page stops asking for status.
     let deleted = false;
     const notice = root.querySelector("[data-sandbox-notice]");
+    const suspendOverlay = root.querySelector("[data-suspend-overlay]");
+    const suspendResumeBtn = root.querySelector("[data-suspend-resume]");
+    const suspendResumeLabel = root.querySelector("[data-suspend-resume-label]");
+    const suspendMeta = root.querySelector("[data-suspend-meta]");
+    const suspendError = root.querySelector("[data-suspend-error]");
+    const suspendScreen = globalThis.CodewireSuspendScreen?.mount(root) || null;
+    let suspendFlow = "idle"; // "idle" | "suspending" | "resuming"
+    let suspendedLiveAt = "";
+    let wasRunningUnpaused = false;
     const dismissedKey = `codewire:sandbox-notice-dismissed:${environmentId}`;
     const messageOffersStart = () => !!notice && !notice.hidden && notice.dataset.kind === "message"
       && notice.querySelector('[data-sandbox-notice-action="start"]')?.hidden === false;
+    const overlayOffersResume = () => !!suspendOverlay && !suspendOverlay.hidden;
     function dismissed(text) {
       try { return localStorage.getItem(dismissedKey) === text; } catch { return false; }
     }
@@ -158,21 +168,63 @@
       heading.dataset.observationAvailable = String(available);
       if (available) {
         const state = heading.querySelector("[data-sandbox-state]");
-        state.textContent = value.lifecycle?.stateLabel || stateLabels[detail.state] || detail.state;
-        state.dataset.tone = detail.tone;
+        state.textContent = suspendFlow === "suspending" ? "suspending…"
+          : suspendFlow === "resuming" ? "resuming…"
+            : value.lifecycle?.stateLabel || stateLabels[detail.state] || detail.state;
+        state.dataset.tone = suspendFlow !== "idle" ? "warning" : detail.tone;
         // A Sandbox being deleted has no actions and no terminal; a deleted
         // one says so and links back. A failed deletion (error) restores
         // the actions that recover it.
         const ending = deletionStates.includes(detail.state);
         deleted = detail.state === "destroyed";
+        const isSuspended = !ending && value.lifecycle?.suspended === true;
         // A server from before the notice sends none; the page keeps what it
         // rendered and the status line below says the rest.
-        if (Object.hasOwn(value, "notice")) showNotice(ending ? NONE : value.notice);
+        if (Object.hasOwn(value, "notice")) showNotice(ending || isSuspended ? NONE : value.notice);
+        if (suspendOverlay) {
+          if (isSuspended) {
+            if (suspendMeta) {
+              if (suspendedLiveAt) suspendMeta.textContent = suspendedLiveAt;
+              else if (!suspendMeta.textContent.trim() || suspendMeta.textContent.trim() === "Paused") {
+                suspendMeta.textContent = detail.lastEvent && detail.lastEvent !== "—"
+                  ? `Paused ${detail.lastEvent}` : "Paused";
+              }
+            }
+            if (!suspendScreen?.isFrozen()) {
+              if (suspendScreen) {
+                if (wasRunningUnpaused) {
+                  suspendScreen.freeze();
+                } else {
+                  suspendScreen.showColdSuspended();
+                }
+              } else {
+                suspendOverlay.hidden = false;
+                suspendOverlay.dataset.visible = "true";
+              }
+            }
+          } else if (suspendFlow === "idle") {
+            suspendedLiveAt = "";
+            if (suspendError) { suspendError.hidden = true; suspendError.textContent = ""; }
+            if (suspendScreen?.isFrozen()) {
+              if (value.running && !ending) {
+                suspendScreen.thaw(() => {
+                  document.dispatchEvent(new CustomEvent("codewire:sandbox-resumed", { detail: { environmentId } }));
+                });
+              } else {
+                suspendScreen.clear();
+              }
+            } else if (!suspendOverlay.hidden) {
+              suspendOverlay.hidden = true;
+              suspendOverlay.dataset.visible = "false";
+            }
+          }
+        }
         const actions = heading.querySelector("[data-sandbox-actions]");
         if (actions) actions.hidden = ending;
         const back = heading.querySelector("[data-sandbox-deleted]");
         if (back) back.hidden = !deleted;
         root.hidden = ending;
+        wasRunningUnpaused = value.running === true && !isSuspended && !ending;
         heading.querySelector("[data-sandbox-last-event]").textContent = detail.lastEvent;
         document.querySelectorAll("[data-sandbox-resources]").forEach((node) => { node.textContent = detail.resources; });
         heading.querySelectorAll("[data-sandbox-lifetime]").forEach((node) => { showDeadline(node, detail); });
@@ -211,13 +263,25 @@
       for (const control of document.querySelectorAll("[data-sandbox-action]")) {
         const action = control.dataset.sandboxAction;
         const life = value?.lifecycle;
-        const eligible = available && !submissionPending && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate"].includes(action))
+        const busyInPlace = suspendFlow !== "idle";
+        const eligible = available && !submissionPending && !busyInPlace && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate"].includes(action))
           && ({ start: detail.startEligible, stop: detail.stopEligible,
           delete: detail.deleteEligible, resize: detail.actionsAllowed && !detail.pending && value.setupRunning !== true,
-          ports: detail.actionsAllowed, connect: value.running && (value.setupComplete || value.setupFailed === true),
+          ports: detail.actionsAllowed, connect: value.running && !life?.suspended && (value.setupComplete || value.setupFailed === true),
           suspend: life?.suspendEligible === true, resume: life?.resumeEligible === true,
           hibernate: life?.hibernateEligible === true, snapshot: life?.snapshotEligible === true,
           fork: life?.forkEligible === true })[action] === true;
+        if (control === suspendResumeBtn) {
+          // Keep keyboard focus on Resume Sandbox while its request runs (#4533, #6945).
+          const waiting = suspendFlow === "resuming";
+          const unusable = !waiting && (!available || submissionPending || life?.resumeEligible !== true);
+          control.disabled = false;
+          control.setAttribute("aria-disabled", String(waiting || unusable));
+          if (waiting) control.setAttribute("aria-busy", "true");
+          else control.removeAttribute("aria-busy");
+          if (suspendResumeLabel) suspendResumeLabel.textContent = waiting ? "Resuming…" : "Resume Sandbox";
+          continue;
+        }
         if (control instanceof HTMLButtonElement) control.disabled = !eligible;
         if (control instanceof HTMLAnchorElement) {
           control.hidden = !eligible;
@@ -226,10 +290,12 @@
         }
         // Keep an open confirmation and its Cancel/Close usable while disabling
         // its stale submit. Only header controls change their visibility, and
-        // the header's Start waits while a centred message offers its own.
+        // the header's Start/Resume wait while the centred viewport offers them.
         if (!control.hasAttribute("data-sandbox-confirm") && settled) {
-          control.hidden = (!eligible && available && !submissionPending)
-            || (action === "start" && messageOffersStart());
+          const inHeader = !!control.closest("[data-sandbox-actions]") && !control.closest("[data-sandbox-menu]");
+          control.hidden = (!eligible && available && !submissionPending && !busyInPlace)
+            || (action === "start" && messageOffersStart())
+            || (action === "resume" && inHeader && (overlayOffersResume() || value?.lifecycle?.suspended === true));
         }
       }
       // Resize waits while setup owns the running Sandbox, as New terminal
@@ -269,7 +335,9 @@
     const report = (available, value) => {
       lastObservation = { available, value };
       observe(available, value);
+      const isSuspended = suspendFlow === "suspending" || value?.lifecycle?.suspended === true;
       lastStatus = { environmentId, available, running: value?.running === true,
+        suspended: isSuspended,
         setupComplete: value?.setupComplete === true, setupRunning: value?.setupRunning === true,
         // Setup failed and nothing owns the Sandbox: terminals open under
         // the failure (#4767).
@@ -400,16 +468,125 @@
     window.addEventListener("focus", () => {
       if (!paused && Date.now() - lastRequest >= 1000) void refresh();
     });
+    async function submitSuspendOrResume(form, action) {
+      const menu = heading?.querySelector("[data-sandbox-menu]");
+      if (menu instanceof HTMLDetailsElement) menu.open = false;
+      const body = new URLSearchParams();
+      for (const [key, val] of new FormData(form).entries()) {
+        if (typeof val === "string") body.append(key, val);
+      }
+
+      if (action === "suspend") {
+        suspendFlow = "suspending";
+        if (suspendError) { suspendError.hidden = true; suspendError.textContent = ""; }
+        const nowLabel = `Paused at ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+        suspendedLiveAt = nowLabel;
+        if (suspendMeta) suspendMeta.textContent = nowLabel;
+        // Capture the live viewport before detaching sockets so Cryo-Frost
+        // freezes the exact current view with zero jump, then pause transports.
+        suspendScreen?.freeze(() => {
+          if (suspendFlow === "idle" && lastObservation?.value?.lifecycle?.suspended) {
+            suspendResumeBtn?.focus({ preventScroll: true });
+          }
+        });
+        if (lastObservation) report(lastObservation.available, lastObservation.value);
+
+        try {
+          const response = await fetch(form.action, {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "error",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: body.toString(),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(typeof payload.message === "string" && payload.message
+              ? payload.message
+              : "Could not suspend this Sandbox. Try again.");
+          }
+          suspendFlow = "idle";
+          await refresh();
+          if (suspendOverlay && !suspendOverlay.hidden) suspendResumeBtn?.focus({ preventScroll: true });
+        } catch (error) {
+          suspendFlow = "idle";
+          suspendedLiveAt = "";
+          suspendScreen?.thaw();
+          const status = heading?.querySelector("[data-sandbox-observation-status]");
+          if (status) {
+            status.textContent = error instanceof Error && error.message
+              ? error.message
+              : "Could not suspend this Sandbox. Try again.";
+            status.hidden = false;
+          }
+          void refresh();
+        }
+        return;
+      }
+
+      // action === "resume"
+      suspendFlow = "resuming";
+      if (suspendError) { suspendError.hidden = true; suspendError.textContent = ""; }
+      if (lastObservation) observe(lastObservation.available, lastObservation.value);
+      try {
+        const response = await fetch(form.action, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: body.toString(),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(typeof payload.message === "string" && payload.message
+            ? payload.message
+            : "Could not resume this Sandbox. Try again.");
+        }
+        suspendFlow = "idle";
+        suspendedLiveAt = "";
+        await refresh();
+      } catch (error) {
+        suspendFlow = "idle";
+        if (suspendError) {
+          suspendError.textContent = error instanceof Error && error.message
+            ? error.message
+            : "Could not resume this Sandbox. Try again.";
+          suspendError.hidden = false;
+        }
+        if (lastObservation) observe(lastObservation.available, lastObservation.value);
+      }
+    }
+
     document.addEventListener("submit", (event) => {
       if (!observesDetail || !(event.target instanceof HTMLFormElement)) return;
       const submit = event.submitter;
       if (!(submit instanceof HTMLButtonElement) || !submit.matches("[data-sandbox-action]")) return;
+      const action = submit.dataset.sandboxAction;
+      if (action === "suspend" || action === "resume") {
+        if (suspendFlow !== "idle" || submissionPending || submit.disabled
+          || submit.getAttribute("aria-disabled") === "true"
+          || heading.dataset.observationAvailable !== "true") {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        void submitSuspendOrResume(event.target, action);
+        return;
+      }
       if (submissionPending || submit.disabled || heading.dataset.observationAvailable !== "true") {
         event.preventDefault();
         return;
       }
       // Review resize only prepares a plan; it is not a lifecycle mutation.
-      if (!["start", "stop", "delete", "suspend", "resume", "hibernate"].includes(submit.dataset.sandboxAction)) return;
+      if (!["start", "stop", "delete", "hibernate"].includes(action)) return;
       submissionPending = true;
       // Disable on the next task, after the native form captures its successful
       // controls. A subsequent poll cannot clear a still-unacknowledged submit.

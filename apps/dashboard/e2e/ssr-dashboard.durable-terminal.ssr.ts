@@ -473,20 +473,22 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await forkDialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(forkDialog).toBeHidden();
 
-  // Suspended Sandbox: pill reads suspended, banner + header + menu offer Resume, Suspend hides.
+  // Suspended Sandbox: pill reads suspended, minimal Resume Sandbox overlay + menu offer Resume, header Resume & Suspend hide.
   state.lifecycle = {
     stateLabel: "suspended", suspended: true, hibernated: false,
     suspendEligible: false, resumeEligible: true, hibernateEligible: true,
     snapshotEligible: false, forkEligible: true,
   };
   state.notice = {
-    kind: "banner", tone: "info", action: "resume", label: "Resume", dismissible: false, graphic: "",
-    text: "Suspended (2 min ago). Processes and open files are paused in memory. Resume or open a terminal to wake it.",
+    kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "",
+    text: "",
   };
   await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
   await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
-  await expect(page.locator('[data-sandbox-actions] > button[data-sandbox-action="resume"]')).toBeVisible();
-  await expect(page.locator('[data-sandbox-notice-action="resume"]')).toBeVisible();
+  await expect(page.locator("[data-suspend-overlay]")).toBeVisible();
+  await expect(page.locator("[data-suspend-resume]")).toBeVisible();
+  await expect(page.locator("[data-suspend-resume]")).toHaveText("Resume Sandbox");
+  await expect(page.locator('[data-sandbox-actions] > button[data-sandbox-action="resume"]')).toBeHidden();
   menu = await openMenu(page, "More actions");
   await expect(menu.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeHidden();
@@ -525,6 +527,136 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await expect(snapshotDialog.getByRole("button", { name: "Create snapshot", exact: true })).toBeEnabled();
   await snapshotDialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(snapshotDialog).toBeHidden();
+});
+
+test("Suspend freezes the viewport without auto-resuming, and Resume keeps keyboard focus through failure and recovery", { tag: "@mobile" }, async ({ page }) => {
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  let suspendCalls = 0;
+  let resumeCalls = 0;
+  let resumeOutcome: "error" | "ok" = "error";
+  let releaseResume = () => {};
+  let resumeGate = Promise.resolve();
+  let desktopCalls = 0;
+  await page.route("**/_fragments/desktop", async (route) => {
+    desktopCalls += 1;
+    await route.fulfill({ status: 200, json: { accountId: state.accountId, state: "stopped" } });
+  });
+  await page.route("**/_actions/sandboxes/suspend", async (route) => {
+    suspendCalls += 1;
+    expect(route.request().headers()["accept"]).toContain("application/json");
+    state.lifecycle = {
+      stateLabel: "suspended", suspended: true, hibernated: false,
+      suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+    await route.fulfill({ status: 200, json: { status: "suspended" } });
+  });
+  await page.route("**/_actions/sandboxes/resume", async (route) => {
+    resumeCalls += 1;
+    expect(route.request().headers()["accept"]).toContain("application/json");
+    await resumeGate;
+    if (resumeOutcome === "error") {
+      await route.fulfill({ status: 502, json: { error: "suspend-refused", message: "Could not wake sandbox right now." } });
+      return;
+    }
+    state.lifecycle = {
+      stateLabel: "running", suspended: false, hibernated: false,
+      suspendEligible: true, resumeEligible: false, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    await route.fulfill({ status: 200, json: { status: "resumed" } });
+  });
+
+  await openFixture(page);
+  await expect.poll(() => state.connections.length).toBe(1);
+  const listsBeforeSuspend = state.lists;
+  const desktopBeforeSuspend = desktopCalls;
+
+  // Click Suspend from More actions: stays in-place, detaches socket, shows minimal Resume Sandbox.
+  const menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Suspend", exact: true }).click();
+  await expect.poll(() => suspendCalls).toBe(1);
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+  await expect(page.locator("[data-suspend-overlay]")).toBeVisible();
+  const resumeBtn = page.locator("[data-suspend-resume]");
+  await expect(resumeBtn).toBeVisible();
+  await expect(resumeBtn).toHaveText("Resume Sandbox");
+  await expect(resumeBtn.locator("svg use")).toHaveAttribute("href", /#icon-play$/);
+  const viewportWidth = page.viewportSize()!.width;
+  const resumeBox = (await resumeBtn.boundingBox())!;
+  expect(resumeBox.x).toBeGreaterThanOrEqual(0);
+  expect(resumeBox.x + resumeBox.width).toBeLessThanOrEqual(viewportWidth);
+  const iconBox = (await resumeBtn.locator("svg").boundingBox())!;
+  const labelBox = (await resumeBtn.locator("[data-suspend-resume-label]").boundingBox())!;
+  expect(iconBox.x + iconBox.width).toBeLessThan(labelBox.x);
+  expect(Math.abs(iconBox.y + iconBox.height / 2 - (labelBox.y + labelBox.height / 2))).toBeLessThanOrEqual(1);
+  await expect(page.locator("[data-suspend-meta]")).toContainText(/^Paused at /);
+  await expect(page.locator('[data-sandbox-actions] > button[data-sandbox-action="resume"]')).toBeHidden();
+  // Active terminal socket closed and did not reconnect or re-list while suspended.
+  await expect.poll(() => state.connections[0].closed).toBe(true);
+  expect(state.connections.length).toBe(1);
+  expect(state.lists).toBe(listsBeforeSuspend);
+  // Focusing the window while suspended must never wake the Sandbox.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => state.lists).toBe(listsBeforeSuspend);
+  expect(desktopCalls).toBe(desktopBeforeSuspend);
+
+  // Held failing Resume via keyboard keeps focus on Resume Sandbox and shows inline error.
+  resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+  await resumeBtn.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => resumeCalls).toBe(1);
+  await expect(resumeBtn).toHaveAttribute("aria-disabled", "true");
+  await expect(resumeBtn).toHaveText("Resuming…");
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.querySelector("[data-suspend-resume]"))).toBe(true);
+  releaseResume();
+  await expect(page.locator("[data-suspend-error]")).toHaveText("Could not wake sandbox right now.");
+  await expect(resumeBtn).toHaveAttribute("aria-disabled", "false");
+  await expect(resumeBtn).toHaveText("Resume Sandbox");
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.querySelector("[data-suspend-resume]"))).toBe(true);
+
+  // Held succeeding Resume keeps focus during request, clears overlay, and reconnects terminal.
+  resumeOutcome = "ok";
+  resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+  await page.keyboard.press("Enter");
+  await expect.poll(() => resumeCalls).toBe(2);
+  await expect(resumeBtn).toHaveAttribute("aria-disabled", "true");
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.querySelector("[data-suspend-resume]"))).toBe(true);
+  releaseResume();
+  await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+  await expect.poll(() => state.connections.length).toBe(2);
+});
+
+test("cold-loaded suspended Sandbox never opens terminal or desktop transports", async ({ page }) => {
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  state.lifecycle = {
+    stateLabel: "suspended", suspended: true, hibernated: false,
+    suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+    snapshotEligible: false, forkEligible: true,
+  };
+  state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+  let desktopCalls = 0;
+  await page.route("**/_fragments/desktop", async (route) => {
+    desktopCalls += 1;
+    await route.fulfill({ status: 200, json: { accountId: state.accountId, state: "stopped" } });
+  });
+
+  await gotoFixture(page);
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+  await expect(page.locator("[data-suspend-overlay]")).toBeVisible();
+  await expect(page.locator("[data-suspend-resume]")).toHaveText("Resume Sandbox");
+  // Zero terminal session lists, zero terminal WebSockets: the Sandbox stays asleep.
+  expect(state.lists).toBe(0);
+  expect(state.connections.length).toBe(0);
+  // Desktop viewer must not wake a suspended Sandbox once readiness marks it suspended.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect(state.lists).toBe(0);
+  expect(state.connections.length).toBe(0);
+  expect(desktopCalls).toBeLessThanOrEqual(1);
 });
 
 test("the status bar follows the selected terminal's connection", async ({ page }) => {

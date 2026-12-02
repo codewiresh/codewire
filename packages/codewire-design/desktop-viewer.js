@@ -57,7 +57,10 @@
     const base = `/${encodeURIComponent(slug)}/${encodeURIComponent(environmentId)}`;
     const visible = () => !panel.hidden && document.visibilityState === "visible";
     // As the page rendered it, then as the Sandbox's readiness reports it.
-    let sandboxRunning = panel.dataset.desktopSandboxRunning === "true";
+    // A suspended Sandbox counts as not running for the viewer so it never
+    // calls the daemon and wakes the VM (#6945).
+    let sandboxRunning = panel.dataset.desktopSandboxRunning === "true"
+      && panel.dataset.desktopSandboxSuspended !== "true";
 
     function enable() {
       for (const button of [buttons.start, buttons.stop, buttons.reconnect]) button.disabled = busy;
@@ -276,8 +279,10 @@
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;
       if (!status || status.environmentId !== environmentId || status.available !== true
-        || typeof status.running !== "boolean" || status.running === sandboxRunning) return;
-      sandboxRunning = status.running;
+        || typeof status.running !== "boolean") return;
+      const active = status.running && status.suspended !== true;
+      if (active === sandboxRunning) return;
+      sandboxRunning = active;
       if (sandboxRunning) return read();
       clearTimeout(retry);
       password = "";

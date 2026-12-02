@@ -2,13 +2,13 @@
 //! Snapshot, and Fork (#6818).
 
 use axum::{
-    Form,
+    Form, Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse as _, Response},
 };
 use connectrpc::{ConnectError, ErrorCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     environments::{
@@ -80,12 +80,88 @@ pub(super) struct ForkSubmission {
     list_context: SandboxListContext,
 }
 
+fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .map(|part| part.split(';').next().unwrap_or("").trim())
+                .any(|media| media.eq_ignore_ascii_case("application/json"))
+        })
+}
+
+fn json_response(status: StatusCode, body: impl Serialize) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Cookie"));
+    response
+}
+
+fn json_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    #[derive(Serialize)]
+    struct ErrorBody {
+        error: &'static str,
+        message: &'static str,
+    }
+    json_response(
+        status,
+        ErrorBody {
+            error: code,
+            message,
+        },
+    )
+}
+
+fn json_action_context_error(response: Response) -> Response {
+    let status = response.status();
+    if status.is_redirection() || status == StatusCode::UNAUTHORIZED {
+        json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Sign in again to manage this Sandbox.",
+        )
+    } else if status == StatusCode::FORBIDDEN {
+        json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Reload this page and try again.",
+        )
+    } else {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "request-refused",
+            "This request could not be completed. Reload this page and try again.",
+        )
+    }
+}
+
+fn connect_http_status(error: &ConnectError) -> StatusCode {
+    match error.code {
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
+        ErrorCode::FailedPrecondition | ErrorCode::Aborted | ErrorCode::AlreadyExists => {
+            StatusCode::CONFLICT
+        }
+        ErrorCode::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
 pub(super) async fn suspend(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     headers: HeaderMap,
     Form(submission): Form<EnvironmentIdSubmission>,
 ) -> Response {
+    let as_json = wants_json(&headers);
     let list_context = submission.list_context.normalized();
     let continuation = lifecycle_return_path(
         &slug,
@@ -103,9 +179,22 @@ pub(super) async fn suspend(
     .await
     {
         Ok(context) => context,
-        Err(response) => return response,
+        Err(response) => {
+            return if as_json {
+                json_action_context_error(response)
+            } else {
+                response
+            };
+        }
     };
     if !valid_identifier(&submission.environment_id) {
+        if as_json {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                super::environments::page_error("invalid"),
+            );
+        }
         return mutation_redirect(
             lifecycle_feedback_path(&list_context.list_url(&slug), "", "invalid"),
             "",
@@ -121,6 +210,18 @@ pub(super) async fn suspend(
     )
     .await
     {
+        Ok(()) if as_json => {
+            #[derive(Serialize)]
+            struct SuspendedBody {
+                status: &'static str,
+            }
+            json_response(
+                StatusCode::OK,
+                SuspendedBody {
+                    status: "suspended",
+                },
+            )
+        }
         Ok(()) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "environment-suspended", ""),
             "",
@@ -128,7 +229,23 @@ pub(super) async fn suspend(
             &headers,
         ),
         Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, &headers)
+            if as_json {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Sign in again to manage this Sandbox.",
+                )
+            } else {
+                login_redirect(&continuation, &headers)
+            }
+        }
+        Err(error) if as_json => {
+            let code = suspend_error(&error);
+            json_error(
+                connect_http_status(&error),
+                code,
+                super::environments::page_error(code),
+            )
         }
         Err(error) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "", suspend_error(&error)),
@@ -145,6 +262,7 @@ pub(super) async fn resume(
     headers: HeaderMap,
     Form(submission): Form<EnvironmentIdSubmission>,
 ) -> Response {
+    let as_json = wants_json(&headers);
     let list_context = submission.list_context.normalized();
     let continuation = lifecycle_return_path(
         &slug,
@@ -162,9 +280,22 @@ pub(super) async fn resume(
     .await
     {
         Ok(context) => context,
-        Err(response) => return response,
+        Err(response) => {
+            return if as_json {
+                json_action_context_error(response)
+            } else {
+                response
+            };
+        }
     };
     if !valid_identifier(&submission.environment_id) {
+        if as_json {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                super::environments::page_error("invalid"),
+            );
+        }
         return mutation_redirect(
             lifecycle_feedback_path(&list_context.list_url(&slug), "", "invalid"),
             "",
@@ -180,6 +311,13 @@ pub(super) async fn resume(
     )
     .await
     {
+        Ok(()) if as_json => {
+            #[derive(Serialize)]
+            struct ResumedBody {
+                status: &'static str,
+            }
+            json_response(StatusCode::OK, ResumedBody { status: "resumed" })
+        }
         Ok(()) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "environment-resumed", ""),
             "",
@@ -187,7 +325,23 @@ pub(super) async fn resume(
             &headers,
         ),
         Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, &headers)
+            if as_json {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Sign in again to manage this Sandbox.",
+                )
+            } else {
+                login_redirect(&continuation, &headers)
+            }
+        }
+        Err(error) if as_json => {
+            let code = suspend_error(&error);
+            json_error(
+                connect_http_status(&error),
+                code,
+                super::environments::page_error(code),
+            )
         }
         Err(error) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "", suspend_error(&error)),

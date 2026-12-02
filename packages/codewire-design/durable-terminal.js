@@ -580,6 +580,7 @@
     // authenticated status controller before opening a transport or a shell.
     let runtimeAvailable = false;
     let runtimeRunning = false;
+    let runtimeSuspended = root.dataset.terminalSuspended === "true";
     let runtimeStarting = false;
     // Setup completed, or failed with nothing owning the Sandbox: terminals
     // open either way (#4767).
@@ -590,19 +591,20 @@
     // asked for runs when that list settles (#4762).
     let initialOwed = false;
     let runtimeChecking = true;
-    const runtimeControlReady = () => runtimeAvailable && runtimeRunning;
+    const runtimeControlReady = () => runtimeAvailable && runtimeRunning && !runtimeSuspended;
     const runtimeReady = () => runtimeControlReady() && setupSettled;
-    // Known not ready: the status says the Sandbox is stopped or still setting
-    // up. An unknown status, such as one failed poll, is not evidence of that,
-    // so an open terminal keeps its socket and its input; the socket itself
-    // reports a Sandbox that went away.
+    // Known not ready: the status says the Sandbox is stopped, suspended, or
+    // still setting up. An unknown status, such as one failed poll, is not
+    // evidence of that, so an open terminal keeps its socket and its input;
+    // the socket itself reports a Sandbox that went away.
     const runtimeBlocked = () => runtimeAvailable && !runtimeReady();
     const readinessMessage = () => runtimeChecking ? "Checking Sandbox status before restoring terminals…"
       : !runtimeAvailable ? "Sandbox status is unavailable. Terminal controls are paused."
+      : runtimeSuspended ? "Sandbox is suspended. Resume to reconnect terminals."
       : !runtimeRunning ? runtimeStarting ? "This Sandbox is starting. Terminals open when it is ready."
         : "Start this Sandbox to use its terminals."
         : "Sandbox setup is not complete. Terminal controls will be available when setup completes.";
-    const readinessTone = () => runtimeAvailable && !runtimeRunning ? "neutral" : "warning";
+    const readinessTone = () => runtimeAvailable && (!runtimeRunning || runtimeSuspended) ? "neutral" : "warning";
 
     function announce(text) { message.textContent = text; }
     // The empty state never invites an action the page cannot take: it
@@ -2971,12 +2973,18 @@
       showInventory();
     }
     function foreground() {
-      if (suspended || document.hidden) return;
+      if (suspended || runtimeSuspended || document.hidden) return;
       if (pending) { foregroundCheck = true; return; }
       void checkAccount();
     }
     document.addEventListener("visibilitychange", foreground);
     window.addEventListener("focus", foreground);
+    document.addEventListener("codewire:sandbox-resumed", (event) => {
+      if (event.detail?.environmentId !== environment || runtimeSuspended) return;
+      const tab = tabs.get(active);
+      if (tab?.kind === "terminal") tab.terminal?.focus();
+      else if (tab?.kind === "agent") tab.input?.focus();
+    });
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;
       if (!status || status.environmentId !== environment || typeof status.running !== "boolean"
@@ -2985,11 +2993,13 @@
       runtimeAvailable = status.available;
       runtimeChecking = !status.available && status.checking === true;
       runtimeRunning = status.running;
+      runtimeSuspended = status.suspended === true;
       runtimeStarting = status.starting === true;
       setupSettled = status.setupComplete || status.setupFailed === true;
       const ready = runtimeReady();
       root.dataset.terminalAvailable = String(runtimeAvailable);
       root.dataset.terminalRunning = String(runtimeRunning);
+      root.dataset.terminalSuspended = String(runtimeSuspended);
       for (const tab of terminalTabs()) {
         if (tab.revoked || tab.ended) continue;
         // Readiness loss pauses the transport without withdrawing intent. An

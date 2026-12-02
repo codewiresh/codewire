@@ -142,20 +142,7 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
         ("running", _) if row.setup_running => {
             SandboxNotice::banner(SETTING_UP.to_owned(), "neutral").kind("setup")
         }
-        ("running", _) if row.suspended => {
-            let when = if row.suspended_at.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", row.suspended_at)
-            };
-            SandboxNotice::banner(
-                format!(
-                    "Suspended{when}. Processes and open files are paused in memory. Resume or open a terminal to wake it."
-                ),
-                "info",
-            )
-            .offering(actions.resume, "resume", "Resume")
-        }
+        ("running", _) if row.suspended => SandboxNotice::none(),
         ("running", _) if !row.hibernate_fallback_reason.is_empty() => SandboxNotice {
             dismissible: true,
             ..SandboxNotice::banner(
@@ -447,11 +434,7 @@ mod tests {
         assert!(suspended.can_fork());
 
         let notice = sandbox_notice(&suspended);
-        assert_eq!(notice.kind, "banner");
-        assert_eq!(notice.tone, "info");
-        assert_eq!(notice.action, "resume");
-        assert_eq!(notice.label, "Resume");
-        assert!(notice.text.contains("paused in memory"), "{}", notice.text);
+        assert_eq!(notice.kind, "none");
 
         // Confidential Sandboxes never expose sleep, snapshot, or fork actions.
         let confidential = environment_row(Environment {
