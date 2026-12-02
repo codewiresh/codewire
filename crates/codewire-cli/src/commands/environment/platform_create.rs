@@ -123,12 +123,14 @@ pub(super) async fn handle_platform_env_create(
             .context("save preset")?;
         eprintln!("Preset saved: {} ({}).", preset.name, preset.id);
     }
-    // The credentials its agents can't use are part of the result (#5594).
-    let withheld =
-        lifecycle::withheld::withheld_credentials(platform, environment.source_selection.as_ref())
-            .await;
     match args.output {
         OutputFormat::Json => {
+            // The credentials its agents can't use are part of the result (#5594).
+            let withheld = lifecycle::withheld::withheld_credentials(
+                platform,
+                environment.source_selection.as_ref(),
+            )
+            .await;
             let caps = super::super::lifecycle_output::capabilities(args.output);
             println!(
                 "{}",
@@ -155,26 +157,53 @@ pub(super) async fn handle_platform_env_create(
                 );
                 eprintln!("{}", card.render(caps.stderr_style()));
             }
-            // The platform holds the environment from here on: an
-            // interrupt ends only the wait for its setup.
-            // Boxed: this command's future stays small enough for a
-            // thread's default stack.
-            Box::pin(super::super::lifecycle_output::unless_interrupted(
-                true,
-                wait_for_platform_environment_setup(
-                    environment_client,
-                    &environment.org_id,
-                    &environment,
-                    began,
-                    &caps,
-                ),
-            ))
-            .await
-            .ok_or_else(|| interrupted.error(true))??;
+            let withheld = if create_already_ready(&environment) {
+                // Inline warm create already proved SSH access, daemon
+                // readiness, and setup completion before returning; skip the
+                // redundant post-create StreamLogs WAN round trip (#6790).
+                lifecycle::withheld::withheld_credentials(
+                    platform,
+                    environment.source_selection.as_ref(),
+                )
+                .await
+            } else {
+                // The platform holds the environment from here on: an
+                // interrupt ends only the wait for its setup. Overlap the
+                // best-effort withheld-credentials check with setup following
+                // so profile lookups never add serial WAN RTTs before output.
+                // Boxed: this command's future stays small enough for a
+                // thread's default stack.
+                let (setup_result, withheld) = Box::pin(
+                    super::super::lifecycle_output::unless_interrupted(true, async {
+                        tokio::join!(
+                            wait_for_platform_environment_setup(
+                                environment_client,
+                                &environment.org_id,
+                                &environment,
+                                began,
+                                &caps,
+                            ),
+                            lifecycle::withheld::withheld_credentials(
+                                platform,
+                                environment.source_selection.as_ref(),
+                            ),
+                        )
+                    }),
+                )
+                .await
+                .ok_or_else(|| interrupted.error(true))?;
+                setup_result?;
+                withheld
+            };
             let elapsed = progress::format_duration(began.elapsed(), true);
             print_created_with_withheld(summary, Some(&elapsed), &withheld, &caps);
         }
         OutputFormat::Text => {
+            let withheld = lifecycle::withheld::withheld_credentials(
+                platform,
+                environment.source_selection.as_ref(),
+            )
+            .await;
             // Readiness was not observed: the result is pending.
             let caps = super::super::lifecycle_output::capabilities(args.output);
             print_with_withheld(
@@ -186,6 +215,20 @@ pub(super) async fn handle_platform_env_create(
     }
     super::idle_stop::note_after_create(&environment, args.output);
     Ok(Some(environment))
+}
+
+/// Whether `CreateEnvironment` already returned a platform-hosted Sandbox that
+/// completed inline setup and daemon readiness, so `cw create` can skip the
+/// post-create `StreamLogs` round trip (#6790). Host-placed environments set
+/// `setup_complete` by default and keep following setup as before.
+fn create_already_ready(environment: &Environment) -> bool {
+    environment.host.is_none()
+        && environment.state == "running"
+        && environment.setup_complete
+        && environment
+            .setup_error
+            .as_deref()
+            .is_none_or(|error| error.trim().is_empty())
 }
 
 /// Best-effort lookup of preset-defined resource defaults for the guided review
@@ -249,5 +292,40 @@ fn print_with_withheld(
     lifecycle::withheld::print_withheld(withheld, caps);
     if let Some(next) = next {
         print!("{}", crate::output::render_next(&next, caps.stdout_style()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_already_ready_requires_running_complete_platform_sandbox_without_setup_error() {
+        let mut env = Environment {
+            id: "env-1".into(),
+            org_id: "org-1".into(),
+            state: "running".into(),
+            setup_complete: true,
+            ..Default::default()
+        };
+        assert!(create_already_ready(&env));
+
+        env.setup_complete = false;
+        assert!(!create_already_ready(&env));
+
+        env.setup_complete = true;
+        env.state = "creating".into();
+        assert!(!create_already_ready(&env));
+
+        env.state = "running".into();
+        env.setup_error = Some("install failed".into());
+        assert!(!create_already_ready(&env));
+
+        env.setup_error = None;
+        env.host = Some(crate::presentation::EnvironmentHost {
+            id: "host-1".into(),
+            name: "mac-mini".into(),
+        });
+        assert!(!create_already_ready(&env));
     }
 }

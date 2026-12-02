@@ -14,15 +14,15 @@
 
 use super::super::activity_authority::ActivityAuthority;
 use super::super::env_data::load_environment_in;
-use super::super::env_log::{PendingEnvironmentLog, emit_environment_logs_batch_in_transaction};
 use super::super::workspace_binding::claim_of;
 use super::{CreateHandover, DaemonRead, FreshWarmBind, ready_timeout_for_isolation};
 use crate::runtime::RuntimeDriver;
 
 /// Confirms `fresh`'s live Claim -> Sandbox -> Pod readiness once and commits
-/// `StoreBackend`, `MarkRunning`, and `PublishSetup` without redundant create
-/// loop probes. Returns `Ok(None)` if the live database state diverged from
-/// `fresh`, letting the caller fall back to the normal create loop.
+/// `StoreBackend`, `MarkRunning`, `daemon_ready`, and `PublishSetup` in one
+/// fenced Postgres transaction without redundant create loop probes. Returns
+/// `Ok(None)` if the live database state diverged from `fresh`, letting the
+/// caller fall back to the normal create loop.
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %fresh.runtime.environment.id))]
 pub(super) async fn finish_fresh_warm_bind_inline(
     runtime: &dyn RuntimeDriver,
@@ -66,10 +66,23 @@ pub(super) async fn finish_fresh_warm_bind_inline(
         )
         .await?;
 
-    // Single fenced transaction: verify the environment row and live bound Pod
-    // still match `fresh`, store `pod_ip`/`pod_name`, transition
-    // `creating -> running`, mark `started_at`, and emit all four phase logs +
-    // lifecycle journal rows atomically.
+    // `daemon_read` has been running since `prove_access_fast` succeeded and
+    // depends only on the committed binding, not `state = 'running'`. Collect
+    // it before opening the transaction so `store_backend`, `mark_running`,
+    // `daemon_ready`, and `publish_setup` commit in one fenced transaction.
+    let daemon = match daemon_read {
+        Some(read) => read.finish().await,
+        None => None,
+    };
+    let mut defaults_generation = None;
+    let mut daemon_ready = false;
+    let mut daemon_msg_meta = None;
+    if let Some(daemon) = daemon {
+        daemon_ready = daemon.state == "ready";
+        defaults_generation = daemon.defaults_generation;
+        daemon_msg_meta = Some(super::super::setup::daemon_ready_log(&daemon));
+    }
+
     let mut tx = authority.pool().begin().await?;
     authority
         .lock_transaction_for_states(&mut tx, &["creating"])
@@ -107,6 +120,46 @@ pub(super) async fn finish_fresh_warm_bind_inline(
         "to": "running",
     });
     let started_meta = serde_json::json!({ "kind": "started_at" });
+    let mut log_ids = vec![
+        uuid::Uuid::new_v4().simple().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().simple().to_string(),
+    ];
+    let mut log_phases = vec![
+        "store_backend",
+        "lifecycle_transition",
+        "lifecycle_checkpoint",
+        "mark_running",
+    ];
+    let mut log_messages = vec![
+        "Backend updated".to_owned(),
+        "state transition creating -> running".to_owned(),
+        "started timestamp recorded".to_owned(),
+        "Sandbox running".to_owned(),
+    ];
+    let mut log_metadatas = vec![
+        None,
+        Some(transition_meta.clone()),
+        Some(started_meta.clone()),
+        None,
+    ];
+    if let Some((message, metadata)) = daemon_msg_meta {
+        let label = if message.is_empty() {
+            super::super::env_log::env_phase_label("daemon_ready").to_owned()
+        } else {
+            message
+        };
+        log_ids.push(uuid::Uuid::new_v4().simple().to_string());
+        log_phases.push("daemon_ready");
+        log_messages.push(label);
+        log_metadatas.push(Some(metadata));
+    }
+    log_ids.push(uuid::Uuid::new_v4().simple().to_string());
+    log_phases.push("publish_setup");
+    log_messages.push(super::super::env_log::env_phase_label("publish_setup").to_owned());
+    log_metadatas.push(None);
+
     sqlx::query(
         r#"WITH env_upd AS (
                UPDATE environments
@@ -124,82 +177,50 @@ pub(super) async fn finish_fresh_warm_bind_inline(
            log_ins AS (
                INSERT INTO environment_logs
                    (id, environment_id, phase, status, message, metadata)
-               SELECT v.id, e.id, v.phase, v.status, v.message, v.metadata
+               SELECT l.id, e.id, l.phase, 'completed', l.message, l.metadata
                  FROM env_upd e
-                 CROSS JOIN (VALUES
-                     ($2, 'store_backend', 'completed', 'Backend updated', NULL::jsonb),
-                     ($3, 'lifecycle_transition', 'completed', 'state transition creating -> running', $6::jsonb),
-                     ($4, 'lifecycle_checkpoint', 'completed', 'started timestamp recorded', $7::jsonb),
-                     ($5, 'mark_running', 'completed', 'Sandbox running', NULL::jsonb)
-                 ) AS v(id, phase, status, message, metadata)
+                 CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::jsonb[])
+                   AS l(id, phase, message, metadata)
            ),
            journal_ins AS (
                INSERT INTO environment_lifecycle_journal
                    (id, environment_id, kind, actor, phase, status,
                     from_state, to_state, checkpoint, reason, metadata)
-               SELECT j.id, e.id, j.kind, 'lifecycle_service', j.phase, 'completed',
+               SELECT j.id, e.id, j.kind, j.actor, j.phase, 'completed',
                       j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
                  FROM env_upd e
                  CROSS JOIN (VALUES
-                     ($8, 'transition', 'lifecycle_transition', 'creating', 'running', NULL,
-                      'state transition creating -> running', $6::jsonb),
-                     ($9, 'checkpoint', 'lifecycle_checkpoint', NULL, NULL, 'started_at',
-                      'started timestamp recorded', $7::jsonb)
-                 ) AS j(id, kind, phase, from_state, to_state, checkpoint, reason, metadata)
+                     ($6, 'transition', 'lifecycle_service', 'lifecycle_transition', 'creating', 'running', NULL,
+                      'state transition creating -> running', $9::jsonb),
+                     ($7, 'checkpoint', 'lifecycle_service', 'lifecycle_checkpoint', NULL, NULL, 'started_at',
+                      'started timestamp recorded', $10::jsonb),
+                     ($8, 'checkpoint', 'worker', 'publish_setup', NULL, NULL, 'publish_setup',
+                      'Starting setup', NULL::jsonb)
+                 ) AS j(id, kind, actor, phase, from_state, to_state, checkpoint, reason, metadata)
            )
            SELECT pg_notify('environment_logs', id) FROM env_upd"#,
     )
     .bind(&env_id)
-    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(&log_ids)
+    .bind(&log_phases)
+    .bind(&log_messages)
+    .bind(&log_metadatas)
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(uuid::Uuid::new_v4().to_string())
     .bind(&transition_meta)
     .bind(&started_meta)
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(uuid::Uuid::new_v4().to_string())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
     fresh.runtime.entered_running();
 
-    let daemon = match daemon_read {
-        Some(read) => read.finish().await,
-        None => None,
-    };
-    let mut defaults_generation = None;
-    let mut daemon_msg_meta = None;
-    if let Some(daemon) = daemon {
-        defaults_generation = daemon.defaults_generation;
-        daemon_msg_meta = Some(super::super::setup::daemon_ready_log(&daemon));
-    }
-    let mut tx = authority.pool().begin().await?;
-    authority
-        .lock_transaction_for_states(&mut tx, &["running"])
-        .await?;
-    let mut logs = Vec::with_capacity(2);
-    if let Some((message, metadata)) = daemon_msg_meta.as_ref() {
-        logs.push(PendingEnvironmentLog {
-            phase: "daemon_ready",
-            status: "completed",
-            message,
-            metadata: Some(metadata.clone()),
-        });
-    }
-    logs.push(PendingEnvironmentLog {
-        phase: "publish_setup",
-        status: "completed",
-        message: "",
-        metadata: None,
-    });
-    emit_environment_logs_batch_in_transaction(&mut tx, &env_id, &logs).await?;
-    tx.commit().await?;
-
     Ok(Some(CreateHandover {
         runtime: fresh.runtime,
         proven_pod_uid: Some(proven_pod_uid),
         defaults_generation,
+        daemon_ready,
         pod_marks: None,
     }))
 }

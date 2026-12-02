@@ -952,7 +952,7 @@ async fn insert_environment(
     Ok(environment)
 }
 
-async fn load_api_environment(
+pub(crate) async fn load_api_environment(
     pool: &PgPool,
     environment_id: &str,
 ) -> AppResult<Option<Environment>> {
@@ -1018,18 +1018,17 @@ struct CapacityRequest<'a> {
 
 /// Reserves a create's capacity: the organization's environment quota, for
 /// every tier alike (#3381; a confidential environment needs only the
-/// organization's opt-in, which the caller checked). It holds the
-/// organization row lock, and the new environment row is inserted in the
-/// same transaction, so concurrent creates in one organization are counted
-/// one after another (#3256). A successful check is a reservation; a refused
-/// check, or any later failure before commit, rolls back and leaves no
-/// environment behind.
+/// organization's opt-in, which the caller checked). The caller holds the
+/// organization row lock (`lock_source_owners_in`), and the new environment row
+/// is inserted in the same transaction, so concurrent creates in one
+/// organization are counted one after another (#3256). A successful check is a
+/// reservation; a refused check, or any later failure before commit, rolls back
+/// and leaves no environment behind.
 async fn reserve_capacity(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
     request: CapacityRequest<'_>,
 ) -> AppResult<()> {
-    lock_organization_row(transaction, org_id).await?;
     check_quota_in(
         transaction,
         org_id,
@@ -1044,24 +1043,6 @@ async fn reserve_capacity(
         },
     )
     .await
-}
-
-async fn lock_organization_row(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: &str,
-) -> AppResult<()> {
-    sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
-        .bind(org_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or_else(|| {
-            coded(
-                StatusCode::NOT_FOUND,
-                "org_not_found",
-                "organization not found",
-            )
-        })?;
-    Ok(())
 }
 
 // A create that names no resources gets 2 vCPU, 8 GiB and 120 GiB (owner,
@@ -1358,11 +1339,10 @@ pub(crate) async fn create_environment_core(
                 // environment's workflow.
                 let inline =
                     crate::worker::create::inline_warm::try_inline_warm_create(state, &env).await;
-                if inline == crate::worker::create::inline_warm::InlineWarmOutcome::Completed {
-                    if let Ok(Some(updated)) = load_api_environment(pool, &env.id).await {
-                        return Ok(updated);
-                    }
-                    return Ok(env);
+                if let crate::worker::create::inline_warm::InlineWarmOutcome::Completed(updated) =
+                    inline
+                {
+                    return Ok(updated.map(|updated| *updated).unwrap_or(env));
                 }
                 if trigger_environment(state, &env.id, "create").await.is_err() {
                     dispatch_ambiguous.store(true, Ordering::Release);

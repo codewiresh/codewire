@@ -18,6 +18,70 @@ use crate::worker::env_data::{BackendRow, EnvironmentRow, load_backend_row, load
 use crate::worker::environment_auth::WorkspaceCredentialScope;
 use crate::workspace_binding::BindingNotifications;
 
+/// Barrier ensuring the environment's access stack (including its direct-UDP
+/// LoadBalancer Service) exists in Kubernetes before `write_binding` commits
+/// and wakes `BindWorkspace` (#6836), while allowing `ensure_access` to overlap
+/// with warm-pool `SandboxClaim` adoption (#6790).
+pub(crate) struct PreBindAccess {
+    ready_rx: watch::Receiver<Option<Result<(), String>>>,
+    error_slot: Arc<std::sync::Mutex<Option<anyhow::Error>>>,
+}
+
+impl PreBindAccess {
+    pub(crate) fn new(
+        ready_rx: watch::Receiver<Option<Result<(), String>>>,
+        error_slot: Arc<std::sync::Mutex<Option<anyhow::Error>>>,
+    ) -> Self {
+        Self {
+            ready_rx,
+            error_slot,
+        }
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            ready_rx: self.ready_rx.clone(),
+            error_slot: Arc::clone(&self.error_slot),
+        }
+    }
+
+    fn take_error(&self, fallback: &str) -> anyhow::Error {
+        self.error_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| anyhow::anyhow!("{fallback}"))
+    }
+
+    /// Waits until `ensure_access` completes, propagating its original error.
+    pub(crate) async fn wait_ready(&mut self) -> anyhow::Result<()> {
+        let outcome = self
+            .ready_rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow::anyhow!("concurrent access-stack task ended unexpectedly"))?
+            .clone();
+        match outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(message)) => Err(self.take_error(&message)),
+            None => unreachable!("wait_for(Option::is_some) returned None"),
+        }
+    }
+
+    /// Resolves only if `ensure_access` fails; stays pending once it succeeds.
+    pub(crate) async fn wait_failure(&mut self) -> anyhow::Error {
+        let outcome = match self.ready_rx.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome.clone(),
+            Err(_) => return anyhow::anyhow!("concurrent access-stack task ended unexpectedly"),
+        };
+        match outcome {
+            Some(Ok(())) => std::future::pending().await,
+            Some(Err(message)) => self.take_error(&message),
+            None => unreachable!("wait_for(Option::is_some) returned None"),
+        }
+    }
+}
+
 /// Optional fast-path wiring for [`bind_before_ready`].
 #[derive(Default)]
 pub(crate) struct FastBindContext {
@@ -28,6 +92,10 @@ pub(crate) struct FastBindContext {
     pub binding_notifications: Option<Arc<BindingNotifications>>,
     /// Where the bound Pod's name, UID and address go, for the access probe.
     pub bound_pod_tx: Option<watch::Sender<Option<BoundPodHint>>>,
+    /// Barrier waited on strictly before `write_binding` commits and wakes
+    /// `BindWorkspace`, so `ensure_access` overlaps with adoption without
+    /// racing `direct_udp_endpoints` (#6836, #6790).
+    pub pre_bind_access: Option<PreBindAccess>,
     /// Already-loaded environment and backend rows for this create attempt,
     /// avoiding redundant Postgres reads on each post-adoption convergence
     /// poll; `write_binding` still locks and re-reads the live row in Postgres.
@@ -245,7 +313,13 @@ pub(crate) async fn bind_before_ready_with(
                 && observation.bind_ready
             {
                 if credential_scope(&observation.member) != Some(WorkspaceCredentialScope::Pod) {
+                    if let Some(access) = fast.pre_bind_access.as_mut() {
+                        access.wait_ready().await?;
+                    }
                     return Ok(None);
+                }
+                if let Some(access) = fast.pre_bind_access.as_mut() {
+                    access.wait_ready().await?;
                 }
                 let bound_pod = (!observation.member.ip.is_empty()).then(|| BoundPodHint {
                     pod_name: observation.chain.member().name.clone(),

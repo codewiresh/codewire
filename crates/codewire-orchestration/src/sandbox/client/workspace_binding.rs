@@ -457,6 +457,53 @@ impl SandboxClient {
         .map_err(|_| anyhow::anyhow!("runtime identity metadata propagation timed out"))?
     }
 
+    /// As [`Self::wait_for_claim_runtime_identity`], reading Claim, Sandbox,
+    /// and Pod in one parallel round trip when `expected.pod.name` matches the
+    /// live Sandbox name (#6790), and falling back cleanly when names differ.
+    #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %opts.environment_id))]
+    pub async fn wait_for_claim_runtime_identity_parallel(
+        &self,
+        opts: &ClaimOpts,
+        expected_claim_name: &str,
+        expected_claim_uid: &str,
+        expected: &RuntimeIdentityObservation,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        const POLLS: [Duration; 6] = [
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+        ];
+        tokio::time::timeout(timeout, async {
+            let mut attempt: usize = 0;
+            loop {
+                let runtime = self
+                    .read_bindable_runtime_with_hint(
+                        opts,
+                        expected_claim_name,
+                        expected_claim_uid,
+                        &expected.pod.name,
+                    )
+                    .await?;
+                anyhow::ensure!(
+                    &runtime.observation == expected,
+                    "runtime identity Sandbox or Pod was replaced"
+                );
+                if runtime.converged {
+                    return Ok(());
+                }
+                let delay = POLLS[attempt.min(POLLS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(delay).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("runtime identity metadata propagation timed out"))?
+    }
+
     /// Watches `claim_name` starting at `resource_version` until
     /// `agent-sandbox-controller` populates `status.sandbox.name`, returning
     /// the updated Claim immediately without sleeping on `EARLY_BIND_FAST_POLL`.
@@ -705,6 +752,111 @@ impl SandboxClient {
             .await
             .map_err(|error| anyhow::anyhow!("mark Sandbox {name} existing: {error}"))?;
         Ok(())
+    }
+
+    /// Mirrors `ClientBackend.ProbeEnvironment`, overlapping Claim, Sandbox,
+    /// and Pod reads into one parallel round trip when `hint_name` matches the
+    /// live Sandbox and Pod names, and falling back to live follow-up reads
+    /// whenever the bound Sandbox or custom Pod name differs.
+    #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
+    pub async fn probe_environment_with_hint(
+        &self,
+        env_id: &str,
+        hint_name: &str,
+    ) -> anyhow::Result<ProbeResult> {
+        let claim = claim_name(env_id);
+        let hint = hint_name.trim();
+        let (claim_res, hinted_sb, mut hinted_pod) = if !hint.is_empty() {
+            let sandboxes = self.sandboxes();
+            let pods = self.pods();
+            let (c, sb, pod) = tokio::join!(
+                self.claims.get(&claim),
+                sandboxes.get_opt(hint),
+                pods.get_opt(hint),
+            );
+            (c, sb.ok().flatten(), pod.ok().flatten())
+        } else {
+            (self.claims.get(&claim).await, None, None)
+        };
+        let claim_obj = match claim_res {
+            Ok(obj) => obj,
+            Err(kube::Error::Api(e)) if e.code == 404 => return Ok(ProbeResult::default()),
+            Err(e) => return Err(anyhow::anyhow!("probe get claim status: {e}")),
+        };
+        let (ready, reason) = claim_ready_status(&claim_obj);
+        let mut result = ProbeResult {
+            claim_exists: true,
+            claim_ready: ready,
+            claim_reason: reason,
+            ..Default::default()
+        };
+
+        let claim_created_at = claim_obj
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0);
+        let sandbox_name = claim_bound_sandbox_name(&claim_obj)
+            .unwrap_or_default()
+            .to_string();
+        let mut pod_lookup = sandbox_name.clone();
+        let (sandbox_obj, mut prefetched_pod) = if sandbox_name.is_empty() {
+            (None, None)
+        } else if sandbox_name == hint && hinted_sb.is_some() {
+            (hinted_sb, hinted_pod.take())
+        } else {
+            (self.sandboxes().get(&sandbox_name).await.ok(), None)
+        };
+
+        if let Some(sb) = sandbox_obj {
+            // Like getSandboxReplicas: Suspended reads 0; any other existing
+            // Sandbox is treated as one running slot.
+            result.sandbox_suspended = sb
+                .data
+                .pointer("/spec/operatingMode")
+                .and_then(Value::as_str)
+                == Some("Suspended");
+            result.replicas = if result.sandbox_suspended { 0 } else { 1 };
+            result.launch_type = sb
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(crate::sandbox::warm_pool::LAUNCH_TYPE_LABEL))
+                .cloned()
+                .unwrap_or_default();
+            pod_lookup = sandbox_pod_name(&sb, &sandbox_name).to_owned();
+        }
+
+        let pod_obj = if pod_lookup.is_empty() {
+            None
+        } else if pod_lookup == sandbox_name && prefetched_pod.is_some() {
+            prefetched_pod.take()
+        } else if pod_lookup == hint && hinted_pod.is_some() {
+            hinted_pod
+        } else {
+            self.pods().get(&pod_lookup).await.ok()
+        };
+
+        if let Some(pod) = pod_obj {
+            result.pod_exists = true;
+            result.pod_timeline = PodStartTimeline {
+                claim_created_at,
+                ..PodStartTimeline::from_pod(&pod)
+            };
+            result.workspace_pvc_name = workspace_pvc_claim_name(&pod).unwrap_or_default();
+            result.pod_uid = pod.metadata.uid.clone().unwrap_or_default();
+            result.pod_deleting_at = pod.metadata.deletion_timestamp.as_ref().map(|time| time.0);
+            if let Some(status) = &pod.status {
+                result.pod_phase = status.phase.clone().unwrap_or_default();
+                result.pod_ip = status.pod_ip.clone().unwrap_or_default();
+            }
+            if let Some(spec) = &pod.spec {
+                result.node_name = spec.node_name.clone().unwrap_or_default();
+            }
+            result.pod_name = pod.metadata.name.clone().unwrap_or_default();
+        }
+
+        Ok(result)
     }
 
     /// Sets or clears `CODEWIRE_VM_RESTORE_GENERATION` on a `standard`

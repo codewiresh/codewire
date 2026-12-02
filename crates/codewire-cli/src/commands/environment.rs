@@ -2758,7 +2758,7 @@ async fn wait_for_platform_environment_setup(
         &mut view,
         &FollowPolicy::default(),
         &terminal_text(&lifecycle::display_name(environment)),
-        progress::watch_setup_failure(client, org_id, environment_id),
+        progress::watch_setup_failure(client, org_id, environment),
         || async {
             wait_for_platform_environment_daemon_ready(client, org_id, environment_id)
                 .await

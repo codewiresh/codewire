@@ -1841,7 +1841,7 @@ pub(crate) mod checks;
 pub(crate) mod fast_bind;
 #[cfg(test)]
 pub(crate) use fast_bind::bind_before_ready;
-pub(crate) use fast_bind::{FastBindContext, bind_before_ready_with};
+pub(crate) use fast_bind::{FastBindContext, PreBindAccess, bind_before_ready_with};
 mod pool_born;
 mod wake;
 pub(crate) use checks::{

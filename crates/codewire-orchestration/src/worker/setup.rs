@@ -2500,6 +2500,7 @@ async fn run_setup(
         && !input.has_setup
         && health_proven
         && defaults_written
+        && handover.is_some_and(CreateHandover::daemon_is_ready)
         && input.setup_phase == 0
         && let Some(accepted) = phase_authority
             .complete_no_op_setup_inline(input.ttl_seconds)
@@ -2548,7 +2549,7 @@ async fn run_setup(
     };
     let probe_fut = async {
         if since.is_some() || after_create.is_some() {
-            probe_after_setup(ctx, &input.namespace, env_id).await
+            probe_after_setup(ctx, &input.namespace, env_id, &input.pod_name).await
         } else {
             None
         }
@@ -2611,9 +2612,13 @@ async fn probe_after_setup(
     ctx: &WorkerContext,
     namespace: &str,
     env_id: &str,
+    known_member: &str,
 ) -> Option<RuntimeProbe> {
     let runtime = ctx.runtime.as_deref()?;
-    match runtime.probe(&Placement::new(namespace), env_id).await {
+    match runtime
+        .probe_known(&Placement::new(namespace), env_id, known_member)
+        .await
+    {
         Ok(probe) => Some(probe),
         Err(error) => {
             tracing::warn!(

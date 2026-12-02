@@ -5,7 +5,7 @@ use std::time::Duration;
 use super::SetupPhaseAuthority;
 use crate::worker::activity_authority::AuthorityLost;
 use crate::worker::env_log::{PendingEnvironmentLog, emit_environment_logs_batch_in_transaction};
-use crate::worker::start_timing::{since_accepted, with_since_accepted};
+use crate::worker::start_timing::with_since_accepted;
 
 impl SetupPhaseAuthority {
     /// Completes a no-op inline setup (`setup_phase == 0`, health already
@@ -24,25 +24,40 @@ impl SetupPhaseAuthority {
             tx.commit().await?;
             return Ok(None);
         }
-        let accepted = since_accepted(&mut *tx, &self.environment_id).await;
-        let result = sqlx::query(
-            "UPDATE sandbox_environment_backend
-                SET setup_phase = 2,
-                    setup_complete = true,
-                    setup_error = NULL,
-                    setup_owner_generation = NULL,
-                    setup_owner_activity_id = NULL,
-                    setup_owner_attempt = NULL,
-                    setup_owner_phase = NULL,
-                    setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL,
-                    setup_owner_workflow_run_id = NULL
-              WHERE environment_id = $1 AND setup_phase = 0 AND NOT setup_complete",
+        let accepted = row
+            .since_accepted_secs
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds.max(0.0)).ok());
+        let positive_ttl = ttl_seconds.filter(|ttl| *ttl > 0);
+        let updated: i64 = sqlx::query_scalar(
+            r#"WITH backend_upd AS (
+                   UPDATE sandbox_environment_backend
+                      SET setup_phase = 2,
+                          setup_complete = true,
+                          setup_error = NULL,
+                          setup_owner_generation = NULL,
+                          setup_owner_activity_id = NULL,
+                          setup_owner_attempt = NULL,
+                          setup_owner_phase = NULL,
+                          setup_owner_status = NULL,
+                          setup_owner_pod_uid = NULL,
+                          setup_owner_workflow_run_id = NULL
+                    WHERE environment_id = $1 AND setup_phase = 0 AND NOT setup_complete
+                   RETURNING environment_id
+               ),
+               ttl_upd AS (
+                   UPDATE environments
+                      SET shutdown_at = NOW() + make_interval(secs => $2)
+                    WHERE id = (SELECT environment_id FROM backend_upd)
+                      AND $2 IS NOT NULL
+                   RETURNING id
+               )
+               SELECT COUNT(*)::bigint FROM backend_upd"#,
         )
         .bind(&self.environment_id)
-        .execute(&mut *tx)
+        .bind(positive_ttl.map(f64::from))
+        .fetch_one(&mut *tx)
         .await?;
-        if result.rows_affected() != 1 {
+        if updated != 1 {
             return Err(AuthorityLost.into());
         }
 
@@ -80,19 +95,7 @@ impl SetupPhaseAuthority {
         ];
 
         let ttl_message;
-        if let Some(ttl_seconds) = ttl_seconds.filter(|ttl| *ttl > 0) {
-            let updated = sqlx::query(
-                "UPDATE environments
-                    SET shutdown_at = NOW() + make_interval(secs => $1)
-                  WHERE id = $2",
-            )
-            .bind(f64::from(ttl_seconds))
-            .bind(&self.environment_id)
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(AuthorityLost.into());
-            }
+        if let Some(ttl_seconds) = positive_ttl {
             ttl_message = format!("scheduled shutdown after ttl {ttl_seconds}s");
             logs.push(PendingEnvironmentLog {
                 phase: "lifecycle_checkpoint",

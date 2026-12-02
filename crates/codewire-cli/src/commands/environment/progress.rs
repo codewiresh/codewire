@@ -876,12 +876,30 @@ pub(crate) async fn await_daemon_ready<W: Write>(
 
 /// Resolves only when the environment can no longer finish setup: it left
 /// the start path, or setup recorded an error without a `failed` row.
+/// Evaluates `initial` first so `cw create` does not fire a redundant t=0
+/// `GetEnvironment` RPC right after `CreateEnvironment` returned.
 pub(crate) async fn watch_setup_failure(
     client: &EnvironmentClient,
     org_id: &str,
-    environment_id: &str,
+    environment: &crate::presentation::Environment,
 ) -> anyhow::Error {
-    setup::watch_environment(client.codewire(), org_id, environment_id, setup_stop_error).await
+    let initial = EnvironmentFacts {
+        id: environment.id.clone(),
+        state: environment.state.clone(),
+        desired_state: environment.desired_state.clone(),
+        confidential: environment.isolation_tier == "confidential",
+        error_code: environment.error_code.clone(),
+        error_reason: environment.error_reason.clone(),
+        setup_error: environment.setup_error.clone(),
+    };
+    setup::watch_environment_from(
+        client.codewire(),
+        org_id,
+        &environment.id,
+        initial,
+        setup_stop_error,
+    )
+    .await
 }
 
 /// Resolves only when a start can no longer finish: the environment was

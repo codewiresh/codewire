@@ -263,48 +263,52 @@ pub(crate) async fn emit_environment_log_in_transaction(
     } else {
         message
     };
-    sqlx::query(
-        r#"INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
-           VALUES ($1, $2, $3, $4, $5, $6)"#,
-    )
-    .bind(&id)
-    .bind(env_id)
-    .bind(phase)
-    .bind(status)
-    .bind(message)
-    .bind(&metadata)
-    .execute(&mut **tx)
-    .await?;
-
     if records_worker_checkpoint(phase, status, metadata.as_ref()) {
-        let mut kind = "checkpoint";
-        let mut actor = "worker";
-        if phase == "reconcile_enqueue" {
-            kind = "reconcile_request";
-            actor = "reconciler";
-        }
+        let (kind, actor) = if phase == "reconcile_enqueue" {
+            ("reconcile_request", "reconciler")
+        } else {
+            ("checkpoint", "worker")
+        };
         sqlx::query(
-            r#"INSERT INTO environment_lifecycle_journal
-               (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9)"#,
+            r#"WITH log_ins AS (
+                   INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+                   VALUES ($1, $2, $3, $4, $5, $6)
+               ),
+               journal_ins AS (
+                   INSERT INTO environment_lifecycle_journal
+                       (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata)
+                   VALUES ($7, $2, $8, $9, $3, $4, NULL, NULL, $3, $5, $6)
+               )
+               SELECT pg_notify('environment_logs', $2)"#,
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&id)
         .bind(env_id)
-        .bind(kind)
-        .bind(actor)
         .bind(phase)
         .bind(status)
+        .bind(message)
+        .bind(&metadata)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(kind)
+        .bind(actor)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"WITH log_ins AS (
+                   INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+                   VALUES ($1, $2, $3, $4, $5, $6)
+               )
+               SELECT pg_notify('environment_logs', $2)"#,
+        )
+        .bind(&id)
+        .bind(env_id)
         .bind(phase)
+        .bind(status)
         .bind(message)
         .bind(&metadata)
         .execute(&mut **tx)
         .await?;
     }
-
-    sqlx::query("SELECT pg_notify('environment_logs', $1)")
-        .bind(env_id)
-        .execute(&mut **tx)
-        .await?;
     Ok(())
 }
 
@@ -369,33 +373,47 @@ pub(crate) async fn emit_environment_logs_batch_in_transaction(
         }
     }
 
-    sqlx::query(
-        r#"WITH ins AS (
-               INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
-               SELECT id, $1, phase, status, message, metadata
-                 FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
-                   AS t(id, phase, status, message, metadata)
-           )
-           SELECT pg_notify('environment_logs', $1)"#,
-    )
-    .bind(env_id)
-    .bind(&ids)
-    .bind(&phases)
-    .bind(&statuses)
-    .bind(&messages)
-    .bind(&metadatas)
-    .execute(&mut **tx)
-    .await?;
-
-    if !journal_ids.is_empty() {
+    if journal_ids.is_empty() {
         sqlx::query(
-            r#"INSERT INTO environment_lifecycle_journal
-                   (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata)
-               SELECT id, $1, kind, actor, phase, status, NULL, NULL, phase, reason, metadata
-                 FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::jsonb[])
-                   AS t(id, kind, actor, phase, status, reason, metadata)"#,
+            r#"WITH ins AS (
+                   INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+                   SELECT id, $1, phase, status, message, metadata
+                     FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+                       AS t(id, phase, status, message, metadata)
+               )
+               SELECT pg_notify('environment_logs', $1)"#,
         )
         .bind(env_id)
+        .bind(&ids)
+        .bind(&phases)
+        .bind(&statuses)
+        .bind(&messages)
+        .bind(&metadatas)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"WITH ins AS (
+                   INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+                   SELECT id, $1, phase, status, message, metadata
+                     FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+                       AS t(id, phase, status, message, metadata)
+               ),
+               journal_ins AS (
+                   INSERT INTO environment_lifecycle_journal
+                       (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata)
+                   SELECT id, $1, kind, actor, phase, status, NULL, NULL, phase, reason, metadata
+                     FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::jsonb[])
+                       AS j(id, kind, actor, phase, status, reason, metadata)
+               )
+               SELECT pg_notify('environment_logs', $1)"#,
+        )
+        .bind(env_id)
+        .bind(&ids)
+        .bind(&phases)
+        .bind(&statuses)
+        .bind(&messages)
+        .bind(&metadatas)
         .bind(&journal_ids)
         .bind(&journal_kinds)
         .bind(&journal_actors)

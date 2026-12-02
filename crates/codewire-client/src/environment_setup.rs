@@ -47,7 +47,7 @@ pub use wait::{
     SETUP_GUARD_INTERVAL, SetupEnd, SetupStop, SetupWaitError, SetupWaitObserver,
     await_daemon_ready, await_setup, daemon_state_token, desired_state_token,
     environment_state_token, get_environment_facts, lifecycle_ready_timeout, ready_poll,
-    watch_environment,
+    watch_environment, watch_environment_from,
 };
 
 /// One `environment_logs` row as a client shows it. Its JSON shape is the

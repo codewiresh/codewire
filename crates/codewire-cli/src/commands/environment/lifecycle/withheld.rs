@@ -49,19 +49,25 @@ async fn withheld_lines(
         return Ok(Vec::new());
     };
     let client = crate::environment_client::connect_client(platform)?;
-    let profile = client
-        .get_access_profile(rpc::GetAccessProfileRequest {
-            selector: Some(rpc::get_access_profile_request::Selector::AccessProfileId(
-                profile_id.to_owned(),
-            )),
-            revision: Some(revision),
-            ..Default::default()
-        })
-        .await?
+    let (profile_res, credentials) = tokio::try_join!(
+        async {
+            client
+                .get_access_profile(rpc::GetAccessProfileRequest {
+                    selector: Some(rpc::get_access_profile_request::Selector::AccessProfileId(
+                        profile_id.to_owned(),
+                    )),
+                    revision: Some(revision),
+                    ..Default::default()
+                })
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        crate::commands::platform_credentials::list_all(&client),
+    )?;
+    let profile = profile_res
         .access_profile
         .into_option()
         .ok_or_else(|| anyhow::anyhow!("platform omitted credential profile metadata"))?;
-    let credentials = crate::commands::platform_credentials::list_all(&client).await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();

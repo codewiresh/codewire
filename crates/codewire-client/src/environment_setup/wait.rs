@@ -233,6 +233,24 @@ pub async fn watch_environment<T>(
     }
 }
 
+/// As [`watch_environment`], evaluating `initial` first (such as the
+/// `Environment` just returned by `CreateEnvironment`) and sleeping one
+/// [`SETUP_GUARD_INTERVAL`] before the first `GetEnvironment` poll so fast
+/// creates do not send a redundant t=0 status RPC alongside `StreamLogs`.
+pub async fn watch_environment_from<T>(
+    client: &CodewireClient,
+    org_id: &str,
+    environment_id: &str,
+    initial: EnvironmentFacts,
+    mut stop: impl FnMut(&EnvironmentFacts) -> Option<T>,
+) -> T {
+    if let Some(stopped) = stop(&initial) {
+        return stopped;
+    }
+    tokio::time::sleep(SETUP_GUARD_INTERVAL).await;
+    watch_environment(client, org_id, environment_id, stop).await
+}
+
 /// What the daemon wait last saw, for a timeout to report.
 #[derive(Debug)]
 pub enum DaemonObservation {

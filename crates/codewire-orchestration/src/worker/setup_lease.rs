@@ -86,6 +86,7 @@ struct LockedSetupRow {
     generation: i64,
     desired_state: String,
     state: String,
+    since_accepted_secs: Option<f64>,
     setup_phase: i32,
     setup_complete: bool,
     setup_owner_generation: Option<i64>,
@@ -102,6 +103,7 @@ struct LockedEnvironmentRow {
     generation: i64,
     desired_state: String,
     state: String,
+    since_accepted_secs: Option<f64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -960,7 +962,8 @@ async fn lock_setup_rows_optional(
     // A joined `FOR UPDATE OF e, b` does not promise which relation PostgreSQL
     // locks first and can deadlock with lifecycle transactions.
     let environment = sqlx::query_as::<_, LockedEnvironmentRow>(
-        "SELECT environment_operation_generation AS generation, desired_state, state
+        "SELECT environment_operation_generation AS generation, desired_state, state,
+                EXTRACT(EPOCH FROM (clock_timestamp() - created_at))::float8 AS since_accepted_secs
            FROM environments WHERE id = $1 FOR UPDATE",
     )
     .bind(environment_id)
@@ -991,6 +994,7 @@ async fn lock_setup_rows_optional(
         generation: environment.generation,
         desired_state: environment.desired_state,
         state: environment.state,
+        since_accepted_secs: environment.since_accepted_secs,
         setup_phase: backend.setup_phase,
         setup_complete: backend.setup_complete,
         setup_owner_generation: backend.setup_owner_generation,

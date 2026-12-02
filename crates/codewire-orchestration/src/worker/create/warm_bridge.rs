@@ -17,7 +17,7 @@ use super::{ActivityAuthority, EnvironmentRow, WorkerContext, await_external_mut
 use crate::runtime::{Placement, RenderingIntent, RuntimeDriver};
 use crate::start_metrics::StartPath;
 use crate::worker::activity_authority::{AuthorityLost, is_authority_lost};
-use crate::worker::workspace_binding::{RecordedBind, live_binding_sandbox};
+use crate::worker::workspace_binding::{PreBindAccess, RecordedBind, live_binding_sandbox};
 
 /// The namespace and Sandbox UID to bridge: present only when `recorded` is a
 /// warm bind and the environment's live binding, read inside the fence, names
@@ -123,36 +123,115 @@ pub(super) async fn bridge_warm_member_with_intent(
     }
 }
 
-/// Runs `ensure_access` before returning the post-bind bridge channel, so
-/// environment access objects (including the direct-UDP LoadBalancer Service)
-/// always exist before `early_bind` can wake `BindWorkspace` (#6836). On warm
-/// claims, only the post-bind warm-member bridge (which needs the recorded
-/// Sandbox UID) is spawned to overlap with `prove_access_fast`.
-pub(super) async fn ensure_access_before_warm_bridge<AccessFut, BridgeFn, BridgeFut>(
+/// Wiring returned by [`start_access_and_warm_bridge`].
+#[derive(Default)]
+pub(super) struct WarmAccessAndBridge {
+    pub pre_bind_access: Option<PreBindAccess>,
+    pub post_bind_tx: Option<tokio::sync::oneshot::Sender<RecordedBind>>,
+    pub task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+/// Wires `ensure_access` and the post-bind warm-member bridge for
+/// `run_environment_create`.
+pub(super) async fn start_create_access_and_bridge(
+    ctx: &WorkerContext,
+    env_id: &str,
+    authority: &ActivityAuthority,
+    intent: &RenderingIntent,
+    placement: &Placement,
+    states: &'static [&'static str],
+    claim_path: StartPath,
+) -> anyhow::Result<WarmAccessAndBridge> {
+    let access_runtime = ctx.runtime.clone();
+    let access_authority = authority.clone();
+    let access_intent = intent.clone();
+    let access_placement = placement.clone();
+    let bridge_runtime = ctx.runtime.clone();
+    let bridge_env_id = env_id.to_owned();
+    let bridge_authority = authority.clone();
+    let bridge_intent = intent.clone();
+    start_access_and_warm_bridge(
+        claim_path,
+        async move {
+            let Some(runtime_arc) = access_runtime else {
+                return Ok(());
+            };
+            super::run_template_mutation(
+                &access_authority,
+                &access_intent,
+                states,
+                runtime_arc.ensure_access(&access_placement, &access_intent),
+            )
+            .await
+        },
+        move |recorded| async move {
+            if let Some(runtime_arc) = bridge_runtime {
+                bridge_warm_member_with_intent(
+                    runtime_arc.as_ref(),
+                    &bridge_env_id,
+                    &bridge_intent,
+                    &bridge_authority,
+                    states,
+                    &recorded,
+                )
+                .await?;
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Prepares the environment access stack (including the direct-UDP LoadBalancer
+/// Service) and, for warm claims, overlaps it with `SandboxClaim` adoption
+/// while returning a [`PreBindAccess`] barrier that `early_bind` awaits
+/// strictly before `write_binding` commits and wakes `BindWorkspace` (#6836,
+/// #6790). Once `ensure_access` succeeds and `early_bind` commits, the same
+/// background task applies the post-bind warm-member bridge in parallel with
+/// `prove_access_fast`. Cold claims stay synchronous.
+pub(super) async fn start_access_and_warm_bridge<AccessFut, BridgeFn, BridgeFut>(
     claim_path: StartPath,
     ensure_access: AccessFut,
     run_bridge: BridgeFn,
-) -> anyhow::Result<(
-    Option<tokio::sync::oneshot::Sender<RecordedBind>>,
-    Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-)>
+) -> anyhow::Result<WarmAccessAndBridge>
 where
-    AccessFut: std::future::Future<Output = anyhow::Result<()>>,
+    AccessFut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     BridgeFn: FnOnce(RecordedBind) -> BridgeFut + Send + 'static,
     BridgeFut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
-    ensure_access.await?;
     if claim_path != StartPath::Warm {
-        return Ok((None, None));
+        ensure_access.await?;
+        return Ok(WarmAccessAndBridge::default());
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(None);
+    let error_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let task_error_slot = std::sync::Arc::clone(&error_slot);
+    let (post_bind_tx, post_bind_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        if let Ok(recorded) = rx.await {
+        if let Err(error) = ensure_access.await {
+            let authority_lost = is_authority_lost(&error);
+            let message = format!("{error:#}");
+            *task_error_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            ready_tx.send_replace(Some(Err(message.clone())));
+            return Err(if authority_lost {
+                AuthorityLost.into()
+            } else {
+                anyhow::anyhow!("{message}")
+            });
+        }
+        ready_tx.send_replace(Some(Ok(())));
+        if let Ok(recorded) = post_bind_rx.await {
             run_bridge(recorded).await?;
         }
         Ok(())
     });
-    Ok((Some(tx), Some(handle)))
+    Ok(WarmAccessAndBridge {
+        pre_bind_access: Some(PreBindAccess::new(ready_rx, error_slot)),
+        post_bind_tx: Some(post_bind_tx),
+        task: Some(handle),
+    })
 }
 
 #[cfg(test)]
@@ -221,14 +300,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_claim_ensures_access_before_early_bind_can_trigger_bridge() {
+    async fn warm_claim_overlaps_ensure_access_with_adoption_but_gates_bind_commit() {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
         let access_events = std::sync::Arc::clone(&events);
         let bridge_events = std::sync::Arc::clone(&events);
+        let (allow_access_tx, allow_access_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let (post_bind_tx, bridge_handle) = ensure_access_before_warm_bridge(
+        let mut wired = start_access_and_warm_bridge(
             StartPath::Warm,
             async move {
+                allow_access_rx.await.expect("test unblocks ensure_access");
                 access_events.lock().unwrap().push("ensure_access");
                 Ok(())
             },
@@ -238,33 +319,58 @@ mod tests {
             },
         )
         .await
-        .expect("ensure_access succeeded");
+        .expect("warm access task spawned");
 
-        // Access objects must already exist before `early_bind` commits and
-        // wakes `BindWorkspace`.
-        assert_eq!(*events.lock().unwrap(), vec!["ensure_access"]);
-        events.lock().unwrap().push("early_bind");
+        // Adoption observation runs while `ensure_access` is still in flight.
+        events.lock().unwrap().push("adoption_observed");
+        let mut pre_bind = wired
+            .pre_bind_access
+            .take()
+            .expect("warm claim provides pre-bind access barrier");
+        let wait_task = tokio::spawn(async move { pre_bind.wait_ready().await });
+        tokio::task::yield_now().await;
+        assert!(
+            !wait_task.is_finished(),
+            "write_binding must wait until ensure_access finishes"
+        );
 
-        let tx = post_bind_tx.expect("warm claim returns post-bind channel");
-        tx.send(recorded(StartPath::Warm, SANDBOX))
-            .expect("bridge receiver alive");
-        bridge_handle
-            .expect("warm claim spawns bridge task")
+        allow_access_tx.send(()).expect("unblock ensure_access");
+        wait_task
             .await
-            .expect("bridge task joined")
+            .expect("wait task joined")
+            .expect("ensure_access succeeded");
+        events.lock().unwrap().push("write_binding");
+
+        wired
+            .post_bind_tx
+            .take()
+            .expect("warm claim returns post-bind channel")
+            .send(recorded(StartPath::Warm, SANDBOX))
+            .expect("bridge receiver alive");
+        wired
+            .task
+            .take()
+            .expect("warm claim spawns task")
+            .await
+            .expect("task joined")
             .expect("bridge succeeded");
 
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["ensure_access", "early_bind", "bridge_warm_member"]
+            vec![
+                "adoption_observed",
+                "ensure_access",
+                "write_binding",
+                "bridge_warm_member"
+            ]
         );
     }
 
     #[tokio::test]
-    async fn warm_claim_access_failure_aborts_before_spawning_bridge() {
+    async fn warm_claim_access_failure_refuses_pre_bind_and_skips_bridge() {
         let bridge_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&bridge_ran);
-        let err = ensure_access_before_warm_bridge(
+        let mut wired = start_access_and_warm_bridge(
             StartPath::Warm,
             async { anyhow::bail!("direct UDP LB allocation failed") },
             move |_recorded| async move {
@@ -273,8 +379,18 @@ mod tests {
             },
         )
         .await
-        .expect_err("ensure_access failure propagates");
+        .expect("warm task spawned");
+
+        let err = wired
+            .pre_bind_access
+            .as_mut()
+            .expect("pre-bind barrier")
+            .wait_ready()
+            .await
+            .expect_err("ensure_access failure propagates through pre-bind barrier");
         assert!(err.to_string().contains("direct UDP LB allocation failed"));
+        drop(wired.post_bind_tx);
+        let _ = wired.task.expect("task").await;
         assert!(!bridge_ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -282,7 +398,7 @@ mod tests {
     async fn cold_claim_ensures_access_without_spawning_warm_bridge() {
         let access_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&access_ran);
-        let (tx, handle) = ensure_access_before_warm_bridge(
+        let wired = start_access_and_warm_bridge(
             StartPath::Cold,
             async move {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -293,7 +409,42 @@ mod tests {
         .await
         .expect("cold ensure_access succeeded");
         assert!(access_ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(tx.is_none());
-        assert!(handle.is_none());
+        assert!(wired.pre_bind_access.is_none());
+        assert!(wired.post_bind_tx.is_none());
+        assert!(wired.task.is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_claim_access_authority_loss_is_preserved_across_pre_bind_barrier() {
+        let wired = start_access_and_warm_bridge(
+            StartPath::Warm,
+            async { Err(AuthorityLost.into()) },
+            |_recorded| async { Ok(()) },
+        )
+        .await
+        .expect("warm task spawned");
+
+        let mut watcher = wired
+            .pre_bind_access
+            .as_ref()
+            .expect("pre-bind barrier")
+            .clone_handle();
+        let err = watcher.wait_failure().await;
+        assert!(
+            is_authority_lost(&err),
+            "AuthorityLost must survive watch: {err:#}"
+        );
+
+        drop(wired.post_bind_tx);
+        let task_err = wired
+            .task
+            .expect("task")
+            .await
+            .expect("task joined")
+            .expect_err("task propagates error");
+        assert!(
+            is_authority_lost(&task_err),
+            "AuthorityLost must survive task join: {task_err:#}"
+        );
     }
 }

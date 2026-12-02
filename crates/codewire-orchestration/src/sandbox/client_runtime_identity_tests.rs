@@ -1071,3 +1071,235 @@ async fn ensure_access_stack_creates_first_and_updates_on_conflict() {
         );
     }
 }
+
+#[tokio::test]
+async fn wait_for_claim_runtime_identity_reads_chain_in_one_parallel_rtt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = in_flight.clone();
+    let max_in_flight_srv = max_in_flight.clone();
+    let mut same_name_sandbox = sandbox(7);
+    same_name_sandbox["metadata"]["annotations"]["agents.x-k8s.io/pod-name"] = json!(SANDBOX);
+    let mut same_name_pod = pod(7);
+    same_name_pod["metadata"]["name"] = json!(SANDBOX);
+    let claim_val = claim(7);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let in_flight = in_flight_srv.clone();
+        let max_in_flight = max_in_flight_srv.clone();
+        let claim_val = claim_val.clone();
+        let sb_val = same_name_sandbox.clone();
+        let pod_val = same_name_pod.clone();
+        async move {
+            let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            let path = request.uri().path().to_owned();
+            let body = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                claim_val
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                sb_val
+            } else if path.ends_with(&format!("/pods/{SANDBOX}")) {
+                pod_val
+            } else {
+                panic!("unexpected path {path}");
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let expected = RuntimeIdentityObservation::for_test("sandbox-uid", SANDBOX, POD_UID);
+    let started = std::time::Instant::now();
+    sandboxes
+        .wait_for_claim_runtime_identity_parallel(
+            &opts(),
+            CLAIM,
+            CLAIM_UID,
+            &expected,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("parallel chain verification converges");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        3,
+        "Claim, Sandbox, and Pod GETs must run in parallel"
+    );
+    assert!(
+        elapsed < Duration::from_millis(105),
+        "3 parallel 40 ms GETs should finish in ~1 RTT (<105 ms), took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_environment_with_hint_reads_in_one_parallel_rtt_and_falls_back_on_mismatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = in_flight.clone();
+    let max_in_flight_srv = max_in_flight.clone();
+    let mut same_name_sandbox = sandbox(7);
+    same_name_sandbox["metadata"]["annotations"]["agents.x-k8s.io/pod-name"] = json!(SANDBOX);
+    same_name_sandbox["metadata"]["labels"][crate::sandbox::warm_pool::LAUNCH_TYPE_LABEL] =
+        json!("warm");
+    let mut same_name_pod = pod(7);
+    same_name_pod["metadata"]["name"] = json!(SANDBOX);
+    same_name_pod["status"]["podIP"] = json!("10.244.0.99");
+    let claim_val = claim(7);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let in_flight = in_flight_srv.clone();
+        let max_in_flight = max_in_flight_srv.clone();
+        let claim_val = claim_val.clone();
+        let sb_val = same_name_sandbox.clone();
+        let pod_val = same_name_pod.clone();
+        async move {
+            let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            let path = request.uri().path().to_owned();
+            let (status, body) = if path.ends_with(&format!("/sandboxclaims/{CLAIM}")) {
+                (StatusCode::OK, claim_val)
+            } else if path.ends_with(&format!("/sandboxes/{SANDBOX}")) {
+                (StatusCode::OK, sb_val)
+            } else if path.ends_with(&format!("/pods/{SANDBOX}")) {
+                (StatusCode::OK, pod_val)
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"kind": "Status", "status": "Failure", "code": 404}),
+                )
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+
+    let started = std::time::Instant::now();
+    let probe = sandboxes
+        .probe_environment_with_hint("env-test", SANDBOX)
+        .await
+        .expect("hinted probe succeeds");
+    let elapsed = started.elapsed();
+    assert!(probe.claim_exists && probe.claim_ready && probe.pod_exists);
+    assert_eq!(probe.pod_name, SANDBOX);
+    assert_eq!(probe.pod_uid, POD_UID);
+    assert_eq!(probe.pod_ip, "10.244.0.99");
+    assert_eq!(probe.launch_type, "warm");
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        3,
+        "hinted probe must issue Claim, Sandbox, and Pod GETs in parallel"
+    );
+    assert!(
+        elapsed < Duration::from_millis(105),
+        "hinted probe should finish in ~1 RTT (<105 ms), took {elapsed:?}"
+    );
+
+    // A stale/wrong hint falls back cleanly to live Sandbox + Pod reads.
+    let fallback = sandboxes
+        .probe_environment_with_hint("env-test", "stale-sandbox-name")
+        .await
+        .expect("mismatched hint falls back cleanly");
+    assert!(fallback.claim_exists && fallback.pod_exists);
+    assert_eq!(fallback.pod_name, SANDBOX);
+    assert_eq!(fallback.pod_uid, POD_UID);
+}
+
+#[tokio::test]
+async fn ensure_access_stack_overlaps_direct_udp_lookup_with_daemon_service_and_policy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let created = Arc::new(Mutex::new(Vec::<String>::new()));
+    let in_flight_srv = in_flight.clone();
+    let max_in_flight_srv = max_in_flight.clone();
+    let created_srv = created.clone();
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let in_flight = in_flight_srv.clone();
+        let max_in_flight = max_in_flight_srv.clone();
+        let created = created_srv.clone();
+        async move {
+            let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let (status, body) = match method {
+                Method::GET if path.ends_with("/services") => (
+                    StatusCode::OK,
+                    json!({"apiVersion": "v1", "kind": "ServiceList", "items": []}),
+                ),
+                Method::GET => (
+                    StatusCode::NOT_FOUND,
+                    json!({"kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404}),
+                ),
+                Method::POST => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let name = parsed["metadata"]["name"].as_str().unwrap().to_owned();
+                    created.lock().unwrap().push(name);
+                    (StatusCode::CREATED, parsed)
+                }
+                _ => (StatusCode::METHOD_NOT_ALLOWED, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let template_opts = crate::sandbox::template::TemplateOpts {
+        environment_id: "env-test".into(),
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.10".into(),
+        direct_udp_lb_port_start: 32000,
+        direct_udp_lb_port_end: 32100,
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    sandboxes.ensure_access_stack(&template_opts).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 4,
+        "direct-UDP GET+LIST must overlap with daemon Service and NetworkPolicy POSTs (max_in_flight={})",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+    // 2 waves of 40 ms (parallel GET+LIST+daemon_svc+netpol, then direct_udp POST)
+    // vs 3+ serial waves (120+ ms) before.
+    assert!(
+        elapsed < Duration::from_millis(115),
+        "parallelized ensure_access_stack should complete in ~2 RTTs (<115 ms), took {elapsed:?}"
+    );
+    let mut names = created.lock().unwrap().clone();
+    names.sort();
+    assert_eq!(
+        names.len(),
+        3,
+        "must create all 3 access objects: {names:?}"
+    );
+}

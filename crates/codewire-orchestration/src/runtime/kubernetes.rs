@@ -767,7 +767,7 @@ impl RuntimeObservations for KubernetesDriver {
         timeout: Duration,
     ) -> anyhow::Result<()> {
         self.sandbox_client(&claim.placement)
-            .wait_for_claim_runtime_identity(
+            .wait_for_claim_runtime_identity_parallel(
                 &suspension::claim_opts(claim),
                 &claim.name,
                 &claim.uid,
@@ -857,6 +857,17 @@ impl RuntimeLifecycle for KubernetesDriver {
     ) -> anyhow::Result<RuntimeProbe> {
         self.sandbox_client(placement)
             .probe_environment(environment_id)
+            .await
+    }
+
+    async fn probe_known(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        known_member: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        self.sandbox_client(placement)
+            .probe_environment_with_hint(environment_id, known_member)
             .await
     }
 

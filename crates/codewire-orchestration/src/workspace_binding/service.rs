@@ -566,9 +566,12 @@ impl WorkspaceBindingState {
         // §4.7: respond only while the reviewed token is still valid.
         still_valid(&caller.identity)?;
 
-        // #5602 / #4003 / #6200: overlap the Sandbox existing-state mark, the
-        // access grant reads, trust record, and first-bind secret/front-door
-        // lookups in one parallel fan-out after confirm() + still_valid().
+        // #5602 / #4003 / #6200 / #6790: after confirm() + still_valid(), run
+        // the Postgres bind-record chain (trust/secrets/front-door check ->
+        // record_interception + record_bind_host_key) in parallel with the
+        // Sandbox K8s PATCH (`mark_vm_state_existing`) and `access_grant` K8s
+        // reads so host-key and interception wakeups fire without waiting on
+        // the Sandbox PATCH round trip.
         let runtime = self.runtime()?;
         let proposed = intercepted(self.interception, &member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
@@ -580,65 +583,66 @@ impl WorkspaceBindingState {
                 .map_err(|_| BindError::Unavailable)
         };
         let access_fut = self.access_grant(&member, &binding);
-        let trust_fut = self.store.record_trust(pod_uid, proposed);
-        let secrets_fut = async {
-            if first_bind {
-                self.store.first_bind_secrets(&binding).await
-            } else {
-                Ok(Vec::new())
-            }
-        };
-        let front_door_fut = async {
-            if proposed && first_bind {
-                Some(self.store.front_door_hosts(pod_uid).await)
-            } else {
-                None
-            }
-        };
-        let (mark_res, access_res, trusted_res, secrets_res, prefetched_front_door) =
-            tokio::join!(mark_fut, access_fut, trust_fut, secrets_fut, front_door_fut);
-        mark_res?;
-        let access = access_res?;
-        let trusted = trusted_res.map_err(|_| BindError::Unavailable)?;
-        let bound_secrets = secrets_res.map_err(|_| BindError::Unavailable)?;
-        // #6290: a first bind that would intercept is refused unless the Pod's
-        // own front door reported every name its selection binds. A name
-        // handed to a door with no route for it fails silently, and
-        // interception is never quietly off. Until an admission reports, the
-        // bind waits.
-        if trusted && proposed && first_bind {
-            let reported = match prefetched_front_door {
-                Some(result) => result
-                    .map_err(|_| BindError::Unavailable)?
-                    .ok_or(BindError::Unavailable)?,
-                None => self
-                    .store
-                    .front_door_hosts(pod_uid)
-                    .await
-                    .map_err(|_| BindError::Unavailable)?
-                    .ok_or(BindError::Unavailable)?,
+        let bind_records_fut = async {
+            let trust_fut = self.store.record_trust(pod_uid, proposed);
+            let secrets_fut = async {
+                if first_bind {
+                    self.store.first_bind_secrets(&binding).await
+                } else {
+                    Ok(Vec::new())
+                }
             };
-            self.front_door_serves_reported(pod_uid, &binding, &bound_secrets, &reported)
-                .await?;
-        }
-        let interception_fut = async {
-            self.store
-                .record_interception(
-                    caller.identity.pod_uid(),
-                    trusted && proposed,
-                    &bound_secrets,
-                )
-                .await
-                .map_err(|_| BindError::Unavailable)
-        };
-        let host_key_fut = async {
-            match host_key {
-                Some(key) => self.record_bind_host_key(&member, &binding, &key).await,
-                None => Ok(false),
+            let front_door_fut = async {
+                if proposed && first_bind {
+                    Some(self.store.front_door_hosts(pod_uid).await)
+                } else {
+                    None
+                }
+            };
+            let (trusted_res, secrets_res, prefetched_front_door) =
+                tokio::join!(trust_fut, secrets_fut, front_door_fut);
+            let trusted = trusted_res.map_err(|_| BindError::Unavailable)?;
+            let bound_secrets = secrets_res.map_err(|_| BindError::Unavailable)?;
+            // #6290: a first bind that would intercept is refused unless the
+            // Pod's own front door reported every name its selection binds.
+            if trusted && proposed && first_bind {
+                let reported = match prefetched_front_door {
+                    Some(result) => result
+                        .map_err(|_| BindError::Unavailable)?
+                        .ok_or(BindError::Unavailable)?,
+                    None => self
+                        .store
+                        .front_door_hosts(pod_uid)
+                        .await
+                        .map_err(|_| BindError::Unavailable)?
+                        .ok_or(BindError::Unavailable)?,
+                };
+                self.front_door_serves_reported(pod_uid, &binding, &bound_secrets, &reported)
+                    .await?;
             }
+            let interception_fut = async {
+                self.store
+                    .record_interception(
+                        caller.identity.pod_uid(),
+                        trusted && proposed,
+                        &bound_secrets,
+                    )
+                    .await
+                    .map_err(|_| BindError::Unavailable)
+            };
+            let host_key_fut = async {
+                match host_key {
+                    Some(key) => self.record_bind_host_key(&member, &binding, &key).await,
+                    None => Ok(false),
+                }
+            };
+            let (interception, host_key_recorded) =
+                tokio::try_join!(interception_fut, host_key_fut)?;
+            self.interception_recorded(caller.identity.pod_uid());
+            Ok::<_, BindError>((interception, host_key_recorded))
         };
-        let (interception, host_key_recorded) = tokio::try_join!(interception_fut, host_key_fut)?;
-        self.interception_recorded(caller.identity.pod_uid());
+        let ((), access, (interception, host_key_recorded)) =
+            tokio::try_join!(mark_fut, access_fut, bind_records_fut)?;
         let mut response = respond(
             &self.session_secret,
             &caller.identity,

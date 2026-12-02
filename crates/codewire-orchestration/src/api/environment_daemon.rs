@@ -1272,28 +1272,37 @@ async fn query_daemon(
     token: String,
     pod_name: &str,
 ) -> AppResult<EnvironmentDaemonStatus> {
-    let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
-    let capabilities = client
-        .get_capabilities(authorize(
-            v1::GetCapabilitiesRequest {
-                protocol_version: DAEMON_PROTOCOL_VERSION,
-                required_capabilities: vec![
-                    DAEMON_CAPABILITY_HEALTH.into(),
-                    DAEMON_CAPABILITY_SESSIONS.into(),
-                    DAEMON_CAPABILITY_ATTACH.into(),
-                    DAEMON_CAPABILITY_FILES.into(),
-                ],
-            },
-            &token,
-        )?)
-        .await
-        .map_err(daemon_status_error)?
-        .into_inner();
-    let health = client
-        .get_health(authorize(v1::GetHealthRequest {}, &token)?)
-        .await
-        .map_err(daemon_status_error)?
-        .into_inner();
+    let mut cap_client = v1::daemon_service_client::DaemonServiceClient::new(channel.clone());
+    let mut health_client = v1::daemon_service_client::DaemonServiceClient::new(channel);
+    let cap_req = authorize(
+        v1::GetCapabilitiesRequest {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            required_capabilities: vec![
+                DAEMON_CAPABILITY_HEALTH.into(),
+                DAEMON_CAPABILITY_SESSIONS.into(),
+                DAEMON_CAPABILITY_ATTACH.into(),
+                DAEMON_CAPABILITY_FILES.into(),
+            ],
+        },
+        &token,
+    )?;
+    let health_req = authorize(v1::GetHealthRequest {}, &token)?;
+    let (capabilities, health) = tokio::try_join!(
+        async {
+            cap_client
+                .get_capabilities(cap_req)
+                .await
+                .map_err(daemon_status_error)
+                .map(tonic::Response::into_inner)
+        },
+        async {
+            health_client
+                .get_health(health_req)
+                .await
+                .map_err(daemon_status_error)
+                .map(tonic::Response::into_inner)
+        },
+    )?;
 
     let capability_state =
         v1::DaemonState::try_from(capabilities.state).unwrap_or(v1::DaemonState::Unspecified);

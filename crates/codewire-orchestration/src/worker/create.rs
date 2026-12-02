@@ -1299,6 +1299,7 @@ async fn run_environment_create(
     // #3684: a warm member's start marks, written after "ready".
     let mut deferred_pod_marks: Option<DeferredPodMarks> = None;
     let mut defaults_generation: Option<i64> = None;
+    let mut daemon_ready = false;
     // Program #2238 C3: after a pool-born Claim failed its first bind and
     // was re-claimed, this attempt claims cold.
     let mut reclaimed_cold = false;
@@ -1980,44 +1981,26 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 };
-                // Create the access stack (including the direct-UDP Service)
-                // before `early_bind` can wake `BindWorkspace`, so `pod-runtime`
-                // always receives `direct_udp_endpoints` in its initial grant
-                // rather than racing `ensure_access` (#6836). On warm claims,
-                // `POST SandboxClaim` is already in flight with the controller,
-                // and only the post-bind warm-member bridge (which needs the
-                // recorded Sandbox UID) overlaps with `prove_access_fast`.
-                let bridge_runtime = ctx.runtime.clone();
-                let bridge_env_id = env.id.clone();
-                let bridge_authority = authority.clone();
-                let bridge_intent = intent.clone();
-                let (post_bind_tx, mut concurrent_bridge) =
-                    match warm_bridge::ensure_access_before_warm_bridge(
+                // Overlap `ensure_access` (including the direct-UDP Service)
+                // with warm-pool `SandboxClaim` adoption while gating
+                // `write_binding` on `pre_bind_access` (#6836, #6790).
+                let (pre_bind_access, post_bind_tx, mut concurrent_bridge) =
+                    match warm_bridge::start_create_access_and_bridge(
+                        ctx,
+                        env_id,
+                        authority,
+                        &intent,
+                        &placement,
+                        CREATE_MUTATION_STATES,
                         claim_path,
-                        run_template_mutation(
-                            authority,
-                            &intent,
-                            CREATE_MUTATION_STATES,
-                            runtime.ensure_access(&placement, &intent),
-                        ),
-                        move |recorded| async move {
-                            if let Some(runtime_arc) = bridge_runtime {
-                                warm_bridge::bridge_warm_member_with_intent(
-                                    runtime_arc.as_ref(),
-                                    &bridge_env_id,
-                                    &bridge_intent,
-                                    &bridge_authority,
-                                    CREATE_MUTATION_STATES,
-                                    &recorded,
-                                )
-                                .await?;
-                            }
-                            Ok(())
-                        },
                     )
                     .await
                     {
-                        Ok((tx, handle)) => (tx, handle.map(AbortOnDrop)),
+                        Ok(wired) => (
+                            wired.pre_bind_access,
+                            wired.post_bind_tx,
+                            wired.task.map(AbortOnDrop),
+                        ),
                         Err(e) => {
                             emit_create_log(
                                 authority,
@@ -2090,6 +2073,7 @@ async fn run_environment_create(
                         initial_claim_rv: claim_revision.clone(),
                         binding_notifications: ctx.binding_notifications.clone(),
                         bound_pod_tx: Some(bound_pod_tx),
+                        pre_bind_access,
                         seed_env: Some(seed_env),
                         seed_backend: Some(seed_backend),
                     },
@@ -2312,6 +2296,7 @@ async fn run_environment_create(
                     Some(read) => read.finish().await,
                     None => None,
                 } {
+                    daemon_ready = daemon.state == "ready";
                     defaults_generation = daemon.defaults_generation;
                     let (message, metadata) = super::setup::daemon_ready_log(&daemon);
                     emit_running_log(
@@ -2334,6 +2319,7 @@ async fn run_environment_create(
                     runtime,
                     proven_pod_uid: proven_pod_uid.take(),
                     defaults_generation,
+                    daemon_ready,
                     pod_marks: deferred_pod_marks,
                 }));
             }
@@ -2458,6 +2444,8 @@ pub struct CreateHandover {
     /// The generation the proven daemon reports having written the saved
     /// project defaults and Git author for.
     defaults_generation: Option<i64>,
+    /// Whether `DaemonRead` observed `DaemonState::Ready` on the proven Pod.
+    daemon_ready: bool,
     /// A warm member's start marks, not yet written.
     pod_marks: Option<DeferredPodMarks>,
 }
@@ -2513,6 +2501,13 @@ impl CreateHandover {
             && binding.is_some_and(|(pod_uid, generation)| {
                 pod_uid == self.runtime.pod_uid && self.defaults_generation == Some(generation)
             })
+    }
+
+    /// Whether create's daemon read already observed `DaemonState::Ready` on
+    /// the proven Pod, allowing inline no-op setup completion and letting
+    /// clients treat the returned running+complete environment as ready.
+    pub(super) fn daemon_is_ready(&self) -> bool {
+        self.proved_its_runtime() && self.daemon_ready
     }
 }
 
@@ -3268,6 +3263,10 @@ async fn wait_with_fast_early_bind_recording<T>(
     let Some(runtime) = ctx.runtime.as_deref() else {
         return wait.await.map(|result| (result, None));
     };
+    let mut access_failure = fast
+        .pre_bind_access
+        .as_ref()
+        .map(crate::worker::workspace_binding::PreBindAccess::clone_handle);
     let bind = bind_before_ready_with(runtime, Some(&ctx.sandbox_cfg), authority, states, fast);
     tokio::pin!(wait);
     tokio::pin!(bind);
@@ -3276,6 +3275,12 @@ async fn wait_with_fast_early_bind_recording<T>(
     loop {
         tokio::select! {
             result = &mut wait => return result.map(|result| (result, bound)),
+            err = async {
+                match access_failure.as_mut() {
+                    Some(access) => access.wait_failure().await,
+                    None => std::future::pending().await,
+                }
+            }, if binding => return Err(err),
             result = &mut bind, if binding => {
                 binding = false;
                 if let Some(early) = result? {
@@ -4442,6 +4447,7 @@ mod tests {
             runtime: runtime.clone(),
             proven_pod_uid: proven.map(str::to_owned),
             defaults_generation: None,
+            daemon_ready: false,
             pod_marks: None,
         };
         assert!(handover(Some(BOUND_POD)).proved_its_runtime());
@@ -4463,6 +4469,7 @@ mod tests {
             runtime: runtime.clone(),
             proven_pod_uid: proven.map(str::to_owned),
             defaults_generation: written,
+            daemon_ready: true,
             pod_marks: None,
         };
         let live = Some((BOUND_POD, 7));

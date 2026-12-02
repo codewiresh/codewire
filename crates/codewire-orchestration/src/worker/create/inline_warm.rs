@@ -63,11 +63,12 @@ const INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of attempting the inline warm-create fast path after
 /// `insert_environment`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum InlineWarmOutcome {
     /// Environment reached `running` and completed its no-setup-work finish
-    /// inline; Temporal does not need to be triggered.
-    Completed,
+    /// inline; carries the reloaded API row (fetched in parallel with marking
+    /// the inline claim done) so Temporal does not need to be triggered.
+    Completed(Option<Box<Environment>>),
     /// Not a warm-pool candidate or no cached warm member available; caller
     /// triggers Temporal as usual.
     NotCandidate,
@@ -243,9 +244,9 @@ async fn try_inline_warm_create_inner(
             )
             .await
             {
-                Ok(Ok(SetupAfterCreate::Ran)) => InlineWarmOutcome::Completed,
+                Ok(Ok(SetupAfterCreate::Ran)) => InlineWarmOutcome::Completed(None),
                 Ok(Ok(SetupAfterCreate::Deferred)) => InlineWarmOutcome::NeedsSetup,
-                Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed,
+                Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed(None),
                 Ok(Err(error)) => {
                     tracing::warn!(env = %env.id, error = %format!("{error:#}"), "inline warm setup failed; falling back to Temporal");
                     InlineWarmOutcome::FallbackToTemporal
@@ -257,7 +258,7 @@ async fn try_inline_warm_create_inner(
             }
         }
         Ok(Ok(None)) => InlineWarmOutcome::FallbackToTemporal,
-        Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed,
+        Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed(None),
         Ok(Err(error)) => {
             tracing::debug!(env = %env.id, error = %format!("{error:#}"), "inline warm create fell back to Temporal");
             InlineWarmOutcome::FallbackToTemporal
@@ -268,6 +269,16 @@ async fn try_inline_warm_create_inner(
         }
     };
 
+    if matches!(outcome, InlineWarmOutcome::Completed(_)) {
+        let (done_res, updated_res) = tokio::join!(
+            authority.mark_inline_create_done(),
+            crate::api::create::load_api_environment(&wctx.pool, &env.id),
+        );
+        if let Err(error) = done_res {
+            tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");
+        }
+        return InlineWarmOutcome::Completed(updated_res.ok().flatten().map(Box::new));
+    }
     if let Err(error) = authority.mark_inline_create_done().await {
         tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");
     }

@@ -329,3 +329,41 @@ fn a_confidential_environment_gets_longer_to_become_ready() {
     assert_eq!(lifecycle_ready_timeout(false), Duration::from_secs(600));
     assert_eq!(lifecycle_ready_timeout(true), Duration::from_secs(1800));
 }
+
+#[tokio::test]
+async fn watch_environment_from_checks_initial_facts_without_redundant_t0_rpc() {
+    struct UnusedToken;
+
+    #[async_trait::async_trait]
+    impl crate::TokenProvider for UnusedToken {
+        async fn token(&self) -> Result<crate::BearerToken, ClientError> {
+            panic!("watch_environment_from must not authenticate or issue a t=0 RPC");
+        }
+    }
+
+    let client = CodewireClient::new(
+        crate::ClientConfig::new("http://127.0.0.1:9").expect("valid loopback url"),
+        UnusedToken,
+    )
+    .expect("client builds");
+
+    let failed = facts("error", "started");
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(50),
+        watch_environment_from(&client, "org", "env", failed, |f| f.setup_stop()),
+    )
+    .await
+    .expect("initial failed state resolves immediately without RPC");
+    assert_eq!(stopped, SetupStop::Left);
+
+    let healthy = facts("running", "started");
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(50),
+        watch_environment_from(&client, "org", "env", healthy, |f| f.setup_stop()),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "healthy initial facts must wait SETUP_GUARD_INTERVAL instead of firing t=0 RPC"
+    );
+}

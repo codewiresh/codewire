@@ -460,6 +460,18 @@ pub trait RuntimeLifecycle: Send + Sync {
         environment_id: &str,
     ) -> anyhow::Result<RuntimeProbe>;
 
+    /// As [`Self::probe`], hinting the expected Sandbox/Pod name so drivers
+    /// can fetch Claim, Sandbox, and Pod in one parallel round trip.
+    async fn probe_known(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        known_member: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        let _ = known_member;
+        self.probe(placement, environment_id).await
+    }
+
     /// Every runtime at a placement, as it stands now.
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>>;
 

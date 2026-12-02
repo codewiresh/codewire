@@ -3256,14 +3256,14 @@ impl SandboxClient {
         if opts.environment_id.trim().is_empty() {
             anyhow::bail!("ensure access stack: environment_id is required");
         }
-        let opts = self.resolve_direct_udp_service_opts(opts).await?;
         let daemon_service_name = workspace_daemon_service_name(&opts.environment_id);
         let daemon_service = self.ensure_dynamic_create_first(
             self.services(),
             &daemon_service_name,
-            render_workspace_daemon_service(&self.namespace, &opts),
+            render_workspace_daemon_service(&self.namespace, opts),
         );
         let direct_udp_service = async {
+            let opts = self.resolve_direct_udp_service_opts(opts).await?;
             if let Some(service) = render_direct_udp_service(&self.namespace, &opts) {
                 self.ensure_dynamic_create_first(
                     self.services(),
@@ -3286,7 +3286,7 @@ impl SandboxClient {
                 self.ensure_dynamic_create_first(
                     self.network_policies(),
                     &workspace_daemon_network_policy_name(&opts.environment_id),
-                    render_workspace_daemon_network_policy(&self.namespace, &opts),
+                    render_workspace_daemon_network_policy(&self.namespace, opts),
                 )
                 .await
             } else {
@@ -3807,7 +3807,9 @@ impl SandboxClient {
     async fn allocate_direct_udp_port(&self, opts: &TemplateOpts) -> anyhow::Result<u16> {
         let services = self.services();
         let name = direct_udp_service_name(&opts.environment_id);
-        match services.get(&name).await {
+        let (existing_res, used_res) =
+            tokio::join!(services.get(&name), self.used_direct_udp_ports(opts));
+        match existing_res {
             Ok(existing) => {
                 if let Some(port) = direct_udp_service_port(&existing) {
                     return Ok(port);
@@ -3818,7 +3820,7 @@ impl SandboxClient {
         }
 
         let (start, end) = direct_udp_port_range(opts)?;
-        let used = self.used_direct_udp_ports(opts).await?;
+        let used = used_res?;
         let width = u32::from(end) - u32::from(start) + 1;
         let mut hasher = Crc32Hasher::new();
         hasher.update(opts.environment_id.as_bytes());
@@ -4311,73 +4313,7 @@ impl SandboxClient {
     /// Mirrors `ClientBackend.ProbeEnvironment`.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
     pub async fn probe_environment(&self, env_id: &str) -> anyhow::Result<ProbeResult> {
-        let claim = claim_name(env_id);
-        let claim_obj = match self.claims.get(&claim).await {
-            Ok(obj) => obj,
-            Err(kube::Error::Api(e)) if e.code == 404 => return Ok(ProbeResult::default()),
-            Err(e) => return Err(anyhow::anyhow!("probe get claim status: {e}")),
-        };
-        let (ready, reason) = claim_ready_status(&claim_obj);
-        let mut result = ProbeResult {
-            claim_exists: true,
-            claim_ready: ready,
-            claim_reason: reason,
-            ..Default::default()
-        };
-
-        let claim_created_at = claim_obj
-            .metadata
-            .creation_timestamp
-            .as_ref()
-            .map(|time| time.0);
-        let sandbox_name = claim_bound_sandbox_name(&claim_obj)
-            .unwrap_or_default()
-            .to_string();
-        // No Claim-name fallback: a Claim that names no Sandbox has no Pod.
-        let mut pod_lookup = sandbox_name.clone();
-        if !sandbox_name.is_empty()
-            && let Ok(sb) = self.sandboxes().get(&sandbox_name).await
-        {
-            // Like getSandboxReplicas: Suspended reads 0; any other existing
-            // Sandbox is treated as one running slot.
-            result.sandbox_suspended = sb
-                .data
-                .pointer("/spec/operatingMode")
-                .and_then(Value::as_str)
-                == Some("Suspended");
-            result.replicas = if result.sandbox_suspended { 0 } else { 1 };
-            result.launch_type = sb
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(super::warm_pool::LAUNCH_TYPE_LABEL))
-                .cloned()
-                .unwrap_or_default();
-            pod_lookup = sandbox_pod_name(&sb, &sandbox_name).to_owned();
-        }
-
-        if !pod_lookup.is_empty()
-            && let Ok(pod) = self.pods().get(&pod_lookup).await
-        {
-            result.pod_exists = true;
-            result.pod_timeline = PodStartTimeline {
-                claim_created_at,
-                ..PodStartTimeline::from_pod(&pod)
-            };
-            result.workspace_pvc_name = workspace_pvc_claim_name(&pod).unwrap_or_default();
-            result.pod_uid = pod.metadata.uid.clone().unwrap_or_default();
-            result.pod_deleting_at = pod.metadata.deletion_timestamp.as_ref().map(|time| time.0);
-            if let Some(status) = &pod.status {
-                result.pod_phase = status.phase.clone().unwrap_or_default();
-                result.pod_ip = status.pod_ip.clone().unwrap_or_default();
-            }
-            if let Some(spec) = &pod.spec {
-                result.node_name = spec.node_name.clone().unwrap_or_default();
-            }
-            result.pod_name = pod.metadata.name.clone().unwrap_or_default();
-        }
-
-        Ok(result)
+        self.probe_environment_with_hint(env_id, "").await
     }
 }
 
