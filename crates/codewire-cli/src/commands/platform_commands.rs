@@ -289,9 +289,13 @@ pub(crate) async fn login_with_device(
             return anyhow::Ok(credentials);
         }
     };
+    let sign_in_url = super::login_screen::device_sign_in_url(
+        &auth.verification_uri,
+        &auth.verification_uri_complete,
+        &auth.user_code,
+    );
     let credentials =
-        super::login_screen::device_login_wait(&auth.verification_uri, &auth.user_code, polled)
-            .await?;
+        super::login_screen::device_login_wait(&sign_in_url, &auth.user_code, polled).await?;
     let user = match fetch_device_userinfo(client, &credentials).await {
         Ok(user) => user,
         Err(error) => {

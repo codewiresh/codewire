@@ -673,6 +673,9 @@ mod tests {
             assert_eq!(html.matches("name=\"user_code_").count(), 8);
             assert_eq!(html.matches("Character ").count(), 8);
             assert!(html.contains("data-device-code-slots"));
+            assert!(html.contains("data-device-code-help"));
+            assert!(html.contains("aria-live=\"polite\""));
+            assert!(html.contains("data-device-code-copy"));
             assert!(html.contains("cw-device-code-separator\" aria-hidden=\"true\">-"));
             assert!(!html.contains("name=\"user_code\""));
         }

@@ -239,28 +239,65 @@ test.describe("server-rendered public, auth, and account routes", () => {
     await expect(slots.nth(6)).toBeFocused();
     expect(await slotValues()).toEqual(["B", "C", "D", "F", "G", "H", "", ""]);
 
+    const help = group.locator("[data-device-code-help]");
+    const copyButton = group.getByRole("button", { name: "Copy code" });
+    await expect(copyButton).toBeHidden();
+
     const paste = async (value: string) => slots.first().evaluate((input, pasted) => {
       const clipboard = new DataTransfer();
-      clipboard.setData("text", pasted);
+      clipboard.setData("text/plain", pasted);
       input.dispatchEvent(new ClipboardEvent("paste", {
         bubbles: true,
         cancelable: true,
         clipboardData: clipboard,
       }));
     }, value);
-    await paste("bcdf-ghjk");
-    expect(await slotValues()).toEqual("BCDFGHJK".split(""));
-    await paste("bcdfghjk");
-    expect(await slotValues()).toEqual("BCDFGHJK".split(""));
+    for (const sample of [
+      "bcdf-ghjk",
+      "bcdfghjk",
+      "  **mfgp-tjkl**  ",
+      "MFGP TJKL",
+      "MFGP\u2013TJKL",
+      "MF\nGP-TJ\nKL",
+      '"MFGP-TJKL"',
+      "Your code: MFGP-TJKL",
+    ]) {
+      await paste(sample);
+      const expected = sample.toLowerCase().includes("bcdf") ? "BCDFGHJK" : "MFGPTJKL";
+      expect(await slotValues()).toEqual(expected.split(""));
+      await expect(help).not.toHaveClass(/cw-field-error/);
+      await expect(copyButton).toBeVisible();
+    }
+
+    const copiedFromSlot = await slots.nth(2).evaluate((input) => {
+      const clipboard = new DataTransfer();
+      const event = new ClipboardEvent("copy", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: clipboard,
+      });
+      input.dispatchEvent(event);
+      return { prevented: event.defaultPrevented, text: clipboard.getData("text/plain") };
+    });
+    expect(copiedFromSlot).toEqual({ prevented: true, text: "MFGP-TJKL" });
 
     await slots.first().fill("ghjkbcdf");
     expect(await slotValues()).toEqual("GHJKBCDF".split(""));
     await paste("bcdf!ghjk");
     expect(await slotValues()).toEqual("GHJKBCDF".split(""));
+    await expect(help).toHaveText("That doesn't look like an 8-letter code");
+    await expect(help).toHaveClass(/cw-field-error/);
     await paste("bcdf-ghjkx");
     expect(await slotValues()).toEqual("GHJKBCDF".split(""));
+    await expect(help).toHaveText("That doesn't look like an 8-letter code");
+    await paste("First MFGP-TJKL or BCDF-GHJK");
+    expect(await slotValues()).toEqual("GHJKBCDF".split(""));
+    await expect(help).toHaveText("That doesn't look like an 8-letter code");
     await slots.first().fill("bcdf-ghjkx");
     expect(await slotValues()).toEqual("GHJKBCDF".split(""));
+    await paste("MFGP-TJKL");
+    expect(await slotValues()).toEqual("MFGPTJKL".split(""));
+    await expect(help).not.toHaveClass(/cw-field-error/);
     expect(await page.locator("body").evaluate((body) => body.scrollWidth <= window.innerWidth)).toBe(true);
   });
 

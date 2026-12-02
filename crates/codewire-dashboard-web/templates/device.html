@@ -46,7 +46,8 @@
               <label class="cw-sr-only" for="user-code-8">Character 8 of 8</label>
               <input class="cw-input cw-input--mono cw-device-code-slot" id="user-code-8" name="user_code_8" value="{{ view.user_code_slots[7] }}" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" pattern="[BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz]" maxlength="1" enterkeyhint="done" required data-device-code-slot>
             </div>
-            <p class="cw-field-help" id="device-code-help">Enter the 8-character code. The separator is added automatically.</p>
+            <p class="cw-field-help" id="device-code-help" data-device-code-help aria-live="polite">Enter the 8-character code. The separator is added automatically.</p>
+            <button class="cw-button cw-button--outline cw-button--small cw-device-code-copy" type="button" data-device-code-copy hidden><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg><span>Copy code</span></button>
           </fieldset>
           <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">Approve device</button>
         </form>

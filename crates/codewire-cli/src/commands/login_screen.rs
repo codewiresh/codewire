@@ -381,6 +381,41 @@ pub(super) fn antigravity_sign_in_code(
     super::credential_input::prompt_antigravity_code(copy)
 }
 
+/// The device sign-in link `cw login` and `cw setup` show and open:
+/// `verification_uri_complete` when it shares `verification_uri`'s origin and
+/// carries `user_code=`, otherwise `verification_uri` with `user_code=`
+/// attached so the browser pre-fills the code (#5105).
+pub(super) fn device_sign_in_url(
+    verification_uri: &str,
+    verification_uri_complete: &str,
+    user_code: &str,
+) -> String {
+    let Ok(base) = url::Url::parse(verification_uri) else {
+        return verification_uri.to_owned();
+    };
+    if safe_link(verification_uri_complete)
+        && let Ok(complete) = url::Url::parse(verification_uri_complete)
+        && complete.origin() == base.origin()
+        && complete
+            .query_pairs()
+            .any(|(key, value)| key == "user_code" && !value.is_empty())
+    {
+        return verification_uri_complete.to_owned();
+    }
+    if user_code.is_empty()
+        || base
+            .query_pairs()
+            .any(|(key, value)| key == "user_code" && !value.is_empty())
+    {
+        return verification_uri.to_owned();
+    }
+    let mut with_code = base;
+    with_code
+        .query_pairs_mut()
+        .append_pair("user_code", user_code);
+    with_code.into()
+}
+
 /// `cw login`'s device sign-in: the page, the code and the wait for `polled`.
 /// Scripts read the three stdout lines from a pipe, so they stay as they
 /// are; at a terminal the link is clickable and `c` copies it while the
@@ -467,6 +502,63 @@ mod tests {
             SYNTHETIC_SIGN_IN,
             cfg!(feature = "local-broker-synthetic-smoke")
         );
+    }
+
+    /// The device sign-in link always carries `?user_code=` so clicking or
+    /// opening it pre-fills the browser's code boxes (#5105).
+    #[test]
+    fn device_sign_in_url_carries_user_code_on_the_verification_origin() {
+        assert_eq!(
+            device_sign_in_url(
+                "https://codewire.sh/device",
+                "https://codewire.sh/device?user_code=MFGP-TJKL",
+                "MFGP-TJKL",
+            ),
+            "https://codewire.sh/device?user_code=MFGP-TJKL"
+        );
+        assert_eq!(
+            device_sign_in_url(
+                "http://127.0.0.1:8080/device",
+                "http://127.0.0.1:8080/device?user_code=BCDF-GHJK",
+                "BCDF-GHJK",
+            ),
+            "http://127.0.0.1:8080/device?user_code=BCDF-GHJK"
+        );
+        assert_eq!(
+            device_sign_in_url("https://codewire.sh/device", "", "MFGP-TJKL"),
+            "https://codewire.sh/device?user_code=MFGP-TJKL"
+        );
+        assert_eq!(
+            device_sign_in_url(
+                "https://codewire.sh/device?from=cli",
+                "https://codewire.sh/device?from=cli",
+                "MFGP-TJKL",
+            ),
+            "https://codewire.sh/device?from=cli&user_code=MFGP-TJKL"
+        );
+        assert_eq!(
+            device_sign_in_url(
+                "https://codewire.sh/device?user_code=MFGP-TJKL",
+                "",
+                "MFGP-TJKL",
+            ),
+            "https://codewire.sh/device?user_code=MFGP-TJKL"
+        );
+        // A cross-origin complete URI is ignored in favour of verification_uri.
+        assert_eq!(
+            device_sign_in_url(
+                "https://codewire.sh/device",
+                "https://evil.test/device?user_code=MFGP-TJKL",
+                "MFGP-TJKL",
+            ),
+            "https://codewire.sh/device?user_code=MFGP-TJKL"
+        );
+        // Unsafe links still remain unsafe so `device_login_wait` rejects them.
+        assert!(!safe_link(&device_sign_in_url(
+            "http://example.com/device",
+            "http://example.com/device?user_code=MFGP-TJKL",
+            "MFGP-TJKL",
+        )));
     }
 
     /// The device sign-in says it opens a browser only when it does: never

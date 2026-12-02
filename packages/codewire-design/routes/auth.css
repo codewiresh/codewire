@@ -44,7 +44,10 @@
 .cw-device-code-slot { min-height: var(--control-height-lg); padding-inline: 0; text-align: center; font-size: var(--text-title); }
 .cw-device-code-separator { color: var(--fg-secondary); font-family: var(--font-mono); font-size: var(--text-title); }
 .cw-device-code-field > .cw-label { margin-inline: auto; }
-.cw-device-code-field .cw-field-help { text-align: center; }
+.cw-device-code-field .cw-field-help,
+.cw-device-code-field .cw-field-error { text-align: center; }
+.cw-device-code-copy { justify-self: center; margin-top: var(--space-1); }
+.cw-device-code-copy[hidden] { display: none; }
 
 /* Two-factor setup and recovery codes. The QR code and recovery-code list
    are shared components; this sheet lays out the setup page around them. */
