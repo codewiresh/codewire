@@ -4157,6 +4157,37 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_detail_with_populated_rail_keeps_data_sandbox_state_unique_to_workspace_header() {
+        use codewire_proto::codewire::v1::EnvironmentState;
+        const ID: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let organization = test_organization();
+        let row = lifecycle_test_row(ID, "quiet-mesa", EnvironmentState::Running);
+        let view = crate::view::DashboardView {
+            has_selected_organization: true,
+            selected_organization_slug: organization.slug.clone(),
+            sandbox_rail_available: true,
+            sandboxes: vec![row.clone()],
+            ..Default::default()
+        };
+        let terminal_page = crate::view::TerminalPageView {
+            account_id: "account".into(),
+            organization_id: organization.id.clone(),
+            environment: row,
+            websocket_origin: "wss://dashboard.invalid".into(),
+            list_context: SandboxListContext::default(),
+            list_url: "/test/".into(),
+            message: String::new(),
+            error: String::new(),
+        };
+        let html =
+            crate::templates::TerminalTemplate::for_test(&view, &organization, &terminal_page)
+                .render()
+                .expect("render terminal page");
+        assert_eq!(html.matches("class=\"cw-rail-item\"").count(), 2);
+        assert_eq!(html.matches("data-sandbox-state").count(), 1);
+    }
+
+    #[test]
     fn sandbox_details_card_renders_credential_profile_secrets_and_network_policy_in_menu_and_title_popover()
      {
         use codewire_proto::codewire::v1::{

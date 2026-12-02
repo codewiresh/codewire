@@ -168,8 +168,12 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
   });
   expect(anchorDelta).toBeLessThanOrEqual(1);
 
+  // Rail rows namespace their attributes under data-rail-sandbox-* so they
+  // never collide with the workspace header's [data-sandbox-state] pill.
+  await expect(page.locator("[data-sandbox-state]")).toHaveCount(0);
+
   // Running sandbox: Suspend, Hibernate, Stop, Delete.
-  const runningRow = sidebar.locator('.cw-rail-item[data-sandbox-name="sonica-music-platform-revolution"]');
+  const runningRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="sonica-music-platform-revolution"]');
   await runningRow.hover();
   const runningMore = runningRow.locator(".cw-rail-more");
   await runningMore.click();
@@ -197,14 +201,14 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
   await expect(popover).toBeHidden();
 
   // Hibernated/stopped sandbox: Start, Delete.
-  const hibernatedRow = sidebar.locator('.cw-rail-item[data-sandbox-name="frost-atelier-workspace"]');
+  const hibernatedRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="frost-atelier-workspace"]');
   await hibernatedRow.hover();
   await hibernatedRow.locator(".cw-rail-more").click();
   expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["StartS", "DeleteD"]);
   await page.keyboard.press("Escape");
 
   // Starting sandbox: disabled in-progress status + Delete.
-  const startingRow = sidebar.locator('.cw-rail-item[data-sandbox-name="nova-build-pipeline"]');
+  const startingRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="nova-build-pipeline"]');
   await startingRow.hover();
   await startingRow.locator(".cw-rail-more").click();
   await expect(popover.locator("[role='menuitem']").first()).toHaveAttribute("aria-disabled", "true");
@@ -217,7 +221,7 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
     if (links) links.hidden = true;
   });
   await page.setViewportSize({ width: 1280, height: 420 });
-  const bottomRow = sidebar.locator('.cw-rail-item[data-sandbox-name="bottom-edge-flip-test"]');
+  const bottomRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="bottom-edge-flip-test"]');
   await bottomRow.scrollIntoViewIfNeeded();
   await bottomRow.hover();
   await bottomRow.locator(".cw-rail-more").click();
@@ -243,7 +247,7 @@ test("the sidebar more menu works in the phone drawer and Escape closes only the
   await page.goto(`${origin}/reference/fixtures/sidebar-more-menu.html`);
   await page.getByRole("button", { name: "Toggle sidebar" }).click();
   const drawer = page.locator(".cw-mobile-drawer");
-  const row = drawer.locator('.cw-rail-item[data-sandbox-name="sonica-music-platform-revolution"]');
+  const row = drawer.locator('.cw-rail-item[data-rail-sandbox-name="sonica-music-platform-revolution"]');
   await row.hover();
   await row.locator(".cw-rail-more").click();
   const popover = page.locator("#rail-menu-popover");

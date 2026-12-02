@@ -390,20 +390,22 @@ fn sandbox_rail_renders_state_aware_more_menu_metadata_for_each_lifecycle_state(
         .expect("render sandbox rail");
     assert_eq!(body.matches("class=\"cw-rail-item\"").count(), 5);
     assert_eq!(body.matches("class=\"cw-rail-more\"").count(), 5);
+    assert!(!body.contains("data-sandbox-state"));
+    assert!(!body.contains("data-sandbox-name"));
     assert!(body.contains(
-        "data-sandbox-name=\"running-box\" data-sandbox-state=\"running\" data-sandbox-state-label=\"running\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"true\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"true\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+        "data-rail-sandbox-name=\"running-box\" data-rail-sandbox-state=\"running\" data-rail-sandbox-state-label=\"running\" data-rail-sandbox-hibernated=\"false\" data-rail-sandbox-suspended=\"false\" data-rail-sandbox-can-start=\"false\" data-rail-sandbox-can-stop=\"true\" data-rail-sandbox-can-suspend=\"true\" data-rail-sandbox-can-resume=\"false\" data-rail-sandbox-can-hibernate=\"true\" data-rail-sandbox-can-destroy=\"true\" data-rail-sandbox-deleting=\"false\""
     ));
     assert!(body.contains(
-        "data-sandbox-name=\"suspended-box\" data-sandbox-state=\"running\" data-sandbox-state-label=\"suspended\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"true\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"true\" data-sandbox-can-hibernate=\"true\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+        "data-rail-sandbox-name=\"suspended-box\" data-rail-sandbox-state=\"running\" data-rail-sandbox-state-label=\"suspended\" data-rail-sandbox-hibernated=\"false\" data-rail-sandbox-suspended=\"true\" data-rail-sandbox-can-start=\"false\" data-rail-sandbox-can-stop=\"true\" data-rail-sandbox-can-suspend=\"false\" data-rail-sandbox-can-resume=\"true\" data-rail-sandbox-can-hibernate=\"true\" data-rail-sandbox-can-destroy=\"true\" data-rail-sandbox-deleting=\"false\""
     ));
     assert!(body.contains(
-        "data-sandbox-name=\"hibernated-box\" data-sandbox-state=\"stopped\" data-sandbox-state-label=\"hibernated\" data-sandbox-hibernated=\"true\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"true\" data-sandbox-can-stop=\"false\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+        "data-rail-sandbox-name=\"hibernated-box\" data-rail-sandbox-state=\"stopped\" data-rail-sandbox-state-label=\"hibernated\" data-rail-sandbox-hibernated=\"true\" data-rail-sandbox-suspended=\"false\" data-rail-sandbox-can-start=\"true\" data-rail-sandbox-can-stop=\"false\" data-rail-sandbox-can-suspend=\"false\" data-rail-sandbox-can-resume=\"false\" data-rail-sandbox-can-hibernate=\"false\" data-rail-sandbox-can-destroy=\"true\" data-rail-sandbox-deleting=\"false\""
     ));
     assert!(body.contains(
-        "data-sandbox-name=\"deleting-box\" data-sandbox-state=\"destroying\" data-sandbox-state-label=\"deleting…\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"false\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"false\" data-sandbox-deleting=\"true\""
+        "data-rail-sandbox-name=\"deleting-box\" data-rail-sandbox-state=\"destroying\" data-rail-sandbox-state-label=\"deleting…\" data-rail-sandbox-hibernated=\"false\" data-rail-sandbox-suspended=\"false\" data-rail-sandbox-can-start=\"false\" data-rail-sandbox-can-stop=\"false\" data-rail-sandbox-can-suspend=\"false\" data-rail-sandbox-can-resume=\"false\" data-rail-sandbox-can-hibernate=\"false\" data-rail-sandbox-can-destroy=\"false\" data-rail-sandbox-deleting=\"true\""
     ));
     assert!(body.contains(
-        "data-sandbox-name=\"vault-runner\" data-sandbox-state=\"running\" data-sandbox-state-label=\"running\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+        "data-rail-sandbox-name=\"vault-runner\" data-rail-sandbox-state=\"running\" data-rail-sandbox-state-label=\"running\" data-rail-sandbox-hibernated=\"false\" data-rail-sandbox-suspended=\"false\" data-rail-sandbox-can-start=\"false\" data-rail-sandbox-can-stop=\"true\" data-rail-sandbox-can-suspend=\"false\" data-rail-sandbox-can-resume=\"false\" data-rail-sandbox-can-hibernate=\"false\" data-rail-sandbox-can-destroy=\"true\" data-rail-sandbox-deleting=\"false\""
     ));
     assert!(body.contains(
         "aria-label=\"More actions for running-box\" aria-haspopup=\"menu\" aria-expanded=\"false\""
