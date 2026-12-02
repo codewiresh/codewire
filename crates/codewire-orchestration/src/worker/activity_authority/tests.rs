@@ -538,9 +538,10 @@ async fn an_activity_of_a_run_whose_generation_was_taken_over_is_refused() {
     );
 }
 
-/// #6103: a takeover clears the setup owner held at the generation, so the
-/// old run's next setup step is refused, even with the same activity id and
-/// attempt, and the new run's setup acquires the lease as a fresh owner.
+/// #6103, #6153: a takeover releases a `claimed` setup owner held at the
+/// generation, which has launched nothing, so the old run's next setup step is
+/// refused, even with the same activity id and attempt, and the new run's setup
+/// acquires the lease as a fresh owner.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn after_a_takeover_the_old_runs_setup_is_refused_and_the_new_runs_acquires() {
@@ -669,6 +670,136 @@ async fn a_takeover_and_a_setup_step_race_to_one_consistent_outcome() {
             holder_of(&pool, &environment_id, 1).await.as_deref(),
             Some("run-b")
         );
+        assert!(is_authority_lost(
+            &old_setup.ensure_active(0).await.unwrap_err()
+        ));
+    }
+}
+
+/// The setup lease's status, attempt and run.
+async fn setup_owner(
+    pool: &PgPool,
+    environment_id: &str,
+) -> (Option<String>, Option<i32>, Option<String>) {
+    sqlx::query_as(
+        "SELECT setup_owner_status, setup_owner_attempt, setup_owner_workflow_run_id
+           FROM sandbox_environment_backend WHERE environment_id = $1",
+    )
+    .bind(environment_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// #6153: a takeover leaves the closed run's `running` setup owner, whose
+/// exec may still run. The old run can launch nothing more, and the new
+/// run's first setup step outranks the owner, by its run, and recovers it:
+/// it marks it `reaping` and returns it to be reaped before anything of its
+/// own is launched. That holds when the old owner's attempt is the new
+/// run's, and when it is higher.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn a_takeover_leaves_the_old_runs_running_setup_for_the_new_run_to_reap() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    for old_attempt in [1, 3] {
+        let environment_id = seed_environment(&pool).await;
+        seed_backend(&pool, &environment_id).await;
+        assert_eq!(
+            ActivityAuthority::claim(&pool, &environment_id, "run-a", 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let old_setup = SetupPhaseAuthority::new(
+            ActivityAuthority::capture_for_run(&pool, &environment_id, 1, "run-a")
+                .await
+                .unwrap(),
+            SetupActivityIdentity::new(1, "7".into(), old_attempt).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            old_setup.prepare_phase(0).await.unwrap(),
+            PhasePreparation::Ready(PhaseAcquire::Acquired)
+        );
+        old_setup.mark_running(0, "pod-old").await.unwrap();
+
+        let failed = Ok(Some(WorkflowExecutionStatus::Failed));
+        assert_eq!(
+            claim_reading(&pool, &environment_id, "run-b", 20, "run-a", failed)
+                .await
+                .unwrap(),
+            1
+        );
+        let old_lease = (
+            Some("running".to_owned()),
+            Some(i32::try_from(old_attempt).unwrap()),
+            Some("run-a".to_owned()),
+        );
+        assert_eq!(setup_owner(&pool, &environment_id).await, old_lease);
+        assert!(is_authority_lost(
+            &old_setup.begin_exec(0, "pod-old").await.err().unwrap()
+        ));
+
+        let new_setup = SetupPhaseAuthority::new(
+            ActivityAuthority::capture_for_run(&pool, &environment_id, 1, "run-b")
+                .await
+                .unwrap(),
+            setup_identity(1),
+        )
+        .unwrap();
+        let recovered = match new_setup.prepare_phase(0).await.unwrap() {
+            PhasePreparation::Recover(owner) => owner,
+            other => panic!("the new run must recover the old run's exec, got {other:?}"),
+        };
+        assert_eq!(recovered.identity, *old_setup.identity());
+        assert_eq!(recovered.workflow_run_id.as_deref(), Some("run-a"));
+        assert_eq!(recovered.pod_uid.as_deref(), Some("pod-old"));
+        assert_eq!(
+            setup_owner(&pool, &environment_id).await.0.as_deref(),
+            Some("reaping")
+        );
+        // Nothing of the new run's launches before the reap.
+        assert!(is_authority_lost(
+            &new_setup.mark_running(0, "pod-new").await.unwrap_err()
+        ));
+        assert!(is_authority_lost(
+            &new_setup.begin_exec(0, "pod-old").await.err().unwrap()
+        ));
+
+        new_setup
+            .begin_reap(&recovered)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        new_setup
+            .begin_resume(&recovered)
+            .await
+            .unwrap()
+            .expect("the run holding the claim may scale the workspace back up")
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(
+            new_setup.finish_recovery(&recovered).await.unwrap(),
+            PhaseAcquire::Acquired
+        );
+        assert_eq!(
+            setup_owner(&pool, &environment_id).await,
+            (
+                Some("claimed".to_owned()),
+                Some(1),
+                Some("run-b".to_owned())
+            )
+        );
+        new_setup.mark_running(0, "pod-new").await.unwrap();
+        // The old run's exit path leaves the new run's lease alone, even
+        // when the two share an identity.
+        assert_eq!(old_setup.prepare_control_flow_exit(0).await.unwrap(), None);
+        new_setup.ensure_active(0).await.unwrap();
         assert!(is_authority_lost(
             &old_setup.ensure_active(0).await.unwrap_err()
         ));

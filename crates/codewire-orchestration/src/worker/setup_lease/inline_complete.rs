@@ -35,7 +35,8 @@ impl SetupPhaseAuthority {
                     setup_owner_attempt = NULL,
                     setup_owner_phase = NULL,
                     setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL
+                    setup_owner_pod_uid = NULL,
+                    setup_owner_workflow_run_id = NULL
               WHERE environment_id = $1 AND setup_phase = 0 AND NOT setup_complete",
         )
         .bind(&self.environment_id)

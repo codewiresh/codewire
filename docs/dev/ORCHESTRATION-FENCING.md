@@ -136,8 +136,9 @@ then one transaction:
    claim row: one `UPDATE` on the row for this environment, the current
    generation and the holder's run id, with an earlier scheduled time, sets
    its run id and scheduled time to the new run's, and the claim returns
-   the current generation unchanged. The same transaction clears the setup
-   owner held at that generation (see "Setup lease"). The row then names
+   the current generation unchanged. The same transaction releases a
+   `claimed` setup owner held at that generation and leaves a `running` or
+   `reaping` one to be reaped (see "Setup lease"). The row then names
    the new run, so the takeover happens once, and the holder's own retried
    claim is `AuthorityLost` by step 2. A row that changed since the holder
    was read matches nothing, and the claim goes on.
@@ -202,9 +203,12 @@ Setup runs commands inside the workspace while the environment is already
 `running`, so generation, state and intent cannot separate two overlapping
 setup runs. Setup also holds a lease on the `sandbox_environment_backend`
 row: `setup_owner_generation`, `setup_owner_activity_id`,
-`setup_owner_attempt`, `setup_owner_phase`, `setup_owner_status` and
-`setup_owner_pod_uid`. The fields are all absent or form one coherent
-lease. Any partial or unknown combination fails closed.
+`setup_owner_attempt`, `setup_owner_phase`, `setup_owner_status`,
+`setup_owner_pod_uid` and `setup_owner_workflow_run_id`. The fields are all
+absent or form one coherent lease. Any partial or unknown combination fails
+closed. The run is the one the generation's claim row named when the lease
+was taken. A lease taken by a worker from before the run was recorded has
+none (#6153).
 
 | `setup_owner_status` | Meaning | Pod UID |
 |---|---|---|
@@ -219,9 +223,9 @@ Rules:
   claim row to name the run its activity authority was captured for, the
   current generation, `desired_state = 'started'`, `state = 'running'`, the
   expected setup phase and the exact lease owner (generation, activity id,
-  attempt). Activity ids are a per-run sequence, so after a takeover two
-  runs' setups can share a lease identity; the claim row's run id tells
-  them apart.
+  attempt and run). Activity ids are a per-run sequence, so after a takeover
+  two runs' setups can share a lease identity; the claim row's run id and
+  the lease's run tell them apart.
 - A setup phase first takes the lease as `claimed`. Before the first exec
   it records the Pod UID and moves to `running`. Before every exec or
   parallel launch group it revalidates the lease and holds the lock through
@@ -264,18 +268,26 @@ Rules:
 
 ### Takeover
 
-A run that takes over a closed holder's generation clears the setup owner
-held at that generation in the takeover's transaction, so its setup starts
-as a fresh owner and the closed run's next setup step is refused. A
-`running` owner cleared this way is not reaped first.
+A run that takes over a closed holder's generation releases a `claimed`
+setup owner held at that generation in the takeover's transaction, because
+it has launched nothing. It leaves a `running` or `reaping` owner, because
+the closed run's exec may still be running in the workspace. Either way the
+closed run's next setup step is refused, because the claim row names the
+new run. The new run's first setup step outranks the left owner by its
+run, whatever its attempt, and reaps it, below, before its own setup
+launches anything (#6153).
 
-A `claimed` lease has launched nothing. The current generation and attempt
-may take it over directly. A `running` lease may hide a live process, so
-the current generation, or a higher attempt of the same generation and
-activity, first moves it to `reaping`. Worker death, cancellation and an
-ambiguous exec launch or exit take the same path. The stale owner keeps
-teardown-only authority over its own lease. It may never scale up, launch
-or change the workspace.
+An owner is outranked by a newer generation; at the same generation, by
+the run holding the claim row when the owner's run no longer holds it, or
+when the owner has no recorded run; and within one run by a higher attempt
+of the same activity. Attempts are per run, so they are never compared
+across runs. A `claimed` lease has launched nothing, and an outranking
+activity takes it over directly. A `running` lease may hide a live process,
+so an outranking activity first moves it to `reaping`. Worker death,
+cancellation and an ambiguous exec launch or exit take the same path. The
+stale owner keeps teardown-only authority over its own lease. It may never
+scale up, launch or change the workspace. Recovery takes the lease for the
+outranking activity's run only while the claim row still names that run.
 
 Reaping scales the sandbox to zero, observes that the recorded Pod UID is
 gone and that no workspace Pod remains, then waits a quiescence interval

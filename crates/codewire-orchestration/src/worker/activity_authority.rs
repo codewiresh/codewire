@@ -145,6 +145,34 @@ impl ExternalMutationGuard {
     }
 }
 
+/// After a takeover, release a `claimed` setup owner at `generation`: it has
+/// launched nothing. A `running` or `reaping` one may hide a live exec: it
+/// stays, and the new run's first setup step outranks it and reaps it before
+/// launching anything (#6153).
+async fn release_claimed_setup_owner(
+    tx: &mut sqlx::PgConnection,
+    environment_id: &str,
+    generation: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET setup_owner_generation = NULL,
+                setup_owner_activity_id = NULL,
+                setup_owner_attempt = NULL,
+                setup_owner_phase = NULL,
+                setup_owner_status = NULL,
+                setup_owner_pod_uid = NULL,
+                setup_owner_workflow_run_id = NULL
+          WHERE environment_id = $1 AND setup_owner_generation = $2
+            AND setup_owner_status = 'claimed'",
+    )
+    .bind(environment_id)
+    .bind(generation)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 impl ActivityAuthority {
     /// Capture the currently committed intent for an environment activity.
     ///
@@ -442,23 +470,7 @@ impl ActivityAuthority {
             .await?
             .rows_affected();
             if taken == 1 {
-                // The holder's setup owner shares this generation and may
-                // share an activity id, which is a per-run sequence; this
-                // run's setup starts as a fresh owner.
-                sqlx::query(
-                    "UPDATE sandbox_environment_backend
-                        SET setup_owner_generation = NULL,
-                            setup_owner_activity_id = NULL,
-                            setup_owner_attempt = NULL,
-                            setup_owner_phase = NULL,
-                            setup_owner_status = NULL,
-                            setup_owner_pod_uid = NULL
-                      WHERE environment_id = $1 AND setup_owner_generation = $2",
-                )
-                .bind(environment_id)
-                .bind(current_generation)
-                .execute(&mut *tx)
-                .await?;
+                release_claimed_setup_owner(&mut tx, environment_id, current_generation).await?;
                 tx.commit().await?;
                 return Ok(current_generation);
             }

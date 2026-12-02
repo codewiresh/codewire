@@ -3557,7 +3557,8 @@ SET namespace = EXCLUDED.namespace,
     setup_owner_attempt = NULL,
     setup_owner_phase = NULL,
     setup_owner_status = NULL,
-    setup_owner_pod_uid = NULL;
+    setup_owner_pod_uid = NULL,
+    setup_owner_workflow_run_id = NULL;
 
 -- This caller-owned fixture is already bootstrapped and Ready, not an active
 -- setup workflow. Its completed state must satisfy the production admission

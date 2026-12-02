@@ -61,6 +61,10 @@ impl SetupLeaseStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupLeaseRecord {
     pub identity: SetupActivityIdentity,
+    /// The run whose activity took the lease: the run its generation's claim
+    /// row named then. `None` for a lease written by a worker from before
+    /// the run was recorded (#6153).
+    pub workflow_run_id: Option<String>,
     pub phase: i32,
     pub status: SetupLeaseStatus,
     pub pod_uid: Option<String>,
@@ -90,6 +94,7 @@ struct LockedSetupRow {
     setup_owner_phase: Option<i32>,
     setup_owner_status: Option<String>,
     setup_owner_pod_uid: Option<String>,
+    setup_owner_workflow_run_id: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -109,6 +114,7 @@ struct LockedBackendRow {
     setup_owner_phase: Option<i32>,
     setup_owner_status: Option<String>,
     setup_owner_pod_uid: Option<String>,
+    setup_owner_workflow_run_id: Option<String>,
 }
 
 impl LockedSetupRow {
@@ -118,7 +124,8 @@ impl LockedSetupRow {
             && self.setup_owner_attempt.is_none()
             && self.setup_owner_phase.is_none()
             && self.setup_owner_status.is_none()
-            && self.setup_owner_pod_uid.is_none();
+            && self.setup_owner_pod_uid.is_none()
+            && self.setup_owner_workflow_run_id.is_none();
         if absent {
             return Ok(None);
         }
@@ -151,6 +158,7 @@ impl LockedSetupRow {
         }
         Ok(Some(SetupLeaseRecord {
             identity,
+            workflow_run_id: self.setup_owner_workflow_run_id.clone(),
             phase,
             status,
             pod_uid,
@@ -245,6 +253,31 @@ impl SetupPhaseAuthority {
         &self.identity
     }
 
+    /// Whether `owner` is this activity's own lease: its identity, taken by
+    /// its run. After a takeover two runs' setups can share an identity
+    /// (#6103), so the run tells them apart.
+    fn holds(&self, owner: &SetupLeaseRecord) -> bool {
+        owner.identity == self.identity && owner.workflow_run_id == self.claim_run
+    }
+
+    /// The lease of this activity at `phase`, which it may write under. The
+    /// caller has locked the rows with [`Self::lock_current`].
+    fn require_exact_active_owner(
+        &self,
+        row: &LockedSetupRow,
+        phase: i32,
+    ) -> anyhow::Result<SetupLeaseRecord> {
+        if row.setup_phase != phase {
+            return Err(AuthorityLost.into());
+        }
+        let owner = row.owner()?.ok_or(AuthorityLost)?;
+        if !self.holds(&owner) || owner.phase != phase || owner.status == SetupLeaseStatus::Reaping
+        {
+            return Err(AuthorityLost.into());
+        }
+        Ok(owner)
+    }
+
     pub async fn prepare_phase(&self, phase: i32) -> anyhow::Result<PhasePreparation> {
         self.prepare_phase_inner(phase, false).await
     }
@@ -286,6 +319,7 @@ impl SetupPhaseAuthority {
                     &mut tx,
                     &self.environment_id,
                     identity,
+                    self.claim_run.as_deref(),
                     phase,
                     !allow_setup_complete,
                 )
@@ -293,7 +327,7 @@ impl SetupPhaseAuthority {
                 tx.commit().await?;
                 Ok(PhasePreparation::Ready(PhaseAcquire::Acquired))
             }
-            Some(owner) if owner.identity == *identity => match owner.status {
+            Some(owner) if self.holds(&owner) => match owner.status {
                 SetupLeaseStatus::Claimed => {
                     tx.commit().await?;
                     Ok(PhasePreparation::Ready(PhaseAcquire::Acquired))
@@ -304,25 +338,30 @@ impl SetupPhaseAuthority {
                     Ok(PhasePreparation::Recover(owner))
                 }
             },
-            Some(owner) if takeover_allowed(identity, &owner.identity) => match owner.status {
-                SetupLeaseStatus::Claimed => {
-                    write_claimed(
-                        &mut tx,
-                        &self.environment_id,
-                        identity,
-                        phase,
-                        !allow_setup_complete,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    Ok(PhasePreparation::Ready(PhaseAcquire::Acquired))
+            // `lock_current` has just checked, under the claim row's lock,
+            // that the generation's claim row names this activity's run.
+            Some(owner) if takeover_allowed(identity, self.claim_run.as_deref(), &owner) => {
+                match owner.status {
+                    SetupLeaseStatus::Claimed => {
+                        write_claimed(
+                            &mut tx,
+                            &self.environment_id,
+                            identity,
+                            self.claim_run.as_deref(),
+                            phase,
+                            !allow_setup_complete,
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        Ok(PhasePreparation::Ready(PhaseAcquire::Acquired))
+                    }
+                    SetupLeaseStatus::Running | SetupLeaseStatus::Reaping => {
+                        mark_reaping(&mut tx, &self.environment_id, &owner).await?;
+                        tx.commit().await?;
+                        Ok(PhasePreparation::Recover(owner))
+                    }
                 }
-                SetupLeaseStatus::Running | SetupLeaseStatus::Reaping => {
-                    mark_reaping(&mut tx, &self.environment_id, &owner).await?;
-                    tx.commit().await?;
-                    Ok(PhasePreparation::Recover(owner))
-                }
-            },
+            }
             Some(_) => Err(AuthorityLost.into()),
         }
     }
@@ -333,7 +372,7 @@ impl SetupPhaseAuthority {
         let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, identity, phase)?;
+        self.require_exact_active_owner(&row, phase)?;
         let result = sqlx::query(
             "UPDATE sandbox_environment_backend
                 SET setup_owner_generation = NULL,
@@ -341,7 +380,8 @@ impl SetupPhaseAuthority {
                     setup_owner_attempt = NULL,
                     setup_owner_phase = NULL,
                     setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL
+                    setup_owner_pod_uid = NULL,
+                    setup_owner_workflow_run_id = NULL
               WHERE environment_id = $1
                 AND setup_owner_generation = $2
                 AND setup_owner_activity_id = $3
@@ -365,15 +405,25 @@ impl SetupPhaseAuthority {
 
     /// Transfer a reaped old tuple to this activity after the caller has
     /// observed the old Pod absent and completed the launch quiescence wait.
+    /// The lease it takes records this activity's run, so the claim row must
+    /// still name that run, checked under its lock like every guarded write.
     pub async fn finish_recovery(
         &self,
         old_owner: &SetupLeaseRecord,
     ) -> anyhow::Result<PhaseAcquire> {
         let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
+        lock_claim_run(
+            &mut tx,
+            &self.environment_id,
+            identity.generation,
+            self.claim_run.as_deref(),
+        )
+        .await?;
         let row = lock_setup_rows(&mut tx, &self.environment_id).await?;
         let current_owner = row.owner()?.ok_or(AuthorityLost)?;
         if current_owner.identity != old_owner.identity
+            || current_owner.workflow_run_id != old_owner.workflow_run_id
             || current_owner.phase != old_owner.phase
             || current_owner.status != SetupLeaseStatus::Reaping
             || current_owner.pod_uid != old_owner.pod_uid
@@ -394,6 +444,7 @@ impl SetupPhaseAuthority {
             &mut tx,
             &self.environment_id,
             identity,
+            self.claim_run.as_deref(),
             old_owner.phase,
             false,
         )
@@ -416,6 +467,7 @@ impl SetupPhaseAuthority {
         let row = lock_setup_rows(&mut tx, &self.environment_id).await?;
         let owner = row.owner()?.ok_or(AuthorityLost)?;
         if owner.identity != old_owner.identity
+            || owner.workflow_run_id != old_owner.workflow_run_id
             || owner.phase != old_owner.phase
             || owner.status != SetupLeaseStatus::Reaping
             || owner.pod_uid != old_owner.pod_uid
@@ -442,6 +494,7 @@ impl SetupPhaseAuthority {
         let row = lock_setup_rows(&mut tx, &self.environment_id).await?;
         let owner = row.owner()?.ok_or(AuthorityLost)?;
         if owner.identity != old_owner.identity
+            || owner.workflow_run_id != old_owner.workflow_run_id
             || owner.phase != old_owner.phase
             || owner.status != SetupLeaseStatus::Reaping
             || owner.pod_uid != old_owner.pod_uid
@@ -462,7 +515,7 @@ impl SetupPhaseAuthority {
             return Err(AuthorityLost.into());
         }
         let owner = row.owner()?.ok_or(AuthorityLost)?;
-        if owner.identity != *identity || owner.phase != phase {
+        if !self.holds(&owner) || owner.phase != phase {
             return Err(AuthorityLost.into());
         }
         match owner.status {
@@ -500,7 +553,6 @@ impl SetupPhaseAuthority {
     }
 
     pub async fn begin_exec(&self, phase: i32, pod_uid: &str) -> anyhow::Result<SetupExecGuard> {
-        let identity = &self.identity;
         if pod_uid.trim().is_empty() {
             return Err(AuthorityLost.into());
         }
@@ -511,7 +563,7 @@ impl SetupPhaseAuthority {
             return Err(AuthorityLost.into());
         }
         let owner = row.owner()?.ok_or(AuthorityLost)?;
-        if owner.identity != *identity || owner.phase != phase {
+        if !self.holds(&owner) || owner.phase != phase {
             return Err(AuthorityLost.into());
         }
         if owner.status != SetupLeaseStatus::Running || owner.pod_uid.as_deref() != Some(pod_uid) {
@@ -521,10 +573,9 @@ impl SetupPhaseAuthority {
     }
 
     pub async fn ensure_active(&self, phase: i32) -> anyhow::Result<()> {
-        let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, identity, phase)?;
+        self.require_exact_active_owner(&row, phase)?;
         tx.commit().await?;
         Ok(())
     }
@@ -533,11 +584,10 @@ impl SetupPhaseAuthority {
         &self,
         phase: i32,
     ) -> anyhow::Result<Option<SetupLeaseRecord>> {
-        let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
         let row = lock_setup_rows(&mut tx, &self.environment_id).await?;
         let owner = row.owner()?.ok_or(AuthorityLost)?;
-        if owner.identity != *identity || owner.phase != phase {
+        if !self.holds(&owner) || owner.phase != phase {
             return Err(AuthorityLost.into());
         }
         if owner.status == SetupLeaseStatus::Claimed {
@@ -559,7 +609,6 @@ impl SetupPhaseAuthority {
         &self,
         phase: i32,
     ) -> anyhow::Result<Option<SetupLeaseRecord>> {
-        let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
         let Some(row) = lock_setup_rows_optional(&mut tx, &self.environment_id).await? else {
             tx.commit().await?;
@@ -569,7 +618,7 @@ impl SetupPhaseAuthority {
             tx.commit().await?;
             return Ok(None);
         };
-        if owner.identity != *identity {
+        if !self.holds(&owner) {
             // A replacement already transferred ownership and is responsible
             // for any recovery attached to its persisted tuple.
             tx.commit().await?;
@@ -665,10 +714,9 @@ impl SetupPhaseAuthority {
         message: &str,
         metadata: Option<serde_json::Value>,
     ) -> anyhow::Result<()> {
-        let identity = &self.identity;
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, identity, phase_number)?;
+        self.require_exact_active_owner(&row, phase_number)?;
         emit_environment_log_in_transaction(
             &mut tx,
             &self.environment_id,
@@ -693,7 +741,7 @@ impl SetupPhaseAuthority {
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, &self.identity, phase_number)?;
+        self.require_exact_active_owner(&row, phase_number)?;
         emit_environment_log_in_transaction(
             &mut tx,
             &self.environment_id,
@@ -711,7 +759,8 @@ impl SetupPhaseAuthority {
                     setup_owner_attempt = NULL,
                     setup_owner_phase = NULL,
                     setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL
+                    setup_owner_pod_uid = NULL,
+                    setup_owner_workflow_run_id = NULL
               WHERE environment_id = $2 AND setup_phase = $3",
         )
         .bind(next_phase)
@@ -729,7 +778,7 @@ impl SetupPhaseAuthority {
     pub async fn set_error(&self, phase: i32, message: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, &self.identity, phase)?;
+        self.require_exact_active_owner(&row, phase)?;
         let result = sqlx::query(
             "UPDATE sandbox_environment_backend
                 SET setup_error = $1,
@@ -738,7 +787,8 @@ impl SetupPhaseAuthority {
                     setup_owner_attempt = NULL,
                     setup_owner_phase = NULL,
                     setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL
+                    setup_owner_pod_uid = NULL,
+                    setup_owner_workflow_run_id = NULL
               WHERE environment_id = $2 AND setup_phase = $3",
         )
         .bind(message)
@@ -766,7 +816,7 @@ impl SetupPhaseAuthority {
         let accepted = since_accepted(&self.pool, &self.environment_id).await;
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, &self.identity, phase)?;
+        self.require_exact_active_owner(&row, phase)?;
         emit_environment_log_in_transaction(
             &mut tx,
             &self.environment_id,
@@ -785,7 +835,8 @@ impl SetupPhaseAuthority {
                     setup_owner_attempt = NULL,
                     setup_owner_phase = NULL,
                     setup_owner_status = NULL,
-                    setup_owner_pod_uid = NULL
+                    setup_owner_pod_uid = NULL,
+                    setup_owner_workflow_run_id = NULL
               WHERE environment_id = $1 AND setup_phase = $2",
         )
         .bind(&self.environment_id)
@@ -846,7 +897,7 @@ impl SetupPhaseAuthority {
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let row = self.lock_current(&mut tx).await?;
-        require_exact_active_owner(&row, &self.identity, phase)?;
+        self.require_exact_active_owner(&row, phase)?;
         sqlx::query(
             "INSERT INTO environment_ports (environment_id, port, label, access)
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -862,11 +913,24 @@ impl SetupPhaseAuthority {
     }
 }
 
-fn takeover_allowed(current: &SetupActivityIdentity, owner: &SetupActivityIdentity) -> bool {
-    current.generation > owner.generation
-        || (current.generation == owner.generation
-            && current.activity_id == owner.activity_id
-            && current.attempt > owner.attempt)
+/// Whether activity `current` of run `current_run`, the run the current
+/// generation's claim row names, outranks `owner`. It does when it holds a
+/// newer generation. At the same generation it does when the owner's run no
+/// longer holds the claim row, which only a takeover leaves (#6153), or when
+/// it is a higher attempt of the owner's activity in the same run. Activity
+/// ids and attempts are per run, so they are never compared across runs. An
+/// owner with no recorded run, written before runs were recorded, is
+/// outranked by the run holding the claim.
+fn takeover_allowed(
+    current: &SetupActivityIdentity,
+    current_run: Option<&str>,
+    owner: &SetupLeaseRecord,
+) -> bool {
+    let owned = &owner.identity;
+    current.generation > owned.generation
+        || (current.generation == owned.generation
+            && (owner.workflow_run_id.as_deref() != current_run
+                || (current.activity_id == owned.activity_id && current.attempt > owned.attempt)))
 }
 
 fn require_current(row: &LockedSetupRow, identity: &SetupActivityIdentity) -> anyhow::Result<()> {
@@ -877,24 +941,6 @@ fn require_current(row: &LockedSetupRow, identity: &SetupActivityIdentity) -> an
         return Err(AuthorityLost.into());
     }
     Ok(())
-}
-
-fn require_exact_active_owner(
-    row: &LockedSetupRow,
-    identity: &SetupActivityIdentity,
-    phase: i32,
-) -> anyhow::Result<SetupLeaseRecord> {
-    if row.setup_phase != phase {
-        return Err(AuthorityLost.into());
-    }
-    let owner = row.owner()?.ok_or(AuthorityLost)?;
-    if owner.identity != *identity
-        || owner.phase != phase
-        || owner.status == SetupLeaseStatus::Reaping
-    {
-        return Err(AuthorityLost.into());
-    }
-    Ok(owner)
 }
 
 async fn lock_setup_rows(
@@ -931,7 +977,8 @@ async fn lock_setup_rows_optional(
                 setup_owner_attempt,
                 setup_owner_phase,
                 setup_owner_status,
-                setup_owner_pod_uid
+                setup_owner_pod_uid,
+                setup_owner_workflow_run_id
            FROM sandbox_environment_backend
           WHERE environment_id = $1
           FOR UPDATE",
@@ -952,6 +999,7 @@ async fn lock_setup_rows_optional(
         setup_owner_phase: backend.setup_owner_phase,
         setup_owner_status: backend.setup_owner_status,
         setup_owner_pod_uid: backend.setup_owner_pod_uid,
+        setup_owner_workflow_run_id: backend.setup_owner_workflow_run_id,
     }))
 }
 
@@ -967,14 +1015,16 @@ async fn clear_owner(
                 setup_owner_attempt = NULL,
                 setup_owner_phase = NULL,
                 setup_owner_status = NULL,
-                setup_owner_pod_uid = NULL
+                setup_owner_pod_uid = NULL,
+                setup_owner_workflow_run_id = NULL
           WHERE environment_id = $1
             AND setup_owner_generation = $2
             AND setup_owner_activity_id = $3
             AND setup_owner_attempt = $4
             AND setup_owner_phase = $5
             AND setup_owner_status = $6
-            AND setup_owner_pod_uid IS NOT DISTINCT FROM $7",
+            AND setup_owner_pod_uid IS NOT DISTINCT FROM $7
+            AND setup_owner_workflow_run_id IS NOT DISTINCT FROM $8",
     )
     .bind(environment_id)
     .bind(owner.identity.generation)
@@ -983,6 +1033,7 @@ async fn clear_owner(
     .bind(owner.phase)
     .bind(owner.status.as_str())
     .bind(&owner.pod_uid)
+    .bind(&owner.workflow_run_id)
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -991,10 +1042,8 @@ async fn clear_owner(
     Ok(())
 }
 
-/// Claims the phase for `identity`. A recorded failure is cleared in the same
-/// write: setup owns the Sandbox again, as a Retry means (#4767), and a Retry
-/// whose setup never claims leaves the failure recorded.
-/// Claim the lease. A resumable setup run's claim also clears a recorded
+/// Claim the lease for `identity` of run `workflow_run_id`, the run its
+/// activity authority captured. A resumable setup run's claim also clears a recorded
 /// failure: from here the Sandbox is setting up again (#4767). A post-start
 /// mutation runs on every start and keeps it, or a start would erase why
 /// setup failed and leave the Sandbox admitting no session.
@@ -1002,6 +1051,7 @@ async fn write_claimed(
     tx: &mut Transaction<'_, Postgres>,
     environment_id: &str,
     identity: &SetupActivityIdentity,
+    workflow_run_id: Option<&str>,
     phase: i32,
     clears_failure: bool,
 ) -> anyhow::Result<()> {
@@ -1013,7 +1063,8 @@ async fn write_claimed(
                 setup_owner_attempt = $3,
                 setup_owner_phase = $4,
                 setup_owner_status = 'claimed',
-                setup_owner_pod_uid = NULL
+                setup_owner_pod_uid = NULL,
+                setup_owner_workflow_run_id = $7
           WHERE environment_id = $5",
     )
     .bind(identity.generation)
@@ -1022,6 +1073,7 @@ async fn write_claimed(
     .bind(phase)
     .bind(environment_id)
     .bind(clears_failure)
+    .bind(workflow_run_id)
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -1043,7 +1095,8 @@ async fn mark_reaping(
             AND setup_owner_attempt = $4
             AND setup_owner_phase = $5
             AND setup_owner_status = $6
-            AND setup_owner_pod_uid = $7",
+            AND setup_owner_pod_uid = $7
+            AND setup_owner_workflow_run_id IS NOT DISTINCT FROM $8",
     )
     .bind(environment_id)
     .bind(owner.identity.generation)
@@ -1052,6 +1105,7 @@ async fn mark_reaping(
     .bind(owner.phase)
     .bind(owner.status.as_str())
     .bind(owner.pod_uid.as_deref())
+    .bind(owner.workflow_run_id.as_deref())
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -1074,445 +1128,4 @@ async fn set_guard_timeouts(tx: &mut Transaction<'_, Postgres>) -> anyhow::Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn identity(generation: i64, activity: &str, attempt: i32) -> SetupActivityIdentity {
-        SetupActivityIdentity {
-            generation,
-            activity_id: activity.to_string(),
-            attempt,
-        }
-    }
-
-    #[test]
-    fn only_new_generation_or_later_same_activity_attempt_can_take_over() {
-        let old = identity(7, "setup", 1);
-        assert!(takeover_allowed(&identity(8, "replacement", 1), &old));
-        assert!(takeover_allowed(&identity(7, "setup", 2), &old));
-        assert!(!takeover_allowed(&identity(7, "other", 2), &old));
-        assert!(!takeover_allowed(&identity(7, "setup", 1), &old));
-        assert!(!takeover_allowed(&identity(6, "setup", 3), &old));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_setup_lease_fences_stale_attempt_writes_and_recovers() {
-        let database_url =
-            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
-        let pool = PgPool::connect(&database_url).await.unwrap();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user_id = format!("usr_setup_lease_{suffix}");
-        let org_id = format!("org_setup_lease_{suffix}");
-        let preset_id = format!("pre_setup_lease_{suffix}");
-        let environment_id = format!("env_setup_lease_{suffix}");
-
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
-            .bind(&user_id)
-            .bind(format!("{suffix}@setup-lease.invalid"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(&org_id)
-        .bind("Setup lease test")
-        .bind(format!("setup-lease-{suffix}"))
-        .bind(&user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
-             VALUES ($1, $2, $3, $4, '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
-        )
-        .bind(&preset_id)
-        .bind(&org_id)
-        .bind("Setup lease test")
-        .bind(format!("setup-lease-{suffix}"))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO environments
-                    (id, org_id, created_by, type, state, desired_state, preset_id, project_spec)
-             VALUES ($1, $2, $3, 'sandbox', 'running', 'started', $4,
-                     '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
-        )
-        .bind(&environment_id)
-        .bind(&org_id)
-        .bind(&user_id)
-        .bind(&preset_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO sandbox_environment_backend (environment_id, namespace)
-             VALUES ($1, 'setup-lease-test')",
-        )
-        .bind(&environment_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let partial_owner = sqlx::query(
-            "UPDATE sandbox_environment_backend SET setup_owner_generation = 1
-              WHERE environment_id = $1",
-        )
-        .bind(&environment_id)
-        .execute(&pool)
-        .await;
-        assert!(
-            partial_owner.is_err(),
-            "the schema must reject a partial setup owner tuple"
-        );
-
-        let generation = ActivityAuthority::claim(&pool, &environment_id, "run-setup", 10)
-            .await
-            .unwrap();
-        let authority = ActivityAuthority::capture(&pool, &environment_id, generation)
-            .await
-            .unwrap();
-        let first = SetupPhaseAuthority::new(
-            authority.clone(),
-            SetupActivityIdentity::new(generation, "setup".into(), 1).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            first.prepare_phase(0).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        first
-            .emit_log(0, "health_check", "started", "", None)
-            .await
-            .unwrap();
-        first.mark_running(0, "pod-old").await.unwrap();
-
-        let retry = SetupPhaseAuthority::new(
-            authority,
-            SetupActivityIdentity::new(generation, "setup".into(), 2).unwrap(),
-        )
-        .unwrap();
-        let old_owner = match retry.prepare_phase(0).await.unwrap() {
-            PhasePreparation::Recover(owner) => owner,
-            other => panic!("later attempt must recover the old running lease, got {other:?}"),
-        };
-
-        for stale_result in [
-            first.emit_log(0, "stale", "failed", "", None).await,
-            first.set_error(0, "stale error").await,
-            first.insert_port(0, 43210, "stale", "creator").await,
-            first
-                .complete_phase(0, 1, "stale", "completed", "", None)
-                .await,
-            first.complete_setup(0, None).await.map(|_| ()),
-        ] {
-            assert!(
-                stale_result.is_err_and(|error| {
-                    super::super::activity_authority::is_authority_lost(&error)
-                }),
-                "a stale setup owner must not write"
-            );
-        }
-
-        retry
-            .begin_reap(&old_owner)
-            .await
-            .unwrap()
-            .commit()
-            .await
-            .unwrap();
-        retry
-            .begin_resume(&old_owner)
-            .await
-            .unwrap()
-            .expect("current retry retains resume authority")
-            .commit()
-            .await
-            .unwrap();
-        assert_eq!(
-            retry.finish_recovery(&old_owner).await.unwrap(),
-            PhaseAcquire::Acquired
-        );
-        retry.mark_running(0, "pod-new").await.unwrap();
-        retry
-            .complete_phase(0, 1, "health_check", "completed", "", None)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            retry.prepare_phase(1).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        retry.mark_running(1, "pod-attempt-two").await.unwrap();
-        let replacement_generation =
-            ActivityAuthority::claim(&pool, &environment_id, "run-replacement", 20)
-                .await
-                .unwrap();
-        let replacement_authority =
-            ActivityAuthority::capture(&pool, &environment_id, replacement_generation)
-                .await
-                .unwrap();
-        let replacement = SetupPhaseAuthority::new(
-            replacement_authority,
-            SetupActivityIdentity::new(replacement_generation, "replacement-setup".into(), 1)
-                .unwrap(),
-        )
-        .unwrap();
-        let dead_worker_owner = match replacement.prepare_phase(1).await.unwrap() {
-            PhasePreparation::Recover(owner) => owner,
-            other => panic!("new generation must recover dead worker lease, got {other:?}"),
-        };
-        let stale_after_replacement = retry
-            .emit_log(1, "stale", "failed", "", None)
-            .await
-            .unwrap_err();
-        assert!(super::super::activity_authority::is_authority_lost(
-            &stale_after_replacement
-        ));
-        replacement
-            .begin_reap(&dead_worker_owner)
-            .await
-            .unwrap()
-            .commit()
-            .await
-            .unwrap();
-        replacement
-            .begin_resume(&dead_worker_owner)
-            .await
-            .unwrap()
-            .expect("replacement generation retains resume authority")
-            .commit()
-            .await
-            .unwrap();
-        replacement
-            .finish_recovery(&dead_worker_owner)
-            .await
-            .unwrap();
-        replacement
-            .mark_running(1, "pod-generation-two")
-            .await
-            .unwrap();
-        replacement
-            .complete_phase(1, 2, "configure_environment", "completed", "", None)
-            .await
-            .unwrap();
-
-        // Program #2238: setup's `complete` row carries how long after the
-        // API accepted the create it landed, by the database clock.
-        sqlx::query(
-            "UPDATE environments SET created_at = created_at - interval '2500 milliseconds'
-              WHERE id = $1",
-        )
-        .bind(&environment_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            replacement.prepare_phase(2).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        let since_accepted = replacement
-            .complete_setup(2, None)
-            .await
-            .unwrap()
-            .expect("the accepted time is read for an existing environment");
-        assert!(
-            since_accepted >= Duration::from_millis(2_500)
-                && since_accepted < Duration::from_secs(60),
-            "since accepted {since_accepted:?}"
-        );
-        let (complete_ms, setup_complete): (Option<i64>, bool) = sqlx::query_as(
-            "SELECT (l.metadata->>'since_accepted_ms')::bigint, b.setup_complete
-               FROM environment_logs l
-               JOIN sandbox_environment_backend b ON b.environment_id = l.environment_id
-              WHERE l.environment_id = $1 AND l.phase = 'complete' AND l.status = 'completed'",
-        )
-        .bind(&environment_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(setup_complete);
-        assert_eq!(
-            complete_ms,
-            Some(i64::try_from(since_accepted.as_millis()).unwrap())
-        );
-        assert_eq!(
-            super::super::start_timing::since_accepted(&pool, "env_setup_lease_missing").await,
-            None
-        );
-
-        let (phase, setup_error, stale_ports, stale_logs, owner_generation): (
-            i32,
-            Option<String>,
-            i64,
-            i64,
-            Option<i64>,
-        ) = sqlx::query_as(
-            "SELECT b.setup_phase,
-                    b.setup_error,
-                    (SELECT COUNT(*) FROM environment_ports p
-                      WHERE p.environment_id = b.environment_id AND p.label = 'stale'),
-                    (SELECT COUNT(*) FROM environment_logs l
-                      WHERE l.environment_id = b.environment_id AND l.phase = 'stale'),
-                    b.setup_owner_generation
-               FROM sandbox_environment_backend b
-              WHERE b.environment_id = $1",
-        )
-        .bind(&environment_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(phase, 2);
-        assert_eq!(setup_error, None);
-        assert_eq!(stale_ports, 0);
-        assert_eq!(stale_logs, 0);
-        assert_eq!(owner_generation, None);
-
-        sqlx::query("DELETE FROM environments WHERE id = $1")
-            .bind(&environment_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM environment_presets WHERE id = $1")
-            .bind(&preset_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(&org_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(&user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    /// A Retry of a failed setup (#4767): the failure stays recorded until a
-    /// new activity claims the failed phase, and that claim clears it, so the
-    /// Sandbox reads as setting up again. The checkpoint does not move.
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_a_start_keeps_a_recorded_failure_and_a_retry_claim_clears_it() {
-        let database_url =
-            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
-        let pool = PgPool::connect(&database_url).await.unwrap();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user_id = format!("usr_setup_retry_{suffix}");
-        let org_id = format!("org_setup_retry_{suffix}");
-        let preset_id = format!("pre_setup_retry_{suffix}");
-        let environment_id = format!("env_setup_retry_{suffix}");
-        let spec = "'{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb";
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
-            .bind(&user_id)
-            .bind(format!("{suffix}@setup-retry.invalid"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, 'Setup retry test', $2, $3)")
-            .bind(&org_id)
-            .bind(format!("setup-retry-{suffix}"))
-            .bind(&user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
-             VALUES ($1, $2, 'Setup retry test', $3, {spec})"
-        ))
-        .bind(&preset_id)
-        .bind(&org_id)
-        .bind(format!("setup-retry-{suffix}"))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO environments (id, org_id, created_by, type, state, desired_state, preset_id, project_spec) \
-             VALUES ($1, $2, $3, 'sandbox', 'running', 'started', $4, {spec})"
-        ))
-        .bind(&environment_id)
-        .bind(&org_id)
-        .bind(&user_id)
-        .bind(&preset_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO sandbox_environment_backend (environment_id, namespace, setup_phase) \
-             VALUES ($1, 'setup-retry-test', 3)",
-        )
-        .bind(&environment_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let generation = ActivityAuthority::claim(&pool, &environment_id, "run-setup", 10)
-            .await
-            .unwrap();
-        let authority = ActivityAuthority::capture(&pool, &environment_id, generation)
-            .await
-            .unwrap();
-        let read = || async {
-            sqlx::query_as::<_, (i32, Option<String>, Option<String>)>(
-                "SELECT setup_phase, setup_error, setup_owner_status \
-                   FROM sandbox_environment_backend WHERE environment_id = $1",
-            )
-            .bind(&environment_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        };
-
-        // The first setup fails at the install checkpoint.
-        let first =
-            SetupPhaseAuthority::new(authority.clone(), identity(generation, "setup", 1)).unwrap();
-        assert_eq!(
-            first.prepare_phase(3).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        first.set_error(3, "install: exited 1").await.unwrap();
-        assert_eq!(read().await, (3, Some("install: exited 1".into()), None));
-
-        // A stop then start runs the post-start mutation, which claims and
-        // releases the lease. The failure stays recorded and nothing owns
-        // setup, which is what session admission admits.
-        let start =
-            SetupPhaseAuthority::new(authority.clone(), identity(generation, "start", 1)).unwrap();
-        assert_eq!(
-            start.prepare_post_start_mutation(3).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        assert_eq!(
-            read().await,
-            (3, Some("install: exited 1".into()), Some("claimed".into()))
-        );
-        start.complete_post_start_mutation(3).await.unwrap();
-        assert_eq!(read().await, (3, Some("install: exited 1".into()), None));
-
-        // The Retry's setup claims the same checkpoint and clears the failure.
-        let retry =
-            SetupPhaseAuthority::new(authority, identity(generation, "retry-setup", 1)).unwrap();
-        assert_eq!(
-            retry.prepare_phase(3).await.unwrap(),
-            PhasePreparation::Ready(PhaseAcquire::Acquired)
-        );
-        assert_eq!(read().await, (3, None, Some("claimed".into())));
-
-        for (table, column, id) in [
-            ("environments", "id", &environment_id),
-            ("environment_presets", "id", &preset_id),
-            ("organizations", "id", &org_id),
-            ("users", "id", &user_id),
-        ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-    }
-}
+mod tests;
