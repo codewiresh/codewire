@@ -203,3 +203,23 @@ test("Sandbox workspace preview edits ports, network policy, and credential sour
   await expect(editor.getByRole("button", { name: /^Network policy/ })).toContainText("review-only");
   await expect(editor.getByLabel("Include organization secrets", { exact: true })).toBeChecked();
 });
+
+test("Create section headings read like field labels in dark and light mode", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  const textStyle = (locator: ReturnType<typeof page.locator>) => locator.evaluate((node) => {
+    const style = getComputedStyle(node);
+    return `${style.color} ${style.fontSize} ${style.fontWeight}`;
+  });
+  await page.goto(`${origin}/reference/fixtures/create-sandbox.html`);
+  const card = page.locator("#environment-create-card");
+  await expect(card).toBeVisible();
+  expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  for (const theme of ["dark", "light"] as const) {
+    await page.evaluate((mode) => document.documentElement.setAttribute("data-theme", mode), theme);
+    const label = await textStyle(card.locator('label[for="environment-name"]'));
+    for (const heading of ["#create-resources-title", "#create-repositories-title"]) {
+      expect(await textStyle(card.locator(heading)), `${heading} in ${theme} mode`).toBe(label);
+    }
+  }
+});
