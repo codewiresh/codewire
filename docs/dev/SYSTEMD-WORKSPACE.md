@@ -73,7 +73,9 @@ environments:
   organization and the new value.
 - `ListSystemdOrganizations` lists the organizations opted in. It is
   global-admin only, since it answers across organizations.
-- The admin dashboard's toggle comes after the calls, in its own change.
+- The admin dashboard toggle was later removed from Organization Settings now
+  that all workspaces have systemd; the RPCs above remain for backward
+  compatibility.
 
 ### When an environment is a systemd workspace
 

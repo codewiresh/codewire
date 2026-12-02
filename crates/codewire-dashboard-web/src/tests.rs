@@ -899,7 +899,6 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         }],
         has_explicit_quota,
         confidential_environments: Some(false),
-        systemd_environments: Some(false),
         effective_quota: QuotaView {
             environments: limit(-1, "Unlimited"),
             sandboxes: limit(200, "200"),
@@ -1170,7 +1169,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
     for on in [false, true] {
         let html = form(&render(AdminOrganizationView {
             confidential_environments: Some(on),
-            systemd_environments: Some(!on),
             dedicated_cpu: !on,
             agent_chat: on,
             ..unsafe_organization(false)
@@ -1184,7 +1182,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
         assert!(html.contains(r#"<input type="hidden" name="_csrf" value="csrf-safe">"#));
         for (name, label, value) in [
             ("confidential", "Confidential environments", on),
-            ("systemd", "Systemd workspaces", !on),
             ("dedicated_cpu", "Dedicated CPU", !on),
             ("agent_chat", "Agent chat", on),
         ] {
@@ -1194,6 +1191,9 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
             );
             assert!(html.contains(&was(name, value)), "{name} was {value}");
         }
+        assert!(!html.contains("Systemd workspaces"));
+        assert!(!html.contains(r#"name="systemd""#));
+        assert!(!html.contains(r#"name="systemd_was""#));
         assert!(!html.contains("Standard runtime"));
         assert!(!html.contains(r#"name="standard""#));
         assert!(!html.contains(r#"name="standard_was""#));
@@ -1204,19 +1204,14 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
     // value to post; the others are still offered.
     let html = form(&render(AdminOrganizationView {
         confidential_environments: None,
-        systemd_environments: None,
         ..unsafe_organization(false)
     }));
-    for (name, label) in [
-        ("confidential", "Confidential environments"),
-        ("systemd", "Systemd workspaces"),
-    ] {
-        assert!(html.contains(&format!(
-            r#"<p>{label} <span class="cw-muted">cannot be read right now</span></p>"#
-        )));
-        assert!(!html.contains(&format!(r#"name="{name}""#)), "{name}");
-        assert!(!html.contains(&format!(r#"name="{name}_was""#)), "{name}");
-    }
+    assert!(html.contains(
+        r#"<p>Confidential environments <span class="cw-muted">cannot be read right now</span></p>"#
+    ));
+    assert!(!html.contains(r#"name="confidential""#));
+    assert!(!html.contains(r#"name="confidential_was""#));
+    assert!(!html.contains("Systemd workspaces"));
     assert!(html.contains(r#"name="dedicated_cpu_was""#));
     assert!(html.contains(r#"name="agent_chat_was""#));
 }

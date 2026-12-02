@@ -1,9 +1,8 @@
 //! An organization's feature switches on its admin page, one list of
 //! checkboxes saved together (#5602, #6817): confidential environments,
-//! systemd workspaces, dedicated CPU, Agent chat and Automations. Each switch
-//! the page could read carries the value it showed; only the switches whose
-//! box now differs are changed, each through its own audited call, in this
-//! order.
+//! dedicated CPU, Agent chat and Automations. Each switch the page could read
+//! carries the value it showed; only the switches whose box now differs are
+//! changed, each through its own audited call, in this order.
 
 use axum::extract::{Form, Query, State};
 use axum::http::HeaderMap;
@@ -30,8 +29,6 @@ pub(in crate::routes) struct FeaturesSubmission {
     confidential_was: Option<bool>,
     /// A checked box; absent when unchecked.
     confidential: Option<String>,
-    systemd_was: Option<bool>,
-    systemd: Option<String>,
     dedicated_cpu_was: Option<bool>,
     dedicated_cpu: Option<String>,
     agent_chat_was: Option<bool>,
@@ -43,7 +40,6 @@ pub(in crate::routes) struct FeaturesSubmission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Feature {
     Confidential,
-    Systemd,
     DedicatedCpu,
     AgentChat,
     Automations,
@@ -58,7 +54,6 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             form.confidential_was,
             form.confidential.is_some(),
         ),
-        (Feature::Systemd, form.systemd_was, form.systemd.is_some()),
         (
             Feature::DedicatedCpu,
             form.dedicated_cpu_was,
@@ -116,9 +111,6 @@ pub(in crate::routes) async fn set_organization_features(
                 admin_connect::set_confidential_environments(&state, cookie, slug.clone(), enabled)
                     .await
             }
-            Feature::Systemd => {
-                admin_connect::set_systemd_environments(&state, cookie, slug.clone(), enabled).await
-            }
             Feature::DedicatedCpu => {
                 admin_connect::set_organization_dedicated_cpu(
                     &state,
@@ -159,7 +151,6 @@ pub(in crate::routes) async fn set_organization_features(
 fn failure(feature: Feature, error: &connectrpc::ConnectError) -> &'static str {
     match (feature, mutation_error(error)) {
         (Feature::Confidential, "unavailable" | "conflict") => "confidential-unavailable",
-        (Feature::Systemd, "unavailable" | "conflict") => "systemd-unavailable",
         (_, code) => code,
     }
 }

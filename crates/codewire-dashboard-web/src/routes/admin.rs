@@ -1259,7 +1259,6 @@ fn quota_error(value: &str) -> &'static str {
             "Organization changes are temporarily unavailable; try again."
         }
         "confidential-unavailable" => "Confidential environments are temporarily unavailable.",
-        "systemd-unavailable" => "Systemd workspaces are temporarily unavailable.",
         _ => "",
     }
 }

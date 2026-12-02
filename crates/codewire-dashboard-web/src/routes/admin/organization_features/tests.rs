@@ -1,10 +1,13 @@
+use axum::body::Body;
+use axum::extract::FromRequest;
+use axum::http::{Request, header};
+
 use super::*;
 
 /// A settings form: each switch as (the value the page showed, if it could
 /// read it; the box checked now).
 fn submission(
     confidential: (Option<bool>, bool),
-    systemd: (Option<bool>, bool),
     dedicated_cpu: (Option<bool>, bool),
     agent_chat: (Option<bool>, bool),
 ) -> FeaturesSubmission {
@@ -15,8 +18,6 @@ fn submission(
         organization_slug: "a".into(),
         confidential_was: confidential.0,
         confidential: checked(confidential.1),
-        systemd_was: systemd.0,
-        systemd: checked(systemd.1),
         dedicated_cpu_was: dedicated_cpu.0,
         dedicated_cpu: checked(dedicated_cpu.1),
         agent_chat_was: agent_chat.0,
@@ -28,12 +29,7 @@ fn submission(
 
 #[test]
 fn automations_has_its_own_switch() {
-    let mut form = submission(
-        (None, false),
-        (None, false),
-        (None, false),
-        (Some(true), true),
-    );
+    let mut form = submission((None, false), (None, false), (Some(true), true));
     form.automations_was = Some(false);
     form.automations = Some("on".into());
     assert_eq!(changes(&form), [(Feature::Automations, true)]);
@@ -46,21 +42,11 @@ fn automations_has_its_own_switch() {
 #[test]
 fn only_the_switches_whose_box_differs_from_the_page_are_changed() {
     // Nothing changed: every box as the page showed it.
-    let unchanged = submission(
-        (Some(true), true),
-        (Some(false), false),
-        (Some(true), true),
-        (Some(false), false),
-    );
+    let unchanged = submission((Some(true), true), (Some(true), true), (Some(false), false));
     assert_eq!(changes(&unchanged), []);
 
     // Two boxes changed, in the list's order.
-    let moved = submission(
-        (Some(true), true),
-        (Some(false), false),
-        (Some(true), false),
-        (Some(false), true),
-    );
+    let moved = submission((Some(true), true), (Some(true), false), (Some(false), true));
     assert_eq!(
         changes(&moved),
         [(Feature::DedicatedCpu, false), (Feature::AgentChat, true)]
@@ -70,11 +56,27 @@ fn only_the_switches_whose_box_differs_from_the_page_are_changed() {
 #[test]
 fn a_switch_the_page_could_not_read_is_never_changed() {
     // No value shown for confidential: its box is ignored.
-    let partial = submission(
-        (None, true),
-        (Some(true), false),
-        (Some(false), false),
-        (Some(false), false),
-    );
-    assert_eq!(changes(&partial), [(Feature::Systemd, false)]);
+    let partial = submission((None, true), (Some(true), false), (Some(false), false));
+    assert_eq!(changes(&partial), [(Feature::DedicatedCpu, false)]);
+}
+
+#[tokio::test]
+async fn legacy_systemd_form_fields_are_ignored_on_submit() {
+    let body = "_csrf=c&organization_id=org_a&organization_slug=a\
+        &confidential_was=true&confidential=on\
+        &systemd_was=true&systemd=on\
+        &dedicated_cpu_was=false&dedicated_cpu=on\
+        &agent_chat_was=false\
+        &automations_was=false";
+    let request = Request::builder()
+        .method("POST")
+        .uri("/admin/organizations/_actions/features/set")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .expect("build form request");
+
+    let Form(form) = Form::<FeaturesSubmission>::from_request(request, &())
+        .await
+        .expect("legacy systemd fields should not break form submission");
+    assert_eq!(changes(&form), [(Feature::DedicatedCpu, true)]);
 }
