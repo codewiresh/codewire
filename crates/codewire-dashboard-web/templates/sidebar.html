@@ -28,7 +28,7 @@
   </div>
 
   {% if view.has_selected_organization %}
-  <section class="cw-console-sandboxes" aria-label="Sandboxes">
+  <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="{{ view.selected_organization_slug }}">
     <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="{{ view.selected_organization_url }}new/" data-drawer-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
     <header class="cw-console-rail-heading">
       <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sort"/></svg></button>

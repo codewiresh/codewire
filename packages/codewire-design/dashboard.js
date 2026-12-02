@@ -634,17 +634,18 @@ document.addEventListener("htmx:afterSwap", (event) => {
   const stale = (rail) => rail.dataset.railLoading === "true" || rail.dataset.railStale === "true";
   let lastRefresh = -Infinity;
   let trailing = 0;
+  const held = (rail) => rail.dataset.railHold === "true";
   const refresh = (rail) => {
     rail.dataset.railStale = "false";
     rail.dataset.railLoading = "false";
     rail.dispatchEvent(new CustomEvent("sandbox-rail-refresh"));
   };
-  // Every copy is out of date; the one on screen refreshes now, the other
-  // when it is shown.
+  // Every copy is out of date; the one on screen refreshes now unless the user
+  // holds a rail menu or confirmation dialog open (#5383).
   const refreshAll = () => {
     lastRefresh = Date.now();
     for (const rail of rails()) {
-      if (!document.hidden && rail.getClientRects().length > 0) refresh(rail);
+      if (!document.hidden && !held(rail) && rail.getClientRects().length > 0) refresh(rail);
       else rail.dataset.railStale = "true";
     }
   };
@@ -658,7 +659,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
   const refreshShownStale = () => {
     if (document.hidden) return;
     for (const rail of rails()) {
-      if (rail.getClientRects().length > 0 && stale(rail)) refresh(rail);
+      if (!held(rail) && rail.getClientRects().length > 0 && stale(rail)) refresh(rail);
     }
   };
   // htmx binds the rail's trigger on DOMContentLoaded before this listener runs.
@@ -666,6 +667,7 @@ document.addEventListener("htmx:afterSwap", (event) => {
   document.addEventListener("visibilitychange", refreshShownStale);
   document.body.addEventListener("codewire:live:sandbox", changed);
   document.body.addEventListener("codewire:live:resync", changed);
+  document.body.addEventListener("codewire:rail-menu-closed", refreshShownStale);
   if (app) {
     new MutationObserver(refreshShownStale).observe(app, { attributes: true, attributeFilter: ["data-mobile-open", "data-sidebar-collapsed"] });
   }
@@ -867,7 +869,7 @@ if (app) {
     // Native modal dialogs own Escape, focus and keyboard interaction above a
     // drawer. Do not close the underlying Create Sandbox draft as well.
     if (document.querySelector("dialog:modal")) return;
-    if (event.key === "Escape" && document.querySelector(":is([data-field-help-popover], [data-sandbox-repository-picker]):popover-open")) return;
+    if (event.key === "Escape" && document.querySelector(":is([data-field-help-popover], [data-sandbox-repository-picker], [data-rail-menu-popover]):popover-open, [data-rail-menu-popover][data-popover-open='true']")) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     const isEditing = target?.matches("input, textarea, select, [contenteditable='true']");
     if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditing) {
@@ -1542,6 +1544,548 @@ if (app) {
   });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", apply);
   else apply();
+})();
+
+// Sandbox sidebar `...` (more) popover menu: state-aware lifecycle actions
+// rendered in a top-layer popover so it never clips inside the scrollable rail,
+// paired with a shared confirmation dialog for destructive or disconnecting
+// transitions (Delete, Stop, Hibernate).
+(() => {
+  "use strict";
+  const POPOVER_ID = "rail-menu-popover";
+  const GAP = 4;
+  const MARGIN = 8;
+  const PROGRESS_LABELS = {
+    pending: "Pending…",
+    creating: "Creating…",
+    starting: "Starting…",
+    stopping: "Stopping…",
+    archiving: "Archiving…",
+    restoring: "Restoring…",
+    resizing: "Resizing…",
+    destroying: "Deleting…",
+    destroyed: "Deleted",
+  };
+  const CONFIRM_COPY = {
+    delete: {
+      title: (name) => `Delete ${name}?`,
+      body: "This permanently deletes the Sandbox, its workspace disk, and any running processes. This cannot be undone.",
+      submit: "Delete permanently",
+      danger: true,
+    },
+    stop: {
+      title: (name) => `Stop ${name}?`,
+      body: "Running processes and terminal sessions will end. Workspace files are kept so you can start the Sandbox again.",
+      submit: "Stop Sandbox",
+      danger: false,
+    },
+    hibernate: {
+      title: (name) => `Hibernate ${name}?`,
+      body: "Saves VM memory and running processes to its encrypted disk and releases compute. Active terminal sessions will disconnect; starting the Sandbox again restores your processes and files.",
+      submit: "Hibernate Sandbox",
+      danger: false,
+    },
+  };
+
+  let popover = null;
+  let confirmDialog = null;
+  let activeTrigger = null;
+  let activeItem = null;
+  let heldRail = null;
+  let pendingTrigger = null;
+  let pendingContext = null;
+  let suppressToggleClick = null;
+
+  const holdRail = (rail) => {
+    if (heldRail && heldRail !== rail) delete heldRail.dataset.railHold;
+    heldRail = rail instanceof HTMLElement ? rail : null;
+    if (heldRail) heldRail.dataset.railHold = "true";
+  };
+
+  const releaseRail = () => {
+    if (!heldRail) return;
+    delete heldRail.dataset.railHold;
+    heldRail = null;
+    document.body.dispatchEvent(new CustomEvent("codewire:rail-menu-closed"));
+  };
+
+  const supportsPopover = () => typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.showPopover === "function";
+
+  const isPopoverOpen = () => {
+    if (!popover) return false;
+    return supportsPopover() ? popover.matches(":popover-open") : popover.dataset.popoverOpen === "true";
+  };
+
+  const ensurePopover = () => {
+    if (popover && popover.isConnected) return popover;
+    popover = document.createElement("div");
+    popover.id = POPOVER_ID;
+    popover.className = "cw-menu-panel cw-menu-panel--popover cw-rail-popover";
+    popover.setAttribute("role", "menu");
+    popover.setAttribute("tabindex", "-1");
+    popover.dataset.railMenuPopover = "";
+    if (supportsPopover()) popover.setAttribute("popover", "auto");
+    document.body.append(popover);
+
+    popover.addEventListener("toggle", (event) => {
+      if (event.newState === "closed") cleanupActive();
+    });
+    popover.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("[role='menuitem']") : null;
+      if (!(target instanceof HTMLButtonElement) || target.disabled || target.getAttribute("aria-disabled") === "true") return;
+      runAction(target.dataset.railAction || "");
+    });
+    popover.addEventListener("keydown", onMenuKeydown);
+    return popover;
+  };
+
+  const ensureConfirmDialog = () => {
+    if (confirmDialog && confirmDialog.isConnected) return confirmDialog;
+    const dialog = document.createElement("dialog");
+    dialog.className = "cw-dialog";
+    dialog.dataset.dialog = "";
+    dialog.dataset.railConfirmDialog = "";
+    dialog.setAttribute("aria-labelledby", "rail-confirm-title");
+    dialog.setAttribute("aria-describedby", "rail-confirm-description");
+
+    const header = document.createElement("header");
+    header.className = "cw-dialog-header";
+    const title = document.createElement("h2");
+    title.id = "rail-confirm-title";
+    header.append(title);
+
+    const body = document.createElement("div");
+    body.className = "cw-dialog-body";
+    const description = document.createElement("p");
+    description.id = "rail-confirm-description";
+    const form = document.createElement("form");
+    form.id = "rail-confirm-form";
+    form.method = "post";
+    const csrfInput = document.createElement("input");
+    csrfInput.type = "hidden";
+    csrfInput.name = "_csrf";
+    const idInput = document.createElement("input");
+    idInput.type = "hidden";
+    idInput.name = "environment_id";
+    const returnInput = document.createElement("input");
+    returnInput.type = "hidden";
+    returnInput.name = "return_to";
+    form.append(csrfInput, idInput, returnInput);
+    body.append(description, form);
+
+    const footer = document.createElement("footer");
+    footer.className = "cw-dialog-actions";
+    const cancel = document.createElement("button");
+    cancel.className = "cw-button cw-button--outline";
+    cancel.type = "button";
+    cancel.dataset.dialogClose = "";
+    cancel.autofocus = true;
+    cancel.textContent = "Cancel";
+    const submit = document.createElement("button");
+    submit.className = "cw-button";
+    submit.type = "submit";
+    submit.setAttribute("form", "rail-confirm-form");
+    footer.append(cancel, submit);
+
+    dialog.append(header, body, footer);
+    document.body.append(dialog);
+
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) {
+        const bounds = dialog.getBoundingClientRect();
+        const outside = event.clientX < bounds.left || event.clientX > bounds.right
+          || event.clientY < bounds.top || event.clientY > bounds.bottom;
+        if (outside) dialog.close();
+      }
+    });
+    dialog.addEventListener("close", () => {
+      const opener = pendingTrigger;
+      pendingTrigger = null;
+      pendingContext = null;
+      if (!isPopoverOpen()) releaseRail();
+      if (opener instanceof HTMLElement && opener.isConnected && opener.getClientRects().length > 0) {
+        opener.focus({ preventScroll: true });
+      }
+    });
+    form.addEventListener("submit", (event) => {
+      if (!pendingContext) return;
+      const custom = new CustomEvent("codewire:rail-action", {
+        bubbles: true,
+        cancelable: true,
+        detail: pendingContext,
+      });
+      if (!pendingContext.item.dispatchEvent(custom)) {
+        event.preventDefault();
+        dialog.close();
+      }
+    });
+
+    confirmDialog = dialog;
+    return confirmDialog;
+  };
+
+  const cleanupActive = ({ keepHold = false } = {}) => {
+    if (activeTrigger) {
+      activeTrigger.setAttribute("aria-expanded", "false");
+      activeTrigger.removeAttribute("aria-controls");
+    }
+    if (activeItem) activeItem.removeAttribute("data-menu-open");
+    activeTrigger = null;
+    activeItem = null;
+    if (!keepHold && !(confirmDialog instanceof HTMLDialogElement && confirmDialog.open)) {
+      releaseRail();
+    }
+  };
+
+  const closeMenu = ({ restoreFocus = false, keepHold = false } = {}) => {
+    const opener = activeTrigger;
+    if (popover && isPopoverOpen()) {
+      if (supportsPopover()) popover.hidePopover();
+      else popover.removeAttribute("data-popover-open");
+    }
+    cleanupActive({ keepHold });
+    if (restoreFocus && opener instanceof HTMLElement && opener.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
+  };
+
+  const readContext = (trigger) => {
+    const item = trigger.closest(".cw-rail-item");
+    if (!(item instanceof HTMLElement)) return null;
+    const section = item.closest(".cw-console-sandboxes");
+    const nav = item.closest("nav");
+    const org = section?.dataset.railSlug || "";
+    const csrf = nav?.querySelector('form[data-sign-out] input[name="_csrf"]')?.value || "";
+    const data = item.dataset;
+    return {
+      item,
+      trigger,
+      org,
+      csrf,
+      id: data.sandboxId || "",
+      name: data.sandboxName || item.querySelector(".cw-rail-name")?.textContent?.trim() || "Sandbox",
+      state: data.sandboxState || "",
+      stateLabel: data.sandboxStateLabel || data.sandboxState || "",
+      hibernated: data.sandboxHibernated === "true",
+      suspended: data.sandboxSuspended === "true",
+      canStart: data.sandboxCanStart === "true",
+      canStop: data.sandboxCanStop === "true",
+      canSuspend: data.sandboxCanSuspend === "true",
+      canResume: data.sandboxCanResume === "true",
+      canHibernate: data.sandboxCanHibernate === "true",
+      canDestroy: data.sandboxCanDestroy === "true",
+      deleting: data.sandboxDeleting === "true",
+    };
+  };
+
+  const buildGroups = (ctx) => {
+    if (ctx.deleting) {
+      return [[{
+        action: "",
+        label: PROGRESS_LABELS[ctx.state] || "Deleting…",
+        disabled: true,
+      }]];
+    }
+    const groups = [];
+    const primary = [];
+    if (ctx.canResume) primary.push({ action: "resume", label: "Resume", shortcut: "R" });
+    if (ctx.canStart) primary.push({ action: "start", label: "Start", shortcut: "S" });
+    if (ctx.canSuspend) primary.push({ action: "suspend", label: "Suspend", shortcut: "S" });
+    if (ctx.canHibernate) primary.push({ action: "hibernate", label: "Hibernate", shortcut: "H", confirm: true });
+    if (primary.length) groups.push(primary);
+
+    if (ctx.canStop) {
+      groups.push([{ action: "stop", label: "Stop", confirm: true }]);
+    }
+
+    if (!groups.length) {
+      const label = PROGRESS_LABELS[ctx.state] || (ctx.stateLabel ? `${ctx.stateLabel.charAt(0).toUpperCase()}${ctx.stateLabel.slice(1)}…` : "In progress…");
+      groups.push([{ action: "", label, disabled: true }]);
+    }
+
+    if (ctx.canDestroy) {
+      groups.push([{ action: "delete", label: "Delete", shortcut: "D", danger: true, confirm: true }]);
+    }
+    return groups;
+  };
+
+  const renderMenu = (menu, ctx) => {
+    menu.textContent = "";
+    menu.setAttribute("aria-label", `More actions for ${ctx.name}`);
+    const groups = buildGroups(ctx);
+    groups.forEach((group, groupIndex) => {
+      if (groupIndex > 0) {
+        const separator = document.createElement("hr");
+        separator.className = "cw-menu-separator";
+        separator.setAttribute("role", "separator");
+        menu.append(separator);
+      }
+      for (const entry of group) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = entry.danger ? "cw-menu-item cw-menu-danger" : "cw-menu-item";
+        button.setAttribute("role", "menuitem");
+        button.tabIndex = -1;
+        if (entry.disabled) {
+          button.setAttribute("aria-disabled", "true");
+        } else {
+          button.dataset.railAction = entry.action;
+          if (entry.shortcut) button.dataset.railShortcut = entry.shortcut.toLowerCase();
+          if (entry.confirm) button.setAttribute("aria-haspopup", "dialog");
+        }
+        const label = document.createElement("span");
+        label.textContent = entry.label;
+        button.append(label);
+        if (entry.shortcut) {
+          const kbd = document.createElement("kbd");
+          kbd.className = "cw-menu-shortcut";
+          kbd.setAttribute("aria-hidden", "true");
+          kbd.textContent = entry.shortcut;
+          button.append(kbd);
+        }
+        menu.append(button);
+      }
+    });
+  };
+
+  const placeMenu = () => {
+    if (!popover || !activeTrigger || !isPopoverOpen()) return;
+    const rail = activeTrigger.closest("[data-sandbox-rail]");
+    const triggerRect = activeTrigger.getBoundingClientRect();
+    if (triggerRect.width === 0 && triggerRect.height === 0) {
+      closeMenu();
+      return;
+    }
+    if (rail) {
+      const railRect = rail.getBoundingClientRect();
+      if (triggerRect.bottom < railRect.top || triggerRect.top > railRect.bottom) {
+        closeMenu();
+        return;
+      }
+    }
+    const menuRect = popover.getBoundingClientRect();
+    const width = menuRect.width || 192;
+    const height = menuRect.height || 140;
+    const maxLeft = Math.max(MARGIN, window.innerWidth - width - MARGIN);
+    const left = Math.min(Math.max(MARGIN, triggerRect.right - width), maxLeft);
+    const spaceBelow = window.innerHeight - triggerRect.bottom - GAP - MARGIN;
+    const spaceAbove = triggerRect.top - GAP - MARGIN;
+    const flipUp = spaceBelow < height && spaceAbove > spaceBelow;
+    const top = flipUp
+      ? Math.max(MARGIN, triggerRect.top - height - GAP)
+      : Math.min(window.innerHeight - height - MARGIN, triggerRect.bottom + GAP);
+    popover.dataset.placement = flipUp ? "top" : "bottom";
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  };
+
+  const enabledItems = () => {
+    if (!popover) return [];
+    return Array.from(popover.querySelectorAll("[role='menuitem']")).filter(
+      (node) => node instanceof HTMLButtonElement && !node.disabled && node.getAttribute("aria-disabled") !== "true",
+    );
+  };
+
+  const openMenu = (trigger, { focus = "none" } = {}) => {
+    const ctx = readContext(trigger);
+    if (!ctx) return;
+    const wasSame = activeTrigger === trigger && isPopoverOpen();
+    if (wasSame) {
+      closeMenu({ restoreFocus: focus !== "none" });
+      return;
+    }
+    if (isPopoverOpen()) closeMenu();
+
+    const menu = ensurePopover();
+    renderMenu(menu, ctx);
+    activeTrigger = trigger;
+    activeItem = ctx.item;
+    holdRail(ctx.item.closest("[data-sandbox-rail]"));
+    ctx.item.setAttribute("data-menu-open", "true");
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", POPOVER_ID);
+
+    if (supportsPopover()) menu.showPopover();
+    else menu.dataset.popoverOpen = "true";
+    placeMenu();
+
+    const items = enabledItems();
+    if (focus === "first" && items.length) items[0].focus({ preventScroll: true });
+    else if (focus === "last" && items.length) items[items.length - 1].focus({ preventScroll: true });
+    else menu.focus({ preventScroll: true });
+  };
+
+  const returnToDetail = (ctx, action) => {
+    if (action === "delete" || !ctx.org || !ctx.id) return "";
+    const detailPath = `/${ctx.org}/${ctx.id}/`;
+    return window.location.pathname === detailPath ? "detail" : "";
+  };
+
+  const submitAction = (ctx, action) => {
+    const custom = new CustomEvent("codewire:rail-action", {
+      bubbles: true,
+      cancelable: true,
+      detail: { ...ctx, action },
+    });
+    if (!ctx.item.dispatchEvent(custom)) return;
+    if (!ctx.org || !ctx.id) return;
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = `/${encodeURIComponent(ctx.org)}/_actions/sandboxes/${encodeURIComponent(action)}`;
+    form.hidden = true;
+    const fields = [
+      ["_csrf", ctx.csrf],
+      ["environment_id", ctx.id],
+    ];
+    const ret = returnToDetail(ctx, action);
+    if (ret) fields.push(["return_to", ret]);
+    for (const [name, value] of fields) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+  };
+
+  const openConfirm = (ctx, action) => {
+    const spec = CONFIRM_COPY[action];
+    if (!spec) return;
+    const dialog = ensureConfirmDialog();
+    const title = dialog.querySelector("#rail-confirm-title");
+    const description = dialog.querySelector("#rail-confirm-description");
+    const form = dialog.querySelector("form");
+    const submit = dialog.querySelector('button[type="submit"]');
+    if (!title || !description || !(form instanceof HTMLFormElement) || !(submit instanceof HTMLButtonElement)) return;
+
+    title.textContent = spec.title(ctx.name);
+    description.textContent = spec.body;
+    submit.textContent = spec.submit;
+    submit.className = spec.danger ? "cw-button cw-danger-button" : "cw-button";
+    form.action = ctx.org ? `/${encodeURIComponent(ctx.org)}/_actions/sandboxes/${encodeURIComponent(action)}` : "#";
+    const csrfField = form.elements.namedItem("_csrf");
+    const idField = form.elements.namedItem("environment_id");
+    const returnField = form.elements.namedItem("return_to");
+    if (csrfField instanceof HTMLInputElement) csrfField.value = ctx.csrf;
+    if (idField instanceof HTMLInputElement) idField.value = ctx.id;
+    if (returnField instanceof HTMLInputElement) returnField.value = returnToDetail(ctx, action);
+
+    pendingTrigger = ctx.trigger;
+    pendingContext = { ...ctx, action };
+    if (!dialog.open) dialog.showModal();
+  };
+
+  const runAction = (action) => {
+    if (!action || !activeTrigger) return;
+    const ctx = readContext(activeTrigger);
+    if (!ctx) return;
+    if (CONFIRM_COPY[action]) {
+      closeMenu({ keepHold: true });
+      openConfirm(ctx, action);
+    } else {
+      closeMenu();
+      submitAction(ctx, action);
+    }
+  };
+
+  const onMenuKeydown = (event) => {
+    if (!isPopoverOpen()) return;
+    const items = enabledItems();
+    const currentIndex = items.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (items.length) items[(currentIndex + 1 + items.length) % items.length].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (items.length) items[(currentIndex - 1 + items.length) % items.length].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      if (items.length) items[0].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      if (items.length) items[items.length - 1].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key === "Tab") {
+      closeMenu();
+      return;
+    }
+    if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const key = event.key.toLowerCase();
+      const match = items.find((item) => item.dataset.railShortcut === key);
+      if (match) {
+        event.preventDefault();
+        runAction(match.dataset.railAction || "");
+      }
+    }
+  };
+
+  document.addEventListener("pointerdown", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const trigger = target?.closest("[data-rail-more]");
+    suppressToggleClick = trigger instanceof HTMLButtonElement && activeTrigger === trigger && isPopoverOpen()
+      ? trigger
+      : null;
+  }, true);
+
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const trigger = target?.closest("[data-rail-more]");
+    if (trigger instanceof HTMLButtonElement) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (suppressToggleClick === trigger) {
+        suppressToggleClick = null;
+        return;
+      }
+      suppressToggleClick = null;
+      openMenu(trigger, { focus: event.detail === 0 ? "first" : "none" });
+      return;
+    }
+    suppressToggleClick = null;
+    if (!supportsPopover() && isPopoverOpen() && target && !popover.contains(target)) {
+      closeMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const trigger = target?.closest("[data-rail-more]");
+    if (trigger instanceof HTMLButtonElement) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        openMenu(trigger, { focus: "first" });
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        openMenu(trigger, { focus: "last" });
+      }
+    } else if (!supportsPopover() && event.key === "Escape" && isPopoverOpen()) {
+      event.preventDefault();
+      closeMenu({ restoreFocus: true });
+    }
+  });
+
+  window.addEventListener("resize", placeMenu);
+  document.addEventListener("scroll", placeMenu, true);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    if (event.target instanceof Element && event.target.matches("[data-sandbox-rail]") && isPopoverOpen()) {
+      closeMenu();
+    }
+  });
 })();
 
 // The account home renders its shell first; its checklist and organization

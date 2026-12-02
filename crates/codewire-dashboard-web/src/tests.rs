@@ -15,7 +15,7 @@ use crate::{
         AdminAccountsTemplate, AdminAuditTemplate, AdminFeedbackTemplate,
         AdminOrganizationTemplate, AdminOrganizationsTemplate, OnboardingChrome,
         OnboardingTwoFactorTemplate, OrganizationFormTemplate, OrganizationListTemplate,
-        TwoFactorRecoveryTemplate,
+        SandboxRailTemplate, TwoFactorRecoveryTemplate,
     },
     transport::browser_headers,
     view::{
@@ -327,8 +327,87 @@ fn both_rail_copies_refresh_only_when_the_dashboard_script_asks() {
         );
         assert_eq!(body.matches(&rail).count(), 2, "{loading}");
         assert_eq!(body.matches("_fragments/sandbox-rail").count(), 2);
+        assert_eq!(body.matches("data-rail-slug=\"acme\"").count(), 2);
         assert!(!body.contains("every 10s"));
     }
+}
+
+#[test]
+fn sandbox_rail_renders_state_aware_more_menu_metadata_for_each_lifecycle_state() {
+    use codewire_proto::codewire::v1::{Environment, EnvironmentState, IsolationTier};
+
+    let mut suspended_box = crate::environment_connect::environment_row(Environment {
+        id: "00000000-0000-4000-8000-000000000002".into(),
+        name: "suspended-box".into(),
+        state: EnvironmentState::Running.into(),
+        ..Default::default()
+    });
+    suspended_box.suspended = true;
+
+    let mut hibernated_box = crate::environment_connect::environment_row(Environment {
+        id: "00000000-0000-4000-8000-000000000003".into(),
+        name: "hibernated-box".into(),
+        state: EnvironmentState::Stopped.into(),
+        ..Default::default()
+    });
+    hibernated_box.hibernated = true;
+
+    let mut confidential_running = crate::environment_connect::environment_row(Environment {
+        id: "00000000-0000-4000-8000-000000000005".into(),
+        name: "vault-runner".into(),
+        state: EnvironmentState::Running.into(),
+        isolation_tier: IsolationTier::Confidential.into(),
+        ..Default::default()
+    });
+    confidential_running.confidential_actions_allowed = false;
+
+    let view = DashboardView {
+        has_selected_organization: true,
+        selected_organization_slug: "acme".to_owned(),
+        sandbox_rail_available: true,
+        sandboxes: vec![
+            crate::environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                name: "running-box".into(),
+                state: EnvironmentState::Running.into(),
+                ..Default::default()
+            }),
+            suspended_box,
+            hibernated_box,
+            crate::environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000004".into(),
+                name: "deleting-box".into(),
+                state: EnvironmentState::Destroying.into(),
+                ..Default::default()
+            }),
+            confidential_running,
+        ],
+        ..Default::default()
+    };
+
+    let body = SandboxRailTemplate { view: &view }
+        .render()
+        .expect("render sandbox rail");
+    assert_eq!(body.matches("class=\"cw-rail-item\"").count(), 5);
+    assert_eq!(body.matches("class=\"cw-rail-more\"").count(), 5);
+    assert!(body.contains(
+        "data-sandbox-name=\"running-box\" data-sandbox-state=\"running\" data-sandbox-state-label=\"running\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"true\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"true\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+    ));
+    assert!(body.contains(
+        "data-sandbox-name=\"suspended-box\" data-sandbox-state=\"running\" data-sandbox-state-label=\"suspended\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"true\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"true\" data-sandbox-can-hibernate=\"true\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+    ));
+    assert!(body.contains(
+        "data-sandbox-name=\"hibernated-box\" data-sandbox-state=\"stopped\" data-sandbox-state-label=\"hibernated\" data-sandbox-hibernated=\"true\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"true\" data-sandbox-can-stop=\"false\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+    ));
+    assert!(body.contains(
+        "data-sandbox-name=\"deleting-box\" data-sandbox-state=\"destroying\" data-sandbox-state-label=\"deleting…\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"false\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"false\" data-sandbox-deleting=\"true\""
+    ));
+    assert!(body.contains(
+        "data-sandbox-name=\"vault-runner\" data-sandbox-state=\"running\" data-sandbox-state-label=\"running\" data-sandbox-hibernated=\"false\" data-sandbox-suspended=\"false\" data-sandbox-can-start=\"false\" data-sandbox-can-stop=\"true\" data-sandbox-can-suspend=\"false\" data-sandbox-can-resume=\"false\" data-sandbox-can-hibernate=\"false\" data-sandbox-can-destroy=\"true\" data-sandbox-deleting=\"false\""
+    ));
+    assert!(body.contains(
+        "aria-label=\"More actions for running-box\" aria-haspopup=\"menu\" aria-expanded=\"false\""
+    ));
 }
 
 #[test]

@@ -444,10 +444,13 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
             .await
             .map_err(WebError::Connect),
     )?;
-    let (sandboxes, available) = match rail {
+    let (mut sandboxes, available) = match rail {
         DependencyResult::Available(rows) => (rows, true),
         DependencyResult::Unavailable => (Vec::new(), false),
     };
+    for environment in &mut sandboxes {
+        super::environments::apply_confidential_visibility(state, environment);
+    }
     view.select_organization(&organization, sandboxes, available);
     Ok(view)
 }
@@ -479,7 +482,11 @@ pub(super) async fn select_shell_organization(
     let rail =
         crate::environment_connect::environments(state, cookie, &organization.id, false).await;
     let rail_available = rail.is_ok();
-    view.select_organization(&organization, rail.unwrap_or_default(), rail_available);
+    let mut sandboxes = rail.unwrap_or_default();
+    for environment in &mut sandboxes {
+        super::environments::apply_confidential_visibility(state, environment);
+    }
+    view.select_organization(&organization, sandboxes, rail_available);
     Ok(())
 }
 

@@ -540,6 +540,42 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 /* A panel that opens upward, for a menu at the bottom of the page. */
 .cw-menu-panel--up { top: auto; bottom: calc(100% + var(--space-1)); }
 
+/* A floating top-layer popover menu anchored to a trigger outside scrolling containers. */
+.cw-menu-panel--popover {
+  position: fixed;
+  inset: auto;
+  z-index: 90;
+  margin: 0;
+  padding: var(--space-1-5);
+  animation: cw-menu-popover-in 110ms ease;
+}
+
+.cw-menu-panel--popover:not(:popover-open):not([data-popover-open="true"]) {
+  display: none;
+}
+
+.cw-menu-panel--popover .cw-menu-item {
+  padding-inline: var(--space-3);
+}
+
+.cw-menu-panel--popover .cw-menu-separator {
+  margin: var(--space-1) var(--space-2);
+}
+
+@keyframes cw-menu-popover-in {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.cw-menu-panel--popover[data-placement="top"] {
+  animation-name: cw-menu-popover-in-up;
+}
+
+@keyframes cw-menu-popover-in-up {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 /* A panel that holds a small form instead of a list of actions. */
 .cw-menu-panel--form {
   width: min(var(--menu-form-width), calc(100vw - var(--space-8)));
@@ -584,7 +620,7 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   cursor: pointer;
 }
 
-.cw-menu-item:hover,
+.cw-menu-item:is(:hover, :focus-visible),
 :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > :is(a, button):not(.cw-button, .cw-icon-button, .cw-link-button):hover,
 :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > form > button:not(.cw-button):hover,
 :is(.cw-menu-panel, .cw-menu-panel > section) > details > summary:hover,
@@ -617,6 +653,15 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   font-size: var(--text-small);
 }
 
+.cw-menu-shortcut {
+  margin-left: auto;
+  color: var(--fg-tertiary);
+  font-family: var(--font-sans);
+  font-size: var(--text-small);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-none);
+}
+
 .cw-menu-separator {
   margin: var(--space-1) 0;
   border: 0;
@@ -627,6 +672,15 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > :is(a, button).cw-menu-danger,
 :is(.cw-menu-panel, .cw-menu-panel > section) > details.cw-menu-danger > summary {
   color: var(--destructive);
+}
+
+.cw-menu-item.cw-menu-danger:not(:disabled, [aria-disabled="true"]):is(:hover, :focus-visible) {
+  background: var(--destructive-muted);
+  color: var(--destructive);
+}
+
+.cw-menu-danger .cw-menu-shortcut {
+  color: var(--fg-tertiary);
 }
 
 /* Content revealed inside a menu, such as a confirmation or a short form. */
@@ -1227,6 +1281,7 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 
 @media (prefers-reduced-motion: reduce) {
   .cw-drawer,
+  .cw-menu-panel--popover,
   .cw-toast,
   .cw-spinner,
   .cw-skeleton { animation: none; }

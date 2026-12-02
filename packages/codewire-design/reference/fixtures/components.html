@@ -202,13 +202,18 @@
           <div class="cw-menu-panel cw-menu-panel--end">
             <a href="#menus-title">Open Sandbox</a>
             <a href="#menus-title">Ports</a>
-            <form action="#"><button class="cw-menu-item" type="button">Stop Sandbox</button></form>
+            <form action="#"><button class="cw-menu-item" type="button"><span>Stop Sandbox</span><kbd class="cw-menu-shortcut" aria-hidden="true">S</kbd></button></form>
             <button class="cw-menu-item" type="button" disabled>Copy selection</button>
             <details class="cw-disclosure cw-menu-danger"><summary>Delete</summary>
               <div class="cw-menu-section"><p>Workspace files and terminal history are removed.</p><button class="cw-button cw-danger-button cw-button--small" type="button">Delete permanently</button></div>
             </details>
           </div>
         </details>
+        <div class="cw-menu-panel cw-menu-panel--popover" role="menu" aria-label="Popover menu primitive">
+          <button class="cw-menu-item" type="button" role="menuitem"><span>Suspend</span><kbd class="cw-menu-shortcut" aria-hidden="true">S</kbd></button>
+          <hr class="cw-menu-separator" role="separator">
+          <button class="cw-menu-item cw-menu-danger" type="button" role="menuitem"><span>Delete</span><kbd class="cw-menu-shortcut" aria-hidden="true">D</kbd></button>
+        </div>
         <details class="cw-menu" open>
           <summary class="cw-button cw-button--outline cw-button--small cw-button--pill">Filter</summary>
           <form class="cw-menu-panel cw-menu-panel--form cw-menu-panel--start" action="#">

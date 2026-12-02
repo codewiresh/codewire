@@ -7,12 +7,13 @@
 {% else %}
 <ul class="cw-rail-list">
   {% for sandbox in view.sandboxes %}
-  <li>
+  <li class="cw-rail-item" data-sandbox-id="{{ sandbox.id }}" data-sandbox-name="{{ sandbox.name }}" data-sandbox-state="{{ sandbox.state }}" data-sandbox-state-label="{{ sandbox.state_label() }}" data-sandbox-hibernated="{{ sandbox.hibernated }}" data-sandbox-suspended="{{ sandbox.suspended }}" data-sandbox-can-start="{% if sandbox.confidential_actions_allowed && sandbox.can_start %}true{% else %}false{% endif %}" data-sandbox-can-stop="{{ sandbox.can_stop }}" data-sandbox-can-suspend="{% if sandbox.confidential_actions_allowed && sandbox.can_suspend() %}true{% else %}false{% endif %}" data-sandbox-can-resume="{% if sandbox.confidential_actions_allowed && sandbox.can_resume() %}true{% else %}false{% endif %}" data-sandbox-can-hibernate="{% if sandbox.confidential_actions_allowed && sandbox.can_hibernate() %}true{% else %}false{% endif %}" data-sandbox-can-destroy="{{ sandbox.can_destroy }}" data-sandbox-deleting="{{ sandbox.deletion_started() }}">
     <a class="cw-rail-row" href="/{{ view.selected_organization_slug }}/{{ sandbox.id }}/" data-search-item data-search-text="{{ sandbox.name }} {{ sandbox.id }} {{ sandbox.state }}">
       <span class="cw-rail-dot" data-tone="{{ sandbox.state_tone }}" aria-hidden="true"></span>
       <span class="cw-rail-name">{{ sandbox.name }}</span>
       <span class="cw-rail-state" aria-label="Region unavailable">—</span>
     </a>
+    <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for {{ sandbox.name }}" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-more"/></svg></button>
   </li>
   {% endfor %}
 </ul>

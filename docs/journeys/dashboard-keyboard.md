@@ -102,3 +102,46 @@ Issue: #4533. Code: `packages/codewire-design/preview-ports.js`,
   `disabled`; a check that refocuses the control afterwards hides the bug.
   Read `document.activeElement` without focusing anything first.
 - **Observed:** not yet observed.
+
+## `sidebar-more-menu`: Sandbox lifecycle menu in the sidebar rail
+
+Code: `crates/codewire-dashboard-web/templates/sandbox-rail.html`,
+`crates/codewire-dashboard-web/templates/sidebar.html`,
+`packages/codewire-design/dashboard.js`,
+`packages/codewire-design/components.css`,
+`packages/codewire-design/routes/dashboard.css`.
+
+- **Entry points:** the trailing `•••` button revealed on hover, keyboard
+  focus, or touch on any Sandbox row in the desktop sidebar and mobile drawer.
+- **States to exercise:**
+  - Running (standard: Suspend, Hibernate, Stop, Delete; confidential: Stop,
+    Delete), Suspended (Resume, Hibernate, Stop, Delete), Hibernated / Stopped
+    / Failed (Start, Delete), Starting / Stopping (disabled in-progress row +
+    Delete), Deleting (disabled `Deleting…`);
+  - long Sandbox name fading cleanly behind `•••` with zero layout shift;
+  - bottom-edge row flipping upward inside the viewport without clipping;
+  - keyboard navigation (`Enter`/`Space`/`ArrowDown`/`ArrowUp`, `Home`/`End`,
+    `Escape`, single-key `S`/`R`/`H`/`D`), Delete / Stop / Hibernate
+    confirmation `<dialog>` focus return;
+  - live `codewire:live:sandbox` refresh deferred while the popover or dialog
+    is open and catching up when it closes;
+  - dark and light themes, desktop 1440 and phone 390.
+- **Driving it:** on Kind or Dev, open the dashboard with running, stopped, and
+  long-named Sandboxes, hover and tab through the rail rows, open `•••`, run
+  Suspend/Resume or Stop/Start, and cancel then confirm Delete from the dialog.
+- **Proof:**
+  - `•••` centres on the sidebar's right anchor line within 1 px;
+  - the menu floats above the scrollable rail, flips upward near the bottom of
+    the viewport, and never clips;
+  - `Escape` closes only the popover (leaving the mobile drawer open) and
+    returns focus to the row's `•••` trigger;
+  - confirmed lifecycle actions submit to `/_actions/sandboxes/{action}` with
+    CSRF and update the Sandbox state;
+  - Fixture spec: `apps/dashboard/e2e/ssr-dashboard.sandbox-rail.ssr.ts`,
+    "the sidebar more menu reveals state-aware lifecycle actions, flips upward
+    near the bottom, and defers live refreshes while open" and "the sidebar
+    more menu works in the phone drawer and Escape closes only the popover".
+- **Gotchas:** native `popover="auto"` light-dismisses on `pointerdown`, so
+  clicking the open row's `•••` trigger twice must suppress immediate reopen on
+  the subsequent `click`.
+- **Observed:** not yet observed.

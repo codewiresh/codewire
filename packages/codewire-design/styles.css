@@ -236,6 +236,7 @@
   --radius-lg: 0.75rem;
   --radius-xl: 1.5rem;
   --radius-pill: 999px;
+  --fade-inline-end: linear-gradient(to right, #000 0%, #000 calc(100% - 1.25rem), transparent 100%);
 
   --control-height: 2.25rem;
   --control-height-sm: 1.875rem;
@@ -318,6 +319,7 @@
   --drawer-width: 43.75rem;
   --drawer-width-sm: 33.75rem;
   --menu-min-width: 13rem;
+  --rail-menu-width: 12rem;
   --menu-form-width: 18rem;
   --date-picker-width: 18.5rem;
   --shadow-today: inset 0 0 0 1px var(--border-hover);

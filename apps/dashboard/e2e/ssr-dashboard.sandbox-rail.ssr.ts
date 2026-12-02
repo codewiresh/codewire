@@ -144,3 +144,111 @@ test("the rail's sort and status filter hold on both rails and through a refresh
   await expect(sidebar.getByRole("button", { name: "Sort: oldest first" })).toBeVisible();
   expect(await shown(".cw-sidebar-slot")).toEqual(running);
 });
+
+test("the sidebar more menu reveals state-aware lifecycle actions, flips upward near the bottom, and defers live refreshes while open", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.addInitScript(() => {
+    const refreshes: string[] = [];
+    Object.assign(window, { railRefreshes: refreshes });
+    document.addEventListener("sandbox-rail-refresh", () => { refreshes.push("refresh"); }, true);
+  });
+  await page.goto(`${origin}/reference/fixtures/sidebar-more-menu.html`);
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const popover = page.locator("#rail-menu-popover");
+
+  // Right anchor-line parity: the more button centres on the same line as the
+  // rail's expand icon.
+  const anchorDelta = await page.evaluate(() => {
+    const root = document.querySelector(".cw-sidebar-slot .cw-console-sidebar")!;
+    const expand = root.querySelector("[aria-label='View all sandboxes'] .cw-icon")!.getBoundingClientRect();
+    const more = root.querySelector(".cw-rail-more")!.getBoundingClientRect();
+    return Math.abs((more.left + more.width / 2) - (expand.left + expand.width / 2));
+  });
+  expect(anchorDelta).toBeLessThanOrEqual(1);
+
+  // Running sandbox: Suspend, Hibernate, Stop, Delete.
+  const runningRow = sidebar.locator('.cw-rail-item[data-sandbox-name="sonica-music-platform-revolution"]');
+  await runningRow.hover();
+  const runningMore = runningRow.locator(".cw-rail-more");
+  await runningMore.click();
+  await expect(popover).toBeVisible();
+  await expect(runningMore).toHaveAttribute("aria-expanded", "true");
+  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["SuspendS", "HibernateH", "Stop", "DeleteD"]);
+
+  // Live updates while the menu is open are deferred until it closes (#5383).
+  await live(page, "sandbox");
+  expect(await refreshes(page)).toEqual([]);
+
+  // Arrow-key navigation and Escape returning focus to the trigger.
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(popover.getByRole("menuitem", { name: /Hibernate/ })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(popover).toBeHidden();
+  await expect(runningMore).toBeFocused();
+  await expect.poll(() => refreshes(page)).toEqual(["refresh"]);
+
+  // Clicking the same trigger twice opens then closes cleanly.
+  await runningMore.click();
+  await expect(popover).toBeVisible();
+  await runningMore.click();
+  await expect(popover).toBeHidden();
+
+  // Hibernated/stopped sandbox: Start, Delete.
+  const hibernatedRow = sidebar.locator('.cw-rail-item[data-sandbox-name="frost-atelier-workspace"]');
+  await hibernatedRow.hover();
+  await hibernatedRow.locator(".cw-rail-more").click();
+  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["StartS", "DeleteD"]);
+  await page.keyboard.press("Escape");
+
+  // Starting sandbox: disabled in-progress status + Delete.
+  const startingRow = sidebar.locator('.cw-rail-item[data-sandbox-name="nova-build-pipeline"]');
+  await startingRow.hover();
+  await startingRow.locator(".cw-rail-more").click();
+  await expect(popover.locator("[role='menuitem']").first()).toHaveAttribute("aria-disabled", "true");
+  await expect(popover.locator("[role='menuitem']").first()).toContainText("Starting…");
+  await page.keyboard.press("Escape");
+
+  // Near bottom of viewport: menu flips upward and never clips.
+  await page.evaluate(() => {
+    const links = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-console-get-started");
+    if (links) links.hidden = true;
+  });
+  await page.setViewportSize({ width: 1280, height: 420 });
+  const bottomRow = sidebar.locator('.cw-rail-item[data-sandbox-name="bottom-edge-flip-test"]');
+  await bottomRow.scrollIntoViewIfNeeded();
+  await bottomRow.hover();
+  await bottomRow.locator(".cw-rail-more").click();
+  await expect(popover).toHaveAttribute("data-placement", "top");
+  const box = await popover.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.y).toBeGreaterThanOrEqual(0);
+  expect(box!.y + box!.height).toBeLessThanOrEqual(420);
+
+  // Single-key shortcut 'd' opens the Delete confirmation dialog.
+  await page.keyboard.press("d");
+  const dialog = page.locator("[data-rail-confirm-dialog]");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Delete bottom-edge-flip-test?");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+});
+
+test("the sidebar more menu works in the phone drawer and Escape closes only the popover", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-more-menu.html`);
+  await page.getByRole("button", { name: "Toggle sidebar" }).click();
+  const drawer = page.locator(".cw-mobile-drawer");
+  const row = drawer.locator('.cw-rail-item[data-sandbox-name="sonica-music-platform-revolution"]');
+  await row.hover();
+  await row.locator(".cw-rail-more").click();
+  const popover = page.locator("#rail-menu-popover");
+  await expect(popover).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(popover).toBeHidden();
+  await expect(page.locator("[data-dashboard-app]")).toHaveAttribute("data-mobile-open", "true");
+});

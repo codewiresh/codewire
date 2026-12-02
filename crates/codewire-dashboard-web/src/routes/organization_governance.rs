@@ -572,7 +572,11 @@ pub(super) async fn get_context(
         crate::environment_connect::environments(state, cookie.clone(), &organization.id, false)
             .await;
     let rail_available = rail.is_ok();
-    dashboard.select_organization(&organization, rail.unwrap_or_default(), rail_available);
+    let mut sandboxes = rail.unwrap_or_default();
+    for environment in &mut sandboxes {
+        super::environments::apply_confidential_visibility(state, environment);
+    }
+    dashboard.select_organization(&organization, sandboxes, rail_available);
     dashboard.sandbox_rail_loading = false;
     Ok((dashboard, organization, cookie))
 }

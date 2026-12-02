@@ -74,14 +74,43 @@
 .cw-console-rail-heading h2 { margin: 0; font: inherit; }
 .cw-console-rail { min-height: var(--space-12); flex: 1; overflow-y: auto; }
 .cw-rail-list { display: grid; gap: var(--space-0-5); margin: 0; padding: 0; list-style: none; }
+.cw-rail-item { position: relative; }
 .cw-rail-row { min-height: var(--nav-row-height); padding-block: var(--space-1-5); border-radius: var(--radius-md); color: var(--fg-secondary); }
-.cw-rail-row:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-rail-row:hover,
+.cw-rail-item:is(:hover, :focus-within, [data-menu-open="true"]) > .cw-rail-row { background: var(--bg-surface-hover); color: var(--fg-primary); }
 .cw-rail-dot { width: var(--space-1-5); height: var(--space-1-5); border-radius: var(--radius-pill); background: var(--fg-disabled); }
 .cw-rail-dot[data-tone="success"] { background: var(--success); }
 .cw-rail-dot[data-tone="warning"] { background: var(--warning); }
 .cw-rail-dot[data-tone="danger"] { background: var(--destructive); }
-.cw-rail-name { overflow: hidden; font-family: var(--font-sans); font-size: var(--text-secondary); line-height: var(--leading-ui); text-overflow: ellipsis; white-space: nowrap; }
-.cw-rail-state { color: var(--fg-tertiary); font-family: var(--font-sans); font-size: var(--text-micro); line-height: var(--leading-tight); }
+.cw-rail-name { width: 100%; overflow: hidden; font-family: var(--font-sans); font-size: var(--text-secondary); line-height: var(--leading-ui); text-overflow: ellipsis; white-space: nowrap; }
+.cw-rail-item:is(:hover, :focus-within, [data-menu-open="true"]):has(> .cw-rail-more) .cw-rail-name { text-overflow: clip; -webkit-mask-image: var(--fade-inline-end); mask-image: var(--fade-inline-end); }
+.cw-rail-state { color: var(--fg-tertiary); font-family: var(--font-sans); font-size: var(--text-micro); line-height: var(--leading-tight); transition: opacity 120ms ease; }
+.cw-rail-item:is(:hover, :focus-within, [data-menu-open="true"]):has(> .cw-rail-more) .cw-rail-state { opacity: 0; }
+.cw-rail-more {
+  position: absolute;
+  top: 50%;
+  right: calc(var(--cw-sidebar-row-padding) + var(--cw-sidebar-mark) / 2 - var(--sidebar-tool) / 2);
+  display: inline-grid;
+  width: var(--sidebar-tool);
+  height: var(--sidebar-tool);
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.cw-rail-more > .cw-icon { width: var(--icon-size); height: var(--icon-size); }
+.cw-rail-item:is(:hover, :focus-within, [data-menu-open="true"]) > .cw-rail-more { opacity: 1; pointer-events: auto; }
+.cw-rail-more:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--bg-composer-pill); color: var(--fg-primary); }
+.cw-rail-more[aria-expanded="true"]:hover,
+.cw-rail-more:active { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
+.cw-rail-popover { min-width: var(--rail-menu-width); }
 .cw-rail-status { margin: var(--space-3) 0; color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-console-empty-org { margin: var(--space-1) var(--cw-sidebar-gutter) auto; padding: var(--space-4) var(--cw-sidebar-row-padding); border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-console-empty-org p { margin: 0 0 var(--space-2); }
@@ -159,7 +188,15 @@
   .cw-action-menu > form { right: auto; left: 0; }
 }
 
+@media (hover: none), (pointer: coarse) {
+  .cw-rail-more { opacity: 1; pointer-events: auto; }
+  .cw-rail-item:has(> .cw-rail-more) .cw-rail-state { opacity: 0; pointer-events: none; }
+  .cw-rail-item:has(> .cw-rail-more) .cw-rail-name { text-overflow: clip; -webkit-mask-image: var(--fade-inline-end); mask-image: var(--fade-inline-end); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-dashboard-app] * { scroll-behavior: auto; }
   [data-dashboard-app] .cw-org-details[open] > .cw-card { animation: none; }
+  .cw-rail-more,
+  .cw-rail-state { transition: none; }
 }
