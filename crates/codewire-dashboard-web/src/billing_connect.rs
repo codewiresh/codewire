@@ -354,8 +354,9 @@ const START_DISK_GIB: i64 = 100;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the empty Sandboxes page says about the cloud: the standard size's
-/// hourly price on this organization's rate card and whether a card is on
-/// file. Billing that is off, unmetered or unavailable gives no price.
+/// hourly price on this organization's rate card and whether a card or positive
+/// credit balance is on file. Billing that is off, unmetered or unavailable
+/// gives no price.
 pub(crate) async fn sandbox_start(
     state: &AppState,
     cookie: HeaderValue,
@@ -369,16 +370,22 @@ pub(crate) async fn sandbox_start(
     let Ok(Ok(overview)) = tokio::time::timeout(START_TIMEOUT, request).await else {
         return SandboxStartView::default();
     };
-    let overview = overview.into_owned();
+    sandbox_start_from_overview(&overview.into_owned())
+}
+
+pub(crate) fn sandbox_start_from_overview(
+    overview: &GetBillingOverviewResponse,
+) -> SandboxStartView {
     let metered = overview.billing_enabled && !overview.unmetered;
-    let rates = overview.rates.into_option().unwrap_or_default();
-    let hourly = START_VCPU
-        .saturating_mul(rates.cpu_nano_eur_per_vcpu_hour)
-        .saturating_add(START_MEMORY_GIB.saturating_mul(rates.memory_nano_eur_per_gib_hour))
-        .saturating_add(START_DISK_GIB.saturating_mul(rates.disk_nano_eur_per_gib_hour));
+    let hourly = overview.rates.as_option().map_or(0, |rates| {
+        START_VCPU
+            .saturating_mul(rates.cpu_nano_eur_per_vcpu_hour)
+            .saturating_add(START_MEMORY_GIB.saturating_mul(rates.memory_nano_eur_per_gib_hour))
+            .saturating_add(START_DISK_GIB.saturating_mul(rates.disk_nano_eur_per_gib_hour))
+    });
     SandboxStartView {
         hourly: (metered && hourly > 0).then(|| euro_text(hourly)),
-        has_card: overview.has_payment_method,
+        has_card: overview.has_payment_method || overview.credit_balance_nano_eur > 0,
         metered,
     }
 }
@@ -2059,5 +2066,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn sandbox_start_counts_positive_credit_as_ready_to_create() {
+        let overview = |has_payment_method, credit_balance_nano_eur| GetBillingOverviewResponse {
+            billing_enabled: true,
+            unmetered: false,
+            has_payment_method,
+            credit_balance_nano_eur,
+            ..Default::default()
+        };
+
+        // (a) No card + 0 credit (or negative) -> needs a card.
+        assert!(!sandbox_start_from_overview(&overview(false, 0)).has_card);
+        assert!(!sandbox_start_from_overview(&overview(false, -10_000_000)).has_card);
+
+        // (b) No card + positive credit balance -> ready to create a cloud sandbox.
+        assert!(sandbox_start_from_overview(&overview(false, 25_000_000_000)).has_card);
+
+        // (c) Saved card + 0 credit -> ready to create a cloud sandbox.
+        assert!(sandbox_start_from_overview(&overview(true, 0)).has_card);
     }
 }

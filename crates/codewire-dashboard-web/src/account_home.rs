@@ -74,6 +74,9 @@ pub(crate) struct GetStartedView {
     pub(crate) card: bool,
     /// The card step is done because this organization pays for nothing.
     pub(crate) unmetered: bool,
+    /// The card step is done because this organization has a positive credit
+    /// balance without a saved card on file.
+    pub(crate) credit_funded: bool,
     pub(crate) sandbox: bool,
     /// The viewer can add the card; otherwise they are told who can.
     pub(crate) can_admin: bool,
@@ -217,9 +220,12 @@ pub(crate) fn build(
     let get_started = organizations.get(current_index).and_then(|organization| {
         let reads = read_of(current_index);
         let unmetered = reads.billing.is_some_and(|billing| !billing.metered);
-        let card = reads
+        let has_card = reads.billing.is_some_and(|billing| billing.has_card);
+        let has_credit = reads
             .billing
-            .is_some_and(|billing| billing.has_card || !billing.metered);
+            .is_some_and(|billing| billing.balance_nano_eur > 0);
+        let card = unmetered || has_card || has_credit;
+        let credit_funded = !unmetered && !has_card && has_credit;
         let sandbox = reads.sandboxes.is_some_and(|sandboxes| sandboxes.ever);
         let done = [cli_signed_in, card, sandbox]
             .into_iter()
@@ -230,6 +236,7 @@ pub(crate) fn build(
             cli: cli_signed_in,
             card,
             unmetered,
+            credit_funded,
             sandbox,
             can_admin: organization.can_admin,
             billing_url: format!("/{}/billing/", organization.slug),
@@ -372,8 +379,17 @@ mod tests {
         BillingSummary {
             has_card,
             metered: true,
-            balance_nano_eur: 42_180_000_000,
+            balance_nano_eur: if has_card { 42_180_000_000 } else { 0 },
             month_nano_eur: 17_820_000_000,
+        }
+    }
+
+    fn metered_with_balance(has_card: bool, balance_nano_eur: i64) -> BillingSummary {
+        BillingSummary {
+            has_card,
+            metered: true,
+            balance_nano_eur,
+            month_nano_eur: 0,
         }
     }
 
@@ -422,6 +438,7 @@ mod tests {
                 cli: false,
                 card: false,
                 unmetered: false,
+                credit_funded: false,
                 sandbox: false,
                 can_admin: true,
                 billing_url: "/example-org/billing/".into(),
@@ -432,7 +449,7 @@ mod tests {
         assert_eq!(
             card.stats,
             Some(CardStats {
-                balance: Balance::Amount("$42.18".into()),
+                balance: Balance::Amount("$0.00".into()),
                 month: "$17.82".into(),
                 running: 0,
             })
@@ -503,6 +520,89 @@ mod tests {
         }
     }
 
+    /// Positive compute credit satisfies the onboarding payment step even
+    /// without a saved card on file; zero or negative credit without a card
+    /// keeps the step incomplete, and a saved card with zero credit completes
+    /// it.
+    #[test]
+    fn positive_credit_balance_satisfies_onboarding_payment_step() {
+        let one = [organization("example-org", true)];
+        let at = |cli, billing, sandboxes| {
+            build(
+                cli,
+                &one,
+                &[reads(Some(billing), Some(sandboxes), Some(Vec::new()))],
+                "example-org",
+                NOW,
+            )
+            .get_started
+        };
+
+        // (a) No card + 0 credit -> payment step incomplete.
+        let zero_credit = at(false, metered_with_balance(false, 0), NEVER).unwrap();
+        assert_eq!(
+            (
+                zero_credit.done,
+                zero_credit.card,
+                zero_credit.credit_funded
+            ),
+            (0, false, false)
+        );
+
+        // No card + negative credit -> payment step incomplete.
+        let negative_credit = at(false, metered_with_balance(false, -10_000_000), NEVER).unwrap();
+        assert_eq!(
+            (
+                negative_credit.done,
+                negative_credit.card,
+                negative_credit.credit_funded
+            ),
+            (0, false, false)
+        );
+
+        // (b) No card + positive credit balance -> payment step complete via credit.
+        let positive_credit =
+            at(false, metered_with_balance(false, 25_000_000_000), NEVER).unwrap();
+        assert_eq!(
+            (
+                positive_credit.done,
+                positive_credit.card,
+                positive_credit.credit_funded,
+                positive_credit.unmetered,
+            ),
+            (1, true, true, false)
+        );
+        // With CLI and sandbox also done, positive credit hides the checklist (3 of 3).
+        assert_eq!(
+            at(true, metered_with_balance(false, 1), RAN),
+            None,
+            "any positive balance completes the payment step"
+        );
+
+        // (c) Saved card + 0 credit -> payment step complete via card.
+        let saved_card_zero_credit = at(false, metered_with_balance(true, 0), NEVER).unwrap();
+        assert_eq!(
+            (
+                saved_card_zero_credit.done,
+                saved_card_zero_credit.card,
+                saved_card_zero_credit.credit_funded,
+            ),
+            (1, true, false)
+        );
+
+        // Saved card + positive credit -> complete via card (not credit_funded).
+        let saved_card_positive_credit =
+            at(false, metered_with_balance(true, 25_000_000_000), NEVER).unwrap();
+        assert_eq!(
+            (
+                saved_card_positive_credit.done,
+                saved_card_positive_credit.card,
+                saved_card_positive_credit.credit_funded,
+            ),
+            (1, true, false)
+        );
+    }
+
     /// An organization that pays for nothing has no card to add: the step is
     /// done, and its card shows ∞ instead of a balance.
     #[test]
@@ -521,7 +621,7 @@ mod tests {
             NOW,
         );
         let steps = view.get_started.unwrap();
-        assert!(steps.card && steps.unmetered);
+        assert!(steps.card && steps.unmetered && !steps.credit_funded);
         assert_eq!(steps.done, 1);
         assert_eq!(
             view.organizations[0].stats.as_ref().unwrap().balance,

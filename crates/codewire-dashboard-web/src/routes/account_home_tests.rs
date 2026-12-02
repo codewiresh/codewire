@@ -539,6 +539,7 @@ fn steps(cli: bool, card: bool, sandbox: bool, can_admin: bool) -> GetStartedVie
         cli,
         card,
         unmetered: false,
+        credit_funded: false,
         sandbox,
         can_admin,
         billing_url: "/example-org/billing/".into(),
@@ -649,6 +650,81 @@ fn an_unmetered_organization_shows_unlimited() {
     assert!(html.contains(
         r#"<dt>Balance</dt><dd title="Unlimited"><span aria-hidden="true">∞</span><span class="cw-sr-only">Unlimited</span></dd>"#
     ));
+}
+
+/// An organization topped up with positive credit (and no saved card) marks
+/// the onboarding payment step complete without showing the "Add a card" CTA,
+/// while zero credit without a card keeps it incomplete and a saved card with
+/// zero credit completes it.
+#[tokio::test]
+async fn overview_onboarding_payment_step_counts_positive_credit_as_complete() {
+    // (a) No card + 0 credit -> payment step incomplete.
+    let mut no_card_zero = two_organizations();
+    no_card_zero.organizations.truncate(1);
+    no_card_zero.organizations[0].overview = Some(GetBillingOverviewResponse {
+        billing_enabled: true,
+        has_payment_method: false,
+        credit_balance_nano_eur: 0,
+        ..Default::default()
+    });
+    let (status, _, html, _) = get(
+        no_card_zero,
+        "/dashboard/_fragments/overview?current=first-org",
+        session(None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("0 of 3 done."), "{html}");
+    assert!(
+        html.contains(
+            r#"<a class="cw-button cw-button--small" href="/first-org/billing/">Add a card</a>"#
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("Credit is on file."), "{html}");
+    assert!(!html.contains("A card is on file."), "{html}");
+
+    // (b) No card + positive credit balance -> payment step complete via credit.
+    let mut no_card_credit = two_organizations();
+    no_card_credit.organizations.truncate(1);
+    no_card_credit.organizations[0].overview = Some(GetBillingOverviewResponse {
+        billing_enabled: true,
+        has_payment_method: false,
+        credit_balance_nano_eur: 25_000_000_000,
+        ..Default::default()
+    });
+    let (status, _, html, _) = get(
+        no_card_credit,
+        "/dashboard/_fragments/overview?current=first-org",
+        session(None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("1 of 3 done."), "{html}");
+    assert!(html.contains("<p>Credit is on file.</p>"), "{html}");
+    assert!(!html.contains("Add a card</a>"), "{html}");
+    assert!(!html.contains("A card is on file."), "{html}");
+
+    // (c) Saved card + 0 credit -> payment step complete via card.
+    let mut card_zero = two_organizations();
+    card_zero.organizations.truncate(1);
+    card_zero.organizations[0].overview = Some(GetBillingOverviewResponse {
+        billing_enabled: true,
+        has_payment_method: true,
+        credit_balance_nano_eur: 0,
+        ..Default::default()
+    });
+    let (status, _, html, _) = get(
+        card_zero,
+        "/dashboard/_fragments/overview?current=first-org",
+        session(None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("1 of 3 done."), "{html}");
+    assert!(html.contains("<p>A card is on file.</p>"), "{html}");
+    assert!(!html.contains("Add a card</a>"), "{html}");
+    assert!(!html.contains("Credit is on file."), "{html}");
 }
 
 /// The reviewed design fixtures show exactly what the template renders for
