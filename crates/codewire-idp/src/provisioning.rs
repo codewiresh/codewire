@@ -10,8 +10,8 @@ use sqlx::PgPool;
 /// deliberate: a pre-replacement identity-only registration must converge to
 /// the public native product-client scope rather than silently remain unable
 /// to call generated Connect services.
-/// Lifetimes match Go: 720h access (= the desktop session), 2160h refresh,
-/// 1h id_token.
+/// Lifetimes are the native clients' (`docs/dev/AUTH-POLICY.md`, "Native
+/// sign-in lifetimes"): 1h access, 2160h refresh, 1h id_token.
 pub async fn ensure_desktop_client(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::query(
         r#"
@@ -26,7 +26,7 @@ pub async fn ensure_desktop_client(pool: &PgPool) -> anyhow::Result<()> {
             ARRAY['code'],
             ARRAY['openid', 'profile', 'email', 'offline_access', 'codewire.api'],
             true,
-            interval '720 hours', interval '2160 hours', interval '1 hour'
+            interval '1 hour', interval '2160 hours', interval '1 hour'
         )
         ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
@@ -51,7 +51,7 @@ pub async fn ensure_desktop_client(pool: &PgPool) -> anyhow::Result<()> {
 /// Upsert the public iOS OAuth client. The custom callback is deliberately
 /// exact: native authorization responses must return only to the Codewire iOS
 /// bundle, never to a broad scheme or a web URL.
-/// Lifetimes match the other public native clients: 720h access, 2160h
+/// Lifetimes match the other public native clients: 1h access, 2160h
 /// refresh, and 1h id_token.
 pub async fn ensure_ios_client(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::query(
@@ -67,7 +67,7 @@ pub async fn ensure_ios_client(pool: &PgPool) -> anyhow::Result<()> {
             ARRAY['code'],
             ARRAY['openid', 'profile', 'email', 'offline_access', 'codewire.api'],
             true,
-            interval '720 hours', interval '2160 hours', interval '1 hour'
+            interval '1 hour', interval '2160 hours', interval '1 hour'
         )
         ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
@@ -94,6 +94,8 @@ pub async fn ensure_ios_client(pool: &PgPool) -> anyhow::Result<()> {
 /// Conflict updates are deliberate: an older registration must converge its
 /// grant and scope allowlists rather than silently retaining a capability that
 /// cannot complete the CLI's flavor-2 login.
+/// Lifetimes match the other public native clients: 1h access, 2160h
+/// refresh, and 1h id_token.
 pub async fn ensure_cli_client(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::query(
         r#"
@@ -109,7 +111,7 @@ pub async fn ensure_cli_client(pool: &PgPool) -> anyhow::Result<()> {
             ARRAY['code'],
             ARRAY['openid', 'profile', 'email', 'offline_access', 'codewire.api'],
             true,
-            interval '720 hours', interval '2160 hours', interval '1 hour'
+            interval '1 hour', interval '2160 hours', interval '1 hour'
         )
         ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,

@@ -285,6 +285,69 @@ async fn native_clients_full_flow_against_postgres() {
     in_own_database(&url, "cw_idp_native_clients_full", native_clients_full_flow).await;
 }
 
+#[tokio::test]
+async fn native_clients_register_one_hour_access_tokens_against_postgres() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL unset — skipping native client lifetimes test");
+        return;
+    };
+    in_own_database(
+        &url,
+        "cw_idp_native_lifetimes",
+        native_clients_register_one_hour_access_tokens,
+    )
+    .await;
+}
+
+/// Each native client converges from the old 720-hour access token to 1 hour,
+/// keeping its 2160-hour refresh and 1-hour ID token (#6145; AUTH-POLICY
+/// "Native sign-in lifetimes").
+async fn native_clients_register_one_hour_access_tokens(pool: PgPool) {
+    for id in ["codewire-cli", "codewire-desktop", "codewire-ios"] {
+        sqlx::query(
+            "INSERT INTO oidc_clients \
+                 (id, name, application_type, auth_method, redirect_uris, grant_types, \
+                  response_types, scopes, skip_consent, \
+                  access_token_lifetime, refresh_token_lifetime, id_token_lifetime) \
+             VALUES ($1, $1, 'native', 'none', ARRAY[]::text[], ARRAY['refresh_token'], \
+                     ARRAY['code'], ARRAY['openid'], true, \
+                     interval '720 hours', interval '2160 hours', interval '1 hour') \
+             ON CONFLICT (id) DO UPDATE SET access_token_lifetime = interval '720 hours'",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("seed a client registered before #6145");
+    }
+    codewire_idp::provisioning::ensure_cli_client(&pool)
+        .await
+        .expect("provision CLI client");
+    codewire_idp::provisioning::ensure_desktop_client(&pool)
+        .await
+        .expect("provision desktop client");
+    codewire_idp::provisioning::ensure_ios_client(&pool)
+        .await
+        .expect("provision iOS client");
+    let lifetimes: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, \
+                EXTRACT(EPOCH FROM access_token_lifetime)::int8, \
+                EXTRACT(EPOCH FROM refresh_token_lifetime)::int8, \
+                EXTRACT(EPOCH FROM id_token_lifetime)::int8 \
+         FROM oidc_clients \
+         WHERE id IN ('codewire-cli', 'codewire-desktop', 'codewire-ios') \
+         ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read native client lifetimes");
+    assert_eq!(
+        lifetimes,
+        ["codewire-cli", "codewire-desktop", "codewire-ios"]
+            .map(|id| (id.to_owned(), 3600, 2160 * 3600, 3600))
+            .to_vec()
+    );
+}
+
 async fn native_clients_full_flow(pool: PgPool) {
     seed(&pool).await;
     codewire_idp::provisioning::ensure_desktop_client(&pool)
@@ -2085,6 +2148,10 @@ async fn standard_cli_device_grant_uses_browser_approval(pool: PgPool) {
         .or_else(|| second_exchange.ok())
         .expect("exchange device code");
     assert_eq!(tokens.token_type, "Bearer");
+    assert_eq!(
+        tokens.expires_in, 3600,
+        "a CLI access token lives 1 hour (#6145)"
+    );
     assert!(
         tokens.refresh_token.is_some(),
         "offline_access grants refresh"
