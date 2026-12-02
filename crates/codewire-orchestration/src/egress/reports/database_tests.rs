@@ -512,8 +512,23 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         );
         bind(&db, POD).await?;
         anyhow::ensure!(
+            status(&db).await? == EnforcementView::Enforcing(None),
+            "freshly bound, first post-bind report in flight"
+        );
+        // Once past the initial bind grace with still no report, status is UNCONFIRMED.
+        sqlx::query(
+            "UPDATE sandbox_environment_backend \
+             SET bound_at = now() - make_interval(secs => $2) WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .bind(i32::try_from(
+            crate::api::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
+        )?)
+        .execute(&db.pool)
+        .await?;
+        anyhow::ensure!(
             status(&db).await? == EnforcementView::Unconfirmed,
-            "bound, no report"
+            "bound past grace, no report"
         );
 
         // Nothing is selected, so open is: enforcing its digest is ENFORCED.
@@ -543,7 +558,10 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
             },
         )
         .await?;
-        anyhow::ensure!(matches!(status(&db).await?, EnforcementView::Enforcing(_)));
+        anyhow::ensure!(matches!(
+            status(&db).await?,
+            EnforcementView::Enforcing(Some(_))
+        ));
 
         record_enforcement(
             &db.pool,
@@ -591,8 +609,22 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         // A report for a Pod the environment has moved away from is not its status.
         bind(&db, OTHER_POD).await?;
         anyhow::ensure!(
+            status(&db).await? == EnforcementView::Enforcing(None),
+            "the new Pod, freshly bound"
+        );
+        sqlx::query(
+            "UPDATE sandbox_environment_backend \
+             SET bound_at = now() - make_interval(secs => $2) WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .bind(i32::try_from(
+            crate::api::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
+        )?)
+        .execute(&db.pool)
+        .await?;
+        anyhow::ensure!(
             status(&db).await? == EnforcementView::Unconfirmed,
-            "the new Pod"
+            "the new Pod, past grace"
         );
         anyhow::Ok(())
     }
@@ -675,6 +707,13 @@ async fn db_a_lockdown_refusal_is_the_status_until_the_lockdown_passes_or_the_po
              SET reported_at = now() - interval '1 day' WHERE pod_uid = $1",
         )
         .bind(POD)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE sandbox_environment_backend \
+             SET bound_at = now() - interval '1 day' WHERE environment_id = $1",
+        )
+        .bind(ENV)
         .execute(&db.pool)
         .await?;
         anyhow::ensure!(status(&db).await? == not_applied, "at any age");

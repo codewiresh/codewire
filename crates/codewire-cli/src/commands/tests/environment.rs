@@ -546,6 +546,47 @@ fn a_selected_policy_says_what_its_enforcement_means() {
 }
 
 #[test]
+fn a_fresh_create_keeps_initial_policy_confirmation_non_alarming_and_real_failures_loud() {
+    let policy = |enforcement: &str| crate::presentation::EnvironmentNetworkPolicy {
+        reference: "platform:id:6f1c".into(),
+        name: "web".into(),
+        revision: 2,
+        enforcement: enforcement.into(),
+        ..Default::default()
+    };
+    for enforcement in ["enforced", "enforcing", "unconfirmed"] {
+        assert_eq!(
+            create_policy_selection_notice("web", "app", Some(&policy(enforcement))),
+            None,
+            "{enforcement}"
+        );
+    }
+    assert_eq!(
+        create_policy_selection_notice("platform:id:6f1c", "app", Some(&policy("failed_closed")))
+            .as_deref(),
+        Some(
+            "Network policy web couldn't be confirmed as enforced: this environment's outbound connections are refused until it is."
+        )
+    );
+    assert_eq!(
+        create_policy_selection_notice("web", "app", Some(&policy("not_enforced"))).as_deref(),
+        Some(
+            "Network policy web isn't enforced on this deployment: outbound connections are not restricted."
+        )
+    );
+    assert_eq!(
+        create_policy_selection_notice("web", "app", Some(&policy("unknown"))).as_deref(),
+        Some("We can't confirm network policy web is applied to this environment right now.")
+    );
+    assert_eq!(
+        create_policy_selection_notice("web", "app", None).as_deref(),
+        Some(
+            "The server didn't record network policy web for app: it may not support network policies, so the environment has its default."
+        )
+    );
+}
+
+#[test]
 fn a_policy_the_server_did_not_record_is_said_plainly() {
     let not_recorded = Some(
         "The server didn't record network policy web for app: it may not support network policies, so the environment has its default."

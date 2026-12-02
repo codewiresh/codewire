@@ -41,8 +41,10 @@ pub(crate) use info::format_env_info_text;
 pub(crate) use info::{env_created_label, env_state_label};
 use platform_create::handle_platform_env_create;
 #[cfg(test)]
-pub(crate) use policy_notice::policy_selection_notice;
-pub(crate) use policy_notice::{open_widening_notice, report_policy_selection};
+pub(crate) use policy_notice::{create_policy_selection_notice, policy_selection_notice};
+pub(crate) use policy_notice::{
+    open_widening_notice, report_create_policy_selection, report_policy_selection,
+};
 pub(crate) use server_errors::map_env_delete_error;
 use shown::display_name_for;
 pub(crate) use sources::cloud_default_resources;

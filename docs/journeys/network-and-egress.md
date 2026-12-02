@@ -2724,12 +2724,16 @@ Issue: #4000.
 - **Proof:**
   - the status reads `NOT_ENFORCED` for the first state, and `cw info`
     says "Network policy NAME isn't enforced on this deployment: outbound
-    connections are not restricted."; `UNCONFIRMED` for the second, and
+    connections are not restricted."; `UNCONFIRMED` for the second (once past
+    initial creation and the 30-second post-bind confirmation grace), and
     `cw info` says "We can't confirm network policy NAME is applied to this
     environment right now." (#3997, which splits today's `NOT_ENFORCED` in
     two); `ENFORCED` with the enforced revision for a running Sandbox on its
     selected revision; `ENFORCING` until the new revision takes over for
-    one just moved;
+    one just moved, or during initial creation / within 30 seconds of a fresh
+    warm-pool bind while the first post-bind enforcement report is in flight,
+    so a healthy `cw create --cloud --policy NAME` never prints a false
+    unconfirmed warning (not yet observed);
   - at every start the Sandbox tries one direct connection and one lookup
     at the cluster's DNS, around its egress path. Both must fail. If either
     succeeds the Sandbox does not become ready, its status reads

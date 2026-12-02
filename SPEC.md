@@ -1981,8 +1981,11 @@ Pod's report. The status reads:
 
 - `ENFORCED`, with the revision, digest and time, when the reported document
   is the selected policy's (the digest decides, not the revision number);
-- `ENFORCING`, with the reported revision, while an older document is still
-  in force;
+- `ENFORCING`, with the reported revision while an older document is still
+  in force, or with no enforced revision yet while an environment is still
+  creating or within 30 seconds of a fresh Pod bind while `cw-egress`'s first
+  post-bind enforcement report is in flight (with no lockdown refusal or
+  `FAILED_CLOSED` report);
 - `FAILED_CLOSED` when the Pod's self-check or its policy failed, or when
   orchestration's lockdown check refused the Pod, which leaves the Pod no
   egress. `failure_code` names why, from a closed set: `self_check_failed`
@@ -2002,11 +2005,15 @@ Pod's report. The status reads:
   to another environment, and when the Pod is released. A Pod that died bound keeps it until its environment is placed
   on a new Pod, unbound or deleted, as every bound Pod's row does;
 - `UNCONFIRMED` when hosted egress is on but there is no fresh report for
-  the Sandbox: there is none, the Pod's stream is down, or the latest report
-  is older than 15 minutes. cw-egress refreshes every live Pod's report every
-  5 minutes, so a stale report means its cw-egress is gone, and a cached
-  `ENFORCED` is never shown. `cw` says "We can't confirm network policy NAME
-  is applied to this environment right now." (#3997);
+  the Sandbox once past initial creation and the 30-second post-bind
+  confirmation grace: there is none, the Pod's stream is down, or the latest
+  report is older than 15 minutes. cw-egress refreshes every live Pod's
+  report every 5 minutes, so a stale report means its cw-egress is gone, and
+  a cached `ENFORCED` is never shown. `cw info` and `cw update --policy` say
+  "We can't confirm network policy NAME is applied to this environment right
+  now." (#3997); `cw create --cloud --policy` suppresses alarming warnings
+  for initial applying/confirming states while keeping `FAILED_CLOSED`,
+  `NOT_ENFORCED`, unrecorded selections, and unknown statuses loud;
 - `NOT_ENFORCED` when the deployment doesn't enforce hosted network
   policies: hosted egress is off. A deployment that enforces them never says
   it doesn't. `cw` says "Network policy NAME isn't enforced on this

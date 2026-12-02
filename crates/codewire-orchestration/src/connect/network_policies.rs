@@ -353,7 +353,7 @@ pub(crate) fn proto_environment_policy(
         ),
         EnforcementView::Enforcing(at) => (
             NetworkPolicyEnforcement::NETWORK_POLICY_ENFORCEMENT_ENFORCING,
-            Some(at),
+            at,
         ),
         EnforcementView::FailedClosed(_) => (
             NetworkPolicyEnforcement::NETWORK_POLICY_ENFORCEMENT_FAILED_CLOSED,
@@ -545,5 +545,28 @@ mod tests {
             (0, "")
         );
         assert!(unconfirmed.enforced_at.as_option().is_none());
+
+        // Initial bind confirmation in flight carries ENFORCING with no enforced
+        // revision yet; with hosted egress off it still reports NOT_ENFORCED.
+        let initial_enforcing =
+            proto_environment_policy(view(EnforcementView::Enforcing(None)), true);
+        assert_eq!(
+            initial_enforcing.enforcement.as_known(),
+            Some(Enforcement::NETWORK_POLICY_ENFORCEMENT_ENFORCING)
+        );
+        assert_eq!(
+            (
+                initial_enforcing.enforced_revision,
+                initial_enforcing.enforced_digest.as_str()
+            ),
+            (0, "")
+        );
+        assert!(initial_enforcing.enforced_at.as_option().is_none());
+        assert_eq!(
+            proto_environment_policy(view(EnforcementView::Enforcing(None)), false)
+                .enforcement
+                .as_known(),
+            Some(Enforcement::NETWORK_POLICY_ENFORCEMENT_NOT_ENFORCED)
+        );
     }
 }

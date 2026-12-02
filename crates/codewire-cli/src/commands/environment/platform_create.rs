@@ -104,7 +104,7 @@ pub(super) async fn handle_platform_env_create(
     if args.output == OutputFormat::Text
         && let Some(asked) = args.policy.as_deref()
     {
-        report_policy_selection(
+        report_create_policy_selection(
             asked,
             environment.name.as_deref().unwrap_or(&environment.id),
             environment.network_policy.as_ref(),

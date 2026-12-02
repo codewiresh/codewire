@@ -137,6 +137,12 @@ pub struct EnvironmentPolicyView {
 /// cw-egress's 5-minute refreshes. The SQL in [`environment_policy_cols`]
 /// states the same bound.
 pub const ENFORCEMENT_REPORT_STALE_MINUTES: i64 = 15;
+/// How long after a Pod binds to an environment a missing or disconnected
+/// enforcement report reads as [`EnforcementView::Enforcing`]`(None)` while
+/// cw-egress finishes post-bind admission, its self-check, and its first
+/// `ReportEnforcement`. Matches `LOCKDOWN_BIND_GRACE`; the SQL in
+/// [`environment_policy_cols`] states the same bound.
+pub const INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS: i64 = 30;
 
 /// What cw-egress reports the environment's current Pod enforces (#4000).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +155,10 @@ pub enum EnforcementView {
     Unconfirmed,
     /// The selected revision is in force.
     Enforced(EnforcedRevision),
-    /// An older revision is in force while the selected one is applied.
-    Enforcing(EnforcedRevision),
+    /// The selected policy is being applied: `Some` while an older revision is
+    /// still in force, or `None` during initial creation and the brief
+    /// post-bind grace while the first enforcement report is in flight.
+    Enforcing(Option<EnforcedRevision>),
     /// The sandbox has no egress: its self-check, its policy or its lockdown
     /// failed.
     FailedClosed(FailedClosedReason),
@@ -199,38 +207,79 @@ impl EnforcementView {
     /// stands until the lockdown passes, whatever cw-egress reports after.
     /// Otherwise a report older than [`ENFORCEMENT_REPORT_STALE_MINUTES`] says
     /// nothing about now: cw-egress refreshes every live Pod's report every 5
-    /// minutes, so a stale row means its cw-egress is gone.
+    /// minutes, so a stale row means its cw-egress is gone. While an
+    /// environment is still creating or within
+    /// [`INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS`] of a fresh Pod bind and no
+    /// failure or stale enforced report is present, a missing or disconnected
+    /// row reads as `Enforcing(None)` while the first post-bind report is in
+    /// flight.
     fn from_row(row: &PgRow, selected_digest: &str) -> Result<Self, sqlx::Error> {
         let lockdown_refused: Option<bool> = row.try_get("egress_lockdown_refused")?;
-        if lockdown_refused == Some(true) {
-            return Ok(Self::FailedClosed(FailedClosedReason::LockdownNotApplied));
-        }
         let state: Option<String> = row.try_get("egress_state")?;
         let fresh: Option<bool> = row.try_get("egress_report_fresh")?;
-        if fresh != Some(true) {
+        let bind_pending: bool = row.try_get("egress_bind_pending")?;
+        let detail: Option<String> = row.try_get("egress_detail")?;
+        let enforced = if fresh == Some(true) && state.as_deref() == Some("enforced") {
+            let revision: i32 = row.try_get("egress_revision")?;
+            let digest: Vec<u8> = row.try_get("egress_digest")?;
+            Some(EnforcedRevision {
+                revision: stored_revision(revision)?,
+                digest: hex_digest(&digest)?,
+                at: row.try_get("egress_reported_at")?,
+            })
+        } else {
+            None
+        };
+        Self::classify(
+            lockdown_refused == Some(true),
+            state.as_deref(),
+            fresh == Some(true),
+            bind_pending,
+            detail.as_deref(),
+            enforced,
+            selected_digest,
+        )
+    }
+
+    /// Pure classification for [`Self::from_row`]. Fail-closed states
+    /// (`lockdown_refused` at any age, fresh `failed_closed`) always take
+    /// precedence over `bind_pending`, and a stale `enforced` row never falls
+    /// back to `Enforcing`.
+    fn classify(
+        lockdown_refused: bool,
+        state: Option<&str>,
+        fresh: bool,
+        bind_pending: bool,
+        detail: Option<&str>,
+        enforced: Option<EnforcedRevision>,
+        selected_digest: &str,
+    ) -> Result<Self, sqlx::Error> {
+        if lockdown_refused {
+            return Ok(Self::FailedClosed(FailedClosedReason::LockdownNotApplied));
+        }
+        if !fresh {
+            if bind_pending && matches!(state, None | Some("disconnected")) {
+                return Ok(Self::Enforcing(None));
+            }
             return Ok(Self::Unconfirmed);
         }
-        Ok(match state.as_deref() {
+        Ok(match state {
+            None | Some("disconnected") if bind_pending => Self::Enforcing(None),
             None | Some("disconnected") => Self::Unconfirmed,
             Some("failed_closed") => {
-                let detail: String = row.try_get("egress_detail")?;
-                let code = FailureCode::parse(&detail).ok_or_else(corrupt_selection)?;
+                let code = detail
+                    .and_then(FailureCode::parse)
+                    .ok_or_else(corrupt_selection)?;
                 Self::FailedClosed(code.into())
             }
             Some("enforced") => {
-                let revision: i32 = row.try_get("egress_revision")?;
-                let digest: Vec<u8> = row.try_get("egress_digest")?;
-                let enforced = EnforcedRevision {
-                    revision: stored_revision(revision)?,
-                    digest: hex_digest(&digest)?,
-                    at: row.try_get("egress_reported_at")?,
-                };
+                let enforced = enforced.ok_or_else(corrupt_selection)?;
                 // The digest decides, not the revision: a revision number is
                 // per policy, and the digest names the exact document.
                 if enforced.digest == selected_digest {
                     Self::Enforced(enforced)
                 } else {
-                    Self::Enforcing(enforced)
+                    Self::Enforcing(Some(enforced))
                 }
             }
             Some(_) => return Err(corrupt_selection()),
@@ -279,7 +328,11 @@ macro_rules! environment_policy_cols {
     se.state AS egress_state, se.revision AS egress_revision, se.digest AS egress_digest,
     se.reported_at AS egress_reported_at, se.detail AS egress_detail,
     se.lockdown_refusal IS NOT NULL AS egress_lockdown_refused,
-    se.reported_at > now() - interval '15 minutes' AS egress_report_fresh"
+    se.reported_at > now() - interval '15 minutes' AS egress_report_fresh,
+    (e.state = 'creating'
+        OR (e.state = 'running'
+            AND COALESCE(seb.bound_at > now() - interval '30 seconds', false)))
+        AS egress_bind_pending"
     };
 }
 pub(crate) use environment_policy_cols;
@@ -1036,6 +1089,88 @@ mod tests {
             .unwrap()[0]
                 .ports(),
             &[22, 443]
+        );
+    }
+
+    #[test]
+    fn fresh_bind_reads_as_enforcing_without_masking_failures_or_stale_reports() {
+        let enforced = |digest: &str| EnforcedRevision {
+            revision: 2,
+            digest: digest.into(),
+            at: chrono::DateTime::UNIX_EPOCH,
+        };
+        // A freshly bound warm-pool Pod whose prior paused stream disconnected
+        // (fresh or aged) or that has not reported yet reads as Enforcing(None).
+        for (state, fresh) in [
+            (None, false),
+            (Some("disconnected"), false),
+            (Some("disconnected"), true),
+        ] {
+            assert_eq!(
+                EnforcementView::classify(false, state, fresh, true, None, None, "aa").unwrap(),
+                EnforcementView::Enforcing(None),
+                "state={state:?} fresh={fresh}"
+            );
+            // Once the initial bind grace elapses, missing/disconnected is Unconfirmed.
+            assert_eq!(
+                EnforcementView::classify(false, state, fresh, false, None, None, "aa").unwrap(),
+                EnforcementView::Unconfirmed,
+                "past grace state={state:?} fresh={fresh}"
+            );
+        }
+        // Lockdown refusal and fresh failed_closed are never masked by bind_pending.
+        assert_eq!(
+            EnforcementView::classify(true, Some("disconnected"), false, true, None, None, "aa")
+                .unwrap(),
+            EnforcementView::FailedClosed(FailedClosedReason::LockdownNotApplied)
+        );
+        assert_eq!(
+            EnforcementView::classify(
+                false,
+                Some("failed_closed"),
+                true,
+                true,
+                Some("self_check_failed"),
+                None,
+                "aa",
+            )
+            .unwrap(),
+            EnforcementView::FailedClosed(FailedClosedReason::SelfCheckFailed)
+        );
+        // A stale enforced report is always Unconfirmed, never Enforcing.
+        assert_eq!(
+            EnforcementView::classify(false, Some("enforced"), false, true, None, None, "aa")
+                .unwrap(),
+            EnforcementView::Unconfirmed
+        );
+        // Fresh enforced matching digest is Enforced; different digest is Enforcing(Some).
+        let matching = enforced("aa");
+        assert_eq!(
+            EnforcementView::classify(
+                false,
+                Some("enforced"),
+                true,
+                true,
+                None,
+                Some(matching.clone()),
+                "aa",
+            )
+            .unwrap(),
+            EnforcementView::Enforced(matching)
+        );
+        let older = enforced("bb");
+        assert_eq!(
+            EnforcementView::classify(
+                false,
+                Some("enforced"),
+                true,
+                true,
+                None,
+                Some(older.clone()),
+                "aa",
+            )
+            .unwrap(),
+            EnforcementView::Enforcing(Some(older))
         );
     }
 }
