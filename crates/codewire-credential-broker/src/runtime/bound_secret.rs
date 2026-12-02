@@ -183,7 +183,7 @@ where
     /// One request to `target` at `dial`'s admitted address, its headers
     /// from `headers` with an identity coding asked for. The reply is
     /// returned as it came; the caller redacts what it injected.
-    async fn send(
+    pub(super) async fn send(
         &self,
         dial: &BoundDial,
         target: Url,
@@ -335,7 +335,7 @@ fn presented_value(
     Ok(presented)
 }
 
-fn basic(credentials: &[u8]) -> Vec<u8> {
+pub(super) fn basic(credentials: &[u8]) -> Vec<u8> {
     let credentials = Zeroizing::new(credentials.to_vec());
     [
         b"Basic ".as_slice(),
@@ -347,7 +347,11 @@ fn basic(credentials: &[u8]) -> Vec<u8> {
 /// `https://HOST` with `path` and `query` exactly as received; one the URL
 /// parser would write differently is refused, so what is sent is what the
 /// front door admitted.
-fn bound_target(host: &str, path: &str, query: Option<&str>) -> Result<Url, BrokerRequestError> {
+pub(super) fn bound_target(
+    host: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Url, BrokerRequestError> {
     let mut text = format!("https://{host}{path}");
     if let Some(query) = query {
         text.push('?');
@@ -366,7 +370,7 @@ fn bound_target(host: &str, path: &str, query: Option<&str>) -> Result<Url, Brok
 
 /// A reply redacted by `redaction`, headers and body. A reply in a content
 /// coding other than identity is refused before any of it is read.
-fn redacted(
+pub(super) fn redacted(
     status: StatusCode,
     headers: &HeaderMap,
     body: BrokerUpstreamBody,

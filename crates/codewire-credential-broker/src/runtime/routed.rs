@@ -83,6 +83,9 @@ pub(crate) struct FrontDoorSession {
     logged: Mutex<BTreeSet<(Refusal, String)>>,
     /// Refusals not logged because [`MAX_LOGGED_REFUSALS`] were already.
     dropped: AtomicU64,
+    /// Per-epoch held OCI registry bearer tokens (#5967); zeroized and dropped
+    /// when this front-door session ends.
+    pub(crate) registry_tokens: super::registry::token_store::EpochRegistryTokenStore,
 }
 
 impl Drop for FrontDoorSession {

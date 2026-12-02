@@ -3521,6 +3521,139 @@ hosted Sandbox (#4717). The one difference is the hosted refusal of an
 uncarried request on a bound host, which is the hosted rule for every
 intercepted host.
 
+### Registry (Docker/OCI) credentials (#5967)
+
+A registry credential is a host-bound credential for Docker/OCI registries
+(Docker Hub, GHCR, and private registries) so `docker pull`, `docker build`,
+and `docker push` inside a Sandbox or local VM, and platform-side private image
+pulls, work without real registry credentials or issued bearer tokens ever
+entering the environment. The journey is
+[`docs/journeys/registry-credentials.md`](../journeys/registry-credentials.md).
+
+**Ownership and scope.** A registry credential belongs to a user or an
+organization and reaches an environment only through a selected credential
+profile (`bound/<credential id>` slot), never environment-wide by default.
+Creating or changing an organization-owned registry credential requires an
+organization owner or admin; its hosts, token endpoint and username are fixed
+at creation (changing any of them requires re-entering the value). Any
+organization member who can select a profile naming an organization registry
+credential can use whatever operations the registry grants that credential,
+including `docker push`. Every selection and every swap is audited with the
+user it acts for.
+
+**The binding (`RegistryBinding` in `crates/codewire-access/src/registry.rs`).**
+
+| Field | Rule |
+| --- | --- |
+| `registry_hosts` | 1 to 16 exact DNS names serving OCI Distribution v2 (`/v2/...`), port 443 only. Uses the same `BoundHost` and `ReservedHosts` checks as host-bound secrets: no wildcards, IP addresses, single-label names, internal suffixes, built-in provider hosts, or deployment-owned names. |
+| `token_endpoint` | Optional exact `https://<host><path>` of the OAuth/Bearer token realm (no userinfo, query, fragment, non-443 port, percent-encoding, or dot segments). Its host uses the same `BoundHost` and `ReservedHosts` checks, and the union of `registry_hosts` and `token_endpoint`'s host stays within 16 hosts. The proxy never follows a `realm` from a `WWW-Authenticate` challenge. |
+| `username` | Non-secret fixed user name sent in HTTP Basic auth (`[A-Za-z0-9._~-]`, up to 64 characters). |
+
+Built-in registry presets (`REGISTRY_PRESETS` in `codewire-access`) fill exact
+bindings for `docker-hub` (`registry-1.docker.io`, token endpoint
+`https://auth.docker.io/token`) and `ghcr` (`ghcr.io`, token endpoint
+`https://ghcr.io/token`). Private registries without a separate token endpoint
+omit `token_endpoint` and authenticate with HTTP Basic directly on their bound
+registry hosts.
+
+**The front-door swap and epoch token store
+(`crates/codewire-credential-broker/src/runtime/registry.rs`).**
+
+- **Static placeholder:** Derived per environment and credential ID under its
+  own domain (`codewire.registry-placeholder/v1`), `cwp1_` plus 43 base64url
+  characters. Never stored, never printed in `Debug`, compared in constant time.
+- **On `token_endpoint` (exact bound host and exact bound path, `GET` only):**
+  1. Only `GET` with an empty body and allowlisted OCI Distribution v2 query
+     parameters (`service`, `scope`, `account`, `client_id` — rejecting
+     `offline_token` and any other parameter) is admitted; `Authorization:
+     Basic` must decode to `<any user>:<static placeholder>`. Any placeholder
+     elsewhere (wrong method, disallowed query parameter, wrong path, wrong
+     host, another header, query string, or first 64 KiB of body) is refused
+     (`403 placeholder_outside_binding`), and any duplicate or extra credential
+     header is refused (`400 credential_conflict`), never forwarded.
+  2. The broker leases the real credential value, swaps in
+     `Authorization: Basic base64(username:value)`, sends with
+     `accept-encoding: identity` to the egress-admitted IP on port 443, and
+     refuses non-identity `content-encoding` replies.
+  3. On a 2xx JSON reply (bounded to 64 KiB), the broker extracts the issued
+     token from `token` and/or `access_token` (refusing mismatched values if
+     both appear), computes `ttl = min(expires_in, 300)` seconds (default 60 s
+     when `expires_in` is omitted, never exceeding 300 s), stores the real
+     token in zeroizing epoch-only memory (`EpochRegistryTokenStore` owned by
+     `FrontDoorSession`, bounded and dropped with the epoch), mints a per-epoch
+     `cwp1_` **token placeholder** bound to that environment, credential, scope
+     and `registry_hosts`, constructs a fresh allowlisted JSON reply containing
+     only `token` / `access_token` (replaced by the token placeholder), capped
+     `expires_in`, and bounded `issued_at` (never forwarding `refresh_token`,
+     `id_token`, or arbitrary upstream fields), and redacts every form of the
+     static secret, issued token, and any discarded upstream secret fields from
+     headers and body before replying.
+- **On a bound registry host (`registry_hosts`):**
+  - `Authorization: Bearer <token placeholder>`: looked up in the epoch's token
+    store. Valid only for this environment/epoch, while unexpired, and only on a
+    host in `registry_hosts` (never on a token-only host like `auth.docker.io`
+    or another bound host; a wrong-host presentation is refused `403`, never
+    forwarded). Before swapping, the broker rechecks that the underlying
+    credential is still active and still binds the host; a revoked, expired,
+    deleted or unbound credential immediately purges all held tokens for that
+    credential and refuses the request. Otherwise the broker swaps in
+    `Authorization: Bearer <real token>`, forces `accept-encoding: identity`,
+    and redacts both the real token and static secret from response headers and
+    streamed body.
+  - An unknown or expired `Bearer <cwp1_...>` token placeholder is answered
+    `401 Unauthorized` with `WWW-Authenticate: Bearer` (never forwarded) so
+    `dockerd` re-authenticates via the token endpoint.
+  - A Basic static placeholder on a registry host is swapped as `basic` only
+    when `token_endpoint` is absent (Basic-only registry); when `token_endpoint`
+    is configured, sending the static placeholder to a registry path is refused
+    (`403 placeholder_outside_binding`).
+  - Unauthenticated OCI Distribution v2 probes (`/v2`, `/v2/...`, and `GET` on
+    `token_endpoint`) carrying no credential header pass through untouched
+    (subject to network policy) so `dockerd` receives `401 WWW-Authenticate`
+    challenges and anonymous public pulls keep working. Any request carrying a
+    non-Codewire credential header (such as a guest's own `docker login`) on a
+    bound host is refused (`403 selected_credential_only`) in a hosted Sandbox
+    and follows network policy locally.
+  - Blob redirects to CDN hosts carry no `Authorization` header and stay
+    ordinary unintercepted traffic.
+- **Audit:** Each token issue, token swap, Basic swap and refusal writes one
+  closed audit line naming the credential ID, host, presentation (`registry`),
+  optional sanitized repository scope (parsed from `scope=repository:<repo>:...`,
+  never raw query strings), and outcome — never a value, token or placeholder.
+
+**Guest Docker projection and trust.**
+
+- `~/.docker/config.json` (`crates/codewire-daemon/src/docker_config.rs`):
+  symlink-safe `O_NOFOLLOW` + atomic rename merge adding `"credHelpers"` entries
+  pointing to `"codewire"` for each bound registry host (`https://index.docker.io/v1/`
+  for Docker Hub `registry-1.docker.io`), tracking managed keys in a sibling
+  state file so user-owned `auths`, `credsStore` and other `credHelpers` stay
+  untouched and stale Codewire entries are removed on unselection/revocation.
+- `docker-credential-codewire` helper protocol (`crates/codewire-daemon/src/docker_config.rs`):
+  answers `get` with `{"ServerURL","Username","Secret":"<placeholder>"}` only
+  for bound registry hosts and refuses `store`, `erase` and `list`.
+- Per-host TLS trust (`crates/codewire-vmm-guest-probe/src/guest/egress_trust.rs`):
+  installs the environment's interception CA only at
+  `/etc/docker/certs.d/<host>/ca.crt` for each bound registry host (and token
+  endpoint host), never globally, removing stale host directories when unbound.
+
+**Platform-side pulls (follow-up slices).**
+
+- **Standard `oci-pull` (#6893–#6896):** private custom-image pulls obtain
+  registry authority through `codewire-credential-service` without the
+  credential entering the workspace guest; any shared private-image disk cache
+  keys by organization, host, repository and digest and runs an exact manifest
+  `HEAD` under the requesting environment's own credential before every reuse
+  (any error, timeout or non-2xx refuses reuse; results are never shared across
+  environments).
+- **Kata (`commodity`) custom images:** a per-Pod `kubernetes.io/dockerconfigjson`
+  Secret for one host only, owned via `ownerReference` by the Pod, created just
+  before the Pod and deleted with it; sandbox namespace RBAC denies sandbox
+  identities read access to Secrets (only controllers/operator roles can read
+  them, and etcd encrypts Secrets at rest); admission pins `imagePullPolicy:
+  Always` for every image on a bound registry host so a second Pod on the same
+  node cannot reuse a cached private image without its own credential.
+
 ### Refusals an agent or a person can read (#5057)
 
 Codewire refuses some of an agent's traffic itself, on every managed route:

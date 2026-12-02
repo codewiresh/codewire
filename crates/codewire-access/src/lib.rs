@@ -22,6 +22,7 @@ mod presets;
 mod projected_placeholders;
 mod projection;
 mod refusal;
+mod registry;
 mod secret_slot;
 
 pub use binding::{
@@ -98,6 +99,16 @@ pub use projection::{
 pub use refusal::{
     BoundSecretRefusal, OutsideBinding, REFUSAL_HEADER, Refusal, RefusalCode, RefusalProvider,
     Unforwarded, UpstreamFailure,
+};
+pub use registry::{
+    BoundCredentialSlot, DEFAULT_REGISTRY_TOKEN_TTL_SECONDS, DOCKER_CREDENTIAL_HELPER_NAME,
+    DOCKER_HUB_AUTH_HOST, DOCKER_HUB_CONFIG_KEY, DOCKER_HUB_REGISTRY_HOST,
+    DOCKER_HUB_TOKEN_ENDPOINT, GHCR_REGISTRY_HOST, GHCR_TOKEN_ENDPOINT,
+    MAX_REGISTRY_TOKEN_TTL_SECONDS, REGISTRY_PRESETS, RegistryBinding, RegistryBindingError,
+    RegistryPlaceholder, RegistryPreset, RegistryTokenEndpoint, RegistryTokenEpochKey,
+    RegistryTokenPlaceholder, StoredRegistryBinding, docker_config_key_for_host,
+    extract_audit_repository, nearest_registry_preset, normalize_docker_server_url,
+    registry_preset,
 };
 pub use secret_slot::{
     InvalidSecretSlot, SecretKind, SecretSlot, local_project_environment_path, local_project_path,

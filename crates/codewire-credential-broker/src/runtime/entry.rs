@@ -93,7 +93,10 @@ where
         }
         let result = match body {
             None if request.bound.is_some() => match request.bound.clone() {
-                Some(dial) => self.execute_bound_secret(dial, request).await,
+                Some(dial) => {
+                    let session = session.ok_or(BrokerRequestError::InvalidRequest)?;
+                    self.execute_bound_or_registry(dial, request, session).await
+                }
                 None => Err(BrokerRequestError::InvalidRequest),
             },
             body if request.intercepted_host.is_some() => {

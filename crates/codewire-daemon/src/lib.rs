@@ -19,6 +19,8 @@ mod confirm;
 mod credential_bridge;
 pub mod delivered_logins;
 mod desktop;
+#[cfg(target_os = "linux")]
+pub mod docker_config;
 mod durable_session;
 pub mod env;
 pub mod execution;

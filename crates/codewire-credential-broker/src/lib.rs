@@ -41,6 +41,7 @@ pub mod provider_enrollment;
 pub mod provider_oauth;
 mod reconnect;
 mod refresh_failure;
+pub mod registry;
 mod runtime;
 #[cfg(all(feature = "ssh-agent", any(target_os = "linux", target_os = "macos")))]
 pub mod ssh_agent;

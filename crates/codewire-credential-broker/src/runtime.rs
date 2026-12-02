@@ -88,6 +88,7 @@ mod lease_error;
 pub use lease_error::BrokerLeaseError;
 mod lease_provider;
 mod refresh_outcome;
+mod registry;
 mod token_exchange;
 mod token_host;
 use forced_refresh::{

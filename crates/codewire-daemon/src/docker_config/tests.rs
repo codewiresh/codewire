@@ -1,0 +1,183 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+
+use codewire_access::{
+    CredentialId, DOCKER_HUB_CONFIG_KEY, DOCKER_HUB_REGISTRY_HOST, EnvironmentId,
+    GHCR_REGISTRY_HOST, PLACEHOLDER_KEY_BYTES, PlaceholderKey, RegistryPlaceholder,
+};
+use serde_json::Value;
+
+use super::*;
+
+fn placeholder(suffix: &str) -> RegistryPlaceholder {
+    let key = PlaceholderKey::from_slice(&[5; PLACEHOLDER_KEY_BYTES]).unwrap();
+    let env = EnvironmentId::parse("a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417").unwrap();
+    let id = CredentialId::parse(format!("0f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f{suffix}")).unwrap();
+    RegistryPlaceholder::derive(&key, &env, &id)
+}
+
+#[test]
+fn sync_merges_managed_cred_helpers_without_clobbering_user_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let docker_dir = dir.path().join(".docker");
+    fs::create_dir_all(&docker_dir).unwrap();
+    fs::write(
+        docker_dir.join("config.json"),
+        r#"{
+  "auths": { "https://user-own.example": {} },
+  "credHelpers": { "user-own.example": "desktop" },
+  "HttpHeaders": { "User-Agent": "custom" }
+}"#,
+    )
+    .unwrap();
+
+    let cfg = DockerRegistryConfig::new(&docker_dir);
+    let outcome = cfg
+        .sync(&[
+            DOCKER_HUB_CONFIG_KEY.to_owned(),
+            GHCR_REGISTRY_HOST.to_owned(),
+        ])
+        .unwrap();
+    assert_eq!(outcome, DockerConfigSync::Updated);
+
+    let parsed: Value =
+        serde_json::from_slice(&fs::read(docker_dir.join("config.json")).unwrap()).unwrap();
+    // User fields preserved intact.
+    assert_eq!(parsed["HttpHeaders"]["User-Agent"], "custom");
+    assert!(parsed["auths"]["https://user-own.example"].is_object());
+    assert_eq!(parsed["credHelpers"]["user-own.example"], "desktop");
+    // Codewire managed entries added.
+    assert_eq!(parsed["credHelpers"][DOCKER_HUB_CONFIG_KEY], "codewire");
+    assert_eq!(parsed["credHelpers"][GHCR_REGISTRY_HOST], "codewire");
+    // Pure Docker config: no non-standard top-level Codewire metadata fields.
+    assert_eq!(parsed.as_object().unwrap().len(), 3);
+
+    // Permissions are 0700 dir and 0600 file.
+    let mode = fs::metadata(docker_dir.join("config.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Second sync with identical keys is a no-op.
+    assert_eq!(
+        cfg.sync(&[
+            DOCKER_HUB_CONFIG_KEY.to_owned(),
+            GHCR_REGISTRY_HOST.to_owned(),
+        ])
+        .unwrap(),
+        DockerConfigSync::Unchanged
+    );
+
+    // Unselecting GHCR removes only GHCR, keeping Docker Hub and user config.
+    assert_eq!(
+        cfg.sync(&[DOCKER_HUB_CONFIG_KEY.to_owned()]).unwrap(),
+        DockerConfigSync::Updated
+    );
+    let after_remove: Value =
+        serde_json::from_slice(&fs::read(docker_dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        after_remove["credHelpers"][DOCKER_HUB_CONFIG_KEY],
+        "codewire"
+    );
+    assert!(
+        after_remove["credHelpers"]
+            .get(GHCR_REGISTRY_HOST)
+            .is_none()
+    );
+    assert_eq!(after_remove["credHelpers"]["user-own.example"], "desktop");
+
+    // Unselecting all removes remaining Codewire entry while preserving user helper.
+    assert_eq!(cfg.sync(&[]).unwrap(), DockerConfigSync::Cleaned);
+    let after_clear: Value =
+        serde_json::from_slice(&fs::read(docker_dir.join("config.json")).unwrap()).unwrap();
+    assert!(
+        after_clear["credHelpers"]
+            .get(DOCKER_HUB_CONFIG_KEY)
+            .is_none()
+    );
+    assert_eq!(after_clear["credHelpers"]["user-own.example"], "desktop");
+}
+
+#[test]
+fn sync_refuses_symlinked_config_file_or_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("outside.json");
+    fs::write(&target, b"{}").unwrap();
+
+    // Symlinked directory refused.
+    let link_dir = dir.path().join("docker-link");
+    std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+    assert!(
+        DockerRegistryConfig::new(&link_dir)
+            .sync(&[GHCR_REGISTRY_HOST.to_owned()])
+            .is_err()
+    );
+
+    // Symlinked config.json refused without overwriting target.
+    let real_dir = dir.path().join("docker-real");
+    fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&target, real_dir.join("config.json")).unwrap();
+    assert!(
+        DockerRegistryConfig::new(&real_dir)
+            .sync(&[GHCR_REGISTRY_HOST.to_owned()])
+            .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"{}");
+}
+
+#[test]
+fn docker_credential_helper_answers_only_bound_registries_with_placeholders() {
+    let hub_ph = placeholder("0001");
+    let ghcr_ph = placeholder("0002");
+    let entries = vec![
+        DockerCredentialEntry {
+            registry_host: DOCKER_HUB_REGISTRY_HOST.to_owned(),
+            username: "octocat".to_owned(),
+            placeholder: hub_ph.clone(),
+        },
+        DockerCredentialEntry {
+            registry_host: GHCR_REGISTRY_HOST.to_owned(),
+            username: "ci-bot".to_owned(),
+            placeholder: ghcr_ph.clone(),
+        },
+    ];
+
+    // Docker Hub lookup via index.docker.io/v1/ returns exact ServerURL + placeholder.
+    let hub_out =
+        handle_docker_credential_helper("get", "https://index.docker.io/v1/\n", &entries).unwrap();
+    let hub_json: Value = serde_json::from_str(&hub_out).unwrap();
+    assert_eq!(hub_json["ServerURL"], "https://index.docker.io/v1/");
+    assert_eq!(hub_json["Username"], "octocat");
+    assert_eq!(hub_json["Secret"], hub_ph.as_str());
+
+    // GHCR lookup returns GHCR placeholder.
+    let ghcr_out = handle_docker_credential_helper("get", "ghcr.io", &entries).unwrap();
+    let ghcr_json: Value = serde_json::from_str(&ghcr_out).unwrap();
+    assert_eq!(ghcr_json["ServerURL"], "ghcr.io");
+    assert_eq!(ghcr_json["Username"], "ci-bot");
+    assert_eq!(ghcr_json["Secret"], ghcr_ph.as_str());
+
+    // Unbound host returns NotFound.
+    assert_eq!(
+        handle_docker_credential_helper("get", "quay.io", &entries),
+        Err(DockerHelperError::NotFound)
+    );
+    // Unsafe URLs return NotFound.
+    assert_eq!(
+        handle_docker_credential_helper("get", "http://ghcr.io", &entries),
+        Err(DockerHelperError::NotFound)
+    );
+    // Read-only: store, erase, list are refused.
+    for action in ["store", "erase", "list"] {
+        assert_eq!(
+            handle_docker_credential_helper(action, "", &entries),
+            Err(DockerHelperError::UnsupportedAction(action.to_owned()))
+        );
+    }
+    assert_eq!(
+        handle_docker_credential_helper("bogus", "", &entries),
+        Err(DockerHelperError::InvalidAction("bogus".to_owned()))
+    );
+}

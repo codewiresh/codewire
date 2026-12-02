@@ -76,6 +76,12 @@ impl UntouchedForwards {
         }
     }
 
+    /// Whether this broker runs in hosted mode (refusing foreign credential
+    /// forwards by default).
+    pub(crate) fn is_hosted_refused(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
     /// Whether a request that carries no placeholder-shaped value gets
     /// GitHub's challenge (401, `WWW-Authenticate: Basic realm="GitHub"`)
     /// instead of [`Self::check`]'s answer. Only when all hold: this broker

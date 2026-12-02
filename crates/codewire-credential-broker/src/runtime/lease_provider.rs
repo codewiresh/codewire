@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use codewire_access::{
-    BrokerOperationId, BrokerRouteId, CapabilitySlot, DerivedGrant, FirstBindSecret,
+    BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, DerivedGrant, FirstBindSecret,
 };
 use codewire_daemon_proto::codewire::bridge::v1;
 use uuid::Uuid;
@@ -18,6 +18,9 @@ use crate::claude_oauth::CanonicalClaudeOAuthBundle;
 use crate::codex_oauth::CanonicalCodexOAuthBundle;
 use crate::commit_failure::CommitFailure;
 use crate::github_app::GitHubAppUserOAuthBundle;
+use crate::registry::{
+    EpochRegistryCredential, RegistryCredentialLeaseError, RegistryCredentialSwap,
+};
 use crate::{BrokerCredentialLease, BrokerRefreshError};
 
 /// Metadata-only description of one exact OAuth generation to refresh.
@@ -135,6 +138,46 @@ pub trait BrokerLeaseProvider: Send + Sync {
             scope = swap.scope,
             host = swap.host,
             presentation = swap.presentation,
+            outcome = swap.outcome,
+        );
+    }
+
+    /// This epoch's host-bound Docker/OCI registry credential grants (#5967).
+    /// Placements that serve no registry credentials have none.
+    fn registry_credentials(
+        &self,
+    ) -> Result<&[EpochRegistryCredential], RegistryCredentialLeaseError> {
+        Ok(&[])
+    }
+
+    /// Lease the real static password/token for `credential_id` on `host`,
+    /// rechecking status, owner, revocation, and host binding.
+    async fn lease_registry_credential_value(
+        &self,
+        _credential_id: &CredentialId,
+        _host: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, RegistryCredentialLeaseError> {
+        Err(RegistryCredentialLeaseError::Denied)
+    }
+
+    /// Recheck that `credential_id` is still active and still binds `host`
+    /// before reusing an epoch-held bearer token.
+    async fn lease_registry_credential_active(
+        &self,
+        _credential_id: &CredentialId,
+        _host: &str,
+    ) -> Result<(), RegistryCredentialLeaseError> {
+        Err(RegistryCredentialLeaseError::Denied)
+    }
+
+    /// Write one closed audit line for a registry credential swap or refusal.
+    fn audit_registry_swap(&self, swap: RegistryCredentialSwap<'_>) {
+        tracing::info!(
+            event = "registry_credential_swap",
+            credential_id = swap.credential_id,
+            host = swap.host,
+            presentation = swap.presentation,
+            repository = swap.repository,
             outcome = swap.outcome,
         );
     }

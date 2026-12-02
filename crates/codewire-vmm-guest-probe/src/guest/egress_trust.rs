@@ -51,6 +51,9 @@ use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
 use crate::EgressCaCertificate;
 
+mod docker_certs;
+pub use docker_certs::publish_docker_registry_certs;
+
 /// The image's system bundle, relative to its root.
 const IMAGE_TRUST_BUNDLE_RELATIVE: &str = "etc/ssl/certs/ca-certificates.crt";
 /// The published CA alone, in the control directory.

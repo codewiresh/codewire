@@ -67,6 +67,10 @@ impl PlaceholderKey {
         key.copy_from_slice(bytes);
         Ok(Self(key))
     }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; PLACEHOLDER_KEY_BYTES] {
+        &self.0
+    }
 }
 
 /// HKDF info prefix for an owner-local environment's key (#6191). The
