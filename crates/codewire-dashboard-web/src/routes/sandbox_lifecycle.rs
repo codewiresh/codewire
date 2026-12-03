@@ -311,14 +311,24 @@ pub(super) async fn resume(
     )
     .await
     {
-        Ok(()) if as_json => {
+        Ok(status) if as_json => {
             #[derive(Serialize)]
             struct ResumedBody {
                 status: &'static str,
             }
-            json_response(StatusCode::OK, ResumedBody { status: "resumed" })
+            let body_status = if status == "resuming" {
+                "resuming"
+            } else {
+                "resumed"
+            };
+            json_response(
+                StatusCode::OK,
+                ResumedBody {
+                    status: body_status,
+                },
+            )
         }
-        Ok(()) => mutation_redirect(
+        Ok(_) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "environment-resumed", ""),
             "",
             "",

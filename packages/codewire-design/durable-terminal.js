@@ -3263,8 +3263,8 @@
     document.addEventListener("codewire:sandbox-resumed", (event) => {
       if (event.detail?.environmentId !== environment || runtimeSuspended) return;
       const tab = tabs.get(active);
-      if (tab?.kind === "terminal") tab.terminal?.focus();
-      else if (tab?.kind === "agent") tab.input?.focus();
+      if (tab?.kind === "terminal") tab.presentation?.terminal?.focus();
+      else if (tab?.kind === "agent") tab.panel?.querySelector("[data-agent-input]")?.focus();
     });
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;

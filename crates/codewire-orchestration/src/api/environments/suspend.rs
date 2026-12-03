@@ -14,6 +14,10 @@ use crate::sandbox::template::{
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+// Re-dial port 7777 if `suspended_at` is still set past the daemon's 1 s
+// `ANSWER_LEAD`, covering a Resume clicked right after Suspend before the
+// guest daemon called `ask_pause`.
+const WAKE_REDIAL_INTERVAL: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct SuspendTarget {
@@ -153,8 +157,13 @@ pub(crate) async fn suspend_environment_core(
     match answer {
         Ok(DaemonSuspend::Accepted) => {
             sqlx::query(
-                "UPDATE environments SET suspended_at = NOW() \
-                 WHERE id = $1 AND state = 'running' AND suspended_at IS NULL",
+                "WITH updated AS ( \
+                     UPDATE environments SET suspended_at = NOW() \
+                     WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
+                     RETURNING org_id, id \
+                 ) \
+                 SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+                 FROM updated",
             )
             .bind(env_id)
             .execute(&state.pool)
@@ -244,22 +253,74 @@ pub(crate) async fn resume_environment_core(
     }
     // Opening the port-7777 connection already woke the Pod's Suspender; wait
     // briefly for the guest daemon's wake report to clear `suspended_at` so a
-    // following `cw ls` or `cw info` immediately reads `running`.
-    let deadline = Instant::now() + WAKE_CONFIRM_TIMEOUT;
+    // following `cw ls` or `cw info` immediately reads `running`. If the user
+    // resumed right after suspending (within `ANSWER_LEAD`), re-dial once past
+    // that window so a pause that landed after the first dial still wakes; if
+    // the wake report has not landed by `WAKE_CONFIRM_TIMEOUT` (e.g. a short
+    // pause below `WAKE_GAP`), report `resuming` so callers wait for the live
+    // change instead of treating the Sandbox as still suspended.
+    let status = await_wake_confirmation(
+        WAKE_CONFIRM_TIMEOUT,
+        WAKE_POLL_INTERVAL,
+        WAKE_REDIAL_INTERVAL,
+        || async {
+            let cleared: Option<bool> = sqlx::query_scalar(
+                "SELECT suspended_at IS NULL FROM environments WHERE id = $1 AND org_id = $2",
+            )
+            .bind(env_id)
+            .bind(org_id)
+            .fetch_optional(&state.pool)
+            .await?;
+            Ok(cleared.unwrap_or(true))
+        },
+        |budget| {
+            let address = address.clone();
+            async move {
+                let _ = tokio::time::timeout(
+                    budget.min(WAKE_CONNECT_TIMEOUT),
+                    tokio::net::TcpStream::connect(&address),
+                )
+                .await;
+            }
+        },
+    )
+    .await?;
+    Ok(StatusResponse { status })
+}
+
+async fn await_wake_confirmation<C, CFut, R, RFut>(
+    confirm_timeout: Duration,
+    poll_interval: Duration,
+    redial_interval: Duration,
+    mut is_cleared: C,
+    mut redial: R,
+) -> AppResult<&'static str>
+where
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = AppResult<bool>>,
+    R: FnMut(Duration) -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
+    let deadline = Instant::now() + confirm_timeout;
+    let mut next_redial = Instant::now() + redial_interval;
     loop {
-        let cleared: Option<bool> = sqlx::query_scalar(
-            "SELECT suspended_at IS NULL FROM environments WHERE id = $1 AND org_id = $2",
-        )
-        .bind(env_id)
-        .bind(org_id)
-        .fetch_optional(&state.pool)
-        .await?;
-        if cleared.unwrap_or(true) || Instant::now() >= deadline {
-            break;
+        if is_cleared().await? {
+            return Ok("resumed");
         }
-        tokio::time::sleep(WAKE_POLL_INTERVAL).await;
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok("resuming");
+        }
+        if now >= next_redial {
+            redial(deadline.saturating_duration_since(now)).await;
+            next_redial = Instant::now() + redial_interval;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok("resuming");
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
-    Ok(StatusResponse { status: "resumed" })
 }
 
 #[cfg(test)]
@@ -317,5 +378,52 @@ mod tests {
             format!("{commodity:?}").contains("suspend_unsupported"),
             "{commodity:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_wake_confirmation_redials_and_reports_resuming_until_cleared() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Clears only after a redial (simulating a resume clicked during ANSWER_LEAD).
+        let redials = Arc::new(AtomicUsize::new(0));
+        let redials_check = Arc::clone(&redials);
+        let redials_dial = Arc::clone(&redials);
+        let status = await_wake_confirmation(
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(1_500),
+            move || {
+                let cleared = redials_check.load(Ordering::SeqCst) >= 1;
+                async move { Ok(cleared) }
+            },
+            move |_budget| {
+                redials_dial.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "resumed");
+        assert_eq!(redials.load(Ordering::SeqCst), 1);
+
+        // Stays suspended past WAKE_CONFIRM_TIMEOUT (e.g. short pause below WAKE_GAP):
+        // reports "resuming" instead of falsely claiming "resumed".
+        let redials = Arc::new(AtomicUsize::new(0));
+        let redials_dial = Arc::clone(&redials);
+        let status = await_wake_confirmation(
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(1_500),
+            || async { Ok(false) },
+            move |_budget| {
+                redials_dial.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "resuming");
+        assert!(redials.load(Ordering::SeqCst) >= 2);
     }
 }

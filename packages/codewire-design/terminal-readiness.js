@@ -152,6 +152,30 @@
     let suspendFlow = "idle"; // "idle" | "suspending" | "resuming"
     let suspendedLiveAt = "";
     let wasRunningUnpaused = false;
+    const RESUME_WAIT_TIMEOUT_MS = 65_000;
+    let resumeGuardTimer = null;
+    const clearResumeGuard = () => {
+      if (resumeGuardTimer !== null) {
+        clearTimeout(resumeGuardTimer);
+        resumeGuardTimer = null;
+      }
+    };
+    async function resumeTimedOut() {
+      resumeGuardTimer = null;
+      if (suspendFlow !== "resuming" || !root.isConnected) return;
+      await refreshNow();
+      if (suspendFlow !== "resuming" || !root.isConnected) return;
+      suspendFlow = "idle";
+      if (suspendError) {
+        suspendError.textContent = "This Sandbox is taking longer than expected to resume. Try again or reload this page.";
+        suspendError.hidden = false;
+      }
+      if (lastObservation) observe(lastObservation.available, lastObservation.value);
+    }
+    const startResumeGuard = () => {
+      clearResumeGuard();
+      resumeGuardTimer = setTimeout(resumeTimedOut, RESUME_WAIT_TIMEOUT_MS);
+    };
     const dismissedKey = `codewire:sandbox-notice-dismissed:${environmentId}`;
     const messageOffersStart = () => !!notice && !notice.hidden && notice.dataset.kind === "message"
       && notice.querySelector('[data-sandbox-notice-action="start"]')?.hidden === false;
@@ -198,17 +222,23 @@
       const reload = heading.querySelector("[data-sandbox-observation-reload]");
       heading.dataset.observationAvailable = String(available);
       if (available) {
-        const state = heading.querySelector("[data-sandbox-state]");
-        state.textContent = suspendFlow === "suspending" ? "suspending…"
-          : suspendFlow === "resuming" ? "resuming…"
-            : value.lifecycle?.stateLabel || stateLabels[detail.state] || detail.state;
-        state.dataset.tone = suspendFlow !== "idle" ? "warning" : detail.tone;
         // A Sandbox being deleted has no actions and no terminal; a deleted
         // one says so and links back. A failed deletion (error) restores
         // the actions that recover it.
         const ending = deletionStates.includes(detail.state);
         deleted = detail.state === "destroyed";
         const isSuspended = !ending && value.lifecycle?.suspended === true;
+        if (suspendFlow === "suspending" && isSuspended) {
+          suspendFlow = "idle";
+        } else if (suspendFlow === "resuming" && !isSuspended) {
+          clearResumeGuard();
+          suspendFlow = "idle";
+        }
+        const state = heading.querySelector("[data-sandbox-state]");
+        state.textContent = suspendFlow === "suspending" ? "suspending…"
+          : suspendFlow === "resuming" ? "resuming…"
+            : value.lifecycle?.stateLabel || stateLabels[detail.state] || detail.state;
+        state.dataset.tone = suspendFlow !== "idle" ? "warning" : detail.tone;
         // A server from before the notice sends none; the page keeps what it
         // rendered and the status line below says the rest.
         if (Object.hasOwn(value, "notice")) showNotice(ending || isSuspended ? NONE : value.notice);
@@ -469,6 +499,16 @@
         }
       }
     }
+    function refreshNow() {
+      if (pending) {
+        epoch += 1;
+        owed = false;
+        pending.abort();
+        pending = null;
+        checking();
+      }
+      return refresh();
+    }
     function retryAfterFailure() {
       timer = null;
       void refresh();
@@ -513,6 +553,7 @@
       }
 
       if (action === "suspend") {
+        clearResumeGuard();
         suspendFlow = "suspending";
         if (suspendError) { suspendError.hidden = true; suspendError.textContent = ""; }
         const nowLabel = `Paused at ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
@@ -545,10 +586,14 @@
               ? payload.message
               : "Could not suspend this Sandbox. Try again.");
           }
-          suspendFlow = "idle";
-          await refresh();
+          await refreshNow();
+          if (suspendFlow === "suspending") {
+            suspendFlow = "idle";
+            if (lastObservation) report(lastObservation.available, lastObservation.value);
+          }
           if (suspendOverlay && !suspendOverlay.hidden) suspendResumeBtn?.focus({ preventScroll: true });
         } catch (error) {
+          clearResumeGuard();
           suspendFlow = "idle";
           suspendedLiveAt = "";
           suspendScreen?.thaw();
@@ -559,12 +604,13 @@
               : "Could not suspend this Sandbox. Try again.";
             status.hidden = false;
           }
-          void refresh();
+          void refreshNow();
         }
         return;
       }
 
       // action === "resume"
+      clearResumeGuard();
       suspendFlow = "resuming";
       if (suspendError) { suspendError.hidden = true; suspendError.textContent = ""; }
       if (lastObservation) observe(lastObservation.available, lastObservation.value);
@@ -586,10 +632,17 @@
             ? payload.message
             : "Could not resume this Sandbox. Try again.");
         }
-        suspendFlow = "idle";
         suspendedLiveAt = "";
-        await refresh();
+        await refreshNow();
+        // If the guest daemon's wake report has not cleared suspended_at yet
+        // (e.g. a quick Suspend -> Resume below WAKE_GAP), stay in "resuming"
+        // until the live-state event arrives with !suspended, bounded by a
+        // one-shot safety timeout so the control can never wedge.
+        if (suspendFlow === "resuming") {
+          startResumeGuard();
+        }
       } catch (error) {
+        clearResumeGuard();
         suspendFlow = "idle";
         if (suspendError) {
           suspendError.textContent = error instanceof Error && error.message

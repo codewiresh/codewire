@@ -338,8 +338,13 @@ async fn pod_name(
 /// Marks a running Sandbox suspended, the daemon having acknowledged.
 pub(super) async fn mark(pool: &PgPool, environment_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE environments SET suspended_at = NOW() \
-         WHERE id = $1 AND state = 'running' AND suspended_at IS NULL",
+        "WITH updated AS ( \
+             UPDATE environments SET suspended_at = NOW() \
+             WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
+             RETURNING org_id, id \
+         ) \
+         SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+         FROM updated",
     )
     .bind(environment_id)
     .execute(pool)
@@ -353,12 +358,20 @@ pub(super) async fn clear_mark(
     environment_id: &str,
     suspended_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE environments SET suspended_at = NULL WHERE id = $1 AND suspended_at = $2")
-        .bind(environment_id)
-        .bind(suspended_at)
-        .execute(pool)
-        .await
-        .map(drop)
+    sqlx::query(
+        "WITH updated AS ( \
+             UPDATE environments SET suspended_at = NULL \
+             WHERE id = $1 AND suspended_at = $2 \
+             RETURNING org_id, id \
+         ) \
+         SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+         FROM updated",
+    )
+    .bind(environment_id)
+    .bind(suspended_at)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]

@@ -17,12 +17,13 @@ type Detail = { state: string; desiredState: string; tone: string; lastEvent: st
 
 async function transport(page: Page) {
   const state = { accountId: "account-a", sessions: [] as Session[], connections: [] as Connection[],
-    launches: 0, stops: 0, lists: 0, launchFailure: "", stopFailure: "", listStatus: 200, listError: "sign-in-required", listGate: Promise.resolve(), launchGate: Promise.resolve(),
+    launches: 0, stops: 0, lists: 0, readinessReads: 0, launchFailure: "", stopFailure: "", listStatus: 200, listError: "sign-in-required", listGate: Promise.resolve(), launchGate: Promise.resolve(),
     statusGate: Promise.resolve(), statusAvailable: true, running: true, setupComplete: true, detail: null as Detail | null,
     setupFailed: false, notice: null as Record<string, unknown> | null,
     lifecycle: null as Record<string, unknown> | null };
   // Only the opted-in readiness request is answered with setupRunning and lifecycle.
   await page.route("**/_fragments/terminal-readiness?fields=lifecycle", async (route) => {
+    state.readinessReads += 1;
     await state.statusGate;
     await route.fulfill({ status: state.statusAvailable ? 200 : 503, json: {
       environmentId: environment, running: state.running, setupComplete: state.setupComplete,
@@ -625,6 +626,68 @@ test("Suspend freezes the viewport without auto-resuming, and Resume keeps keybo
   await expect(resumeBtn).toHaveAttribute("aria-disabled", "true");
   await expect.poll(() => page.evaluate(() => document.activeElement === document.querySelector("[data-suspend-resume]"))).toBe(true);
   releaseResume();
+  await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+  await expect.poll(() => state.connections.length).toBe(2);
+});
+
+test("Suspend followed immediately by Resume without page refresh stays Resuming until live state clears suspended", async ({ page }) => {
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  let suspendCalls = 0;
+  let resumeCalls = 0;
+  await page.route("**/_actions/sandboxes/suspend", async (route) => {
+    suspendCalls += 1;
+    state.lifecycle = {
+      stateLabel: "suspended", suspended: true, hibernated: false,
+      suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+    await route.fulfill({ status: 200, json: { status: "suspended" } });
+  });
+  await page.route("**/_actions/sandboxes/resume", async (route) => {
+    resumeCalls += 1;
+    // Simulate a quick Suspend -> Resume where ResumeEnvironment wakes the VM
+    // and returns "resuming" while the guest daemon's ReportWake has not yet
+    // cleared suspended_at in readiness.
+    await route.fulfill({ status: 200, json: { status: "resuming" } });
+  });
+
+  await openFixture(page);
+  await expect.poll(() => state.connections.length).toBe(1);
+
+  const menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Suspend", exact: true }).click();
+  await expect.poll(() => suspendCalls).toBe(1);
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+  const resumeBtn = page.locator("[data-suspend-resume]");
+  await expect(resumeBtn).toBeVisible();
+  await expect(resumeBtn).toHaveText("Resume Sandbox");
+  await expect.poll(() => state.connections[0].closed).toBe(true);
+
+  const readinessBeforeResume = state.readinessReads;
+  await resumeBtn.click();
+  await expect.poll(() => resumeCalls).toBe(1);
+  await expect.poll(() => state.readinessReads).toBeGreaterThan(readinessBeforeResume);
+  // Readiness still reports suspended: true while ReportWake is in flight; the
+  // button must stay "Resuming…" rather than reverting to "Resume Sandbox".
+  await expect(resumeBtn).toHaveText("Resuming…");
+  await expect(resumeBtn).toHaveAttribute("aria-disabled", "true");
+  await expect(resumeBtn).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("resuming…");
+  await expect(page.locator("[data-suspend-error]")).toBeHidden();
+
+  // Once ReportWake clears suspended_at and emits codewire:live:sandbox, the
+  // page thaws Cryo-Frost and reconnects the terminal with no page refresh.
+  state.lifecycle = {
+    stateLabel: "running", suspended: false, hibernated: false,
+    suspendEligible: true, resumeEligible: false, hibernateEligible: true,
+    snapshotEligible: false, forkEligible: true,
+  };
+  await page.evaluate((envId) => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
+  }, environment);
   await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
   await expect.poll(() => state.connections.length).toBe(2);

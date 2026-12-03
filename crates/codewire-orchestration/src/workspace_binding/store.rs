@@ -703,8 +703,13 @@ impl BindingStore for PgBindingStore {
 
     async fn clear_suspended(&self, environment_id: &str) -> Result<(), BindingStoreUnavailable> {
         sqlx::query(
-            "UPDATE environments SET suspended_at = NULL \
-             WHERE id = $1 AND suspended_at IS NOT NULL",
+            "WITH updated AS ( \
+                 UPDATE environments SET suspended_at = NULL \
+                 WHERE id = $1 AND suspended_at IS NOT NULL \
+                 RETURNING org_id, id \
+             ) \
+             SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+             FROM updated",
         )
         .bind(environment_id)
         .execute(&self.pool)

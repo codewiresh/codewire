@@ -30,15 +30,16 @@ pub(crate) async fn resume_environment(
     cookie: HeaderValue,
     org_id: String,
     environment_id: String,
-) -> Result<(), ConnectError> {
-    environment_client(state, cookie)
+) -> Result<String, ConnectError> {
+    let response = environment_client(state, cookie)
         .resume_environment(ResumeEnvironmentRequest {
             org_id,
             environment_id,
             ..Default::default()
         })
-        .await?;
-    Ok(())
+        .await?
+        .into_owned();
+    Ok(response.status)
 }
 
 pub(crate) async fn hibernate_environment(

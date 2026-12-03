@@ -174,7 +174,11 @@ async fn mock_upstream(mode: &'static str) -> (TestServer, RecordedCalls) {
                 assert_eq!(req.org_id, ORG);
                 assert_eq!(req.environment_id, SANDBOX);
                 ResumeEnvironmentResponse {
-                    status: "running".into(),
+                    status: if mode == "resuming" {
+                        "resuming".into()
+                    } else {
+                        "running".into()
+                    },
                     ..Default::default()
                 }
                 .encode_to_vec()
@@ -728,4 +732,44 @@ async fn suspend_and_resume_return_no_store_json_when_requested_and_preserve_csr
     let seen = calls.lock().unwrap().clone();
     assert!(seen.iter().any(|p| p.ends_with("/SuspendEnvironment")));
     assert!(seen.iter().any(|p| p.ends_with("/ResumeEnvironment")));
+}
+
+#[tokio::test]
+async fn resume_json_reports_resuming_when_wake_confirmation_is_still_pending() {
+    let (upstream, calls) = mock_upstream("resuming").await;
+    let dashboard = serve(crate::app(test_config(&upstream.origin))).await;
+    let client = http_client();
+    let csrf = crate::security::new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}");
+
+    let resp = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/resume",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "application/json")
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", SANDBOX),
+            ("return_to", "detail"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "resuming");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("/ResumeEnvironment"))
+    );
 }
