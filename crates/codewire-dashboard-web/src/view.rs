@@ -2036,6 +2036,9 @@ pub(crate) struct EnvironmentCreateFormView {
     /// Billing refuses cloud Sandboxes for this organization: the drawer says
     /// why and offers billing in place of Create. Read with the choices.
     pub(crate) credit_refusal: Option<crate::billing_banner::CreditRefusal>,
+    /// The account or organization is locked (e.g. awaiting activation), so
+    /// Create Sandbox renders only the lock icon and explanation with no form.
+    pub(crate) account_locked: bool,
 }
 
 /// Repository rows one Create form may submit (indexes `0..MAX`). The browser

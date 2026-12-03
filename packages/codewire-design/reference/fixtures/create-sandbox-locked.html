@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Create Sandbox fixture, locked account</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/environments.css">
+    <script src="../../dashboard.js" defer></script>
+    <script src="../../environments.js" defer></script>
+    <script src="../../sandbox-settings.js" defer></script>
+  </head>
+  <body class="cw-body" data-dashboard-app data-drawer-open>
+    <main>
+      <a href="index.html" class="cw-muted">← Fixtures</a>
+      <h1>Inventory beneath the sheet</h1>
+      <a href="create-sandbox-locked.html" class="cw-button" data-drawer-trigger>Create Sandbox</a>
+    </main>
+    <div class="cw-drawer-layer" data-drawer data-create-url="/reference/fixtures/create-sandbox-locked.html" data-close-url="/reference/fixtures/index.html" data-open="true">
+      <div class="cw-drawer-backdrop" data-drawer-close></div>
+      <section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel>
+        <header class="cw-drawer-header">
+          <div class="cw-create-title-row">
+            <h2 id="environment-create-title" tabindex="-1">Create Sandbox</h2>
+            <a class="cw-icon-button" href="index.html" data-drawer-close aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+          </div>
+        </header>
+        <div class="cw-drawer-body">
+          <section class="cw-create-locked" aria-labelledby="create-locked-title">
+            <span class="cw-create-locked-icon" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-lock"/></svg></span>
+            <h3 id="create-locked-title" class="cw-create-locked-title">Account locked while waiting for activation</h3>
+            <p class="cw-create-locked-copy">We’ll email you as soon as your account is activated so you can access the cloud.</p>
+            <p class="cw-create-locked-hint">While you wait, <a href="/docs/install">install the CLI</a> and create free local sandboxes.</p>
+          </section>
+        </div>
+      </section>
+    </div>
+  </body>
+</html>

@@ -166,8 +166,13 @@ fn build_dashboard_view(
     state: &AppState,
     headers: &HeaderMap,
     identity: IdentityUser,
-    organizations: Vec<OrganizationRow>,
+    mut organizations: Vec<OrganizationRow>,
 ) -> DashboardView {
+    if !identity.cloud_activated() {
+        for organization in &mut organizations {
+            organization.cloud_activation_pending = true;
+        }
+    }
     let has_organizations = !organizations.is_empty();
     let user_name = identity.display_name().to_owned();
     DashboardView {
@@ -266,9 +271,14 @@ fn shell_from_organizations(
     state: &AppState,
     headers: &HeaderMap,
     identity: &IdentityUser,
-    organizations: Vec<OrganizationRow>,
+    mut organizations: Vec<OrganizationRow>,
     organization_navigation_unavailable: bool,
 ) -> DashboardView {
+    if !identity.cloud_activated() {
+        for organization in &mut organizations {
+            organization.cloud_activation_pending = true;
+        }
+    }
     let has_organizations = !organizations.is_empty();
     DashboardView {
         account_id: identity.id.clone(),

@@ -181,17 +181,24 @@ async function focusGaps(page: Page, walked?: string[]): Promise<{ gaps: string[
   });
   type Focus = { order: Element[] };
   // The walk ends when focus leaves the page after its last control, comes
-  // back to the first one, or enters a terminal, or when a whole batch finds
-  // nothing to focus. Presses after that only revisit what is recorded.
+  // back to the first one, stays trapped on the single focusable control of a
+  // modal, or enters a terminal, or when a whole batch finds nothing to focus.
+  // Presses after that only revisit what is recorded.
   const state = () => page.evaluate(() => {
     const { order } = (window as unknown as { __designFocus: Focus }).__designFocus;
     const left = !document.activeElement || document.activeElement === document.body;
     const ended = order.length === 0 || left || order.slice(1).includes(order[0])
       || order.some((element) => element.closest(".xterm") !== null);
-    return { ended, reached: new Set(order).size };
+    return {
+      ended,
+      reached: new Set(order).size,
+      events: order.length,
+      onFirst: order.length === 1 && document.activeElement === order[0],
+    };
   });
   let cycled = walked !== undefined;
   let extended = 0;
+  let previousEvents = -1;
   if (!cycled) test.info().setTimeout(test.info().timeout + pressHangGuard);
   for (let pressed = 0; pressed < tabLimit && !cycled; ) {
     let given = 0;
@@ -206,7 +213,8 @@ async function focusGaps(page: Page, walked?: string[]): Promise<{ gaps: string[
       }
     }
     const now = await state();
-    cycled = now.ended;
+    cycled = now.ended || (now.onFirst && now.events === previousEvents);
+    previousEvents = now.events;
     test.info().annotations.push({
       type: "focus-walk-extension",
       description: `${now.reached} controls after ${pressed} presses: +${given} ms (${extended} ms in all)`,

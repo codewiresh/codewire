@@ -253,7 +253,7 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 ## 7. `onboarding-waiting-and-activation`: waiting confirmation, dashboard gate, CLI refusal, and Admin 1-click Enable
 
 - **Entry points:** `/{slug}/onboarding/waiting` (onboarding end for unactivated
-  accounts), `/{slug}/` while `organizations.cloud_activated_at IS NULL`,
+  accounts), `/{slug}/` and `/{slug}/new/` while `organizations.cloud_activated_at IS NULL`,
   `cw login` / `cw create --cloud` / `cw start`, and `/admin/accounts/`.
 - **States to exercise:**
   - onboarding end confirmation summarizes organization, reserved plan / card
@@ -263,6 +263,13 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
     controls, and the two-column `.cw-start` layout (**On your machine** ready
     now for free; **In the cloud** with **Email confirmed** and **Waiting for
     activation**);
+  - opening **Create Sandbox** (`/{slug}/new/` or the Create Sandbox drawer)
+    while the account or organization is locked (`users.cloud_activated_at IS
+    NULL` or `organizations.cloud_activated_at IS NULL`) renders only a lock
+    icon (`#icon-lock`) and a clear explanation of why cloud Sandboxes are
+    locked and what happens next — zero form fields (`<input>`, `<select>`,
+    `<textarea>`, `<form>`), no resource/repository/credential/profile inputs,
+    and no submit or preset controls (#6999);
   - backend `CreateEnvironment` and `StartEnvironment` for cloud compute
     (`backend.platform_compute()`) fail closed with `403` /
     `ConnectCode::FailedPrecondition` (`ORG_NOT_ACTIVATED` / CLI JSON code
@@ -284,10 +291,11 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
     email rendered with `codewire-email` (deep-linking to `/{slug}/new/` when
     ready, or `/{slug}/billing` when card confirmation is required);
   - once activated, zero waiting screens, banners, or locks remain.
-- **Proof:** before Enable, cloud create/start is refused on UI and CLI while
-  `cw create --local` succeeds; after 1-click Enable, the activation email is
-  delivered, the reserved plan starts (when saved), and cloud create/start
-  succeeds.
+- **Proof:** before Enable, `/{slug}/new/` renders only the lock icon and
+  explanation with zero form fields, cloud create/start is refused on UI and
+  CLI while `cw create --local` succeeds; after 1-click Enable, the activation
+  email is delivered, the reserved plan starts (when saved), and cloud
+  create/start succeeds.
 - **Observed:** not yet observed.
 
 ## 8. `onboarding-resume-and-bypass`: resume, second org, invitations and self-hosted

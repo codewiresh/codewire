@@ -471,3 +471,50 @@
 .cw-source-choices.cw-sandbox-secret-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
 .cw-sandbox-workspace-settings .cw-create-panel { padding: 0; border: 0; background: transparent; }
+
+/* Locked Create Sandbox screen: centered lock icon and explanation, no form fields. */
+.cw-create-locked {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-8) var(--space-4);
+  text-align: center;
+}
+.cw-create-locked-icon {
+  display: inline-flex;
+  margin-bottom: var(--space-1);
+  color: var(--fg-tertiary);
+}
+.cw-create-locked-icon > .cw-icon {
+  width: var(--avatar-size-lg);
+  height: var(--avatar-size-lg);
+}
+.cw-create-locked-title {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.cw-create-locked-copy {
+  max-width: var(--prose-narrow);
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-body);
+}
+.cw-create-locked-hint {
+  max-width: var(--prose-narrow);
+  margin: var(--space-2) 0 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+.cw-create-locked-hint a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: var(--space-0-5);
+}
+.cw-create-locked-hint a:hover {
+  color: var(--fg-primary);
+}

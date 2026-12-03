@@ -972,6 +972,28 @@ mod tests {
     }
 
     #[test]
+    fn locked_create_sandbox_template_and_fixture_share_presentation() {
+        let production = include_str!("../templates/environment-create-form.html");
+        let fixture = include_str!(
+            "../../../packages/codewire-design/reference/fixtures/create-sandbox-locked.html"
+        );
+        for html in [production, fixture] {
+            for marker in [
+                "class=\"cw-create-locked\"",
+                "class=\"cw-create-locked-icon\"",
+                "#icon-lock",
+                "class=\"cw-create-locked-title\"",
+                "class=\"cw-create-locked-copy\"",
+                "class=\"cw-create-locked-hint\"",
+            ] {
+                assert!(html.contains(marker), "missing {marker}");
+            }
+        }
+        assert!(ENVIRONMENTS_STYLES.contains(".cw-create-locked"));
+        assert!(ENVIRONMENTS_STYLES.contains(".cw-create-locked-icon"));
+    }
+
+    #[test]
     fn durable_terminal_template_and_fixture_share_controls_and_presentation() {
         let production = include_str!("../templates/terminal.html");
         let fixture =

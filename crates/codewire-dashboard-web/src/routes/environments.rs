@@ -320,6 +320,7 @@ impl EnvironmentSubmission {
             ttl_error: String::new(),
             form_error: String::new(),
             credit_refusal: None,
+            account_locked: false,
         }
     }
 
@@ -653,6 +654,7 @@ async fn render_page(
     }
     let token = page_csrf_token(&headers);
     let mut form = default_create_form(token.clone(), create_open);
+    form.account_locked = organization.cloud_activation_pending;
     if let crate::environment_drafts::DraftReturn::Exact(id) = &draft_return {
         form.draft_id.clone_from(id);
     }
@@ -663,7 +665,7 @@ async fn render_page(
             Err(error) => return connect_page_error(error, &continuation, &headers),
         };
         form.draft_organization.clone_from(&organization.id);
-        form.options_loading = true;
+        form.options_loading = !form.account_locked;
         form.show_confidential_controls = state.confidential_storage_enabled;
         form.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
@@ -872,12 +874,8 @@ pub(super) async fn create_options_fragment(
         return create_options_error(StatusCode::FORBIDDEN);
     }
     let organization = OrganizationContext::from_row(row);
-    let options = match environment_connect::create_options(&state, cookie, &organization.id).await
-    {
-        Ok(options) => options,
-        Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
-    };
     let mut form = default_create_form(request.csrf, true);
+    form.account_locked = organization.cloud_activation_pending || !identity.cloud_activated();
     form.draft_actor = identity.id;
     form.draft_organization.clone_from(&organization.id);
     form.draft_id = request.draft_id;
@@ -886,7 +884,14 @@ pub(super) async fn create_options_fragment(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
-    hydrate_options(&mut form, options);
+    if !form.account_locked {
+        let options =
+            match environment_connect::create_options(&state, cookie, &organization.id).await {
+                Ok(options) => options,
+                Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
+            };
+        hydrate_options(&mut form, options);
+    }
     form.confidential_available &= form.show_confidential_controls;
     let mut response = render_template(
         StatusCode::OK,
@@ -923,6 +928,18 @@ pub(super) async fn create(
         Ok(context) => context,
         Err(response) => return response,
     };
+    if organization.cloud_activation_pending {
+        let mut form = default_create_form(submission.csrf, true);
+        form.account_locked = true;
+        return render_create_action_page(
+            &state,
+            &headers,
+            dashboard,
+            organization,
+            form,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
     let options =
         match environment_connect::create_options(&state, cookie.clone(), &organization.id).await {
             Ok(options) => options,
@@ -2154,6 +2171,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         ttl_error: String::new(),
         form_error: String::new(),
         credit_refusal: None,
+        account_locked: false,
     }
 }
 
@@ -2166,6 +2184,7 @@ pub(super) fn hydrate_options(
     form.network_policies = options.network_policies;
     form.confidential_available = options.confidential_available;
     form.credit_refusal = options.credit_refusal;
+    form.account_locked |= options.cloud_activation_pending;
     let mut sources = options.sources;
     let fresh_selection = form.sources.selection.is_none() && form.draft_restore_allowed;
     sources.retain_submission(&form.sources);
@@ -2205,6 +2224,10 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
             "ttl_seconds" => form.ttl_error = description,
             _ => {}
         }
+    }
+    if connect_error_reason(error).as_deref() == Some("ORG_NOT_ACTIVATED") {
+        form.account_locked = true;
+        return;
     }
     if !form.has_errors() {
         let message = create_error_message(error).to_owned();
@@ -2547,6 +2570,7 @@ mod tests {
                     preview_base_domain: String::new(),
                     confidential_available: false,
                     credit_refusal: None,
+                    cloud_activation_pending: false,
                 },
             );
             let html = EnvironmentCreateFormTemplate {
@@ -4492,6 +4516,7 @@ mod tests {
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
+            cloud_activation_pending: false,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -4542,6 +4567,7 @@ mod tests {
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
+            cloud_activation_pending: false,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -4620,6 +4646,7 @@ mod tests {
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
+            cloud_activation_pending: false,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -4859,6 +4886,7 @@ mod tests {
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
+            cloud_activation_pending: false,
             presets: vec![crate::view::EnvironmentPresetOption {
                 id: "preset-id".to_owned(),
                 name: "Preset".to_owned(),
@@ -5689,3 +5717,7 @@ mod preset_visibility_tests;
 #[cfg(test)]
 #[path = "shell_first_tests.rs"]
 mod shell_first_tests;
+
+#[cfg(test)]
+#[path = "locked_create_sandbox_tests.rs"]
+mod locked_create_sandbox_tests;

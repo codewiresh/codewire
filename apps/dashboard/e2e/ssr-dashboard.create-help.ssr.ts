@@ -99,6 +99,54 @@ test("source help without a trigger id stays open while its container scrolls", 
   await expect(help).not.toHaveAttribute("data-field-help-trigger");
 });
 
+test("locked Create Sandbox renders only the lock icon and explanation with zero form fields", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-locked.html`);
+
+  const card = page.locator("#environment-create-card");
+  await expect(card).toBeVisible();
+  await expect(card.getByRole("heading", { level: 2, name: "Create Sandbox", exact: true })).toBeVisible();
+
+  const locked = card.locator(".cw-create-locked");
+  await expect(locked).toBeVisible();
+  const lockIcon = locked.locator(".cw-create-locked-icon svg");
+  await expect(lockIcon).toBeVisible();
+  await expect(lockIcon.locator("use")).toHaveAttribute("href", /#icon-lock$/);
+  const iconBox = (await lockIcon.boundingBox())!;
+  expect(iconBox.width).toBeGreaterThanOrEqual(40);
+  expect(iconBox.height).toBeGreaterThanOrEqual(40);
+
+  await expect(locked.getByRole("heading", { level: 3, name: "Account locked while waiting for activation", exact: true })).toBeVisible();
+  await expect(locked.locator(".cw-create-locked-copy")).toContainText("We’ll email you as soon as your account is activated so you can access the cloud.");
+  await expect(locked.locator(".cw-create-locked-hint")).toContainText("While you wait, install the CLI and create free local sandboxes.");
+  await expect(locked.getByRole("link", { name: "install the CLI", exact: true })).toHaveAttribute("href", "/docs/install");
+
+  // Zero form fields, zero create form, zero submit/create controls.
+  await expect(card.locator("form, [data-environment-form], input, select, textarea, fieldset")).toHaveCount(0);
+  await expect(card.locator("button")).toHaveCount(0);
+  await expect(page.locator("template")).toHaveCount(0);
+
+  // Clean geometry at both desktop and mobile viewports.
+  const viewport = page.viewportSize()!;
+  const cardBox = (await card.boundingBox())!;
+  expect(cardBox.x).toBeGreaterThanOrEqual(0);
+  expect(cardBox.y).toBeGreaterThanOrEqual(0);
+  expect(cardBox.x + cardBox.width).toBeLessThanOrEqual(viewport.width + 1);
+  expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(viewport.height + 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  await artifactScreenshot(page, "create-sandbox-locked.png");
+  expect(errors).toEqual([]);
+});
+
 test("workspace image choices open as a listbox, filter, and pick by keyboard or pointer", { tag: "@mobile" }, async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");

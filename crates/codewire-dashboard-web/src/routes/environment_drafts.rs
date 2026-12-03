@@ -145,22 +145,30 @@ pub(super) async fn restore(
     }
     let organization = OrganizationContext::from_row(organization);
     let mut fields = super::environments::default_create_form(form.csrf, true);
-    let options =
-        match crate::environment_connect::create_options(&state, cookie, &organization.id).await {
+    fields.account_locked = organization.cloud_activation_pending || !identity.cloud_activated();
+    fields.draft_actor = identity.id;
+    fields.draft_organization.clone_from(&organization.id);
+    if !fields.account_locked {
+        let options = match crate::environment_connect::create_options(
+            &state,
+            cookie,
+            &organization.id,
+        )
+        .await
+        {
             Ok(options) => options,
             Err(_) => return unavailable(StatusCode::SERVICE_UNAVAILABLE),
         };
-    super::environments::hydrate_options(&mut fields, options);
-    let confidential_allowed = state.confidential_storage_enabled;
-    fields.show_confidential_controls = confidential_allowed;
-    fields.confidential_available &= confidential_allowed;
-    fields.github_install_url =
-        super::credentials::github_app_installation_url(&state.github_app_slug);
-    fields.gvisor_available = organization.gvisor_environments;
-    fields.draft_actor = identity.id;
-    fields.draft_organization.clone_from(&organization.id);
-    if draft.hydrate(&mut fields).is_err() {
-        return unavailable(StatusCode::CONFLICT);
+        super::environments::hydrate_options(&mut fields, options);
+        let confidential_allowed = state.confidential_storage_enabled;
+        fields.show_confidential_controls = confidential_allowed;
+        fields.confidential_available &= confidential_allowed;
+        fields.github_install_url =
+            super::credentials::github_app_installation_url(&state.github_app_slug);
+        fields.gvisor_available = organization.gvisor_environments;
+        if !fields.account_locked && draft.hydrate(&mut fields).is_err() {
+            return unavailable(StatusCode::CONFLICT);
+        }
     }
     match (EnvironmentCreateFormTemplate {
         organization: &organization,

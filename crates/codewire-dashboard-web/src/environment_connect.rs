@@ -38,6 +38,8 @@ pub(crate) struct EnvironmentCreateOptions {
     /// Billing refuses cloud Sandboxes: the organization ran out of credit.
     /// `None` also when billing did not answer; Create admission decides.
     pub(crate) credit_refusal: Option<crate::billing_banner::CreditRefusal>,
+    /// Billing reports the organization is still waiting for cloud activation.
+    pub(crate) cloud_activation_pending: bool,
 }
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {
@@ -344,6 +346,9 @@ pub(crate) async fn create_options(
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
 
+    let cloud_activation_pending = credit
+        .as_ref()
+        .is_some_and(|facts| facts.cloud_activation_pending);
     Ok(EnvironmentCreateOptions {
         presets,
         network_policies: network_policies.ok(),
@@ -351,6 +356,7 @@ pub(crate) async fn create_options(
         confidential_available,
         sources,
         credit_refusal: credit.and_then(|facts| facts.create_refusal()),
+        cloud_activation_pending,
     })
 }
 

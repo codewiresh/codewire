@@ -1,13 +1,24 @@
+{% let account_locked = organization.cloud_activation_pending || form.account_locked %}
 <section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel>
-  {% let creation_draft_parameter = form.creation_draft_parameter() %}
   <header class="cw-drawer-header">
     <div class="cw-create-title-row">
-      <button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
-      <h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>
+      {% if !account_locked %}<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>{% endif %}
+      <h2 id="environment-create-title" tabindex="-1"{% if !account_locked %} data-sandbox-settings-title{% endif %}>Create Sandbox</h2>
       <a class="cw-icon-button" href="{{ organization.environments_url }}" data-drawer-close aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>
     </div>
   </header>
 
+  {% if account_locked %}
+  <div class="cw-drawer-body">
+    <section class="cw-create-locked" aria-labelledby="create-locked-title">
+      <span class="cw-create-locked-icon" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-lock"/></svg></span>
+      <h3 id="create-locked-title" class="cw-create-locked-title">Account locked while waiting for activation</h3>
+      <p class="cw-create-locked-copy">We’ll email you as soon as your account is activated so you can access the cloud.</p>
+      <p class="cw-create-locked-hint">While you wait, <a href="/docs/install">install the CLI</a> and create free local sandboxes.</p>
+    </section>
+  </div>
+  {% else %}
+  {% let creation_draft_parameter = form.creation_draft_parameter() %}
   <form class="cw-environment-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/create" autocomplete="off" data-environment-form data-dirty-guard data-create-draft-actor="{{ form.draft_actor }}" data-create-draft-organization="{{ form.draft_organization }}" data-create-draft-id="{{ form.draft_id }}" data-create-draft-exact="{{ form.draft_return.requested() }}" data-create-draft-return="{{ form.draft_return.query() }}" data-create-draft-fresh="{{ form.draft_restore_allowed }}" data-create-draft-restored="{{ form.draft_restored }}" data-create-draft-url="/{{ organization.slug }}/_fragments/create-draft" data-create-options-loading="{{ form.options_loading }}" data-create-options-url="/{{ organization.slug }}/_fragments/create-options">
     <input type="hidden" name="_csrf" value="{{ form.csrf_token }}">
     <input type="hidden" name="creation_draft" value="{{ form.draft_id }}">
@@ -165,9 +176,11 @@
           <button class="cw-button cw-button--accent cw-button--pill" type="submit" name="save_preset" value="true">Save preset</button>
     </footer>{% endif %}
   </form>
+  {% endif %}
 
 </section>
 
+{% if !account_locked %}
 <template data-repository-template><div class="cw-field-row cw-repository-row" data-repository-row><div class="cw-field"><label class="cw-label">Repository URL</label><input class="cw-input" data-name-prefix="repo_url_" type="url" placeholder="https://github.com/owner/repo"></div><div class="cw-field"><label class="cw-label">Branch</label><input class="cw-input cw-mono" data-name-prefix="repo_branch_" placeholder="main"></div><div class="cw-field"><label class="cw-label">Mount path</label><label class="cw-workspace-mount cw-input-group cw-mono"><span aria-hidden="true">/workspace/</span><input class="cw-input cw-mono" data-name-prefix="repo_mount_" placeholder="repo"></label></div><button class="cw-icon-button" type="button" data-remove-repository aria-label="Remove repository"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></div></template>
 <template data-app-port-template><li class="cw-field-row cw-app-port-row" data-app-port-row><div class="cw-field"><label class="cw-label">Internal port</label><input class="cw-input cw-mono" data-name-prefix="app_port_" type="number" min="1" max="65535" placeholder="3000" required></div><div class="cw-field"><label class="cw-label">Preview label</label><input class="cw-input cw-mono" data-name-prefix="app_label_" placeholder="web" pattern="[a-z0-9][a-z0-9-]{0,20}[a-z0-9]" maxlength="22" required></div><div class="cw-field"><label class="cw-label">Who can open the preview?</label><select class="cw-select" data-name-prefix="app_access_"><option value="creator">Sandbox creator</option><option value="org_members">Organization members</option><option value="public">Anyone with the URL (public)</option></select></div><button class="cw-icon-button" type="button" data-remove-app-port aria-label="Remove preview port"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></li></template>
 
@@ -191,3 +204,4 @@
       </div>
     </div>
   </template>
+{% endif %}
