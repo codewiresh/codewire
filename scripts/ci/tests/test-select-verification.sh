@@ -1450,7 +1450,7 @@ printf 'cat "$%s/%s"\n' "$root_name" deployments/k8s/orchestration/pod-runtime-i
   > "$reader_root/scripts/ci/tests/test-reads-pod-runtime-pin.sh"
 printf 'print((%s / "deployments" / "%s").read_text())\n' "$root_name" \
   k8s/kvm-device-plugin/image.digest > "$reader_root/scripts/ci/tests/test-reads-plugin-pin.py"
-printf 'echo %s\ncat "${%s}/%s"\n' deployments/k8s/egress/kustomization.yaml "$root_name" \
+printf 'echo %s\ncat "${%s}/%s"\n' deployments/k8s/egress/network-policy.yaml "$root_name" \
   apps/cli/install.sh > "$reader_root/scripts/ci/tests/test-unlisted-reader.sh"
 SELECTOR_CASE_ROOT="$reader_root" \
   run_paths_case script_test_shell_reader pull_request refs/pull/6272/head false \
@@ -1463,7 +1463,7 @@ SELECTOR_CASE_ROOT="$reader_root" \
 SELECTOR_CASE_ROOT="$reader_root" \
   run_paths_case script_test_named_not_read pull_request refs/pull/6288/head false \
   'deploy policy security security_idp_kek security_js' \
-  deployments/k8s/egress/kustomization.yaml
+  deployments/k8s/egress/network-policy.yaml
 # The scan reads only regular files: a candidate's test that is a FIFO would
 # block the step, and one that is a symlink is not the candidate's text. Here
 # a FIFO and a symlink to a reader of the pin are skipped, so the pin selects
@@ -2340,6 +2340,29 @@ run_paths_case codeql_workflow pull_request refs/pull/3512/head false \
 run_paths_case nix_flake_workflow pull_request refs/pull/5399/head false \
   'confidential_script_tests go_consumer_interop go_support policy release security security_js' \
   .github/workflows/nix-flake.yml scripts/ci/tests/test-nix-flake-workflow.py
+# The Nix release pin alone is the nix-release-pin change class (#6990):
+# protected-base source-approval.yml verifies nix/release.json against the
+# GPG-signed nix/SHA256SUMS(.asc), so CI runs Policy alone instead of falling
+# through to unclassified all-product verification. Mixing with flake.nix runs
+# the release proofs without becoming unclassified.
+run_paths_case nix_release_pin pull_request refs/pull/6985/head false \
+  'policy' \
+  nix/release.json nix/SHA256SUMS nix/SHA256SUMS.asc
+run_paths_case nix_release_pin_push push refs/heads/main false \
+  'policy' \
+  nix/release.json nix/SHA256SUMS nix/SHA256SUMS.asc
+run_paths_case nix_flake_with_pin pull_request refs/pull/6985/head false \
+  'ci_script_tests confidential_script_tests go_consumer_interop go_support policy release security security_js' \
+  nix/release.json flake.nix flake.lock
+# The cw-egress digest bump alone is the egress-pin change class (#6990):
+# Policy (egress-manifests) and Deploy (Kustomize rendering) cover it without
+# Go/release/JS suites; mixing with another manifest falls back to general.
+run_paths_case egress_pin pull_request refs/pull/6981/head false \
+  'deploy policy' \
+  deployments/k8s/egress/kustomization.yaml
+run_paths_case egress_pin_with_manifest pull_request refs/pull/6981/head false \
+  'confidential_script_tests deploy go_consumer_interop go_support policy release security security_idp_kek security_js' \
+  deployments/k8s/egress/kustomization.yaml deployments/k8s/egress/network-policy.yaml
 # Removing the token-based releases needs only the release proofs (#3512).
 run_paths_case retired_sdk_token_releases pull_request refs/pull/3512/head false \
   'confidential_script_tests go_consumer_interop go_support policy release security security_js' \

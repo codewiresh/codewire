@@ -363,6 +363,13 @@ kind_tool_test_input() {
 #   lockfile. The workspace agents check installs that lockfile and starts
 #   each agent, and runs the support-images contract; Policy's licence map
 #   and the CI-script tests read the same files and still run.
+# - nix-release-pin: only the Nix flake's release pin and its signed checksums
+#   (nix/release.json, nix/SHA256SUMS, nix/SHA256SUMS.asc). Protected-base
+#   source-approval.yml cryptographically verifies the pin against the release
+#   key, and no product crate or runtime reads nix/, so Policy alone covers it.
+# - egress-pin: only deployments/k8s/egress/kustomization.yaml, the single
+#   digest pin for cw-egress. Policy's egress-manifests check and Deploy's
+#   Kustomize rendering cover it without running Go, SDK or JS suites.
 change_class() {
   local list="$1" path class='' count=0
   while IFS= read -r path; do
@@ -372,6 +379,10 @@ change_class() {
       crates/codewire-workspace-image/src/pin.rs) path_class=workspace-pin ;;
       images/workspace/agents/package.json|images/workspace/agents/package-lock.json)
         path_class=workspace-agents-lock ;;
+      nix/release.json|nix/SHA256SUMS|nix/SHA256SUMS.asc)
+        path_class=nix-release-pin ;;
+      deployments/k8s/egress/kustomization.yaml)
+        path_class=egress-pin ;;
       *) printf 'general\n'; return ;;
     esac
     if [ -z "$class" ]; then
@@ -858,6 +869,13 @@ if [ "$event_selected" = false ]; then
       echo "selector: change class workspace-agents-lock; the workspace agents check covers it" >&2
       select_token workspace_agents
       select_token ci_script_tests
+      ;;
+    nix-release-pin)
+      echo "selector: change class nix-release-pin; Policy and protected-base Supply-chain scan cover it" >&2
+      ;;
+    egress-pin)
+      echo "selector: change class egress-pin; Policy's egress-manifests check and Deploy cover it" >&2
+      select_token deploy
       ;;
   esac
 
@@ -1567,7 +1585,8 @@ if [ "$event_selected" = false ]; then
       .github/workflows/scorecard.yml|scripts/ci/tests/test-scorecard-workflow.py|\
       .github/workflows/fuzz.yml|scripts/ci/tests/test-fuzz-workflow.py|fuzz/*|\
       .github/workflows/codeql.yml|scripts/ci/tests/test-codeql-workflow.py|\
-      .github/workflows/nix-flake.yml|scripts/ci/tests/test-nix-flake-workflow.py)
+      .github/workflows/nix-flake.yml|scripts/ci/tests/test-nix-flake-workflow.py|\
+      nix/*|flake.nix|flake.lock)
         # GitHub-only workflows: trusted SDK releases (#3512), the public
         # OpenSSF Scorecard result, CodeQL code scanning, the cargo-fuzz
         # targets, which build only with nightly in their own workspace
