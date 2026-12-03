@@ -72,3 +72,119 @@ test("two-factor setup uses the onboarding 2FA card with masked key reveal and 6
   const shellBox = (await page.locator(".cw-onboarding-shell").boundingBox())!;
   expect(shellBox.x + shellBox.width).toBeLessThanOrEqual(width + 1);
 });
+
+test("onboarding card dialog keeps stable centered stacking order during Stripe 3DS confirmation", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  // Provide a synthetic Stripe stub that pauses confirmSetup while a simulated
+  // 3DS bank confirmation overlay sits in document.body above the mid-layer.
+  await page.addInitScript(() => {
+    (window as unknown as Record<string, unknown>).__cw3dsState = { resolve: null as null | ((value: unknown) => void) };
+    (window as unknown as Record<string, unknown>).Stripe = () => ({
+      elements: () => ({
+        create: () => ({ on: () => {}, mount: (el: HTMLElement) => { el.textContent = "Synthetic card field"; } }),
+        submit: async () => ({}),
+      }),
+      confirmSetup: () => new Promise((resolve) => {
+        const challenge = document.createElement("div");
+        challenge.id = "synthetic-stripe-3ds";
+        challenge.textContent = "Bank confirmation";
+        challenge.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;";
+        document.body.append(challenge);
+        ((window as unknown as Record<string, unknown>).__cw3dsState as { resolve: ((value: unknown) => void) | null }).resolve = (result) => {
+          challenge.remove();
+          resolve(result);
+        };
+      }),
+    });
+  });
+
+  await page.route("**/onboarding/plan/_actions/payg-card-begin", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ client_secret: "seti_test_secret" }) }),
+  );
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-plan.html`);
+  await page.getByRole("button", { name: "Choose Pro", exact: true }).click();
+
+  const dialog = page.locator("#payg-card-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator("#payg-card-title")).toHaveText("Save a card for Pro");
+  const modalBox = (await dialog.boundingBox())!;
+
+  await dialog.locator("[data-card-submit]").click();
+  await expect(page.locator("#synthetic-stripe-3ds")).toBeVisible();
+  await expect(dialog).toHaveAttribute("data-card-confirming", "true");
+
+  // During 3DS confirmation, the Save-a-card dialog stays centered at the same
+  // viewport center and width (status text may grow its height symmetrically)
+  // and strictly stacked: Plans < backdrop < Save a card < 3DS.
+  const confirmingBox = (await dialog.boundingBox())!;
+  const modalCenterX = modalBox.x + modalBox.width / 2;
+  const modalCenterY = modalBox.y + modalBox.height / 2;
+  const confirmingCenterX = confirmingBox.x + confirmingBox.width / 2;
+  const confirmingCenterY = confirmingBox.y + confirmingBox.height / 2;
+  expect(Math.abs(confirmingBox.width - modalBox.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(confirmingCenterX - modalCenterX)).toBeLessThanOrEqual(2);
+  expect(Math.abs(confirmingCenterY - modalCenterY)).toBeLessThanOrEqual(2);
+
+  const layers = await page.evaluate(() => {
+    const z = (selector: string) => Number(getComputedStyle(document.querySelector(selector)!).zIndex);
+    return {
+      plans: z(".cw-onboarding-canvas"),
+      footer: z(".cw-onboarding-footer"),
+      backdrop: z(".cw-dialog-backdrop"),
+      cardDialog: z("#payg-card-dialog"),
+      bank3ds: z("#synthetic-stripe-3ds"),
+      dialogPosition: getComputedStyle(document.querySelector("#payg-card-dialog")!).position,
+    };
+  });
+  expect(layers.dialogPosition).toBe("fixed");
+  expect(layers.plans).toBeLessThan(layers.backdrop);
+  expect(layers.footer).toBeLessThan(layers.backdrop);
+  expect(layers.backdrop).toBeLessThan(layers.cardDialog);
+  expect(layers.cardDialog).toBeLessThan(layers.bank3ds);
+
+  // Returning with a bank failure restores the native modal cleanly with no stale backdrop.
+  await page.evaluate(() => {
+    const state = (window as unknown as Record<string, unknown>).__cw3dsState as { resolve: ((value: unknown) => void) | null };
+    state.resolve?.({ error: { code: "setup_intent_authentication_failure" } });
+  });
+  await expect(dialog).not.toHaveAttribute("data-card-confirming");
+  await expect(page.locator(".cw-dialog-backdrop")).toHaveCount(0);
+  await expect(dialog.getByRole("alert")).toContainText("Your bank didn't confirm the card.");
+  expect(await dialog.evaluate((node) => node.matches(":modal"))).toBe(true);
+});
+
+test("onboarding code and AI steps open shared credential dialogs inline without leaving onboarding", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-code.html`);
+  await page.getByRole("button", { name: "Connect GitHub", exact: true }).click();
+  const githubDialog = page.getByRole("dialog", { name: "Connect GitHub", exact: true });
+  await expect(githubDialog).toBeVisible();
+  await expect(githubDialog.getByRole("button", { name: "Continue to GitHub", exact: true })).toBeVisible();
+  await githubDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(githubDialog).toBeHidden();
+
+  await page.getByRole("button", { name: "Add SSH key", exact: true }).click();
+  const sshDialog = page.getByRole("dialog", { name: "Add SSH key", exact: true });
+  await expect(sshDialog).toBeVisible();
+  await sshDialog.getByRole("button", { name: /Generate/ }).click();
+  await expect(page.getByRole("dialog", { name: "Generate SSH key", exact: true })).toBeVisible();
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-ai.html`);
+  for (const [trigger, title] of [
+    ["Connect Claude", "Connect Claude (token)"],
+    ["Connect Codex", "Connect Codex"],
+    ["Connect Antigravity", "Connect Antigravity"],
+    ["Add key", "Add API key"],
+  ] as const) {
+    await page.getByRole("button", { name: trigger, exact: true }).click();
+    const open = page.getByRole("dialog", { name: title, exact: true });
+    await expect(open).toBeVisible();
+    await open.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(open).toBeHidden();
+  }
+});

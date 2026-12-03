@@ -94,7 +94,9 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   card modal saving the card securely with Stripe (`$0` charged today) and
   recording `organizations.pending_plan` without starting a Stripe charge; when
   already activated, Pro/Max use Stripe Hosted Checkout and PAYG uses the
-  in-page card modal; **Skip for now — don't add a card today** (below the
+  in-page card modal; during Stripe 3DS bank confirmation, the card dialog stays
+  centered in its mid-layer (`Plans` bottom → `Save a card` middle → 3DS bank
+  confirmation top) with no panel jump or reorder; **Skip for now — don't add a card today** (below the
   plans) and **Skip adding a card** (inside the PAYG card modal) advance
   without requiring a card; cancelling Checkout returns to Step 2 without
   activating a plan; `Delete organization` from the bottom-left escape bar.
@@ -150,24 +152,30 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 
 - **Entry points:** Step 4 of onboarding (`/{slug}/onboarding/code`).
 - **States to exercise:** step title and nav label naming GitHub, Git, and SSH
-  (never "Connect your code"); **Connect GitHub** submitting a direct POST to
-  start GitHub App OAuth authorization and returning directly to
-  `/{slug}/onboarding/code` with a `Connected` badge; SSH key row (**Connect Git
-  & SSH**) for GitLab, Bitbucket, Forgejo, or any Git host; **Continue** and
-  **Skip for now** advancing to Step 5.
+  (never "Connect your code"); **Connect GitHub** opening the shared
+  `Connect GitHub` credential dialog inline over Step 4 (identical to Settings →
+  Credentials, with optional "Configure GitHub access" link and **Continue to
+  GitHub** posting directly to `/{slug}/onboarding/code/_actions/github/authorize`)
+  and returning directly to `/{slug}/onboarding/code` with a `Connected` badge
+  instead of leaving for `/settings/credentials/`; **Add SSH key** opening the
+  shared SSH key dialog (`Generate` / `Import`) inline over Step 4 and returning
+  to `/{slug}/onboarding/code` with `Key added`; **Continue** and **Skip for
+  now** advancing to Step 5.
 - **Driving it:**
   1. Confirm the heading reads **Connect GitHub, Git, and SSH** with card
-     headings **Connect GitHub** and **Connect Git & SSH**.
-  2. Click **Connect GitHub** and verify it posts directly to
+     headings **Connect GitHub** and **Create or import SSH key**.
+  2. Click **Connect GitHub** and verify it opens the shared `Connect GitHub`
+     dialog inline over Step 4 whose **Continue to GitHub** button posts to
      `/{slug}/onboarding/code/_actions/github/authorize`, redirecting straight
      to GitHub OAuth with the browser-bound onboarding return cookie instead of
      opening `/settings/credentials/`.
-  3. Return from the GitHub callback and confirm it lands back on
-     `/{slug}/onboarding/code` with `Connected` shown (or click **Skip for
-     now**).
-- **Proof:** connected credentials appear in Settings → Credentials, the GitHub
-  callback returns directly to Step 4, and **Continue** advances to
-  `/{slug}/onboarding/ai`.
+  3. Return from the GitHub callback (including after any GitHub App permission
+     setup redirect) and confirm it lands back on `/{slug}/onboarding/code` with
+     `Connected` shown; verify **Add SSH key** opens the shared SSH dialog
+     inline and returns to Step 4 with `Key added` (or click **Skip for now**).
+- **Proof:** connected credentials appear in Settings → Credentials, both
+  GitHub and SSH stay inside Step 4 without navigating to `/settings/credentials/`,
+  and **Continue** advances to `/{slug}/onboarding/ai`.
 - **Gotchas:** real GitHub OAuth requires a human sign-in; direct POST target
   and callback return can be verified with a mock GitHub endpoint or live
   OAuth redirect inspection.
@@ -178,19 +186,28 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **Entry points:** Step 5 of onboarding (`/{slug}/onboarding/ai`).
 - **States to exercise:** provider brand icons inside each button left of the
   label (**Claude**, **ChatGPT Codex**, **Antigravity**, **API key**); single
-  borderless credential-proxy trust line with green dot and no em dash;
-  streamlined Claude code-paste modal (no separate credential name prompt);
-  Codex device-code modal; API key modal; **Finish setup** and **Skip for
-  now**.
+  borderless credential-proxy trust line with green dot and no em dash; each
+  button opening the exact same shared credential dialog used in Settings →
+  Credentials inline over Step 5 without navigating away to
+  `/settings/credentials/`: **Connect Claude** (`#add-claude-subscription-token`
+  `claude setup-token` paste), **Connect Codex** (`#connect-codex` inline SSE
+  device-code modal), **Connect Antigravity** (`#add-antigravity-sign-in` 2-step
+  Google sign-in code-paste modal), and **Add key** (provider chooser opening
+  the shared Anthropic / OpenAI / Gemini API key dialogs); saving any credential
+  returns directly to `/{slug}/onboarding/ai` showing `Connected` / `Key saved`
+  so additional providers can still be connected before clicking **Continue** or
+  **Skip for now**.
 - **Driving it:**
-  1. Connect a synthetic API key (or real Claude/Codex/Antigravity sign-in) and
-     press **Finish setup**, or press **Skip for now**.
-- **Proof:** any credential connected in Step 5 is automatically bound to the
-  user's `default` credential profile, `users.onboarding_completed_at` is set,
-  and the browser lands on `/{slug}/` without the onboarding overlay.
+  1. Connect a synthetic API key or Claude token (or real Codex/Antigravity
+     sign-in) through the inline dialog on Step 5, confirm it returns to
+     `/{slug}/onboarding/ai` with `Connected` / `Key saved` without leaving
+     onboarding, and press **Continue** (or **Skip for now**).
+- **Proof:** every credential dialog on Step 5 renders the shared Settings →
+  Credentials dialog component inline, saves without leaving onboarding, and
+  **Continue** advances to `/{slug}/onboarding/cli`.
 - **Gotchas:** real Claude, Codex, and Antigravity sign-ins require a human
-  account; API key enrollment proves the modal and auto-profile binding path
-  with a synthetic key.
+  account; API key and Claude token enrollment prove the shared inline modal
+  path with synthetic values.
 - **Observed:** not yet observed.
 
 ## 6. `onboarding-cli`: install the Codewire CLI

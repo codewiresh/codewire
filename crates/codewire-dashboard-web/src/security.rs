@@ -17,6 +17,7 @@ const CSRF_COOKIE_NAME: &str = "codewire_ssr_csrf";
 const LEGACY_CSRF_COOKIE_NAME: &str = "codewire_csrf";
 const CSRF_TOKEN_BYTES: usize = 32;
 const GITHUB_APP_AUTHORIZATION_COOKIE: &str = "codewire_github_app_authorization";
+const ONBOARDING_GITHUB_RETURN_COOKIE: &str = "codewire_onboarding_github_return";
 const GITHUB_APP_AUTHORIZATION_PATH: &str = "/api/v1/github/oauth/";
 const GITHUB_APP_COOKIE_VERSION: u8 = 1;
 const GITHUB_APP_NAVIGATION_COOKIE_VERSION: u8 = 2;
@@ -290,6 +291,41 @@ pub(crate) fn clear_github_app_authorization_cookie(public_origin: &str) -> Stri
         0,
     )
     .expect("static GitHub App authorization cookie")
+}
+
+/// Short-lived navigation marker set when GitHub App authorization starts from
+/// onboarding Step 4 so a GitHub App installation Setup URL return or expired
+/// callback error routes back to `/{slug}/onboarding/code` instead of Settings.
+pub(crate) fn onboarding_github_return_cookie(
+    public_origin: &str,
+    org_slug: &str,
+) -> Option<String> {
+    if !crate::view::valid_organization_slug(org_slug) {
+        return None;
+    }
+    lax_scoped_secret_cookie(
+        public_origin,
+        ONBOARDING_GITHUB_RETURN_COOKIE,
+        org_slug,
+        "/",
+        10 * 60,
+    )
+}
+
+pub(crate) fn onboarding_github_return_slug(headers: &HeaderMap) -> Option<&str> {
+    unique_cookie_value(headers, ONBOARDING_GITHUB_RETURN_COOKIE)
+        .filter(|slug| crate::view::valid_organization_slug(slug))
+}
+
+pub(crate) fn clear_onboarding_github_return_cookie(public_origin: &str) -> String {
+    lax_scoped_secret_cookie(
+        public_origin,
+        ONBOARDING_GITHUB_RETURN_COOKIE,
+        "deleted",
+        "/",
+        0,
+    )
+    .expect("static onboarding GitHub return cookie")
 }
 
 pub(crate) fn csrf_cookie(public_origin: &str, token: &str) -> String {

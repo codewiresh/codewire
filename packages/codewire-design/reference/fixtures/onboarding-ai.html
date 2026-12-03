@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bring your AI subscription · Codewire</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/settings.css">
+    <link rel="stylesheet" href="../../routes/onboarding.css">
+    <script src="../../dashboard.js" defer></script>
+  </head>
+  <body class="cw-body cw-onboarding-body" data-route="onboarding-ai" data-dashboard-app>
+    <div class="cw-onboarding-backdrop" aria-hidden="true">
+      <aside class="cw-onboarding-backdrop-side">
+        <div class="cw-onboarding-skel cw-onboarding-skel--med"></div>
+        <div class="cw-onboarding-skel cw-onboarding-skel--wide"></div>
+      </aside>
+      <div class="cw-onboarding-backdrop-main">
+        <div class="cw-onboarding-backdrop-top">
+          <div class="cw-onboarding-skel cw-onboarding-skel--med"></div>
+          <div class="cw-onboarding-skel cw-onboarding-skel--pill"></div>
+        </div>
+      </div>
+    </div>
+    <div class="cw-onboarding-scrim" aria-hidden="true"></div>
+    <main class="cw-onboarding-canvas">
+      <div class="cw-onboarding-wordmark" aria-label="Codewire">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89" role="img" aria-hidden="true"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg>
+      </div>
+      <section class="cw-onboarding-shell" aria-labelledby="onboarding-ai-title">
+        <form class="cw-onboarding-close" method="post" action="/onboarding/_actions/dismiss">
+          <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+          <button class="cw-icon-button" type="submit" aria-label="Close onboarding" title="Close onboarding">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg>
+          </button>
+        </form>
+        <header class="cw-onboarding-header">
+          <h1 id="onboarding-ai-title">Bring your AI subscription</h1>
+          <p class="cw-onboarding-subtitle">Connect Claude, Codex, or Antigravity to run agents on the plan you already pay for. Connected accounts are added to your default profile.</p>
+        </header>
+        <p class="cw-onboarding-trust">
+          <span class="cw-onboarding-trust-dot" aria-hidden="true"></span>
+          <span>Protected by Codewire’s credential proxy. Sandboxes never see your keys.</span>
+        </p>
+        <div class="cw-onboarding-providers">
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Claude</h2>
+              <p class="cw-onboarding-provider-desc">Use your Claude Pro or Max subscription with Claude Code.</p>
+            </div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-claude-subscription-token">
+              <input type="hidden" name="dialog" value="add-claude-subscription-token">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-claude-subscription-token" aria-haspopup="dialog" aria-controls="add-claude-subscription-token">
+                <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-claude"/></svg>
+                <span>Connect Claude</span>
+              </button>
+            </form>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">ChatGPT Codex</h2>
+              <p class="cw-onboarding-provider-desc">Use your ChatGPT subscription for Codex agents.</p>
+            </div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#connect-codex">
+              <input type="hidden" name="dialog" value="connect-codex">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-codex" aria-haspopup="dialog" aria-controls="connect-codex">
+                <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-openai"/></svg>
+                <span>Connect Codex</span>
+              </button>
+            </form>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">Antigravity</h2>
+              <p class="cw-onboarding-provider-desc">Use your Google Antigravity subscription for agy agents.</p>
+            </div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-antigravity-sign-in">
+              <input type="hidden" name="dialog" value="add-antigravity-sign-in">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-antigravity-sign-in" aria-haspopup="dialog" aria-controls="add-antigravity-sign-in">
+                <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-antigravity"/></svg>
+                <span>Connect Antigravity</span>
+              </button>
+            </form>
+          </div>
+          <div class="cw-onboarding-provider-row">
+            <div>
+              <h2 class="cw-onboarding-provider-title">API key</h2>
+              <p class="cw-onboarding-provider-desc">Bring an Anthropic, OpenAI, or Gemini API key instead.</p>
+            </div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-api-key">
+              <input type="hidden" name="dialog" value="add-api-key">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key">
+                <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-key"/></svg>
+                <span>Add key</span>
+              </button>
+            </form>
+          </div>
+        </div>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="onboarding.html">Continue</a>
+        <div class="cw-onboarding-skip">
+          <a class="cw-link-button" href="onboarding.html">Skip for now</a>
+        </div>
+      </section>
+      <nav class="cw-onboarding-stepper" aria-label="Step 5 of 6">
+        <a class="cw-onboarding-step-dot" href="onboarding.html" aria-label="Step 1: Name your organization" data-state="done"></a>
+        <a class="cw-onboarding-step-dot" href="onboarding-plan.html" aria-label="Step 2: Choose a plan" data-state="done"></a>
+        <a class="cw-onboarding-step-dot" href="setup-two-factor.html" aria-label="Step 3: Secure your account" data-state="done"></a>
+        <a class="cw-onboarding-step-dot" href="onboarding-code.html" aria-label="Step 4: Connect GitHub, Git, and SSH" data-state="done"></a>
+        <a class="cw-onboarding-step-dot" href="onboarding-ai.html" aria-label="Step 5: Bring your AI subscription" data-state="current" aria-current="step"></a>
+        <a class="cw-onboarding-step-dot" href="onboarding.html" aria-label="Step 6: Install the CLI"></a>
+      </nav>
+    </main>
+    <footer class="cw-onboarding-footer" aria-label="Account actions">
+      <div class="cw-onboarding-footer-links">
+        <a href="login.html">Sign out</a>
+        <a class="cw-onboarding-danger" href="settings-delete-account.html">Delete account</a>
+      </div>
+      <div>Signed in as example@codewire.test</div>
+    </footer>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-claude-subscription-token" aria-labelledby="add-claude-subscription-token-title">
+      <header class="cw-dialog-header">
+        <h2 id="add-claude-subscription-token-title">Connect Claude (token)</h2>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+      </header>
+      <div class="cw-dialog-body">
+        <p>Run <code>claude setup-token</code>, then paste the token here.</p>
+        <p class="cw-settings-muted">Requires a Claude Pro, Max, Team or Enterprise plan. Codewire records an expiry one year from when you add the token. It stays in Codewire and is never delivered to a Sandbox.</p>
+        <form data-dirty-guard id="add-claude-subscription-token-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/claude-subscription-token/add?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><div class="cw-field"><label class="cw-label" for="claude-subscription-token-name">Credential name</label><input class="cw-input" id="claude-subscription-token-name" name="name" autofocus maxlength="256" required></div><div class="cw-field"><label class="cw-label" for="claude-subscription-token-value">Token</label><input class="cw-input" id="claude-subscription-token-value" name="token" type="password" data-dialog-private maxlength="1024" autocomplete="new-password" autocapitalize="none" spellcheck="false" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="add-claude-subscription-token-form">Add token</button></footer>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="connect-codex" aria-labelledby="connect-codex-title">
+      <header class="cw-dialog-header">
+        <h2 id="connect-codex-title">Connect Codex</h2>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+      </header>
+      <div class="cw-dialog-body">
+        <p>Name this credential, then approve it in OpenAI with a one-time code.</p>
+        <p class="cw-settings-muted">Enable device code authorization for Codex in <a href="https://chatgpt.com/#settings/Security" target="_blank" rel="noopener noreferrer">ChatGPT Security settings</a> first; a workspace admin may need to allow it.</p>
+        <form data-dirty-guard data-device-enrollment id="connect-codex-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/oauth/enroll?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="provider" value="codex"><div class="cw-field"><label class="cw-label" for="oauth-name">Credential name</label><input class="cw-input" id="oauth-name" name="name" autofocus maxlength="256" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="connect-codex-form">Connect Codex</button></footer>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-antigravity-sign-in" aria-labelledby="add-antigravity-sign-in-title">
+      <header class="cw-dialog-header">
+        <h2 id="add-antigravity-sign-in-title">Connect Antigravity</h2>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+      </header>
+      <div class="cw-dialog-body">
+        <form data-dirty-guard id="add-antigravity-sign-in-start-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/antigravity-sign-in/start?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><div class="cw-field"><label class="cw-label" for="add-antigravity-sign-in-name">Credential name</label><input class="cw-input" id="add-antigravity-sign-in-name" name="name" autofocus maxlength="256" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="add-antigravity-sign-in-start-form">Continue</button></footer>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-api-key" aria-labelledby="add-api-key-title">
+      <header class="cw-dialog-header">
+        <h2 id="add-api-key-title">Add API key</h2>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+      </header>
+      <div class="cw-dialog-body">
+        <p class="cw-settings-muted">Choose a provider API key to save.</p>
+        <ul class="cw-credential-types" aria-label="API key provider">
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-anthropic-key-name">Anthropic API key</strong><span id="onboarding-anthropic-key-desc">Use an Anthropic API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-anthropic-api-key"><input type="hidden" name="dialog" value="add-anthropic-api-key"><button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-anthropic-api-key" aria-haspopup="dialog" aria-controls="add-anthropic-api-key" aria-describedby="onboarding-anthropic-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-claude"/></svg><span>Add Anthropic key</span></button></form>
+          </li>
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-openai-key-name">OpenAI API key</strong><span id="onboarding-openai-key-desc">Use an OpenAI API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-openai-api-key"><input type="hidden" name="dialog" value="add-openai-api-key"><button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-openai-api-key" aria-haspopup="dialog" aria-controls="add-openai-api-key" aria-describedby="onboarding-openai-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-openai"/></svg><span>Add OpenAI key</span></button></form>
+          </li>
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-gemini-key-name">Gemini API key</strong><span id="onboarding-gemini-key-desc">Use a Gemini API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-gemini-api-key"><input type="hidden" name="dialog" value="add-gemini-api-key"><button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-gemini-api-key" aria-haspopup="dialog" aria-controls="add-gemini-api-key" aria-describedby="onboarding-gemini-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-gemini"/></svg><span>Add Gemini key</span></button></form>
+          </li>
+        </ul>
+      </div>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-anthropic-api-key" aria-labelledby="add-anthropic-api-key-title">
+      <header class="cw-dialog-header">
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-api-key"><input type="hidden" name="dialog" value="add-api-key"><button class="cw-button cw-button--ghost cw-dialog-back" type="submit" data-dialog-back data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></button></form>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+        <h2 id="add-anthropic-api-key-title">Add Anthropic API key</h2>
+      </header>
+      <div class="cw-dialog-body">
+        <p>The key is sent once to the credential authority and is never shown again.</p>
+        <form data-dirty-guard id="add-anthropic-api-key-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/api-key/add?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="provider" value="anthropic"><div class="cw-field"><label class="cw-label" for="anthropic-api-key-name">Credential name</label><input class="cw-input" id="anthropic-api-key-name" name="name" autofocus maxlength="256" required></div><div class="cw-field"><label class="cw-label" for="anthropic-api-key-value">API key</label><input class="cw-input" id="anthropic-api-key-value" name="value" type="password" data-dialog-private maxlength="1024" autocomplete="new-password" autocapitalize="none" spellcheck="false" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="add-anthropic-api-key-form">Add API key</button></footer>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-openai-api-key" aria-labelledby="add-openai-api-key-title">
+      <header class="cw-dialog-header">
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-api-key"><input type="hidden" name="dialog" value="add-api-key"><button class="cw-button cw-button--ghost cw-dialog-back" type="submit" data-dialog-back data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></button></form>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+        <h2 id="add-openai-api-key-title">Add OpenAI API key</h2>
+      </header>
+      <div class="cw-dialog-body">
+        <p>The key is sent once to the credential authority and is never shown again.</p>
+        <form data-dirty-guard id="add-openai-api-key-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/api-key/add?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="provider" value="openai"><div class="cw-field"><label class="cw-label" for="openai-api-key-name">Credential name</label><input class="cw-input" id="openai-api-key-name" name="name" autofocus maxlength="256" required></div><div class="cw-field"><label class="cw-label" for="openai-api-key-value">API key</label><input class="cw-input" id="openai-api-key-value" name="value" type="password" data-dialog-private maxlength="1024" autocomplete="new-password" autocapitalize="none" spellcheck="false" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="add-openai-api-key-form">Add API key</button></footer>
+    </dialog>
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-gemini-api-key" aria-labelledby="add-gemini-api-key-title">
+      <header class="cw-dialog-header">
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html#add-api-key"><input type="hidden" name="dialog" value="add-api-key"><button class="cw-button cw-button--ghost cw-dialog-back" type="submit" data-dialog-back data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></button></form>
+        <form class="cw-dialog-launcher" method="get" action="onboarding-ai.html"><button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></form>
+        <h2 id="add-gemini-api-key-title">Add Gemini API key</h2>
+      </header>
+      <div class="cw-dialog-body">
+        <p>The key is sent once to the credential authority and is never shown again.</p>
+        <form data-dirty-guard id="add-gemini-api-key-form" class="cw-form" method="post" action="/settings/credentials/_actions/credentials/api-key/add?onboarding=ai&amp;org=example-org"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"><input type="hidden" name="provider" value="google"><div class="cw-field"><label class="cw-label" for="gemini-api-key-name">Credential name</label><input class="cw-input" id="gemini-api-key-name" name="name" autofocus maxlength="256" required></div><div class="cw-field"><label class="cw-label" for="gemini-api-key-value">API key</label><input class="cw-input" id="gemini-api-key-value" name="value" type="password" data-dialog-private maxlength="1024" autocomplete="new-password" autocapitalize="none" spellcheck="false" required></div></form>
+      </div>
+      <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="add-gemini-api-key-form">Add API key</button></footer>
+    </dialog>
+  </body>
+</html>

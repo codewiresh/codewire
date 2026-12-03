@@ -136,6 +136,7 @@
 }
 
 dialog.cw-dialog {
+  max-width: calc(100vw - var(--space-8));
   padding: 0;
   margin: auto;
   color: var(--fg-primary);
@@ -143,6 +144,17 @@ dialog.cw-dialog {
 
 dialog.cw-dialog::backdrop {
   background: var(--backdrop);
+}
+
+/* A modal card dialog leaves the top layer while Stripe opens a 3DS bank
+   confirmation above it; keep it fixed and centered in the mid-layer so the
+   stack stays page (bottom) -> backdrop (80) -> dialog (81) -> 3DS (top). */
+dialog.cw-dialog[data-card-confirming="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 81;
+  height: fit-content;
+  margin: auto;
 }
 
 dialog.cw-discard-dialog {

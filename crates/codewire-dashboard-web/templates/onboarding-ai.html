@@ -7,9 +7,12 @@
     <title>Bring your AI subscription · Codewire</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
   </head>
-  <body class="cw-body cw-onboarding-body" data-route="onboarding-ai">
+  <body class="cw-body cw-onboarding-body" data-route="onboarding-ai" data-dashboard-app>
     {% include "onboarding-backdrop.html" %}
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-ai-title">
         {% include "onboarding-close.html" %}
@@ -17,6 +20,9 @@
           <h1 id="onboarding-ai-title">Bring your AI subscription</h1>
           <p class="cw-onboarding-subtitle">Connect Claude, Codex, or Antigravity to run agents on the plan you already pay for. Connected accounts are added to your default profile.</p>
         </header>
+
+        {% if !message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ message }}</div>{% endif %}
+        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
 
         <p class="cw-onboarding-trust">
           <span class="cw-onboarding-trust-dot" aria-hidden="true"></span>
@@ -32,10 +38,13 @@
             {% if claude_connected %}
             <span class="cw-badge" data-tone="success">Connected</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal&amp;dialog=add-claude-subscription-token">
-              <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-claude"/></svg>
-              <span>Connect Claude</span>
-            </a>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-claude-subscription-token">
+              <input type="hidden" name="dialog" value="add-claude-subscription-token">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-claude-subscription-token" aria-haspopup="dialog" aria-controls="add-claude-subscription-token">
+                <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-claude"/></svg>
+                <span>Connect Claude</span>
+              </button>
+            </form>
             {% endif %}
           </div>
 
@@ -47,10 +56,13 @@
             {% if codex_connected %}
             <span class="cw-badge" data-tone="success">Connected</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">
-              <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-openai"/></svg>
-              <span>Connect Codex</span>
-            </a>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#connect-codex">
+              <input type="hidden" name="dialog" value="connect-codex">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-codex" aria-haspopup="dialog" aria-controls="connect-codex">
+                <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-openai"/></svg>
+                <span>Connect Codex</span>
+              </button>
+            </form>
             {% endif %}
           </div>
 
@@ -62,10 +74,13 @@
             {% if antigravity_connected %}
             <span class="cw-badge" data-tone="success">Connected</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">
-              <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-antigravity"/></svg>
-              <span>Connect Antigravity</span>
-            </a>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-antigravity-sign-in">
+              <input type="hidden" name="dialog" value="add-antigravity-sign-in">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-antigravity-sign-in" aria-haspopup="dialog" aria-controls="add-antigravity-sign-in">
+                <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-antigravity"/></svg>
+                <span>Connect Antigravity</span>
+              </button>
+            </form>
             {% endif %}
           </div>
 
@@ -77,10 +92,13 @@
             {% if api_key_connected %}
             <span class="cw-badge" data-tone="success">Key saved</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">
-              <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
-              <span>Add key</span>
-            </a>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-api-key">
+              <input type="hidden" name="dialog" value="add-api-key">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key">
+                <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
+                <span>Add key</span>
+              </button>
+            </form>
             {% endif %}
           </div>
         </div>
@@ -91,5 +109,46 @@
         </div>
       </section>
     {% include "onboarding-footer.html" %}
+    {% let dialog_close_action = format!("/{}/onboarding/ai", self.chrome.org_slug) %}
+    {% let dialog_back_target = "" %}
+    {% let api_key_back_target = "add-api-key" %}
+    {% include "credential-dialog-claude-token.html" %}
+    {% include "credential-dialog-codex.html" %}
+    {% include "credential-dialog-antigravity.html" %}
+    <dialog class="cw-dialog cw-credential-dialog" data-dialog id="add-api-key" aria-labelledby="add-api-key-title"{% if page.active_dialog == "add-api-key" %} data-dialog-auto-open{% endif %}>
+      <header class="cw-dialog-header">
+        <h2 id="add-api-key-title">Add API key</h2>
+        <form class="cw-dialog-launcher" method="get" action="{{ dialog_close_action }}">
+          <button class="cw-icon-button cw-dialog-close" type="submit" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+        </form>
+      </header>
+      <div class="cw-dialog-body">
+        <p class="cw-settings-muted">Choose a provider API key to save.</p>
+        <ul class="cw-credential-types" aria-label="API key provider">
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-anthropic-key-name">Anthropic API key</strong><span id="onboarding-anthropic-key-desc">Use an Anthropic API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="{{ dialog_close_action }}#add-anthropic-api-key">
+              <input type="hidden" name="dialog" value="add-anthropic-api-key">
+              <button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-anthropic-api-key" aria-haspopup="dialog" aria-controls="add-anthropic-api-key" aria-describedby="onboarding-anthropic-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-claude"/></svg><span>Add Anthropic key</span></button>
+            </form>
+          </li>
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-openai-key-name">OpenAI API key</strong><span id="onboarding-openai-key-desc">Use an OpenAI API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="{{ dialog_close_action }}#add-openai-api-key">
+              <input type="hidden" name="dialog" value="add-openai-api-key">
+              <button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-openai-api-key" aria-haspopup="dialog" aria-controls="add-openai-api-key" aria-describedby="onboarding-openai-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-openai"/></svg><span>Add OpenAI key</span></button>
+            </form>
+          </li>
+          <li class="cw-credential-choice">
+            <div><strong id="onboarding-gemini-key-name">Gemini API key</strong><span id="onboarding-gemini-key-desc">Use a Gemini API key for model access.</span></div>
+            <form class="cw-dialog-launcher" method="get" action="{{ dialog_close_action }}#add-gemini-api-key">
+              <input type="hidden" name="dialog" value="add-gemini-api-key">
+              <button class="cw-button cw-button--outline cw-button--small" type="submit" data-dialog-open="add-gemini-api-key" aria-haspopup="dialog" aria-controls="add-gemini-api-key" aria-describedby="onboarding-gemini-key-desc"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-gemini"/></svg><span>Add Gemini key</span></button>
+            </form>
+          </li>
+        </ul>
+      </div>
+    </dialog>
+    {% include "credential-dialog-api-keys.html" %}
   </body>
 </html>

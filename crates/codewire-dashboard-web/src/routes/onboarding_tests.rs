@@ -22,7 +22,25 @@ use codewire_proto::codewire::{
 };
 
 use super::*;
-use crate::security::new_csrf_token;
+use crate::{
+    routes::onboarding::credentials::OnboardingCredentialDialogView,
+    security::new_csrf_token,
+    templates::{OnboardingAiTemplate, OnboardingCodeTemplate},
+};
+
+fn empty_dialog_view() -> OnboardingCredentialDialogView {
+    OnboardingCredentialDialogView {
+        active_dialog: String::new(),
+        error: String::new(),
+        csrf_token: "csrf-token".into(),
+        navigation_query: String::new(),
+        retained_name: String::new(),
+        github_install_url: String::new(),
+        github_connection: None,
+        antigravity_sign_in_code: false,
+        antigravity_sign_in_url: String::new(),
+    }
+}
 
 #[derive(Default)]
 struct MockBackend {
@@ -423,9 +441,10 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
             4,
             OnboardingCodeTemplate {
                 chrome: &c4,
+                page: &empty_dialog_view(),
                 github_connected: false,
                 ssh_connected: false,
-                error: "",
+                message: "",
             }
             .render()
             .unwrap(),
@@ -434,10 +453,12 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
             5,
             OnboardingAiTemplate {
                 chrome: &c5,
+                page: &empty_dialog_view(),
                 claude_connected: false,
                 codex_connected: false,
                 antigravity_connected: false,
                 api_key_connected: false,
+                message: "",
             }
             .render()
             .unwrap(),
@@ -512,9 +533,10 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
     };
     let step4_html = OnboardingCodeTemplate {
         chrome: &skipped_2fa,
+        page: &empty_dialog_view(),
         github_connected: false,
         ssh_connected: false,
-        error: "",
+        message: "",
     }
     .render()
     .unwrap();
@@ -1107,21 +1129,66 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
         .unwrap()
         .to_owned();
 
-    // 3. GitHub callback returns directly to /example-org/onboarding/code.
+    let return_cookie = auth
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("codewire_onboarding_github_return="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 3. GitHub callback returns directly to /example-org/onboarding/code with confirmation.
     let callback = client
         .get(format!(
             "{web_origin}/api/v1/github/oauth/callback?code=gh-code-123&state={oauth_state}"
         ))
-        .header(header::COOKIE, format!("{cookie}; {auth_cookie}"))
+        .header(
+            header::COOKIE,
+            format!("{cookie}; {auth_cookie}; {return_cookie}"),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(callback.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         callback.headers()[header::LOCATION],
-        "/example-org/onboarding/code"
+        "/example-org/onboarding/code?message=github-app-connected"
     );
     assert_eq!(backend.github_complete_calls.load(Ordering::SeqCst), 1);
+
+    // 4. GitHub App Setup URL return (/settings/credentials/?setup_action=install) routes back to Step 4.
+    let setup_return = client
+        .get(format!(
+            "{web_origin}/settings/credentials/?setup_action=install&installation_id=42"
+        ))
+        .header(header::COOKIE, format!("{cookie}; {return_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_return.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        setup_return.headers()[header::LOCATION],
+        "/example-org/onboarding/code?message=github-app-installed"
+    );
+
+    // 5. Missing/expired callback state returns to Step 4's inline #connect-github dialog instead of Settings.
+    let expired = client
+        .get(format!(
+            "{web_origin}/api/v1/github/oauth/callback?code=gh-code-123&state=wrong-state"
+        ))
+        .header(header::COOKIE, format!("{cookie}; {return_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        expired.headers()[header::LOCATION],
+        "/example-org/onboarding/code?error=github-app-failed&dialog=connect-github"
+    );
 
     web.abort();
     mock.abort();
@@ -1241,9 +1308,14 @@ async fn onboarding_entry_and_dashboard_route_deterministically_from_live_state(
     let ai_html = ai_page_res.text().await.unwrap();
     assert_eq!(ai_html.matches(r#"data-state="done""#).count(), 4);
     assert_eq!(ai_html.matches(r#"data-state="current""#).count(), 1);
+    assert!(ai_html.contains(r#"data-dialog-open="add-claude-subscription-token""#));
+    assert!(ai_html.contains(r#"data-dialog-open="connect-codex""#));
+    assert!(ai_html.contains(r#"data-dialog-open="add-antigravity-sign-in""#));
+    assert!(ai_html.contains(r#"data-dialog-open="add-api-key""#));
     assert!(ai_html.contains(
-        r#"href="/settings/credentials/?scope=personal&amp;dialog=add-claude-subscription-token""#
+        r#"action="/settings/credentials/_actions/credentials/claude-subscription-token/add?onboarding=ai&#38;org=example-org""#
     ));
+    assert!(!ai_html.contains(r#"href="/settings/credentials/"#));
     assert!(!ai_html.contains("add-claude-sign-in"));
 
     // POST /{slug}/onboarding/_actions/complete lands on /example-org/ (real 200 OK route, NOT /sandboxes/).
@@ -1375,4 +1447,97 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(waiting.contains("Email confirmed"));
     assert!(waiting.contains("Waiting for activation"));
     assert!(waiting.contains("Go to Dashboard"));
+}
+
+#[tokio::test]
+async fn onboarding_inline_credential_actions_stay_inside_onboarding() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(true),
+        billing_enabled: AtomicBool::new(true),
+        has_active_plan: AtomicBool::new(true),
+        two_factor_enabled: AtomicBool::new(true),
+        has_github: AtomicBool::new(false),
+        has_ai: AtomicBool::new(false),
+        onboarding_completed: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let (_, origin, mock) = spawn_mock_with_github(backend.clone(), "", "").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Submitting an invalid Claude token from Step 5 re-renders Step 5 in place
+    // with the shared dialog reopened and the credential name retained.
+    let res = client
+        .post(format!(
+            "{web_origin}/settings/credentials/_actions/credentials/claude-subscription-token/add?onboarding=ai&org=example-org"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}&name=work-claude&token=short"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = res.text().await.unwrap();
+    assert!(body.contains(r#"data-route="onboarding-ai""#));
+    assert!(body.contains(
+        r#"id="add-claude-subscription-token" aria-labelledby="add-claude-subscription-token-title" data-dialog-auto-open"#
+    ));
+    assert!(body.contains(r#"value="work-claude""#));
+    assert!(body.contains("claude setup-token"));
+
+    // Submitting an invalid SSH import from Step 4 re-renders Step 4 in place.
+    let ssh_res = client
+        .post(format!(
+            "{web_origin}/settings/credentials/_actions/credentials/ssh/import?onboarding=code&org=example-org"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}&name=laptop-key&private_key="))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssh_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let ssh_body = ssh_res.text().await.unwrap();
+    assert!(ssh_body.contains(r#"data-route="onboarding-code""#));
+    assert!(
+        ssh_body.contains(
+            r#"id="import-ssh" aria-labelledby="import-ssh-title" data-dialog-auto-open"#
+        )
+    );
+    assert!(ssh_body.contains(r#"value="laptop-key""#));
+
+    web.abort();
+    mock.abort();
 }

@@ -1090,10 +1090,17 @@ if (app) {
     dialog.querySelector(".cw-alert--error")?.setAttribute("role", "alert");
     again.focus({ preventScroll: true });
   };
+  const isSafeEnrollmentLocation = (location) => typeof location === "string" && (
+    location.startsWith("/settings/credentials/") ||
+    /^\/[a-z0-9][a-z0-9-]{0,62}\/onboarding\/(?:code|ai)(?:\?|$)/.test(location)
+  );
   const handle = (dialog, form, name, data) => {
     if (name === "challenge") return showChallenge(dialog, form, data) ? "continue" : "invalid";
-    if (name === "connected" && typeof data.location === "string" && data.location.startsWith("/settings/credentials/")) {
-      view(dialog, "connected", element("p", "cw-alert cw-alert--success", "Connected. Updating Credentials…"));
+    if (name === "connected" && isSafeEnrollmentLocation(data.location)) {
+      const status = data.location.startsWith("/settings/credentials/")
+        ? "Connected. Updating Credentials…"
+        : "Connected. Returning to setup…";
+      view(dialog, "connected", element("p", "cw-alert cw-alert--success", status));
       window.location.assign(data.location);
       return "done";
     }

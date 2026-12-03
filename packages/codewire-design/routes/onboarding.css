@@ -490,10 +490,8 @@ a.cw-onboarding-step-dot:hover {
 
 .cw-onboarding-providers {
   margin-bottom: var(--space-5);
-  overflow: hidden;
-  border: var(--border-width) solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface);
+  border-top: var(--border-width) solid var(--border-subtle);
+  border-bottom: var(--border-width) solid var(--border-subtle);
 }
 
 .cw-onboarding-provider-row {
@@ -501,7 +499,7 @@ a.cw-onboarding-step-dot:hover {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-4);
+  padding: var(--space-4) 0;
   border-bottom: var(--border-width) solid var(--border-subtle);
 }
 
@@ -529,7 +527,7 @@ a.cw-onboarding-step-dot:hover {
   height: var(--avatar-size);
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-base);
+  background: var(--bg-surface);
   color: var(--fg-primary);
 }
 

@@ -24,8 +24,9 @@ use crate::{
         error_page, login_redirect, redirect, render_credential_settings_page, two_factor_redirect,
     },
     security::{
-        GitHubAppNavigation, canonical_cookie, clear_github_app_authorization_cookie, csrf_cookie,
-        github_app_authorization_continuation, github_app_authorization_cookie, new_csrf_token,
+        GitHubAppNavigation, canonical_cookie, clear_github_app_authorization_cookie,
+        clear_onboarding_github_return_cookie, csrf_cookie, github_app_authorization_continuation,
+        github_app_authorization_cookie, new_csrf_token, onboarding_github_return_slug,
         page_csrf_token, with_csrf_cookie, with_response_cookie,
     },
     server_timing::ServerTiming,
@@ -43,8 +44,13 @@ use crate::{
 
 pub(super) mod antigravity_sign_in;
 pub(super) mod claude_sign_in;
+pub(crate) mod feedback;
 mod lifecycle;
 mod profiles;
+use super::onboarding::credentials::{
+    InPlaceDialogState, OnboardingReturn, render_in_place_for_onboarding,
+};
+use feedback::{approved_error, approved_message};
 pub(super) use lifecycle::{delete_credential_action, revoke_credential_action};
 pub(super) use profiles::{create_profile_action, update_profile_action};
 
@@ -52,17 +58,21 @@ const PATH: &str = "/settings/credentials/";
 pub(super) const GITHUB_APP_CALLBACK_PATH: &str = "/api/v1/github/oauth/callback";
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct QueryParameters {
+pub(crate) struct QueryParameters {
     #[serde(skip)]
     draft: DraftReturn,
     #[serde(default)]
     org: String,
+    #[serde(default, rename = "onboarding")]
+    onboarding_step: String,
+    #[serde(skip)]
+    onboarding: OnboardingReturn,
     #[serde(default)]
-    message: String,
+    pub(crate) message: String,
     #[serde(default)]
-    error: String,
+    pub(crate) error: String,
     #[serde(default)]
-    dialog: String,
+    pub(crate) dialog: String,
     /// What GitHub says just happened when it returns the person to the
     /// App's Setup URL (#2712). Only `install` and `update` are recognized,
     /// and each maps to a fixed, neutral message: anyone can craft this link,
@@ -88,6 +98,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CredentialQuery {
             exact @ DraftReturn::Exact(_) => exact,
             _ => DraftReturn::NoRequest,
         };
+        query.onboarding = OnboardingReturn::parse(&query.onboarding_step, &query.org);
         Ok(Self(query))
     }
 }
@@ -109,6 +120,19 @@ pub(super) async fn page(
     headers: HeaderMap,
     CredentialQuery(query): CredentialQuery,
 ) -> Response {
+    if let Some(slug) = onboarding_github_return_slug(&headers)
+        && matches!(query.setup_action.as_str(), "install" | "update")
+    {
+        let msg = if query.setup_action == "update" {
+            "github-permissions-updated"
+        } else {
+            "github-app-installed"
+        };
+        return with_response_cookie(
+            redirect(format!("/{slug}/onboarding/code?message={msg}"), &headers),
+            clear_onboarding_github_return_cookie(&state.public_origin),
+        );
+    }
     render_page(&state, &headers, &query, None).await
 }
 
@@ -134,6 +158,23 @@ async fn render_page(
     query: &QueryParameters,
     rejected: Option<RejectedAddition<'_>>,
 ) -> Response {
+    if query.onboarding != OnboardingReturn::None {
+        let in_place = rejected.as_ref().map(|r| InPlaceDialogState {
+            dialog: r.dialog,
+            error: r.error,
+            retained_name: if valid_credential_name(r.name) {
+                r.name
+            } else {
+                ""
+            },
+            antigravity_authorize_url: r.antigravity_sign_in.as_ref().map(|s| s.authorize_url),
+        });
+        if let Some(response) =
+            render_in_place_for_onboarding(state, headers, &query.onboarding, query, in_place).await
+        {
+            return response;
+        }
+    }
     let continuation = page_path(query);
     let mut timing = ServerTiming::start();
     let dashboard =
@@ -800,21 +841,31 @@ pub(super) async fn github_app_callback(
             return github_app_callback_response(login_redirect(&continuation, &headers), clear);
         }
     };
+    let onboarding_cookie_org = onboarding_github_return_slug(&headers);
+    let fallback_error = || {
+        if let Some(slug) = onboarding_cookie_org {
+            with_response_cookie(
+                redirect(
+                    format!(
+                        "/{slug}/onboarding/code?error=github-app-failed&dialog=connect-github"
+                    ),
+                    &headers,
+                ),
+                clear_onboarding_github_return_cookie(&state.public_origin),
+            )
+        } else {
+            page_error_redirect("github-app-failed", "connect-github", &context, &headers)
+        }
+    };
     let Ok(Query(query)) = query else {
-        return github_app_callback_response(
-            page_error_redirect("github-app-failed", "connect-github", &context, &headers),
-            clear,
-        );
+        return github_app_callback_response(fallback_error(), clear);
     };
     // Validate the authorization core before optional navigation. Never accept
     // an organization, slug, or return URL from callback query parameters.
     let callback = match github_app_authorization_continuation(&headers, &query.state, &cookie) {
         Some(callback) => callback,
         None => {
-            return github_app_callback_response(
-                page_error_redirect("github-app-failed", "connect-github", &context, &headers),
-                clear,
-            );
+            return github_app_callback_response(fallback_error(), clear);
         }
     };
     let return_to_onboarding = callback
@@ -849,7 +900,10 @@ pub(super) async fn github_app_callback(
         .unwrap_or_else(|| "connect-github".to_owned());
     let error_redirect = |code: &str| {
         if let Some(slug) = onboarding_org {
-            redirect(format!("/{slug}/onboarding/code?error={code}"), &headers)
+            redirect(
+                format!("/{slug}/onboarding/code?error={code}&dialog=connect-github"),
+                &headers,
+            )
         } else {
             page_error_redirect(code, &dialog, &context, &headers)
         }
@@ -881,7 +935,9 @@ pub(super) async fn github_app_callback(
                     error_redirect(feedback)
                 } else if let Some(slug) = onboarding_org {
                     redirect(
-                        format!("/{slug}/onboarding/code?error=github-app-failed"),
+                        format!(
+                            "/{slug}/onboarding/code?error=github-app-failed&dialog=connect-github"
+                        ),
                         &headers,
                     )
                 } else {
@@ -912,7 +968,10 @@ fn github_connected_response(
     match credentials_connect::GithubPendingPermissions::first_page(pending) {
         Some(url) => redirect(url, headers),
         None => match onboarding_org {
-            Some(slug) => redirect(format!("/{slug}/onboarding/code"), headers),
+            Some(slug) => redirect(
+                format!("/{slug}/onboarding/code?message=github-app-connected"),
+                headers,
+            ),
             None => page_redirect("github-app-connected", false, context, headers),
         },
     }
@@ -1364,6 +1423,7 @@ fn navigation_query(context: &QueryParameters) -> String {
     if let DraftReturn::Exact(id) = &context.draft {
         query.append_pair("creation_draft", id);
     }
+    context.onboarding.append_query(&mut query);
     query.finish()
 }
 
@@ -1377,10 +1437,16 @@ fn page_query(context: &QueryParameters) -> String {
 }
 
 fn page_path(context: &QueryParameters) -> String {
-    format!("{PATH}{}", page_query(context))
+    context
+        .onboarding
+        .base_path()
+        .unwrap_or_else(|| format!("{PATH}{}", page_query(context)))
 }
 
 fn page_feedback_target(context: &QueryParameters, key: &str, code: &str, dialog: &str) -> String {
+    if let Some(target) = context.onboarding.feedback_target(key, code, dialog) {
+        return target;
+    }
     let mut query = url::form_urlencoded::Serializer::new(navigation_query(context));
     query.append_pair(key, code);
     if !dialog.is_empty() {
@@ -1496,102 +1562,6 @@ fn page_error_redirect(
         page_feedback_target(context, "error", code, dialog),
         headers,
     )
-}
-
-fn approved_message(code: &str) -> &'static str {
-    if let Some(message) = lifecycle::github_message(code) {
-        return message;
-    }
-    match code {
-        "identity-saved" => "Git commit identity saved.",
-        "credential-added" => "API key credential added.",
-        "credential-generated" => "SSH identity generated.",
-        "credential-imported" => "SSH identity imported.",
-        "credential-renamed" => "Credential renamed.",
-        "credential-rotated" => "API key credential rotated.",
-        "claude-token-added" => "Claude subscription token added.",
-        "claude-token-replaced" => "Claude subscription token replaced.",
-        "credential-revoked" => "Credential revoked.",
-        "credential-deleted" => "Credential deleted.",
-        "credential-connected" => "Credential connected.",
-        "github-app-connected" => "GitHub connected through the GitHub App.",
-        "github-permissions-updated" => "GitHub permissions updated.",
-        "github-app-installed" => "GitHub App installed.",
-        "profile-created" => "Credential profile created.",
-        "profile-updated" => "Credential profile updated.",
-        "profile-renamed" => "Credential profile renamed.",
-        "profile-deleted" => "Credential profile deleted.",
-        code => {
-            let msg = claude_sign_in::approved_message(code);
-            if msg.is_empty() {
-                antigravity_sign_in::approved_message(code)
-            } else {
-                msg
-            }
-        }
-    }
-}
-
-fn approved_error(code: &str) -> &'static str {
-    if let Some(error) = lifecycle::github_error(code) {
-        return error;
-    }
-    match code {
-        "identity-invalid" => "The Git commit identity submission is invalid or too long.",
-        "identity-request-failed" => {
-            "The Git commit identity change could not be confirmed. Reload before trying again."
-        }
-        "credential-invalid" => "The credential submission is invalid.",
-        "claude-token-invalid" => {
-            "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token."
-        }
-        "credential-conflict" => "The credential changed. Reload and try again.",
-        "credential-in-use" => {
-            "The credential is still referenced by a profile and cannot be deleted."
-        }
-        "credential-uncertain" => {
-            "The credential operation may have completed. Reload and inspect it before retrying."
-        }
-        "credential-request-failed" => "The credential change could not be completed. Try again.",
-        "github-app-unavailable" => {
-            "GitHub App authorization is not configured yet. No credential was changed. Ask an administrator to finish the GitHub App setup."
-        }
-        "github-app-cancelled" => {
-            "GitHub App authorization was cancelled. No credential was changed."
-        }
-        "github-app-rejected" => {
-            "GitHub could not authorize Codewire, so no credential was changed. Ask an administrator to check the Codewire GitHub App settings."
-        }
-        "github-app-failed" => {
-            "This GitHub connection attempt expired or could not be verified. Continue to GitHub to start a new attempt."
-        }
-        "github-app-response-invalid" => {
-            "Codewire could not verify GitHub's response. Try again; if this continues, ask an administrator to check the GitHub App setup. No credential was changed."
-        }
-        "github-app-already-connected" => {
-            "This GitHub account is already connected. Use its Reconnect action to update repository access."
-        }
-        "github-installation-required" => {
-            "Install the Codewire GitHub App for your account or organization, choose \"Only select repositories\" and pick the repositories your Sandboxes need. Then return here and continue with GitHub. No credential was changed."
-        }
-        "profile-invalid" => {
-            "Check the profile name and selected credentials. Use 1–128 lowercase letters, numbers, hyphens, underscores or dots; start and end with a letter or number."
-        }
-        "profile-conflict" => "The credential profile changed. Reload and try again.",
-        "profile-rename-conflict" => {
-            "Another profile already uses that name, or this profile changed. Choose a different name, or reload and try again."
-        }
-        "profile-in-use" => "The credential profile is still in use and cannot be deleted.",
-        "request-failed" => "The credential profile change could not be completed. Try again.",
-        code => {
-            let err = claude_sign_in::approved_error(code);
-            if err.is_empty() {
-                antigravity_sign_in::approved_error(code)
-            } else {
-                err
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -670,19 +670,22 @@ pub(crate) struct OnboardingTwoFactorTemplate<'a> {
 #[template(path = "onboarding-code.html")]
 pub(crate) struct OnboardingCodeTemplate<'a> {
     pub(crate) chrome: &'a OnboardingChrome,
+    pub(crate) page: &'a crate::routes::onboarding::credentials::OnboardingCredentialDialogView,
     pub(crate) github_connected: bool,
     pub(crate) ssh_connected: bool,
-    pub(crate) error: &'a str,
+    pub(crate) message: &'a str,
 }
 
 #[derive(Template)]
 #[template(path = "onboarding-ai.html")]
 pub(crate) struct OnboardingAiTemplate<'a> {
     pub(crate) chrome: &'a OnboardingChrome,
+    pub(crate) page: &'a crate::routes::onboarding::credentials::OnboardingCredentialDialogView,
     pub(crate) claude_connected: bool,
     pub(crate) codex_connected: bool,
     pub(crate) antigravity_connected: bool,
     pub(crate) api_key_connected: bool,
+    pub(crate) message: &'a str,
 }
 
 #[derive(Template)]

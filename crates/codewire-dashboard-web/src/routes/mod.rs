@@ -26,7 +26,7 @@ mod invitations;
 mod live_events;
 mod my_invitations;
 pub(crate) mod network_policies;
-mod onboarding;
+pub(crate) mod onboarding;
 mod organization_context;
 mod organization_governance;
 mod organizations;

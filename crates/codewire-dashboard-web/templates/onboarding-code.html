@@ -7,9 +7,12 @@
     <title>Connect GitHub, Git, and SSH · Codewire</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
   </head>
-  <body class="cw-body cw-onboarding-body" data-route="onboarding-code">
+  <body class="cw-body cw-onboarding-body" data-route="onboarding-code" data-dashboard-app>
     {% include "onboarding-backdrop.html" %}
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-code-title">
         {% include "onboarding-close.html" %}
@@ -17,7 +20,8 @@
           <h1 id="onboarding-code-title">Connect GitHub, Git, and SSH</h1>
           <p class="cw-onboarding-subtitle">Give sandboxes access to clone private repositories and push pull requests.</p>
         </header>
-        {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
+        {% if !message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ message }}</div>{% endif %}
+        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
         <div class="cw-onboarding-providers">
           <div class="cw-onboarding-provider-row">
             <div class="cw-onboarding-provider-left">
@@ -26,15 +30,15 @@
               </div>
               <div>
                 <h2 class="cw-onboarding-provider-title">Connect GitHub</h2>
-                <p class="cw-onboarding-provider-desc">Install the GitHub App to pick repositories and open PRs.</p>
+                <p class="cw-onboarding-provider-desc">Authorize GitHub to access your repositories.</p>
               </div>
             </div>
             {% if github_connected %}
             <span class="cw-badge" data-tone="success">Connected</span>
             {% else %}
-            <form method="post" action="/{{ chrome.org_slug }}/onboarding/code/_actions/github/authorize">
-              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit">Connect GitHub</button>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/code#connect-github">
+              <input type="hidden" name="dialog" value="connect-github">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-github" aria-haspopup="dialog" aria-controls="connect-github">Connect GitHub</button>
             </form>
             {% endif %}
           </div>
@@ -45,14 +49,17 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">Connect Git &amp; SSH</h2>
+                <h2 class="cw-onboarding-provider-title">Create or import SSH key</h2>
                 <p class="cw-onboarding-provider-desc">Works with GitLab, Bitbucket, Forgejo, or any Git host.</p>
               </div>
             </div>
             {% if ssh_connected %}
             <span class="cw-badge" data-tone="success">Key added</span>
             {% else %}
-            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="/settings/credentials/?scope=personal">Add SSH key</a>
+            <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/code#add-ssh">
+              <input type="hidden" name="dialog" value="add-ssh">
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-ssh" aria-haspopup="dialog" aria-controls="add-ssh">Add SSH key</button>
+            </form>
             {% endif %}
           </div>
         </div>
@@ -63,5 +70,10 @@
         </div>
       </section>
     {% include "onboarding-footer.html" %}
+    {% let dialog_close_action = format!("/{}/onboarding/code", self.chrome.org_slug) %}
+    {% let dialog_back_target = "" %}
+    {% let github_authorize_action = format!("/{}/onboarding/code/_actions/github/authorize", self.chrome.org_slug) %}
+    {% include "credential-dialog-github.html" %}
+    {% include "credential-dialog-ssh.html" %}
   </body>
 </html>

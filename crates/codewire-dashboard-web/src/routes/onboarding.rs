@@ -16,6 +16,7 @@ use axum::{
 };
 
 mod activation;
+pub(crate) mod credentials;
 
 pub(super) use activation::{
     ONBOARDING_WELCOME_PATH, cli_page, cli_status, skip_plan_action, waiting_page, welcome_page,
@@ -32,19 +33,19 @@ use crate::{
     error::WebError,
     raw_auth::{post_json, post_json_with_origin},
     response::{
-        error_page, login_redirect, redirect, render_billing_page, render_credential_settings_page,
-        render_page, render_template, safe_auth_continuation, two_factor_redirect,
+        error_page, login_redirect, redirect, render_billing_page, render_page, render_template,
+        safe_auth_continuation, two_factor_redirect,
     },
     routes::{ONBOARDING_WORKSPACE_PATH, authentication::totp_qr_svg},
     security::{
         GitHubAppNavigation, canonical_cookie, csrf_cookie, github_app_authorization_cookie,
-        new_csrf_token, page_csrf_token, request_has_same_origin, valid_csrf_token,
-        with_csrf_cookie, with_response_cookie,
+        new_csrf_token, onboarding_github_return_cookie, page_csrf_token, request_has_same_origin,
+        valid_csrf_token, with_csrf_cookie, with_response_cookie,
     },
     state::AppState,
     templates::{
-        OnboardingAiTemplate, OnboardingChrome, OnboardingCodeTemplate, OnboardingPlanTemplate,
-        OnboardingTwoFactorTemplate, OnboardingWorkspaceTemplate,
+        OnboardingChrome, OnboardingPlanTemplate, OnboardingTwoFactorTemplate,
+        OnboardingWorkspaceTemplate,
     },
     view::{
         OrganizationFormSubmission, OrganizationFormView, OrganizationRow,
@@ -76,12 +77,6 @@ pub(super) struct PlanReturnQuery {
 pub(super) struct TwoFactorQuery {
     #[serde(default)]
     return_to: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct CodeQuery {
-    #[serde(default)]
-    error: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1181,74 +1176,14 @@ fn is_active_credential(credential: &Credential) -> bool {
     credential.status == CredentialStatus::Active
 }
 
-fn onboarding_code_error(code: &str) -> &'static str {
-    match code {
-        "github-app-unavailable" => "GitHub App connection is not configured on this server.",
-        "github-app-cancelled" => {
-            "GitHub connection was canceled. Try again whenever you are ready."
-        }
-        "github-app-already-connected" => "That GitHub account is already connected.",
-        "github-app-rejected" => "GitHub did not complete the connection. Please try again.",
-        "github-app-failed" | "credential-invalid" => {
-            "Could not complete the GitHub connection. Please try again."
-        }
-        _ => "",
-    }
-}
-
 /// Step 4: Connect GitHub, Git, and SSH (`GET /{slug}/onboarding/code`).
-/// If GitHub or an SSH key is already connected (and there is no error banner),
-/// advances straight to Step 5 (or `/{slug}/` if AI is also connected).
 pub(super) async fn code_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-    Query(query): Query<CodeQuery>,
+    Query(query): Query<credentials::StepFeedbackQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !valid_organization_slug(&slug) {
-        return error_page(WebError::NotFound);
-    }
-    let continuation = format!("/{slug}/onboarding/code");
-    let (identity, org, cookie) =
-        match resolve_org(&state, &headers, &slug, &continuation, true).await {
-            Ok(resolved) => resolved,
-            Err(response) => return response,
-        };
-    let (plan_done, credentials) = tokio::join!(
-        billing_connect::organization_has_active_plan(&state, cookie.clone(), &org.id),
-        credentials_connect::list_credentials(&state, cookie.clone()),
-    );
-    let plan_done = plan_done.unwrap_or(false);
-    let credentials = credentials.unwrap_or_default();
-    let flags = CredentialFlags::from_credentials(&credentials);
-    if flags.code_done() && query.error.is_empty() {
-        if !flags.ai_done() {
-            return redirect(format!("/{}/onboarding/ai", org.slug), &headers);
-        }
-        if !identity.onboarding_completed() && identity.two_factor_enabled() && plan_done {
-            mark_onboarding_completed_best_effort(&state, cookie).await;
-        }
-        return redirect(format!("/{}/", org.slug), &headers);
-    }
-    let csrf = page_csrf_token(&headers);
-    let step_done = [
-        true,
-        plan_done,
-        identity.two_factor_enabled(),
-        flags.code_done(),
-        flags.ai_done(),
-        identity.cli_signed_in(),
-    ];
-    let chrome = chrome(4, &identity, &org.slug, csrf.clone(), step_done, false);
-    with_csrf_cookie(
-        render_credential_settings_page(OnboardingCodeTemplate {
-            chrome: &chrome,
-            github_connected: flags.github,
-            ssh_connected: flags.ssh,
-            error: onboarding_code_error(&query.error),
-        }),
-        csrf_cookie(&state.public_origin, &csrf),
-    )
+    credentials::render_code_step(&state, &headers, &slug, &query, None).await
 }
 
 /// Starts GitHub App authorization directly from Step 4 (`POST /{slug}/onboarding/code/_actions/github/authorize`),
@@ -1272,7 +1207,10 @@ pub(super) async fn github_authorize_action(
     }
     if state.github_app_slug.is_empty() || state.github_app_client_id.is_empty() {
         return redirect(
-            format!("/{}/onboarding/code?error=github-app-unavailable", org.slug),
+            format!(
+                "/{}/onboarding/code?error=github-app-unavailable&dialog=connect-github",
+                org.slug
+            ),
             &headers,
         );
     }
@@ -1291,11 +1229,14 @@ pub(super) async fn github_authorize_action(
         Some(&navigation),
     ) else {
         return redirect(
-            format!("/{}/onboarding/code?error=credential-invalid", org.slug),
+            format!(
+                "/{}/onboarding/code?error=credential-invalid&dialog=connect-github",
+                org.slug
+            ),
             &headers,
         );
     };
-    with_response_cookie(
+    let mut response = with_response_cookie(
         redirect(
             super::credentials::github_app_authorization_url(
                 &state.github_app_client_id,
@@ -1305,57 +1246,21 @@ pub(super) async fn github_authorize_action(
             &headers,
         ),
         callback_cookie,
-    )
+    );
+    if let Some(return_cookie) = onboarding_github_return_cookie(&state.public_origin, &org.slug) {
+        response = with_response_cookie(response, return_cookie);
+    }
+    response
 }
 
 /// Step 5: Bring your AI subscription (`GET /{slug}/onboarding/ai`).
 pub(super) async fn ai_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    Query(query): Query<credentials::StepFeedbackQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !valid_organization_slug(&slug) {
-        return error_page(WebError::NotFound);
-    }
-    let continuation = format!("/{slug}/onboarding/ai");
-    let (identity, org, cookie) =
-        match resolve_org(&state, &headers, &slug, &continuation, true).await {
-            Ok(resolved) => resolved,
-            Err(response) => return response,
-        };
-    let (plan_done, credentials) = tokio::join!(
-        billing_connect::organization_has_active_plan(&state, cookie.clone(), &org.id),
-        credentials_connect::list_credentials(&state, cookie.clone()),
-    );
-    let plan_done = plan_done.unwrap_or(false);
-    let credentials = credentials.unwrap_or_default();
-    let flags = CredentialFlags::from_credentials(&credentials);
-    if flags.ai_done() && identity.two_factor_enabled() && plan_done && flags.code_done() {
-        if !identity.onboarding_completed() {
-            mark_onboarding_completed_best_effort(&state, cookie).await;
-        }
-        return redirect(format!("/{}/", org.slug), &headers);
-    }
-    let csrf = page_csrf_token(&headers);
-    let step_done = [
-        true,
-        plan_done,
-        identity.two_factor_enabled(),
-        flags.code_done(),
-        flags.ai_done(),
-        identity.cli_signed_in(),
-    ];
-    let chrome = chrome(5, &identity, &org.slug, csrf.clone(), step_done, false);
-    with_csrf_cookie(
-        render_page(OnboardingAiTemplate {
-            chrome: &chrome,
-            claude_connected: flags.claude,
-            codex_connected: flags.codex,
-            antigravity_connected: flags.antigravity,
-            api_key_connected: flags.api_key,
-        }),
-        csrf_cookie(&state.public_origin, &csrf),
-    )
+    credentials::render_ai_step(&state, &headers, &slug, &query, None).await
 }
 
 /// Finishes onboarding (`POST /{slug}/onboarding/_actions/complete`), marking

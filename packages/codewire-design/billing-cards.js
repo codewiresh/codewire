@@ -195,6 +195,20 @@
   const save = async (form) => {
     fail(form, "");
     busy(form, true);
+    const dialog = form.region.closest("dialog");
+    const wasModal = Boolean(dialog?.open && dialog.matches(":modal"));
+    let backdrop = null;
+    const restoreModal = () => {
+      if (backdrop) {
+        backdrop.remove();
+        backdrop = null;
+      }
+      if (dialog) delete dialog.dataset.cardConfirming;
+      if (wasModal && dialog?.open && !dialog.matches(":modal")) {
+        dialog.close();
+        dialog.showModal();
+      }
+    };
     try {
       await mount(form);
       if (!form.confirmed) {
@@ -209,10 +223,14 @@
         if (typeof begun.client_secret !== "string") throw new Error(UNAVAILABLE);
         // A modal dialog sits in the browser's top layer, above anything
         // Stripe adds to the page, so the bank's check would open behind it.
-        // While Stripe confirms, the dialog stays open but not modal.
-        const dialog = form.region.closest("dialog");
-        const wasModal = Boolean(dialog?.open && dialog.matches(":modal"));
+        // Hand off to a fixed mid-layer (z-index 80/81) so the stack stays
+        // stably page -> backdrop -> card dialog -> Stripe 3DS without jumping.
         if (wasModal) {
+          backdrop = document.createElement("div");
+          backdrop.className = "cw-dialog-backdrop";
+          backdrop.setAttribute("aria-hidden", "true");
+          dialog.before(backdrop);
+          dialog.dataset.cardConfirming = "true";
           dialog.close();
           dialog.show();
         }
@@ -220,11 +238,8 @@
           elements: form.elements, clientSecret: begun.client_secret, redirect: "if_required",
           confirmParams: { return_url: returnUrl() },
         });
-        if (wasModal && dialog.open) {
-          dialog.close();
-          dialog.showModal();
-        }
         if (error) {
+          restoreModal();
           say(form, "");
           fail(form, error.code === "setup_intent_authentication_failure"
             ? "Your bank didn't confirm the card. Nothing was saved."
@@ -243,6 +258,7 @@
       if (typeof answer.declined === "string" && answer.declined && form.submit && !form.owner) {
         // The card is saved but its charge was declined (#6502): the dialog
         // stays open to say so, and Done goes on to Billing.
+        restoreModal();
         say(form, "");
         if (form.declined) {
           form.declined.textContent = answer.declined;
@@ -265,6 +281,7 @@
       }
       window.location.assign(next);
     } catch (error) {
+      restoreModal();
       say(form, "");
       // A confirmed card is saved with Stripe; only the finish is retried.
       fail(form, form.confirmed ? `${error.message} Your card is saved with Stripe; try again to finish.` : error.message);
