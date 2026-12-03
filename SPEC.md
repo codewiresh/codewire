@@ -1717,7 +1717,7 @@ command that needs a sign-in says this is a sandbox on that server, that
 that anything in the sandbox could use. Not yet observed working
 (`sandbox-cw-knows-its-server`); a local VM gets the same later (#5103).
 
-Target, not shipped (#5741): **a user's own tailnet.** The workspace image
+**A user's own tailnet** (#5741). The workspace image
 ships `tailscale` and `tailscaled`, pinned and not started. A user may join
 their own Tailscale-compatible tailnet (tailscale.com or a self-hosted Headscale) in
 userspace mode (`--tun=userspace-networking`), as the workspace user. That
@@ -1734,8 +1734,8 @@ unaffected.
     resolver is refused as `udp_not_carried`, and every send to a protected
     address is refused, so traffic inside the tunnel rides DERP over 443.
     Each refusal is recorded by the Sandbox's egress broker, which reports
-    it to the Sandbox audit log (#6189) as a `refused` event. Reading that
-    log is not shipped yet.
+    it to the Sandbox audit log (#6189) as a `refused` event, readable with
+    `cw audit ENV --kind refused` and `cw --cloud policy log ENV`.
   - The control server must be at a public address, or the join is refused as
     protected.
   - The protected-address rule is unchanged because it is enforced on these
@@ -1758,7 +1758,9 @@ unaffected.
   Codewire's controls.
 - **Codewire's part.** It neither brokers the key nor starts `tailscaled`.
 
-Not yet observed working (`docs/journeys/own-tailnet.md`).
+Observed on Dev against a Headscale tailnet, including the hosted refusal log;
+`cw network connect` while joined, tailscale.com and Production are not yet
+observed (`docs/journeys/own-tailnet.md`).
 
 Hosted network policy today
 (`crates/codewire-orchestration/src/sandbox/template/network.rs`):

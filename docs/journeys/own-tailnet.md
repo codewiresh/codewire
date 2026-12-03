@@ -12,14 +12,17 @@ journey was written before the code. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-23. Walked on Dev on 2026-11-23 against a Headscale tailnet,
+Updated 2026-12-03. Walked on Dev on 2026-11-23 against a Headscale tailnet,
 with hosted egress on (#5741 comment 135387). The walk corrected the join: a
 cloud sandbox has no `$XDG_RUNTIME_DIR`, `tailscaled` needs its own session,
 and a tagged key carries its tag. A second walk the same day (#6167 comment
 135831) reached the target by its tailnet name, once the control server
 published its DNS records without a type, and walked an expired key and
-Codewire's own networking while joined. Not yet observed: `cw network
-connect` while joined, the refusal log, tailscale.com, and Production.
+Codewire's own networking while joined. A third walk on 2026-12-03 on Dev
+(source `48711b1068`, `promote-dev` run 92002) walked the hosted refusal log
+(`cw audit --kind refused`, `cw --cloud policy log`, and `cw --cloud info`)
+while joined. Not yet observed: `cw network connect` while joined,
+tailscale.com, and Production.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -29,7 +32,7 @@ connect` while joined, the refusal log, tailscale.com, and Production.
 | `own-tailnet-relay` | observed 2026-11-23, under hosted egress | not yet observed |
 | `own-tailnet-bad-key` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-leave` | observed 2026-11-23 | not yet observed |
-| `own-tailnet-sandbox-unchanged` | observed 2026-11-23, but `cw network connect` and the refusal log | not yet observed |
+| `own-tailnet-sandbox-unchanged` | observed 2026-11-23 and 2026-12-03, but `cw network connect` | not yet observed |
 
 ## Before the walk
 
@@ -248,6 +251,7 @@ connect` while joined, the refusal log, tailscale.com, and Production.
   - `cw shell tailnet-walk`
   - `cw run --in tailnet-walk --name s -- sleep 60` and `cw attach`
   - a preview of a loopback server
+  - `cw audit tailnet-walk --kind refused` and `cw --cloud policy log tailnet-walk`
   - `cw network connect` to a Mesh member, if the sandbox has one
 - **Proof:**
   - Each behaves as it does with no tailnet joined.
@@ -259,14 +263,35 @@ connect` while joined, the refusal log, tailscale.com, and Production.
   - A session started with `cw run --detach` and no `-t` has no terminal.
     `cw attach` shows its output but reads no keys, so Ctrl-B, then d, doesn't
     detach. This is the same with no tailnet joined.
-- **Observed:** 2026-11-23 on Dev, as above, for four of the five (#5741
-  comment 135387, #6167 comment 135831):
-  - `cw exec --in tailnet-walk -- true` exited 0.
-  - `cw shell` ran a command and exited with the shell's own status.
-  - `cw attach` to a `cw run --detach` session showed its live output.
-  - A preview of a server bound to 127.0.0.1 served its page on the first
-    request, and answered 404 after `cw ports --unpublish`.
+- **Observed:**
+  - 2026-11-23 on Dev, as above, for four of the five (#5741 comment 135387,
+    #6167 comment 135831):
+    - `cw exec --in tailnet-walk -- true` exited 0.
+    - `cw shell` ran a command and exited with the shell's own status.
+    - `cw attach` to a `cw run --detach` session showed its live output.
+    - A preview of a server bound to 127.0.0.1 served its page on the first
+      request, and answered 404 after `cw ports --unpublish`.
+  - 2026-12-03 on Dev, services from source `48711b1068` (`promote-dev` run
+    92002), `cw` v0.4.48, `tailscale` 1.104.7 (`go1.27.4`), as the Dev smoke
+    identity on a fresh Sandbox under `open` with hosted egress `enforced`,
+    for the hosted refusal log:
+    - Before joining, `cw audit <ENV> --kind refused` reported no refused
+      events in the last 7 days.
+    - While joined in userspace mode (`netcheck` reported `UDP: false`, and
+      `ping` to the subnet router answered via DERP in 42–75 ms), an allowed
+      HTTPS request (`https://example.com/`) returned HTTP 200 and a direct
+      request to `169.254.169.254:80` failed immediately.
+    - `cw audit <ENV> --kind refused` (text and JSON),
+      `cw --cloud policy log <ENV>`, and the `Refused:` line of
+      `cw --cloud info <ENV>` (12 requests in the last 7 days) recorded only
+      `tailscaled`'s UDP sends to STUN and the subnet router's public and
+      private RFC 1918 endpoints (`udp_not_carried`), plus the direct TCP
+      request to `169.254.169.254:80` (`protected_address`). Nothing `open`
+      allows (control server TCP 443, DERP TCP 443, `example.com:443`) was
+      refused, and nothing reached a protected address.
+    - After `tailscale logout`, stopping `tailscaled`, removing the Sandbox by
+      exact ID, and deleting `TS_AUTHKEY` and its secret project, Headscale
+      listed no sandbox-tag node (same node count as before).
 - **Not yet observed:**
   - `cw network connect`: Dev's Mesh refused the smoke identity
     ("forbidden"), so the sandbox had no Mesh member.
-  - The refusal log: the hosted refusal log isn't built yet.
