@@ -230,12 +230,30 @@
   padding: 0;
   list-style: none;
 }
+.cw-sandbox-github-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  padding-top: var(--space-2);
+  padding-inline: var(--control-padding-x);
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+.cw-sandbox-github-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
 .cw-sandbox-github-account,
+.cw-sandbox-github-access {
+  font-size: var(--text-small);
+}
 .cw-sandbox-repository-options [role="status"] {
   padding-inline: var(--control-padding-x);
   text-align: left;
 }
-.cw-sandbox-github-account { font-size: var(--text-small); }
 
 .cw-sandbox-editor-panels {
   min-width: 0;

@@ -76,8 +76,8 @@ test("eight full-row choices open focused provider editors with Back and one foo
   await artifactScreenshot(page, "credential-chooser.png");
   for (const [name, title, primary, provider] of [
     // The fixture account already has its one GitHub connection, so the
-    // connect dialog routes to Reconnect and offers no second authorization.
-    ["Connect GitHub", "Connect GitHub", "", ""],
+    // picker shows Connected as @verified-user and opens GitHub connection.
+    ["Connected as @verified-user", "GitHub connection", "", ""],
     ["Connect Antigravity", "Connect Antigravity", "Continue", ""],
     ["Connect Codex", "Connect Codex", "Connect Codex", "codex"],
     ["Add Claude token", "Connect Claude (token)", "Add token", ""],
@@ -94,14 +94,16 @@ test("eight full-row choices open focused provider editors with Back and one foo
     expect(await action(editor, "Back").evaluate((button: HTMLButtonElement) => button.form?.matches(".cw-dialog-launcher")
       && [...button.form.elements].every((field) => field === button || ["creation_draft", "dialog"].includes((field as HTMLInputElement).name)))).toBe(true);
     if (provider) await expect(editor.locator('[name="provider"]')).toHaveValue(provider);
-    if (name === "Connect GitHub") {
+    if (name === "Connected as @verified-user") {
       await expect(editor.locator('input[name="name"]')).toHaveCount(0);
       await expect(action(editor, "Close")).toBeFocused();
       await expect(action(editor, "Continue to GitHub")).toHaveCount(0);
-      // The one account-level connection is stated plainly; the actions are
-      // reconnecting it or disconnecting it to use a different account.
-      await expect(editor).toContainText("Your GitHub account verified-user is already connected.");
+      // The one account-level connection is stated plainly; the actions let the
+      // user configure GitHub access, reconnect, or disconnect.
+      await expect(editor).toContainText("Your GitHub account @verified-user is connected.");
       await expect(editor).toContainText("Active");
+      await expect(editor.getByRole("link", { name: "Configure GitHub access", exact: true }))
+        .toHaveAttribute("href", "https://github.com/apps/codewire-fixture/installations/new");
       await expect(action(editor, "Reconnect")).toBeVisible();
       await expect(action(editor, "Disconnect")).toBeVisible();
       await expect(editor.getByRole("heading", { level: 3 })).toHaveCount(0);
@@ -143,8 +145,8 @@ test("eight full-row choices open focused provider editors with Back and one foo
 test("saved GitHub connection opens its exact reconnect dialog without submitting", async ({ page }) => {
   let posts = 0;
   page.on("request", (request) => { if (request.method() === "POST") posts += 1; });
-  await choose(page, "Connect GitHub");
-  const connect = dialog(page, "Connect GitHub");
+  await choose(page, "Connected as @verified-user");
+  const connect = dialog(page, "GitHub connection");
   await action(connect, "Reconnect").click();
   const reconnect = dialog(page, "Reconnect verified-user");
   await expect(reconnect).toBeVisible();
@@ -489,6 +491,8 @@ test("reconnect consent and destructive confirms preserve exact authority and ne
     await route.fulfill({ status: 204 });
   });
   const github = await rowMenu(page.locator(".cw-credential-row").filter({ hasText: "verified-user" }));
+  await expect(github.locator(".cw-menu-panel").getByRole("link", { name: "Configure GitHub access", exact: true }))
+    .toHaveAttribute("href", "https://github.com/apps/codewire-fixture/installations/new");
   await expect(menuItems(github)).toHaveText(["Reconnect", "Disconnect GitHub"]);
   await action(github, "Reconnect").click();
   const reconnect = dialog(page, "Reconnect verified-user");

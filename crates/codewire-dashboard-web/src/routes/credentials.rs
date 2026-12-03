@@ -928,7 +928,7 @@ fn github_callback_error(error: &str) -> &'static str {
     }
 }
 
-fn github_app_installation_url(app_slug: &str) -> String {
+pub(super) fn github_app_installation_url(app_slug: &str) -> String {
     if app_slug.is_empty() {
         return String::new();
     }
@@ -2203,12 +2203,16 @@ mod tests {
             .split("</dialog>")
             .next()
             .unwrap();
+        assert!(html.contains("<span>Connected as @verified-user</span>"));
+        assert!(html.contains(
+            "<a class=\"cw-menu-item\" href=\"https://github.com/apps/codewire-synthetic/installations/new\" target=\"_blank\" rel=\"noopener noreferrer\">Configure GitHub access</a>"
+        ));
+        assert!(dialog.contains("<h2 id=\"connect-github-title\">GitHub connection</h2>"));
         assert!(
-            dialog.contains(
-                "Your GitHub account <strong>verified-user</strong> is already connected."
-            )
+            dialog.contains("Your GitHub account <strong>@verified-user</strong> is connected.")
         );
-        assert!(dialog.contains("disconnect this one and connect again"));
+        assert!(dialog.contains("Configure GitHub access"));
+        assert!(dialog.contains("disconnect this one first"));
         assert!(dialog.contains("credential-00000000-0000-4000-8000-000000000001-reconnect"));
         assert!(dialog.contains("credential-00000000-0000-4000-8000-000000000001-delete"));
         assert!(!dialog.contains("Your GitHub connection"));
@@ -2235,6 +2239,8 @@ mod tests {
             .split("</dialog>")
             .next()
             .unwrap();
+        assert!(html.contains("<span>Connect GitHub</span>"));
+        assert!(dialog.contains("<h2 id=\"connect-github-title\">Connect GitHub</h2>"));
         assert!(!dialog.contains("Saved GitHub connections"));
         assert!(dialog.contains("No credential was changed"));
         assert!(!dialog.contains("may have completed"));
@@ -2382,7 +2388,8 @@ mod tests {
         assert!(!github.contains("name=\"provider\""));
         // The fixture account already has its one GitHub connection, so the
         // connect dialog routes to Reconnect instead of a second authorization.
-        assert!(github.contains("is already connected"));
+        assert!(github.contains("@verified-user</strong> is connected"));
+        assert!(github.contains("Configure GitHub access"));
         assert!(!github.contains("Continue to GitHub"));
         assert!(!github.contains("one-time code"));
         // Reconnect keeps the verified-account authorization and install link.

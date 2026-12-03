@@ -40,10 +40,15 @@ function mountSandboxRepositories(panel) {
   const addUrl = options.querySelector("[data-add-pasted-repository]");
   const feedback = options.querySelector("[data-repository-picker-status]");
   const connect = options.querySelector("[data-connect-sandbox-github]");
+  const footer = options.querySelector("[data-sandbox-github-footer]");
   const account = options.querySelector("[data-sandbox-github-account-button]");
+  const access = options.querySelector("[data-sandbox-github-access]");
+  const refresh = options.querySelector("[data-sandbox-github-refresh]");
   const list = panel.querySelector("[data-selected-repositories]");
   const empty = panel.querySelector("[data-repository-empty]");
   let repositories = initial;
+  let awaitingGithubReturn = false;
+  let extraOrgLoaded = false;
 
   function alreadyAdded(source) {
     const normalize = (url) => url.replace(/\/$/, "").replace(/\.git$/, "");
@@ -85,7 +90,7 @@ function mountSandboxRepositories(panel) {
     addUrl.hidden = !pasted;
     addUrl.disabled = !!pasted && (alreadyAdded(pasted[0]) || full);
     connect.hidden = sandboxGithubConnected || isUrl;
-    account.hidden = !sandboxGithubConnected || isUrl;
+    footer.hidden = !sandboxGithubConnected || isUrl;
     account.textContent = `Connected as ${handle}`;
     const matches = sandboxGithubConnected && !isUrl
       ? githubRepositories.filter(({ label }) => label.toLowerCase().includes(query.toLowerCase()))
@@ -107,7 +112,8 @@ function mountSandboxRepositories(panel) {
     else if (pasted && addUrl.disabled) setFeedback("This repository is already added.");
     else if (isUrl && !pasted) setFeedback("Enter an HTTP(S), SSH, or git:// repository URL.");
     else if (!isUrl && !sandboxGithubConnected) setFeedback("Connect GitHub to browse repositories, or paste a Git URL.");
-    else if (!isUrl && !items.length) setFeedback("No GitHub repositories match.");
+    else if (!isUrl && !items.length) setFeedback("No matching GitHub repositories. Missing an organization? Use Configure GitHub access, or paste a Git URL.");
+    else if (awaitingGithubReturn) setFeedback("After updating organizations or repositories on GitHub, click Refresh to reload the list.");
     else setFeedback("");
   }
 
@@ -145,6 +151,38 @@ function mountSandboxRepositories(panel) {
   account.addEventListener("click", () => {
     document.getElementById("sandbox-github-account").textContent = handle;
     document.getElementById("sandbox-github-connection").showModal();
+  });
+  function refreshGithubRepositories() {
+    if (!sandboxGithubConnected) return;
+    awaitingGithubReturn = false;
+    if (!extraOrgLoaded) {
+      extraOrgLoaded = true;
+      githubRepositories.push(
+        { label: "acme-org/platform", values: ["https://github.com/acme-org/platform.git", "main", ""], disabled: false },
+        { label: "acme-org/mobile-app", values: ["https://github.com/acme-org/mobile-app.git", "main", ""], disabled: false },
+      );
+    }
+    renderOptions();
+    setFeedback("GitHub repositories refreshed (new org acme-org loaded).");
+  }
+  access.addEventListener("click", (event) => {
+    // Preview-only: prevent 404 on the synthetic fixture app slug and demonstrate the return/refresh flow.
+    event.preventDefault();
+    awaitingGithubReturn = true;
+    renderOptions();
+  });
+  refresh.addEventListener("click", refreshGithubRepositories);
+  const connectionDialog = document.getElementById("sandbox-github-connection");
+  connectionDialog.querySelector("[data-sandbox-github-dialog-access]")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    awaitingGithubReturn = true;
+  });
+  connectionDialog.querySelector("[data-sandbox-github-dialog-refresh]")?.addEventListener("click", () => {
+    connectionDialog.close();
+    refreshGithubRepositories();
+  });
+  window.addEventListener("focus", () => {
+    if (awaitingGithubReturn && options.matches(":popover-open")) refreshGithubRepositories();
   });
   renderList();
 

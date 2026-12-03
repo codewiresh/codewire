@@ -332,6 +332,17 @@ only what differs.
     dialog says GitHub is disconnected but Codewire couldn't remove its
     record, and to disconnect again to finish; until then the card reads
     Disconnected. Not yet observed.
+- **Dashboard connected state and org access (#6950):**
+  - When GitHub is already connected, Settings › Credentials › **Add
+    credential** keeps the GitHub action button and labels it
+    `Connected as @<handle>` instead of `Connect GitHub`. Clicking it opens the
+    **GitHub connection** dialog showing the connected handle, its status,
+    **Configure GitHub access** (`https://github.com/apps/<slug>/installations/new`,
+    opening in a new tab to add organizations or repositories), **Reconnect**,
+    and **Disconnect**.
+  - The connected GitHub row's `•••` menu also links directly to **Configure
+    GitHub access** above **Reconnect** and **Disconnect GitHub**.
+  - Not yet observed.
 - **A running Sandbox while the connection changes** (#6093): disconnect
   GitHub, or let a refresh fail, while a hosted Sandbox that uses it runs.
   The Sandbox keeps its Pod: `cw info SANDBOX` shows no restart. Its next

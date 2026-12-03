@@ -249,7 +249,7 @@ test.describe("managed provider credential browser journey", () => {
         .toHaveAttribute("href", /^\/assets\/codewire\/icons-v2\.svg\?h=[0-9a-f]{16}#icon-github$/);
       await expect(connection).toContainText("Your verified GitHub username names this connection");
       await expect(connection).not.toContainText("one-time code");
-      await expect(connection.getByRole("link", { name: "Install/manage repository access" }))
+      await expect(connection.getByRole("link", { name: "Configure GitHub access" }))
         .toHaveAttribute("href", "https://github.com/apps/codewire-synthetic/installations/new");
       await expect(connection).toContainText("choose Only select repositories");
       expect(await githubConnectionMetadata(owner)).toEqual([]);

@@ -122,7 +122,7 @@ async function pageTitle(header: Locator, title: string): Promise<void> {
 
 // GitHub reconnects or disconnects; other credentials rename, optionally
 // reconnect, rotate or replace their token, then revoke while active or delete once revoked.
-const CREDENTIAL_MENU = /^(?:Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Replace token)?,(?:Revoke|Delete))$/;
+const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Replace token)?,(?:Revoke|Delete))$/;
 const menuItems = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row) => Array.from(
   row.querySelectorAll(":scope > details.cw-menu .cw-menu-item"), (item) => item.textContent?.trim()).join(",")));
 
@@ -459,8 +459,10 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     ["ssh", "Add SSH key", "Add SSH key"],
   ]) {
     await stage(`credentials-${key}-${width}`, async () => {
-      await button(chooser, choice).click();
-      const editor = dialog(page, title);
+      const githubConnected = key === "github" && await chooser.getByRole("button", { name: /^Connected as @/ }).count() > 0;
+      const trigger = githubConnected ? chooser.getByRole("button", { name: /^Connected as @/ }).first() : button(chooser, choice);
+      await trigger.click();
+      const editor = dialog(page, githubConnected ? "GitHub connection" : title);
       await expect(editor).toBeVisible();
       await expect(page.locator("dialog[open]")).toHaveCount(1);
       await expect(editor.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
@@ -468,8 +470,8 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
       if (key === "github") {
         await expect(editor.locator('input[name="name"]')).toHaveCount(0);
         // One account-level connection: connected accounts see it and can
-        // reconnect; others continue to GitHub.
-        if (await editor.getByText(/is already connected/).count()) {
+        // configure access, reconnect, or disconnect; others continue to GitHub.
+        if (githubConnected) {
           await expect(button(editor, "Reconnect")).toBeVisible();
           await expect(button(editor, "Disconnect")).toBeVisible();
         } else {
@@ -478,7 +480,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
       }
       await fits(page, editor);
       await button(editor, "Back").click();
-      await expect(button(chooser, choice)).toBeFocused();
+      await expect(trigger).toBeFocused();
     });
   }
   await stage(`credentials-profile-${width}`, async () => {

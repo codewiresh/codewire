@@ -842,6 +842,18 @@ requires confirmation.
 The [Sandbox settings journey](docs/journeys/sandbox-settings.md) walks both
 flows with a real Sandbox.
 
+In Create Sandbox's **Add repository** popover, a connected GitHub account shows
+`Connected as @<handle>` beside **Configure GitHub access** (opening the
+Codewire GitHub App installation page in a new tab so the user can install
+Codewire on another organization or add repositories) and a **Refresh** control
+that reloads the repository list (and refreshes once when the tab regains focus
+after clicking **Configure GitHub access**). In Settings → Credentials, the
+**Add credential** dialog keeps the GitHub action button and labels it
+`Connected as @<handle>` when GitHub is already connected; clicking it opens
+the **GitHub connection** dialog with **Configure GitHub access**,
+**Reconnect**, and **Disconnect**. The connected GitHub row's actions menu also
+offers **Configure GitHub access** directly (#6950).
+
 ## 5. Local VMs and trusted hosts
 
 ### Runtime

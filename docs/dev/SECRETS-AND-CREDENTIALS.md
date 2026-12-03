@@ -1355,9 +1355,9 @@ injecting the real `cloud-platform` token onto `www.googleapis.com`.
 ### Dashboard GitHub connection and repositories
 
 In Settings → Credentials, **Connect GitHub** starts GitHub App user
-authorization, not device authorization. **Install/manage repository access**
+authorization, not device authorization. **Configure GitHub access**
 opens the App's separate installation screen, where the user chooses allowed
-repositories. The dashboard and `cw credentials --cloud connect github` tell
+organizations and repositories. The dashboard and `cw credentials --cloud connect github` tell
 users to choose **Only select repositories**: the App requests exactly Contents
 (read and write) and Pull requests (read and write), plus Metadata (read), so
 a connection can read, push to and open pull requests in every repository the

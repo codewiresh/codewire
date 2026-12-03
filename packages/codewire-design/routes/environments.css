@@ -131,8 +131,14 @@
 .cw-github-browser { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .cw-github-browser-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .cw-github-browser-heading h4 { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--fg-primary); font-size: var(--text-secondary); font-weight: var(--weight-semibold); line-height: var(--leading-ui); }
-.cw-github-browser-heading a { color: var(--accent-text); font-size: var(--text-small); line-height: var(--leading-body); text-decoration: underline; text-underline-offset: var(--space-0-5); }
-.cw-github-browser-heading a:hover { color: var(--fg-primary); }
+.cw-github-browser-heading a,
+.cw-github-browser-footer > a { color: var(--accent-text); font-size: var(--text-small); line-height: var(--leading-body); text-decoration: underline; text-underline-offset: var(--space-0-5); }
+.cw-github-browser-heading a:hover,
+.cw-github-browser-footer > a:hover { color: var(--fg-primary); }
+.cw-github-browser-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-2); border-top: var(--border-width) solid var(--border-subtle); }
+.cw-github-browser-footer:not(:has(> :not([hidden]))) { display: none; }
+.cw-github-browser-footer-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
+.cw-github-access-link { font-size: var(--text-small); }
 .cw-github-results-scroll { min-height: 6rem; max-height: 11.25rem; overflow-y: auto; overscroll-behavior: contain; border: var(--border-width) solid var(--border); border-radius: var(--radius-sm); background: var(--bg-surface); }
 .cw-github-results-scroll:focus-within { border-color: var(--focus-ring); }
 .cw-github-repository-list { margin: 0; padding: 0; list-style: none; }

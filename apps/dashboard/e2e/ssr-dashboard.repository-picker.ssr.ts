@@ -93,7 +93,7 @@ test("an empty GitHub connection explains what to change and offers the custom U
   await page.reload();
   const browser = page.locator("[data-github-browser]");
   await expect(browser.locator("[data-github-status]")).toHaveText(
-    "No repositories are available through this GitHub connection. Change the repositories the Codewire GitHub App can access, or use Add custom Git URL.",
+    "No repositories are available through this GitHub connection. Use Configure GitHub access to add an organization or repositories, or add a repository by URL.",
   );
   await expect(page.getByText("Use an HTTPS Git URL without a username or token in it.", { exact: true })).toBeVisible();
 });
@@ -442,4 +442,33 @@ test("a cached-page return restarts the repository load the page left", async ({
   } finally {
     release();
   }
+});
+
+test("Configure GitHub access and Refresh reload repositories including newly authorized orgs", { tag: "@mobile" }, async ({ page }) => {
+  const attempts = await openWithRepositories(page, async (attempt) => {
+    if (attempt === 1) return { status: 200, body: repositoryPage(["synthetic-user/initial"]) };
+    if (attempt === 2) return { status: 200, body: repositoryPage(["synthetic-user/initial", "acme-org/platform"]) };
+    return { status: 200, body: repositoryPage(["synthetic-user/initial", "acme-org/platform", "acme-org/mobile-app"]) };
+  });
+  const browser = page.locator("[data-github-browser]");
+  await expect(browser.getByRole("button", { name: "Add synthetic-user/initial Public", exact: true })).toBeVisible();
+  const access = browser.getByRole("link", { name: "Configure GitHub access", exact: true });
+  await expect(access).toHaveAttribute("href", "https://github.com/apps/codewire-fixture/installations/new");
+  await expect(access).toHaveAttribute("target", "_blank");
+  await expect(access).toHaveAttribute("rel", "noopener noreferrer");
+  expect(await browser.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+
+  await browser.getByRole("button", { name: "Refresh GitHub repositories", exact: true }).click();
+  await expect(browser.getByRole("button", { name: "Add acme-org/platform Public", exact: true })).toBeVisible();
+  expect(attempts()).toBe(2);
+
+  await access.evaluate((link) => link.addEventListener("click", (event) => event.preventDefault(), { once: true }));
+  await access.click();
+  await expect(browser.locator("[data-github-status]")).toContainText("After updating organizations or repositories on GitHub, click Refresh to reload the list.");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(browser.getByRole("button", { name: "Add acme-org/mobile-app Public", exact: true })).toBeVisible();
+  expect(attempts()).toBe(3);
+  // Focusing again without re-opening Configure GitHub access does not poll.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect(attempts()).toBe(3);
 });

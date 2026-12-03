@@ -113,13 +113,18 @@
 
   <dialog class="cw-dialog" id="sandbox-github-connection" aria-labelledby="sandbox-github-connection-title">
     <header class="cw-dialog-header"><h2 id="sandbox-github-connection-title">GitHub connection</h2></header>
-    <dl class="cw-dialog-body cw-sandbox-preview-summary">
-      <div><dt>Account</dt><dd id="sandbox-github-account"></dd></div>
-      <div><dt>Status</dt><dd>Connected</dd></div>
-    </dl>
-    <form class="cw-dialog-actions" method="dialog">
-      <button class="cw-button" autofocus>Done</button>
-    </form>
+    <div class="cw-dialog-body cw-sandbox-preview-stack">
+      <dl class="cw-sandbox-preview-summary">
+        <div><dt>Account</dt><dd id="sandbox-github-account"></dd></div>
+        <div><dt>Status</dt><dd>Connected</dd></div>
+      </dl>
+      <p class="cw-field-help">Missing an organization or repository? Configure GitHub access to install Codewire on another organization or select additional repositories, then refresh.</p>
+    </div>
+    <footer class="cw-dialog-actions">
+      <a class="cw-button cw-button--outline" href="https://github.com/apps/codewire-fixture/installations/new" target="_blank" rel="noopener noreferrer" data-sandbox-github-dialog-access><span>Configure GitHub access</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a>
+      <button class="cw-button cw-button--outline" type="button" data-sandbox-github-dialog-refresh>Refresh repositories</button>
+      <form method="dialog"><button class="cw-button" autofocus>Done</button></form>
+    </footer>
   </dialog>
 
   <template id="sandbox-preset-name-template">
@@ -167,7 +172,13 @@
         <button class="cw-button cw-button--outline cw-button--small" type="button" data-add-pasted-repository hidden>Add URL</button>
         <p class="cw-field-help" data-repository-picker-status role="status" hidden></p>
         <button class="cw-button cw-button--outline cw-button--small" type="button" data-connect-sandbox-github hidden>Connect GitHub</button>
-        <button class="cw-link-button cw-sandbox-github-account" type="button" data-sandbox-github-account-button hidden></button>
+        <div class="cw-sandbox-github-footer" data-sandbox-github-footer hidden>
+          <button class="cw-link-button cw-sandbox-github-account" type="button" data-sandbox-github-account-button></button>
+          <div class="cw-sandbox-github-footer-actions">
+            <a class="cw-text-action cw-sandbox-github-access" href="https://github.com/apps/codewire-fixture/installations/new" target="_blank" rel="noopener noreferrer" data-sandbox-github-access><span>Configure GitHub access</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a>
+            <button class="cw-icon-button" type="button" data-sandbox-github-refresh aria-label="Refresh GitHub repositories" title="Refresh GitHub repositories"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-refresh"/></svg></button>
+          </div>
+        </div>
       </div>
       <ul class="cw-sandbox-repository-list" aria-label="Selected repositories" data-selected-repositories></ul>
       <p class="cw-sandbox-repository-empty" data-repository-empty>No repositories selected.</p>

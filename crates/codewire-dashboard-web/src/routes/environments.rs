@@ -306,6 +306,7 @@ impl EnvironmentSubmission {
             confidential_available: false,
             show_confidential_controls: false,
             preview_base_domain: String::new(),
+            github_install_url: String::new(),
             app_ports: app_port_rows(&input.app_ports),
             presets: Vec::new(),
             sources,
@@ -660,6 +661,8 @@ async fn render_page(
         form.draft_organization.clone_from(&organization.id);
         form.options_loading = true;
         form.show_confidential_controls = state.confidential_storage_enabled;
+        form.github_install_url =
+            super::credentials::github_app_installation_url(&state.github_app_slug);
         EnvironmentsPageView {
             environments: Vec::new(),
             environments_loading: true,
@@ -875,6 +878,8 @@ pub(super) async fn create_options_fragment(
     form.draft_id = request.draft_id;
     form.draft_return = request.draft_return;
     form.show_confidential_controls = state.confidential_storage_enabled;
+    form.github_install_url =
+        super::credentials::github_app_installation_url(&state.github_app_slug);
     hydrate_options(&mut form, options);
     form.confidential_available &= form.show_confidential_controls;
     let mut response = render_template(
@@ -1837,6 +1842,8 @@ async fn build_page(
     };
     form.show_confidential_controls = confidential_actions_allowed;
     form.confidential_available &= confidential_actions_allowed;
+    form.github_install_url =
+        super::credentials::github_app_installation_url(&state.github_app_slug);
     let port_panel = if valid_identifier(&query.ports) {
         environments
             .iter()
@@ -2005,6 +2012,8 @@ fn render_create_action_page(
     form.draft_organization.clone_from(&organization.id);
     form.show_confidential_controls = state.confidential_storage_enabled;
     form.confidential_available &= form.show_confidential_controls;
+    form.github_install_url =
+        super::credentials::github_app_installation_url(&state.github_app_slug);
     let page = EnvironmentsPageView {
         environments: Vec::new(),
         environments_loading: true,
@@ -2122,6 +2131,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         confidential_available: false,
         show_confidential_controls: false,
         preview_base_domain: String::new(),
+        github_install_url: String::new(),
         app_ports: Vec::new(),
         presets: Vec::new(),
         sources: Default::default(),
@@ -2598,6 +2608,8 @@ mod tests {
         ] {
             let mut form = default_create_form("csrf-token".into(), true);
             form.draft_id = "00000000-0000-4000-8000-000000000003".into();
+            form.github_install_url =
+                "https://github.com/apps/codewire-synthetic/installations/new".into();
             form.sources.github_connections = connections;
             form.sources.github_connection_error = error.into();
             assert_eq!(form.sources.github_connection_state(), state);
@@ -2612,6 +2624,13 @@ mod tests {
                 href.replace('&', "&#38;")
             );
             assert_eq!(html.matches(&link).count(), 1, "{state}: {link}");
+            assert!(html.contains("https://github.com/apps/codewire-synthetic/installations/new"));
+            assert!(html.contains("data-github-refresh"));
+            assert_eq!(
+                html.contains("data-github-connected-actions hidden"),
+                state != "connected",
+                "{state}"
+            );
         }
     }
 

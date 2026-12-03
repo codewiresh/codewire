@@ -51,3 +51,17 @@ saved selection. A refused change keeps the currently applied settings and
 gives the user a way to recover.
 
 **Observed** · not yet observed.
+
+## `sandbox-settings-github-access`
+
+With GitHub connected to the account, open Create Sandbox at desktop and phone
+widths and open **Add repository** (#6950). Verify the footer shows
+`Connected as @<handle>`, **Configure GitHub access** pointing to the
+configured GitHub App installation page
+(`https://github.com/apps/<slug>/installations/new`, opening in a new tab), and
+the **Refresh** button. Click **Configure GitHub access**, grant Codewire
+access to another GitHub organization or repository, return to the tab (or
+click **Refresh**), and verify the repository list reloads and shows the newly
+accessible repositories without leaving Create Sandbox or losing the draft.
+
+**Observed** · not yet observed.

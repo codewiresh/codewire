@@ -702,9 +702,13 @@ impl CredentialSettingsView {
     }
 
     pub(crate) fn has_github_connections(&self) -> bool {
+        self.github_connection().is_some()
+    }
+
+    pub(crate) fn github_connection(&self) -> Option<&CredentialRowView> {
         self.credentials
             .iter()
-            .any(|credential| credential.oauth_provider == "github")
+            .find(|credential| credential.oauth_provider == "github")
     }
 }
 
@@ -2007,6 +2011,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) confidential_available: bool,
     pub(crate) show_confidential_controls: bool,
     pub(crate) preview_base_domain: String,
+    pub(crate) github_install_url: String,
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) sources: EnvironmentSourceFieldsView,

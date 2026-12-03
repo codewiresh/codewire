@@ -832,12 +832,15 @@
     if (browserForm(browser)?.dataset.createOptionsLoading === "true") message.textContent = "Loading GitHub account…";
     else message.textContent = `${githubStateMessage(browser, account ? `Connected as @${account}.` : "GitHub connected.")}${profileHint}`;
     const setup = browser.querySelector("[data-github-setup-link]");
+    const loading = browserForm(browser)?.dataset.createOptionsLoading === "true";
     if (setup) {
       // Until choices load the connection is unknown; never offer Connect early.
-      setup.hidden = browserForm(browser)?.dataset.createOptionsLoading === "true";
+      setup.hidden = loading;
       setup.textContent = { connected: "Manage GitHub connection", inactive: "Reconnect GitHub" }[connectionState(browser)] || "Connect GitHub";
       if (inline && account && connectionState(browser) === "connected") setup.textContent = `Connected as @${account}`;
     }
+    const connectedActions = browser.querySelector("[data-github-connected-actions]");
+    if (connectedActions) connectedActions.hidden = loading || connectionState(browser) !== "connected";
   };
   // While repositories or the account load, the list is busy: a spinner sits
   // beside the status and skeleton rows hold the place of rows not yet shown.
@@ -1014,7 +1017,7 @@
       browser.querySelector("[data-github-next]").hidden = state.complete || !!state.query;
       setStatus(browser, state.query
         ? state.complete ? `${state.matches} matching repositories found across ${state.pages} pages.${state.matches > 200 ? " Showing the first 200; refine your search." : ""}` : `Searching all accessible repositories… ${state.pages} pages checked, ${state.matches} matches.`
-        : state.complete && state.matches === 0 ? "No repositories are available through this GitHub connection. Change the repositories the Codewire GitHub App can access, or use Add custom Git URL."
+        : state.complete && state.matches === 0 ? "No repositories are available through this GitHub connection. Use Configure GitHub access to add an organization or repositories, or add a repository by URL."
         : state.complete ? `${state.matches} repositories loaded. Choose one to add.${state.pruned ? " Earlier rows can be found with search." : ""}` : `${state.matches} repositories loaded. Scroll or load more.${state.pruned ? " Earlier rows can be found with search." : ""}`);
     } catch (error) {
       if (!browserCurrent(browser, state, sequence)) return;
@@ -1053,7 +1056,7 @@
   const wireGithubBrowsers = () => {
     document.querySelectorAll("[data-github-browser]").forEach((browser) => {
       if (browsers.has(browser)) return;
-      const state = { sequence: 0, controller: null, queryTimer: 0, retryTimer: 0, slowTimer: 0, attempt: 0, pending: false, query: "", nextToken: "", seenTokens: new Set(), pages: 0, matches: 0, rendered: 0, pruned: false, complete: false, loading: false };
+      const state = { sequence: 0, controller: null, queryTimer: 0, retryTimer: 0, slowTimer: 0, attempt: 0, pending: false, awaitingAccessReturn: false, query: "", nextToken: "", seenTokens: new Set(), pages: 0, matches: 0, rendered: 0, pruned: false, complete: false, loading: false };
       browsers.set(browser, state);
       if (browser.querySelector("[data-github-results-page]")) {
         state.complete = true; // Static design fixture already contains its example rows.
@@ -1114,6 +1117,17 @@
     const state = browsers.get(browser);
     if (!state) return;
     if (event.target.closest("[data-github-next]")) { void loadRepositories(browser, state); return; }
+    if (event.target.closest("[data-github-access-link]")) {
+      state.awaitingAccessReturn = true;
+      if (!state.loading) setStatus(browser, "After updating organizations or repositories on GitHub, click Refresh to reload the list.");
+      return;
+    }
+    if (event.target.closest("[data-github-refresh]")) {
+      state.awaitingAccessReturn = false;
+      resetBrowser(browser, state);
+      void loadRepositories(browser, state);
+      return;
+    }
     if (event.target.closest("[data-github-retry]")) {
       if (state.pages >= 10_000 || state.seenTokens.has(state.nextToken)) resetBrowser(browser, state);
       void loadRepositories(browser, state);
@@ -1147,6 +1161,15 @@
     // Every profile includes the account's GitHub connection for checkout.
     if (!selectedProfile(browser)?.value && repository.dataset.repositoryPrivate === "true") setStatus(browser, "Repository added. Select a credential profile for private checkout.");
     row.querySelector('[name^="repo_branch_"]')?.focus();
+  });
+  window.addEventListener("focus", () => {
+    document.querySelectorAll("[data-github-browser]").forEach((browser) => {
+      const state = browsers.get(browser);
+      if (!state?.awaitingAccessReturn || connectionState(browser) !== "connected" || !draftIsOpen(browserForm(browser))) return;
+      state.awaitingAccessReturn = false;
+      resetBrowser(browser, state);
+      void loadRepositories(browser, state);
+    });
   });
   // dashboard.js clears the acknowledged Create draft on every page Create
   // can land on: the Sandboxes list and the new Sandbox's own page.
