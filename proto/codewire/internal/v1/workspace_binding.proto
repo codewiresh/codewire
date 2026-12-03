@@ -64,6 +64,11 @@ service WorkspaceBindingService {
   // not_running, identity_stopped, resource_exhausted, identity_unavailable
   // or key_not_yet_published.
   rpc IssueIdentityToken(IssueIdentityTokenRequest) returns (IssueIdentityTokenResponse);
+
+  // Records the bound Pod's managed userspace Tailscale client state (#5741).
+  rpc ReportTailscaleStatus(ReportTailscaleStatusRequest) returns (ReportTailscaleStatusResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 message BindWorkspaceRequest {
@@ -165,6 +170,33 @@ message WorkspaceAccess {
   // that doesn't send it, and the daemon then keeps the files it has; an
   // empty list deletes them all.
   WorkspaceIdentityFiles identity_files = 9;
+  // Managed userspace Tailscale configuration for this Sandbox (#5741).
+  // Absent when no managed Tailscale client is configured.
+  WorkspaceTailscaleConfig tailscale = 10;
+}
+
+// WorkspaceTailscaleConfig carries non-secret desired userspace Tailscale
+// settings for the bound Sandbox daemon.
+message WorkspaceTailscaleConfig {
+  // "connected" or "disconnected".
+  string desired_state = 1;
+  // Monotonic generation bumped on every connect, disconnect, or re-auth.
+  uint64 generation = 2;
+  // "tailscale" or "headscale".
+  string provider = 3;
+  // Empty for tailscale.com; https:// URL for Headscale.
+  string control_url = 4;
+  // "oidc_wif" or "interactive".
+  string auth_mode = 5;
+  // Public federated client_id (not a secret).
+  string client_id = 6;
+  // Canonical https:// OIDC audience minted via IssueIdentityToken.
+  string audience = 7;
+  // ACL tag advertised on join (e.g. tag:cw-vm).
+  string tag = 8;
+  bool accept_routes = 9;
+  // Sandbox hostname to advertise.
+  string hostname = 10;
 }
 
 // WorkspaceIdentityFiles is the list of identity token files a grant names.
@@ -291,3 +323,19 @@ message IssueIdentityTokenResponse {
   // Unix seconds: the token's exp.
   int64 expires_at = 2;
 }
+
+message ReportTailscaleStatusRequest {
+  // Generation of WorkspaceTailscaleConfig this report describes.
+  uint64 generation = 1;
+  // "disconnected", "starting", "connected", "needs_login", "needs_approval", "error".
+  string status = 2;
+  string tailnet_name = 3;
+  string tailscale_ip = 4;
+  string magic_dns = 5;
+  string auth_url = 6;
+  string transport = 7;
+  string error_code = 8;
+  string error_message = 9;
+}
+
+message ReportTailscaleStatusResponse {}

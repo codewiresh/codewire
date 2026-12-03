@@ -26,6 +26,12 @@ service DaemonService {
   // every access grant the daemon renews also restates the full set.
   rpc SetAppPorts(SetAppPortsRequest) returns (SetAppPortsResponse);
 
+  // Ask a bound daemon to refresh its WorkspaceAccess grant right away (for
+  // example after a live Tailscale attach, re-auth, or disconnect). Best
+  // effort: older daemons return UNIMPLEMENTED and pick up the change on
+  // their next periodic access renewal.
+  rpc RefreshWorkspaceAccess(RefreshWorkspaceAccessRequest) returns (RefreshWorkspaceAccessResponse);
+
   // When the Sandbox was last in use, as the daemon sees it (#3384): CPU over
   // 10% of one vCPU in a minute, terminal input or output, or an inbound
   // connection. Orchestration's idle check reads it; it can only keep the
@@ -397,6 +403,10 @@ message SetAppPortsRequest {
 }
 
 message SetAppPortsResponse {}
+
+message RefreshWorkspaceAccessRequest {}
+
+message RefreshWorkspaceAccessResponse {}
 
 message SuspendRequest {}
 

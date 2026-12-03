@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportWakeRequest, ReportWakeResponse
+from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -57,6 +57,9 @@ class WorkspaceBindingService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def issue_identity_token(self, request: IssueIdentityTokenRequest, ctx: RequestContext[IssueIdentityTokenRequest, IssueIdentityTokenResponse]) -> IssueIdentityTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def report_tailscale_status(self, request: ReportTailscaleStatusRequest, ctx: RequestContext[ReportTailscaleStatusRequest, ReportTailscaleStatusResponse]) -> ReportTailscaleStatusResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -152,6 +155,16 @@ class WorkspaceBindingServiceASGIApplication(ConnectASGIApplication[WorkspaceBin
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.issue_identity_token,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ReportTailscaleStatus",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=ReportTailscaleStatusRequest,
+                        output=ReportTailscaleStatusResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=svc.report_tailscale_status,
                 ),
             },
             interceptors=interceptors,
@@ -353,6 +366,26 @@ class WorkspaceBindingServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def report_tailscale_status(
+        self,
+        request: ReportTailscaleStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportTailscaleStatusResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportTailscaleStatus",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=ReportTailscaleStatusRequest,
+                output=ReportTailscaleStatusResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class WorkspaceBindingServiceSync(Protocol):
     def bind_workspace(self, request: BindWorkspaceRequest, ctx: RequestContext[BindWorkspaceRequest, BindWorkspaceResponse]) -> BindWorkspaceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -376,6 +409,9 @@ class WorkspaceBindingServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def issue_identity_token(self, request: IssueIdentityTokenRequest, ctx: RequestContext[IssueIdentityTokenRequest, IssueIdentityTokenResponse]) -> IssueIdentityTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def report_tailscale_status(self, request: ReportTailscaleStatusRequest, ctx: RequestContext[ReportTailscaleStatusRequest, ReportTailscaleStatusResponse]) -> ReportTailscaleStatusResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -469,6 +505,16 @@ class WorkspaceBindingServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.issue_identity_token,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ReportTailscaleStatus",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=ReportTailscaleStatusRequest,
+                        output=ReportTailscaleStatusResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=service.report_tailscale_status,
                 ),
             },
             interceptors=interceptors,
@@ -658,6 +704,25 @@ class WorkspaceBindingServiceClientSync(ConnectClientSync):
                 input=IssueIdentityTokenRequest,
                 output=IssueIdentityTokenResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def report_tailscale_status(
+        self,
+        request: ReportTailscaleStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ReportTailscaleStatusResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ReportTailscaleStatus",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=ReportTailscaleStatusRequest,
+                output=ReportTailscaleStatusResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
             ),
             headers=headers,
             timeout_ms=timeout_ms,

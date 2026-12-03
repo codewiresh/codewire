@@ -51,6 +51,7 @@ pub mod sandbox_identity;
 mod sdk;
 mod secrets;
 mod snapshots;
+mod tailscale;
 mod transport;
 mod transport_error;
 
@@ -64,7 +65,7 @@ use codewire_proto::codewire::v1::{
     GithubRepositoryServiceClient, MeshInviteServiceClient, MeshNetworkServiceClient,
     MeshNodeServiceClient, NetworkPolicyServiceClient, OrganizationServiceClient,
     PortServiceClient, PresetServiceClient, SandboxIdentityServiceClient, SecretServiceClient,
-    SnapshotServiceClient,
+    SnapshotServiceClient, TailscaleConnectionServiceClient,
 };
 use connectrpc::ConnectError;
 use connectrpc::client::{CallOptions, ClientTransport};
@@ -170,6 +171,15 @@ pub use codewire_proto::codewire::v1::{
     get_credential_request,
 };
 pub use codewire_proto::codewire::v1::{
+    CreateEnvironmentTailscaleSelection, CreateTailscaleConnectionRequest,
+    CreateTailscaleConnectionResponse, DeleteTailscaleConnectionRequest,
+    DeleteTailscaleConnectionResponse, EnvironmentTailscaleStatus, ListTailscaleConnectionsRequest,
+    ListTailscaleConnectionsResponse, TailscaleAuthMode, TailscaleConnection,
+    TailscaleDesiredState, TailscaleProvider, TailscaleRuntimeStatus,
+    UpdateEnvironmentTailscaleAction, UpdateEnvironmentTailscaleRequest,
+    UpdateEnvironmentTailscaleResponse,
+};
+pub use codewire_proto::codewire::v1::{
     CreateMeshInviteRequest, CreateMeshInviteResponse, CreateMeshNetworkRequest,
     CreateMeshNetworkResponse, CreateMeshNodeEnrollmentRequest, CreateMeshNodeEnrollmentResponse,
     DeleteMeshNetworkRequest, DeleteMeshNetworkResponse, JoinMeshNetworkRequest,
@@ -250,6 +260,7 @@ pub struct CodewireClient {
     ports: PortServiceClient<ReqwestConnectTransport>,
     secrets: SecretServiceClient<ReqwestConnectTransport>,
     snapshots: SnapshotServiceClient<ReqwestConnectTransport>,
+    tailscale_connections: TailscaleConnectionServiceClient<ReqwestConnectTransport>,
     access_profiles: AccessProfileServiceClient<ReqwestConnectTransport>,
     network_policies: NetworkPolicyServiceClient<ReqwestConnectTransport>,
     sandbox_identity: SandboxIdentityServiceClient<ReqwestConnectTransport>,

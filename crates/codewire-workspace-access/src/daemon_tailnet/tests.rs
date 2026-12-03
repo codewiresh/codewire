@@ -39,6 +39,7 @@ fn grant(token: &str, lifetime_seconds: i64, generation: i64) -> WorkspaceAccess
             app_ports: &[],
             mesh: None,
             identity_files: None,
+            tailscale: None,
         },
         now,
     )
@@ -608,6 +609,7 @@ fn grant_for(origin: &str) -> WorkspaceAccessGrant {
             app_ports: &[],
             mesh: None,
             identity_files: None,
+            tailscale: None,
         },
         now,
     )
@@ -1598,6 +1600,7 @@ async fn refreshed_grant_direct_udp_endpoints_republish_on_live_tailnet() {
             app_ports: &[],
             mesh: None,
             identity_files: None,
+            tailscale: None,
         },
         now,
     )

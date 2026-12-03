@@ -18,9 +18,10 @@ use codewire_proto::codewire::internal::v1::{
     IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse,
     MeshAttachmentReport as ProtoMeshAttachmentReport, RecordHostKeyRequest, RecordHostKeyResponse,
     RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest,
-    ReportMeshAttachmentResponse, ReportWakeRequest, ReportWakeResponse, WorkspaceAccess,
-    WorkspaceBindingService, WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles,
-    WorkspaceMeshAttachment,
+    ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse,
+    ReportWakeRequest, ReportWakeResponse, WorkspaceAccess, WorkspaceBindingService,
+    WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles, WorkspaceMeshAttachment,
+    WorkspaceTailscaleConfig,
 };
 use codewire_server_core::bounded_http1::PeerAddr;
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
@@ -43,7 +44,7 @@ use super::self_check;
 use super::store::{
     BindDefaults, BindingNotifications, BindingStore, BindingStoreUnavailable,
     HostKeyNotifications, HostKeyRecord, InterceptionNotifications, LiveBinding, MeshAttachment,
-    MeshAttachmentReport, MeshIssueOutcome,
+    MeshAttachmentReport, MeshIssueOutcome, TailscaleStatusReport, WorkspaceTailscaleTarget,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_mesh::{
@@ -970,6 +971,43 @@ impl WorkspaceBindingState {
         Ok(ReportMeshAttachmentResponse::default())
     }
 
+    /// Records what the bound Pod's daemon observed of its managed userspace Tailscale client.
+    pub(crate) async fn report_tailscale_status(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        request: ReportTailscaleStatusRequest,
+    ) -> Result<ReportTailscaleStatusResponse, BindError> {
+        let bound = self.bound(headers, peer).await?;
+        let status =
+            crate::api::tailscale_connections::TailscaleRuntimeStatus::parse(&request.status)
+                .ok_or(BindError::InvalidArgument)?;
+        if request.generation == 0 {
+            return Err(BindError::InvalidArgument);
+        }
+        let report = TailscaleStatusReport {
+            generation: request.generation,
+            status,
+            tailnet_name: non_empty_string(request.tailnet_name),
+            tailscale_ip: non_empty_string(request.tailscale_ip),
+            magic_dns: non_empty_string(request.magic_dns),
+            auth_url: non_empty_string(request.auth_url),
+            transport: non_empty_string(request.transport),
+            error_code: non_empty_string(request.error_code),
+            error_message: non_empty_string(request.error_message),
+        };
+        still_valid(&bound.caller.identity)?;
+        self.store
+            .report_tailscale_status(
+                &bound.binding.environment_id,
+                &bound.binding.pod_uid,
+                &report,
+            )
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        Ok(ReportTailscaleStatusResponse::default())
+    }
+
     /// The bound Pod's daemon is running again after a suspend: the
     /// environment's suspended mark is cleared (#5529,
     /// `docs/dev/IDLE-STOP.md`, "Suspend"). It moves no billed second.
@@ -1039,12 +1077,13 @@ impl WorkspaceBindingState {
         // the paths the daemon advertises.
         let runtime = self.runtime()?;
         let placement = Placement::new(&binding.namespace);
-        let (direct_udp_endpoints, zone, app_ports, mesh, identity_files) = tokio::join!(
+        let (direct_udp_endpoints, zone, app_ports, mesh, identity_files, tailscale) = tokio::join!(
             runtime.direct_udp_endpoints(&placement, &binding.environment_id),
             self.node_zone(member),
             self.store.app_ports(&binding.environment_id),
             self.mesh_target(binding),
             self.identity_files(&binding.environment_id),
+            self.tailscale_target(binding),
         );
         // The daemon leaves its network when a grant names none, so an
         // unknown attachment fails the grant rather than detaching it.
@@ -1055,6 +1094,7 @@ impl WorkspaceBindingState {
         // The daemon deletes the files a grant doesn't name, so an unknown
         // list fails the grant rather than clearing them (#4664).
         let identity_files = identity_files.map_err(|_| BindError::Unavailable)?;
+        let tailscale = tailscale?;
         let zone = zone.ok().flatten();
         if should_warn_missing_direct_udp_endpoints(
             &direct_udp_endpoints,
@@ -1084,8 +1124,46 @@ impl WorkspaceBindingState {
             app_ports,
             mesh: mesh.into(),
             identity_files: identity_files.into(),
+            tailscale: tailscale.into(),
             ..Default::default()
         })
+    }
+
+    async fn tailscale_target(
+        &self,
+        binding: &LiveBinding,
+    ) -> Result<Option<WorkspaceTailscaleConfig>, BindError> {
+        let target = self
+            .store
+            .tailscale_target(&binding.environment_id)
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        Ok(target.map(
+            |WorkspaceTailscaleTarget {
+                 desired_state,
+                 generation,
+                 provider,
+                 control_url,
+                 auth_mode,
+                 client_id,
+                 audience,
+                 tag,
+                 accept_routes,
+                 hostname,
+             }| WorkspaceTailscaleConfig {
+                desired_state: desired_state.as_str().to_owned(),
+                generation,
+                provider: provider.as_str().to_owned(),
+                control_url: control_url.unwrap_or_default(),
+                auth_mode: auth_mode.as_str().to_owned(),
+                client_id: client_id.unwrap_or_default(),
+                audience: audience.unwrap_or_default(),
+                tag: tag.unwrap_or_default(),
+                accept_routes,
+                hostname,
+                ..Default::default()
+            },
+        ))
     }
 
     /// The Sandbox's identity token files, all of its organization's file
@@ -1423,6 +1501,23 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
             .await;
         identity::observe(result)
     }
+
+    async fn report_tailscale_status(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReportTailscaleStatusRequest>,
+    ) -> ServiceResult<ReportTailscaleStatusResponse> {
+        let result = self
+            .state
+            .report_tailscale_status(ctx.headers(), peer_of(&ctx), request.to_owned_message())
+            .await;
+        observe("report_tailscale_status", result)
+    }
+}
+
+fn non_empty_string(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Returns `true` when an access grant unexpectedly omits direct-UDP endpoints

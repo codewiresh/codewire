@@ -1,0 +1,189 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// TailscaleConnectionService manages an organization's Tailscale and Headscale
+// connections and per-Sandbox tailnet attachments (#5741).
+//
+// Connections store only public federation metadata (no long-lived OAuth
+// secrets or static auth keys). OIDC Workload Identity Federation connections
+// automatically register their canonical https:// audience on the
+// organization's Sandbox OIDC issuer (`identity_audiences`).
+service TailscaleConnectionService {
+  // CreateTailscaleConnection stores an organization Tailscale or Headscale
+  // connection. Organization owners and admins only.
+  rpc CreateTailscaleConnection(CreateTailscaleConnectionRequest) returns (CreateTailscaleConnectionResponse);
+
+  // ListTailscaleConnections lists the organization's connections, per-connection
+  // Sandbox usage counts, and the organization's OIDC issuer metadata used in
+  // the setup flow.
+  rpc ListTailscaleConnections(ListTailscaleConnectionsRequest) returns (ListTailscaleConnectionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // DeleteTailscaleConnection removes an organization connection and
+  // unregisters its OIDC audience when no other connection uses it.
+  // Organization owners and admins only.
+  rpc DeleteTailscaleConnection(DeleteTailscaleConnectionRequest) returns (DeleteTailscaleConnectionResponse);
+
+  // UpdateEnvironmentTailscale connects, disconnects, or re-authenticates a
+  // hosted Sandbox's userspace Tailscale client.
+  rpc UpdateEnvironmentTailscale(UpdateEnvironmentTailscaleRequest) returns (UpdateEnvironmentTailscaleResponse);
+}
+
+enum TailscaleProvider {
+  TAILSCALE_PROVIDER_UNSPECIFIED = 0;
+  TAILSCALE_PROVIDER_TAILSCALE = 1;
+  TAILSCALE_PROVIDER_HEADSCALE = 2;
+}
+
+enum TailscaleAuthMode {
+  TAILSCALE_AUTH_MODE_UNSPECIFIED = 0;
+  TAILSCALE_AUTH_MODE_OIDC_WIF = 1;
+  TAILSCALE_AUTH_MODE_INTERACTIVE = 2;
+}
+
+enum TailscaleDesiredState {
+  TAILSCALE_DESIRED_STATE_UNSPECIFIED = 0;
+  TAILSCALE_DESIRED_STATE_CONNECTED = 1;
+  TAILSCALE_DESIRED_STATE_DISCONNECTED = 2;
+}
+
+enum TailscaleRuntimeStatus {
+  TAILSCALE_RUNTIME_STATUS_UNSPECIFIED = 0;
+  TAILSCALE_RUNTIME_STATUS_DISCONNECTED = 1;
+  TAILSCALE_RUNTIME_STATUS_STARTING = 2;
+  TAILSCALE_RUNTIME_STATUS_CONNECTED = 3;
+  TAILSCALE_RUNTIME_STATUS_NEEDS_LOGIN = 4;
+  TAILSCALE_RUNTIME_STATUS_NEEDS_APPROVAL = 5;
+  TAILSCALE_RUNTIME_STATUS_ERROR = 6;
+}
+
+message TailscaleConnection {
+  string id = 1;
+  string org_id = 2;
+  string name = 3;
+  TailscaleProvider provider = 4;
+  // Empty for tailscale.com; https:// URL for self-hosted Headscale.
+  string control_url = 5;
+  TailscaleAuthMode auth_mode = 6;
+  // Public federated client_id (not a secret). Empty for interactive mode.
+  string client_id = 7;
+  // Canonical https:// OIDC audience registered for this connection.
+  string audience = 8;
+  // ACL tag advertised on join (e.g. tag:cw-vm). Empty for interactive mode.
+  string tag = 9;
+  // Optional Sandbox Identity group required to mint the audience token.
+  string required_group = 10;
+  bool accept_routes = 11;
+  uint32 environments_using = 12;
+  google.protobuf.Timestamp created_at = 13;
+  string created_by = 14;
+}
+
+message CreateTailscaleConnectionRequest {
+  string org_id = 1;
+  string name = 2;
+  TailscaleProvider provider = 3;
+  // Empty for tailscale.com; required https:// URL for Headscale.
+  string control_url = 4;
+  TailscaleAuthMode auth_mode = 5;
+  // Public federated client_id; required for TAILSCALE_AUTH_MODE_OIDC_WIF.
+  string client_id = 6;
+  // Optional custom https:// audience; defaults to
+  // https://api.tailscale.com/<client_id> or <control_url>/<client_id>.
+  string audience = 7;
+  // ACL tag (tag:...); required for TAILSCALE_AUTH_MODE_OIDC_WIF.
+  string tag = 8;
+  // Optional org identity group name gating OIDC minting.
+  string required_group = 9;
+  bool accept_routes = 10;
+}
+
+message CreateTailscaleConnectionResponse {
+  TailscaleConnection connection = 1;
+}
+
+message ListTailscaleConnectionsRequest {
+  string org_id = 1;
+}
+
+message ListTailscaleConnectionsResponse {
+  repeated TailscaleConnection connections = 1;
+  // Organization Sandbox OIDC issuer URL (empty if sandbox identity is off).
+  string oidc_issuer_url = 2;
+  // Wildcard SPIFFE subject pattern for Sandboxes in this organization.
+  string oidc_subject_pattern = 3;
+  // Whether Sandbox OIDC identity minting is configured on this deployment.
+  bool sandbox_identity_enabled = 4;
+}
+
+message DeleteTailscaleConnectionRequest {
+  string org_id = 1;
+  string connection_id = 2;
+}
+
+message DeleteTailscaleConnectionResponse {}
+
+// Selection passed when creating a Sandbox.
+message CreateEnvironmentTailscaleSelection {
+  // Stored organization connection id; when set, overrides interactive fields.
+  string connection_id = 1;
+  // Set true to start ad-hoc interactive browser sign-in when connection_id is empty.
+  bool interactive = 2;
+  // Optional https:// Headscale URL for ad-hoc interactive sign-in.
+  string control_url = 3;
+  bool accept_routes = 4;
+}
+
+// Per-Sandbox Tailscale configuration and live daemon-reported state.
+message EnvironmentTailscaleStatus {
+  bool enabled = 1;
+  string connection_id = 2;
+  string connection_name = 3;
+  TailscaleProvider provider = 4;
+  string control_url = 5;
+  TailscaleAuthMode auth_mode = 6;
+  string client_id = 7;
+  string tag = 8;
+  bool accept_routes = 9;
+  TailscaleDesiredState desired_state = 10;
+  TailscaleRuntimeStatus status = 11;
+  string tailnet_name = 12;
+  string tailscale_ip = 13;
+  string magic_dns = 14;
+  string auth_url = 15;
+  string transport = 16;
+  string error_code = 17;
+  string error_message = 18;
+  google.protobuf.Timestamp updated_at = 19;
+}
+
+enum UpdateEnvironmentTailscaleAction {
+  UPDATE_ENVIRONMENT_TAILSCALE_ACTION_UNSPECIFIED = 0;
+  // Connect using a stored organization connection (connection_id).
+  UPDATE_ENVIRONMENT_TAILSCALE_ACTION_CONNECT_CONNECTION = 1;
+  // Start ad-hoc interactive browser sign-in (optional control_url).
+  UPDATE_ENVIRONMENT_TAILSCALE_ACTION_START_INTERACTIVE = 2;
+  // Re-authenticate the current Tailscale configuration (bumps generation).
+  UPDATE_ENVIRONMENT_TAILSCALE_ACTION_REAUTHENTICATE = 3;
+  // Disconnect and run tailscale logout.
+  UPDATE_ENVIRONMENT_TAILSCALE_ACTION_DISCONNECT = 4;
+}
+
+message UpdateEnvironmentTailscaleRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  UpdateEnvironmentTailscaleAction action = 3;
+  // Required for UPDATE_ENVIRONMENT_TAILSCALE_ACTION_CONNECT_CONNECTION.
+  string connection_id = 4;
+  // Optional https:// Headscale URL for START_INTERACTIVE.
+  string control_url = 5;
+  bool accept_routes = 6;
+}
+
+message UpdateEnvironmentTailscaleResponse {
+  EnvironmentTailscaleStatus tailscale = 1;
+}

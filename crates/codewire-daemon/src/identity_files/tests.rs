@@ -133,6 +133,7 @@ fn grant(files: Option<&[(&str, &str)]>) -> WorkspaceAccessGrant {
                     })
                     .collect()
             }),
+            tailscale: None,
         },
         now,
     )

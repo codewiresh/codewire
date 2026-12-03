@@ -130,6 +130,17 @@ impl WorkspaceBindingService for CountingBindService {
     ) -> ServiceResult<IssueIdentityTokenResponse> {
         Err(ConnectError::unimplemented("unused in test"))
     }
+
+    async fn report_tailscale_status(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::ReportTailscaleStatusRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::ReportTailscaleStatusResponse> {
+        Err(ConnectError::unimplemented("unused in test"))
+    }
 }
 
 fn temp_hosted_paths(dir: &std::path::Path, pki: &SyntheticPki) -> HostedPaths {

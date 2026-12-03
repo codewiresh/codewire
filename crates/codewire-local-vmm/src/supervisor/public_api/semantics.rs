@@ -115,6 +115,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(50, "hibernate_reason", ZERO),
     field(51, "hibernate_fallback_reason", ZERO),
     field(52, "labels", LOCAL),
+    // Managed Tailscale attachment is hosted-only; a local VM reports none (#5741).
+    field(53, "tailscale", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

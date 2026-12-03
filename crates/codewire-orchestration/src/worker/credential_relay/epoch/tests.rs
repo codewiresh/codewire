@@ -129,6 +129,7 @@ macro_rules! daemon_service {
 daemon_service! {
     poweroff_guest(daemon_v1::PoweroffGuestRequest) -> daemon_v1::PoweroffGuestResponse,
     set_app_ports(daemon_v1::SetAppPortsRequest) -> daemon_v1::SetAppPortsResponse,
+    refresh_workspace_access(daemon_v1::RefreshWorkspaceAccessRequest) -> daemon_v1::RefreshWorkspaceAccessResponse,
     get_activity(daemon_v1::GetActivityRequest) -> daemon_v1::GetActivityResponse,
     suspend(daemon_v1::SuspendRequest) -> daemon_v1::SuspendResponse,
     hibernate(daemon_v1::HibernateRequest) -> daemon_v1::HibernateResponse,

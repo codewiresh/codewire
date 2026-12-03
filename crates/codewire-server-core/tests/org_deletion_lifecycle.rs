@@ -1983,6 +1983,7 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "platform_access_profiles:cascade",
             "platform_credentials:cascade",
             "platform_network_policies:cascade",
+            "platform_tailscale_connections:cascade",
             "preview_auth_challenges:cascade",
             "preview_browser_grants:cascade",
             "repo_configs:no_action",
@@ -2033,6 +2034,7 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "node_maintenance_sandboxes:cascade",
             "platform_environment_access_bindings:cascade",
             "platform_environment_network_policies:cascade",
+            "platform_environment_tailscale:cascade",
             // An attached interception CA goes with its environment (0032,
             // #5030); an unbound one names none.
             "platform_interception_cas:cascade",

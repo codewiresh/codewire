@@ -2118,6 +2118,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration/src/connect/host_agent/*|\
       crates/codewire-orchestration/src/api/host_operation_signals.rs|\
       crates/codewire-orchestration/src/api/network_policies.rs|\
+      crates/codewire-orchestration/src/api/tailscale_connections.rs|\
       crates/codewire-orchestration/src/egress/assignment.rs|\
       crates/codewire-orchestration/src/egress/front_door_hosts.rs|\
       crates/codewire-orchestration/src/api/presets.rs|\

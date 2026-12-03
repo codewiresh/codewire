@@ -1152,6 +1152,12 @@ database_lane_orchestration_access() {
       'api::network_policies::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "organization Tailscale OIDC WIF connections and Sandbox lifecycle" tailscale-connections \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::tailscale_connections::tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "hosted egress assignments from the policy store" egress-assignments \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

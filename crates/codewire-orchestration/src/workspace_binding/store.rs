@@ -278,8 +278,27 @@ pub trait BindingStore: Send + Sync {
     async fn clear_suspended(&self, _environment_id: &str) -> Result<(), BindingStoreUnavailable> {
         Err(BindingStoreUnavailable)
     }
+
+    /// The managed userspace Tailscale configuration for `environment_id`, if any.
+    async fn tailscale_target(
+        &self,
+        _environment_id: &str,
+    ) -> Result<Option<WorkspaceTailscaleTarget>, BindingStoreUnavailable> {
+        Ok(None)
+    }
+
+    /// Records a bound Pod's observed userspace Tailscale runtime status.
+    async fn report_tailscale_status(
+        &self,
+        _environment_id: &str,
+        _pod_uid: &str,
+        _report: &TailscaleStatusReport,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Err(BindingStoreUnavailable)
+    }
 }
 
+pub use crate::api::tailscale_connections::{TailscaleStatusReport, WorkspaceTailscaleTarget};
 pub use crate::environment_mesh::{
     Attachment as MeshAttachment, AttachmentReport as MeshAttachmentReport,
     IssueOutcome as MeshIssueOutcome,
@@ -674,6 +693,37 @@ impl BindingStore for PgBindingStore {
         .map(drop)
         .map_err(|error| {
             tracing::warn!(error = %error, "workspace binding could not clear the suspended mark");
+            BindingStoreUnavailable
+        })
+    }
+
+    async fn tailscale_target(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<WorkspaceTailscaleTarget>, BindingStoreUnavailable> {
+        crate::api::tailscale_connections::workspace_tailscale_target(&self.pool, environment_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "workspace tailscale target lookup failed");
+                BindingStoreUnavailable
+            })
+    }
+
+    async fn report_tailscale_status(
+        &self,
+        environment_id: &str,
+        pod_uid: &str,
+        report: &TailscaleStatusReport,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        crate::api::tailscale_connections::report_tailscale_status(
+            &self.pool,
+            environment_id,
+            pod_uid,
+            report,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "workspace tailscale status report failed");
             BindingStoreUnavailable
         })
     }

@@ -95,6 +95,8 @@ pub struct CreateEnvironmentBody {
     pub request_id: Option<String>,
     /// The network policy to select (#4000); none is `open`, the default.
     pub network_policy: Option<String>,
+    /// Managed Tailscale / Headscale attachment (#5741).
+    pub tailscale: Option<super::tailscale_connections::CreateEnvironmentTailscaleInput>,
     /// Its labels. A create from a snapshot takes only these.
     pub labels: super::environment_labels::Labels,
 }
@@ -990,6 +992,15 @@ async fn insert_environment(
     if let Some(reference) = p.body.network_policy.as_deref() {
         super::network_policies::select_in(&mut transaction, p.org_id, &environment_id, reference)
             .await?;
+    }
+    if let Some(tailscale) = p.body.tailscale.as_ref() {
+        super::tailscale_connections::attach_on_create(
+            &mut transaction,
+            p.org_id,
+            &environment_id,
+            tailscale,
+        )
+        .await?;
     }
     // Admission has resolved exact source IDs and created the immutable profile
     // pin. Only this final, same-transaction read describes the published row.

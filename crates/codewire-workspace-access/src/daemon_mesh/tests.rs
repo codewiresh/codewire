@@ -36,6 +36,7 @@ fn grant(network: Option<&str>) -> WorkspaceAccessGrant {
                 node_name: "app-1",
             }),
             identity_files: None,
+            tailscale: None,
         },
         now,
     )

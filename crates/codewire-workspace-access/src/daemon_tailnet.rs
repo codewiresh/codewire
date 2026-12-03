@@ -116,7 +116,18 @@ impl AccessGrants {
     /// Renew the grant at half of each grant's remaining lifetime until
     /// shutdown. A failed renewal is retried with backoff; the coordinator
     /// ends the session if the proven token lapses meanwhile.
-    pub async fn keep_fresh(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    pub async fn keep_fresh(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
+        self.keep_fresh_with_trigger(Arc::new(tokio::sync::Notify::new()), shutdown)
+            .await;
+    }
+
+    /// Like [`Self::keep_fresh`], also refreshing immediately whenever
+    /// `refresh_now` is notified (for example after a live Tailscale edit).
+    pub async fn keep_fresh_with_trigger(
+        self: Arc<Self>,
+        refresh_now: Arc<tokio::sync::Notify>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
         let mut grants = self.subscribe();
         let mut backoff = REFRESH_RETRY_INITIAL;
         loop {
@@ -137,6 +148,7 @@ impl AccessGrants {
                     }
                     continue;
                 }
+                () = refresh_now.notified() => {}
                 () = tokio::time::sleep(due) => {}
             }
             match self.refresh().await {

@@ -18,7 +18,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use codewire_daemon::access::{AccessFields, IdentityFileFields, MeshFields, WorkspaceAccessGrant};
+use codewire_daemon::access::{
+    AccessFields, IdentityFileFields, MeshFields, TailscaleFields, WorkspaceAccessGrant,
+};
 #[cfg(any(target_os = "linux", test))]
 use codewire_daemon::identity_socket::{IdentityRefusal, IssuedIdentityToken};
 use codewire_daemon::{BindResponseFields, WorkspaceBinding, WorkspaceBindingConfig};
@@ -26,7 +28,7 @@ use codewire_daemon::{BindResponseFields, WorkspaceBinding, WorkspaceBindingConf
 use codewire_proto::codewire::internal::v1::{
     AllocatePeerRelayRequest, AllocatePeerRelayResponse, IssueIdentityTokenRequest,
     IssueMeshEnrollmentRequest, MeshAttachmentReport, RecordHostKeyRequest, RefreshAccessRequest,
-    ReportMeshAttachmentRequest, ReportWakeRequest,
+    ReportMeshAttachmentRequest, ReportTailscaleStatusRequest, ReportWakeRequest,
 };
 use codewire_proto::codewire::internal::v1::{
     BindWorkspaceRequest, BindWorkspaceResponse, WorkspaceAccess, WorkspaceBindingServiceClient,
@@ -542,6 +544,35 @@ impl BindingClient {
             .map(|_| ())
             .map_err(|error| classify(&error))
     }
+
+    /// Record what this Pod's daemon observed of its managed userspace Tailscale client (#5741).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn report_tailscale_status(
+        &self,
+        report: codewire_daemon::tailscale::TailscaleStatusUpdate,
+    ) -> Result<(), AttemptError> {
+        let _in_flight = self.in_flight.lock().await;
+        let options = self.authorized().await?;
+        self.client
+            .report_tailscale_status_with_options(
+                ReportTailscaleStatusRequest {
+                    generation: report.generation,
+                    status: report.status.to_owned(),
+                    tailnet_name: report.tailnet_name.unwrap_or_default(),
+                    tailscale_ip: report.tailscale_ip.unwrap_or_default(),
+                    magic_dns: report.magic_dns.unwrap_or_default(),
+                    auth_url: report.auth_url.unwrap_or_default(),
+                    transport: report.transport.unwrap_or_default(),
+                    error_code: report.error_code.unwrap_or_default(),
+                    error_message: report.error_message.unwrap_or_default(),
+                    ..Default::default()
+                },
+                options,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| classify(&error))
+    }
 }
 
 impl BindingClient {
@@ -666,6 +697,18 @@ fn validate_access(access: &WorkspaceAccess) -> Result<WorkspaceAccessGrant, Att
                         file_name: &file.file_name,
                     })
                     .collect()
+            }),
+            tailscale: access.tailscale.as_option().map(|ts| TailscaleFields {
+                desired_state: &ts.desired_state,
+                generation: ts.generation,
+                provider: &ts.provider,
+                control_url: &ts.control_url,
+                auth_mode: &ts.auth_mode,
+                client_id: &ts.client_id,
+                audience: &ts.audience,
+                tag: &ts.tag,
+                accept_routes: ts.accept_routes,
+                hostname: &ts.hostname,
             }),
         },
         SystemTime::now(),

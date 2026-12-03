@@ -57,6 +57,9 @@ const (
 	// WorkspaceBindingServiceIssueIdentityTokenProcedure is the fully-qualified name of the
 	// WorkspaceBindingService's IssueIdentityToken RPC.
 	WorkspaceBindingServiceIssueIdentityTokenProcedure = "/codewire.internal.v1.WorkspaceBindingService/IssueIdentityToken"
+	// WorkspaceBindingServiceReportTailscaleStatusProcedure is the fully-qualified name of the
+	// WorkspaceBindingService's ReportTailscaleStatus RPC.
+	WorkspaceBindingServiceReportTailscaleStatusProcedure = "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus"
 )
 
 // WorkspaceBindingServiceClient is a client for the codewire.internal.v1.WorkspaceBindingService
@@ -98,6 +101,8 @@ type WorkspaceBindingServiceClient interface {
 	// not_running, identity_stopped, resource_exhausted, identity_unavailable
 	// or key_not_yet_published.
 	IssueIdentityToken(context.Context, *connect.Request[v1.IssueIdentityTokenRequest]) (*connect.Response[v1.IssueIdentityTokenResponse], error)
+	// Records the bound Pod's managed userspace Tailscale client state (#5741).
+	ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error)
 }
 
 // NewWorkspaceBindingServiceClient constructs a client for the
@@ -165,19 +170,27 @@ func NewWorkspaceBindingServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueIdentityToken")),
 			connect.WithClientOptions(opts...),
 		),
+		reportTailscaleStatus: connect.NewClient[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse](
+			httpClient,
+			baseURL+WorkspaceBindingServiceReportTailscaleStatusProcedure,
+			connect.WithSchema(workspaceBindingServiceMethods.ByName("ReportTailscaleStatus")),
+			connect.WithIdempotency(connect.IdempotencyIdempotent),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // workspaceBindingServiceClient implements WorkspaceBindingServiceClient.
 type workspaceBindingServiceClient struct {
-	bindWorkspace        *connect.Client[v1.BindWorkspaceRequest, v1.BindWorkspaceResponse]
-	refreshAccess        *connect.Client[v1.RefreshAccessRequest, v1.RefreshAccessResponse]
-	recordHostKey        *connect.Client[v1.RecordHostKeyRequest, v1.RecordHostKeyResponse]
-	allocatePeerRelay    *connect.Client[v1.AllocatePeerRelayRequest, v1.AllocatePeerRelayResponse]
-	issueMeshEnrollment  *connect.Client[v1.IssueMeshEnrollmentRequest, v1.IssueMeshEnrollmentResponse]
-	reportMeshAttachment *connect.Client[v1.ReportMeshAttachmentRequest, v1.ReportMeshAttachmentResponse]
-	reportWake           *connect.Client[v1.ReportWakeRequest, v1.ReportWakeResponse]
-	issueIdentityToken   *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
+	bindWorkspace         *connect.Client[v1.BindWorkspaceRequest, v1.BindWorkspaceResponse]
+	refreshAccess         *connect.Client[v1.RefreshAccessRequest, v1.RefreshAccessResponse]
+	recordHostKey         *connect.Client[v1.RecordHostKeyRequest, v1.RecordHostKeyResponse]
+	allocatePeerRelay     *connect.Client[v1.AllocatePeerRelayRequest, v1.AllocatePeerRelayResponse]
+	issueMeshEnrollment   *connect.Client[v1.IssueMeshEnrollmentRequest, v1.IssueMeshEnrollmentResponse]
+	reportMeshAttachment  *connect.Client[v1.ReportMeshAttachmentRequest, v1.ReportMeshAttachmentResponse]
+	reportWake            *connect.Client[v1.ReportWakeRequest, v1.ReportWakeResponse]
+	issueIdentityToken    *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
+	reportTailscaleStatus *connect.Client[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse]
 }
 
 // BindWorkspace calls codewire.internal.v1.WorkspaceBindingService.BindWorkspace.
@@ -220,6 +233,11 @@ func (c *workspaceBindingServiceClient) IssueIdentityToken(ctx context.Context, 
 	return c.issueIdentityToken.CallUnary(ctx, req)
 }
 
+// ReportTailscaleStatus calls codewire.internal.v1.WorkspaceBindingService.ReportTailscaleStatus.
+func (c *workspaceBindingServiceClient) ReportTailscaleStatus(ctx context.Context, req *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error) {
+	return c.reportTailscaleStatus.CallUnary(ctx, req)
+}
+
 // WorkspaceBindingServiceHandler is an implementation of the
 // codewire.internal.v1.WorkspaceBindingService service.
 type WorkspaceBindingServiceHandler interface {
@@ -259,6 +277,8 @@ type WorkspaceBindingServiceHandler interface {
 	// not_running, identity_stopped, resource_exhausted, identity_unavailable
 	// or key_not_yet_published.
 	IssueIdentityToken(context.Context, *connect.Request[v1.IssueIdentityTokenRequest]) (*connect.Response[v1.IssueIdentityTokenResponse], error)
+	// Records the bound Pod's managed userspace Tailscale client state (#5741).
+	ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error)
 }
 
 // NewWorkspaceBindingServiceHandler builds an HTTP handler from the service implementation. It
@@ -321,6 +341,13 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 		connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueIdentityToken")),
 		connect.WithHandlerOptions(opts...),
 	)
+	workspaceBindingServiceReportTailscaleStatusHandler := connect.NewUnaryHandler(
+		WorkspaceBindingServiceReportTailscaleStatusProcedure,
+		svc.ReportTailscaleStatus,
+		connect.WithSchema(workspaceBindingServiceMethods.ByName("ReportTailscaleStatus")),
+		connect.WithIdempotency(connect.IdempotencyIdempotent),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.WorkspaceBindingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case WorkspaceBindingServiceBindWorkspaceProcedure:
@@ -339,6 +366,8 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 			workspaceBindingServiceReportWakeHandler.ServeHTTP(w, r)
 		case WorkspaceBindingServiceIssueIdentityTokenProcedure:
 			workspaceBindingServiceIssueIdentityTokenHandler.ServeHTTP(w, r)
+		case WorkspaceBindingServiceReportTailscaleStatusProcedure:
+			workspaceBindingServiceReportTailscaleStatusHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -378,4 +407,8 @@ func (UnimplementedWorkspaceBindingServiceHandler) ReportWake(context.Context, *
 
 func (UnimplementedWorkspaceBindingServiceHandler) IssueIdentityToken(context.Context, *connect.Request[v1.IssueIdentityTokenRequest]) (*connect.Response[v1.IssueIdentityTokenResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.IssueIdentityToken is not implemented"))
+}
+
+func (UnimplementedWorkspaceBindingServiceHandler) ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.ReportTailscaleStatus is not implemented"))
 }

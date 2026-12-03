@@ -133,6 +133,9 @@ pub struct Environment {
     /// and only while the deployment's platform network policies are on.
     #[serde(skip)]
     pub network_policy: Option<super::network_policies::EnvironmentPolicyView>,
+    /// Managed userspace Tailscale state (#5741). Only the Connect API shows it.
+    #[serde(skip)]
+    pub tailscale: Option<super::tailscale_connections::EnvironmentTailscaleView>,
     /// Only the Connect API shows them (SPEC.md, "Environments").
     #[serde(skip)]
     pub labels: super::environment_labels::Labels,
@@ -225,7 +228,9 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     CASE WHEN ma.status = 'failed' AND ma.status_pod_uid IS NOT DISTINCT FROM b.pod_uid
          THEN ma.failure END AS mesh_network_failure,
     "#,
-    super::network_policies::environment_policy_cols!()
+    super::network_policies::environment_policy_cols!(),
+    ",\n    ",
+    super::tailscale_connections::environment_tailscale_cols!()
 );
 
 pub(crate) const ENV_SELECT_JOINS: &str = concat!(
@@ -235,7 +240,9 @@ pub(crate) const ENV_SELECT_JOINS: &str = concat!(
     LEFT JOIN platform_environment_access_bindings ab ON ab.environment_id = e.id
     LEFT JOIN environment_mesh_attachments ma ON ma.environment_id = e.id
     "#,
-    super::network_policies::environment_policy_joins!()
+    super::network_policies::environment_policy_joins!(),
+    "\n    ",
+    super::tailscale_connections::environment_tailscale_joins!()
 );
 
 pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> {
@@ -334,6 +341,13 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
             Ok(policy) => Some(policy),
             Err(error) => {
                 tracing::error!(%error, "environment network policy selection does not decode");
+                None
+            }
+        },
+        tailscale: match super::tailscale_connections::environment_tailscale_from_row(row) {
+            Ok(tailscale) => tailscale,
+            Err(error) => {
+                tracing::error!(%error, "environment tailscale state does not decode");
                 None
             }
         },
@@ -1852,6 +1866,7 @@ mod tests {
             network_failure: None,
             ports: Vec::new(),
             network_policy: None,
+            tailscale: None,
             labels: Default::default(),
         };
         let v: serde_json::Value = serde_json::to_value(&env).unwrap();

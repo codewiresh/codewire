@@ -17,7 +17,7 @@ pub mod stops;
 #[cfg(test)]
 mod audiences_database_tests;
 #[cfg(test)]
-mod database_test_support;
+pub(crate) mod database_test_support;
 #[cfg(test)]
 mod groups_database_tests;
 #[cfg(test)]

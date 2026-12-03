@@ -79,6 +79,11 @@ pub(super) fn proto_environment(
         network_failure: proto_network_failure(environment.network_failure.as_deref())?.into(),
         network: environment.network.unwrap_or_default(),
         network_policy: network_policy.into(),
+        tailscale: environment
+            .tailscale
+            .filter(|_| !on_host)
+            .map(super::super::tailscale_connections::proto_environment_tailscale)
+            .into(),
         labels: environment.labels.into_iter().collect(),
         ports: environment
             .ports

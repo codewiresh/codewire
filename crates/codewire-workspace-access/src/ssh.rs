@@ -3415,6 +3415,13 @@ mod tests {
             Err(Status::unimplemented("fixture unused app ports RPC"))
         }
 
+        async fn refresh_workspace_access(
+            &self,
+            _request: Request<v1::RefreshWorkspaceAccessRequest>,
+        ) -> Result<Response<v1::RefreshWorkspaceAccessResponse>, Status> {
+            Err(Status::unimplemented("fixture unused access refresh RPC"))
+        }
+
         async fn get_activity(
             &self,
             _request: Request<v1::GetActivityRequest>,

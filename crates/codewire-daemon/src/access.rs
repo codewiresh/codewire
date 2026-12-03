@@ -36,6 +36,129 @@ pub struct AccessFields<'a> {
     /// from a server that doesn't send the list: the daemon keeps the files
     /// it has.
     pub identity_files: Option<Vec<IdentityFileFields<'a>>>,
+    /// Managed userspace Tailscale configuration, if any (#5741).
+    pub tailscale: Option<TailscaleFields<'a>>,
+}
+
+/// The raw `WorkspaceTailscaleConfig` fields, before validation.
+#[derive(Clone, Copy)]
+pub struct TailscaleFields<'a> {
+    pub desired_state: &'a str,
+    pub generation: u64,
+    pub provider: &'a str,
+    pub control_url: &'a str,
+    pub auth_mode: &'a str,
+    pub client_id: &'a str,
+    pub audience: &'a str,
+    pub tag: &'a str,
+    pub accept_routes: bool,
+    pub hostname: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailscaleDesired {
+    Connected,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailscaleAuth {
+    OidcWif,
+    Interactive,
+}
+
+/// Validated non-secret desired userspace Tailscale configuration (#5741).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailscaleTarget {
+    pub desired_state: TailscaleDesired,
+    pub generation: u64,
+    pub provider: String,
+    pub control_url: Option<String>,
+    pub auth_mode: TailscaleAuth,
+    pub client_id: Option<String>,
+    pub audience: Option<String>,
+    pub tag: Option<String>,
+    pub accept_routes: bool,
+    pub hostname: String,
+}
+
+impl TailscaleTarget {
+    pub fn from_fields(fields: &TailscaleFields<'_>) -> Option<Self> {
+        let desired_state = match fields.desired_state {
+            "connected" => TailscaleDesired::Connected,
+            "disconnected" => TailscaleDesired::Disconnected,
+            _ => return None,
+        };
+        if fields.generation == 0 {
+            return None;
+        }
+        let provider = match fields.provider {
+            "tailscale" | "headscale" => fields.provider.to_owned(),
+            _ => return None,
+        };
+        let control_url = match provider.as_str() {
+            "tailscale" if fields.control_url.is_empty() => None,
+            "headscale"
+                if fields.control_url.starts_with("https://")
+                    && fields.control_url.len() <= 255
+                    && fields.control_url.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                Some(fields.control_url.trim_end_matches('/').to_owned())
+            }
+            _ => return None,
+        };
+        let auth_mode = match fields.auth_mode {
+            "oidc_wif" => TailscaleAuth::OidcWif,
+            "interactive" => TailscaleAuth::Interactive,
+            _ => return None,
+        };
+        let (client_id, audience, tag) = match auth_mode {
+            TailscaleAuth::OidcWif => {
+                let cid_ok = (1..=128).contains(&fields.client_id.len())
+                    && fields
+                        .client_id
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'/'));
+                let aud_ok = fields.audience.starts_with("https://")
+                    && fields.audience.len() <= codewire_daemon_proto::IDENTITY_RESOURCE_MAX_BYTES
+                    && fields.audience.bytes().all(|b| b.is_ascii_graphic());
+                let tag_ok = fields.tag.starts_with("tag:")
+                    && (5..=68).contains(&fields.tag.len())
+                    && fields.tag[4..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !(cid_ok && aud_ok && tag_ok) {
+                    return None;
+                }
+                (
+                    Some(fields.client_id.to_owned()),
+                    Some(fields.audience.to_owned()),
+                    Some(fields.tag.to_owned()),
+                )
+            }
+            TailscaleAuth::Interactive => (None, None, None),
+        };
+        let hostname = fields
+            .hostname
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(63)
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned();
+        Some(Self {
+            desired_state,
+            generation: fields.generation,
+            provider,
+            control_url,
+            auth_mode,
+            client_id,
+            audience,
+            tag,
+            accept_routes: fields.accept_routes,
+            hostname,
+        })
+    }
 }
 
 /// The raw `IdentityFile` fields, before validation.
@@ -138,6 +261,7 @@ pub struct WorkspaceAccessGrant {
     app_ports: AppPorts,
     mesh: Option<MeshTarget>,
     identity_files: Option<IdentityFiles>,
+    tailscale: Option<TailscaleTarget>,
 }
 
 /// An access grant the daemon refused. Value-blind.
@@ -199,7 +323,23 @@ impl WorkspaceAccessGrant {
                 .identity_files
                 .as_deref()
                 .map(IdentityFiles::from_fields),
+            // A malformed Tailscale config is dropped and logged rather than
+            // rejecting the whole workspace access grant.
+            tailscale: fields.tailscale.as_ref().and_then(|ts| {
+                let parsed = TailscaleTarget::from_fields(ts);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "workspace access grant carried invalid tailscale config; ignoring"
+                    );
+                }
+                parsed
+            }),
         })
+    }
+
+    /// Managed userspace Tailscale configuration, when configured (#5741).
+    pub fn tailscale(&self) -> Option<&TailscaleTarget> {
+        self.tailscale.as_ref()
     }
 
     /// The identity files the daemon keeps, when the grant lists them.
@@ -304,6 +444,7 @@ mod tests {
             app_ports: &[5173, 3000],
             mesh: None,
             identity_files: None,
+            tailscale: None,
         }
     }
 

@@ -545,6 +545,36 @@ fn sandbox_identity_router(
     )
 }
 
+/// Organization Tailscale / Headscale connections and per-Sandbox attachment
+/// state (#5741). Shares the deployment audience denylist and OIDC issuer
+/// metadata with Sandbox Identity.
+fn tailscale_connections_router(
+    api_state: &codewire_orchestration::api::ApiState,
+    identity: Option<&(Box<IdentitySettings>, SocketAddr)>,
+    identity_enabled: bool,
+) -> connectrpc::Router {
+    let denylist = codewire_orchestration::identity::audience::AudienceDenylist::for_deployment(
+        &api_state.frontend_url,
+        &api_state.preview_base_domain,
+        identity.map(|(settings, _)| settings.issuer_base.as_str()),
+    );
+    let trust_domain = codewire_orchestration::identity::token::TrustDomain::from_public_origin(
+        &api_state.frontend_url,
+    )
+    .ok()
+    .map(|domain| domain.as_str().to_owned());
+    let oidc_info = codewire_orchestration::api::tailscale_connections::TailscaleOidcInfo {
+        issuer_base: identity.map(|(settings, _)| settings.issuer_base.as_str().to_owned()),
+        trust_domain,
+        enabled: identity_enabled,
+    };
+    codewire_orchestration::connect::tailscale_connections::router(
+        api_state.clone(),
+        denylist,
+        oidc_info,
+    )
+}
+
 /// The routes of what a Sandbox may reach and do, and what it did: platform
 /// network policies (#4000), behind their deployment switch, access
 /// profiles, and the Sandbox audit log's read (#6189).
@@ -1052,9 +1082,14 @@ async fn main() -> anyhow::Result<()> {
             async move { secrets.verify_readiness().await }
         },
     );
+    let identity_enabled = identity_minting.is_some();
     let app = AppBuilder::new("codewire-orchestration")
         .with_unary_connect_routes_auth(
             sandbox_identity_router(&api_state, identity.as_ref(), identity_minting),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
+            tailscale_connections_router(&api_state, identity.as_ref(), identity_enabled),
             connect_auth.clone(),
         )
         .with_health_and_db_probe(pool.clone(), move || {

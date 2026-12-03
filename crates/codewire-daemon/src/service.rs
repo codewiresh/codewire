@@ -407,6 +407,17 @@ impl DaemonService for DaemonServiceImpl {
         Ok(Response::new(v1::SetAppPortsResponse {}))
     }
 
+    async fn refresh_workspace_access(
+        &self,
+        request: Request<v1::RefreshWorkspaceAccessRequest>,
+    ) -> Result<Response<v1::RefreshWorkspaceAccessResponse>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        #[cfg(unix)]
+        crate::tailscale::notify_access_refresh();
+        Ok(Response::new(v1::RefreshWorkspaceAccessResponse {}))
+    }
+
     async fn get_activity(
         &self,
         request: Request<v1::GetActivityRequest>,

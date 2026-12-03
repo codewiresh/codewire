@@ -39,7 +39,8 @@
     "codewire.v1.PresetService": "orchestration",
     "codewire.v1.SandboxIdentityService": "orchestration",
     "codewire.v1.SecretService": "orchestration",
-    "codewire.v1.SnapshotService": "orchestration"
+    "codewire.v1.SnapshotService": "orchestration",
+    "codewire.v1.TailscaleConnectionService": "orchestration"
   },
   "explicit": [
     "codewire.admin.v1.AdminService",

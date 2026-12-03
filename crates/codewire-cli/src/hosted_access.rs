@@ -111,6 +111,22 @@ impl MeshControlPlane for BindingClient {
     }
 }
 
+struct HostedTailscaleReporter(Arc<BindingClient>);
+
+impl codewire_daemon::tailscale::TailscaleStatusReporter for HostedTailscaleReporter {
+    fn report_tailscale_status<'a>(
+        &'a self,
+        report: codewire_daemon::tailscale::TailscaleStatusUpdate,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .report_tailscale_status(report)
+                .await
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+}
+
 /// A permanent refusal is `failed_precondition`; anything else may pass.
 fn control_plane_error(error: AttemptError) -> ControlPlaneError {
     match error {
@@ -194,6 +210,7 @@ pub(crate) async fn serve(
     tracing::info!(ssh_port = WORKSPACE_SSH_PORT, "workspace SSH listening");
 
     let mesh_plane: Arc<dyn MeshControlPlane> = plane.clone();
+    let tailscale_plane: Arc<BindingClient> = plane.clone();
     let plane: Arc<dyn AccessControlPlane> = plane;
     let grants = bound
         .grant
@@ -203,7 +220,10 @@ pub(crate) async fn serve(
         .map(|grants| grants.current().operation_generation());
     let start_grant_tasks = || match &grants {
         Some(grants) => {
-            tokio::spawn(grants.clone().keep_fresh(shutdown.clone()));
+            tokio::spawn(grants.clone().keep_fresh_with_trigger(
+                codewire_daemon::tailscale::access_refresh_notify(),
+                shutdown.clone(),
+            ));
             // Every grant restates the application ports; pushes replace
             // them in between.
             tokio::spawn(restate_app_ports(
@@ -217,6 +237,13 @@ pub(crate) async fn serve(
                 paths.identity_files.clone(),
                 grants.subscribe(),
                 bound.identity_tokens.clone(),
+                shutdown.clone(),
+            ));
+            // Managed unprivileged userspace Tailscale client (#5741).
+            tokio::spawn(codewire_daemon::tailscale::serve(
+                grants.subscribe(),
+                bound.identity_tokens.clone(),
+                Arc::new(HostedTailscaleReporter(tailscale_plane.clone())),
                 shutdown.clone(),
             ));
             let reserved_ports = unserved_application_ports(&platform);

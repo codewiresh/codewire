@@ -283,6 +283,13 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.SnapshotService/GetSnapshot", EveryKey),
     ("/codewire.v1.SnapshotService/DeleteSnapshot", Needs(P::DeleteSnapshots)),
 
+    // Organization Tailscale/Headscale connections register OIDC audiences on
+    // the org issuer; per-Sandbox attach/disconnect changes a Sandbox's egress.
+    ("/codewire.v1.TailscaleConnectionService/CreateTailscaleConnection", Needs(P::ManageSecrets)),
+    ("/codewire.v1.TailscaleConnectionService/ListTailscaleConnections", EveryKey),
+    ("/codewire.v1.TailscaleConnectionService/DeleteTailscaleConnection", Needs(P::ManageSecrets)),
+    ("/codewire.v1.TailscaleConnectionService/UpdateEnvironmentTailscale", Needs(P::WriteNetworkPolicies)),
+
     ("/codewire.console.v1.AccountService/GetGitIdentity", NeverKey),
     ("/codewire.console.v1.AccountService/UpdateGitIdentity", NeverKey),
     ("/codewire.console.v1.AccountService/GetAccountDeletionPlan", NeverKey),

@@ -35,6 +35,7 @@ pub mod presets;
 pub mod sandbox_identity;
 pub mod secrets;
 pub mod snapshots;
+pub mod tailscale_connections;
 
 /// Shared D12 renderer for sandbox-gated RPCs. ExecService and FileService
 /// both call the same target gate, so state/access/upstream failures must keep

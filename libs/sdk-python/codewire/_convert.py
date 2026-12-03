@@ -30,6 +30,8 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     47: "suspended_at", 48: "idle_hibernate_seconds",
     49: "hibernated_at", 50: "hibernate_reason",
     51: "hibernate_fallback_reason", 52: "labels",
+    # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
+    53: "tailscale",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -49,6 +51,8 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     37: "idle_suspend_seconds",
     38: "idle_hibernate_seconds",
     39: "labels",
+    # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
+    40: "tailscale",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

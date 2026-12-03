@@ -138,6 +138,7 @@ pub(super) fn host_grant(grant: &HostAccessGrant, now: SystemTime) -> Option<Wor
             app_ports: &[],
             mesh: None,
             identity_files: None,
+            tailscale: None,
         },
         now,
     )

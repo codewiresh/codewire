@@ -24,6 +24,7 @@ impl CodewireClient {
         let port_config = config.connect_config()?;
         let secret_config = config.connect_config()?;
         let snapshot_config = config.connect_config()?;
+        let tailscale_config = config.connect_config()?;
         let access_profile_config = config.connect_config()?;
         let network_policy_config = config.connect_config()?;
         let sandbox_identity_config = config.connect_config()?;
@@ -48,6 +49,10 @@ impl CodewireClient {
             ports: PortServiceClient::new(transport.clone(), port_config),
             secrets: SecretServiceClient::new(transport.clone(), secret_config),
             snapshots: SnapshotServiceClient::new(transport.clone(), snapshot_config),
+            tailscale_connections: TailscaleConnectionServiceClient::new(
+                transport.clone(),
+                tailscale_config,
+            ),
             access_profiles: AccessProfileServiceClient::new(
                 transport.clone(),
                 access_profile_config,

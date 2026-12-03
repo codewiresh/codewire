@@ -68,6 +68,8 @@ pub mod ssh_known_hosts;
 pub mod stop_evidence;
 pub mod suspend;
 #[cfg(unix)]
+pub mod tailscale;
+#[cfg(unix)]
 pub mod unix_forward;
 #[cfg(unix)]
 pub mod workspace_defaults;

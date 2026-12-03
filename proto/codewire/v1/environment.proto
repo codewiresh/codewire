@@ -4,6 +4,7 @@ package codewire.v1;
 
 import "codewire/v1/common.proto";
 import "codewire/v1/network_policy.proto";
+import "codewire/v1/tailscale.proto";
 import "codewire/v1/port.proto";
 import "codewire/v1/preset.proto";
 import "google/protobuf/duration.proto";
@@ -245,6 +246,9 @@ message Environment {
   // Keys and values its users set to find and group it (#5804). Codewire
   // never reads them to decide anything. Empty when it has none.
   map<string, string> labels = 52;
+  // Managed userspace Tailscale client state (#5741). Absent when the Sandbox
+  // has no managed Tailscale configuration.
+  EnvironmentTailscaleStatus tailscale = 53;
 }
 
 // The host an environment runs on, as it is now.
@@ -366,6 +370,8 @@ message CreateEnvironmentRequest {
   // '/', starting with a letter or digit; a value is up to 256 characters with
   // no control characters. A create from a snapshot takes only these.
   map<string, string> labels = 39;
+  // Optional managed userspace Tailscale connection to start on boot (#5741).
+  CreateEnvironmentTailscaleSelection tailscale = 40;
 }
 
 // An environment's placement (#3609). Exactly one field is set.

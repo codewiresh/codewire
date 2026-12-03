@@ -330,14 +330,34 @@ pub const BROWSER_DEBUG_PORT: u16 = 9222;
 /// What a refusal to publish or serve [`BROWSER_DEBUG_PORT`] says.
 pub const BROWSER_DEBUG_PORT_REFUSAL: &str = "port 9222 is reserved for the browser's remote debugging, which has no authentication, \
      and is never published; reach it with an SSH local forward";
+/// The loopback SOCKS5 proxy port served by a Sandbox's userspace `tailscaled`
+/// (`SPEC.md`, "A user's own tailnet", #5741). Publishing it as a preview would
+/// expose the user's tailnet past Codewire's controls.
+pub const TAILSCALE_SOCKS5_PROXY_PORT: u16 = 1055;
+/// What a refusal to publish or serve [`TAILSCALE_SOCKS5_PROXY_PORT`] says.
+pub const TAILSCALE_SOCKS5_PROXY_PORT_REFUSAL: &str = "port 1055 is reserved for the userspace Tailscale SOCKS5 proxy and is never published; \
+     use it from inside the Sandbox or reach it with an SSH local forward";
+/// The loopback HTTP proxy port served by a Sandbox's userspace `tailscaled`
+/// (`SPEC.md`, "A user's own tailnet", #5741).
+pub const TAILSCALE_HTTP_PROXY_PORT: u16 = 1056;
+/// What a refusal to publish or serve [`TAILSCALE_HTTP_PROXY_PORT`] says.
+pub const TAILSCALE_HTTP_PROXY_PORT_REFUSAL: &str = "port 1056 is reserved for the userspace Tailscale HTTP proxy and is never published; \
+     use it from inside the Sandbox or reach it with an SSH local forward";
 /// The guest ports that are never published and never served when published
 /// earlier, ascending.
-pub const UNPUBLISHED_WORKLOAD_PORTS: [u16; 2] = [DESKTOP_VNC_PORT, BROWSER_DEBUG_PORT];
+pub const UNPUBLISHED_WORKLOAD_PORTS: [u16; 4] = [
+    TAILSCALE_SOCKS5_PROXY_PORT,
+    TAILSCALE_HTTP_PROXY_PORT,
+    DESKTOP_VNC_PORT,
+    BROWSER_DEBUG_PORT,
+];
 
 /// What a refusal to publish or serve guest port `port` says, when it is one
 /// of the [`UNPUBLISHED_WORKLOAD_PORTS`]; `None` for every other port.
 pub fn unpublished_port_refusal(port: u16) -> Option<&'static str> {
     match port {
+        TAILSCALE_SOCKS5_PROXY_PORT => Some(TAILSCALE_SOCKS5_PROXY_PORT_REFUSAL),
+        TAILSCALE_HTTP_PROXY_PORT => Some(TAILSCALE_HTTP_PROXY_PORT_REFUSAL),
         DESKTOP_VNC_PORT => Some(DESKTOP_VNC_PORT_REFUSAL),
         BROWSER_DEBUG_PORT => Some(BROWSER_DEBUG_PORT_REFUSAL),
         _ => None,
@@ -795,14 +815,23 @@ mod tests {
             let refusal = super::unpublished_port_refusal(port).expect("refused");
             assert!(refusal.contains(&port.to_string()), "{refusal}");
             assert!(refusal.contains("SSH local forward"), "{refusal}");
-            assert!(super::unpublished_port_refusal(port - 1).is_none());
-            assert!(super::unpublished_port_refusal(port + 1).is_none());
+            if !super::UNPUBLISHED_WORKLOAD_PORTS.contains(&(port - 1)) {
+                assert!(super::unpublished_port_refusal(port - 1).is_none());
+            }
+            if !super::UNPUBLISHED_WORKLOAD_PORTS.contains(&(port + 1)) {
+                assert!(super::unpublished_port_refusal(port + 1).is_none());
+            }
             assert!(!super::platform_listeners(Some(7777)).contains_key(&port));
         }
         assert!(super::DESKTOP_VNC_PORT_REFUSAL.contains("`cw desktop`"));
         assert_eq!(
             super::UNPUBLISHED_WORKLOAD_PORTS,
-            [super::DESKTOP_VNC_PORT, super::BROWSER_DEBUG_PORT]
+            [
+                super::TAILSCALE_SOCKS5_PROXY_PORT,
+                super::TAILSCALE_HTTP_PROXY_PORT,
+                super::DESKTOP_VNC_PORT,
+                super::BROWSER_DEBUG_PORT,
+            ]
         );
     }
 

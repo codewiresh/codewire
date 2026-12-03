@@ -89,6 +89,7 @@ struct Recorded {
     mesh_code: Option<String>,
     mesh_reports: Vec<i32>,
     wake_reports: usize,
+    tailscale_reports: Vec<(u64, String, String)>,
     /// What `IssueIdentityToken` answers: a token and its expiry, or an
     /// error code and message. `None` is unavailable with no name.
     identity: Option<IdentityAnswer>,
@@ -291,6 +292,24 @@ impl WorkspaceBindingService for ScriptedService {
     ) -> ServiceResult<ReportWakeResponse> {
         self.recorded.lock().unwrap().wake_reports += 1;
         connectrpc::Response::ok(ReportWakeResponse::default())
+    }
+
+    async fn report_tailscale_status(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::ReportTailscaleStatusRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::ReportTailscaleStatusResponse> {
+        self.recorded.lock().unwrap().tailscale_reports.push((
+            request.generation,
+            request.status.to_owned(),
+            request.tailscale_ip.to_owned(),
+        ));
+        connectrpc::Response::ok(
+            codewire_proto::codewire::internal::v1::ReportTailscaleStatusResponse::default(),
+        )
     }
 
     async fn issue_identity_token(
@@ -1024,6 +1043,26 @@ async fn mesh_enrollment_returns_one_code_and_its_network_and_refuses_malformed_
     // A suspend's wake report reaches orchestration (#5529).
     fixture.client.report_wake().await.unwrap();
     assert_eq!(fixture.recorded.lock().unwrap().wake_reports, 1);
+    // A managed Tailscale status report reaches orchestration (#5741).
+    fixture
+        .client
+        .report_tailscale_status(codewire_daemon::tailscale::TailscaleStatusUpdate {
+            generation: 2,
+            status: "connected",
+            tailnet_name: Some("tail.example".into()),
+            tailscale_ip: Some("100.64.0.12".into()),
+            magic_dns: Some("sandbox.tail.example".into()),
+            auth_url: None,
+            transport: Some("direct".into()),
+            error_code: None,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.recorded.lock().unwrap().tailscale_reports,
+        vec![(2, "connected".into(), "100.64.0.12".into())]
+    );
 }
 
 #[tokio::test]

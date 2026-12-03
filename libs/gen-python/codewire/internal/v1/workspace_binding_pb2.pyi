@@ -88,7 +88,7 @@ class GitIdentity(_message.Message):
     def __init__(self, email: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
 
 class WorkspaceAccess(_message.Message):
-    __slots__ = ("peer_token", "peer_token_expires_at", "operation_generation", "coordinator_url", "direct_udp_endpoints", "peer_relay_endpoints", "app_ports", "mesh", "identity_files")
+    __slots__ = ("peer_token", "peer_token_expires_at", "operation_generation", "coordinator_url", "direct_udp_endpoints", "peer_relay_endpoints", "app_ports", "mesh", "identity_files", "tailscale")
     PEER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEER_TOKEN_EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     OPERATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
@@ -98,6 +98,7 @@ class WorkspaceAccess(_message.Message):
     APP_PORTS_FIELD_NUMBER: _ClassVar[int]
     MESH_FIELD_NUMBER: _ClassVar[int]
     IDENTITY_FILES_FIELD_NUMBER: _ClassVar[int]
+    TAILSCALE_FIELD_NUMBER: _ClassVar[int]
     peer_token: str
     peer_token_expires_at: int
     operation_generation: int
@@ -107,7 +108,32 @@ class WorkspaceAccess(_message.Message):
     app_ports: _containers.RepeatedScalarFieldContainer[int]
     mesh: WorkspaceMeshAttachment
     identity_files: WorkspaceIdentityFiles
-    def __init__(self, peer_token: _Optional[str] = ..., peer_token_expires_at: _Optional[int] = ..., operation_generation: _Optional[int] = ..., coordinator_url: _Optional[str] = ..., direct_udp_endpoints: _Optional[_Iterable[str]] = ..., peer_relay_endpoints: _Optional[_Iterable[str]] = ..., app_ports: _Optional[_Iterable[int]] = ..., mesh: _Optional[_Union[WorkspaceMeshAttachment, _Mapping]] = ..., identity_files: _Optional[_Union[WorkspaceIdentityFiles, _Mapping]] = ...) -> None: ...
+    tailscale: WorkspaceTailscaleConfig
+    def __init__(self, peer_token: _Optional[str] = ..., peer_token_expires_at: _Optional[int] = ..., operation_generation: _Optional[int] = ..., coordinator_url: _Optional[str] = ..., direct_udp_endpoints: _Optional[_Iterable[str]] = ..., peer_relay_endpoints: _Optional[_Iterable[str]] = ..., app_ports: _Optional[_Iterable[int]] = ..., mesh: _Optional[_Union[WorkspaceMeshAttachment, _Mapping]] = ..., identity_files: _Optional[_Union[WorkspaceIdentityFiles, _Mapping]] = ..., tailscale: _Optional[_Union[WorkspaceTailscaleConfig, _Mapping]] = ...) -> None: ...
+
+class WorkspaceTailscaleConfig(_message.Message):
+    __slots__ = ("desired_state", "generation", "provider", "control_url", "auth_mode", "client_id", "audience", "tag", "accept_routes", "hostname")
+    DESIRED_STATE_FIELD_NUMBER: _ClassVar[int]
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CONTROL_URL_FIELD_NUMBER: _ClassVar[int]
+    AUTH_MODE_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_ID_FIELD_NUMBER: _ClassVar[int]
+    AUDIENCE_FIELD_NUMBER: _ClassVar[int]
+    TAG_FIELD_NUMBER: _ClassVar[int]
+    ACCEPT_ROUTES_FIELD_NUMBER: _ClassVar[int]
+    HOSTNAME_FIELD_NUMBER: _ClassVar[int]
+    desired_state: str
+    generation: int
+    provider: str
+    control_url: str
+    auth_mode: str
+    client_id: str
+    audience: str
+    tag: str
+    accept_routes: bool
+    hostname: str
+    def __init__(self, desired_state: _Optional[str] = ..., generation: _Optional[int] = ..., provider: _Optional[str] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., accept_routes: _Optional[bool] = ..., hostname: _Optional[str] = ...) -> None: ...
 
 class WorkspaceIdentityFiles(_message.Message):
     __slots__ = ("files",)
@@ -246,3 +272,29 @@ class IssueIdentityTokenResponse(_message.Message):
     token: str
     expires_at: int
     def __init__(self, token: _Optional[str] = ..., expires_at: _Optional[int] = ...) -> None: ...
+
+class ReportTailscaleStatusRequest(_message.Message):
+    __slots__ = ("generation", "status", "tailnet_name", "tailscale_ip", "magic_dns", "auth_url", "transport", "error_code", "error_message")
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    TAILNET_NAME_FIELD_NUMBER: _ClassVar[int]
+    TAILSCALE_IP_FIELD_NUMBER: _ClassVar[int]
+    MAGIC_DNS_FIELD_NUMBER: _ClassVar[int]
+    AUTH_URL_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_FIELD_NUMBER: _ClassVar[int]
+    ERROR_CODE_FIELD_NUMBER: _ClassVar[int]
+    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    generation: int
+    status: str
+    tailnet_name: str
+    tailscale_ip: str
+    magic_dns: str
+    auth_url: str
+    transport: str
+    error_code: str
+    error_message: str
+    def __init__(self, generation: _Optional[int] = ..., status: _Optional[str] = ..., tailnet_name: _Optional[str] = ..., tailscale_ip: _Optional[str] = ..., magic_dns: _Optional[str] = ..., auth_url: _Optional[str] = ..., transport: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ...) -> None: ...
+
+class ReportTailscaleStatusResponse(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...

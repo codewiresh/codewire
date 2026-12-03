@@ -28,6 +28,12 @@ pub(super) fn create_body(
     let labels = request.labels.into_iter().collect();
     crate::api::environment_labels::validate_labels(&labels)
         .map_err(crate::api::environment_labels::label_refusal)?;
+    let tailscale = request
+        .tailscale
+        .as_option()
+        .map(super::super::tailscale_connections::parse_create_selection)
+        .transpose()?
+        .flatten();
     Ok(CreateEnvironmentBody {
         preset_id: request.preset_id,
         name: request.name,
@@ -61,6 +67,7 @@ pub(super) fn create_body(
             .map(|placement| placement.host.clone()),
         request_id: (!request.request_id.is_empty()).then_some(request.request_id),
         network_policy: (!request.network_policy.is_empty()).then_some(request.network_policy),
+        tailscale,
         labels,
     })
 }
