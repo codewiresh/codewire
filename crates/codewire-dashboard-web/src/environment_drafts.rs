@@ -174,6 +174,9 @@ impl SelectionDraft {
         if selections.isolation_tier == "confidential" && !form.confidential_available {
             return Err(());
         }
+        if selections.isolation_tier == "gvisor" && !form.gvisor_available {
+            return Err(());
+        }
         form.draft_id.clone_from(&self.draft);
         form.preset_id.clone_from(&selections.preset_id);
         form.cpu.clone_from(&selections.cpu);
@@ -224,7 +227,10 @@ impl Selections {
             || !number(&self.memory, 128, 1_048_576)
             || !number(&self.disk, 1, 16_384)
             || !valid_ttl(&self.ttl)
-            || !matches!(self.isolation_tier.as_str(), "standard" | "confidential")
+            || !matches!(
+                self.isolation_tier.as_str(),
+                "standard" | "confidential" | "gvisor"
+            )
             || self.ports.len() > 16
             || self.ports.iter().any(|port| {
                 !number(&port.port, 1, 65_535)

@@ -86,6 +86,7 @@ pub struct CreateDraft {
 pub enum Isolation {
     Standard,
     Confidential,
+    Gvisor,
 }
 
 /// One refusal: the field it belongs to and why.
@@ -121,6 +122,7 @@ pub enum CreateReason {
     OutOfRange { minimum: i32, maximum: i32 },
     Lifetime,
     ConfidentialUnavailable,
+    GvisorUnavailable,
     IsolationTier,
     PortNumber,
     PortReserved,
@@ -156,6 +158,9 @@ impl fmt::Display for CreateError {
             }
             CreateReason::ConfidentialUnavailable => {
                 "Confidential Sandboxes are not available for this organization."
+            }
+            CreateReason::GvisorUnavailable => {
+                "gVisor Sandboxes are not enabled for this organization."
             }
             CreateReason::IsolationTier => "Choose a valid isolation tier.",
             CreateReason::PortNumber => "Enter an internal port from 1 to 65535.",
@@ -237,6 +242,15 @@ impl CreateInput {
     /// form shows them; a later refusal of the same field replaces an earlier
     /// one.
     pub fn draft(&self, confidential_available: bool) -> Result<CreateDraft, Vec<CreateError>> {
+        self.draft_with_tiers(confidential_available, false)
+    }
+
+    /// [`Self::draft`] with per-tier availability flags (`confidential` and `gvisor`).
+    pub fn draft_with_tiers(
+        &self,
+        confidential_available: bool,
+        gvisor_available: bool,
+    ) -> Result<CreateDraft, Vec<CreateError>> {
         let mut errors = Vec::new();
         let mut refuse = |field, reason| errors.push(CreateError { field, reason });
 
@@ -303,6 +317,11 @@ impl CreateInput {
             "confidential" if confidential_available => Some(Isolation::Confidential),
             "confidential" => {
                 refuse(CreateField::Form, CreateReason::ConfidentialUnavailable);
+                None
+            }
+            "gvisor" if gvisor_available => Some(Isolation::Gvisor),
+            "gvisor" => {
+                refuse(CreateField::Form, CreateReason::GvisorUnavailable);
                 None
             }
             _ => {

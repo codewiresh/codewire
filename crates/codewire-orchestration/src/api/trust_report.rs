@@ -13,10 +13,10 @@ use codewire_server_core::auth::AuthUser;
 use sqlx::Row;
 
 use crate::sandbox::template::{
-    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_NONE,
-    RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, is_commodity_runtime_class,
-    runtime_profile_spec,
+    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD,
+    is_commodity_runtime_class, runtime_profile_spec,
 };
 
 use super::ApiState;
@@ -303,6 +303,7 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
         class if is_commodity_runtime_class(class) => RUNTIME_PROFILE_COMMODITY,
         RUNTIME_CLASS_CONFIDENTIAL => RUNTIME_PROFILE_CONFIDENTIAL,
         RUNTIME_CLASS_STANDARD => RUNTIME_PROFILE_STANDARD,
+        RUNTIME_CLASS_GVISOR => RUNTIME_PROFILE_GVISOR,
         other => other,
     };
     let spec = runtime_profile_spec(profile, "profile-default", false);
@@ -316,6 +317,7 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
     let handler = match runtime_class.as_str() {
         RUNTIME_CLASS_CONFIDENTIAL => "kata-qemu-snp",
         class if is_commodity_runtime_class(class) => "kata-clh",
+        RUNTIME_CLASS_GVISOR => "runsc",
         // The node's ordinary handler; Codewire's runtime starts the VM.
         RUNTIME_CLASS_RUNC | RUNTIME_CLASS_STANDARD => "runc",
         "" => "unknown",
@@ -380,7 +382,10 @@ fn trust_sections(
 
     let trust_level = if matches!(
         profile,
-        RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_RUNC
+        RUNTIME_PROFILE_COMMODITY
+            | RUNTIME_PROFILE_STANDARD
+            | RUNTIME_PROFILE_GVISOR
+            | RUNTIME_PROFILE_RUNC
     ) {
         TRUST_LEVEL_NOT_CONFIDENTIAL
     } else {
@@ -390,6 +395,8 @@ fn trust_sections(
         "Commodity runtime has a Kata VM boundary but does not make a TEE attestation claim."
     } else if profile == RUNTIME_PROFILE_STANDARD {
         "Standard runtime has a VM boundary, started by Codewire's runtime inside the Pod, but does not make a TEE attestation claim."
+    } else if profile == RUNTIME_PROFILE_GVISOR {
+        "gVisor runtime uses a user-space Sentry kernel (runsc) without a hardware VM or TEE attestation claim."
     } else if profile == RUNTIME_PROFILE_RUNC {
         "runc is a diagnostic/runtime fallback and does not make a VM or TEE attestation claim."
     } else {
@@ -461,9 +468,18 @@ mod tests {
             "Confidential",
             "confidential-ish",
             "runc",
+            "gvisor",
         ] {
             assert!(!runtime_from_class(observed).confidential, "{observed:?}");
         }
+        let gvisor = runtime_from_class(RUNTIME_CLASS_GVISOR);
+        assert_eq!(gvisor.profile, RUNTIME_PROFILE_GVISOR);
+        assert_eq!(gvisor.runtime_class, RUNTIME_CLASS_GVISOR);
+        assert_eq!(gvisor.handler, "runsc");
+        assert!(!gvisor.confidential);
+        let (_, _, summary) = trust_sections(false, RUNTIME_PROFILE_GVISOR);
+        assert_eq!(summary.trust_level, TRUST_LEVEL_NOT_CONFIDENTIAL);
+        assert!(summary.warnings[0].contains("gVisor"));
         assert!(runtime_from_class(RUNTIME_CLASS_CONFIDENTIAL).confidential);
     }
 

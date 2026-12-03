@@ -71,6 +71,12 @@ pub(crate) fn refuse_unsupported(request: &HostRequest<'_>) -> AppResult<()> {
             "a host can't run the confidential tier; create it on the platform",
         );
     }
+    if request.isolation_tier == "gvisor" {
+        return unsupported(
+            "host_isolation_unsupported",
+            "a host can't run the gvisor tier; create it on the platform",
+        );
+    }
     if !request.image.is_empty()
         && request.image != crate::sandbox::canonical_workspace_runtime_image()
     {

@@ -13,9 +13,10 @@ use codewire_admin_proto::codewire::admin::v1::{
     RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
     SetOrganizationAgentChatRequest, SetOrganizationAutomationsRequest,
     SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
-    SetOrganizationEnvironmentQuotaRequest, SetOrganizationRateCardRequest, SetPlanArchivedRequest,
-    SetPriceArchivedRequest, SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest,
-    UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationEnvironmentQuotaRequest, SetOrganizationGvisorEnvironmentsRequest,
+    SetOrganizationRateCardRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
+    SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
+    UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -310,6 +311,7 @@ pub(crate) struct AdminOrganizationView {
     /// Organization opted in to Agent chat tabs in the Sandbox view.
     pub(crate) agent_chat: bool,
     pub(crate) automations: bool,
+    pub(crate) gvisor_environments: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -901,6 +903,7 @@ pub(crate) async fn organization(
         dedicated_cpu: organization.dedicated_cpu,
         agent_chat: organization.agent_chat,
         automations: organization.automations,
+        gvisor_environments: organization.gvisor_environments,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1064,6 +1067,22 @@ pub(crate) async fn set_organization_automations(
         .set_organization_automations(SetOrganizationAutomationsRequest {
             organization_id: organization_id.to_owned(),
             automations,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_gvisor_environments(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    gvisor_environments: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_gvisor_environments(SetOrganizationGvisorEnvironmentsRequest {
+            organization_id: organization_id.to_owned(),
+            gvisor_environments,
             ..Default::default()
         })
         .await?;

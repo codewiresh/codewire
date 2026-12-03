@@ -24,7 +24,21 @@ fn submission(
         agent_chat: checked(agent_chat.1),
         automations_was: None,
         automations: None,
+        gvisor_environments_was: None,
+        gvisor_environments: None,
     }
+}
+
+#[test]
+fn gvisor_environments_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.gvisor_environments_was = Some(false);
+    form.gvisor_environments = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::GvisorEnvironments, true)]);
+
+    form.gvisor_environments_was = Some(true);
+    form.gvisor_environments = None;
+    assert_eq!(changes(&form), [(Feature::GvisorEnvironments, false)]);
 }
 
 #[test]

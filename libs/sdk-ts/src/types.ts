@@ -92,7 +92,7 @@ export interface EnvironmentPort {
   preview_url?: string;
 }
 
-export type IsolationTier = "standard" | "confidential";
+export type IsolationTier = "standard" | "gvisor" | "confidential";
 
 export interface EnvironmentData {
   cpu_millicores: number;

@@ -111,6 +111,8 @@ message Organization {
   // True while this organization is waiting for cloud capacity activation
   // (organizations.cloud_activated_at IS NULL).
   bool cloud_activation_pending = 12;
+  // Whether this organization may create gVisor environments (#6935).
+  bool gvisor_environments = 13;
 }
 
 message OrganizationMembership {

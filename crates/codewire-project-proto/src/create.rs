@@ -24,6 +24,7 @@ pub fn create_request(
         isolation_tier: match draft.isolation {
             Isolation::Standard => proto::IsolationTier::Standard,
             Isolation::Confidential => proto::IsolationTier::Confidential,
+            Isolation::Gvisor => proto::IsolationTier::Gvisor,
         }
         .into(),
         omit_application_previews: draft.omit_application_previews,

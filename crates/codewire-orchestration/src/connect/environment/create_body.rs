@@ -40,6 +40,7 @@ pub(super) fn create_body(
                 String::new()
             }
             Some(proto::IsolationTier::Confidential) => "confidential".to_string(),
+            Some(proto::IsolationTier::Gvisor) => "gvisor".to_string(),
             None => format!("unknown-enum-value-{}", request.isolation_tier.to_i32()),
         },
         project_spec,

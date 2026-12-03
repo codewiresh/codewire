@@ -68,6 +68,7 @@ pub(crate) async fn organizations(
                 only_owner: membership.only_owner,
                 agent_chat: organization.agent_chat,
                 automations: organization.automations,
+                gvisor_environments: organization.gvisor_environments,
                 cloud_activation_pending: organization.cloud_activation_pending,
             })
         })

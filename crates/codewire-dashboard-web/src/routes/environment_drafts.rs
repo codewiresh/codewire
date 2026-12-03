@@ -156,6 +156,7 @@ pub(super) async fn restore(
     fields.confidential_available &= confidential_allowed;
     fields.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
+    fields.gvisor_available = organization.gvisor_environments;
     fields.draft_actor = identity.id;
     fields.draft_organization.clone_from(&organization.id);
     if draft.hydrate(&mut fields).is_err() {

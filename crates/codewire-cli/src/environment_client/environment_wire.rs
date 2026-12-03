@@ -31,6 +31,7 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         environment_type: value.r#type,
         isolation_tier: match value.isolation_tier.as_known() {
             Some(rpc::IsolationTier::Confidential) => "confidential".into(),
+            Some(rpc::IsolationTier::Gvisor) => "gvisor".into(),
             Some(rpc::IsolationTier::Standard) | Some(rpc::IsolationTier::Unspecified) | None => {
                 "standard".into()
             }

@@ -32,6 +32,8 @@ pub mod credit;
 mod credit_database_tests;
 #[cfg(test)]
 mod dedicated_cpu_database_tests;
+#[cfg(test)]
+mod gvisor_database_tests;
 pub mod node_maintenance;
 #[cfg(test)]
 mod quota_database_tests;
@@ -161,13 +163,14 @@ pub struct AdminOrg {
     pub dedicated_cpu: bool,
     pub agent_chat: bool,
     pub automations: bool,
+    pub gvisor_environments: bool,
 }
 
 /// Shared global organization query used by AdminService.
 pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult<Vec<AdminOrg>> {
     let rows = sqlx::query(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
-                  agent_chat, automations_enabled
+                  agent_chat, automations_enabled, gvisor_environments_enabled
            FROM organizations
            ORDER BY name ASC"#,
     )
@@ -191,6 +194,9 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             dedicated_cpu: r.try_get("dedicated_cpu").map_err(AppError::from)?,
             agent_chat: r.try_get("agent_chat").map_err(AppError::from)?,
             automations: r.try_get("automations_enabled").map_err(AppError::from)?,
+            gvisor_environments: r
+                .try_get("gvisor_environments_enabled")
+                .map_err(AppError::from)?,
         });
     }
 
@@ -1001,6 +1007,63 @@ pub(crate) async fn set_organization_automations_core(
     Ok(previous)
 }
 
+/// Updates one organization's gVisor opt-in and records an audit entry in one
+/// transaction (#6935). Disabling the switch leaves existing gVisor
+/// environments untouched.
+pub(crate) async fn set_organization_gvisor_environments_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    gvisor_environments: bool,
+) -> AppResult<bool> {
+    let failure = |action: &'static str| {
+        move |error| {
+            tracing::error!(error = %error, action, "admin: organization gvisor environments");
+            AppError::InternalMsg(
+                "failed to update the organization's gVisor environments setting".into(),
+            )
+        }
+    };
+    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
+    let previous: Option<bool> = sqlx::query_scalar(
+        "SELECT gvisor_environments_enabled FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("read the organization"))?;
+    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous == gvisor_environments {
+        return Ok(previous);
+    }
+    sqlx::query(
+        "UPDATE organizations SET gvisor_environments_enabled = $2, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(organization_id)
+    .bind(gvisor_environments)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("update the organization"))?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.gvisor_environments_set', $1, $2, 'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({
+        "organization_id": organization_id,
+        "previous": previous,
+        "gvisor_environments": gvisor_environments,
+    }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("record the audit entry"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit the update"))?;
+    Ok(previous)
+}
+
 /// Shared quota read used by AdminService.
 pub(crate) async fn get_organization_environment_quota_core(
     pool: &sqlx::PgPool,
@@ -1294,6 +1357,7 @@ pub struct AdminOrganizationOverview {
     pub dedicated_cpu: bool,
     pub agent_chat: bool,
     pub automations: bool,
+    pub gvisor_environments: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1320,10 +1384,11 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
+        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
-                  dedicated_cpu, agent_chat, automations_enabled
+                  dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1341,6 +1406,7 @@ pub(crate) async fn get_organization_overview_core(
         dedicated_cpu,
         agent_chat,
         automations,
+        gvisor_environments,
     )) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1437,6 +1503,7 @@ pub(crate) async fn get_organization_overview_core(
         dedicated_cpu,
         agent_chat,
         automations,
+        gvisor_environments,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

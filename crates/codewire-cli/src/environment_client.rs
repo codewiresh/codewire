@@ -1612,6 +1612,7 @@ fn legacy_environment_trust_report(value: rpc::EnvironmentTrustReport) -> Enviro
             state: environment.state,
             isolation_tier: match environment.isolation_tier.as_known() {
                 Some(rpc::IsolationTier::Confidential) => "confidential".to_owned(),
+                Some(rpc::IsolationTier::Gvisor) => "gvisor".to_owned(),
                 _ => "standard".to_owned(),
             },
         },

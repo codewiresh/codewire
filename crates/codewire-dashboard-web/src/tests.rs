@@ -750,6 +750,7 @@ fn organization_template_escapes_upstream_data() {
         only_owner: false,
         agent_chat: false,
         automations: false,
+        gvisor_environments: false,
         cloud_activation_pending: false,
     }];
     let body = OrganizationListTemplate {
@@ -983,6 +984,7 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         dedicated_cpu: false,
         agent_chat: false,
         automations: false,
+        gvisor_environments: false,
         rate_card: "Discounted".into(),
         rate_cards: crate::admin_connect::RATE_CARDS
             .iter()

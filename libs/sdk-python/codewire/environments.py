@@ -72,7 +72,9 @@ def _isolation_tier(value: str | None) -> int:
         return IsolationTier.ISOLATION_TIER_STANDARD
     if value == "confidential":
         return IsolationTier.ISOLATION_TIER_CONFIDENTIAL
-    raise ValueError("codewire: isolation_tier must be standard or confidential")
+    if value == "gvisor":
+        return IsolationTier.ISOLATION_TIER_GVISOR
+    raise ValueError("codewire: isolation_tier must be standard, gvisor, or confidential")
 
 
 class Environments:

@@ -533,6 +533,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/example-org/environments/".into(),
             presets_url: "/example-org/presets/".into(),

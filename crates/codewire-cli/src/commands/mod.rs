@@ -552,7 +552,7 @@ pub(crate) struct InitArgs {
     memory: Option<i32>,
     #[arg(long, help = "Disk in GB (cloud default 120, at most 200)")]
     disk: Option<i32>,
-    #[arg(long, value_parser = ["standard", "confidential"], help = "Product isolation tier")]
+    #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     isolation: Option<String>,
     #[arg(
         long = "repo",

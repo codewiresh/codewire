@@ -828,6 +828,15 @@ class SDKTestCase(unittest.TestCase):
             IsolationTier.ISOLATION_TIER_CONFIDENTIAL,
         )
 
+    def test_environment_create_gvisor(self):
+        self.cw.environments.create(
+            project_spec=_project_input(), isolation_tier="gvisor"
+        )
+        self.assertEqual(
+            ControlPlaneFixture.last_create_isolation_tier,
+            IsolationTier.ISOLATION_TIER_GVISOR,
+        )
+
     def test_environment_create_rejects_unknown_isolation_tier(self):
         with self.assertRaisesRegex(ValueError, "isolation_tier"):
             self.cw.environments.create(

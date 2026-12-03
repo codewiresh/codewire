@@ -37,7 +37,8 @@ use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::TemplateOpts;
 use crate::sandbox::template::{
     CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, OCI_PULL_WORKSPACE_READY_TIMEOUT,
-    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, WORKSPACE_READY_TIMEOUT,
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_STANDARD,
+    WORKSPACE_READY_TIMEOUT,
 };
 use crate::sandbox::warm_pool::{WarmPoolObjects, WorkspaceShape, render_warm_pool};
 use crate::sandbox::{
@@ -764,6 +765,7 @@ pub fn runtime_profile_for_isolation_tier(tier: &str) -> anyhow::Result<Option<&
     match tier {
         "standard" => Ok(None),
         "confidential" => Ok(Some(RUNTIME_PROFILE_CONFIDENTIAL)),
+        "gvisor" => Ok(Some(RUNTIME_PROFILE_GVISOR)),
         other => anyhow::bail!("unsupported environment isolation tier {other:?}"),
     }
 }

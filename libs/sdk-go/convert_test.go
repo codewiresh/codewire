@@ -514,6 +514,17 @@ func TestCreateEnvironmentRequestPreservesOwnedNestedValues(t *testing.T) {
 	if request.GetProjectSpec().GetNetwork().GetPolicy() != "platform:work" {
 		t.Errorf("request changed the project's network policy: %#v", request)
 	}
+	gvisorIsolation := "gvisor"
+	gvisorRequest, err := createEnvironmentRequest("org_1", CreateEnvironmentBody{IsolationTier: &gvisorIsolation})
+	if err != nil {
+		t.Fatalf("create gvisor environment request: %v", err)
+	}
+	if gvisorRequest.GetIsolationTier() != codewirev1.IsolationTier_ISOLATION_TIER_GVISOR {
+		t.Errorf("request changed gvisor isolation tier: %#v", gvisorRequest)
+	}
+	if gotTier, err := isolationTier(codewirev1.IsolationTier_ISOLATION_TIER_GVISOR); err != nil || gotTier != "gvisor" {
+		t.Errorf("fromProto gvisor isolation tier = %q, %v", gotTier, err)
+	}
 	invalidIsolation := "container"
 	if _, err := createEnvironmentRequest("org_1", CreateEnvironmentBody{IsolationTier: &invalidIsolation}); err == nil {
 		t.Error("create environment request accepted an unknown isolation tier")

@@ -92,6 +92,8 @@ pub(crate) enum Note {
     MeshNetwork(String),
     /// A cloud environment's confidential isolation tier.
     ConfidentialIsolation,
+    /// A cloud environment's gVisor isolation tier.
+    GvisorIsolation,
     /// A cloud environment's time to live, in seconds.
     Ttl(u32),
     /// Docker off (`None`) or a non-default disk, in GiB.
@@ -150,6 +152,8 @@ pub(crate) fn cloud_export(
     };
     if environment.isolation_tier == "confidential" {
         notes.push(Note::ConfidentialIsolation);
+    } else if environment.isolation_tier == "gvisor" {
+        notes.push(Note::GvisorIsolation);
     }
     if let Some(ttl) = environment.ttl_seconds.filter(|ttl| *ttl > 0) {
         notes.push(Note::Ttl(ttl.unsigned_abs()));
@@ -438,6 +442,9 @@ fn render_notes(notes: &[Note], style: Style) -> String {
                 }
                 Note::ConfidentialIsolation => format!(
                     "Not exported: confidential isolation {dash} pass --isolation confidential when creating"
+                ),
+                Note::GvisorIsolation => format!(
+                    "Not exported: gVisor isolation {dash} pass --isolation gvisor when creating"
                 ),
                 Note::Ttl(seconds) => format!(
                     "Not exported: time to live {ttl} {dash} pass --ttl {ttl} when creating",

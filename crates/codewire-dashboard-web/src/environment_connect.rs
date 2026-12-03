@@ -995,6 +995,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         preset_name: environment.preset_name,
         isolation_tier: match environment.isolation_tier.as_known() {
             Some(codewire_proto::codewire::v1::IsolationTier::Confidential) => "confidential",
+            Some(codewire_proto::codewire::v1::IsolationTier::Gvisor) => "gvisor",
             _ => "standard",
         },
         last_event: environment

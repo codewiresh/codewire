@@ -7,9 +7,10 @@ use crate::runtime::{Isolation, RenderingIntent, WorkspaceShape};
 use crate::sandbox::environment_template_name;
 use crate::sandbox::template::{
     CpuSharingRatio, CredentialRuntimeTemplateConfig, DOCKER_MODE_LOCAL_DIND_DIRECT,
-    HostedEgressTemplate, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL,
-    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
-    StandardRuntime, TemplateOpts, WORKSPACE_KEEPALIVE_COMMAND, render_template_network_policy,
+    DOCKER_MODE_NONE, HostedEgressTemplate, RUNTIME_PROFILE_COMMODITY,
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_NONE,
+    RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec, StandardRuntime,
+    TemplateOpts, WORKSPACE_KEEPALIVE_COMMAND, render_template_network_policy,
     render_warm_member_bridge, render_workspace_daemon_network_policy, runtime_profile_spec,
     validate_managed_runtime_profile,
 };
@@ -86,14 +87,17 @@ pub struct KubernetesRenderConfig {
     pub debug_tailnet: bool,
 }
 
-/// `egress` on a VM runtime profile, the only ones broker mode runs on; none
-/// on another profile.
+/// `egress` on a hosted-egress runtime profile (`commodity`, `confidential`,
+/// `standard`, or `gvisor`); none on diagnostic profiles.
 fn on_vm(profile: &str, egress: Option<&HostedEgressTemplate>) -> Option<HostedEgressTemplate> {
     egress
         .filter(|_| {
             matches!(
                 profile,
-                RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL | RUNTIME_PROFILE_STANDARD
+                RUNTIME_PROFILE_COMMODITY
+                    | RUNTIME_PROFILE_CONFIDENTIAL
+                    | RUNTIME_PROFILE_STANDARD
+                    | RUNTIME_PROFILE_GVISOR
             )
         })
         .cloned()
@@ -126,6 +130,11 @@ impl KubernetesRenderConfig {
                 &self.docker_mode,
                 self.dind_enabled,
             ),
+            // gVisor never runs Docker (`docker_mode: none`), regardless of
+            // deployment-wide Docker settings for VM profiles.
+            Isolation::Gvisor => {
+                runtime_profile_spec(RUNTIME_PROFILE_GVISOR, DOCKER_MODE_NONE, false)
+            }
         }
     }
 
@@ -154,8 +163,11 @@ impl KubernetesRenderConfig {
     /// current default or `standard` disk, so neither moves it on a restart.
     pub(crate) fn intent_runtime_spec(&self, intent: &RenderingIntent) -> RuntimeProfileSpec {
         let spec = self.runtime_spec(intent.isolation);
-        // Confidential stays confidential, as its record says (0056's check).
-        if intent.isolation == Isolation::Confidential {
+        // Confidential and gVisor stay on their own recorded profiles (0056/0082 checks).
+        if matches!(
+            intent.isolation,
+            Isolation::Confidential | Isolation::Gvisor
+        ) {
             return spec;
         }
         let recorded = intent.runtime_profile.trim();
@@ -237,6 +249,7 @@ impl KubernetesRenderConfig {
                 match intent.isolation {
                     Isolation::Standard => "standard",
                     Isolation::Confidential => "confidential",
+                    Isolation::Gvisor => "gvisor",
                 },
                 &runtime_spec.profile,
                 intent.systemd_opted_in,

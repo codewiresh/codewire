@@ -52,6 +52,7 @@ class IsolationTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ISOLATION_TIER_UNSPECIFIED: _ClassVar[IsolationTier]
     ISOLATION_TIER_STANDARD: _ClassVar[IsolationTier]
     ISOLATION_TIER_CONFIDENTIAL: _ClassVar[IsolationTier]
+    ISOLATION_TIER_GVISOR: _ClassVar[IsolationTier]
 
 class NetworkAttachmentState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -149,6 +150,7 @@ DESIRED_STATE_RESIZED: DesiredState
 ISOLATION_TIER_UNSPECIFIED: IsolationTier
 ISOLATION_TIER_STANDARD: IsolationTier
 ISOLATION_TIER_CONFIDENTIAL: IsolationTier
+ISOLATION_TIER_GVISOR: IsolationTier
 NETWORK_ATTACHMENT_STATE_UNSPECIFIED: NetworkAttachmentState
 NETWORK_ATTACHMENT_STATE_PENDING: NetworkAttachmentState
 NETWORK_ATTACHMENT_STATE_ATTACHED: NetworkAttachmentState

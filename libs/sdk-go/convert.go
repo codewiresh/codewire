@@ -1220,6 +1220,8 @@ func isolationTier(tier codewirev1.IsolationTier) (string, error) {
 		return "standard", nil
 	case codewirev1.IsolationTier_ISOLATION_TIER_CONFIDENTIAL:
 		return "confidential", nil
+	case codewirev1.IsolationTier_ISOLATION_TIER_GVISOR:
+		return "gvisor", nil
 	default:
 		return "", fmt.Errorf("codewire: unknown environment isolation tier %d", tier)
 	}
@@ -1232,7 +1234,10 @@ func toProtoIsolationTier(tier *string) (codewirev1.IsolationTier, error) {
 	if *tier == "confidential" {
 		return codewirev1.IsolationTier_ISOLATION_TIER_CONFIDENTIAL, nil
 	}
-	return codewirev1.IsolationTier_ISOLATION_TIER_UNSPECIFIED, fmt.Errorf("codewire: isolation_tier must be standard or confidential")
+	if *tier == "gvisor" {
+		return codewirev1.IsolationTier_ISOLATION_TIER_GVISOR, nil
+	}
+	return codewirev1.IsolationTier_ISOLATION_TIER_UNSPECIFIED, fmt.Errorf("codewire: isolation_tier must be standard, gvisor, or confidential")
 }
 
 func toProtoEnvironmentState(state *string) codewirev1.EnvironmentState {

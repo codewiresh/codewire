@@ -17,6 +17,7 @@ pub(super) fn proto_create_environment_request(
         isolation_tier: match request.isolation_tier.as_str() {
             "" | "standard" => rpc::IsolationTier::Standard.into(),
             "confidential" => rpc::IsolationTier::Confidential.into(),
+            "gvisor" => rpc::IsolationTier::Gvisor.into(),
             _ => rpc::IsolationTier::Unspecified.into(),
         },
         project_spec: Some(codewire_project_proto::to_proto(
@@ -61,6 +62,7 @@ pub(super) fn create_environment_request_from_proto(
         idle_hibernate_seconds: value.idle_hibernate_seconds,
         isolation_tier: match value.isolation_tier.as_known() {
             Some(rpc::IsolationTier::Confidential) => "confidential".into(),
+            Some(rpc::IsolationTier::Gvisor) => "gvisor".into(),
             Some(rpc::IsolationTier::Standard) | Some(rpc::IsolationTier::Unspecified) | None => {
                 String::new()
             }

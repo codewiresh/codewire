@@ -305,6 +305,7 @@ impl EnvironmentSubmission {
             isolation_tier: input.isolation_tier.trim().to_owned(),
             confidential_available: false,
             show_confidential_controls: false,
+            gvisor_available: false,
             preview_base_domain: String::new(),
             github_install_url: String::new(),
             app_ports: app_port_rows(&input.app_ports),
@@ -373,7 +374,10 @@ impl EnvironmentSubmission {
         require_sources: bool,
     ) -> Option<CreateEnvironmentRequest> {
         let mut project_invalid = false;
-        let draft = match self.input.draft(form.confidential_available) {
+        let draft = match self
+            .input
+            .draft_with_tiers(form.confidential_available, form.gvisor_available)
+        {
             Ok(mut draft) => {
                 if !self.network_policy.trim().is_empty() {
                     draft.project_spec.network = Some(codewire_project::NetworkBinding {
@@ -663,6 +667,7 @@ async fn render_page(
         form.show_confidential_controls = state.confidential_storage_enabled;
         form.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
+        form.gvisor_available = organization.gvisor_environments;
         EnvironmentsPageView {
             environments: Vec::new(),
             environments_loading: true,
@@ -880,6 +885,7 @@ pub(super) async fn create_options_fragment(
     form.show_confidential_controls = state.confidential_storage_enabled;
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
+    form.gvisor_available = organization.gvisor_environments;
     hydrate_options(&mut form, options);
     form.confidential_available &= form.show_confidential_controls;
     let mut response = render_template(
@@ -925,6 +931,7 @@ pub(super) async fn create(
     submission.apply_selected_preset_defaults(&options);
     let mut form = submission.form_view(submission.csrf.clone());
     hydrate_options(&mut form, options);
+    form.gvisor_available = organization.gvisor_environments;
     if submission.save_preset {
         let Some(draft) = submission.validate_and_draft_preset(&organization.id, &mut form) else {
             return render_create_action_page(
@@ -1844,6 +1851,7 @@ async fn build_page(
     form.confidential_available &= confidential_actions_allowed;
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
+    form.gvisor_available = organization.gvisor_environments;
     let port_panel = if valid_identifier(&query.ports) {
         environments
             .iter()
@@ -2014,6 +2022,7 @@ fn render_create_action_page(
     form.confidential_available &= form.show_confidential_controls;
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
+    form.gvisor_available = organization.gvisor_environments;
     let page = EnvironmentsPageView {
         environments: Vec::new(),
         environments_loading: true,
@@ -2130,6 +2139,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         isolation_tier: "standard".to_owned(),
         confidential_available: false,
         show_confidential_controls: false,
+        gvisor_available: false,
         preview_base_domain: String::new(),
         github_install_url: String::new(),
         app_ports: Vec::new(),
@@ -3153,6 +3163,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/test/".into(),
             presets_url: "/test/presets/".into(),
@@ -3206,6 +3217,19 @@ mod tests {
         .render()
         .unwrap();
         assert!(visible.contains("environment-isolation-tier"));
+        assert!(!visible.contains(r#"value="gvisor""#));
+
+        form.show_confidential_controls = false;
+        form.gvisor_available = true;
+        let gvisor_only = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .unwrap();
+        assert!(gvisor_only.contains("environment-isolation-tier"));
+        assert!(gvisor_only.contains(r#"value="gvisor""#));
+        assert!(!gvisor_only.contains(r#"value="confidential""#));
     }
 
     #[test]
@@ -5006,6 +5030,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),
@@ -5066,6 +5091,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: String::new(),
@@ -5147,6 +5173,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: String::new(),
             presets_url: String::new(),
@@ -5205,6 +5232,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),
@@ -5298,6 +5326,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
             environments_url: "/organization/".to_owned(),
             presets_url: "/organization/presets/".to_owned(),

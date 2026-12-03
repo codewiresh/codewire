@@ -112,7 +112,7 @@ pub(crate) struct EnvCreateArgs {
         help = "Disable the guest-local Docker daemon; requires the native local backend"
     )]
     pub(crate) no_docker: bool,
-    #[arg(long, value_parser = ["standard", "confidential"], help = "Product isolation tier")]
+    #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     pub(crate) isolation: Option<String>,
     #[arg(
         long = "repo",

@@ -136,6 +136,12 @@ service AdminService {
   rpc SetOrganizationAutomations(SetOrganizationAutomationsRequest)
       returns (SetOrganizationAutomationsResponse);
 
+  // SetOrganizationGvisorEnvironments enables or disables gVisor environment
+  // creation for one organization, and writes an audit entry when that value
+  // changes (#6935). Existing gVisor environments keep running if disabled.
+  rpc SetOrganizationGvisorEnvironments(SetOrganizationGvisorEnvironmentsRequest)
+      returns (SetOrganizationGvisorEnvironmentsResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -231,6 +237,7 @@ message Organization {
   bool dedicated_cpu = 7;
   bool agent_chat = 8;
   bool automations = 9;
+  bool gvisor_environments = 10;
 }
 
 message ListOrganizationsRequest {}
@@ -651,6 +658,17 @@ message SetOrganizationAutomationsResponse {
   string organization_id = 1;
   bool automations = 2;
   bool previous_automations = 3;
+}
+
+message SetOrganizationGvisorEnvironmentsRequest {
+  string organization_id = 1;
+  bool gvisor_environments = 2;
+}
+
+message SetOrganizationGvisorEnvironmentsResponse {
+  string organization_id = 1;
+  bool gvisor_environments = 2;
+  bool previous_gvisor_environments = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

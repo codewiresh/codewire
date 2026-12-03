@@ -1055,6 +1055,13 @@ async function runTests() {
     },
   });
   assert(createEnvironment.isolationTier === IsolationTier.CONFIDENTIAL, "create environment preserves confidential isolation");
+  assert(
+    toProtoCreateEnvironmentRequest("org_test", {
+      isolation_tier: "gvisor",
+      project_spec: { schema_version: 1, working_directory: "/workspace" },
+    }).isolationTier === IsolationTier.GVISOR,
+    "create environment preserves gvisor isolation",
+  );
   assert(createEnvironment.projectSpec?.repositories[0]?.destination === "/workspace/platform", "create environment preserves repository destinations");
   assert(createEnvironment.projectSpec?.repositories[0]?.revision === "deadbeef", "create environment preserves repository revisions");
   assert(createEnvironment.projectSpec?.resources?.memoryMib === 16384n, "create environment preserves project resource units");
@@ -1954,7 +1961,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 237;
+  const expectedAssertions = 238;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(

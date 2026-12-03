@@ -1042,6 +1042,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) agent_chat: bool,
     /// Organization opted in to Automations (#6750).
     pub(crate) automations: bool,
+    /// Organization opted in to gVisor environments (#6935).
+    pub(crate) gvisor_environments: bool,
     /// Organization is waiting for cloud capacity activation.
     pub(crate) cloud_activation_pending: bool,
 }
@@ -1076,6 +1078,7 @@ mod organization_row_tests {
             only_owner: false,
             agent_chat: false,
             automations: false,
+            gvisor_environments: false,
             cloud_activation_pending: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
@@ -1092,6 +1095,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) can_admin: bool,
     pub(crate) agent_chat: bool,
     pub(crate) automations: bool,
+    pub(crate) gvisor_environments: bool,
     pub(crate) cloud_activation_pending: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
@@ -1111,6 +1115,7 @@ impl OrganizationContext {
             can_admin: row.can_admin,
             agent_chat: row.agent_chat,
             automations: row.automations,
+            gvisor_environments: row.gvisor_environments,
             cloud_activation_pending: row.cloud_activation_pending,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
@@ -2010,6 +2015,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) isolation_tier: String,
     pub(crate) confidential_available: bool,
     pub(crate) show_confidential_controls: bool,
+    pub(crate) gvisor_available: bool,
     pub(crate) preview_base_domain: String,
     pub(crate) github_install_url: String,
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,
@@ -2113,6 +2119,10 @@ impl EnvironmentCreateFormView {
 
     pub(crate) fn isolation_selected(&self, value: &str) -> bool {
         self.isolation_tier == value
+    }
+
+    pub(crate) fn show_isolation_controls(&self) -> bool {
+        self.show_confidential_controls || self.gvisor_available
     }
 
     pub(crate) fn has_non_source_errors(&self) -> bool {

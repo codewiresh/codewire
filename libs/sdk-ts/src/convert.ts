@@ -314,6 +314,8 @@ function mapIsolationTier(value: ProtoIsolationTier): IsolationTier {
       return "standard";
     case ProtoIsolationTier.CONFIDENTIAL:
       return "confidential";
+    case ProtoIsolationTier.GVISOR:
+      return "gvisor";
     default:
       throw new Error(`codewire: unknown isolation tier ${value}`);
   }
@@ -326,8 +328,10 @@ function toProtoIsolationTier(value: IsolationTier | undefined): ProtoIsolationT
       return ProtoIsolationTier.STANDARD;
     case "confidential":
       return ProtoIsolationTier.CONFIDENTIAL;
+    case "gvisor":
+      return ProtoIsolationTier.GVISOR;
     default:
-      throw new Error("codewire: isolation_tier must be standard or confidential");
+      throw new Error("codewire: isolation_tier must be standard, gvisor, or confidential");
   }
 }
 

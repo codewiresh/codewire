@@ -480,10 +480,58 @@ fn create_isolation_tier(
             confidential_hold::check(sandbox_cfg, Isolation::Confidential)?;
             Ok("confidential")
         }
+        "gvisor" => Ok("gvisor"),
         _ => Err(coded(
             StatusCode::BAD_REQUEST,
             "invalid_isolation_tier",
-            "isolation_tier must be standard or confidential",
+            "isolation_tier must be standard, gvisor, or confidential",
+        )),
+    }
+}
+
+/// Authoritative product gate for gVisor environment creation (#6935).
+///
+/// Checked only on create so opting an organization back out preserves existing
+/// `gvisor` environments. Requires hosted egress and the organization's
+/// `gvisor_environments_enabled` flag, refusing with `failed_precondition`
+/// (`412 Precondition Failed`) when either is off.
+pub(crate) async fn require_gvisor_access<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    sandbox_cfg: &SandboxWorkerCfg,
+    user: &AuthUser,
+    org_id: &str,
+    isolation_tier: &str,
+) -> AppResult<()> {
+    if isolation_tier != "gvisor" {
+        return Ok(());
+    }
+    if sandbox_cfg.hosted_egress.create().is_none() {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "gvisor_requires_hosted_egress",
+            "gvisor environments require hosted egress on this deployment",
+        ));
+    }
+    let enabled: Option<bool> = if user.permits_organization(org_id) {
+        sqlx::query_scalar(
+            r#"SELECT o.gvisor_environments_enabled
+                 FROM organizations o
+                INNER JOIN org_members m ON m.org_id = o.id AND m.user_id = $2
+                WHERE o.id = $1 AND o.deletion_state = 'active'"#,
+        )
+        .bind(org_id)
+        .bind(&user.user_id)
+        .fetch_optional(executor)
+        .await?
+    } else {
+        None
+    };
+    match enabled {
+        Some(true) => Ok(()),
+        _ => Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "gvisor_not_enabled",
+            "gvisor environments are not enabled for this organization",
         )),
     }
 }
@@ -1228,6 +1276,7 @@ pub(crate) async fn create_environment_core(
         isolation_tier,
     )
     .await?;
+    require_gvisor_access(pool, &state.sandbox_cfg, user, org_id, isolation_tier).await?;
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
     let mut runtime = admit_runtime_create(state, user, org_id, &mut body, isolation_tier).await?;

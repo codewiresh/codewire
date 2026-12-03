@@ -14,8 +14,8 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 
 use crate::sandbox::template::{
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD,
-    StandardRuntime, is_commodity_runtime_class, runtime_profile_of,
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_STANDARD, StandardRuntime, is_commodity_runtime_class, runtime_profile_of,
 };
 use crate::worker::create::SandboxWorkerCfg;
 
@@ -46,6 +46,9 @@ pub fn wanted_profile(cfg: &SandboxWorkerCfg) -> &str {
 pub fn create_profile<'a>(cfg: &'a SandboxWorkerCfg, isolation_tier: &str, image: &str) -> &'a str {
     if isolation_tier == RUNTIME_PROFILE_CONFIDENTIAL {
         return RUNTIME_PROFILE_CONFIDENTIAL;
+    }
+    if isolation_tier == RUNTIME_PROFILE_GVISOR {
+        return RUNTIME_PROFILE_GVISOR;
     }
     let wanted = wanted_profile(cfg);
     runtime_profile_of(wanted, cfg.standard_runtime.as_ref(), image)

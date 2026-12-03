@@ -15,6 +15,7 @@ pub use crate::sandbox::warm_pool::WorkspaceShape;
 pub enum Isolation {
     Standard,
     Confidential,
+    Gvisor,
 }
 
 impl Isolation {
@@ -23,6 +24,7 @@ impl Isolation {
         match tier {
             "standard" => Ok(Self::Standard),
             "confidential" => Ok(Self::Confidential),
+            "gvisor" => Ok(Self::Gvisor),
             other => anyhow::bail!("unsupported environment isolation tier {other:?}"),
         }
     }

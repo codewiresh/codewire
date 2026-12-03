@@ -45,6 +45,11 @@ const CONFIDENTIAL: Refusal = Refusal {
     code: "systemd_workspace_confidential",
     detail: "a systemd workspace cannot be a confidential environment",
 };
+const GVISOR: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "systemd_workspace_gvisor",
+    detail: "a systemd workspace cannot run on the gvisor isolation tier",
+};
 const NEEDS_VM_RUNTIME: Refusal = Refusal {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "systemd_workspace_needs_vm_runtime",
@@ -77,6 +82,7 @@ pub fn deployment_refusal(
         SystemdWorkspaceImage::No => Some(NOT_OFFERED),
         SystemdWorkspaceImage::Unpinned => Some(UNPINNED),
         SystemdWorkspaceImage::Pinned if isolation_tier == "confidential" => Some(CONFIDENTIAL),
+        SystemdWorkspaceImage::Pinned if isolation_tier == "gvisor" => Some(GVISOR),
         SystemdWorkspaceImage::Pinned
             if !matches!(
                 runtime_profile.trim(),

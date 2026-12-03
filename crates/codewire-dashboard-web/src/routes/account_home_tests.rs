@@ -751,6 +751,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
         only_owner: false,
         agent_chat: false,
         automations: false,
+        gvisor_environments: false,
         cloud_activation_pending: false,
     };
     // 2026-11-10 23:20 UTC: the last 24 hours are that day's.

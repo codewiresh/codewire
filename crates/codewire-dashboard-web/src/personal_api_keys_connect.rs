@@ -131,6 +131,7 @@ fn organization_rows(
             only_owner: false,
             agent_chat: organization.agent_chat,
             automations: organization.automations,
+            gvisor_environments: organization.gvisor_environments,
             cloud_activation_pending: organization.cloud_activation_pending,
             slug: organization.slug,
             role,

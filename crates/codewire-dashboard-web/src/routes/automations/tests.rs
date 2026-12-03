@@ -239,6 +239,7 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             only_owner: false,
             agent_chat: false,
             automations: enabled,
+            gvisor_environments: false,
             cloud_activation_pending: false,
         };
         let org = OrganizationContext::from_row(&row);

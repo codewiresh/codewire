@@ -12,6 +12,7 @@ pub(super) fn proto_trust_report(report: EnvironmentTrustReport) -> proto::Envir
             isolation_tier: match report.environment.isolation_tier.as_str() {
                 "standard" => proto::IsolationTier::Standard.into(),
                 "confidential" => proto::IsolationTier::Confidential.into(),
+                "gvisor" => proto::IsolationTier::Gvisor.into(),
                 _ => proto::IsolationTier::Unspecified.into(),
             },
             ..Default::default()

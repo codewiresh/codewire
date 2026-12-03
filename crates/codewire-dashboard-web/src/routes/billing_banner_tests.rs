@@ -447,6 +447,7 @@ fn a_card_on_file_asks_for_credit() {
         only_owner: false,
         agent_chat: false,
         automations: false,
+        gvisor_environments: false,
         cloud_activation_pending: false,
     });
     let mut form = super::super::environments::default_create_form(CSRF.into(), true);

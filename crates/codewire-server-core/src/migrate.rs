@@ -100,6 +100,7 @@ mod tests {
     mod organization_agent_chat;
     mod organization_confidential_environments;
     mod organization_dedicated_cpu;
+    mod organization_gvisor_environments;
     mod organization_systemd_environments;
     mod owner_sources;
     mod placeholder_keys;
@@ -136,9 +137,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0081.
+    // (which equals the 41-migration history it replaced), 0002 to 0082.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "ea4472a21859be501d386184f5d325605f63bb428c3d6b1550a3a5bfb22ed76e";
+        "bc7eee5afea20b7ec826ae6136ec185e3ffcaf86a299df696bf97d9fe5dfca54";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -322,6 +323,8 @@ mod tests {
     const APPLIED_ENVIRONMENT_LABELS_CHECKSUM: &str = "b6439a8ce1e353ff5d77088459e39f0833401a3303d4afb379a946ac1a16279a0ce674207e0e606f6cee21c62b013575";
     // SHA-384 of 0081_api_key_permissions.sql (#5688).
     const APPLIED_API_KEY_PERMISSIONS_CHECKSUM: &str = "8bf9ad490cbd46d1dc9e353b0c30bf209910f4020dbd68f5662c37fe58caf5abf4732b3a3c118952182a6361c4e98d52";
+    // SHA-384 of 0082_organization_gvisor_environments.sql (#6935).
+    const APPLIED_ORGANIZATION_GVISOR_CHECKSUM: &str = "0f0540de8497459fec41a2d19b9f3285449037115bfd69b7c190b459cc48f1c1e324250a7ee70358389aa59e6495c488";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1484,6 +1487,7 @@ mod tests {
             (79, APPLIED_CLOUD_ACTIVATION_CHECKSUM),
             (80, APPLIED_ENVIRONMENT_LABELS_CHECKSUM),
             (81, APPLIED_API_KEY_PERMISSIONS_CHECKSUM),
+            (82, APPLIED_ORGANIZATION_GVISOR_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1514,14 +1518,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 81
-                    && first.iter().map(|migration| migration.0).eq([
-                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-                        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
-                        41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-                        60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
-                        79, 80, 81,
-                    ])
+                first.len() == 82
+                    && first.iter().map(|migration| migration.0).eq(1..=82)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

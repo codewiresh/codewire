@@ -88,6 +88,7 @@ pub(super) fn proto_environment(
         isolation_tier: match environment.isolation_tier.as_str() {
             "standard" => proto::IsolationTier::Standard.into(),
             "confidential" => proto::IsolationTier::Confidential.into(),
+            "gvisor" => proto::IsolationTier::Gvisor.into(),
             unexpected => return invalid_stored_value("environment isolation tier", unexpected),
         },
         ..Default::default()

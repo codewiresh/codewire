@@ -27,8 +27,8 @@ use prometheus::{
 };
 
 use crate::sandbox::template::{
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_NONE,
-    RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD,
+    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD,
 };
 
 static STAGE_SECONDS: OnceLock<HistogramVec> = OnceLock::new();
@@ -240,6 +240,7 @@ pub enum StartProfile {
     Commodity,
     Confidential,
     Standard,
+    Gvisor,
     Runc,
     None,
     Other,
@@ -251,6 +252,7 @@ impl StartProfile {
             RUNTIME_PROFILE_COMMODITY => Self::Commodity,
             RUNTIME_PROFILE_CONFIDENTIAL => Self::Confidential,
             RUNTIME_PROFILE_STANDARD => Self::Standard,
+            RUNTIME_PROFILE_GVISOR => Self::Gvisor,
             RUNTIME_PROFILE_RUNC => Self::Runc,
             RUNTIME_PROFILE_NONE => Self::None,
             _ => Self::Other,
@@ -262,6 +264,7 @@ impl StartProfile {
             Self::Commodity => "commodity",
             Self::Confidential => "confidential",
             Self::Standard => "standard",
+            Self::Gvisor => "gvisor",
             Self::Runc => "runc",
             Self::None => "none",
             Self::Other => "other",
