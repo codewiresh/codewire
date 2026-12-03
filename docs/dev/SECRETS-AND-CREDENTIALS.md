@@ -1763,10 +1763,26 @@ the separately configured public App identifiers and matching service bundle.
 
 Disable **Request user authorization (OAuth) during installation**: that
 installation shortcut always selects the first registered callback instead of
-the dashboard's explicit origin. The dashboard separately links to the App's
-installation/repository-access screen. If the authorized account has no matching
-installation, no credential is saved: install the App for the account or
-organization, then return to Codewire and start a fresh authorization attempt.
+the dashboard's explicit origin. When an authorized GitHub account has no
+matching App installation (`CREDENTIAL_GITHUB_INSTALLATION_REQUIRED`), no
+credential is saved. On the web dashboard, the first unconnected callback
+refusal automatically sets a short-lived, host-only, `HttpOnly`, `SameSite=Lax`,
+session-hash-bound `codewire_github_app_install` cookie (scoped to
+`/settings/credentials/`, carrying only the validated optional reconnect handle
+and navigation context: onboarding org or Settings org + creation draft) and
+redirects straight to `https://github.com/apps/SLUG/installations/new` (#6987);
+clicking **Configure GitHub access** or **Install GitHub App** from an
+unconnected dialog starts the same session-bound install redirect. When GitHub
+returns the browser to `/settings/credentials/?setup_action=install` (or
+`update`) carrying that valid session-bound cookie, the dashboard verifies the
+caller's authenticated 2FA session, immediately consumes the cookie, and
+initiates a fresh state-fenced OAuth authorization redirect flagged as
+post-install so a second `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED` stops at the
+error dialog (offering **Install GitHub App** as the primary action) instead of
+looping. Completed onboarding connections advance to `/{slug}/onboarding/ai`;
+Settings connections return to `/settings/credentials/`. An uninitiated visit to
+`?setup_action=install` without a valid session-bound cookie remains a passive
+notice and never auto-triggers OAuth or writes any credential.
 `cw credentials --cloud connect github` meets the same check after the device
 approval, as `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED`. That refusal's
 ErrorInfo carries the server's own install link as metadata `install_url`:

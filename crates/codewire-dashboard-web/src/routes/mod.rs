@@ -227,6 +227,10 @@ fn onboarding_routes() -> Router<AppState> {
             "/{slug}/onboarding/code/_actions/github/authorize",
             post(onboarding::github_authorize_action).layer(DefaultBodyLimit::max(2048)),
         )
+        .route(
+            "/{slug}/onboarding/code/_actions/github/install",
+            post(onboarding::github_install_action).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/{slug}/onboarding/ai", get(onboarding::ai_page))
         .route("/{slug}/onboarding/cli", get(onboarding::cli_page))
         .route(
@@ -526,6 +530,11 @@ fn credentials_routes() -> Router<AppState> {
         .route(
             "/settings/credentials/_actions/github/authorize",
             post(credentials::github_app_authorize_action).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/github/install",
+            post(credentials::github_install::install_action)
+                .layer(DefaultBodyLimit::max(2 * 1024)),
         )
         .route(
             credentials::GITHUB_APP_CALLBACK_PATH,

@@ -134,7 +134,9 @@ async fn reconnect_authorization_survives_only_optional_navigation_lookup_failur
 
 #[tokio::test]
 async fn github_callbacks_drop_bad_navigation_without_changing_authorization_or_reconnect() {
-    use crate::security::{GitHubAppNavigation, github_app_authorization_cookie};
+    use crate::security::{
+        GitHubAppAuthorizationAttempt, GitHubAppNavigation, github_app_authorization_cookie,
+    };
     const CALLBACK: &str = "/api/v1/github/oauth/callback";
     let session = HeaderValue::from_static("codewire.session_token=synthetic-session");
     for mode in [
@@ -162,6 +164,7 @@ async fn github_callbacks_drop_bad_navigation_without_changing_authorization_or_
                         reconnect.then_some(PROJECT),
                         reconnect.then_some(7),
                         Some(&navigation),
+                        GitHubAppAuthorizationAttempt::Initial,
                     )
                     .unwrap();
                     let pair = cookie.split(';').next().unwrap();
@@ -1012,4 +1015,206 @@ async fn a_claude_sign_in_keeps_its_handle_in_a_cookie_and_answers_each_paste() 
         body.windows(PRIVATE_MARKER.len())
             .any(|window| window == PRIVATE_MARKER.as_bytes())
     }));
+}
+
+#[tokio::test]
+async fn settings_github_missing_installation_chains_install_and_stops_loops() {
+    let (upstream, _) = fixture("success").await;
+    let mut cfg = config(&upstream.origin);
+    cfg.github_app_slug = "codewire-synthetic".into();
+    cfg.github_app_client_id = "Iv1.kindsynthetic".into();
+    let dashboard = serve(crate::app(cfg)).await;
+    let cookie_pair = |response: &reqwest::Response, prefix: &str| {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(prefix))
+            .map(|value| value.split(';').next().unwrap().to_owned())
+    };
+
+    // 1. Start GitHub OAuth from Settings with a Create Sandbox draft.
+    let csrf = crate::security::new_csrf_token();
+    let start = client()
+        .post(format!(
+            "{}/settings/credentials/_actions/github/authorize?org=synthetic&creation_draft={DRAFT}",
+            dashboard.origin
+        ))
+        .headers(authority(&csrf))
+        .form(&[("_csrf", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let auth_url = url::Url::parse(start.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let initial_state = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let initial_auth_cookie = cookie_pair(&start, "codewire_github_app_authorization=").unwrap();
+
+    // 2. First callback without an installation redirects straight to GitHub
+    // App installation with a session-bound install continuation cookie.
+    let first_callback = client()
+        .get(format!(
+            "{}/api/v1/github/oauth/callback?code=uninstalled-callback-code&state={initial_state}",
+            dashboard.origin
+        ))
+        .header(
+            header::COOKIE,
+            format!("codewire.session_token=synthetic-session; {initial_auth_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        first_callback.headers()[header::LOCATION],
+        "https://github.com/apps/codewire-synthetic/installations/new"
+    );
+    let install_cookie_header = first_callback
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("codewire_github_app_install="))
+        .unwrap()
+        .to_owned();
+    assert!(install_cookie_header.contains("Path=/settings/credentials/;"));
+    assert!(install_cookie_header.contains("HttpOnly; SameSite=Lax; Max-Age=600; Secure"));
+    let install_cookie = install_cookie_header.split(';').next().unwrap().to_owned();
+
+    // 3. Returning to Setup URL (?setup_action=install) with the session-bound
+    // install cookie consumes it and chains directly into post-install OAuth.
+    let setup_return = client()
+        .get(format!(
+            "{}/settings/credentials/?setup_action=install&installation_id=41",
+            dashboard.origin
+        ))
+        .header(
+            header::COOKIE,
+            format!("codewire.session_token=synthetic-session; {install_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_return.status(), StatusCode::SEE_OTHER);
+    let chained_url =
+        url::Url::parse(setup_return.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(
+        chained_url.origin().ascii_serialization(),
+        "https://github.com"
+    );
+    assert_eq!(chained_url.path(), "/login/oauth/authorize");
+    let chained_state = chained_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    assert!(
+        setup_return
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("codewire_github_app_install=") && v.contains("Max-Age=0"))
+    );
+    let chained_auth_cookie =
+        cookie_pair(&setup_return, "codewire_github_app_authorization=").unwrap();
+
+    // 4. One-hop anti-loop fence: if the post-install callback STILL reports
+    // missing installation, it stops at the error dialog instead of looping,
+    // preserving creation_draft and promoting Install GitHub App.
+    let still_uninstalled = client()
+        .get(format!(
+            "{}/api/v1/github/oauth/callback?code=uninstalled-callback-code&state={chained_state}",
+            dashboard.origin
+        ))
+        .header(
+            header::COOKIE,
+            format!("codewire.session_token=synthetic-session; {chained_auth_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_uninstalled.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        still_uninstalled.headers()[header::LOCATION],
+        format!(
+            "/settings/credentials/?creation_draft={DRAFT}&error=github-installation-required&dialog=connect-github"
+        )
+    );
+
+    // 5. After installing the App, the chained callback finishes and lands back
+    // on Settings with creation_draft preserved and GitHub connected.
+    let installed_finish = client()
+        .get(format!(
+            "{}/api/v1/github/oauth/callback?code=synthetic-callback-code&state={chained_state}",
+            dashboard.origin
+        ))
+        .header(
+            header::COOKIE,
+            format!("codewire.session_token=synthetic-session; {chained_auth_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(installed_finish.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        installed_finish.headers()[header::LOCATION],
+        format!("/settings/credentials/?creation_draft={DRAFT}&message=github-app-connected")
+    );
+
+    // 6. Explicit POST /settings/credentials/_actions/github/install sets the
+    // install cookie and redirects straight to GitHub App installation.
+    let explicit_install = client()
+        .post(format!(
+            "{}/settings/credentials/_actions/github/install?org=synthetic&creation_draft={DRAFT}",
+            dashboard.origin
+        ))
+        .headers(authority(&csrf))
+        .form(&[("_csrf", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit_install.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        explicit_install.headers()[header::LOCATION],
+        "https://github.com/apps/codewire-synthetic/installations/new"
+    );
+    assert!(cookie_pair(&explicit_install, "codewire_github_app_install=").is_some());
+
+    // 7. An uninitiated visit to ?setup_action=install (without the install
+    // cookie) or with a wrong-session install cookie stays a passive Settings
+    // page and never redirects to GitHub.
+    let uninitiated = client()
+        .get(format!(
+            "{}/settings/credentials/?setup_action=install&installation_id=41",
+            dashboard.origin
+        ))
+        .header(header::COOKIE, "codewire.session_token=synthetic-session")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uninitiated.status(), StatusCode::OK);
+    let error_dialog = client()
+        .get(format!(
+            "{}/settings/credentials/?creation_draft={DRAFT}&error=github-installation-required&dialog=connect-github",
+            dashboard.origin
+        ))
+        .header(header::COOKIE, "codewire.session_token=synthetic-session")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(error_dialog.status(), StatusCode::OK);
+    let error_html = error_dialog.text().await.unwrap();
+    assert!(error_html.contains("Install GitHub App"));
+    assert!(error_html.contains(&format!(
+        "action=\"/settings/credentials/_actions/github/install?creation_draft={DRAFT}\""
+    )));
+    assert!(error_html.contains("form=\"install-github-app-form\" autofocus"));
 }

@@ -332,6 +332,29 @@ only what differs.
     dialog says GitHub is disconnected but Codewire couldn't remove its
     record, and to disconnect again to finish; until then the card reads
     Disconnected. Not yet observed.
+- **Dashboard first-time GitHub App install chain (#6987):**
+  - In Settings → Credentials, clicking **Continue to GitHub** on a GitHub
+    account without the Codewire GitHub App installed automatically redirects
+    from `/api/v1/github/oauth/callback` (`CREDENTIAL_GITHUB_INSTALLATION_REQUIRED`)
+    to `https://github.com/apps/<slug>/installations/new` with a short-lived,
+    session-bound `codewire_github_app_install` cookie (preserving any
+    remembered organization and `creation_draft`). Clicking **Configure GitHub
+    access** from the unconnected dialog sets the same cookie before redirecting
+    to GitHub App installation.
+  - When GitHub returns to `/settings/credentials/?setup_action=install` (or
+    `update`) with that valid session-bound cookie, Codewire immediately
+    consumes the cookie and chains into a fresh GitHub OAuth authorize redirect
+    marked as a post-install attempt, then lands on `/settings/credentials/`
+    with `"GitHub connected through the GitHub App."` (or on
+    `/{slug}/onboarding/ai` when started from onboarding).
+  - If `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED` still occurs on that
+    post-install attempt (or GitHub returns `setup_action=request` pending
+    organization admin approval), Codewire stops instead of looping and opens
+    `#connect-github` with the installation-required alert and **Install GitHub
+    App** as the primary focused action. An external or uninitiated visit to
+    `/settings/credentials/?setup_action=install` without the session-bound
+    cookie never auto-redirects.
+  - Not yet observed.
 - **Dashboard connected state and org access (#6950):**
   - When GitHub is already connected, Settings › Credentials › **Add
     credential** keeps the GitHub action button and labels it

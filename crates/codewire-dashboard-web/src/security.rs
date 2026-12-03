@@ -17,8 +17,10 @@ const CSRF_COOKIE_NAME: &str = "codewire_ssr_csrf";
 const LEGACY_CSRF_COOKIE_NAME: &str = "codewire_csrf";
 const CSRF_TOKEN_BYTES: usize = 32;
 const GITHUB_APP_AUTHORIZATION_COOKIE: &str = "codewire_github_app_authorization";
+const GITHUB_APP_INSTALL_COOKIE: &str = "codewire_github_app_install";
 const ONBOARDING_GITHUB_RETURN_COOKIE: &str = "codewire_onboarding_github_return";
 const GITHUB_APP_AUTHORIZATION_PATH: &str = "/api/v1/github/oauth/";
+const GITHUB_APP_INSTALL_PATH: &str = "/settings/credentials/";
 const GITHUB_APP_COOKIE_VERSION: u8 = 1;
 const GITHUB_APP_NAVIGATION_COOKIE_VERSION: u8 = 2;
 const GITHUB_APP_RECONNECT_ID_BYTES: usize = 36;
@@ -75,10 +77,32 @@ pub(crate) fn new_csrf_token() -> String {
     URL_SAFE_NO_PAD.encode(token)
 }
 
+/// Distinguishes an initial browser GitHub OAuth attempt from the automatic
+/// post-install continuation started after returning from GitHub's Setup URL,
+/// so a second `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED` stops at the dialog
+/// instead of looping (#6987).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitHubAppAuthorizationAttempt {
+    Initial,
+    AfterInstall,
+}
+
 /// Browser-bound state for a GitHub App redirect.  The state itself is opaque
 /// to GitHub; the host-only Lax cookie binds it to the exact Codewire session
 /// and, when reconnecting, carries only an already fenced credential handle.
 pub(crate) struct GitHubAppAuthorizationContinuation {
+    pub(crate) credential_id: Option<String>,
+    pub(crate) expected_generation: Option<u64>,
+    pub(crate) navigation: Option<GitHubAppNavigation>,
+    pub(crate) attempt: GitHubAppAuthorizationAttempt,
+}
+
+/// Browser-bound continuation set before redirecting to GitHub App
+/// installation so returning to `/settings/credentials/?setup_action=install`
+/// automatically finishes OAuth and routes back to onboarding Step 5 or
+/// Settings (#6987).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitHubAppInstallContinuation {
     pub(crate) credential_id: Option<String>,
     pub(crate) expected_generation: Option<u64>,
     pub(crate) navigation: Option<GitHubAppNavigation>,
@@ -176,6 +200,7 @@ pub(crate) fn github_app_authorization_cookie(
     credential_id: Option<&str>,
     expected_generation: Option<u64>,
     navigation: Option<&GitHubAppNavigation>,
+    attempt: GitHubAppAuthorizationAttempt,
 ) -> Option<String> {
     let state = decode_fixed_state(state)?;
     let reconnect = match (credential_id, expected_generation) {
@@ -197,10 +222,14 @@ pub(crate) fn github_app_authorization_cookie(
     });
     bytes.extend_from_slice(&state);
     bytes.extend_from_slice(&Sha256::digest(session.as_bytes()));
+    let after_install_offset = match attempt {
+        GitHubAppAuthorizationAttempt::Initial => 0,
+        GitHubAppAuthorizationAttempt::AfterInstall => 2,
+    };
     match reconnect {
-        None => bytes.push(0),
+        None => bytes.push(after_install_offset),
         Some((id, generation)) => {
-            bytes.push(1);
+            bytes.push(1 + after_install_offset);
             bytes.extend_from_slice(id.as_bytes());
             bytes.extend_from_slice(&generation.to_be_bytes());
         }
@@ -251,13 +280,19 @@ pub(crate) fn github_app_authorization_continuation(
     {
         return None;
     }
+    let attempt = match bytes[fixed - 1] {
+        0 | 1 => GitHubAppAuthorizationAttempt::Initial,
+        2 | 3 => GitHubAppAuthorizationAttempt::AfterInstall,
+        _ => return None,
+    };
     let mut continuation = match bytes[fixed - 1] {
-        0 if bytes.len() == fixed => Some(GitHubAppAuthorizationContinuation {
+        0 | 2 if bytes.len() == fixed => Some(GitHubAppAuthorizationContinuation {
             credential_id: None,
             expected_generation: None,
             navigation: None,
+            attempt,
         }),
-        1 if bytes.len() == fixed + GITHUB_APP_RECONNECT_ID_BYTES + 8 => {
+        1 | 3 if bytes.len() == fixed + GITHUB_APP_RECONNECT_ID_BYTES + 8 => {
             let id =
                 std::str::from_utf8(&bytes[fixed..fixed + GITHUB_APP_RECONNECT_ID_BYTES]).ok()?;
             let generation = u64::from_be_bytes(
@@ -272,6 +307,7 @@ pub(crate) fn github_app_authorization_continuation(
                 credential_id: Some(id.into()),
                 expected_generation: Some(generation),
                 navigation: None,
+                attempt,
             })
         }
         _ => None,
@@ -291,6 +327,121 @@ pub(crate) fn clear_github_app_authorization_cookie(public_origin: &str) -> Stri
         0,
     )
     .expect("static GitHub App authorization cookie")
+}
+
+pub(crate) fn github_app_install_cookie(
+    public_origin: &str,
+    session: &HeaderValue,
+    credential_id: Option<&str>,
+    expected_generation: Option<u64>,
+    navigation: Option<&GitHubAppNavigation>,
+) -> Option<String> {
+    let reconnect = match (credential_id, expected_generation) {
+        (None, None) => None,
+        (Some(id), Some(generation)) if generation > 0 && valid_reconnect_id(id) => {
+            Some((id, generation))
+        }
+        _ => return None,
+    };
+    let mut bytes =
+        Vec::with_capacity(1 + 32 + 1 + reconnect.map_or(0, |_| GITHUB_APP_RECONNECT_ID_BYTES + 8));
+    let navigation = navigation.and_then(GitHubAppNavigation::encode);
+    bytes.push(if navigation.is_some() {
+        GITHUB_APP_NAVIGATION_COOKIE_VERSION
+    } else {
+        GITHUB_APP_COOKIE_VERSION
+    });
+    bytes.extend_from_slice(&Sha256::digest(session.as_bytes()));
+    match reconnect {
+        None => bytes.push(0),
+        Some((id, generation)) => {
+            bytes.push(1);
+            bytes.extend_from_slice(id.as_bytes());
+            bytes.extend_from_slice(&generation.to_be_bytes());
+        }
+    }
+    let mut encoded = URL_SAFE_NO_PAD.encode(bytes);
+    if let Some(navigation) = navigation {
+        encoded.push('.');
+        encoded.push_str(&navigation);
+    }
+    lax_scoped_secret_cookie(
+        public_origin,
+        GITHUB_APP_INSTALL_COOKIE,
+        &encoded,
+        GITHUB_APP_INSTALL_PATH,
+        10 * 60,
+    )
+}
+
+pub(crate) fn github_app_install_continuation(
+    headers: &HeaderMap,
+    session: &HeaderValue,
+) -> Option<GitHubAppInstallContinuation> {
+    let encoded = unique_cookie_value(headers, GITHUB_APP_INSTALL_COOKIE)?;
+    let (core, navigation) = encoded
+        .split_once('.')
+        .map_or((encoded, None), |(core, nav)| (core, Some(nav)));
+    if !matches!(core.len(), 46 | 104) {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(core).ok()?;
+    let fixed = 1 + 32 + 1;
+    if bytes.len() != fixed && bytes.len() != fixed + GITHUB_APP_RECONNECT_ID_BYTES + 8 {
+        return None;
+    }
+    if !matches!(
+        bytes[0],
+        GITHUB_APP_COOKIE_VERSION | GITHUB_APP_NAVIGATION_COOKIE_VERSION
+    ) || (bytes[0] == GITHUB_APP_COOKIE_VERSION && navigation.is_some())
+        || !bool::from(bytes[1..33].ct_eq(Sha256::digest(session.as_bytes()).as_slice()))
+    {
+        return None;
+    }
+    let mut continuation = match bytes[fixed - 1] {
+        0 if bytes.len() == fixed => Some(GitHubAppInstallContinuation {
+            credential_id: None,
+            expected_generation: None,
+            navigation: None,
+        }),
+        1 if bytes.len() == fixed + GITHUB_APP_RECONNECT_ID_BYTES + 8 => {
+            let id =
+                std::str::from_utf8(&bytes[fixed..fixed + GITHUB_APP_RECONNECT_ID_BYTES]).ok()?;
+            let generation = u64::from_be_bytes(
+                bytes[fixed + GITHUB_APP_RECONNECT_ID_BYTES..]
+                    .try_into()
+                    .ok()?,
+            );
+            if generation == 0 || !valid_reconnect_id(id) {
+                return None;
+            }
+            Some(GitHubAppInstallContinuation {
+                credential_id: Some(id.into()),
+                expected_generation: Some(generation),
+                navigation: None,
+            })
+        }
+        _ => None,
+    }?;
+    if bytes[0] == GITHUB_APP_NAVIGATION_COOKIE_VERSION {
+        continuation.navigation = navigation.and_then(GitHubAppNavigation::decode);
+    }
+    Some(continuation)
+}
+
+pub(crate) fn has_github_app_install_cookie(headers: &HeaderMap) -> bool {
+    cookie_value(headers, GITHUB_APP_INSTALL_COOKIE).is_some()
+}
+
+pub(crate) fn clear_github_app_install_cookie(public_origin: &str) -> String {
+    lax_scoped_secret_cookie(
+        public_origin,
+        GITHUB_APP_INSTALL_COOKIE,
+        "deleted",
+        GITHUB_APP_INSTALL_PATH,
+        0,
+    )
+    .expect("static GitHub App install cookie")
 }
 
 /// Short-lived navigation marker set when GitHub App authorization starts from
@@ -825,6 +976,7 @@ mod tests {
             Some(id),
             Some(7),
             None,
+            GitHubAppAuthorizationAttempt::Initial,
         )
         .unwrap();
         assert!(cookie.contains("HttpOnly; SameSite=Lax; Max-Age=600; Secure"));
@@ -838,6 +990,7 @@ mod tests {
             github_app_authorization_continuation(&headers, &state, &session).unwrap();
         assert_eq!(continuation.credential_id.as_deref(), Some(id));
         assert_eq!(continuation.expected_generation, Some(7));
+        assert_eq!(continuation.attempt, GitHubAppAuthorizationAttempt::Initial);
         assert!(
             github_app_authorization_continuation(
                 &headers,
@@ -849,6 +1002,80 @@ mod tests {
         assert_eq!(
             clear_github_app_authorization_cookie("https://dashboard.example.test"),
             "codewire_github_app_authorization=deleted; Path=/api/v1/github/oauth/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        );
+    }
+
+    #[test]
+    fn github_app_install_cookie_is_session_bound_and_preserves_attempt_fence() {
+        let state = new_csrf_token();
+        let session = HeaderValue::from_static("codewire.session_token=synthetic-session");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let nav = GitHubAppNavigation {
+            organization_id: "6bf8d155e84c4fc5b479b17022fe41dd".into(),
+            draft_id: None,
+            return_to_onboarding: true,
+        };
+        for (reconnect, navigation) in [(false, None), (false, Some(&nav)), (true, Some(&nav))] {
+            let credential_id = reconnect.then_some(id);
+            let generation = reconnect.then_some(7);
+            let cookie = github_app_install_cookie(
+                "https://dashboard.example.test",
+                &session,
+                credential_id,
+                generation,
+                navigation,
+            )
+            .unwrap();
+            assert!(cookie.contains("Path=/settings/credentials/;"));
+            assert!(cookie.contains("HttpOnly; SameSite=Lax; Max-Age=600; Secure"));
+            let pair = cookie.split(';').next().unwrap();
+            let headers = HeaderMap::from_iter([(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("other=1; {pair}")).unwrap(),
+            )]);
+            assert!(has_github_app_install_cookie(&headers));
+            let decoded = github_app_install_continuation(&headers, &session).unwrap();
+            assert_eq!(decoded.credential_id.as_deref(), credential_id);
+            assert_eq!(decoded.expected_generation, generation);
+            assert_eq!(decoded.navigation.as_ref(), navigation);
+            // Wrong session or duplicated cookie is refused.
+            assert!(
+                github_app_install_continuation(
+                    &headers,
+                    &HeaderValue::from_static("codewire.session_token=other-session"),
+                )
+                .is_none()
+            );
+            let duplicate = HeaderMap::from_iter([(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{pair}; {pair}")).unwrap(),
+            )]);
+            assert!(github_app_install_continuation(&duplicate, &session).is_none());
+
+            // Post-install authorization cookies preserve AfterInstall distinctly from Initial.
+            let after_install = github_app_authorization_cookie(
+                "https://dashboard.example.test",
+                &state,
+                &session,
+                credential_id,
+                generation,
+                navigation,
+                GitHubAppAuthorizationAttempt::AfterInstall,
+            )
+            .unwrap();
+            let auth_pair = after_install.split(';').next().unwrap();
+            let auth_headers =
+                HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_str(auth_pair).unwrap())]);
+            let auth =
+                github_app_authorization_continuation(&auth_headers, &state, &session).unwrap();
+            assert_eq!(auth.attempt, GitHubAppAuthorizationAttempt::AfterInstall);
+            assert_eq!(auth.credential_id.as_deref(), credential_id);
+            assert_eq!(auth.expected_generation, generation);
+            assert_eq!(auth.navigation.as_ref(), navigation);
+        }
+        assert_eq!(
+            clear_github_app_install_cookie("https://dashboard.example.test"),
+            "codewire_github_app_install=deleted; Path=/settings/credentials/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
         );
     }
 
@@ -880,6 +1107,7 @@ mod tests {
                 credential_id,
                 generation,
                 Some(&nav),
+                GitHubAppAuthorizationAttempt::Initial,
             )
             .unwrap();
             let value = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
@@ -941,7 +1169,7 @@ mod tests {
                 corrupted[offset] = if offset == 0 {
                     3
                 } else if offset == 65 {
-                    2
+                    4
                 } else {
                     corrupted[offset] ^ 1
                 };
@@ -998,6 +1226,7 @@ mod tests {
                 credential_id,
                 generation,
                 None,
+                GitHubAppAuthorizationAttempt::Initial,
             )
             .unwrap();
             let legacy_value = legacy.split(';').next().unwrap().split_once('=').unwrap().1;
@@ -1026,7 +1255,8 @@ mod tests {
                     &session,
                     credential_id,
                     generation,
-                    Some(&invalid_nav)
+                    Some(&invalid_nav),
+                    GitHubAppAuthorizationAttempt::Initial,
                 ),
                 Some(legacy)
             );

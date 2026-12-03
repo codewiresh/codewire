@@ -38,8 +38,9 @@ use crate::{
     },
     routes::{ONBOARDING_WORKSPACE_PATH, authentication::totp_qr_svg},
     security::{
-        GitHubAppNavigation, canonical_cookie, csrf_cookie, github_app_authorization_cookie,
-        new_csrf_token, onboarding_github_return_cookie, page_csrf_token, request_has_same_origin,
+        GitHubAppAuthorizationAttempt, GitHubAppNavigation, canonical_cookie, csrf_cookie,
+        github_app_authorization_cookie, github_app_install_cookie, new_csrf_token,
+        onboarding_github_return_cookie, page_csrf_token, request_has_same_origin,
         valid_csrf_token, with_csrf_cookie, with_response_cookie,
     },
     state::AppState,
@@ -1227,6 +1228,7 @@ pub(super) async fn github_authorize_action(
         None,
         None,
         Some(&navigation),
+        GitHubAppAuthorizationAttempt::Initial,
     ) else {
         return redirect(
             format!(
@@ -1246,6 +1248,64 @@ pub(super) async fn github_authorize_action(
             &headers,
         ),
         callback_cookie,
+    );
+    if let Some(return_cookie) = onboarding_github_return_cookie(&state.public_origin, &org.slug) {
+        response = with_response_cookie(response, return_cookie);
+    }
+    response
+}
+
+/// Starts GitHub App installation directly from Step 4 (`POST /{slug}/onboarding/code/_actions/github/install`),
+/// setting the session-bound continuation cookie so GitHub's Setup URL return
+/// automatically completes OAuth and advances straight to Step 5 (#6987).
+pub(super) async fn github_install_action(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<crate::view::CsrfSubmission>,
+) -> Response {
+    if !valid_organization_slug(&slug) {
+        return error_page(WebError::NotFound);
+    }
+    let continuation = format!("/{slug}/onboarding/code");
+    let (_, org, cookie) = match resolve_org(&state, &headers, &slug, &continuation, true).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    if !valid_form(&state, &headers, &form.csrf) {
+        return error_page(WebError::CsrfRejected);
+    }
+    if state.github_app_slug.is_empty() || state.github_app_client_id.is_empty() {
+        return redirect(
+            format!(
+                "/{}/onboarding/code?error=github-app-unavailable&dialog=connect-github",
+                org.slug
+            ),
+            &headers,
+        );
+    }
+    let navigation = GitHubAppNavigation {
+        organization_id: org.id,
+        draft_id: None,
+        return_to_onboarding: true,
+    };
+    let Some(install_cookie) =
+        github_app_install_cookie(&state.public_origin, &cookie, None, None, Some(&navigation))
+    else {
+        return redirect(
+            format!(
+                "/{}/onboarding/code?error=credential-invalid&dialog=connect-github",
+                org.slug
+            ),
+            &headers,
+        );
+    };
+    let mut response = with_response_cookie(
+        redirect(
+            super::credentials::github_app_installation_url(&state.github_app_slug),
+            &headers,
+        ),
+        install_cookie,
     );
     if let Some(return_cookie) = onboarding_github_return_cookie(&state.public_origin, &org.slug) {
         response = with_response_cookie(response, return_cookie);

@@ -207,6 +207,9 @@ async fn fixture(mode: &'static str) -> (TestServer, Calls) {
                     use codewire_proto::codewire::v1::{CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse};
                     let mut input = body.as_ref();
                     let request = CompleteGithubAppAuthorizationRequest::decode(&mut input).unwrap();
+                    if request.code == b"uninstalled-callback-code" {
+                        return connect_refusal("failed_precondition", "CREDENTIAL_GITHUB_INSTALLATION_REQUIRED");
+                    }
                     assert_eq!(request.code, b"synthetic-callback-code");
                     assert_eq!(request.credential_id.as_deref(), request.expected_revocation_generation.map(|_| PROJECT));
                     CompleteGithubAppAuthorizationResponse { credential: Some(synthetic_github_credential(request.expected_revocation_generation.map_or(1, |generation| generation + 1))).into(), ..Default::default() }.encode_to_vec()

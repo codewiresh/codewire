@@ -188,3 +188,41 @@ test("onboarding code and AI steps open shared credential dialogs inline without
     await expect(open).toBeHidden();
   }
 });
+
+test("onboarding Connect GitHub dialog submits both authorize and app-install actions cleanly", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  const submissions: Array<{ path: string; body: string | null }> = [];
+  await page.route("**/example-org/onboarding/code/_actions/github/*", async (route) => {
+    const request = route.request();
+    submissions.push({ path: new URL(request.url()).pathname, body: request.postData() });
+    await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><p>ok</p>" });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-code.html`);
+  await page.getByRole("button", { name: "Connect GitHub", exact: true }).click();
+  const githubDialog = page.getByRole("dialog", { name: "Connect GitHub", exact: true });
+  await expect(githubDialog).toBeVisible();
+  const continueButton = githubDialog.getByRole("button", { name: "Continue to GitHub", exact: true });
+  await expect(continueButton).toHaveAttribute("form", "connect-github-form");
+  await Promise.all([
+    page.waitForURL("**/example-org/onboarding/code/_actions/github/authorize"),
+    continueButton.click(),
+  ]);
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-code.html`);
+  await page.getByRole("button", { name: "Connect GitHub", exact: true }).click();
+  await expect(githubDialog).toBeVisible();
+  const installButton = githubDialog.getByRole("button", { name: "Configure GitHub access", exact: true });
+  await expect(installButton).toHaveAttribute("form", "install-github-app-form");
+  await Promise.all([
+    page.waitForURL("**/example-org/onboarding/code/_actions/github/install"),
+    installButton.click(),
+  ]);
+
+  expect(submissions).toEqual([
+    { path: "/example-org/onboarding/code/_actions/github/authorize", body: "_csrf=synthetic-fixture-csrf" },
+    { path: "/example-org/onboarding/code/_actions/github/install", body: "_csrf=synthetic-fixture-csrf" },
+  ]);
+});

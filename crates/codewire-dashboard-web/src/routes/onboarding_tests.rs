@@ -36,6 +36,7 @@ fn empty_dialog_view() -> OnboardingCredentialDialogView {
         navigation_query: String::new(),
         retained_name: String::new(),
         github_install_url: String::new(),
+        github_installation_required: false,
         github_connection: None,
         antigravity_sign_in_code: false,
         antigravity_sign_in_url: String::new(),
@@ -49,6 +50,7 @@ struct MockBackend {
     billing_enabled: AtomicBool,
     has_active_plan: AtomicBool,
     has_github: AtomicBool,
+    github_installation_required: AtomicBool,
     has_ai: AtomicBool,
     has_org: AtomicBool,
     has_second_org: AtomicBool,
@@ -247,6 +249,30 @@ async fn spawn_mock_with_github(
             }
             if path.ends_with("/CompleteGithubAppAuthorization") {
                 backend.github_complete_calls.fetch_add(1, Ordering::SeqCst);
+                if backend.github_installation_required.load(Ordering::SeqCst) {
+                    use base64::Engine as _;
+                    let detail = codewire_proto::google::rpc::ErrorInfo {
+                        domain: "codewire.sh".into(),
+                        reason: "CREDENTIAL_GITHUB_INSTALLATION_REQUIRED".into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec();
+                    let body = serde_json::json!({
+                        "code": "failed_precondition",
+                        "message": "github app installation required",
+                        "details": [{
+                            "type": "google.rpc.ErrorInfo",
+                            "value": base64::engine::general_purpose::STANDARD_NO_PAD.encode(detail),
+                        }],
+                    })
+                    .to_string();
+                    return (
+                        StatusCode::PRECONDITION_FAILED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                        .into_response();
+                }
                 let bytes = codewire_proto::codewire::v1::CompleteGithubAppAuthorizationResponse {
                     credential: Some(Credential {
                         id: "00000000-0000-4000-8000-000000000001".into(),
@@ -1092,6 +1118,7 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
     assert!(html.contains("Connect GitHub, Git, and SSH"));
     assert!(!html.contains("Connect your code"));
     assert!(html.contains(r#"action="/example-org/onboarding/code/_actions/github/authorize""#));
+    assert!(html.contains(r#"action="/example-org/onboarding/code/_actions/github/install""#));
 
     // 2. Posting Connect GitHub redirects straight to GitHub OAuth with the browser-bound callback cookie.
     let auth = client
@@ -1141,7 +1168,7 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
         .unwrap()
         .to_owned();
 
-    // 3. GitHub callback returns directly to /example-org/onboarding/code with confirmation.
+    // 3. GitHub callback advances directly to Step 5 (/example-org/onboarding/ai) with confirmation.
     let callback = client
         .get(format!(
             "{web_origin}/api/v1/github/oauth/callback?code=gh-code-123&state={oauth_state}"
@@ -1156,11 +1183,20 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
     assert_eq!(callback.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         callback.headers()[header::LOCATION],
-        "/example-org/onboarding/code?message=github-app-connected"
+        "/example-org/onboarding/ai?message=github-app-connected"
+    );
+    assert!(
+        callback
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("codewire_onboarding_github_return=") && v.contains("Max-Age=0"))
     );
     assert_eq!(backend.github_complete_calls.load(Ordering::SeqCst), 1);
 
-    // 4. GitHub App Setup URL return (/settings/credentials/?setup_action=install) routes back to Step 4.
+    // 4. GitHub App Setup URL return without an install cookie: `install` routes back to Step 4,
+    // while `update` (returning from pending-permissions approval) advances to Step 5.
     let setup_return = client
         .get(format!(
             "{web_origin}/settings/credentials/?setup_action=install&installation_id=42"
@@ -1173,6 +1209,19 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
     assert_eq!(
         setup_return.headers()[header::LOCATION],
         "/example-org/onboarding/code?message=github-app-installed"
+    );
+    let update_return = client
+        .get(format!(
+            "{web_origin}/settings/credentials/?setup_action=update&installation_id=42"
+        ))
+        .header(header::COOKIE, format!("{cookie}; {return_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_return.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        update_return.headers()[header::LOCATION],
+        "/example-org/onboarding/ai?message=github-permissions-updated"
     );
 
     // 5. Missing/expired callback state returns to Step 4's inline #connect-github dialog instead of Settings.
@@ -1188,6 +1237,227 @@ async fn onboarding_code_step_starts_github_oauth_directly_and_callback_returns_
     assert_eq!(
         expired.headers()[header::LOCATION],
         "/example-org/onboarding/code?error=github-app-failed&dialog=connect-github"
+    );
+
+    web.abort();
+    mock.abort();
+}
+
+#[tokio::test]
+async fn onboarding_github_missing_installation_chains_install_then_advances_to_step_5() {
+    let backend = Arc::new(MockBackend {
+        has_org: AtomicBool::new(true),
+        two_factor_enabled: AtomicBool::new(true),
+        onboarding_completed: AtomicBool::new(false),
+        github_installation_required: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (_, origin, mock) =
+        spawn_mock_with_github(backend.clone(), "codewire-dev", "Iv1.testclient").await;
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: origin.parse().unwrap(),
+        credential_origin: origin.parse().unwrap(),
+        identity_origin_string: origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: "codewire-dev".into(),
+        github_app_client_id: "Iv1.testclient".into(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+    let cookie_pair = |response: &reqwest::Response, prefix: &str| {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with(prefix))
+            .map(|v| v.split(';').next().unwrap().to_owned())
+    };
+
+    // 1. User clicks Continue to GitHub on Step 4 -> OAuth callback gets
+    // CREDENTIAL_GITHUB_INSTALLATION_REQUIRED -> automatically redirects
+    // straight to GitHub App installation with session-bound install cookie.
+    let auth = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/code/_actions/github/authorize"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::SEE_OTHER);
+    let initial_state = url::Url::parse(auth.headers()[header::LOCATION].to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let initial_auth_cookie = cookie_pair(&auth, "codewire_github_app_authorization=").unwrap();
+    let return_cookie = cookie_pair(&auth, "codewire_onboarding_github_return=").unwrap();
+
+    let first_callback = client
+        .get(format!(
+            "{web_origin}/api/v1/github/oauth/callback?code=gh-code-123&state={initial_state}"
+        ))
+        .header(
+            header::COOKIE,
+            format!("{cookie}; {initial_auth_cookie}; {return_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        first_callback.headers()[header::LOCATION],
+        "https://github.com/apps/codewire-dev/installations/new"
+    );
+    let install_cookie = cookie_pair(&first_callback, "codewire_github_app_install=").unwrap();
+
+    // 2. GitHub redirects to Setup URL (?setup_action=install) -> Codewire
+    // consumes install cookie and chains directly into post-install OAuth.
+    let setup_return = client
+        .get(format!(
+            "{web_origin}/settings/credentials/?setup_action=install&installation_id=42"
+        ))
+        .header(
+            header::COOKIE,
+            format!("{cookie}; {install_cookie}; {return_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_return.status(), StatusCode::SEE_OTHER);
+    let chained_url =
+        url::Url::parse(setup_return.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(
+        chained_url.origin().ascii_serialization(),
+        "https://github.com"
+    );
+    assert_eq!(chained_url.path(), "/login/oauth/authorize");
+    let chained_state = chained_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let chained_auth_cookie =
+        cookie_pair(&setup_return, "codewire_github_app_authorization=").unwrap();
+
+    // 3. One-hop anti-loop guard: if the post-install callback STILL sees no
+    // installation, it stops on Step 4 with the error dialog instead of looping.
+    let second_uninstalled = client
+        .get(format!(
+            "{web_origin}/api/v1/github/oauth/callback?code=gh-code-456&state={chained_state}"
+        ))
+        .header(
+            header::COOKIE,
+            format!("{cookie}; {chained_auth_cookie}; {return_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_uninstalled.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        second_uninstalled.headers()[header::LOCATION],
+        "/example-org/onboarding/code?error=github-installation-required&dialog=connect-github"
+    );
+
+    // 4. The reopened Step 4 error dialog promotes Install GitHub App as primary.
+    let error_step = client
+        .get(format!(
+            "{web_origin}/example-org/onboarding/code?error=github-installation-required&dialog=connect-github"
+        ))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(error_step.status(), StatusCode::OK);
+    let error_html = error_step.text().await.unwrap();
+    assert!(
+        error_html.contains("Install the Codewire GitHub App for your account or organization")
+    );
+    assert!(error_html.contains("Install GitHub App"));
+    assert!(error_html.contains(r#"form="install-github-app-form" autofocus"#));
+
+    // 5. Once the user installs the App, the chained post-install callback
+    // advances directly to Step 5 (/example-org/onboarding/ai).
+    backend
+        .github_installation_required
+        .store(false, Ordering::SeqCst);
+    let finished = client
+        .get(format!(
+            "{web_origin}/api/v1/github/oauth/callback?code=gh-code-789&state={chained_state}"
+        ))
+        .header(
+            header::COOKIE,
+            format!("{cookie}; {chained_auth_cookie}; {return_cookie}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        finished.headers()[header::LOCATION],
+        "/example-org/onboarding/ai?message=github-app-connected"
+    );
+
+    // 6. Explicit POST /{slug}/onboarding/code/_actions/github/install sets the
+    // install cookie and redirects to GitHub App installation; returning with
+    // setup_action=request (pending org admin approval) stops cleanly on Step 4.
+    let explicit_install = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/code/_actions/github/install"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit_install.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        explicit_install.headers()[header::LOCATION],
+        "https://github.com/apps/codewire-dev/installations/new"
+    );
+    let explicit_cookie = cookie_pair(&explicit_install, "codewire_github_app_install=").unwrap();
+    let requested = client
+        .get(format!(
+            "{web_origin}/settings/credentials/?setup_action=request"
+        ))
+        .header(header::COOKIE, format!("{cookie}; {explicit_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(requested.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        requested.headers()[header::LOCATION],
+        "/example-org/onboarding/code?error=github-installation-required&dialog=connect-github"
     );
 
     web.abort();

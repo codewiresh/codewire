@@ -28,26 +28,42 @@ async function openGithubConnection(page: Page) {
 // GitHub's settings page for one user or organization installation.
 const githubAcceptPage = /^https:\/\/github\.com\/(?:organizations\/[A-Za-z0-9-]+\/)?settings\/installations\/\d+$/;
 
-async function completeGithubAppConnection(page: Page, code: string, alterCallback?: (url: URL) => void) {
+async function completeGithubAppConnection(
+  page: Page,
+  code: string,
+  alterCallback?: (url: URL) => void,
+  options?: { trigger?: "authorize" | "install"; afterInstallCode?: string },
+) {
+  const trigger = options?.trigger ?? "authorize";
+  const afterInstallCode = options?.afterInstallCode;
+  const expectedInstalls = trigger === "install" || afterInstallCode ? 1 : 0;
+  const expectedAuthorizes = trigger === "authorize" && afterInstallCode ? 2 : 1;
   const dialog = page.locator("dialog[open]");
-  const form = dialog.locator('form[action^="/settings/credentials/_actions/github/authorize"]');
-  const githubAuthorizePath = "/settings/credentials/_actions/github/authorize";
+  const actionPath = trigger === "install"
+    ? "/settings/credentials/_actions/github/install"
+    : "/settings/credentials/_actions/github/authorize";
+  const buttonName = trigger === "install" ? "Install GitHub App" : "Continue to GitHub";
+  const form = dialog.locator(`form[action^="${actionPath}"]`);
   const action = await form.getAttribute("action");
-  if (!action) throw new Error("GitHub App authorization form omitted its action");
-  expect(new URL(action, ssrUrl).pathname).toBe(githubAuthorizePath);
+  if (!action) throw new Error(`GitHub App ${trigger} form omitted its action`);
+  expect(new URL(action, ssrUrl).pathname).toBe(actionPath);
   const formId = await form.getAttribute("id");
-  if (!formId) throw new Error("GitHub App authorization form omitted its identity");
-  const continueButton = dialog.getByRole("button", { name: "Continue to GitHub", exact: true });
-  await expect(continueButton).toHaveAttribute("form", formId);
-  // Only GitHub's external authorization navigation is synthetic. Native form
-  // submission, redirects, Origin/CSRF, cookies, the real local callback, token
-  // exchange and protected storage all keep their checked-in implementation.
+  if (!formId) throw new Error(`GitHub App ${trigger} form omitted its identity`);
+  const submitButton = dialog.getByRole("button", { name: buttonName, exact: true });
+  await expect(submitButton).toHaveAttribute("form", formId);
+  // Only GitHub's external authorization and App-install navigations are
+  // synthetic. Native form submission, redirects, Origin/CSRF, cookies, the
+  // real local Setup URL and callback handlers, token exchange and protected
+  // storage all keep their checked-in implementation.
   // page.route only intercepts the first request in a redirect chain. Use the
   // pinned Chromium transport's exact external Request-stage interception so
   // the native BFF POST and its redirect are not replaced by a request client.
   const transport = await page.context().newCDPSession(page);
   let mainFrameId = "";
   let callbackUrl = "";
+  let authorizeCount = 0;
+  let installCount = 0;
+  let callbackCount = 0;
   const pending = new Set<string>();
   let resolveProvider!: () => void;
   let rejectProvider!: (error: unknown) => void;
@@ -55,13 +71,20 @@ async function completeGithubAppConnection(page: Page, code: string, alterCallba
     resolveProvider = resolve;
     rejectProvider = reject;
   });
+  const maybeResolveProvider = () => {
+    if (authorizeCount === expectedAuthorizes && installCount === expectedInstalls) {
+      resolveProvider();
+    }
+  };
   const authorizeProvider = async (event: {
     requestId: string; frameId: string; resourceType: string; request: { method: string; url: string };
   }) => {
     expect(event.frameId).toBe(mainFrameId);
     expect(event.resourceType).toBe("Document");
     expect(event.request.method).toBe("GET");
-    expect(callbackUrl).toBe("");
+    expect(authorizeCount).toBeLessThan(expectedAuthorizes);
+    const currentCode = authorizeCount === 0 ? code : afterInstallCode!;
+    authorizeCount += 1;
     const target = new URL(event.request.url);
     expect(target.origin).toBe("https://github.com");
     expect(target.pathname).toBe("/login/oauth/authorize");
@@ -78,13 +101,36 @@ async function completeGithubAppConnection(page: Page, code: string, alterCallba
     expect(stateCookie?.sameSite).toBe("Lax");
     expect(stateCookie?.path).toBe("/api/v1/github/oauth/");
     const callback = new URL(target.searchParams.get("redirect_uri")!);
-    callback.searchParams.set("code", code);
+    callback.searchParams.set("code", currentCode);
     callback.searchParams.set("state", state);
-    alterCallback?.(callback);
+    if (authorizeCount === 1) alterCallback?.(callback);
     callbackUrl = callback.toString();
     await transport.send("Fetch.fulfillRequest", {
       requestId: event.requestId, responseCode: 302,
       responseHeaders: [{ name: "Location", value: callbackUrl }, { name: "Cache-Control", value: "no-store" }],
+      body: "",
+    });
+  };
+  const installProvider = async (event: {
+    requestId: string; frameId: string; resourceType: string; request: { method: string; url: string };
+  }) => {
+    expect(event.frameId).toBe(mainFrameId);
+    expect(event.resourceType).toBe("Document");
+    expect(event.request.method).toBe("GET");
+    expect(installCount).toBeLessThan(expectedInstalls);
+    installCount += 1;
+    const target = new URL(event.request.url);
+    expect(target.origin).toBe("https://github.com");
+    expect(target.pathname).toBe("/apps/codewire-synthetic/installations/new");
+    const installCookie = (await page.context().cookies(`${ssrUrl}/settings/credentials/`))
+      .find((cookie) => cookie.name === "codewire_github_app_install");
+    expect(installCookie?.httpOnly).toBe(true);
+    expect(installCookie?.sameSite).toBe("Lax");
+    expect(installCookie?.path).toBe("/settings/credentials/");
+    const setupReturn = `${ssrUrl}/settings/credentials/?setup_action=install&installation_id=41`;
+    await transport.send("Fetch.fulfillRequest", {
+      requestId: event.requestId, responseCode: 302,
+      responseHeaders: [{ name: "Location", value: setupReturn }, { name: "Cache-Control", value: "no-store" }],
       body: "",
     });
   };
@@ -99,9 +145,12 @@ async function completeGithubAppConnection(page: Page, code: string, alterCallba
       }).then(() => pending.delete(event.requestId), rejectProvider);
       return;
     }
-    void authorizeProvider(event).then(() => {
+    const handler = event.request.url.startsWith("https://github.com/apps/")
+      ? installProvider
+      : authorizeProvider;
+    void handler(event).then(() => {
       pending.delete(event.requestId);
-      resolveProvider();
+      maybeResolveProvider();
     }, async (error: unknown) => {
       try {
         await transport.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "Aborted" });
@@ -117,40 +166,54 @@ async function completeGithubAppConnection(page: Page, code: string, alterCallba
     mainFrameId = frameTree.frame.id;
     await transport.send("Fetch.enable", { patterns: [
       { urlPattern: "https://github.com/login/oauth/authorize*", resourceType: "Document", requestStage: "Request" },
+      { urlPattern: "https://github.com/apps/*/installations/new*", resourceType: "Document", requestStage: "Request" },
       { urlPattern: "https://github.com/settings/installations/*", resourceType: "Document", requestStage: "Request" },
       {
         urlPattern: "https://github.com/organizations/*/settings/installations/*",
         resourceType: "Document", requestStage: "Request",
       },
     ] });
-    const [authorization, response] = await Promise.all([
+    const [submission, response] = await Promise.all([
       page.waitForResponse((response) => response.request().method() === "POST"
         && response.url() === new URL(action, ssrUrl).toString(), { timeout: 30_000 }),
-      page.waitForResponse((response) => response.request().method() === "GET"
-        && new URL(response.url()).origin === ssrUrl
-        && new URL(response.url()).pathname === "/api/v1/github/oauth/callback", { timeout: 30_000 }),
-      continueButton.click({ timeout: 30_000 }),
+      page.waitForResponse((response) => {
+        if (response.request().method() !== "GET") return false;
+        const url = new URL(response.url());
+        if (url.origin !== ssrUrl || url.pathname !== "/api/v1/github/oauth/callback") return false;
+        callbackCount += 1;
+        return callbackCount === expectedAuthorizes;
+      }, { timeout: 30_000 }),
+      submitButton.click({ timeout: 30_000 }),
       providerReturn,
     ]);
-    expect(authorization.status()).toBe(303);
-    expect(await authorization.request().headerValue("origin")).toBe(ssrUrl);
-    expect(authorization.headers()["cache-control"]).toBe("no-store");
-    const cookie = await authorization.headerValue("set-cookie") || "";
-    expect(cookie).toContain("codewire_github_app_authorization=");
+    expect(submission.status()).toBe(303);
+    expect(await submission.request().headerValue("origin")).toBe(ssrUrl);
+    expect(submission.headers()["cache-control"]).toBe("no-store");
+    const cookie = await submission.headerValue("set-cookie") || "";
+    if (trigger === "install") {
+      expect(cookie).toContain("codewire_github_app_install=");
+      expect(cookie).toContain("Path=/settings/credentials/");
+    } else {
+      expect(cookie).toContain("codewire_github_app_authorization=");
+      expect(cookie).toContain("Path=/api/v1/github/oauth/");
+    }
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("SameSite=Lax");
-    expect(cookie).toContain("Path=/api/v1/github/oauth/");
     expect(response.status()).toBe(303);
     expect(response.headers()["cache-control"]).toBe("no-store, max-age=0");
     expect(response.headers()["referrer-policy"]).toBe("no-referrer");
     const completion = response.headers().location;
     if (!completion) throw new Error("GitHub App callback omitted its completion redirect");
     expect(completion).not.toContain(code);
+    if (afterInstallCode) expect(completion).not.toContain(afterInstallCode);
     await expect(page).toHaveURL(new URL(completion, ssrUrl).toString());
     // The exact Max-Age=0 clearing header is covered by security.rs. Here
     // require its observable effect before replaying the consumed callback.
-    expect((await page.context().cookies()).some((cookie) => cookie.name === "codewire_github_app_authorization"))
-      .toBe(false);
+    const cookies = await page.context().cookies();
+    expect(cookies.some((cookie) => cookie.name === "codewire_github_app_authorization")).toBe(false);
+    expect(cookies.some((cookie) => cookie.name === "codewire_github_app_install")).toBe(false);
+    expect(authorizeCount).toBe(expectedAuthorizes);
+    expect(installCount).toBe(expectedInstalls);
     return callbackUrl;
   } catch (error) {
     primaryFailure = error;
@@ -249,8 +312,10 @@ test.describe("managed provider credential browser journey", () => {
         .toHaveAttribute("href", /^\/assets\/codewire\/icons-v2\.svg\?h=[0-9a-f]{16}#icon-github$/);
       await expect(connection).toContainText("Your verified GitHub username names this connection");
       await expect(connection).not.toContainText("one-time code");
-      await expect(connection.getByRole("link", { name: "Configure GitHub access" }))
-        .toHaveAttribute("href", "https://github.com/apps/codewire-synthetic/installations/new");
+      await expect(connection.getByRole("button", { name: "Configure GitHub access", exact: true }))
+        .toHaveAttribute("form", "install-github-app-form");
+      await expect(connection.locator("form#install-github-app-form"))
+        .toHaveAttribute("action", `/settings/credentials/_actions/github/install?creation_draft=${draft}`);
       await expect(connection).toContainText("choose Only select repositories");
       expect(await githubConnectionMetadata(owner)).toEqual([]);
       // These returns never reach provider exchange or publish a credential.
@@ -272,13 +337,22 @@ test.describe("managed provider credential browser journey", () => {
       }
       await page.goto(settingsPath);
       await openGithubConnection(page);
-      await completeGithubAppConnection(page, "kind-synthetic-code-uninstalled");
+      // Missing installation on the first attempt redirects to GitHub App
+      // installation, chains back into OAuth after Setup URL return, and stops
+      // after one hop if the installation is still missing.
+      await completeGithubAppConnection(page, "kind-synthetic-code-uninstalled", undefined, {
+        afterInstallCode: "kind-synthetic-code-uninstalled",
+      });
       await expect(page).toHaveURL(`${ssrUrl}${settingsPath}&error=github-installation-required&dialog=connect-github`);
       await expect(connection.getByRole("alert")).toContainText("No credential was changed");
+      await expect(connection.getByRole("button", { name: "Install GitHub App", exact: true })).toBeFocused();
       await expect(page.getByRole("region", { name: "Credentials", exact: true }).locator(".cw-credential-row")).toHaveCount(0);
       expect(await githubConnectionMetadata(owner)).toEqual([]);
-      // A newly authorized, now-installed account can complete normally.
-      const completedCallback = await completeGithubAppConnection(page, "kind-synthetic-code-one");
+      // Clicking Install GitHub App installs the App, returns through Setup
+      // URL, chains into OAuth automatically and completes on Settings.
+      const completedCallback = await completeGithubAppConnection(page, "kind-synthetic-code-one", undefined, {
+        trigger: "install",
+      });
       await expect(page).toHaveURL(`${ssrUrl}${settingsPath}&message=github-app-connected`);
       await expect(page.getByRole("status")).toHaveText("GitHub connected through the GitHub App.");
       // The synthetic installation granted everything Codewire needs (#2712).

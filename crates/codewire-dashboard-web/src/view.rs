@@ -659,6 +659,10 @@ pub(crate) struct CredentialSettingsView {
     pub(crate) git_identity_feedback: bool,
     pub(crate) active_dialog: String,
     pub(crate) github_install_url: String,
+    /// True when the `#connect-github` dialog reopened after a post-install
+    /// `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED` refusal or pending approval
+    /// request, promoting **Install GitHub App** to the primary action (#6987).
+    pub(crate) github_installation_required: bool,
     pub(crate) credentials: Vec<CredentialRowView>,
     pub(crate) profiles: Vec<CredentialProfileRowView>,
     pub(crate) choices: CredentialChoicesView,
@@ -3287,6 +3291,7 @@ mod secret_debug_tests {
             git_identity_feedback: false,
             active_dialog: String::new(),
             github_install_url: String::new(),
+            github_installation_required: false,
             credentials: Vec::new(),
             profiles: Vec::new(),
             choices: CredentialChoicesView::default(),

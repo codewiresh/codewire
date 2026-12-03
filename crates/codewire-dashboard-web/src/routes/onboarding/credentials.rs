@@ -102,6 +102,7 @@ pub(crate) struct OnboardingCredentialDialogView {
     pub(crate) navigation_query: String,
     pub(crate) retained_name: String,
     pub(crate) github_install_url: String,
+    pub(crate) github_installation_required: bool,
     pub(crate) github_connection: Option<CredentialRowView>,
     pub(crate) antigravity_sign_in_code: bool,
     pub(crate) antigravity_sign_in_url: String,
@@ -247,6 +248,7 @@ pub(crate) async fn render_code_step(
         navigation_query: OnboardingReturn::Code(org.slug.clone()).navigation_query(),
         retained_name: retained_name.to_owned(),
         github_install_url: github_app_installation_url(&state.github_app_slug),
+        github_installation_required: error_code == "github-installation-required",
         github_connection: None,
         antigravity_sign_in_code: false,
         antigravity_sign_in_url: String::new(),
@@ -350,6 +352,7 @@ pub(crate) async fn render_ai_step(
         navigation_query: OnboardingReturn::Ai(org.slug.clone()).navigation_query(),
         retained_name: retained_name.to_owned(),
         github_install_url: String::new(),
+        github_installation_required: false,
         github_connection: None,
         antigravity_sign_in_code: agy_url.is_some(),
         antigravity_sign_in_url: agy_url.unwrap_or("").to_owned(),
@@ -366,6 +369,12 @@ pub(crate) async fn render_ai_step(
         }),
         csrf_cookie(&state.public_origin, &csrf),
     );
+    if onboarding_github_return_slug(headers).is_some() {
+        response = with_response_cookie(
+            response,
+            clear_onboarding_github_return_cookie(&state.public_origin),
+        );
+    }
     if is_rejected_error && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }

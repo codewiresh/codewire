@@ -102,7 +102,8 @@
       </header>
       <div class="cw-dialog-body">
         <p>Sign in to GitHub to connect your account. Your verified GitHub username names this connection.</p>
-        <p><a class="cw-link-button" href="https://github.com/apps/codewire-synthetic/installations/new" target="_blank" rel="noopener noreferrer">Configure GitHub access</a> in GitHub and choose <strong>Only select repositories</strong>: Codewire can read, push to and open pull requests in the repositories you pick. Then return here to continue.</p>
+        <p><button class="cw-link-button" type="submit" form="install-github-app-form">Configure GitHub access</button> in GitHub and choose <strong>Only select repositories</strong>: Codewire can read, push to and open pull requests in the repositories you pick.</p>
+        <form id="install-github-app-form" method="post" action="/example-org/onboarding/code/_actions/github/install"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"></form>
         <form data-dirty-guard id="connect-github-form" method="post" action="/example-org/onboarding/code/_actions/github/authorize"><input type="hidden" name="_csrf" value="synthetic-fixture-csrf"></form>
       </div>
       <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="connect-github-form" autofocus><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-github"/></svg><span>Continue to GitHub</span></button></footer>

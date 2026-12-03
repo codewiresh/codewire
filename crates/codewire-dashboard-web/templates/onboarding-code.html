@@ -73,6 +73,7 @@
     {% let dialog_close_action = format!("/{}/onboarding/code", self.chrome.org_slug) %}
     {% let dialog_back_target = "" %}
     {% let github_authorize_action = format!("/{}/onboarding/code/_actions/github/authorize", self.chrome.org_slug) %}
+    {% let github_install_action = format!("/{}/onboarding/code/_actions/github/install", self.chrome.org_slug) %}
     {% include "credential-dialog-github.html" %}
     {% include "credential-dialog-ssh.html" %}
   </body>

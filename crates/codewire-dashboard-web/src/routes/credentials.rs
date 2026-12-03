@@ -24,9 +24,10 @@ use crate::{
         error_page, login_redirect, redirect, render_credential_settings_page, two_factor_redirect,
     },
     security::{
-        GitHubAppNavigation, canonical_cookie, clear_github_app_authorization_cookie,
-        clear_onboarding_github_return_cookie, csrf_cookie, github_app_authorization_continuation,
-        github_app_authorization_cookie, new_csrf_token, onboarding_github_return_slug,
+        GitHubAppAuthorizationAttempt, canonical_cookie, clear_github_app_authorization_cookie,
+        clear_github_app_install_cookie, clear_onboarding_github_return_cookie, csrf_cookie,
+        github_app_authorization_continuation, github_app_authorization_cookie,
+        has_github_app_install_cookie, new_csrf_token, onboarding_github_return_slug,
         page_csrf_token, with_csrf_cookie, with_response_cookie,
     },
     server_timing::ServerTiming,
@@ -45,6 +46,7 @@ use crate::{
 pub(super) mod antigravity_sign_in;
 pub(super) mod claude_sign_in;
 pub(crate) mod feedback;
+pub(super) mod github_install;
 mod lifecycle;
 mod profiles;
 use super::onboarding::credentials::{
@@ -120,20 +122,18 @@ pub(super) async fn page(
     headers: HeaderMap,
     CredentialQuery(query): CredentialQuery,
 ) -> Response {
-    if let Some(slug) = onboarding_github_return_slug(&headers)
-        && matches!(query.setup_action.as_str(), "install" | "update")
-    {
-        let msg = if query.setup_action == "update" {
-            "github-permissions-updated"
-        } else {
-            "github-app-installed"
-        };
-        return with_response_cookie(
-            redirect(format!("/{slug}/onboarding/code?message={msg}"), &headers),
-            clear_onboarding_github_return_cookie(&state.public_origin),
-        );
+    if let Some(response) = github_install::handle_setup_return(&state, &headers, &query).await {
+        return response;
     }
-    render_page(&state, &headers, &query, None).await
+    let response = render_page(&state, &headers, &query, None).await;
+    if has_github_app_install_cookie(&headers) {
+        with_response_cookie(
+            response,
+            clear_github_app_install_cookie(&state.public_origin),
+        )
+    } else {
+        response
+    }
 }
 
 /// A credential addition the service never published, answered in place so
@@ -273,6 +273,7 @@ async fn render_page(
             || matches!(error, "identity-invalid" | "identity-request-failed"),
         active_dialog: approved_dialog(dialog, &data),
         github_install_url: github_app_installation_url(&state.github_app_slug),
+        github_installation_required: error == "github-installation-required",
         credentials: data.credentials,
         profiles: data.profiles,
         choices: data.choices,
@@ -763,28 +764,7 @@ pub(super) async fn github_app_authorize_action(
     {
         return credential_mutation_error(error.code, false, &dialog, &query, &headers);
     }
-    // This is navigation for a personal provider connection, not a grant.
-    // A failed optional lookup must not prevent a valid connection/reconnect.
-    let navigation = if query.org.is_empty() {
-        None
-    } else {
-        super::dashboard::dashboard_shell_view(&state, &headers)
-            .await
-            .ok()
-            .and_then(|view| {
-                view.organizations
-                    .iter()
-                    .find(|org| org.slug == query.org)
-                    .map(|org| GitHubAppNavigation {
-                        organization_id: org.id.clone(),
-                        draft_id: match &query.draft {
-                            DraftReturn::Exact(id) => Some(id.clone()),
-                            _ => None,
-                        },
-                        return_to_onboarding: false,
-                    })
-            })
-    };
+    let navigation = github_install::resolve_settings_navigation(&state, &headers, &query).await;
     let callback_state = new_csrf_token();
     let callback_cookie = match github_app_authorization_cookie(
         &state.public_origin,
@@ -793,6 +773,7 @@ pub(super) async fn github_app_authorize_action(
         reconnect.0.as_deref(),
         reconnect.1,
         navigation.as_ref(),
+        GitHubAppAuthorizationAttempt::Initial,
     ) {
         Some(cookie) => cookie,
         None => return page_error_redirect("credential-invalid", &dialog, &query, &headers),
@@ -915,9 +896,9 @@ pub(super) async fn github_app_callback(
     } else {
         match credentials_connect::complete_github_app_authorization(
             &state,
-            cookie,
+            cookie.clone(),
             query.code.into_bytes(),
-            callback.credential_id,
+            callback.credential_id.clone(),
             callback.expected_generation,
         )
         .await
@@ -925,14 +906,33 @@ pub(super) async fn github_app_callback(
             Ok(pending) => {
                 // What the notice would find has just changed.
                 state.github_checks.forget(&dashboard.account_id);
-                github_connected_response(&pending, &context, onboarding_org, &headers)
+                github_install::github_connected_response(
+                    &pending,
+                    &context,
+                    onboarding_org,
+                    &state.public_origin,
+                    &headers,
+                )
             }
             Err(error) if error.code == ErrorCode::AlreadyExists => {
                 error_redirect("github-app-already-connected")
             }
             Err(error) => {
                 if let Some(feedback) = credentials_connect::github_authorization_feedback(&error) {
-                    error_redirect(feedback)
+                    if feedback == "github-installation-required"
+                        && let Some(install_redirect) =
+                            github_install::redirect_after_missing_installation(
+                                &state,
+                                &headers,
+                                &cookie,
+                                &callback,
+                                onboarding_org,
+                            )
+                    {
+                        install_redirect
+                    } else {
+                        error_redirect(feedback)
+                    }
                 } else if let Some(slug) = onboarding_org {
                     redirect(
                         format!(
@@ -951,30 +951,6 @@ pub(super) async fn github_app_callback(
     let response =
         super::remember_organization_choice(response, &state.public_origin, &context.org);
     github_app_callback_response(response, clear)
-}
-
-/// The connection is saved. Where GitHub has not yet granted what Codewire
-/// needs (#2712), send the person straight to the first installation's
-/// settings page to accept it; the URL is built only from the validated login
-/// and numeric ID under the fixed github.com prefix. The credentials page
-/// names every installation still short, enterprises included, from its own
-/// live check when they return.
-fn github_connected_response(
-    pending: &[credentials_connect::GithubPendingPermissions],
-    context: &QueryParameters,
-    onboarding_org: Option<&str>,
-    headers: &HeaderMap,
-) -> Response {
-    match credentials_connect::GithubPendingPermissions::first_page(pending) {
-        Some(url) => redirect(url, headers),
-        None => match onboarding_org {
-            Some(slug) => redirect(
-                format!("/{slug}/onboarding/code?message=github-app-connected"),
-                headers,
-            ),
-            None => page_redirect("github-app-connected", false, context, headers),
-        },
-    }
 }
 
 /// GitHub reports a person's choice to cancel as `access_denied`; every other
@@ -1693,6 +1669,7 @@ mod tests {
             git_identity_feedback: false,
             active_dialog: approved_dialog(active_dialog, &data),
             github_install_url: github_app_installation_url("codewire-synthetic"),
+            github_installation_required: error == approved_error("github-installation-required"),
             credentials: data.credentials,
             profiles: data.profiles,
             choices: data.choices,
@@ -1778,7 +1755,13 @@ mod tests {
         let context = QueryParameters::default();
         let headers = HeaderMap::new();
         let respond = |list: &[GithubPendingPermissions]| {
-            let response = github_connected_response(list, &context, None, &headers);
+            let response = github_install::github_connected_response(
+                list,
+                &context,
+                None,
+                "https://codewire.test",
+                &headers,
+            );
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert!(response.headers().get(header::SET_COOKIE).is_none());
             response.headers()[header::LOCATION]
@@ -2215,6 +2198,32 @@ mod tests {
         assert!(dialog.contains("No credential was changed"));
         assert!(!dialog.contains("may have completed"));
         assert!(dialog.contains("Continue to GitHub"));
+    }
+
+    #[test]
+    fn github_installation_required_dialog_promotes_install_action() {
+        let mut data = dialog_data();
+        data.credentials.clear();
+        data.profiles.clear();
+        let html = rendered_dialogs_with_data(
+            "connect-github",
+            approved_error("github-installation-required"),
+            data,
+        );
+        let dialog = html
+            .split("id=\"connect-github\"")
+            .nth(1)
+            .unwrap()
+            .split("</dialog>")
+            .next()
+            .unwrap();
+        assert!(dialog.contains("Install the Codewire GitHub App"));
+        assert!(dialog.contains("id=\"install-github-app-form\" method=\"post\" action=\"/settings/credentials/_actions/github/install?org=sample-org\""));
+        assert!(dialog.contains("<button class=\"cw-button\" type=\"submit\" form=\"install-github-app-form\" autofocus>"));
+        assert!(dialog.contains("<span>Install GitHub App</span>"));
+        assert!(dialog.contains(
+            "<button class=\"cw-button cw-button--outline\" type=\"submit\" form=\"connect-github-form\">Continue to GitHub</button>"
+        ));
     }
 
     #[test]

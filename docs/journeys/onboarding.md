@@ -159,12 +159,24 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **States to exercise:** step title and nav label naming GitHub, Git, and SSH
   (never "Connect your code"); **Connect GitHub** opening the shared
   `Connect GitHub` credential dialog inline over Step 4 (identical to Settings →
-  Credentials, with optional "Configure GitHub access" link and **Continue to
-  GitHub** posting directly to `/{slug}/onboarding/code/_actions/github/authorize`)
-  and returning directly to `/{slug}/onboarding/code` with a `Connected` badge
-  instead of leaving for `/settings/credentials/`; **Add SSH key** opening the
-  shared SSH key dialog (`Generate` / `Import`) inline over Step 4 and returning
-  to `/{slug}/onboarding/code` with `Key added`; **Continue** and **Skip for
+  Credentials, with **Configure GitHub access** posting to
+  `/{slug}/onboarding/code/_actions/github/install` and **Continue to GitHub**
+  posting directly to `/{slug}/onboarding/code/_actions/github/authorize`);
+  seamless single-flow GitHub App installation when the account has not yet
+  installed the Codewire GitHub App (`CREDENTIAL_GITHUB_INSTALLATION_REQUIRED`
+  on the first callback automatically sets a short-lived, session-bound
+  `codewire_github_app_install` cookie and redirects to
+  `https://github.com/apps/<slug>/installations/new`, returning via GitHub's
+  Setup URL `/settings/credentials/?setup_action=install` to automatically
+  complete the OAuth callback with a one-hop anti-loop fence and land directly
+  on Step 5 `/{slug}/onboarding/ai?message=github-app-connected`); if no
+  installation is still present after that one-hop install return (or GitHub
+  returns `setup_action=request` pending org-admin approval), stopping on
+  `/{slug}/onboarding/code?error=github-installation-required&dialog=connect-github`
+  with **Install GitHub App** as the primary focused action instead of looping
+  back into OAuth; **Add SSH key** opening the shared SSH key dialog
+  (`Generate` / `Import`) inline over Step 4 and returning to
+  `/{slug}/onboarding/code` with `Key added`; **Continue** and **Skip for
   now** advancing to Step 5.
 - **Driving it:**
   1. Confirm the heading reads **Connect GitHub, Git, and SSH** with card
@@ -174,15 +186,21 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
      `/{slug}/onboarding/code/_actions/github/authorize`, redirecting straight
      to GitHub OAuth with the browser-bound onboarding return cookie instead of
      opening `/settings/credentials/`.
-  3. Return from the GitHub callback (including after any GitHub App permission
-     setup redirect) and confirm it lands back on `/{slug}/onboarding/code` with
-     `Connected` shown; verify **Add SSH key** opens the shared SSH dialog
-     inline and returns to Step 4 with `Key added` (or click **Skip for now**).
+  3. On a fresh GitHub account with no Codewire App installation, confirm the
+     callback automatically redirects to GitHub App installation, and returning
+     via `/settings/credentials/?setup_action=install` automatically completes
+     GitHub OAuth and lands directly on Step 5 (`/{slug}/onboarding/ai`) with
+     the confirmation banner; on an account that already has the App installed,
+     confirm the callback lands directly on Step 5 (`/{slug}/onboarding/ai`).
+     Verify **Add SSH key** opens the shared SSH dialog inline and returns to
+     Step 4 with `Key added` (or click **Skip for now**).
 - **Proof:** connected credentials appear in Settings → Credentials, both
-  GitHub and SSH stay inside Step 4 without navigating to `/settings/credentials/`,
-  and **Continue** advances to `/{slug}/onboarding/ai`.
-- **Gotchas:** real GitHub OAuth requires a human sign-in; direct POST target
-  and callback return can be verified with a mock GitHub endpoint or live
+  GitHub and SSH stay inside onboarding without leaving the user stranded on
+  `/settings/credentials/`, completing GitHub from Step 4 advances straight to
+  `/{slug}/onboarding/ai`, and **Continue** advances to `/{slug}/onboarding/ai`.
+- **Gotchas:** real GitHub OAuth and App installation require a human sign-in;
+  direct POST target, automatic install-then-OAuth chaining, one-hop loop
+  guard, and Step 5 return can be verified with a mock GitHub endpoint or live
   OAuth redirect inspection.
 - **Observed:** not yet observed.
 
