@@ -193,10 +193,14 @@ async fn direct_stream_to(
         .map_err(|e| anyhow::anyhow!("parse pod IP {pod_ip}: {e}"))?;
     let addr = SocketAddr::new(ip, port);
 
-    tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| anyhow::anyhow!("connect {addr}: timed out"))?
-        .map_err(|e| anyhow::anyhow!("connect {addr}: {e}"))
+        .map_err(|e| anyhow::anyhow!("connect {addr}: {e}"))?;
+    // Disable Nagle so small SSH/SFTP handshake packets never wait on delayed
+    // ACKs across proxied standard-VM hops; failure only falls back to default TCP.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// How an access readiness attempt reaches the Pod.
@@ -782,6 +786,25 @@ mod tests {
         assert_eq!(paths.len(), 3, "{paths:?}");
         assert!(paths[2].ends_with("/pods/workspace-a"));
         assert!(paths.iter().all(|path| !path.contains("gateway")));
+    }
+
+    #[tokio::test]
+    async fn direct_stream_disables_nagle_for_ssh_handshakes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+        let stream = direct_stream_to("127.0.0.1", port, TEST_CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(
+            stream.nodelay().unwrap(),
+            "direct workspace SSH stream must set TCP_NODELAY"
+        );
+        tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     /// A store holding one recorded key, or none.

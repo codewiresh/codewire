@@ -26,7 +26,7 @@ use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::{
     ClaimRef, Isolation, Pick, Placement, RenderingIdentity, RenderingIntent, RuntimeDriver,
-    RuntimeProbe, VerifiedChain,
+    RuntimeProbe,
 };
 pub use crate::sandbox::CANONICAL_WORKSPACE_RUNTIME_TEMPLATE_NAME;
 use crate::sandbox::client::{
@@ -2052,6 +2052,7 @@ async fn run_environment_create(
                 let mut seed_backend = backend.clone();
                 seed_backend.claim_name = created_claim_name;
                 seed_backend.claim_uid = claim_uid;
+                let mut pending_identity = None;
                 let gateway_result = wait_with_fast_early_bind_recording(
                     ctx,
                     &env,
@@ -2065,7 +2066,7 @@ async fn run_environment_create(
                         seed_env: Some(seed_env),
                         seed_backend: Some(seed_backend),
                     },
-                    post_bind_tx,
+                    post_bind_tx.map(|tx| (tx, routes == Routes::WarmOnly)),
                     authority.run_while_authoritative_for_states(
                         CREATE_MUTATION_STATES,
                         readiness_wait(front_door_hosts::prove_access_fast(
@@ -2079,12 +2080,13 @@ async fn run_environment_create(
                     ),
                 )
                 .await
-                .map(|(pod_uid, early)| {
+                .map(|(pod_uid, early, pending)| {
                     // #3627: this wait bound the warm member and then reached
                     // its bound daemon, so the next ready action need not
                     // bind, apply the access stack or probe it again.
                     early_bind_path = early.as_ref().map(|early| early.recorded.path);
                     fresh_warm_bind = early.and_then(FreshWarmBind::from_early_bind);
+                    pending_identity = pending;
                     pod_uid
                 });
                 let gateway_elapsed = gateway_started.elapsed();
@@ -2134,28 +2136,23 @@ async fn run_environment_create(
                         return Err(e);
                     }
                 };
-                // Capture `access_ready` right when `prove_access_fast` proves
-                // the bound daemon's SSH host key, then finish awaiting the
-                // overlapped `bridge_warm_member` task before recording
-                // `access_ready` and moving on to `StoreBackend` and
-                // `MarkRunning` (#6790).
-                let accepted = match create_milestone_path(&env.state, claim_path) {
-                    Some(_) => since_accepted(&ctx.pool, env_id).await,
-                    None => None,
-                };
-                // #3684: the daemon's status is read beside the rest of
-                // create, and written before setup's `complete`. Dial the
-                // freshly bound Pod IP directly when known so we never wait on
-                // ClusterIP propagation for a brand-new Service (#6790).
+                // #3684: start the daemon readiness read immediately so it
+                // overlaps with `since_accepted`, `concurrent_bridge`, and the
+                // `access_ready` log write (#6790).
                 daemon_read = Some(DaemonRead::spawn_at(
                     ctx,
                     &backend.namespace,
                     env_id,
                     fresh_warm_bind
                         .as_ref()
+                        .filter(|fresh| fresh.runtime.pod_uid == proven)
                         .map(|fresh| fresh.runtime.pod_ip.as_str())
                         .filter(|ip| !ip.is_empty()),
                 ));
+                let accepted = match create_milestone_path(&env.state, claim_path) {
+                    Some(_) => since_accepted(&ctx.pool, env_id).await,
+                    None => None,
+                };
                 if let Some(handle) = concurrent_bridge.take() {
                     let bridge_result = handle
                         .join()
@@ -2213,6 +2210,7 @@ async fn run_environment_create(
                         fresh,
                         proven_pod_uid.clone().unwrap_or_default(),
                         daemon_read.take(),
+                        pending_identity.take(),
                     )
                     .await?
                 {
@@ -2540,76 +2538,8 @@ impl Drop for DaemonRead {
     }
 }
 
-/// A warm-pool member this create attempt itself just bound and reached
-/// (#3627): during the `access_ready` wait of its own `create_claim` pass the
-/// early bind recorded the binding of exactly this Pod, with every check of
-/// [`record_workspace_binding`](super::workspace_binding::record_workspace_binding),
-/// and the wait's pinned-key exchange with that bound daemon then succeeded.
-///
-/// The first ready action that observes exactly this runtime (the same
-/// environment row the bind captured, the same Claim, the same Pod name, UID
-/// and address) with the backend still naming the Pod as bound needs only
-/// what that bind and wait did not prove: [`confirm_fresh_warm_bind`]. Any
-/// other observation, and every Start, retry, replacement or recovery, runs
-/// the full [`reconcile_or_refresh_runtime_identity`].
-///
-/// What the full reconcile would repeat for this exact runtime, and why the
-/// bind already established it:
-/// - the backend association and organization: the bind's recorder compared
-///   the same database row, and `runtime` pins namespace and Claim;
-/// - the exact Claim → Sandbox → Pod chain and the Pod's identity labels:
-///   the bind read the chain and required it bind-ready (labels converged,
-///   nothing terminating, the Pod controlled by the observed Sandbox);
-/// - the bootstrap (`WorkspaceBootstrapMismatch`): only a Pod-scope Pod binds
-///   early, so its scope is current, and its binding captured this exact
-///   environment row's generation, projection digest and managed clients,
-///   re-checked under the bind's fence. `runtime` holds that row, so an
-///   unchanged row compares equal to the binding, and any change that could
-///   make the bootstrap stale (a republished selection, a new generation)
-///   misses here and reconciles, with recovery;
-/// - the §5 checks (images, PVC, service account, pool rendering): the bind
-///   ran them on this Pod UID, whose spec is immutable; a repeat for an
-///   already-bound Sandbox no longer checks the pool rendering at all;
-/// - the Claim label patch: create wrote it, and the bind saw it converged;
-/// - the access stack and the access probe: this pass applied the same
-///   rendering's Services and policies, and its `access_ready` wait proved
-///   the daemon of this Pod's live binding serves its recorded host key.
-#[derive(Debug, PartialEq)]
-pub(super) struct FreshWarmBind {
-    runtime: ReconciledRuntime,
-    chain: VerifiedChain,
-}
-
-impl FreshWarmBind {
-    /// Only a warm bind of a Pod with a known address qualifies. A cold bind,
-    /// a legacy Pod and a Pod some earlier attempt bound record nothing here.
-    pub(super) fn from_early_bind(early: EarlyBind) -> Option<Self> {
-        if early.recorded.path != StartPath::Warm || early.pod_ip.is_empty() {
-            return None;
-        }
-        let pod = early.chain.member();
-        let runtime = ReconciledRuntime {
-            environment: early.environment,
-            namespace: early.backend.namespace,
-            claim_name: early.backend.claim_name,
-            claim_uid: early.backend.claim_uid,
-            pod_name: pod.name.clone(),
-            pod_uid: pod.uid.clone(),
-            pod_ip: early.pod_ip,
-        };
-        Some(Self {
-            runtime,
-            chain: early.chain,
-        })
-    }
-
-    /// The ready action observes exactly the runtime this bind checked, and
-    /// the backend's bound-Pod pointer, which a release clears, still names
-    /// its Pod.
-    fn matches(&self, observed: &ReconciledRuntime, backend: &BackendRow) -> bool {
-        self.runtime == *observed && backend.pod_uid.as_deref() == Some(observed.pod_uid.as_str())
-    }
-}
+pub(super) use warm_finish::FreshWarmBind;
+use warm_finish::PendingRuntimeIdentity;
 
 /// What a ready create action does about runtime identity.
 #[derive(Debug, PartialEq)]
@@ -3235,6 +3165,7 @@ async fn wait_with_early_bind_recording<T>(
         wait,
     )
     .await
+    .map(|(result, early, _pending)| (result, early))
 }
 
 async fn wait_with_fast_early_bind_recording<T>(
@@ -3243,13 +3174,14 @@ async fn wait_with_fast_early_bind_recording<T>(
     authority: &ActivityAuthority,
     states: &[&str],
     fast: FastBindContext,
-    mut post_bind_tx: Option<
+    mut post_bind: Option<(
         tokio::sync::oneshot::Sender<crate::worker::workspace_binding::RecordedBind>,
-    >,
+        bool,
+    )>,
     wait: impl std::future::Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<(T, Option<EarlyBind>)> {
+) -> anyhow::Result<(T, Option<EarlyBind>, Option<PendingRuntimeIdentity>)> {
     let Some(runtime) = ctx.runtime.as_deref() else {
-        return wait.await.map(|result| (result, None));
+        return wait.await.map(|result| (result, None, None));
     };
     let mut access_failure = fast
         .pre_bind_access
@@ -3260,9 +3192,10 @@ async fn wait_with_fast_early_bind_recording<T>(
     tokio::pin!(bind);
     let mut binding = true;
     let mut bound = None;
+    let mut pending_identity = None;
     loop {
         tokio::select! {
-            result = &mut wait => return result.map(|result| (result, bound)),
+            result = &mut wait => return result.map(|result| (result, bound, pending_identity)),
             err = async {
                 match access_failure.as_mut() {
                     Some(access) => access.wait_failure().await,
@@ -3281,11 +3214,20 @@ async fn wait_with_fast_early_bind_recording<T>(
                             recorded.elapsed,
                         );
                     }
-                    if let Some(tx) = post_bind_tx.take() {
+                    if let Some((tx, spawn_identity_check)) = post_bind.take() {
                         // The spawned warm post-bind task bridges the member
                         // in parallel with `prove_access_fast` so neither
                         // blocks the other.
                         let _ = tx.send(recorded.clone());
+                        if spawn_identity_check {
+                            pending_identity = ctx.runtime.as_ref().and_then(|rt| {
+                                PendingRuntimeIdentity::spawn_for_early_bind(
+                                    rt,
+                                    &early,
+                                    authority.operation_generation(),
+                                )
+                            });
+                        }
                     } else {
                         warm_bridge::bridge_warm_member(ctx, env, authority, states, recorded)
                             .await?;

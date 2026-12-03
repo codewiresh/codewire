@@ -1358,8 +1358,6 @@ async fn serve_hosted_daemon(
     defaults: Option<HostedDefaultsOutcome>,
     platform: Option<codewire_daemon::platform_refusal::PlatformRefusal>,
 ) -> anyhow::Result<()> {
-    use tokio_stream::wrappers::TcpListenerStream;
-
     config
         .prepare_native_launch_directory()
         .context("prepare hosted launch process directory")?;
@@ -1429,7 +1427,7 @@ async fn serve_hosted_daemon(
     // daemon, its own in-process workspace access connections.
     let local = local.unwrap_or_else(|| codewire_daemon::local_transport::local_transport().1);
     let incoming = codewire_daemon::local_transport::with_local_connections(
-        TcpListenerStream::new(listener),
+        codewire_daemon::local_transport::nodelay_tcp_incoming(listener),
         local,
     );
     // Once listening, the hosted daemon also keeps Codex's own ChatGPT login

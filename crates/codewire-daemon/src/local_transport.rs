@@ -70,6 +70,26 @@ pub enum DaemonIo<T> {
     Local(DuplexStream),
 }
 
+/// Wraps `listener` so every accepted TCP stream disables Nagle's algorithm.
+/// `tonic`'s `serve_with_incoming_shutdown` ignores `Server::tcp_nodelay`, so
+/// hosted daemon gRPC listeners enable `TCP_NODELAY` here before merging with
+/// in-process connections.
+pub fn nodelay_tcp_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl Stream<Item = io::Result<tokio::net::TcpStream>> + Send + 'static {
+    use tokio_stream::StreamExt as _;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    TcpListenerStream::new(listener).map(|accepted| {
+        if let Ok(stream) = &accepted {
+            // Disable Nagle so small gRPC frames never stall on delayed ACKs
+            // across proxied VM hops; failure only falls back to default TCP.
+            let _ = stream.set_nodelay(true);
+        }
+        accepted
+    })
+}
+
 /// Merge the network listener's connections with in-process ones, so one
 /// gRPC server, with one session engine, serves both.
 pub fn with_local_connections<S, T>(
@@ -163,5 +183,19 @@ mod tests {
         drop(local);
         let error = connector.connect().await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[tokio::test]
+    async fn nodelay_tcp_incoming_disables_nagle_on_accepted_streams() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = Box::pin(nodelay_tcp_incoming(listener));
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        let accepted = incoming.next().await.unwrap().unwrap();
+        assert!(
+            accepted.nodelay().unwrap(),
+            "accepted daemon gRPC stream must set TCP_NODELAY"
+        );
+        client.await.unwrap().unwrap();
     }
 }

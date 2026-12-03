@@ -137,10 +137,15 @@ fn connect_from_workspace_namespace(port: u16) -> std::io::Result<std::net::TcpS
     if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    std::net::TcpStream::connect_timeout(
+    let stream = std::net::TcpStream::connect_timeout(
         &SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
         HOSTED_INGRESS_CONNECT,
-    )
+    )?;
+    // Disable Nagle on the guest loopback hop for SSH (:2222) and daemon gRPC
+    // (:17777) so small frames never stall on delayed ACKs; failure only falls
+    // back to default TCP pacing.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// Guest init's own copy of the hosted daemon's gRPC listener, bound to the

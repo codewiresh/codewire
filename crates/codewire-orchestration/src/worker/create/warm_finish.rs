@@ -12,10 +12,175 @@
 //! hand `CreateHandover` straight to inline setup. Any mismatch returns
 //! `Ok(None)` so the caller falls through cleanly to the ordinary create loop.
 
+use std::sync::Arc;
+
 use super::super::activity_authority::ActivityAuthority;
-use super::super::workspace_binding::claim_of;
-use super::{CreateHandover, DaemonRead, FreshWarmBind, ready_timeout_for_isolation};
-use crate::runtime::RuntimeDriver;
+use super::super::env_data::BackendRow;
+use super::super::workspace_binding::{EarlyBind, claim_of};
+use super::{CreateHandover, DaemonRead, ReconciledRuntime, ready_timeout_for_isolation};
+use crate::runtime::{RuntimeDriver, VerifiedChain};
+use crate::start_metrics::StartPath;
+
+/// A warm-pool member this create attempt itself just bound and reached
+/// (#3627): during the `access_ready` wait of its own `create_claim` pass the
+/// early bind recorded the binding of exactly this Pod, with every check of
+/// [`record_workspace_binding`](super::super::workspace_binding::record_workspace_binding),
+/// and the wait's pinned-key exchange with that bound daemon then succeeded.
+///
+/// The first ready action that observes exactly this runtime (the same
+/// environment row the bind captured, the same Claim, the same Pod name, UID
+/// and address) with the backend still naming the Pod as bound needs only
+/// what that bind and wait did not prove: `confirm_fresh_warm_bind`. Any
+/// other observation, and every Start, retry, replacement or recovery, runs
+/// the full `reconcile_or_refresh_runtime_identity`.
+#[derive(Debug, PartialEq)]
+pub(in crate::worker) struct FreshWarmBind {
+    pub(super) runtime: ReconciledRuntime,
+    pub(super) chain: VerifiedChain,
+}
+
+impl FreshWarmBind {
+    /// Only a warm bind of a Pod with a known address qualifies. A cold bind,
+    /// a legacy Pod and a Pod some earlier attempt bound record nothing here.
+    pub(in crate::worker) fn from_early_bind(early: EarlyBind) -> Option<Self> {
+        if early.recorded.path != StartPath::Warm || early.pod_ip.is_empty() {
+            return None;
+        }
+        let pod = early.chain.member();
+        let runtime = ReconciledRuntime {
+            environment: early.environment,
+            namespace: early.backend.namespace,
+            claim_name: early.backend.claim_name,
+            claim_uid: early.backend.claim_uid,
+            pod_name: pod.name.clone(),
+            pod_uid: pod.uid.clone(),
+            pod_ip: early.pod_ip,
+        };
+        Some(Self {
+            runtime,
+            chain: early.chain,
+        })
+    }
+
+    /// The ready action observes exactly the runtime this bind checked, and
+    /// the backend's bound-Pod pointer, which a release clears, still names
+    /// its Pod.
+    pub(super) fn matches(&self, observed: &ReconciledRuntime, backend: &BackendRow) -> bool {
+        self.runtime == *observed && backend.pod_uid.as_deref() == Some(observed.pod_uid.as_str())
+    }
+}
+
+fn claim_for_runtime(
+    runtime: &ReconciledRuntime,
+    operation_generation: i64,
+) -> crate::runtime::ClaimRef {
+    let backend = BackendRow {
+        namespace: runtime.namespace.clone(),
+        claim_name: runtime.claim_name.clone(),
+        claim_uid: runtime.claim_uid.clone(),
+        pod_ip: runtime.pod_ip.clone(),
+        pod_name: runtime.pod_name.clone(),
+        setup_phase: 0,
+        setup_complete: false,
+        setup_error: String::new(),
+        pod_uid: Some(runtime.pod_uid.clone()),
+        workspace_pvc_uid: None,
+    };
+    claim_of(&runtime.environment, &backend, operation_generation)
+}
+
+/// Read-only `wait_runtime_identity` confirmation spawned right when
+/// `early_bind` records a fresh warm binding, overlapping the #3627 readiness
+/// check with `prove_access_fast` (#6790). Aborted on drop if the create exits
+/// early.
+pub(super) struct PendingRuntimeIdentity {
+    pod_uid: String,
+    claim_uid: String,
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl PendingRuntimeIdentity {
+    pub(super) fn spawn_for_early_bind(
+        runtime: &Arc<dyn RuntimeDriver>,
+        early: &EarlyBind,
+        operation_generation: i64,
+    ) -> Option<Self> {
+        if early.recorded.path != StartPath::Warm
+            || early.pod_ip.is_empty()
+            || early.environment.state != "creating"
+            || !early.environment.never_ran
+        {
+            return None;
+        }
+        let pod = early.chain.member();
+        let reconciled = ReconciledRuntime {
+            environment: early.environment.clone(),
+            namespace: early.backend.namespace.clone(),
+            claim_name: early.backend.claim_name.clone(),
+            claim_uid: early.backend.claim_uid.clone(),
+            pod_name: pod.name.clone(),
+            pod_uid: pod.uid.clone(),
+            pod_ip: early.pod_ip.clone(),
+        };
+        let claim = claim_for_runtime(&reconciled, operation_generation);
+        let chain = early.chain.clone();
+        let timeout = ready_timeout_for_isolation(&early.environment.isolation_tier);
+        let runtime = Arc::clone(runtime);
+        let handle =
+            tokio::spawn(
+                async move { runtime.wait_runtime_identity(&claim, &chain, timeout).await },
+            );
+        Some(Self {
+            pod_uid: pod.uid.clone(),
+            claim_uid: early.backend.claim_uid.clone(),
+            handle,
+        })
+    }
+
+    fn matches(&self, fresh: &FreshWarmBind) -> bool {
+        self.pod_uid == fresh.runtime.pod_uid && self.claim_uid == fresh.runtime.claim_uid
+    }
+
+    async fn finish(mut self) -> anyhow::Result<()> {
+        (&mut self.handle)
+            .await
+            .map_err(|error| anyhow::anyhow!("runtime identity check task failed: {error}"))?
+    }
+}
+
+impl Drop for PendingRuntimeIdentity {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Preserve #3627: `early_bind` required `bind_ready` (labels converged),
+/// not Claim/Sandbox/Pod Ready. Confirm full readiness on the exact bound
+/// chain before transitioning to `running`, reusing the read-only check
+/// already running alongside `prove_access_fast` when it matches this bind.
+async fn confirm_runtime_identity(
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    fresh: &FreshWarmBind,
+    pending_identity: Option<PendingRuntimeIdentity>,
+) -> anyhow::Result<()> {
+    if let Some(pending) = pending_identity.filter(|pending| pending.matches(fresh)) {
+        return authority
+            .run_while_authoritative_for_states(&["creating"], pending.finish())
+            .await;
+    }
+    let claim = claim_for_runtime(&fresh.runtime, authority.operation_generation());
+    authority
+        .run_while_authoritative_for_states(
+            &["creating"],
+            runtime.wait_runtime_identity(
+                &claim,
+                &fresh.chain,
+                ready_timeout_for_isolation(&fresh.runtime.environment.isolation_tier),
+            ),
+        )
+        .await
+}
 
 /// Confirms `fresh`'s live Claim -> Sandbox -> Pod readiness once and commits
 /// `StoreBackend`, `MarkRunning`, `daemon_ready`, and `PublishSetup` in one
@@ -29,41 +194,16 @@ pub(super) async fn finish_fresh_warm_bind_inline(
     mut fresh: FreshWarmBind,
     proven_pod_uid: String,
     daemon_read: Option<DaemonRead>,
+    pending_identity: Option<PendingRuntimeIdentity>,
 ) -> anyhow::Result<Option<CreateHandover>> {
     let env_id = fresh.runtime.environment.id.clone();
-    if fresh.runtime.environment.state != "creating" || !fresh.runtime.environment.never_ran {
+    if fresh.runtime.environment.state != "creating"
+        || !fresh.runtime.environment.never_ran
+        || proven_pod_uid != fresh.runtime.pod_uid
+    {
         return Ok(None);
     }
-    let backend_for_claim = super::super::env_data::BackendRow {
-        namespace: fresh.runtime.namespace.clone(),
-        claim_name: fresh.runtime.claim_name.clone(),
-        claim_uid: fresh.runtime.claim_uid.clone(),
-        pod_ip: fresh.runtime.pod_ip.clone(),
-        pod_name: fresh.runtime.pod_name.clone(),
-        setup_phase: 0,
-        setup_complete: false,
-        setup_error: String::new(),
-        pod_uid: Some(fresh.runtime.pod_uid.clone()),
-        workspace_pvc_uid: None,
-    };
-    let claim = claim_of(
-        &fresh.runtime.environment,
-        &backend_for_claim,
-        authority.operation_generation(),
-    );
-    // Preserve #3627: `early_bind` required `bind_ready` (labels converged),
-    // not Claim/Sandbox/Pod Ready. Confirm full readiness on the exact bound
-    // chain before transitioning to `running`.
-    authority
-        .run_while_authoritative_for_states(
-            &["creating"],
-            runtime.wait_runtime_identity(
-                &claim,
-                &fresh.chain,
-                ready_timeout_for_isolation(&fresh.runtime.environment.isolation_tier),
-            ),
-        )
-        .await?;
+    confirm_runtime_identity(runtime, authority, &fresh, pending_identity).await?;
 
     // `daemon_read` has been running since `prove_access_fast` succeeded and
     // depends only on the committed binding, not `state = 'running'`. Collect
@@ -221,4 +361,100 @@ pub(super) async fn finish_fresh_warm_bind_inline(
         daemon_ready,
         pod_marks: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::VerifiedChain;
+    use crate::runtime::fake::FakeRuntimeDriver;
+    use crate::worker::env_data::{BackendRow, EnvironmentRow};
+    use crate::worker::workspace_binding::RecordedBind;
+
+    fn sample_early_bind(path: StartPath, state: &str, never_ran: bool, pod_ip: &str) -> EarlyBind {
+        let environment = EnvironmentRow {
+            id: "env-warm-finish".into(),
+            org_id: "org-1".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            state: state.into(),
+            desired_state: "started".into(),
+            isolation_tier: "standard".into(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            systemd_environments_enabled: false,
+            runtime_profile: "standard".into(),
+            never_ran,
+            external_cleanup_completed_at: None,
+            cpu_millicores: 2000,
+            memory_mb: 8192,
+            disk_gb: 120,
+            source_snapshot_id: None,
+            ttl_seconds: None,
+            project_spec: codewire_project::ProjectSpec::default(),
+            operation_generation: 1,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(Default::default()),
+        };
+        let backend = BackendRow {
+            namespace: "dev-sandboxes".into(),
+            claim_name: "sandbox-env-warm-finish".into(),
+            claim_uid: "claim-uid-1".into(),
+            pod_ip: pod_ip.into(),
+            pod_name: "warm-pod-1".into(),
+            setup_phase: 0,
+            setup_complete: false,
+            setup_error: String::new(),
+            pod_uid: Some("pod-uid-1".into()),
+            workspace_pvc_uid: None,
+        };
+        let chain = VerifiedChain::for_test("sb-uid-1", "warm-pod-1", "pod-uid-1");
+        EarlyBind {
+            recorded: RecordedBind {
+                elapsed: std::time::Duration::from_millis(20),
+                path,
+                sandbox_uid: "sb-uid-1".into(),
+            },
+            environment,
+            backend,
+            pod_ip: pod_ip.into(),
+            chain,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_identity_spawns_only_for_fresh_warm_creating_binds_and_matches_exact_uids() {
+        let runtime: Arc<dyn RuntimeDriver> = Arc::new(FakeRuntimeDriver::default());
+
+        // Cold, non-creating, already-ran, and unaddressed binds never spawn.
+        for (path, state, never_ran, ip) in [
+            (StartPath::Cold, "creating", true, "10.0.0.5"),
+            (StartPath::Warm, "starting", true, "10.0.0.5"),
+            (StartPath::Warm, "creating", false, "10.0.0.5"),
+            (StartPath::Warm, "creating", true, ""),
+        ] {
+            let early = sample_early_bind(path, state, never_ran, ip);
+            assert!(PendingRuntimeIdentity::spawn_for_early_bind(&runtime, &early, 1).is_none());
+        }
+
+        // Fresh warm creating bind spawns, matches only its exact (pod_uid, claim_uid),
+        // and propagates readiness errors (#3627).
+        let early = sample_early_bind(StartPath::Warm, "creating", true, "10.0.0.5");
+        let pending = PendingRuntimeIdentity::spawn_for_early_bind(&runtime, &early, 1)
+            .expect("fresh warm creating bind must spawn pending identity check");
+        let mut fresh = FreshWarmBind::from_early_bind(early).unwrap();
+        assert!(pending.matches(&fresh));
+
+        fresh.runtime.pod_uid = "pod-uid-other".into();
+        assert!(!pending.matches(&fresh));
+        fresh.runtime.pod_uid = "pod-uid-1".into();
+        fresh.runtime.claim_uid = "claim-uid-other".into();
+        assert!(!pending.matches(&fresh));
+
+        let err = pending
+            .finish()
+            .await
+            .expect_err("wait_runtime_identity failure must propagate");
+        assert!(err.to_string().contains("not scripted"), "{err:#}");
+    }
 }

@@ -1209,6 +1209,7 @@ async fn daemon_channel_for_endpoint(
             AppError::InternalMsg("failed to resolve environment daemon".into())
         })?
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
+        .tcp_nodelay(true)
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

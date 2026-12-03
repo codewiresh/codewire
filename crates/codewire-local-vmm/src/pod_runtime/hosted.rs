@@ -348,6 +348,10 @@ pub(super) async fn serve_published<V: PausableVm>(
         let Ok((inbound, _)) = listener.accept().await else {
             continue;
         };
+        // Disable Nagle so small SSH (:2222) and daemon gRPC (:7777) frames
+        // cross the Pod-to-vsock proxy without 40 ms delayed-ACK stalls; failure
+        // only falls back to default TCP pacing.
+        let _ = inbound.set_nodelay(true);
         if let Some(notify) = &bound_notify {
             notify.notify_one();
         }
