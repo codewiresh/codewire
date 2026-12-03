@@ -1118,6 +1118,7 @@ def indexed_file_record(entry: IndexedPath) -> dict[str, Any]:
 
 
 NON_CLI_MANIFEST_KEEP = frozenset({"Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs"})
+NON_CLI_TARGET_ROOT_DIRS = ("src/bin/", "examples/", "tests/", "benches/")
 
 
 def normalized_excluded_crates(spec: dict[str, Any], artifact_kind: str) -> list[str]:
@@ -1151,12 +1152,15 @@ def is_excluded_non_cli_source(path: str, excluded_crates: Iterable[str]) -> boo
         relative = path[len(prefix) :]
         if relative in NON_CLI_MANIFEST_KEEP:
             return False
-        if (
-            relative.startswith("src/bin/")
-            and "/" not in relative[len("src/bin/") :]
-            and relative.endswith(".rs")
-        ):
-            return False
+        for target_dir in NON_CLI_TARGET_ROOT_DIRS:
+            if relative.startswith(target_dir):
+                tail = relative[len(target_dir) :]
+                head, sep, leaf = tail.partition("/")
+                if not sep and tail.endswith(".rs"):
+                    return False
+                if sep and head and leaf == "main.rs":
+                    return False
+                break
         return True
     return False
 

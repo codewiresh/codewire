@@ -110,6 +110,7 @@ NON_CLI_EXCLUDED_CRATES = (
     "crates/codewire-workspace-hack",
 )
 NON_CLI_MANIFEST_KEEP = frozenset({"Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs"})
+NON_CLI_TARGET_ROOT_DIRS = ("src/bin/", "examples/", "tests/", "benches/")
 # Cargo's server-core rerun-if-changed rule names this directory. Its leaves,
 # rather than the directory name, are source-digest inputs. No other directory
 # dependency is admitted by this exception.
@@ -344,8 +345,15 @@ def is_excluded_non_cli_source(path, excluded_crates=NON_CLI_EXCLUDED_CRATES):
         relative = path[len(prefix):]
         if relative in NON_CLI_MANIFEST_KEEP:
             return False
-        if relative.startswith("src/bin/") and "/" not in relative[len("src/bin/"):] and relative.endswith(".rs"):
-            return False
+        for target_dir in NON_CLI_TARGET_ROOT_DIRS:
+            if relative.startswith(target_dir):
+                tail = relative[len(target_dir):]
+                head, sep, leaf = tail.partition("/")
+                if not sep and tail.endswith(".rs"):
+                    return False
+                if sep and head and leaf == "main.rs":
+                    return False
+                break
         return True
     return False
 

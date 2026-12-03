@@ -906,8 +906,53 @@ class EmbeddedSourceTest(unittest.TestCase):
         # workspace manifests and target roots remain for Cargo workspace parsing.
         self.assertIn("crates/codewire-dashboard-web/Cargo.toml", selected)
         self.assertIn("crates/codewire-dashboard-web/src/lib.rs", selected)
+        self.assertIn("crates/codewire-orchestration/examples/dind-storage-fixture.rs", selected)
+        self.assertIn("crates/codewire-egress-node/tests/launch.rs", selected)
         self.assertNotIn("crates/codewire-dashboard-web/src/routes/credentials.rs", selected)
+        self.assertNotIn("crates/codewire-orchestration/tests/wire_contract/connect_smoke.rs", selected)
+        self.assertNotIn("crates/codewire-billing/src/bin/runtime_smoke/dev_receipt.rs", selected)
         self.assertNotIn("crates/codewire-desktop/Cargo.toml", selected)
+
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        workspace_excluded = set(root_manifest.get("workspace", {}).get("exclude", ()))
+        target_dirs = {
+            "bin": "src/bin",
+            "example": "examples",
+            "test": "tests",
+            "bench": "benches",
+        }
+        missing_targets = []
+        for crate in release.NON_CLI_EXCLUDED_CRATES:
+            if crate in workspace_excluded:
+                continue
+            manifest = tomllib.loads((ROOT / crate / "Cargo.toml").read_text())
+            build = manifest.get("package", {}).get("build")
+            if isinstance(build, str):
+                candidate = f"{crate}/{build}"
+                if candidate not in selected:
+                    missing_targets.append(candidate)
+            lib = manifest.get("lib")
+            if isinstance(lib, dict):
+                candidate = f"{crate}/{lib.get('path', 'src/lib.rs')}"
+                if candidate not in selected:
+                    missing_targets.append(candidate)
+            for section, target_dir in target_dirs.items():
+                for target in manifest.get(section, ()):
+                    if "path" in target:
+                        candidates = [f"{crate}/{target['path']}"]
+                    else:
+                        name = target["name"]
+                        candidates = [
+                            f"{crate}/{target_dir}/{name}.rs",
+                            f"{crate}/{target_dir}/{name}/main.rs",
+                        ]
+                    if not any(candidate in selected for candidate in candidates):
+                        missing_targets.append(f"{crate} [[{section}]] {target.get('name', '?')}: {candidates}")
+        self.assertEqual(
+            missing_targets,
+            [],
+            "Cargo workspace manifest targets missing from cw_release.source_inputs()",
+        )
 
 
 class LocalRuntimeTest(unittest.TestCase):
