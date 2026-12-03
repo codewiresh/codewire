@@ -84,7 +84,8 @@ pub(super) async fn page(
                 return error_page(WebError::BrowserConfigurationUnavailable);
             }
         };
-    let message = detail_message(&query.message);
+    let (message_code, message) =
+        detail_action_message_for_environment(&query.message, &environment);
     let view = TerminalPageView {
         account_id: identity.id,
         organization_id: organization.id.clone(),
@@ -103,6 +104,7 @@ pub(super) async fn page(
                 confirm_reclone: query.confirm == "reclone"
                     && !view.environment.setup_failure.is_empty(),
                 setup_retry_since: query.setup_retry_since(&view.environment),
+                message_code,
                 ..TerminalTemplate::new(
                     &dashboard,
                     &organization,
@@ -162,15 +164,65 @@ pub(crate) fn browser_websocket_origin(public_origin: &str, api_origin: &str) ->
 /// The detail page's feedback. Create, Start and a managed restart lead into
 /// the step list, which says what is happening, so they add no alert (the
 /// owner, 2026-11-14: "I do not want another banner also that says sandbox
-/// start request received"). Alerts stay for what the list cannot show.
-fn detail_message(message: &str) -> String {
+/// start request received"). Alerts stay for what the list cannot show, and
+/// transitional lifecycle notices are omitted once the Sandbox has settled.
+fn detail_action_message(message: &str) -> (&'static str, &'static str) {
     match message {
         "environment-created"
         | "environment-started"
         | "environment-forked"
-        | "environment-sources-restarting" => String::new(),
-        other => super::environments::page_message(other).into(),
+        | "environment-sources-restarting" => ("", ""),
+        "environment-stopping" => (
+            "environment-stopping",
+            super::environments::page_message("environment-stopping"),
+        ),
+        "environment-hibernating" => (
+            "environment-hibernating",
+            super::environments::page_message("environment-hibernating"),
+        ),
+        "environment-suspended" => (
+            "environment-suspended",
+            super::environments::page_message("environment-suspended"),
+        ),
+        "environment-resumed" => (
+            "environment-resumed",
+            super::environments::page_message("environment-resumed"),
+        ),
+        other => ("", super::environments::page_message(other)),
     }
+}
+
+fn detail_action_message_for_environment(
+    message: &str,
+    environment: &crate::view::EnvironmentRow,
+) -> (&'static str, String) {
+    let (code, text) = detail_action_message(message);
+    if text.is_empty() {
+        return ("", String::new());
+    }
+    let settled = match code {
+        "environment-stopping" | "environment-hibernating" => {
+            environment.hibernated
+                || matches!(
+                    environment.state,
+                    "stopped" | "destroyed" | "destroying" | "archived" | "error" | "build failed"
+                )
+                || (environment.state != "stopping" && environment.desired_state != "stopped")
+        }
+        "environment-suspended" => environment.state != "running" || !environment.suspended,
+        "environment-resumed" => environment.state != "running" || environment.suspended,
+        _ => environment.deletion_started(),
+    };
+    if settled {
+        ("", String::new())
+    } else {
+        (code, text.to_owned())
+    }
+}
+
+#[cfg(test)]
+fn detail_message(message: &str) -> String {
+    detail_action_message(message).1.to_owned()
 }
 
 pub(super) fn terminal_path(slug: &str, environment_id: &str) -> String {
@@ -222,6 +274,138 @@ mod tests {
         );
         let template = include_str!("../../templates/terminal.html");
         assert!(!template.contains("data-sandbox-creation-notice"));
+        assert!(template.contains("data-sandbox-action-message=\"{{ message_code }}\""));
+    }
+
+    #[test]
+    fn transitional_lifecycle_banner_is_omitted_once_sandbox_settled() {
+        let row = |state: &'static str,
+                   desired_state: &'static str,
+                   suspended: bool,
+                   hibernated: bool| {
+            crate::view::EnvironmentRow {
+                id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
+                name: "demo".into(),
+                state,
+                state_tone: "neutral",
+                state_symbol: "",
+                stop_reason: "",
+                idle_stop_seconds: 0,
+                suspended,
+                suspended_at: String::new(),
+                hibernated,
+                hibernate_reason: "",
+                hibernated_at: String::new(),
+                idle_hibernate_seconds: 0,
+                hibernate_fallback_reason: String::new(),
+                preset_name: String::new(),
+                isolation_tier: "standard",
+                last_event: String::new(),
+                created: String::new(),
+                deletion_state: "unscheduled",
+                shutdown_at: None,
+                shutdown_at_label: String::new(),
+                cost: String::new(),
+                running_seconds: 0,
+                running_time: String::new(),
+                resources: String::new(),
+                cpu_millicores: 1000,
+                memory_mb: 2048,
+                disk_gb: 10,
+                hourly_rate: String::new(),
+                can_start: false,
+                can_stop: false,
+                can_destroy: true,
+                setup_running: false,
+                setup_failure: String::new(),
+                status_message: String::new(),
+                status_tone: "info",
+                status_code: String::new(),
+                desired_state,
+                confidential_actions_allowed: true,
+                vscode_url: String::new(),
+                ports: Vec::new(),
+                sources: None,
+                network_policy: String::new(),
+                credential_attention: Vec::new(),
+            }
+        };
+
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-stopping",
+                &row("stopping", "stopped", false, false)
+            ),
+            ("environment-stopping", "Sandbox stop requested.".into())
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-stopping",
+                &row("running", "stopped", false, false)
+            ),
+            ("environment-stopping", "Sandbox stop requested.".into())
+        );
+        for settled in [
+            row("stopped", "stopped", false, false),
+            row("destroyed", "destroyed", false, false),
+            row("destroying", "destroyed", false, false),
+            row("error", "stopped", false, false),
+            row("running", "started", false, false),
+        ] {
+            assert_eq!(
+                detail_action_message_for_environment("environment-stopping", &settled),
+                ("", String::new()),
+                "expected settled state {}/{} to suppress stop banner",
+                settled.state,
+                settled.desired_state
+            );
+        }
+
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-hibernating",
+                &row("stopping", "stopped", false, false)
+            )
+            .0,
+            "environment-hibernating"
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-hibernating",
+                &row("stopped", "stopped", false, true)
+            ),
+            ("", String::new())
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-suspended",
+                &row("running", "started", true, false)
+            )
+            .0,
+            "environment-suspended"
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-suspended",
+                &row("running", "started", false, false)
+            ),
+            ("", String::new())
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-resumed",
+                &row("running", "started", false, false)
+            )
+            .0,
+            "environment-resumed"
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-resumed",
+                &row("stopped", "stopped", false, false)
+            ),
+            ("", String::new())
+        );
     }
 
     #[test]

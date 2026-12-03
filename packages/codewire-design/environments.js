@@ -593,7 +593,11 @@
   // unchanged row announces nothing on later refreshes, and a reload simply
   // shows the current state. A Sandbox being deleted that leaves the list
   // under the same search and filter is gone.
-  const inventoryStatusMs = 8_000;
+  const inventoryStatusMs = 3_500;
+  const pendingRequestStatuses = new Set([
+    "Sandbox stop requested.",
+    "Sandbox hibernate requested. Processes and files are being saved and will restore on Start.",
+  ]);
   let inventory = null;
   let inventoryStatusTimer = 0;
   const inventorySnapshot = (list) => {
@@ -616,6 +620,11 @@
     if (after === "running" && before !== "resizing") return `${name} is running.`;
     return "";
   };
+  const clearInventoryStatus = (status) => {
+    window.clearTimeout(inventoryStatusTimer);
+    inventoryStatusTimer = 0;
+    status.textContent = "";
+  };
   const showInventoryStatus = (status, message) => {
     window.clearTimeout(inventoryStatusTimer);
     status.textContent = message;
@@ -626,13 +635,16 @@
     const status = document.querySelector("[data-inventory-status]");
     if (status && inventory && inventory.query !== null && inventory.query === next.query) {
       const messages = [];
+      let settledStopping = false;
       inventory.rows.forEach((before, id) => {
         const after = next.rows.get(id);
         if (after?.state === before.state) return;
         const message = transitionMessage(after?.name ?? before.name, before.state, after?.state);
         if (message) messages.push(message);
+        else if (before.state === "stopping") settledStopping = true;
       });
       if (messages.length) showInventoryStatus(status, messages.join(" "));
+      else if (settledStopping && pendingRequestStatuses.has(status.textContent)) clearInventoryStatus(status);
     }
     inventory = next;
   };

@@ -90,6 +90,24 @@
       && ["", "crashed", "no-capacity", "stopped"].includes(value.graphic);
   }
   const NONE = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
+  const ACTION_MESSAGE_DISMISS_MS = 3_500;
+  const SETTLED_ACTION_STATES = ["stopped", "destroyed", "destroying", "archived", "error", "build failed"];
+
+  function actionBannerSettled(code, detail, life, previousState) {
+    if (deletionStates.includes(detail.state)) return true;
+    if (code === "environment-stopping" || code === "environment-hibernating") {
+      return SETTLED_ACTION_STATES.includes(detail.state)
+        || life?.hibernated === true
+        || (!detail.pending && detail.state !== "stopping");
+    }
+    if (code === "environment-suspended") {
+      return detail.state !== "running" || life?.suspended === false;
+    }
+    if (code === "environment-resumed") {
+      return detail.state !== "running" || life?.suspended === true;
+    }
+    return previousState !== null && detail.state !== previousState;
+  }
 
   function mount(root) {
     const environmentId = root.dataset.terminalEnvironmentId;
@@ -111,6 +129,19 @@
     let everSettled = false;
     // Deletion is final: once observed, the page stops asking for status.
     let deleted = false;
+    let observedState = null;
+    const actionBanner = observesDetail ? heading.querySelector("[data-sandbox-action-message]") : null;
+    let actionBannerTimer = null;
+    const clearActionBanner = () => {
+      if (actionBannerTimer !== null) {
+        clearTimeout(actionBannerTimer);
+        actionBannerTimer = null;
+      }
+      if (actionBanner && !actionBanner.hidden) actionBanner.hidden = true;
+    };
+    if (actionBanner && !actionBanner.hidden) {
+      actionBannerTimer = setTimeout(clearActionBanner, ACTION_MESSAGE_DISMISS_MS);
+    }
     const notice = root.querySelector("[data-sandbox-notice]");
     const suspendOverlay = root.querySelector("[data-suspend-overlay]");
     const suspendResumeBtn = root.querySelector("[data-suspend-resume]");
@@ -181,6 +212,11 @@
         // A server from before the notice sends none; the page keeps what it
         // rendered and the status line below says the rest.
         if (Object.hasOwn(value, "notice")) showNotice(ending || isSuspended ? NONE : value.notice);
+        if (actionBanner && !actionBanner.hidden
+          && actionBannerSettled(actionBanner.dataset.sandboxActionMessage || "", detail, value.lifecycle, observedState)) {
+          clearActionBanner();
+        }
+        observedState = detail.state;
         if (suspendOverlay) {
           if (isSuspended) {
             if (suspendMeta) {
@@ -578,6 +614,7 @@
           return;
         }
         event.preventDefault();
+        clearActionBanner();
         void submitSuspendOrResume(event.target, action);
         return;
       }
@@ -587,6 +624,7 @@
       }
       // Review resize only prepares a plan; it is not a lifecycle mutation.
       if (!["start", "stop", "delete", "hibernate"].includes(action)) return;
+      clearActionBanner();
       submissionPending = true;
       // Disable on the next task, after the native form captures its successful
       // controls. A subsequent poll cannot clear a still-unacknowledged submit.

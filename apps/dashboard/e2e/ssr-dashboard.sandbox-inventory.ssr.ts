@@ -166,6 +166,38 @@ test("Stop and Start outcomes use the same announcement, one message per refresh
   expect(await announcements(page)).toEqual(["quiet-mesa stopped. dry-harbor is running.", "Deleting quiet-mesa…"]);
 });
 
+test("inventory stop requested toast dismisses promptly and clears when stopping settles (#6952)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixed = new Date("2026-12-02T22:00:00Z");
+  await page.clock.install({ time: fixed });
+  await page.clock.pauseAt(fixed);
+  await page.route("**/reference/fixtures/sandboxes.html", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace(
+      '<p class="cw-toast" role="status" data-inventory-status>Deleting old-pier…</p>',
+      '<p class="cw-toast" role="status" data-inventory-status>Sandbox stop requested.</p>',
+    );
+    await route.fulfill({ response, body: html });
+  });
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  const status = page.locator("[data-inventory-status]");
+  await expect(status).toHaveText("Sandbox stop requested.");
+  // Dismisses promptly after 3.5 s instead of lingering.
+  await page.clock.runFor(3_499);
+  await expect(status).toHaveText("Sandbox stop requested.");
+  await page.clock.runFor(1);
+  await expect(status).toBeEmpty();
+
+  // When a stopping row settles without its own announcement (e.g. leaves a filtered view), clear immediately.
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  await expect(status).toHaveText("Sandbox stop requested.");
+  await refresh(page, [{ id: quietMesa, state: "stopping", tone: "warning" }]);
+  await expect(status).toHaveText("Sandbox stop requested.");
+  await refresh(page, [{ id: quietMesa, state: null }]);
+  await expect(status).toBeEmpty();
+});
+
 test("a failed refresh speaks once through the same status and keeps its note until recovery", async ({ page }) => {
   await openInventory(page);
   await page.clock.runFor(8_000);

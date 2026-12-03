@@ -4579,3 +4579,86 @@ test("a failed status read is retried after 5 s, then 10 s, until a read succeed
   await advance(page, 60_000);
   expect(reads).toHaveLength(settled + 3);
 });
+
+async function routeActionBanner(page: Page, code: string, text: string) {
+  await page.route("**/reference/fixtures/terminal-tabs.html", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace(
+      '<p class="cw-alert cw-alert--banner" role="status" id="fixture-lifecycle-message" data-sandbox-action-message="" hidden>Sandbox start accepted. Waiting for its observed state.</p>',
+      `<p class="cw-alert cw-alert--banner" role="status" id="fixture-lifecycle-message" data-sandbox-action-message="${code}">${text}</p>`,
+    );
+    await route.fulfill({ response, body: html });
+  });
+}
+
+test("Sandbox stop requested banner dismisses promptly while stopping (#6952)", async ({ page }) => {
+  const fixed = new Date("2026-12-02T22:00:00Z");
+  await page.clock.install({ time: fixed });
+  await page.clock.pauseAt(fixed);
+  const state = await transport(page);
+  state.running = false;
+  state.detail = {
+    state: "stopping", desiredState: "stopped", tone: "warning", lastEvent: "just now",
+    resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+    startEligible: false, stopEligible: false, deleteEligible: true,
+    deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: true,
+  };
+  state.notice = { kind: "banner", text: "This Sandbox is stopping.", tone: "info", action: "", label: "", dismissible: false, graphic: "" };
+  await routeActionBanner(page, "environment-stopping", "Sandbox stop requested.");
+  await gotoFixture(page);
+  await settleReadiness(page);
+  const banner = page.locator("[data-sandbox-action-message]");
+  await expect(banner).toBeVisible();
+  await expect(banner).toHaveText("Sandbox stop requested.");
+  await advance(page, 3_499);
+  await expect(banner).toBeVisible();
+  await advance(page, 1);
+  await expect(banner).toBeHidden();
+});
+
+test("Sandbox stop and hibernate banners clear immediately once settled (#6952)", async ({ page }) => {
+  const fixed = new Date("2026-12-02T22:00:00Z");
+  await page.clock.install({ time: fixed });
+  await page.clock.pauseAt(fixed);
+  const state = await transport(page);
+  state.running = false;
+  state.detail = {
+    state: "stopping", desiredState: "stopped", tone: "warning", lastEvent: "just now",
+    resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+    startEligible: false, stopEligible: false, deleteEligible: true,
+    deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: true,
+  };
+  state.notice = { kind: "banner", text: "This Sandbox is stopping.", tone: "info", action: "", label: "", dismissible: false, graphic: "" };
+  await routeActionBanner(page, "environment-stopping", "Sandbox stop requested.");
+  await gotoFixture(page);
+  await settleReadiness(page);
+  const banner = page.locator("[data-sandbox-action-message]");
+  await expect(banner).toBeVisible();
+  await advance(page, 500);
+  await expect(banner).toBeVisible();
+
+  // Transition to stopped well before the auto-dismiss timer expires: banner clears immediately.
+  state.detail = { ...state.detail, state: "stopped", tone: "neutral", startEligible: true, pending: false };
+  state.notice = { kind: "message", text: "This Sandbox is stopped. Its files are kept.", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped" };
+  await sendLive(page, "sandbox");
+  await settleReadiness(page);
+  await expect(banner).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped");
+  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("This Sandbox is stopped. Its files are kept.");
+
+  // Sibling hibernate request banner also clears immediately once hibernated.
+  await page.unroute("**/reference/fixtures/terminal-tabs.html");
+  state.detail = { ...state.detail, state: "stopping", tone: "warning", startEligible: false, pending: true };
+  state.notice = { kind: "banner", text: "This Sandbox is stopping.", tone: "info", action: "", label: "", dismissible: false, graphic: "" };
+  await routeActionBanner(page, "environment-hibernating", "Sandbox hibernate requested. Processes and files are being saved and will restore on Start.");
+  await gotoFixture(page);
+  await settleReadiness(page);
+  await expect(banner).toBeVisible();
+  state.detail = { ...state.detail, state: "stopped", tone: "neutral", startEligible: true, pending: false };
+  state.lifecycle = { stateLabel: "hibernated", suspended: false, hibernated: true, suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: true, forkEligible: true };
+  state.notice = { kind: "message", text: "Hibernated (just now). Processes and files are saved and will restore on Start.", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped" };
+  await sendLive(page, "sandbox");
+  await settleReadiness(page);
+  await expect(banner).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
+});

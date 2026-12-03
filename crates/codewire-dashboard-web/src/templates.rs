@@ -510,6 +510,9 @@ pub(crate) struct TerminalTemplate<'a> {
     /// When a Retry setup that started was asked for, so the step list
     /// follows it (#4767); empty otherwise.
     pub(crate) setup_retry_since: String,
+    /// Canonical query code for `page.message` (e.g. `"environment-stopping"`),
+    /// so the detail page clears it once that lifecycle transition settles.
+    pub(crate) message_code: &'static str,
 }
 
 impl<'a> TerminalTemplate<'a> {
@@ -528,6 +531,7 @@ impl<'a> TerminalTemplate<'a> {
             style_nonce,
             confirm_reclone: false,
             setup_retry_since: String::new(),
+            message_code: "",
         }
     }
 
