@@ -340,6 +340,8 @@ async fn credit_overview(
     month_start: DateTime<Utc>,
     enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     allowance_remaining_nano_usd: i64,
+    settlement_deferred: bool,
+    subscription_inactive: bool,
 ) -> AppResult<CreditOverview> {
     type Row = (
         String,
@@ -388,22 +390,28 @@ async fn credit_overview(
         unmetered,
         auto_top_up_enabled: enabled,
         auto_top_up_cents: cents,
-        exhausted_at: out_of_credit_since(
-            enforcement,
-            unmetered,
-            effective_balance,
-            exhausted_at,
-            Utc::now(),
-        )
-        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        top_up_charging_cents: if top_up_charging(
-            enforcement,
-            unmetered,
-            effective_balance,
-            enabled,
-            has_customer,
-            exhausted_at,
-        ) {
+        exhausted_at: if settlement_deferred {
+            None
+        } else {
+            out_of_credit_since(
+                enforcement,
+                unmetered,
+                effective_balance,
+                exhausted_at,
+                Utc::now(),
+            )
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        },
+        top_up_charging_cents: if !settlement_deferred
+            && !(subscription_inactive && balance == 0)
+            && top_up_charging(
+                enforcement,
+                unmetered,
+                effective_balance,
+                enabled,
+                has_customer,
+                exhausted_at,
+            ) {
             crate::credit::top_up_charge_cents(balance, cents)
         } else {
             0
@@ -563,12 +571,23 @@ pub async fn billing_overview(
         .single()
         .expect("first of month is always valid");
     let usage = usage_sums(pool, org_id, month_start).await?;
+    let settlement_deferred = effective.cloud_activation_pending
+        || effective
+            .pending_plan
+            .as_deref()
+            .is_some_and(|plan| !plan.trim().is_empty());
+    let subscription_inactive = matches!(
+        effective.status.as_str(),
+        "incomplete" | "incomplete_expired" | "canceled" | "unpaid" | "paused"
+    );
     let credit = credit_overview(
         pool,
         org_id,
         month_start,
         state.credit_enforcement,
         allowance.remaining_nano_usd(),
+        settlement_deferred,
+        subscription_inactive,
     )
     .await?;
 

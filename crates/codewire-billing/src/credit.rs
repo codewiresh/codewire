@@ -593,6 +593,59 @@ pub(crate) fn top_up_charge_cents(balance_nano_eur: i64, top_up_cents: i32) -> i
     i32::try_from(units.min(most) * unit).unwrap_or(top_up_cents)
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct OrganizationSettlementState {
+    rate_card: String,
+    balance_nano_eur: i64,
+    has_balance_row: bool,
+    allowance_remaining_nano_usd: i64,
+    has_active_allowance_row: bool,
+    auto_top_up_enabled: bool,
+    auto_top_up_cents: i32,
+    stripe_customer_id: Option<String>,
+    cloud_activation_pending: bool,
+    pending_plan: Option<String>,
+    billing_plan: String,
+    billing_status: String,
+    subscription_status: Option<String>,
+}
+
+/// Whether credit settlement must leave an organization alone rather than
+/// charging automatic top-up or marking it exhausted.
+fn settlement_deferred(org: &OrganizationSettlementState, after_new_card: bool) -> bool {
+    if org.cloud_activation_pending {
+        return true;
+    }
+    if org
+        .pending_plan
+        .as_deref()
+        .is_some_and(|plan| !plan.trim().is_empty())
+    {
+        return true;
+    }
+    // Below zero is a real usage deficit and still settles once activated;
+    // at $0 with no active allowance, never auto-top-up an incomplete/inactive
+    // plan subscription, a Pro/Max plan whose initial cycle allowance has not
+    // been granted yet, or an untouched org woken by a non-usage notification.
+    if org.balance_nano_eur == 0 && org.allowance_remaining_nano_usd == 0 {
+        if matches!(
+            org.subscription_status.as_deref(),
+            Some("incomplete" | "incomplete_expired" | "canceled" | "unpaid" | "paused")
+        ) {
+            return true;
+        }
+        if matches!(org.billing_plan.as_str(), "pro" | "max") && !org.has_active_allowance_row {
+            return true;
+        }
+        let active_payg = org.billing_plan == "payg" && org.billing_status == "active";
+        if !after_new_card && !org.has_balance_row && !org.has_active_allowance_row && !active_payg
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Settles one organization: tops it up from its card when it charges, has
 /// no credit and allows it, else records it as exhausted. `after_new_card`
 /// tries again even after a recent refusal.
@@ -606,33 +659,48 @@ pub async fn settle_organization(
     if !enforcement.is_on() {
         return Ok(Settlement::NotEnforced);
     }
-    type State = (String, i64, i64, bool, i32, Option<String>);
-    let Some((rate_card, balance, allowance_remaining, auto_top_up, top_up_cents, customer)): Option<State> =
-        sqlx::query_as(
-            r#"SELECT o.rate_card,
-                      COALESCE(b.balance_nano_eur, 0),
-                      COALESCE((
-                          SELECT GREATEST(a.granted_nano_usd - a.drawn_nano_usd, 0)
-                          FROM billing_plan_allowances a
-                          WHERE a.organization_id = o.id
-                            AND a.period_start <= now()
-                            AND a.period_end > now()
-                          ORDER BY a.period_end DESC, a.id DESC
-                          LIMIT 1
-                      ), 0),
-                      o.auto_top_up_enabled,
-                      o.auto_top_up_cents,
-                      o.stripe_customer_id
-               FROM organizations o
-               LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
-               WHERE o.id = $1"#,
-        )
-        .bind(organization_id)
-        .fetch_optional(pool)
-        .await?
+    let Some(org): Option<OrganizationSettlementState> = sqlx::query_as(
+        r#"SELECT o.rate_card,
+                  COALESCE(b.balance_nano_eur, 0) AS balance_nano_eur,
+                  b.organization_id IS NOT NULL AS has_balance_row,
+                  COALESCE((
+                      SELECT GREATEST(a.granted_nano_usd - a.drawn_nano_usd, 0)
+                      FROM billing_plan_allowances a
+                      WHERE a.organization_id = o.id
+                        AND a.period_start <= now()
+                        AND a.period_end > now()
+                      ORDER BY a.period_end DESC, a.id DESC
+                      LIMIT 1
+                  ), 0) AS allowance_remaining_nano_usd,
+                  EXISTS (
+                      SELECT 1
+                      FROM billing_plan_allowances a
+                      WHERE a.organization_id = o.id
+                        AND a.period_start <= now()
+                        AND a.period_end > now()
+                  ) AS has_active_allowance_row,
+                  o.auto_top_up_enabled,
+                  o.auto_top_up_cents,
+                  o.stripe_customer_id,
+                  o.cloud_activated_at IS NULL AS cloud_activation_pending,
+                  o.pending_plan,
+                  o.billing_plan,
+                  o.billing_status,
+                  os.status AS subscription_status
+           FROM organizations o
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
+           WHERE o.id = $1"#,
+    )
+    .bind(organization_id)
+    .fetch_optional(pool)
+    .await?
     else {
         return Ok(Settlement::Funded);
     };
+    if org.cloud_activation_pending {
+        return Ok(Settlement::NotEnforced);
+    }
     let pending: Option<(String, i32)> = sqlx::query_as(
         "SELECT id, amount_cents FROM billing_top_ups WHERE organization_id = $1 AND state = 'pending'",
     )
@@ -640,14 +708,24 @@ pub async fn settle_organization(
     .fetch_optional(pool)
     .await?;
     if pending.is_none()
-        && (rate_card == UNLIMITED_RATE_CARD || balance > 0 || allowance_remaining > 0)
+        && (org.rate_card == UNLIMITED_RATE_CARD
+            || org.balance_nano_eur > 0
+            || org.allowance_remaining_nano_usd > 0)
     {
         let mut transaction = pool.begin().await?;
         clear_exhausted_if_funded(&mut transaction, organization_id).await?;
         transaction.commit().await?;
         return Ok(Settlement::Funded);
     }
-    let customer = customer.filter(|customer| !customer.is_empty());
+    if pending.is_none() && settlement_deferred(&org, after_new_card) {
+        return Ok(Settlement::NotEnforced);
+    }
+    let balance = org.balance_nano_eur;
+    let auto_top_up = org.auto_top_up_enabled;
+    let top_up_cents = org.auto_top_up_cents;
+    let customer = org
+        .stripe_customer_id
+        .filter(|customer| !customer.is_empty());
     let (top_up_id, amount_cents) = match pending {
         Some(pending) => pending,
         None => {
@@ -800,14 +878,50 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         r#"SELECT b.organization_id FROM billing_credit_balances b
            JOIN organizations o ON o.id = b.organization_id
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
            WHERE o.rate_card <> 'unlimited' AND b.balance_nano_eur <= 0
              AND o.credit_exhausted_at IS NULL
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
+             AND (b.balance_nano_eur < 0
+                  OR COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused'))
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_plan_allowances a
+                 WHERE a.organization_id = o.id
+                   AND a.period_start <= now()
+                   AND a.period_end > now()
+                   AND a.drawn_nano_usd < a.granted_nano_usd)
            UNION
-           SELECT organization_id FROM billing_top_ups WHERE state = 'pending'
+           SELECT a.organization_id FROM billing_plan_allowances a
+           JOIN organizations o ON o.id = a.organization_id
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
+           WHERE o.rate_card <> 'unlimited'
+             AND o.credit_exhausted_at IS NULL
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
+             AND COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused')
+             AND a.period_start <= now()
+             AND a.period_end > now()
+             AND a.drawn_nano_usd >= a.granted_nano_usd
+             AND COALESCE(b.balance_nano_eur, 0) <= 0
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_plan_allowances other
+                 WHERE other.organization_id = o.id
+                   AND other.period_start <= now()
+                   AND other.period_end > now()
+                   AND other.drawn_nano_usd < other.granted_nano_usd)
+           UNION
+           SELECT t.organization_id FROM billing_top_ups t
+           JOIN organizations o ON o.id = t.organization_id
+           WHERE t.state = 'pending'
+             AND o.cloud_activated_at IS NOT NULL
            UNION
            SELECT o.id FROM organizations o
            LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
            WHERE o.credit_exhausted_at IS NOT NULL
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
              AND (o.rate_card = 'unlimited' OR COALESCE(b.balance_nano_eur, 0) > 0
                   -- A refused card is tried again a day later. One that was
                   -- never charged (no card) waits for a new card, which
@@ -872,6 +986,8 @@ pub async fn credit_notices_due(pool: &PgPool) -> anyhow::Result<Vec<CreditNotic
     let exhausted: Vec<String> = sqlx::query_scalar(
         r#"SELECT o.id FROM organizations o
            WHERE o.credit_exhausted_at IS NOT NULL AND o.rate_card <> 'unlimited'
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
              AND NOT EXISTS (
                  SELECT 1 FROM billing_events e
                  WHERE e.org_id = o.id AND e.event_type = $1
@@ -897,6 +1013,14 @@ pub async fn credit_notices_due(pool: &PgPool) -> anyhow::Result<Vec<CreditNotic
            JOIN organizations o ON o.id = b.organization_id
            WHERE b.balance_nano_eur > 0 AND b.balance_nano_eur < $1
              AND o.rate_card <> 'unlimited' AND o.credit_exhausted_at IS NULL
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_plan_allowances a
+                 WHERE a.organization_id = o.id
+                   AND a.period_start <= now()
+                   AND a.period_end > now()
+                   AND a.drawn_nano_usd < a.granted_nano_usd)
              AND NOT EXISTS (
                  SELECT 1 FROM billing_events e
                  WHERE e.org_id = o.id AND e.event_type = $2
@@ -2232,6 +2356,163 @@ mod tests {
             Settlement::Funded
         );
         assert!(!exhausted(&pool, &fixture).await);
+        cleanup(&pool, fixture).await;
+    }
+
+    #[tokio::test]
+    async fn db_waiting_pending_plan_and_incomplete_orgs_are_excluded_from_due_and_notices() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let fixture = seed(&pool, "regular").await;
+        let org = fixture.organization_id.clone();
+
+        // Give the org a $0 balance row (grant + offset) so it would otherwise
+        // match `billing_credit_balances.balance_nano_eur <= 0`.
+        sqlx::query(
+            "INSERT INTO billing_credit_ledger \
+             (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason) \
+             VALUES ($1, 'grant', $2, 'zero-grant', 'test', 'seed'), \
+                    ($1, 'adjustment', $3, 'zero-offset', 'test', 'seed')",
+        )
+        .bind(&org)
+        .bind(2 * NANO_EUR_PER_EURO)
+        .bind(-2 * NANO_EUR_PER_EURO)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Unactivated org (cloud_activated_at IS NULL): excluded from both
+        //    organizations_due and credit_notices_due even if exhausted.
+        sqlx::query(
+            "UPDATE organizations \
+                SET cloud_activated_at = NULL, pending_plan = 'pro', credit_exhausted_at = now() \
+              WHERE id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!organizations_due(&pool).await.unwrap().contains(&org));
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|notice| match notice {
+                    CreditNotice::Low {
+                        organization_id, ..
+                    }
+                    | CreditNotice::Exhausted { organization_id } => organization_id == &org,
+                })
+        );
+
+        // 2. Activated org that still has pending_plan = 'pro': still excluded.
+        sqlx::query(
+            "UPDATE organizations SET cloud_activated_at = now(), credit_exhausted_at = NULL \
+              WHERE id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!organizations_due(&pool).await.unwrap().contains(&org));
+
+        // 3. Pending plan cleared, but Pro subscription is incomplete (3DS pending):
+        //    excluded from organizations_due at $0 balance.
+        sqlx::query(
+            "INSERT INTO org_subscriptions (org_id, plan, status, cancel_at_period_end, updated_at) \
+             VALUES ($1, 'pro', 'incomplete', false, now()) \
+             ON CONFLICT (org_id) DO UPDATE SET plan = 'pro', status = 'incomplete', updated_at = now()",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE organizations SET pending_plan = NULL WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!organizations_due(&pool).await.unwrap().contains(&org));
+
+        // 4. Active Pro org with remaining $100 allowance: excluded from due and
+        //    low-credit notices even if prepaid credit is $2 (< $5).
+        sqlx::query(
+            "UPDATE org_subscriptions SET status = 'active', updated_at = now() WHERE org_id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE organizations SET billing_plan = 'pro', billing_status = 'active' WHERE id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = Utc::now();
+        crate::plan_subscriptions::grant_cycle_allowance(
+            &pool,
+            &org,
+            "pro",
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::days(29),
+            100_000_000_000,
+            &format!("in_due_test_{org}"),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO billing_credit_ledger \
+             (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason) \
+             VALUES ($1, 'grant', $2, 'small-prepaid', 'test', 'seed')",
+        )
+        .bind(&org)
+        .bind(2 * NANO_EUR_PER_EURO)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!organizations_due(&pool).await.unwrap().contains(&org));
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|notice| match notice {
+                    CreditNotice::Low {
+                        organization_id, ..
+                    }
+                    | CreditNotice::Exhausted { organization_id } => organization_id == &org,
+                }),
+            "low prepaid credit must not alert while active plan allowance remains"
+        );
+
+        // 5. Once both the $100 allowance and prepaid credit reach $0, the org
+        //    IS due for automatic top-up spillover.
+        sqlx::query(
+            "INSERT INTO billing_credit_ledger \
+             (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason) \
+             VALUES ($1, 'adjustment', $2, 'drain-prepaid', 'test', 'seed')",
+        )
+        .bind(&org)
+        .bind(-2 * NANO_EUR_PER_EURO)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_allowances SET drawn_nano_usd = granted_nano_usd WHERE organization_id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            organizations_due(&pool).await.unwrap().contains(&org),
+            "active Pro org with exhausted allowance and $0 credit must be due for spillover"
+        );
+
         cleanup(&pool, fixture).await;
     }
 }

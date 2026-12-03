@@ -92,7 +92,12 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   today — your card won't be billed until your account is activated. Local VMs
   stay free forever."* and choosing Pro, Max, or PAYG opens the in-page Stripe
   card modal saving the card securely with Stripe (`$0` charged today) and
-  recording `organizations.pending_plan` without starting a Stripe charge; when
+  recording `organizations.pending_plan` without starting a Stripe charge
+  (neither card finish, `credit_changes` notifications from `pending_plan`, nor
+  the settlement sweep ever charges automatic top-up or marks the organization
+  out of credit while `organizations.cloud_activated_at IS NULL`; Pro/Max retain
+  automatic top-up for spillover only after activation and monthly allowance
+  exhaustion, #6983); when
   already activated, Pro/Max use Stripe Hosted Checkout and PAYG uses the
   in-page card modal; during Stripe 3DS bank confirmation, the card dialog stays
   centered in its mid-layer (`Plans` bottom → `Save a card` middle → 3DS bank
@@ -253,11 +258,13 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
     ready`) to prioritize enablement. Clicking 1-click **Enable** sets
     `users.cloud_activated_at` and `organizations.cloud_activated_at`, starts
     any reserved `pending_plan` (`payg` active; `pro`/`max` Stripe subscription
-    on the saved default card, activating the org off the waitlist even if the
-    card needs confirmation on Billing), emits the live SSE notification so an
-    open waiting dashboard unlocks automatically, and sends the activation email
-    rendered with `codewire-email` (deep-linking to `/{slug}/new/` when ready,
-    or `/{slug}/billing` when card confirmation is required);
+    on the saved default card, granting the monthly compute allowance before
+    clearing `pending_plan` and never firing an automatic `$20` top-up while
+    `pending_plan` is set, while the initial allowance is pending, or when the
+    card needs confirmation on Billing, #6983), emits the live SSE notification
+    so an open waiting dashboard unlocks automatically, and sends the activation
+    email rendered with `codewire-email` (deep-linking to `/{slug}/new/` when
+    ready, or `/{slug}/billing` when card confirmation is required);
   - once activated, zero waiting screens, banners, or locks remain.
 - **Proof:** before Enable, cloud create/start is refused on UI and CLI while
   `cw create --local` succeeds; after 1-click Enable, the activation email is

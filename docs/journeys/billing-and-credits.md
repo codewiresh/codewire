@@ -516,14 +516,19 @@ Issue: #6659.
 - **States to exercise:** usage within the monthly allowance (`$100` Pro /
   `$250` Max); usage exhausting the monthly allowance and spilling seamlessly
   into prepaid credit; automatic `$20` top-up triggering once both buckets
-  reach `$0`; renewal resetting the monthly allowance without rolling over
+  reach `$0` (never while `organizations.cloud_activated_at IS NULL`, never
+  while `organizations.pending_plan` is set, and never when a plan subscription
+  is incomplete/inactive or its initial cycle allowance has not been granted
+  yet, #6983); renewal resetting the monthly allowance without rolling over
   unused allowance.
 - **Driving it:** run a cloud Sandbox on a Pro organization, observe
   `billing_plan_allowances.drawn_nano_usd` increase while prepaid credit stays
   unchanged, then drain allowance to `$0` and observe prepaid credit draw next.
 - **Proof:** metering draws `billing_plan_allowances` to `$0` before writing
-  any debit against `billing_credit_balances`, and `cw cost` reports both
-  remaining allowance and prepaid credit.
+  any debit against `billing_credit_balances`, `cw cost` reports both remaining
+  allowance and prepaid credit, and waiting, pending-plan, or incomplete-plan
+  organizations are never auto-topped-up, marked out of credit, or emailed
+  low/out-of-credit notices.
 - **Gotchas:** `invoice.paid` idempotency keys ensure a redelivered Stripe
   webhook never grants a second monthly allowance.
 - **Observed:** not yet observed.

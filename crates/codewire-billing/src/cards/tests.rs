@@ -1102,3 +1102,211 @@ async fn db_accounts_on_one_client_address_share_its_sixty_setups_an_hour() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top_up() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let owner = seed(&pool, "owner").await;
+    // Waiting capacity-gated account and organization: cloud_activated_at IS NULL.
+    sqlx::query("UPDATE users SET cloud_activated_at = NULL WHERE id = $1")
+        .bind(&owner.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE organizations SET cloud_activated_at = NULL WHERE id = $1")
+        .bind(&owner.organization_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
+    let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
+    let deps = crate::metering::MeteringDeps {
+        pool: pool.clone(),
+        stripe: Arc::new(state.stripe.clone()),
+        email: Arc::new(EmailClient::disabled()),
+        database_url: String::new(),
+        credit_enforcement: CreditEnforcement::On,
+        webhook_self_url: String::new(),
+    };
+
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .unwrap();
+    listener
+        .listen(crate::credit_changes::CHANNEL)
+        .await
+        .unwrap();
+
+    // 1. Save a card during waiting onboarding for Pro (auto top-up enabled at $20
+    //    for post-allowance spillover) and reserve pending_plan = 'pro'.
+    let intent = begun(
+        &begin_card_setup(state, &user, org, TOP_UP, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    let finished = finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert_eq!(finished.settlement, Settlement::NotEnforced);
+    crate::plan_subscriptions::reserve_plan(state, &user, org, "pro")
+        .await
+        .unwrap();
+
+    // reserve_plan fires the organizations_cloud_activation_changes trigger on
+    // credit_changes. Settling that notification MUST NOT charge $20 or mark exhausted.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let notice = tokio::time::timeout_at(deadline, listener.try_recv())
+            .await
+            .expect("reserve_plan notifies credit_changes")
+            .unwrap()
+            .expect("listener connection stays open");
+        if notice.payload() == org {
+            break;
+        }
+    }
+    let only_org = std::collections::BTreeSet::from([org.to_owned()]);
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "unactivated org must not be charged on reserve_plan: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+    assert_eq!(purchases(&pool, org).await, 0);
+    let exhausted: bool = sqlx::query_scalar(
+        "SELECT credit_exhausted_at IS NOT NULL FROM organizations WHERE id = $1",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !exhausted,
+        "unactivated org must not be marked out of credit"
+    );
+    let waiting_overview = crate::overview::billing_overview(state, &user, org)
+        .await
+        .unwrap();
+    assert!(waiting_overview.cloud_activation_pending);
+    assert_eq!(waiting_overview.pending_plan.as_deref(), Some("pro"));
+    assert_eq!(waiting_overview.credit.exhausted_at, None);
+    assert_eq!(waiting_overview.credit.top_up_charging_cents, 0);
+
+    // 2. Admin 1-click Enable race: IdP sets cloud_activated_at = NOW() while
+    //    pending_plan = 'pro' is still set, before activate_pending_plan runs.
+    sqlx::query("UPDATE organizations SET cloud_activated_at = NOW() WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "org with pending_plan still set must not be charged $20 during activation: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+    let pending_overview = crate::overview::billing_overview(state, &user, org)
+        .await
+        .unwrap();
+    assert!(!pending_overview.cloud_activation_pending);
+    assert_eq!(pending_overview.pending_plan.as_deref(), Some("pro"));
+    assert_eq!(pending_overview.credit.exhausted_at, None);
+    assert_eq!(pending_overview.credit.top_up_charging_cents, 0);
+
+    // 3a. If off-session Pro subscription fails before creating a subscription
+    //     row and pending_plan is cleared, background settlement MUST NOT charge $20.
+    sqlx::query("UPDATE organizations SET pending_plan = NULL WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "org whose Pro activation failed before creating a subscription must not be charged $20: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+
+    // 3b. If off-session Pro subscription needs 3DS (incomplete), neither
+    //     background settlement nor a subsequent card settle charges $20.
+    sqlx::query(
+        "INSERT INTO org_subscriptions (org_id, plan, status, cancel_at_period_end, updated_at) \
+         VALUES ($1, 'pro', 'incomplete', false, NOW()) \
+         ON CONFLICT (org_id) DO UPDATE SET plan = 'pro', status = 'incomplete', updated_at = NOW()",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert_eq!(
+        crate::credit::settle_organization(&pool, &state.stripe, CreditEnforcement::On, org, true)
+            .await
+            .unwrap(),
+        Settlement::NotEnforced
+    );
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "org with incomplete Pro subscription must not be charged $20 top-up: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+
+    // 3c. Active Pro subscription whose initial $100 allowance row has not landed
+    //     yet (e.g. awaiting invoice.paid reconciliation) MUST NOT charge $20.
+    sqlx::query(
+        "UPDATE org_subscriptions SET status = 'active', updated_at = NOW() WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE organizations SET billing_plan = 'pro', billing_status = 'active' WHERE id = $1",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "active Pro org awaiting initial cycle allowance must not be charged $20: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+
+    // 4. Once Pro is active with its $100 monthly allowance, settling returns Funded
+    //    with zero top-up charge.
+    let now = chrono::Utc::now();
+    crate::plan_subscriptions::grant_cycle_allowance(
+        &pool,
+        org,
+        "pro",
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::days(29),
+        100_000_000_000,
+        &format!("in_pro_cycle_{org}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::credit::settle_organization(&pool, &state.stripe, CreditEnforcement::On, org, false)
+            .await
+            .unwrap(),
+        Settlement::Funded
+    );
+    assert!(harness.fake.lock().unwrap().charged.is_empty());
+
+    // 5. Once the $100 Pro monthly allowance is fully exhausted, usage spills over
+    //    into the $20 automatic top-up.
+    sqlx::query(
+        "UPDATE billing_plan_allowances SET drawn_nano_usd = granted_nano_usd WHERE organization_id = $1",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::credit_changes::settle(&deps, &only_org).await;
+    assert_eq!(harness.fake.lock().unwrap().charged, [2000]);
+    assert_eq!(balance_cents(&pool, org).await, 2000);
+}

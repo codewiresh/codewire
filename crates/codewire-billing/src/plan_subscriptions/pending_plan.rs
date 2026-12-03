@@ -230,7 +230,6 @@ pub async fn activate_pending_plan(
     };
 
     let synced = sync_subscription_state(&state.pool, org_id, &subscription, None, None).await?;
-    clear_pending_plan(&state.pool, org_id).await?;
 
     let active = subscription.status == stripe_shared::SubscriptionStatus::Active;
     if active
@@ -255,6 +254,11 @@ pub async fn activate_pending_plan(
             "billing: allowance grant after pending-plan activation failed; invoice webhook will reconcile"
         );
     }
+
+    // Clear pending_plan only after syncing subscription state and granting the
+    // initial cycle allowance, because clearing pending_plan notifies
+    // `credit_changes` and wakes credit settlement.
+    clear_pending_plan(&state.pool, org_id).await?;
 
     let (plan, status) = match synced {
         Some(row) => (row.plan, row.status),

@@ -2107,4 +2107,233 @@ mod tests {
         .unwrap();
         server.abort();
     }
+
+    #[tokio::test]
+    async fn db_activate_pending_plan_grants_allowance_before_clearing_pending_plan_and_charges_no_top_up()
+     {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let (_, org_id) = seed_org(&pool, suffix).await;
+        let customer_id = format!("cus_act_{suffix}");
+        let pro_price = format!("price_act_pro_{suffix}");
+        let sub_id = format!("sub_act_pro_{suffix}");
+        let inv_id = format!("in_act_pro_{suffix}");
+        let now = Utc::now();
+        let period = (
+            (now - Duration::hours(1)).timestamp(),
+            (now + Duration::days(30)).timestamp(),
+        );
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE organizations \
+                SET stripe_customer_id = $2, pending_plan = 'pro', \
+                    auto_top_up_enabled = true, auto_top_up_cents = 2000 \
+              WHERE id = $1",
+        )
+        .bind(&org_id)
+        .bind(&customer_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let top_up_charges = Arc::new(Mutex::new(0_usize));
+        let top_up_charges_route = top_up_charges.clone();
+        let sub_json = {
+            let mut value = synthetic_subscription_json(
+                &sub_id,
+                &customer_id,
+                &pro_price,
+                "active",
+                false,
+                Some("pro"),
+                period,
+            );
+            value["latest_invoice"] = json!(inv_id);
+            value
+        };
+        let visa_pm = json!({
+            "id": "pm_act_4242",
+            "object": "payment_method",
+            "created": period.0,
+            "livemode": false,
+            "type": "card",
+            "customer": customer_id,
+            "metadata": {},
+            "allow_redisplay": "always",
+            "billing_details": {"address": null, "email": null, "name": null, "phone": null, "tax_id": null},
+            "card": {
+                "brand": "visa", "checks": null, "country": "US", "display_brand": "visa",
+                "exp_month": 12, "exp_year": 2030, "fingerprint": "fp_act", "funding": "credit",
+                "generated_from": null, "last4": "4242", "networks": null, "regulated_status": "unregulated",
+                "three_d_secure_usage": {"supported": true}, "wallet": null
+            }
+        });
+        let customer_json = json!({
+            "id": customer_id,
+            "object": "customer",
+            "created": period.0,
+            "livemode": false,
+            "invoice_settings": {
+                "default_payment_method": visa_pm
+            }
+        });
+        let app = Router::new()
+            .route(
+                "/v1/customers/{id}",
+                axum::routing::get({
+                    let body = customer_json.to_string();
+                    move || {
+                        let body = body.clone();
+                        async move { ([("content-type", "application/json")], body) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/products",
+                post(|| async {
+                    (
+                        [("content-type", "application/json")],
+                        json!({"id": "prod_act_pro"}).to_string(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/prices",
+                post({
+                    let price_id = pro_price.clone();
+                    move || {
+                        let body = json!({"id": price_id}).to_string();
+                        async move { ([("content-type", "application/json")], body) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/subscriptions",
+                post({
+                    let body = sub_json.to_string();
+                    move || {
+                        let body = body.clone();
+                        async move { ([("content-type", "application/json")], body) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/invoices",
+                post(move || {
+                    *top_up_charges_route.lock().unwrap() += 1;
+                    async {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            [("content-type", "application/json")],
+                            json!({"error": {"type": "api_error", "message": "unexpected top-up invoice"}})
+                                .to_string(),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = StripeHandle::for_test(&format!("http://{addr}"));
+        let state = test_billing_state(pool.clone(), stripe.clone());
+        let admin = AuthUser {
+            user_id: format!("admin-{suffix}"),
+            org_id: None,
+            is_admin: true,
+            via_api_key: false,
+        };
+
+        // Observe the very first `credit_changes` notice emitted while activation
+        // is running, proving the $100 cycle allowance already exists before
+        // `clear_pending_plan` wakes settlement.
+        let mut pg_listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .unwrap();
+        pg_listener
+            .listen(crate::credit_changes::CHANNEL)
+            .await
+            .unwrap();
+        let watcher = tokio::spawn({
+            let pool = pool.clone();
+            let stripe = stripe.clone();
+            let org_id = org_id.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    let notice = tokio::time::timeout_at(deadline, pg_listener.try_recv())
+                        .await
+                        .expect("activation notifies credit_changes")
+                        .unwrap()
+                        .expect("listener connection stays open");
+                    if notice.payload() == org_id {
+                        let allowance = active_allowance(&pool, &org_id).await.unwrap();
+                        let settlement = crate::credit::settle_organization(
+                            &pool,
+                            &stripe,
+                            CreditEnforcement::On,
+                            &org_id,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        return (allowance.granted_nano_usd, settlement);
+                    }
+                }
+            }
+        });
+
+        let activated = activate_pending_plan(&state, &admin, &org_id)
+            .await
+            .expect("activate_pending_plan should succeed");
+        assert_eq!(activated.plan, "pro");
+        assert_eq!(activated.status, "active");
+        assert!(!activated.payment_action_required);
+
+        let (granted_on_first_notice, first_settlement) = watcher.await.unwrap();
+        assert_eq!(
+            granted_on_first_notice, 100_000_000_000,
+            "cycle allowance must exist before pending_plan clears and wakes settlement"
+        );
+        assert_eq!(first_settlement, crate::credit::Settlement::Funded);
+
+        let settlement = crate::credit::settle_organization(
+            &pool,
+            &stripe,
+            CreditEnforcement::On,
+            &org_id,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(settlement, crate::credit::Settlement::Funded);
+        assert_eq!(
+            *top_up_charges.lock().unwrap(),
+            0,
+            "activating a reserved Pro plan must never create a $20 top-up invoice"
+        );
+        let cleared: Option<String> =
+            sqlx::query_scalar("SELECT pending_plan FROM organizations WHERE id = $1")
+                .bind(&org_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cleared, None);
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        server.abort();
+    }
 }
