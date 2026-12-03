@@ -1841,7 +1841,7 @@ import sys
 rendered, local_image = sys.argv[1:]
 path = Path(rendered)
 text = path.read_text()
-public_image = "ghcr.io/noeljackson/agent-sandbox-controller@sha256:b00759b0efbf2c654078d30573d3830841d8cbe7896655704bc8268948d72177"
+public_image = "ghcr.io/noeljackson/agent-sandbox-controller@sha256:347d4719a66c968957fa8169dd1dc9f7524c6e7384939448c42618874e4963da"
 pattern = re.compile(rf"(?m)^(?P<indent>[ ]*)image: {re.escape(public_image)}$")
 
 def replace(match: re.Match[str]) -> str:

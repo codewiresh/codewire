@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-EXPECTED_SOURCE='c94d9c62aef662d8445fbce487d9b1c889ed7ff6'
-EXPECTED_IMAGE='ghcr.io/noeljackson/agent-sandbox-controller@sha256:b00759b0efbf2c654078d30573d3830841d8cbe7896655704bc8268948d72177'
+EXPECTED_SOURCE='4ff1a705c0bc9956dbac716133ff7e2cefecaee7'
+EXPECTED_IMAGE='ghcr.io/noeljackson/agent-sandbox-controller@sha256:347d4719a66c968957fa8169dd1dc9f7524c6e7384939448c42618874e4963da'
 
 actual_source="$(awk '/AGENT_SANDBOX_SHA:/ {print $2; exit}' "$ROOT/.gitea/workflows/ci.yaml")"
 if [ "$actual_source" != "$EXPECTED_SOURCE" ]; then

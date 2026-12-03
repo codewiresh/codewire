@@ -354,6 +354,141 @@ fn the_bind_trigger_needs_converged_labels_and_started_containers_not_readiness(
 }
 
 #[test]
+fn warm_adoption_is_bind_ready_once_inline_pod_labels_land_before_sandbox_status_advances() {
+    let mut warm_opts = opts();
+    warm_opts.operation_generation = 1;
+
+    let evaluate = |claim: Value, sandbox: Value, pod: Value, current_opts: &ClaimOpts| {
+        runtime_bind_ready(
+            &serde_json::from_value(claim).unwrap(),
+            &serde_json::from_value(sandbox).unwrap(),
+            &serde_json::from_value(pod).unwrap(),
+            current_opts,
+        )
+    };
+
+    let warm_claim = || {
+        let mut c = claim(1);
+        c["spec"]["warmPoolRef"] = json!({ "name": "cw-pool-500m-1024mi-5gi-01234567" });
+        c["status"]["conditions"][0]["status"] = json!("False");
+        c["status"]["conditions"][0]["reason"] = json!("SandboxUpdatePending");
+        c
+    };
+    let warm_sandbox = || {
+        let mut s = sandbox(1);
+        s["metadata"]["generation"] = json!(2);
+        s["metadata"]["labels"][crate::sandbox::warm_pool::LAUNCH_TYPE_LABEL] = json!("warm");
+        // SandboxReconciler has not bumped observedGeneration from 1 -> 2 yet.
+        s["status"]["conditions"][0]["observedGeneration"] = json!(1);
+        s
+    };
+
+    // Fresh warm-pool adoption with inline Pod labels already landed is
+    // bind-ready without waiting for SandboxReconciler's status patch, while
+    // runtime_identity_converged still waits for observedGeneration == 2.
+    assert!(evaluate(
+        warm_claim(),
+        warm_sandbox(),
+        started_pod(1),
+        &warm_opts
+    ));
+    assert!(!runtime_identity_converged(
+        &serde_json::from_value(warm_claim()).unwrap(),
+        &serde_json::from_value(warm_sandbox()).unwrap(),
+        &serde_json::from_value(started_pod(1)).unwrap(),
+        &warm_opts,
+    ));
+
+    // Negative proofs: every precondition is required.
+    // 1. Non-first generation (restart/recreate/spec drift) must wait on observedGeneration.
+    let mut gen2_opts = opts();
+    gen2_opts.operation_generation = 2;
+    let mut c2 = claim(2);
+    c2["spec"]["warmPoolRef"] = json!({ "name": "cw-pool-500m-1024mi-5gi-01234567" });
+    let mut s2 = sandbox(2);
+    s2["metadata"]["generation"] = json!(3);
+    s2["metadata"]["labels"][crate::sandbox::warm_pool::LAUNCH_TYPE_LABEL] = json!("warm");
+    s2["status"]["conditions"][0]["observedGeneration"] = json!(2);
+    assert!(!evaluate(c2, s2, started_pod(2), &gen2_opts));
+
+    // 2. Claim without warmPoolRef (cold create) or with a non-canonical
+    //    warm-pool name must wait on observedGeneration.
+    let mut cold_claim = warm_claim();
+    cold_claim["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("warmPoolRef");
+    assert!(!evaluate(
+        cold_claim,
+        warm_sandbox(),
+        started_pod(1),
+        &warm_opts
+    ));
+    let mut non_canonical_pool_claim = warm_claim();
+    non_canonical_pool_claim["spec"]["warmPoolRef"] = json!({ "name": "warm-pool-abc123" });
+    assert!(!evaluate(
+        non_canonical_pool_claim,
+        warm_sandbox(),
+        started_pod(1),
+        &warm_opts
+    ));
+
+    // 3. Sandbox without launch-type=warm must wait on observedGeneration.
+    let mut cold_sandbox = warm_sandbox();
+    cold_sandbox["metadata"]["labels"][crate::sandbox::warm_pool::LAUNCH_TYPE_LABEL] =
+        json!("cold");
+    assert!(!evaluate(
+        warm_claim(),
+        cold_sandbox,
+        started_pod(1),
+        &warm_opts
+    ));
+
+    // 4. Suspended Sandbox must be refused.
+    let mut suspended = warm_sandbox();
+    suspended["spec"]["operatingMode"] = json!("Suspended");
+    assert!(!evaluate(
+        warm_claim(),
+        suspended,
+        started_pod(1),
+        &warm_opts
+    ));
+
+    // 5. Prior Ready condition not True or observedGeneration == 0 must be refused.
+    let mut not_ready_sb = warm_sandbox();
+    not_ready_sb["status"]["conditions"][0]["status"] = json!("False");
+    assert!(!evaluate(
+        warm_claim(),
+        not_ready_sb,
+        started_pod(1),
+        &warm_opts
+    ));
+
+    let mut zero_obs = warm_sandbox();
+    zero_obs["status"]["conditions"][0]["observedGeneration"] = json!(0);
+    assert!(!evaluate(
+        warm_claim(),
+        zero_obs,
+        started_pod(1),
+        &warm_opts
+    ));
+
+    // 6. Pod still missing the environment's identity labels must be refused
+    //    (preserves EgressService.Admit NotLabelledForItsBinding).
+    let mut unlabelled_pod = started_pod(1);
+    unlabelled_pod["metadata"]["labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove(super::super::LABEL_ENV_ID);
+    assert!(!evaluate(
+        warm_claim(),
+        warm_sandbox(),
+        unlabelled_pod,
+        &warm_opts
+    ));
+}
+
+#[test]
 fn restoring_standard_workspace_is_bind_ready_while_startup_probe_waits_on_rebind() {
     let evaluate = |claim: Value, sandbox: Value, pod: Value| {
         runtime_bind_ready(

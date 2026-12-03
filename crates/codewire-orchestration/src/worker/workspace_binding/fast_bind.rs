@@ -131,10 +131,12 @@ pub(crate) async fn bind_before_ready(
     bind_before_ready_with(runtime, cfg, authority, states, FastBindContext::default()).await
 }
 
-/// Adaptive poll intervals right after adoption while `SandboxReconciler`
-/// patches Pod labels and bumps `Sandbox.status.observedGeneration`. Tight
-/// early steps catch convergence without a 10–25 ms blind sleep or throwaway
-/// watch stream per retry, while backing off cleanly if a Pod is still booting.
+/// Adaptive poll intervals right after warm adoption while
+/// `SandboxClaimReconciler`'s inline `PATCH Pod` (or `SandboxReconciler`'s
+/// fallback convergence) lands. Tight early steps catch the concurrent Pod
+/// label patch in one `observe_known` round trip without paying an extra
+/// `wait_member_change` Pod GET, while backing off cleanly if a Pod is still
+/// booting.
 const POST_ADOPTION_FAST_POLLS: [std::time::Duration; 6] = [
     std::time::Duration::from_millis(2),
     std::time::Duration::from_millis(3),
@@ -143,6 +145,10 @@ const POST_ADOPTION_FAST_POLLS: [std::time::Duration; 6] = [
     std::time::Duration::from_millis(10),
     std::time::Duration::from_millis(15),
 ];
+
+/// How long after adoption first names a Sandbox to use tight adaptive sleeps
+/// while waiting for the concurrent inline `PATCH Pod` to land.
+const POST_ADOPTION_INLINE_PATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(60);
 
 /// Fast-path post-commit notifications delivered right after `write_binding`
 /// commits so the access probe and parked `BindWorkspace` wake in order.
@@ -338,6 +344,7 @@ pub(crate) async fn bind_before_ready_with(
     let mut cached_env = fast.seed_env.take();
     let mut cached_backend = fast.seed_backend.take();
     let mut known_runtime_name: Option<String> = None;
+    let mut adopted_at: Option<tokio::time::Instant> = None;
     let mut post_adoption_polls: usize = 0;
     loop {
         let mut observed = None;
@@ -393,6 +400,9 @@ pub(crate) async fn bind_before_ready_with(
                     .as_deref()
                     .filter(|n| !n.is_empty())
             {
+                if known_runtime_name.is_none() {
+                    adopted_at = Some(tokio::time::Instant::now());
+                }
                 known_runtime_name = Some(name.to_owned());
             }
 
@@ -466,77 +476,93 @@ pub(crate) async fn bind_before_ready_with(
             observed = read.ok().map(|observation| (claim.placement, observation));
         }
 
-        let waited = started.elapsed();
-        match observed {
-            Some((placement, observation)) if waited >= EARLY_BIND_FAST_WINDOW => {
+        wait_after_early_bind_observe(
+            runtime,
+            authority.environment_id(),
+            observed,
+            started.elapsed(),
+            adopted_at,
+            &mut post_adoption_polls,
+        )
+        .await;
+    }
+}
+
+async fn wait_after_early_bind_observe(
+    runtime: &dyn RuntimeDriver,
+    environment_id: &str,
+    observed: Option<(
+        crate::runtime::Placement,
+        crate::runtime::RuntimeObservation,
+    )>,
+    waited: std::time::Duration,
+    adopted_at: Option<tokio::time::Instant>,
+    post_adoption_polls: &mut usize,
+) {
+    match observed {
+        Some((placement, observation)) if waited >= EARLY_BIND_FAST_WINDOW => {
+            runtime
+                .wait_member_change(
+                    &placement,
+                    &observation,
+                    EARLY_BIND_FAST_POLL,
+                    EARLY_BIND_POLL,
+                )
+                .await;
+        }
+        Some((placement, observation)) => {
+            let pod_labeled = observation
+                .member
+                .labels
+                .get(crate::sandbox::LABEL_ENV_ID)
+                .map(String::as_str)
+                == Some(environment_id);
+            let since_adoption = adopted_at.map(|instant| instant.elapsed());
+            if since_adoption.is_some_and(|elapsed| {
+                elapsed < POST_ADOPTION_INLINE_PATCH_WINDOW
+                    || (pod_labeled && elapsed < std::time::Duration::from_millis(200))
+            }) {
+                let delay = POST_ADOPTION_FAST_POLLS
+                    [(*post_adoption_polls).min(POST_ADOPTION_FAST_POLLS.len() - 1)];
+                *post_adoption_polls = post_adoption_polls.saturating_add(1);
+                tokio::time::sleep(delay).await;
+            } else if adopted_at.is_some()
+                && !pod_labeled
+                && observation.has_member_revision()
+                && waited < std::time::Duration::from_millis(500)
+            {
                 runtime
                     .wait_member_change(
                         &placement,
                         &observation,
-                        EARLY_BIND_FAST_POLL,
-                        EARLY_BIND_POLL,
+                        std::time::Duration::from_millis(5),
+                        std::time::Duration::from_millis(250),
                     )
                     .await;
-            }
-            Some((placement, observation)) => {
-                // Once adoption has named a Sandbox, watch the Pod directly
-                // while its environment-id label is still missing so we wake
-                // the millisecond `SandboxReconciler`'s `PATCH Pod` lands
-                // without burning `observe_known` GETs. Once the label has
-                // landed (only `Sandbox.status.observedGeneration` lagging by
-                // a few ms), short adaptive retries catch convergence without
-                // opening another watch stream.
-                let pod_labeled = observation
-                    .member
-                    .labels
-                    .get(crate::sandbox::LABEL_ENV_ID)
-                    .map(String::as_str)
-                    == Some(authority.environment_id());
-                if known_runtime_name.is_some()
-                    && !pod_labeled
-                    && observation.has_member_revision()
-                    && waited < std::time::Duration::from_millis(500)
-                {
-                    runtime
-                        .wait_member_change(
-                            &placement,
-                            &observation,
-                            std::time::Duration::from_millis(5),
-                            std::time::Duration::from_millis(250),
-                        )
-                        .await;
-                } else if known_runtime_name.is_some()
-                    && waited < std::time::Duration::from_millis(200)
-                {
-                    let delay = POST_ADOPTION_FAST_POLLS
-                        [post_adoption_polls.min(POST_ADOPTION_FAST_POLLS.len() - 1)];
-                    post_adoption_polls = post_adoption_polls.saturating_add(1);
-                    tokio::time::sleep(delay).await;
-                } else if waited < std::time::Duration::from_millis(500) {
-                    let window = std::time::Duration::from_millis(25);
-                    tokio::select! {
-                        () = runtime.wait_claim_change(&placement, &observation, window) => {}
-                        () = runtime.wait_member_change(
-                            &placement,
-                            &observation,
-                            std::time::Duration::from_millis(10),
-                            window,
-                        ) => {}
-                    }
-                } else {
-                    runtime
-                        .wait_claim_change(&placement, &observation, EARLY_BIND_FAST_POLL)
-                        .await;
+            } else if waited < std::time::Duration::from_millis(500) {
+                let window = std::time::Duration::from_millis(25);
+                tokio::select! {
+                    () = runtime.wait_claim_change(&placement, &observation, window) => {}
+                    () = runtime.wait_member_change(
+                        &placement,
+                        &observation,
+                        std::time::Duration::from_millis(10),
+                        window,
+                    ) => {}
                 }
+            } else {
+                runtime
+                    .wait_claim_change(&placement, &observation, EARLY_BIND_FAST_POLL)
+                    .await;
             }
-            None => {
-                let sleep = if waited < std::time::Duration::from_millis(500) {
-                    std::time::Duration::from_millis(20)
-                } else {
-                    early_bind_poll(waited)
-                };
-                tokio::time::sleep(sleep).await;
-            }
+        }
+        None => {
+            let sleep = if waited < std::time::Duration::from_millis(500) {
+                std::time::Duration::from_millis(20)
+            } else {
+                early_bind_poll(waited)
+            };
+            tokio::time::sleep(sleep).await;
         }
     }
 }
