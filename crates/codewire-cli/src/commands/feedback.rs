@@ -188,7 +188,7 @@ fn placement_label(placement: FeedbackPlacement) -> Option<&'static str> {
 #[derive(Debug)]
 enum Sender {
     SignedIn {
-        platform: config::ResolvedPlatformConfig,
+        platform: Box<config::ResolvedPlatformConfig>,
         /// The account as the user knows it.
         account: String,
         /// The current organization's ID and name, when there is one.
@@ -331,7 +331,7 @@ async fn resolve_sender(
         format!("the API key in {}", config::CODEWIRE_API_KEY_ENV)
     };
     Ok(Sender::SignedIn {
-        platform,
+        platform: Box::new(platform),
         account,
         organization,
     })
@@ -659,12 +659,12 @@ mod tests {
     #[test]
     fn a_signed_in_sender_sends_its_current_organization() {
         let sender = Sender::SignedIn {
-            platform: config::ResolvedPlatformConfig::static_token(
+            platform: Box::new(config::ResolvedPlatformConfig::static_token(
                 "https://codewire.example",
                 "cw_synthetic",
                 false,
                 None,
-            ),
+            )),
             account: "alice@example.test".into(),
             organization: Some(("org-1".into(), "Acme".into())),
         };

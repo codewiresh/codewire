@@ -167,6 +167,39 @@ pub(crate) async fn handle_whoami_command(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
+    if let Some(socket) = platform.sandbox_api_socket.as_deref() {
+        let context = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
+        let env_client = EnvironmentClient::new(&platform)?;
+        let environment = env_client
+            .get_environment(&context.org_id, &context.environment_id)
+            .await
+            .context("verify sandbox identity with platform API")?;
+        match args.output {
+            OutputFormat::Json => {
+                let json = serde_json::json!({
+                    "kind": "sandbox",
+                    "environment_id": context.environment_id,
+                    "environment_name": environment.name,
+                    "org_id": context.org_id,
+                    "server_url": context.server_url,
+                    "capabilities": context.capabilities,
+                    "socket": socket.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            }
+            OutputFormat::Text => {
+                println!(
+                    "{}",
+                    crate::sandbox_api_client::format_sandbox_whoami_text(
+                        &context,
+                        environment.name.as_deref(),
+                        socket,
+                    )
+                );
+            }
+        }
+        return Ok(());
+    }
     let user =
         current_platform_user(&codewire_client(&platform)?, &platform.oauth_client()?).await?;
     print_platform_user(&user, &platform, args.output)
@@ -250,8 +283,24 @@ pub(crate) async fn resolve_platform_context(
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
     let organization_client = organization_client(&platform)?;
-    let orgs = organization_client.list_orgs().await.context("list orgs")?;
-    let org_id = current_org_id(&platform, &orgs)?;
+    let org_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
+        match platform
+            .default_org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => {
+                crate::sandbox_api_client::fetch_sandbox_self_context(socket)
+                    .await?
+                    .org_id
+            }
+        }
+    } else {
+        let orgs = organization_client.list_orgs().await.context("list orgs")?;
+        current_org_id(&platform, &orgs)?
+    };
     Ok((
         org_id,
         organization_client,

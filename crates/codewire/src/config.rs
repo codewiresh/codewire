@@ -1,6 +1,8 @@
 mod deployment_ca;
 
 use std::env;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use connectrpc::{ErrorCode, Protocol};
@@ -25,6 +27,8 @@ pub struct ClientConfig {
     unary_timeout: Duration,
     user_agent: Option<HeaderValue>,
     deployment_trust: Option<DeploymentTrust>,
+    #[cfg(unix)]
+    unix_socket: Option<PathBuf>,
 }
 
 impl ClientConfig {
@@ -62,6 +66,8 @@ impl ClientConfig {
             unary_timeout: DEFAULT_UNARY_TIMEOUT,
             user_agent: None,
             deployment_trust: None,
+            #[cfg(unix)]
+            unix_socket: None,
         })
     }
 
@@ -114,6 +120,20 @@ impl ClientConfig {
 
     pub fn deployment_ca(&self) -> Option<&DeploymentCa> {
         self.deployment_trust.as_ref().map(DeploymentTrust::ca)
+    }
+
+    /// Route Connect/gRPC requests over a local Unix domain socket using HTTP/2
+    /// prior knowledge (`h2c`), omitting client-side `Authorization` headers
+    /// when host `pod-runtime` injects authentication (#6978).
+    #[cfg(unix)]
+    pub fn with_unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.unix_socket = Some(path.into());
+        self
+    }
+
+    #[cfg(unix)]
+    pub fn unix_socket(&self) -> Option<&Path> {
+        self.unix_socket.as_deref()
     }
 
     /// The HTTP client builder every client of this deployment starts from.

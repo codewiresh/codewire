@@ -17,6 +17,7 @@ use codewire_server_core::connect::{auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 
+use super::sandbox_self::resolve_self_read_caller;
 use crate::api::ApiState;
 use crate::api::environments::EnvironmentPort;
 use crate::api::ports::{CreatePortBody, create_port_core, delete_port_core, list_ports_core};
@@ -37,10 +38,12 @@ impl PortService for PortConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, ListPortsRequest>,
     ) -> ServiceResult<ListPortsResponse> {
-        let user = auth_user(&ctx)?.clone();
         let request = request.view();
         validate_pagination(request.page_token).map_err(|error| rpc_app_error(&error, &ctx))?;
-        let ports = list_ports_core(&self.state, &user, request.org_id, request.environment_id)
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, request.org_id, request.environment_id)
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let ports = list_ports_core(&self.state, &user, &org_id, &environment_id)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?
             .into_iter()

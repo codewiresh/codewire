@@ -39,6 +39,7 @@ use crate::setup_pack::{
 use crate::workspace::ensure_empty_state_disk;
 use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 
+mod api_proxy;
 mod baked_catalog;
 mod guest_log;
 mod hibernate;
@@ -46,6 +47,7 @@ mod hosted;
 mod oci_pull;
 mod suspend;
 mod tailnet;
+pub use api_proxy::bind_host_api_proxy_listener;
 pub use baked_catalog::prepare_baked_catalog;
 use codewire_vmm_guest_probe::image_disk::BuildId;
 pub use hosted::HostedPaths;

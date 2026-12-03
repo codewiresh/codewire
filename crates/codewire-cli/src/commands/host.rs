@@ -894,7 +894,7 @@ pub(crate) async fn handle_host_environment_command(
     command: &EnvCommand,
 ) -> anyhow::Result<bool> {
     let requested = match command {
-        EnvCommand::Info(a) => Some(a.environment.as_str()),
+        EnvCommand::Info(a) => a.environment.as_deref(),
         EnvCommand::Report(a) => Some(a.environment.as_str()),
         EnvCommand::Start(EnvStartArgs { target: a, .. })
         | EnvCommand::Stop(a)

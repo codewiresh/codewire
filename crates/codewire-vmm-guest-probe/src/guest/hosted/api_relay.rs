@@ -1,0 +1,196 @@
+//! Guest-init Unix-socket byte splice for the host-side `pod-runtime` sandbox
+//! API proxy (#6978, `docs/dev/SANDBOX-API-AUTH.md`).
+//!
+//! Workspace containers deny `AF_VSOCK` via seccomp. Guest PID 1 listens on a
+//! private `0600` Unix socket owned by the workspace user, bind-mounted
+//! read-only at `/codewire/run/cw-api.sock`, and splices each accepted stream
+//! directly to [`HOSTED_API_PROXY_VSOCK_PORT`] (`7785`) without parsing HTTP
+//! or holding any credentials.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixListener;
+use tokio::sync::Semaphore;
+use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+
+use super::{HOSTED_RUN_PATH, create_owned_dir};
+use crate::guest::lchown;
+use crate::hosted_control::{
+    HOSTED_API_PROXY_MAX_CONNS, HOSTED_API_PROXY_VSOCK_PORT, HOSTED_INGRESS_CONNECT,
+    HOSTED_INGRESS_IDLE, join_until_idle,
+};
+
+/// Guest-side directory holding the API proxy socket (`0700`, owned by the
+/// workspace user).
+pub(super) const HOSTED_API_DIR: &str = "/run/codewire/hosted/api";
+/// Guest-side socket path bind-mounted read-only at
+/// [`codewire_daemon_proto::HOSTED_API_PROXY_SOCKET`].
+pub(super) const HOSTED_API_SOCKET_PATH: &str = "/run/codewire/hosted/api/cw-api.sock";
+/// Mountpoint placeholder file created inside [`HOSTED_RUN_PATH`] so runc can
+/// bind-mount [`HOSTED_API_SOCKET_PATH`] read-only onto `/codewire/run/cw-api.sock`.
+const CONTAINER_RUN_MOUNTPOINT_NAME: &str = "cw-api.sock";
+
+/// Starts the API proxy relay thread for the workspace user and waits until
+/// the socket exists with `0600` ownership before the container starts.
+pub(super) fn start(uid: u32, gid: u32) -> Result<()> {
+    create_owned_dir(Path::new(HOSTED_API_DIR), uid, gid)?;
+    match fs::remove_file(HOSTED_API_SOCKET_PATH) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(error).context("remove stale hosted API proxy socket");
+        }
+        _ => {}
+    }
+    ensure_mountpoint_file(Path::new(HOSTED_RUN_PATH).join(CONTAINER_RUN_MOUNTPOINT_NAME))?;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    std::thread::Builder::new()
+        .name("codewire-hosted-api-relay".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    // The waiting side reports the failure.
+                    let _ = ready_tx.send(Err(error.into()));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let listener = match bind_owned_socket(Path::new(HOSTED_API_SOCKET_PATH), uid, gid)
+                {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        // As above.
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                // The receiver waits for exactly this one message.
+                let _ = ready_tx.send(Ok(()));
+                serve(listener, HOSTED_API_PROXY_MAX_CONNS, dial_host_api_proxy).await;
+            });
+        })
+        .context("spawn the hosted API proxy relay")?;
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .context("wait for the hosted API proxy relay")??;
+    Ok(())
+}
+
+fn ensure_mountpoint_file(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create mountpoint parent {}", parent.display()))?;
+    }
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(error)
+                .with_context(|| format!("remove stale mountpoint {}", path.display()));
+        }
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("create mountpoint {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict mountpoint mode {}", path.display()))?;
+    Ok(())
+}
+
+fn bind_owned_socket(socket_path: &Path, uid: u32, gid: u32) -> Result<UnixListener> {
+    let listener =
+        UnixListener::bind(socket_path).context("bind the hosted API proxy relay socket")?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .context("restrict hosted API proxy relay socket mode")?;
+    lchown(socket_path, uid, gid)?;
+    Ok(listener)
+}
+
+async fn dial_host_api_proxy() -> io::Result<VsockStream> {
+    VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, HOSTED_API_PROXY_VSOCK_PORT)).await
+}
+
+async fn serve<D, F, S>(listener: UnixListener, max_conns: usize, dial: D)
+where
+    D: Fn() -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = io::Result<S>> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_conns));
+    let dial = Arc::new(dial);
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            // An accept error such as EMFILE would otherwise spin.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            // Cap exceeded: refuse immediately rather than queueing unbounded connections.
+            drop(stream);
+            continue;
+        };
+        let dial = Arc::clone(&dial);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(upstream)) = tokio::time::timeout(HOSTED_INGRESS_CONNECT, dial()).await
+            else {
+                return;
+            };
+            // Connection close or idle timeout ends the relay cleanly.
+            let _ = join_until_idle(stream, upstream, HOSTED_INGRESS_IDLE).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn api_relay_splices_bytes_bidirectionally() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client_sock = dir.path().join("cw-api.sock");
+        let upstream_sock = dir.path().join("host-7785.sock");
+
+        let upstream_listener = UnixListener::bind(&upstream_sock).expect("bind upstream");
+        let echo_task = tokio::spawn(async move {
+            let (mut conn, _) = upstream_listener.accept().await.expect("accept upstream");
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).await.expect("read upstream");
+            conn.write_all(&buf[..n]).await.expect("write upstream");
+            conn.shutdown().await.expect("shutdown upstream");
+        });
+
+        let relay_listener = UnixListener::bind(&client_sock).expect("bind relay");
+        let target = upstream_sock.clone();
+        let relay_task = tokio::spawn(serve(relay_listener, 4, move || {
+            let target = target.clone();
+            async move { UnixStream::connect(target).await }
+        }));
+
+        let mut client = UnixStream::connect(&client_sock).await.expect("connect");
+        client.write_all(b"hello-vsock-7785").await.expect("write");
+        client.shutdown().await.expect("shutdown");
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await.expect("read");
+        assert_eq!(echoed, b"hello-vsock-7785");
+
+        echo_task.await.expect("echo task");
+        relay_task.abort();
+    }
+}

@@ -341,6 +341,17 @@ impl WorkspaceBindingService for ScriptedService {
             }),
         }
     }
+
+    async fn issue_sandbox_api_token(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::IssueSandboxApiTokenRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::IssueSandboxApiTokenResponse> {
+        Err(ConnectError::unimplemented("unused in test"))
+    }
 }
 
 struct Fixture {

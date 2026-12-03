@@ -1,0 +1,152 @@
+# Sandbox API authentication (`cw` inside a Sandbox)
+
+A hosted `standard` Sandbox lets `cw` (and official SDKs) authenticate to the
+Codewire control plane over `/codewire/run/cw-api.sock` without placing any user
+credential or bearer token inside the untrusted guest VM (#6978). The contract is
+in [dev/SANDBOX-API-AUTH.md](../dev/SANDBOX-API-AUTH.md). The format is in
+[README.md](README.md).
+
+## Where it stands
+
+Updated 2026-12-03. All 5 Phase 1 journeys observed working on local Kind
+(`standard` Cloud Hypervisor microVM Sandboxes, kernel `6.18.48-codewire4`,
+`CODEWIRE_SANDBOX_API_AUTH_ENABLED=true`, commit `2f56d1935e` + SQL/pod-binding
+follow-up). Dev and Production not yet observed.
+
+| ID | Slice | Kind | Dev | Production |
+| --- | --- | --- | --- | --- |
+| `sandbox-api-self-read` | #6978 | observed 2026-12-03 | not yet observed | not yet observed |
+| `sandbox-api-no-token-in-guest` | #6978 | observed 2026-12-03 | not yet observed | not yet observed |
+| `sandbox-api-locked-egress` | #6978 | observed 2026-12-03 | not yet observed | not yet observed |
+| `sandbox-api-fail-closed` | #6978 | observed 2026-12-03 | not yet observed | not yet observed |
+| `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | not yet observed | not yet observed |
+
+## Before the walk
+
+- The target cluster runs `CODEWIRE_SANDBOX_API_AUTH_ENABLED=true` and creates
+  hosted Sandboxes on the `standard` runtime profile.
+- Create two running `standard` Sandboxes in the same organization: `A` (default
+  `open` egress) and `B` (a sibling Sandbox used to verify cross-sandbox refusal),
+  plus a third `standard` Sandbox `C` with the `locked` egress policy.
+
+## 1. `sandbox-api-self-read`: `cw whoami`, `cw info`, and `cw ports` work inside `A` with no login
+
+- **Entry points:** `cw whoami`, `cw whoami --output json`, `cw info`,
+  `cw info --output json`, `cw ports` inside `A`.
+- **States to exercise:** No `CODEWIRE_API_KEY`, no `~/.config/cw/credentials.json`
+  inside `A`; both text and `--output json` output.
+- **Driving it:**
+  1. Inside `A`: run `cw whoami` and `cw whoami --output json`.
+  2. Inside `A`: run `cw info` (no `ENV` argument) and `cw info "$A_ID"`.
+  3. Inside `A`: run `cw ports "$A_ID"`.
+- **Proof:** `cw whoami` reports `A`'s environment ID, name, organization ID,
+  server URL, and `self-read` capability (exit `0`). `cw info` prints `A`'s live
+  state (`running`), runtime, and egress status (exit `0`). `cw ports` exits `0`.
+- **Gotchas:** Ensure `~/.config/cw` is absent inside `A` so saved host logins
+  cannot mask the UDS path.
+- **Observed:** Kind 2026-12-03 (`standard` Sandbox `cw-auth-a`, no `~/.config/cw`
+  or `CODEWIRE_API_KEY`): `cw whoami`, `cw whoami --output json`, `cw info`
+  (omitted `ENV`), `cw info "$A_ID"`, and `cw ports "$A_ID"` all exited `0` and
+  reported `A`'s live identity (`self-read` over `/codewire/run/cw-api.sock`),
+  `State: running`, `Isolation: standard`, and `Egress: enforced`. Dev/Prod: not
+  yet observed.
+
+## 2. `sandbox-api-no-token-in-guest`: no bearer token exists inside the guest VM and SSH refuses socket forwarding
+
+- **Entry points:** guest filesystem/env inspection inside `A`, `stat`, and SSH
+  `-L` Unix-socket forward test.
+- **States to exercise:** Running `standard` Sandbox `A`.
+- **Driving it:**
+  1. Inside `A`: `stat -c '%a %u' /codewire/run/cw-api.sock` shows `600 1000`.
+  2. Inside `A`: `env | grep -i cwsb_` and searching `/codewire/run` / `/tmp` /
+     `/home/codewire` finds zero `cwsb_` tokens.
+  3. Attempt to forward `/codewire/run/cw-api.sock` over SSH (`-L`).
+- **Proof:** Zero `cwsb_` material anywhere in guest env/filesystem; SSH rejects
+  forwarding `/codewire/run/cw-api.sock` as a platform socket.
+- **Gotchas:** Do not confuse the Pod's projected K8s SA token used by existing
+  `cw __hosted-daemon` features with `cwsb_` — `cwsb_` must never exist inside
+  the guest VM.
+- **Observed:** Kind 2026-12-03 (`standard` Sandbox `cw-auth-a`):
+  `stat -c '%a %u' /codewire/run/cw-api.sock` printed `600 1000`; `env` and
+  recursive search of `/codewire/run`, `/tmp`, `/home/codewire`, `/run` found
+  `0` `cwsb_` matches; OpenSSH `-L <local>:/codewire/run/cw-api.sock` via
+  `cw --cloud shell --stdio` failed with
+  `administratively prohibited: "/codewire/run/cw-api.sock" is in /codewire, the platform's own directory; forwarding cannot reach it`.
+  Dev/Prod: not yet observed.
+
+## 3. `sandbox-api-locked-egress`: in-sandbox `cw` keeps working under `locked` egress
+
+- **Entry points:** `cw whoami` and `cw info` inside `locked` Sandbox `C`, plus
+  an outbound internet check (`curl https://example.com`) and a disallowed proxy
+  path check on `/codewire/run/cw-api.sock`.
+- **States to exercise:** `standard` Sandbox `C` with `locked` egress policy.
+- **Driving it:**
+  1. Inside `C`: verify `curl -sS https://example.com` fails (egress locked).
+  2. Inside `C`: run `cw whoami` and `cw info` — both succeed (exit `0`).
+  3. Inside `C`: send `GET /` and `POST /codewire.admin.v1.AdminService/GetOverview`
+     directly over `/codewire/run/cw-api.sock` with `curl --unix-socket`.
+- **Proof:** `cw whoami` and `cw info` succeed under `locked`; direct non-v1
+  paths on `/codewire/run/cw-api.sock` are rejected with HTTP `403` by
+  `pod-runtime`.
+- **Gotchas:** Verify `cw info` reports `Egress: enforced` and `locked`.
+- **Observed:** Kind 2026-12-03 (`standard` Sandbox `cw-auth-c-locked`,
+  `--policy locked`): `curl -fsS --max-time 8 https://example.com` failed
+  (exit `6`); `cw whoami` and `cw info` exited `0` reporting
+  `NetworkPolicy: locked · enforced` and `Egress: enforced`; direct
+  `GET /` and `POST /codewire.admin.v1.AdminService/GetOverview` over
+  `/codewire/run/cw-api.sock` both returned HTTP `403`
+  (`{"code":"permission_denied","message":"path not allowed on sandbox API socket"}`).
+  Dev/Prod: not yet observed.
+
+## 4. `sandbox-api-fail-closed`: sibling sandboxes, org listing, API keys, and admin RPCs are refused
+
+- **Entry points:** `cw info B`, `cw ls`, `cw api-keys create`, and direct
+  header-smuggling checks over `/codewire/run/cw-api.sock` inside `A`.
+- **States to exercise:** Every non-self or privileged operation from inside `A`.
+- **Driving it:**
+  1. Inside `A`: `cw info "$B_ID"` fails with permission denied (non-zero exit).
+  2. Inside `A`: `cw ls` fails with permission denied (non-zero exit).
+  3. Inside `A`: `cw api-keys create --name bad` fails with permission denied.
+  4. Inside `A`: send a forged `Authorization: Bearer fake` header over
+     `/codewire/run/cw-api.sock` to `GetEnvironment(B)` — `pod-runtime` strips it
+     and still refuses `B`.
+- **Proof:** Non-zero exit and `permission_denied` error on every non-self or
+  privileged RPC; `B`'s metadata is never returned.
+- **Gotchas:** Pass `B`'s ID directly so `cw` does not fail earlier on `ListEnvironments`.
+- **Observed:** Kind 2026-12-03 (`standard` Sandboxes `cw-auth-a` and sibling
+  `cw-auth-b`): inside `A`, `cw info "$B_ID"` exited `1` (`A sandbox token can only inspect its own sandbox`);
+  `cw --cloud ls` and `cw api-keys create bad` exited `1` refusing
+  `/codewire.v1.OrganizationService/ListOrganizations`; direct
+  `POST /codewire.v1.ApiKeyService/CreateApiKey` over `/codewire/run/cw-api.sock`
+  returned HTTP `403` (`SANDBOX_PERMISSION_DENIED`); forged
+  `Authorization: Bearer <valid OIDC token>` + `X-Codewire-User` targeting
+  `{"environmentId":"$B_ID"}` over `/codewire/run/cw-api.sock` was stripped by
+  `pod-runtime` and returned HTTP `403` (`SANDBOX_PERMISSION_DENIED`).
+  Dev/Prod: not yet observed.
+
+## 5. `sandbox-api-stop-revokes`: stopping or disabling the Sandbox revokes access immediately
+
+- **Entry points:** `cw stop A` from the host, plus control-plane token check
+  and `CODEWIRE_SANDBOX_API_AUTH_ENABLED=false` kill switch.
+- **States to exercise:** Live token before stop vs. immediately after stop.
+- **Driving it:**
+  1. Observe `cw whoami` succeeding inside `A`.
+  2. Stop `A` from the host (`cw stop A`).
+  3. Verify a token minted for `A`'s previous `operation_generation` is
+     immediately rejected (`401`/`403`) on `GetEnvironment(A)` even before its
+     5-minute `exp`.
+  4. Start `A` again; `cw whoami` inside `A` succeeds on the new generation.
+- **Proof:** Previous generation's token is rejected immediately after stop/start;
+  restarted `A` authenticates cleanly with a fresh token.
+- **Gotchas:** Test within the 5-minute TTL window so revocation is proven
+  rather than natural expiry.
+- **Observed:** Kind 2026-12-03 (`standard` Sandbox `cw-auth-a`): a `cwsb_`
+  token bound to active Pod UID `81e135a6-c958-4b83-8a70-315a1981a3a2` returned
+  HTTP `200` on `GetEnvironment(A)` before stop, immediately returned HTTP `401`
+  while stopped, and continued returning HTTP `401` after `cw --cloud start`
+  brought `A` back up on a new Pod UID (`d458cd63-6e0b-4f46-9078-c6dcc2ec6a82`)
+  well within the 5-minute TTL; `cw whoami` and `cw info` inside restarted `A`
+  exited `0` on the fresh Pod binding. Flipping
+  `CODEWIRE_SANDBOX_API_AUTH_ENABLED=false` immediately failed guest `cw whoami`
+  with `in-sandbox API authentication is not enabled for this sandbox`, and
+  restoring `true` recovered on the next call. Dev/Prod: not yet observed.

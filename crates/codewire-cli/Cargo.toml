@@ -78,9 +78,12 @@ rustix = { workspace = true, features = ["termios"] }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bytes = { workspace = true }
 # The hosted daemon's egress loop, its routing readback and its TUN (#4000).
 codewire-network-session = { workspace = true, features = ["hosted-guest", "hosted-routing"] }
 codewire-vmm-guest-probe = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }

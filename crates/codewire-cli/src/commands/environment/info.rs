@@ -260,15 +260,17 @@ pub(super) async fn platform_info(
     org_id: &str,
     args: EnvInfoArgs,
 ) -> anyhow::Result<()> {
-    let environment_id =
-        resolve_environment_id(environment_client, org_id, &args.environment).await?;
+    let env_ref = args.environment.as_deref().unwrap_or("self");
+    let environment_id = resolve_environment_id(environment_client, org_id, env_ref).await?;
     let environment = environment_client
         .get_environment(org_id, &environment_id)
         .await
         .context("get environment")?;
+    let sandbox_socket = crate::sandbox_api_client::discover_sandbox_api_socket(&OsEnv).is_some()
+        && config::Env::var(&OsEnv, config::CODEWIRE_API_KEY_ENV).is_none();
     // Managed conversations are read only while it runs and isn't suspended (#2982).
     #[cfg(unix)]
-    let attention = if idle_suspend::awake(&environment) {
+    let attention = if !sandbox_socket && idle_suspend::awake(&environment) {
         Some(
             super::super::sessions::agents::managed_attention(
                 globals,
@@ -286,16 +288,16 @@ pub(super) async fn platform_info(
     let attention: Option<()> = None;
     // Only text says what was refused; JSON reads `cw --cloud policy log`.
     let refused = match args.output {
-        OutputFormat::Text => {
+        OutputFormat::Text if !sandbox_socket => {
             super::super::policy::refusal_info_line(
                 globals,
                 org_id,
                 &environment_id,
-                environment.name.as_deref().unwrap_or(&args.environment),
+                environment.name.as_deref().unwrap_or(env_ref),
             )
             .await
         }
-        OutputFormat::Json => None,
+        _ => None,
     };
     print_env_info(
         &environment,

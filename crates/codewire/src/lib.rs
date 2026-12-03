@@ -1152,6 +1152,10 @@ impl CodewireClient {
     /// a supported public API.
     #[doc(hidden)]
     pub async fn auth_options(&self) -> Result<CallOptions, ClientError> {
+        #[cfg(unix)]
+        if self.config.unix_socket().is_some() {
+            return Ok(CallOptions::default());
+        }
         let token = self.bearer_token().await?;
         CallOptions::default()
             .try_with_header("authorization", token.authorization_header())

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
+from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -60,6 +60,9 @@ class WorkspaceBindingService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def report_tailscale_status(self, request: ReportTailscaleStatusRequest, ctx: RequestContext[ReportTailscaleStatusRequest, ReportTailscaleStatusResponse]) -> ReportTailscaleStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def issue_sandbox_api_token(self, request: IssueSandboxApiTokenRequest, ctx: RequestContext[IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse]) -> IssueSandboxApiTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -165,6 +168,16 @@ class WorkspaceBindingServiceASGIApplication(ConnectASGIApplication[WorkspaceBin
                         idempotency_level=IdempotencyLevel.IDEMPOTENT,
                     ),
                     function=svc.report_tailscale_status,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/IssueSandboxApiToken": Endpoint.unary(
+                    method=MethodInfo(
+                        name="IssueSandboxApiToken",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=IssueSandboxApiTokenRequest,
+                        output=IssueSandboxApiTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.issue_sandbox_api_token,
                 ),
             },
             interceptors=interceptors,
@@ -386,6 +399,26 @@ class WorkspaceBindingServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def issue_sandbox_api_token(
+        self,
+        request: IssueSandboxApiTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> IssueSandboxApiTokenResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="IssueSandboxApiToken",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=IssueSandboxApiTokenRequest,
+                output=IssueSandboxApiTokenResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class WorkspaceBindingServiceSync(Protocol):
     def bind_workspace(self, request: BindWorkspaceRequest, ctx: RequestContext[BindWorkspaceRequest, BindWorkspaceResponse]) -> BindWorkspaceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -412,6 +445,9 @@ class WorkspaceBindingServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def report_tailscale_status(self, request: ReportTailscaleStatusRequest, ctx: RequestContext[ReportTailscaleStatusRequest, ReportTailscaleStatusResponse]) -> ReportTailscaleStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def issue_sandbox_api_token(self, request: IssueSandboxApiTokenRequest, ctx: RequestContext[IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse]) -> IssueSandboxApiTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -515,6 +551,16 @@ class WorkspaceBindingServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.IDEMPOTENT,
                     ),
                     function=service.report_tailscale_status,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/IssueSandboxApiToken": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="IssueSandboxApiToken",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=IssueSandboxApiTokenRequest,
+                        output=IssueSandboxApiTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.issue_sandbox_api_token,
                 ),
             },
             interceptors=interceptors,
@@ -723,6 +769,25 @@ class WorkspaceBindingServiceClientSync(ConnectClientSync):
                 input=ReportTailscaleStatusRequest,
                 output=ReportTailscaleStatusResponse,
                 idempotency_level=IdempotencyLevel.IDEMPOTENT,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def issue_sandbox_api_token(
+        self,
+        request: IssueSandboxApiTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> IssueSandboxApiTokenResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="IssueSandboxApiToken",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=IssueSandboxApiTokenRequest,
+                output=IssueSandboxApiTokenResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,
             timeout_ms=timeout_ms,

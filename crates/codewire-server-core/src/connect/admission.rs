@@ -1,13 +1,26 @@
 //! The Connect auth layer's admission check: the mount's credential policy,
 //! then product access, the admin gate and an API key's permissions.
 
+use super::sandbox::{require_sandbox_capability, sandbox_permission_denied};
 use super::*;
 use crate::auth::{ApiKeyPermissions, Authentication};
 use crate::error::BEARER_REFUSED_CODE;
 use crate::revocation::{Admitted, Fence, Refused, Watch};
+use crate::sandbox_api_token::{
+    SandboxPrincipal, authenticate_sandbox_api_token, is_sandbox_api_token,
+};
 
 mod method_classes;
 use method_classes::{MethodClass, method_class};
+
+/// Caller admitted by [`admit`].
+pub(super) enum AdmittedCaller {
+    User {
+        auth: Box<Authentication>,
+        mutation_authority: Option<CredentialMutationAuthority>,
+    },
+    Sandbox(SandboxPrincipal),
+}
 
 /// Why the layer refused a request.
 pub(super) enum Refusal {
@@ -21,6 +34,11 @@ pub(super) enum Refusal {
         error: AppError,
         auth: Box<Authentication>,
     },
+    /// A sandbox token was resolved, but it may not use this mount or method.
+    SandboxUnauthorized {
+        error: AppError,
+        principal: Box<SandboxPrincipal>,
+    },
 }
 
 /// Admits a request to `layer`'s mount at `path` with `headers`.
@@ -28,8 +46,19 @@ pub(super) async fn admit(
     layer: &ConnectAuthLayer,
     headers: &http::HeaderMap,
     path: &str,
-) -> Result<(Authentication, Option<CredentialMutationAuthority>), Refusal> {
+) -> Result<AdmittedCaller, Refusal> {
     let timeout = connect_auth_resolution_timeout(headers);
+
+    // Sandbox API tokens (`cwsb_`) never fall through to human credentials and
+    // are resolved only on product mounts that explicitly configured a secret.
+    if matches!(layer.credential_policy, ConnectCredentialPolicy::Product)
+        && session_cookie(headers).is_none()
+        && let Some(token) = bearer_token(headers)
+        && is_sandbox_api_token(token)
+    {
+        return admit_sandbox(layer, token, path, timeout).await;
+    }
+
     let (auth, mutation_authority) = bounded_authentication(
         async {
             match layer.credential_policy {
@@ -75,8 +104,45 @@ pub(super) async fn admit(
             error,
             auth: Box::new(auth),
         }),
-        None => Ok((auth, mutation_authority)),
+        None => Ok(AdmittedCaller::User {
+            auth: Box::new(auth),
+            mutation_authority,
+        }),
     }
+}
+
+async fn admit_sandbox(
+    layer: &ConnectAuthLayer,
+    token: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<AdmittedCaller, Refusal> {
+    let Some(secret) = layer.sandbox_api_secret.as_deref() else {
+        return Err(Refusal::Unresolved {
+            failure: AuthResolutionFailure::Authentication(AppError::Unauthorized),
+            timeout,
+        });
+    };
+    let principal = bounded_authentication(
+        authenticate_sandbox_api_token(&layer.state.pool, secret, token),
+        timeout,
+    )
+    .await
+    .map_err(|failure| Refusal::Unresolved { failure, timeout })?;
+
+    if layer.admin_mount || layer.admin_methods.contains(path) {
+        return Err(Refusal::SandboxUnauthorized {
+            error: sandbox_permission_denied(format!("a sandbox cannot call admin method {path}")),
+            principal: Box::new(principal),
+        });
+    }
+    if let Err(error) = require_sandbox_capability(principal.capabilities, path) {
+        return Err(Refusal::SandboxUnauthorized {
+            error,
+            principal: Box::new(principal),
+        });
+    }
+    Ok(AdmittedCaller::Sandbox(principal))
 }
 
 /// Refuses an API key a method it may not call (`method_classes`): one no
@@ -152,7 +218,7 @@ impl AdmissionRecheck {
     /// revoked; a check that failed or timed out refuses as unavailable.
     async fn recheck(&self, admitted: &Admitted) -> Result<(), Refused> {
         match admit(&self.layer, &self.headers, &self.path).await {
-            Ok((auth, _)) => {
+            Ok(AdmittedCaller::User { auth, .. }) => {
                 let again = Admitted::from_request(
                     &auth.user,
                     &auth.credential,
@@ -164,8 +230,10 @@ impl AdmissionRecheck {
                     Err(Refused::Revoked)
                 }
             }
+            Ok(AdmittedCaller::Sandbox(_)) => Err(Refused::Revoked),
             Err(
                 Refusal::Unauthorized { .. }
+                | Refusal::SandboxUnauthorized { .. }
                 | Refusal::Unresolved {
                     failure:
                         AuthResolutionFailure::Authentication(

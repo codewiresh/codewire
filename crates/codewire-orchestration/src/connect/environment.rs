@@ -18,6 +18,7 @@ use codewire_server_core::connect_error::ConnectError as RenderedConnectError;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
 
+use super::sandbox_self::resolve_self_read_caller;
 use crate::api::ApiState;
 use crate::api::create::{CreateEnvironmentBody, create_environment_core};
 use crate::api::env_access::{
@@ -189,12 +190,13 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::GetEnvironmentRequest>,
     ) -> ServiceResult<proto::GetEnvironmentResponse> {
-        let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let environment =
-            get_environment_core(&self.state, &user, request.org_id, request.environment_id)
-                .await
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, request.org_id, request.environment_id)
                 .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let environment = get_environment_core(&self.state, &user, &org_id, &environment_id)
+            .await
+            .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let poll_interval = poll_interval_seconds(&environment).map(Duration::from_secs);
 
         connectrpc::Response::ok(proto::GetEnvironmentResponse {
@@ -793,16 +795,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::GetEnvironmentDaemonStatusRequest>,
     ) -> ServiceResult<proto::GetEnvironmentDaemonStatusResponse> {
-        let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let status = get_environment_daemon_status_core(
-            &self.state,
-            &user,
-            request.org_id,
-            request.environment_id,
-        )
-        .await
-        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, request.org_id, request.environment_id)
+                .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let status =
+            get_environment_daemon_status_core(&self.state, &user, &org_id, &environment_id)
+                .await
+                .map_err(|error| environment_rpc_error(&error, &ctx))?;
         connectrpc::Response::ok(proto::GetEnvironmentDaemonStatusResponse {
             status: Some(proto_environment_daemon_status(status)).into(),
             ..Default::default()

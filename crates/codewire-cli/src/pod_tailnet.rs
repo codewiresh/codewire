@@ -233,6 +233,36 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
         route,
     )?);
 
+    // Run the host-side sandbox API proxy (`vsock:7785`) alongside the tailnet
+    // peer so guest `cw` reaches `/codewire/run/cw-api.sock` with zero bearer
+    // tokens inside the VM (#6978).
+    let api_addr = std::env::var(codewire_daemon_proto::API_ADDR_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .or_else(|| broker.as_ref().map(|b| SocketAddr::from(b.coordinator())));
+    let _api_proxy = AbortOnDrop(tokio::spawn({
+        let client = Arc::clone(&client);
+        let vsock_socket = context.vsock_socket.clone();
+        let extra_roots = context.hosted_paths.coordinator_extra_roots.join("ca.crt");
+        let shutdown = context.shutdown.clone();
+        async move {
+            if let Err(error) = crate::pod_api_proxy::run_host_api_proxy(
+                client,
+                vsock_socket,
+                api_addr,
+                extra_roots,
+                shutdown,
+            )
+            .await
+            {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "pod-runtime sandbox API proxy exited with error"
+                );
+            }
+        }
+    }));
+
     let Some((environment_id, grant)) = wait_for_bound_access(
         &client,
         &pod_uid,

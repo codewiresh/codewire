@@ -939,8 +939,11 @@ pub(crate) struct EnvListArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct EnvInfoArgs {
-    #[arg(value_name = "ID_OR_NAME")]
-    environment: String,
+    #[arg(
+        value_name = "ENV",
+        help = "Environment name or ID (defaults to this sandbox when run inside one)"
+    )]
+    environment: Option<String>,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }

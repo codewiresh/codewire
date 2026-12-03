@@ -15,13 +15,13 @@ use axum::http::HeaderMap;
 use codewire_proto::codewire::internal::v1::{
     AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest,
     BindWorkspaceResponse, GitIdentity, IssueIdentityTokenRequest, IssueIdentityTokenResponse,
-    IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse,
-    MeshAttachmentReport as ProtoMeshAttachmentReport, RecordHostKeyRequest, RecordHostKeyResponse,
-    RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest,
-    ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse,
-    ReportWakeRequest, ReportWakeResponse, WorkspaceAccess, WorkspaceBindingService,
-    WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles, WorkspaceMeshAttachment,
-    WorkspaceTailscaleConfig,
+    IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest,
+    IssueSandboxApiTokenResponse, MeshAttachmentReport as ProtoMeshAttachmentReport,
+    RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse,
+    ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest,
+    ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse, WorkspaceAccess,
+    WorkspaceBindingService, WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles,
+    WorkspaceMeshAttachment, WorkspaceTailscaleConfig,
 };
 use codewire_server_core::bounded_http1::PeerAddr;
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
@@ -58,6 +58,7 @@ use crate::worker::environment_auth::{
 };
 
 mod identity;
+mod sandbox_api;
 #[cfg(test)]
 pub(crate) use identity::IdentityCallError;
 
@@ -152,6 +153,8 @@ pub struct WorkspaceBindingState {
     /// Wakes any concurrent `EgressService.Admit` once a first-bind
     /// interception decision is stored (#6790).
     interception_notifications: Option<Arc<InterceptionNotifications>>,
+    /// Enables `IssueSandboxApiToken` (#6978).
+    sandbox_api_auth_enabled: bool,
 }
 
 /// A host key a daemon sent with its `BindWorkspace` (#6790), recorded in
@@ -204,7 +207,14 @@ impl WorkspaceBindingState {
             reserved: codewire_access::ReservedHosts::default(),
             host_key_notifications: None,
             interception_notifications: None,
+            sandbox_api_auth_enabled: false,
         }
+    }
+
+    /// Enables `IssueSandboxApiToken` on this listener (#6978).
+    pub fn with_sandbox_api_auth(mut self, enabled: bool) -> Self {
+        self.sandbox_api_auth_enabled = enabled;
+        self
     }
 
     /// The hub this process's access probes wait on for a recorded host key.
@@ -1512,6 +1522,18 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
             .report_tailscale_status(ctx.headers(), peer_of(&ctx), request.to_owned_message())
             .await;
         observe("report_tailscale_status", result)
+    }
+
+    async fn issue_sandbox_api_token(
+        &self,
+        ctx: RequestContext,
+        _request: ServiceRequest<'_, IssueSandboxApiTokenRequest>,
+    ) -> ServiceResult<IssueSandboxApiTokenResponse> {
+        let result = self
+            .state
+            .issue_sandbox_api_token(ctx.headers(), peer_of(&ctx))
+            .await;
+        sandbox_api::observe_sandbox_api_token(result)
     }
 }
 

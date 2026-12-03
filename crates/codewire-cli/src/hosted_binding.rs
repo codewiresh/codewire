@@ -24,6 +24,8 @@ use codewire_daemon::access::{
 #[cfg(any(target_os = "linux", test))]
 use codewire_daemon::identity_socket::{IdentityRefusal, IssuedIdentityToken};
 use codewire_daemon::{BindResponseFields, WorkspaceBinding, WorkspaceBindingConfig};
+#[cfg(target_os = "linux")]
+use codewire_proto::codewire::internal::v1::IssueSandboxApiTokenRequest;
 #[cfg(any(target_os = "linux", test))]
 use codewire_proto::codewire::internal::v1::{
     AllocatePeerRelayRequest, AllocatePeerRelayResponse, IssueIdentityTokenRequest,
@@ -620,6 +622,76 @@ impl BindingClient {
             expires_at: response.expires_at,
         })
     }
+
+    /// A short-lived `cwsb_` sandbox API token for the host `pod-runtime` API
+    /// proxy (#6978, `docs/dev/SANDBOX-API-AUTH.md`). Never logged.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn issue_sandbox_api_token(
+        &self,
+    ) -> Result<IssuedSandboxApiToken, SandboxApiMintError> {
+        let options = self
+            .authorized()
+            .await
+            .map_err(|_| SandboxApiMintError::Unavailable)?
+            .with_timeout(IDENTITY_CALL_TIMEOUT);
+        let mut response = self
+            .client
+            .issue_sandbox_api_token_with_options(IssueSandboxApiTokenRequest::default(), options)
+            .await
+            .map_err(|error| match error.code {
+                ErrorCode::FailedPrecondition => SandboxApiMintError::Disabled,
+                _ => SandboxApiMintError::Unavailable,
+            })?
+            .into_owned();
+        let token = Zeroizing::new(std::mem::take(&mut response.token));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|now| i64::try_from(now.as_secs()).ok())
+            .unwrap_or(i64::MAX);
+        if !token.starts_with("cwsb_")
+            || token.len() > MAX_IDENTITY_TOKEN_BYTES
+            || response.expires_at <= now
+            || response.environment_id.is_empty()
+            || response.org_id.is_empty()
+            || response.server_url.is_empty()
+        {
+            return Err(SandboxApiMintError::Unavailable);
+        }
+        Ok(IssuedSandboxApiToken {
+            token,
+            issued_at: now,
+            expires_at: response.expires_at,
+            environment_id: response.environment_id,
+            org_id: response.org_id,
+            server_url: response.server_url,
+            capabilities: response.capabilities,
+        })
+    }
+}
+
+/// A short-lived `cwsb_` token and sandbox metadata minted on port 8087 for
+/// host `pod-runtime` (#6978).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct IssuedSandboxApiToken {
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) issued_at: i64,
+    pub(crate) expires_at: i64,
+    pub(crate) environment_id: String,
+    pub(crate) org_id: String,
+    pub(crate) server_url: String,
+    pub(crate) capabilities: Vec<String>,
+}
+
+/// Why `IssueSandboxApiToken` returned no token.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SandboxApiMintError {
+    #[error("in-sandbox API authentication is not enabled for this sandbox")]
+    Disabled,
+    #[error("sandbox API token service is temporarily unavailable")]
+    Unavailable,
 }
 
 /// A token is a few hundred bytes of claims; this leaves room for many

@@ -48,6 +48,8 @@ mod output;
 #[cfg(target_os = "linux")]
 mod platform_cw_runtime;
 #[cfg(target_os = "linux")]
+mod pod_api_proxy;
+#[cfg(target_os = "linux")]
 mod pod_tailnet;
 mod presentation;
 mod process;
@@ -57,6 +59,7 @@ mod process;
 )]
 mod public_fetch;
 mod reworded;
+mod sandbox_api_client;
 mod secret_client;
 #[cfg(target_os = "linux")]
 mod snapshot_clear;

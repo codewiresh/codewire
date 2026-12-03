@@ -33,6 +33,7 @@ pub mod organizations;
 pub mod ports;
 pub mod presets;
 pub mod sandbox_identity;
+pub(crate) mod sandbox_self;
 pub mod secrets;
 pub mod snapshots;
 pub mod tailscale_connections;

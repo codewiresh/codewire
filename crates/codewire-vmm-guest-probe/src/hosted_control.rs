@@ -79,6 +79,14 @@ pub const HOSTED_BOUND_REQUEST: &[u8; 6] = b"bound\n";
 pub const HOSTED_CHECK_FROZEN_REQUEST: &[u8; 13] = b"check-frozen\n";
 pub const HOSTED_SUSPEND_ACCEPTED: &[u8; 3] = b"ok\n";
 pub const HOSTED_SUSPEND_REFUSED: &[u8; 3] = b"no\n";
+/// Host-side vsock port for the `pod-runtime` sandbox API proxy (#6978,
+/// `docs/dev/SANDBOX-API-AUTH.md`). Guest PID 1 splices `/codewire/run/cw-api.sock`
+/// directly to this host port; workspace container seccomp keeps blocking
+/// `AF_VSOCK`.
+pub const HOSTED_API_PROXY_VSOCK_PORT: u32 = 7_785;
+/// Maximum concurrent in-flight API proxy streams spliced from guest PID 1 to
+/// host [`HOSTED_API_PROXY_VSOCK_PORT`].
+pub const HOSTED_API_PROXY_MAX_CONNS: usize = 32;
 /// Container-side Unix socket where guest init relays fixed sleep-control
 /// requests to the host's [`HOSTED_SUSPEND_VSOCK_PORT`], so nothing inside the
 /// workspace container needs `AF_VSOCK` (#5638).

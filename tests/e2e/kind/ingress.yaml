@@ -459,8 +459,70 @@ spec:
     - hosts:
         - localhost
       secretName: codewire-kind-ingress-tls
+    - hosts:
+        - ingress-nginx-controller.ingress-nginx.svc.cluster.local
+      secretName: codewire-kind-coordinator-tls
   rules:
     - host: localhost
+      http:
+        paths:
+          - path: /codewire\.admin\.v1\.AdminService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-orchestration
+                port:
+                  name: http
+          - path: /codewire\.admin\.v1\.BillingCatalogService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-billing
+                port:
+                  name: http
+          - path: /codewire\.v1\.MeshNetworkService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-mesh
+                port:
+                  name: http
+          - path: /codewire\.v1\.MeshNodeService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-mesh
+                port:
+                  name: http
+          - path: /codewire\.v1\.MeshInviteService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-mesh
+                port:
+                  name: http
+          - path: /codewire\.v1\.MeshGroupService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-mesh
+                port:
+                  name: http
+          - path: /codewire\.v1\.MeshKeyValueService/
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-mesh
+                port:
+                  name: http
+          - path: /codewire\.
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: codewire-orchestration
+                port:
+                  name: http
+    - host: ingress-nginx-controller.ingress-nginx.svc.cluster.local
       http:
         paths:
           - path: /codewire\.admin\.v1\.AdminService/

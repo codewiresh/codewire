@@ -296,6 +296,25 @@ pub trait BindingStore: Send + Sync {
     ) -> Result<bool, BindingStoreUnavailable> {
         Err(BindingStoreUnavailable)
     }
+
+    /// Live subject facts required to mint a `cwsb_` sandbox API token (#6978).
+    /// Returns `Ok(None)` when the environment is not running, its org is
+    /// suspended/deleting, or its creator is disabled/no longer an org member.
+    async fn lookup_sandbox_api_subject(
+        &self,
+        _environment_id: &str,
+    ) -> Result<Option<SandboxApiSubject>, BindingStoreUnavailable> {
+        Ok(None)
+    }
+}
+
+/// Live subject facts for minting a `cwsb_` sandbox API token (#6978).
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct SandboxApiSubject {
+    pub environment_id: String,
+    pub org_id: String,
+    pub creator_user_id: String,
+    pub operation_generation: i64,
 }
 
 pub use crate::api::tailscale_connections::{TailscaleStatusReport, WorkspaceTailscaleTarget};
@@ -724,6 +743,38 @@ impl BindingStore for PgBindingStore {
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "workspace tailscale status report failed");
+            BindingStoreUnavailable
+        })
+    }
+
+    async fn lookup_sandbox_api_subject(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<SandboxApiSubject>, BindingStoreUnavailable> {
+        sqlx::query_as(
+            r#"SELECT e.id AS environment_id,
+                      e.org_id,
+                      e.created_by AS creator_user_id,
+                      e.environment_operation_generation AS operation_generation
+                 FROM environments e
+                 JOIN organizations o ON o.id = e.org_id
+                 JOIN users u ON u.id = e.created_by
+                 JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id
+                WHERE e.id = $1
+                  AND e.state = 'running'
+                  AND o.deletion_state = 'active'
+                  AND o.suspended_at IS NULL
+                  AND u.enabled = true
+                  AND u.suspended_at IS NULL"#,
+        )
+        .bind(environment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                "workspace binding could not look up sandbox API subject"
+            );
             BindingStoreUnavailable
         })
     }

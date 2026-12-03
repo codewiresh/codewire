@@ -51,11 +51,18 @@ pub(crate) async fn resolve_environment_id(
     target_ref: &str,
 ) -> anyhow::Result<String> {
     let target_ref = trimmed_required(target_ref, "environment reference")?;
-    if target_ref.len() >= 36
-        && target_ref.contains('-')
-        && client.get_environment(org_id, target_ref).await.is_ok()
-    {
-        return Ok(target_ref.to_string());
+    if target_ref == "self" || (target_ref.len() >= 36 && target_ref.contains('-')) {
+        match client.get_environment(org_id, target_ref).await {
+            Ok(env) => return Ok(env.id),
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("can only inspect its own sandbox") =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
 
     let environments = client

@@ -233,6 +233,17 @@ pub const HOSTED_DAEMON_MESH_SOCKET: &str = "/codewire/run/daemon/mesh.sock";
 /// the Sandbox"): `GET /token?resource=URI` answers a token for that
 /// audience. Mode 0600, and SSH socket forwards refuse it.
 pub const HOSTED_DAEMON_IDENTITY_SOCKET: &str = "/codewire/run/identity.sock";
+/// The host-proxied Codewire API socket inside a hosted `standard` Sandbox
+/// (#6978, `docs/dev/SANDBOX-API-AUTH.md`): guest `cw` and SDKs speak plain
+/// HTTP/2 (`h2c`) Connect/gRPC here; guest PID 1 splices to host `vsock:7785`,
+/// where `pod-runtime` injects the short-lived `cwsb_` token outside the VM.
+/// Mode 0600, bind-mounted read-only under `/codewire/run`, and SSH socket
+/// forwards refuse it.
+pub const HOSTED_API_PROXY_SOCKET: &str = "/codewire/run/cw-api.sock";
+/// Read-only local context path served directly by host `pod-runtime` on
+/// [`HOSTED_API_PROXY_SOCKET`], returning `{ environment_id, org_id,
+/// server_url, capabilities }`.
+pub const SANDBOX_API_SELF_PATH: &str = "/_codewire/sandbox/self";
 /// The directory of the sandbox identity token files, `NAME.jwt`, 0700 on
 /// the Pod's memory-backed `/codewire/run` (`docs/dev/SANDBOX-IDENTITY.md`,
 /// "In the Sandbox", Files).

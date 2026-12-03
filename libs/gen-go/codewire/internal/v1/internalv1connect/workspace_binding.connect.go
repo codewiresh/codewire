@@ -60,6 +60,9 @@ const (
 	// WorkspaceBindingServiceReportTailscaleStatusProcedure is the fully-qualified name of the
 	// WorkspaceBindingService's ReportTailscaleStatus RPC.
 	WorkspaceBindingServiceReportTailscaleStatusProcedure = "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus"
+	// WorkspaceBindingServiceIssueSandboxApiTokenProcedure is the fully-qualified name of the
+	// WorkspaceBindingService's IssueSandboxApiToken RPC.
+	WorkspaceBindingServiceIssueSandboxApiTokenProcedure = "/codewire.internal.v1.WorkspaceBindingService/IssueSandboxApiToken"
 )
 
 // WorkspaceBindingServiceClient is a client for the codewire.internal.v1.WorkspaceBindingService
@@ -103,6 +106,10 @@ type WorkspaceBindingServiceClient interface {
 	IssueIdentityToken(context.Context, *connect.Request[v1.IssueIdentityTokenRequest]) (*connect.Response[v1.IssueIdentityTokenResponse], error)
 	// Records the bound Pod's managed userspace Tailscale client state (#5741).
 	ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error)
+	// Issues a short-lived `cwsb_` sandbox API token for the bound environment,
+	// held strictly outside the guest microVM in `pod-runtime` (#6978,
+	// docs/dev/SANDBOX-API-AUTH.md).
+	IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error)
 }
 
 // NewWorkspaceBindingServiceClient constructs a client for the
@@ -177,6 +184,12 @@ func NewWorkspaceBindingServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithIdempotency(connect.IdempotencyIdempotent),
 			connect.WithClientOptions(opts...),
 		),
+		issueSandboxApiToken: connect.NewClient[v1.IssueSandboxApiTokenRequest, v1.IssueSandboxApiTokenResponse](
+			httpClient,
+			baseURL+WorkspaceBindingServiceIssueSandboxApiTokenProcedure,
+			connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueSandboxApiToken")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -191,6 +204,7 @@ type workspaceBindingServiceClient struct {
 	reportWake            *connect.Client[v1.ReportWakeRequest, v1.ReportWakeResponse]
 	issueIdentityToken    *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
 	reportTailscaleStatus *connect.Client[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse]
+	issueSandboxApiToken  *connect.Client[v1.IssueSandboxApiTokenRequest, v1.IssueSandboxApiTokenResponse]
 }
 
 // BindWorkspace calls codewire.internal.v1.WorkspaceBindingService.BindWorkspace.
@@ -238,6 +252,11 @@ func (c *workspaceBindingServiceClient) ReportTailscaleStatus(ctx context.Contex
 	return c.reportTailscaleStatus.CallUnary(ctx, req)
 }
 
+// IssueSandboxApiToken calls codewire.internal.v1.WorkspaceBindingService.IssueSandboxApiToken.
+func (c *workspaceBindingServiceClient) IssueSandboxApiToken(ctx context.Context, req *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error) {
+	return c.issueSandboxApiToken.CallUnary(ctx, req)
+}
+
 // WorkspaceBindingServiceHandler is an implementation of the
 // codewire.internal.v1.WorkspaceBindingService service.
 type WorkspaceBindingServiceHandler interface {
@@ -279,6 +298,10 @@ type WorkspaceBindingServiceHandler interface {
 	IssueIdentityToken(context.Context, *connect.Request[v1.IssueIdentityTokenRequest]) (*connect.Response[v1.IssueIdentityTokenResponse], error)
 	// Records the bound Pod's managed userspace Tailscale client state (#5741).
 	ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error)
+	// Issues a short-lived `cwsb_` sandbox API token for the bound environment,
+	// held strictly outside the guest microVM in `pod-runtime` (#6978,
+	// docs/dev/SANDBOX-API-AUTH.md).
+	IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error)
 }
 
 // NewWorkspaceBindingServiceHandler builds an HTTP handler from the service implementation. It
@@ -348,6 +371,12 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 		connect.WithIdempotency(connect.IdempotencyIdempotent),
 		connect.WithHandlerOptions(opts...),
 	)
+	workspaceBindingServiceIssueSandboxApiTokenHandler := connect.NewUnaryHandler(
+		WorkspaceBindingServiceIssueSandboxApiTokenProcedure,
+		svc.IssueSandboxApiToken,
+		connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueSandboxApiToken")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.WorkspaceBindingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case WorkspaceBindingServiceBindWorkspaceProcedure:
@@ -368,6 +397,8 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 			workspaceBindingServiceIssueIdentityTokenHandler.ServeHTTP(w, r)
 		case WorkspaceBindingServiceReportTailscaleStatusProcedure:
 			workspaceBindingServiceReportTailscaleStatusHandler.ServeHTTP(w, r)
+		case WorkspaceBindingServiceIssueSandboxApiTokenProcedure:
+			workspaceBindingServiceIssueSandboxApiTokenHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -411,4 +442,8 @@ func (UnimplementedWorkspaceBindingServiceHandler) IssueIdentityToken(context.Co
 
 func (UnimplementedWorkspaceBindingServiceHandler) ReportTailscaleStatus(context.Context, *connect.Request[v1.ReportTailscaleStatusRequest]) (*connect.Response[v1.ReportTailscaleStatusResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.ReportTailscaleStatus is not implemented"))
+}
+
+func (UnimplementedWorkspaceBindingServiceHandler) IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.IssueSandboxApiToken is not implemented"))
 }

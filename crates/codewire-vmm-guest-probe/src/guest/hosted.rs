@@ -23,6 +23,7 @@ use crate::hosted_control::{
     encode_reply,
 };
 
+pub(super) mod api_relay;
 pub(super) mod broker;
 mod sleep_relay;
 
@@ -731,6 +732,7 @@ impl HostedState {
         )?;
         self.publish(plan.identity.uid, plan.identity.gid)?;
         sleep_relay::start(plan.identity.uid, plan.identity.gid)?;
+        api_relay::start(plan.identity.uid, plan.identity.gid)?;
         // Broker mode's egress path exists before the workload's first packet.
         if broker() {
             broker::make_egress_path(plan.identity.uid)?;
@@ -770,6 +772,11 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
         ),
         (HOSTED_CREDENTIAL_TOKEN_PATH, token_directory, "ro"),
         (HOSTED_RUN_PATH, "/codewire/run", "rw"),
+        (
+            api_relay::HOSTED_API_SOCKET_PATH,
+            codewire_daemon_proto::HOSTED_API_PROXY_SOCKET,
+            "ro",
+        ),
         (
             sleep_relay::HOSTED_SLEEP_DIR,
             sleep_relay::CONTAINER_SLEEP_DIR,
@@ -1065,6 +1072,21 @@ mod tests {
         assert_eq!(sleep[0]["source"], sleep_relay::HOSTED_SLEEP_DIR);
         assert_eq!(
             sleep[0]["options"],
+            serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
+        );
+    }
+
+    #[test]
+    fn hosted_workspace_mounts_api_relay_socket_read_only() {
+        let mounts = container_mounts();
+        let api: Vec<_> = mounts
+            .iter()
+            .filter(|mount| mount["destination"] == codewire_daemon_proto::HOSTED_API_PROXY_SOCKET)
+            .collect();
+        assert_eq!(api.len(), 1);
+        assert_eq!(api[0]["source"], api_relay::HOSTED_API_SOCKET_PATH);
+        assert_eq!(
+            api[0]["options"],
             serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
         );
     }

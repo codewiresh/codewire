@@ -577,15 +577,31 @@ async fn handle_platform_env_command_with_created(
     let platform = resolve_platform(globals, &paths, &env)?;
     let environment_client = EnvironmentClient::new(&platform)?;
     let organization_client = organization_client(&platform)?;
-    let orgs = organization_client.list_orgs().await.context("list orgs")?;
-    let org_id = super::launch_setup::organization_for_setup(
-        globals,
-        &platform,
-        &organization_client,
-        &orgs,
-        false,
-    )
-    .await?;
+    let org_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
+        match platform
+            .default_org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => {
+                crate::sandbox_api_client::fetch_sandbox_self_context(socket)
+                    .await?
+                    .org_id
+            }
+        }
+    } else {
+        let orgs = organization_client.list_orgs().await.context("list orgs")?;
+        super::launch_setup::organization_for_setup(
+            globals,
+            &platform,
+            &organization_client,
+            &orgs,
+            false,
+        )
+        .await?
+    };
 
     match command {
         EnvCommand::Agent(args) => {
@@ -1315,8 +1331,24 @@ async fn handle_unified_environment_info(
     placement: Option<EnvironmentPlacement>,
     args: EnvInfoArgs,
 ) -> anyhow::Result<()> {
+    let target_name = match args.environment {
+        Some(environment) => environment,
+        None => {
+            if placement != Some(EnvironmentPlacement::Local)
+                && let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(&OsEnv)
+            {
+                crate::sandbox_api_client::fetch_sandbox_self_context(&socket)
+                    .await?
+                    .environment_id
+            } else {
+                anyhow::bail!(
+                    "missing environment name or ID (pass ENV, for example `cw info my-env`)"
+                );
+            }
+        }
+    };
     let target =
-        resolve_unified_environment_target(globals, placement, &args.environment, "info").await?;
+        resolve_unified_environment_target(globals, placement, &target_name, "info").await?;
     match target {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         UnifiedEnvironmentTarget::NativeLocal(name) => {
@@ -1350,7 +1382,7 @@ async fn handle_unified_environment_info(
             handle_platform_env_command(
                 globals,
                 EnvCommand::Info(EnvInfoArgs {
-                    environment: id,
+                    environment: Some(id),
                     output: args.output,
                 }),
             )
@@ -1876,6 +1908,9 @@ pub(crate) async fn resolve_unified_environment_target_with(
         }
         Err(error) => return Err(error),
     };
+    if platform.sandbox_api_socket.is_some() {
+        return Ok(UnifiedEnvironmentTarget::Platform(target_ref.to_owned()));
+    }
     let environment_client = EnvironmentClient::new(&platform)?;
     let organization_client = organization_client(&platform)?;
     let orgs = organization_client.list_orgs().await.context("list orgs")?;

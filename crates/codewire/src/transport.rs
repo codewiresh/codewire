@@ -65,6 +65,22 @@ impl ReqwestConnectTransport {
 }
 
 pub(crate) fn default_http_client(config: &ClientConfig) -> Result<reqwest::Client, ClientError> {
+    #[cfg(unix)]
+    if let Some(socket) = config.unix_socket() {
+        return config
+            .http_client_builder()?
+            .unix_socket(socket)
+            .http2_prior_knowledge()
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .map_err(|error| {
+                ClientError::new(
+                    ErrorCode::Internal,
+                    format!("build Codewire Unix HTTP client: {error}"),
+                )
+            });
+    }
     // Connect bidi needs HTTP/2: cleartext direct endpoints use h2c prior
     // knowledge, and TLS endpoints negotiate it with ALPN.
     let builder = bounded_connections(

@@ -298,3 +298,23 @@ class ReportTailscaleStatusRequest(_message.Message):
 class ReportTailscaleStatusResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class IssueSandboxApiTokenRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class IssueSandboxApiTokenResponse(_message.Message):
+    __slots__ = ("token", "expires_at", "environment_id", "org_id", "server_url", "capabilities")
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVER_URL_FIELD_NUMBER: _ClassVar[int]
+    CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
+    token: str
+    expires_at: int
+    environment_id: str
+    org_id: str
+    server_url: str
+    capabilities: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, token: _Optional[str] = ..., expires_at: _Optional[int] = ..., environment_id: _Optional[str] = ..., org_id: _Optional[str] = ..., server_url: _Optional[str] = ..., capabilities: _Optional[_Iterable[str]] = ...) -> None: ...

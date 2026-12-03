@@ -552,6 +552,7 @@ pub struct ConnectAuthLayer {
     anonymous_methods: BTreeSet<String>,
     admin_methods: BTreeSet<String>,
     synthetic_user_ids: BTreeSet<String>,
+    sandbox_api_secret: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -573,6 +574,7 @@ impl ConnectAuthLayer {
             anonymous_methods: BTreeSet::new(),
             admin_methods: BTreeSet::new(),
             synthetic_user_ids: BTreeSet::new(),
+            sandbox_api_secret: None,
         }
     }
 
@@ -681,6 +683,17 @@ impl ConnectAuthLayer {
     {
         self.synthetic_user_ids
             .extend(user_ids.into_iter().map(Into::into));
+        self
+    }
+
+    /// Enables `cwsb_` sandbox API token authentication on this product mount
+    /// (#6978). Non-product and admin mounts keep this unset and refuse `cwsb_`.
+    #[must_use]
+    pub fn with_sandbox_api_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        if !secret.is_empty() {
+            self.sandbox_api_secret = Some(Arc::from(secret));
+        }
         self
     }
 
@@ -1132,8 +1145,13 @@ fn normalize_method_path(path: String) -> String {
 }
 
 mod admission;
+mod sandbox;
 
 pub use admission::{AdmissionRecheck, admit_stream, require_key_permission};
+pub use sandbox::{
+    AuthenticatedCaller, auth_caller, require_sandbox_capability, sandbox_permission_denied,
+    sandbox_principal,
+};
 
 async fn enforce_connect_auth(layer: Arc<ConnectAuthLayer>, req: Request, next: Next) -> Response {
     crate::connect_cache_policy::forbid_storage(authorize_and_dispatch(layer, req, next).await)
@@ -1162,7 +1180,7 @@ async fn authorize_and_dispatch(
         .map(str::to_owned);
     let request_headers = req.headers().clone();
     let path = req.uri().path().to_owned();
-    let (auth, mutation_authority) = match admission::admit(&layer, &request_headers, &path).await {
+    let admitted = match admission::admit(&layer, &request_headers, &path).await {
         Ok(admitted) => admitted,
         Err(admission::Refusal::Unresolved { failure, timeout }) => {
             return connect_auth_failure_response(
@@ -1186,26 +1204,53 @@ async fn authorize_and_dispatch(
                 ));
             return resp;
         }
+        Err(admission::Refusal::SandboxUnauthorized { error, principal }) => {
+            let mut resp = rejection_response(&error, request_id.as_deref(), &request_headers);
+            resp.extensions_mut()
+                .insert(RpcCredentialKind(sandbox::SANDBOX_CREDENTIAL_KIND));
+            resp.extensions_mut()
+                .insert(RpcPrincipalEvidence::authenticated(
+                    &format!("sandbox:{}", principal.environment_id),
+                    &layer.synthetic_user_ids,
+                ));
+            return resp;
+        }
     };
 
-    let credential = RpcCredentialKind(auth.credential.kind().as_str());
-    let principal_evidence =
-        RpcPrincipalEvidence::authenticated(&auth.user.user_id, &layer.synthetic_user_ids);
-
-    if let Some(authority) = auth.oauth_bearer_authority {
-        req.extensions_mut().insert(authority);
-    }
-    if let Some(authority) = mutation_authority {
-        req.extensions_mut().insert(authority);
-    }
-    req.extensions_mut().insert(auth.credential);
-    req.extensions_mut().insert(auth.user);
-    req.extensions_mut()
-        .insert(admission::AdmissionRecheck::new(
-            Arc::clone(&layer),
-            request_headers,
-            path,
-        ));
+    let (credential, principal_evidence) = match admitted {
+        admission::AdmittedCaller::User {
+            auth,
+            mutation_authority,
+        } => {
+            let credential = RpcCredentialKind(auth.credential.kind().as_str());
+            let principal_evidence =
+                RpcPrincipalEvidence::authenticated(&auth.user.user_id, &layer.synthetic_user_ids);
+            if let Some(authority) = auth.oauth_bearer_authority {
+                req.extensions_mut().insert(authority);
+            }
+            if let Some(authority) = mutation_authority {
+                req.extensions_mut().insert(authority);
+            }
+            req.extensions_mut().insert(auth.credential);
+            req.extensions_mut().insert(auth.user);
+            req.extensions_mut()
+                .insert(admission::AdmissionRecheck::new(
+                    Arc::clone(&layer),
+                    request_headers,
+                    path,
+                ));
+            (credential, principal_evidence)
+        }
+        admission::AdmittedCaller::Sandbox(principal) => {
+            let credential = RpcCredentialKind(sandbox::SANDBOX_CREDENTIAL_KIND);
+            let principal_evidence = RpcPrincipalEvidence::authenticated(
+                &format!("sandbox:{}", principal.environment_id),
+                &layer.synthetic_user_ids,
+            );
+            req.extensions_mut().insert(principal);
+            (credential, principal_evidence)
+        }
+    };
     let mut resp = next.run(req).await;
     resp.extensions_mut().insert(credential);
     resp.extensions_mut().insert(principal_evidence);

@@ -989,9 +989,14 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let connect_auth = codewire_server_core::connect::ConnectAuthLayer::authenticated(auth.clone())
-        .allow_public(PUBLIC_CONNECT_METHODS)
-        .synthetic_user_ids(synthetic_user_ids);
+    let sandbox_api_auth_enabled = codewire_server_core::sandbox_api_token::enabled_from_env();
+    let mut connect_auth =
+        codewire_server_core::connect::ConnectAuthLayer::authenticated(auth.clone())
+            .allow_public(PUBLIC_CONNECT_METHODS)
+            .synthetic_user_ids(synthetic_user_ids);
+    if sandbox_api_auth_enabled {
+        connect_auth = connect_auth.with_sandbox_api_secret(&cfg.session_secret);
+    }
     let connect_admin = codewire_server_core::connect::ConnectAuthLayer::admin(auth.clone());
     let feedback_address_key =
         codewire_orchestration::api::feedback::ClientAddressKey::derive(&cfg.session_secret)?;
@@ -1035,7 +1040,8 @@ async fn main() -> anyhow::Result<()> {
         .with_egress(egress_settings)
         .with_reserved_hosts(secrets.reserved_hosts().clone())
         .with_server_url(&api_state.frontend_url)
-        .with_identity(identity_minting.clone()),
+        .with_identity(identity_minting.clone())
+        .with_sandbox_api_auth(sandbox_api_auth_enabled),
     );
     // There is no plaintext form: inside a cluster it serves TLS with the
     // internal identity, and outside one no workspace exists to call it, so

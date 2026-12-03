@@ -182,6 +182,7 @@ pub struct ResolvedPlatformConfig {
     pub used_config_token: bool,
     pub oauth_credentials_path: Option<PathBuf>,
     pub default_org: Option<String>,
+    pub sandbox_api_socket: Option<PathBuf>,
     deployment_ca: Option<DeploymentCa>,
     token_provider_cache: Arc<std::sync::OnceLock<Result<Arc<dyn TokenProvider>, String>>>,
 }
@@ -200,9 +201,15 @@ impl ResolvedPlatformConfig {
             used_config_token,
             oauth_credentials_path,
             default_org,
+            sandbox_api_socket: None,
             deployment_ca: None,
             token_provider_cache: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn with_sandbox_api_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.sandbox_api_socket = socket;
+        self
     }
 
     /// Trust `ca` alone for this server's host (#4121): the CA `cw login
@@ -219,6 +226,10 @@ impl ResolvedPlatformConfig {
     /// The connection settings every client of this server starts from,
     /// with its pinned CA when it has one.
     pub fn client_config(&self) -> Result<ClientConfig, ClientError> {
+        #[cfg(unix)]
+        if let Some(socket) = &self.sandbox_api_socket {
+            return Ok(ClientConfig::new("http://localhost")?.with_unix_socket(socket.clone()));
+        }
         let config = ClientConfig::new(&self.server_url)?;
         match &self.deployment_ca {
             Some(ca) => config.with_deployment_ca(ca.clone()),
@@ -276,6 +287,14 @@ impl ResolvedPlatformConfig {
     pub fn token_provider(&self) -> anyhow::Result<Arc<dyn TokenProvider>> {
         self.token_provider_cache
             .get_or_init(|| {
+                if self.sandbox_api_socket.is_some() {
+                    // Never transmitted: `CodewireClient::auth_options` omits
+                    // `Authorization` over a Unix socket so host `pod-runtime`
+                    // injects the `cwsb_` token outside the VM (#6978).
+                    return StaticTokenProvider::new("sandbox-unix-proxy")
+                        .map(|provider| Arc::new(provider) as Arc<dyn TokenProvider>)
+                        .map_err(|error| error.to_string());
+                }
                 if let Some(path) = &self.oauth_credentials_path {
                     let client = self.oauth_client().map_err(|error| error.to_string())?;
                     let provider =
@@ -355,12 +374,22 @@ pub fn resolve_platform(
     }
     // Last, the server of the sandbox this runs in: it never pairs with a
     // sign-in saved for another server.
+    let explicit_server_override = server_from_override;
     let sandbox_server = server_url
         .is_none()
         .then(|| sandbox_server_url(env))
         .flatten();
+    let sandbox_socket = if !explicit_server_override {
+        crate::sandbox_api_client::discover_sandbox_api_socket(env)
+    } else {
+        None
+    };
     let server_from_override = server_from_override || sandbox_server.is_some();
-    let server_url = server_url.or_else(|| sandbox_server.clone());
+    let server_url = server_url.or_else(|| sandbox_server.clone()).or_else(|| {
+        sandbox_socket
+            .as_ref()
+            .map(|_| "http://localhost".to_owned())
+    });
     let server_url = match server_url {
         Some(server_url) => server_url,
         None => {
@@ -384,10 +413,15 @@ pub fn resolve_platform(
         }
     }
 
-    let token = match (token, oauth_credential_file.is_some()) {
-        (Some(token), _) => token,
-        (None, true) => String::new(),
-        (None, false) => {
+    let mut used_sandbox_socket = None;
+    let token = match (token, oauth_credential_file.is_some(), sandbox_socket) {
+        (Some(token), _, _) => token,
+        (None, true, _) => String::new(),
+        (None, false, Some(socket)) => {
+            used_sandbox_socket = Some(socket);
+            String::new()
+        }
+        (None, false, None) => {
             if server_from_override
                 && let Ok(config) = &config_result
                 && !same_server_url(&config.server_url, &server_url)
@@ -405,11 +439,16 @@ pub fn resolve_platform(
     };
 
     let deployment_ca = match &config_result {
-        Ok(config) if same_server_url(&config.server_url, &server_url) => config
-            .deployment_ca
-            .as_ref()
-            .map(|pinned| load_deployment_ca(&paths.platform_config_dir, pinned))
-            .transpose()?,
+        Ok(config)
+            if used_sandbox_socket.is_none()
+                && same_server_url(&config.server_url, &server_url) =>
+        {
+            config
+                .deployment_ca
+                .as_ref()
+                .map(|pinned| load_deployment_ca(&paths.platform_config_dir, pinned))
+                .transpose()?
+        }
         _ => None,
     };
 
@@ -428,6 +467,7 @@ pub fn resolve_platform(
         oauth_credential_file,
         default_org,
     )
+    .with_sandbox_api_socket(used_sandbox_socket)
     .with_deployment_ca(deployment_ca))
 }
 
