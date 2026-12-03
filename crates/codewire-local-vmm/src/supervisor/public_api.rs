@@ -1962,6 +1962,14 @@ impl proto::EnvironmentService for SupervisorRpc {
     ) -> ServiceResult<ServiceStream<proto::StreamLogsResponse>> {
         unsupported()
     }
+
+    async fn stream_environment_metrics(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::StreamEnvironmentMetricsRequest>,
+    ) -> ServiceResult<ServiceStream<proto::StreamEnvironmentMetricsResponse>> {
+        unsupported()
+    }
 }
 
 mod status;

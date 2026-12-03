@@ -537,6 +537,10 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
         proto::ENVIRONMENT_SERVICE_STREAM_LOGS_SPEC,
         RpcBehavior::UnimplementedPlatformOnly,
     ),
+    rpc(
+        proto::ENVIRONMENT_SERVICE_STREAM_ENVIRONMENT_METRICS_SPEC,
+        RpcBehavior::UnimplementedPlatformOnly,
+    ),
 ];
 
 const fn rpc(spec: connectrpc::Spec, behavior: RpcBehavior) -> RpcSemantics {

@@ -36,6 +36,7 @@ mod presets;
 mod public;
 pub(crate) mod sandbox_audit;
 mod sandbox_lifecycle;
+mod sandbox_metrics;
 mod sandbox_resize;
 mod sandbox_rows;
 mod sandbox_settings;
@@ -918,6 +919,10 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_events/setup-progress",
             get(setup_progress::events),
+        )
+        .route(
+            "/{slug}/{environment_id}/_events/metrics",
+            get(sandbox_metrics::events),
         )
         // The page's one live stream, for every organization the viewer is in
         // (#4762); a static path, so no organization slug can shadow it.

@@ -22,6 +22,7 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
 | `sandbox-tabs-agent-streaming` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-usage-metrics` | not yet observed | not yet observed | not yet observed |
 
 ## `sandbox-tabs-home`: Tab Home Page on empty Sandbox and `+`
 
@@ -158,4 +159,29 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
   - focus remains on **Resume Sandbox** during held Resume requests (success and error) and moves to the resumed terminal once ready;
   - zero CSP violations under `style-src-attr 'none'`.
 - **Gotchas:** non-`standard` Sandboxes (`commodity`, `confidential`) do not offer Suspend or Resume.
+- **Observed:** not yet observed.
+
+## `sandbox-tabs-usage-metrics`: Live footer meters, hover charts, and floating usage window (#7012)
+
+- **Entry points:** a running hosted Sandbox's workspace page — footer status bar meters, Sandbox title hover card, `•••` menu (`Usage` summary + `Usage & history`), and the **Expand** floating window.
+- **States to exercise:**
+  - a running Sandbox streaming live 2-second CPU, memory, `/workspace` disk, and network `↓/↑` metrics over `GET /{slug}/{environment_id}/_events/metrics` (`EventSource`, zero browser polling);
+  - switching historical ranges (`15m`, `1h`, `6h`) from the title hover card, footer hover card, or floating window and scrubbing across the 4 SVG charts with synchronized crosshair hairlines and timestamp readouts;
+  - dragging the floating bottom-right usage window across the Sandbox viewport, resizing from its concentric top-left or bottom-right corner handles, and double-clicking its top bar to reset position and size;
+  - suspending the Sandbox (metrics stream closes immediately, footer shows `Metrics paused`, and reloading while suspended opens zero `/_events/metrics` requests and never wakes the VM);
+  - a stopped Sandbox or an older daemon returning `UNIMPLEMENTED` (metrics strip stays hidden with no error alert);
+  - light and dark themes at desktop (1440 px) and mobile (390 px) widths.
+- **Driving it:**
+  1. Open a running hosted Sandbox in the dashboard and verify live inline meters + values appear in `.cw-workspace-statusbar` for CPU, RAM, Disk, and Net `↓/↑` (and compact `%` for CPU, RAM, Disk at 390 px with zero horizontal overflow).
+  2. Hover the Sandbox title in the header; verify the 4 SVG charts (`15m | 1h | 6h`) render stacked above `Sandbox details` with synchronized hover scrubbing across all 4 charts.
+  3. Hover or click the footer meters strip; verify the 4-chart popover opens cleanly above the status bar.
+  4. Open the `•••` menu; verify `Sandbox details` includes a compact one-line `Usage` row and `Usage & history` opens the floating window.
+  5. Click **Expand**; verify the non-modal floating window docks in the bottom-right corner with only the live/scrubbed clock, `15m | 1h | 6h` picker, close button, and 4 charts, then drag it by its top bar, resize it from the top-left and bottom-right corners, and double-click the top bar to reset.
+  6. Suspend the Sandbox (on a `standard` Sandbox); verify `/_events/metrics` closes, the footer reads `Metrics paused`, and refreshing the page while suspended makes zero `/_events/metrics` requests.
+- **Proof:**
+  - live telemetry uses push-based `DaemonService.StreamMetrics` → `EnvironmentService.StreamEnvironmentMetrics` → SSE `/_events/metrics` with zero browser polling;
+  - zero `/_events/metrics` requests or daemon connections occur while `suspended === true`;
+  - SVG charts use semantic CSS tokens only with zero external libraries, zero `innerHTML`, and zero CSP violations under `style-src-attr 'none'`;
+  - `design-tokens` and `live-state` repository checks pass with zero violations.
+- **Gotchas:** Phase 1 keeps `15m`, `1h`, and `6h` in the daemon's fixed-size ring buffer (preserved across suspend/resume and hibernate/restore, reset on cold stop/start); `24h` and `7d` persisted history is planned as Phase 2 on the same proto contract.
 - **Observed:** not yet observed.

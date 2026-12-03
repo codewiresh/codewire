@@ -28,8 +28,9 @@ use crate::api::env_access::{
 use crate::api::environment_daemon::{
     EnvironmentDaemonDiagnostic as ApiEnvironmentDaemonDiagnostic,
     EnvironmentDaemonRepair as ApiEnvironmentDaemonRepair,
-    EnvironmentDaemonStatus as ApiEnvironmentDaemonStatus, get_environment_daemon_logs_core,
-    get_environment_daemon_status_core, repair_environment_daemon_core,
+    EnvironmentDaemonStatus as ApiEnvironmentDaemonStatus, MetricsWindowChoice,
+    get_environment_daemon_logs_core, get_environment_daemon_status_core,
+    open_environment_metrics_stream, repair_environment_daemon_core,
 };
 use crate::api::environment_labels::{LabelChange, update_environment_labels_core};
 use crate::api::environment_project_spec::get_environment_project_spec_core;
@@ -1026,6 +1027,51 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             )
             .into_iter()
             .chain(revoked),
+        ))
+    }
+
+    async fn stream_environment_metrics(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::StreamEnvironmentMetricsRequest>,
+    ) -> ServiceResult<ServiceStream<proto::StreamEnvironmentMetricsResponse>> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let revoked = fenced_stream(
+            &self.state,
+            &ctx,
+            "metrics",
+            &request.org_id,
+            &request.environment_id,
+        )
+        .await?;
+        let events = open_environment_metrics_stream(
+            &self.state,
+            &user,
+            &request.org_id,
+            &request.environment_id,
+            MetricsWindowChoice::from_proto(request.window),
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let request_id = request_id(&ctx).map(str::to_owned);
+        let stream = futures::stream::unfold(events, move |mut events| {
+            let request_id = request_id.clone();
+            async move {
+                let item = events.recv().await?;
+                let message =
+                    item.map_err(|error| environment_connect_error(&error, request_id.as_deref()));
+                Some((message, events))
+            }
+        });
+        connectrpc::Response::stream_ok(end_on(
+            stream,
+            restart_end(
+                Some(self.state.drain.signal(Restart::Deadline)),
+                WATCH_RESTARTED,
+            )
+            .into_iter()
+            .chain(Some(revoked)),
         ))
     }
 }

@@ -5,14 +5,15 @@ use codewire_proto::codewire::{
     console::v1::{EnvironmentSetupServiceClient, GetEnvironmentCreateOptionsRequest},
     v1::{
         CreateEnvironmentRequest, CreatePortRequest, DeleteEnvironmentRequest, DeletePortRequest,
-        DesiredState, Environment, EnvironmentResizeExecutionMode, EnvironmentResizeOperation,
-        EnvironmentResizeOperationState, EnvironmentResizePlan, EnvironmentResources,
-        EnvironmentServiceClient, EnvironmentSourcesUpdateOutcome, EnvironmentState,
-        GetEnvironmentRequest, GetEnvironmentResizeOperationRequest,
+        DesiredState, Environment, EnvironmentMetricsWindow, EnvironmentResizeExecutionMode,
+        EnvironmentResizeOperation, EnvironmentResizeOperationState, EnvironmentResizePlan,
+        EnvironmentResources, EnvironmentServiceClient, EnvironmentSourcesUpdateOutcome,
+        EnvironmentState, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest,
         GetEnvironmentTrustReportRequest, ListEnvironmentsRequest, ListPortsRequest,
         PlanEnvironmentResizeRequest, Port, PortAccess, PortServiceClient,
         ResizeEnvironmentRequest, StartEnvironmentRequest, StopEnvironmentRequest,
-        StreamLogsRequest, StreamLogsResponse, UpdateEnvironmentSourcesRequest,
+        StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest,
+        StreamLogsResponse, UpdateEnvironmentSourcesRequest,
     },
 };
 use connectrpc::{ConnectError, client::ClientConfig};
@@ -106,6 +107,58 @@ pub(crate) fn environment_log_events(
             let message = tokio::select! {
                 () = events.closed() => return,
                 message = stream.message::<StreamLogsResponse>() => message,
+            };
+            let message = match message {
+                Ok(Some(message)) => Ok(message.to_owned_message()),
+                Ok(None) => return,
+                Err(error) => Err(error),
+            };
+            let failed = message.is_err();
+            if events.send(message).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+/// Streams live and buffered usage metrics (`StreamEnvironmentMetrics`) into a
+/// channel with the viewer's own session. Dropping the receiver cancels the
+/// upstream stream promptly.
+pub(crate) fn environment_metrics_events(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    environment_id: &str,
+    window: EnvironmentMetricsWindow,
+) -> tokio::sync::mpsc::Receiver<Result<StreamEnvironmentMetricsResponse, ConnectError>> {
+    let (events, receiver) = tokio::sync::mpsc::channel(16);
+    let client = EnvironmentServiceClient::new(
+        BrowserTransport {
+            http: state.stream_http.clone(),
+            cookie: Some(cookie),
+            origin: None,
+        },
+        ClientConfig::new(state.api_origin.clone()),
+    );
+    let request = StreamEnvironmentMetricsRequest {
+        org_id: org_id.to_owned(),
+        environment_id: environment_id.to_owned(),
+        window: buffa::EnumValue::Known(window),
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        let mut stream = match client.stream_environment_metrics(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = events.send(Err(error)).await;
+                return;
+            }
+        };
+        loop {
+            let message = tokio::select! {
+                () = events.closed() => return,
+                message = stream.message::<StreamEnvironmentMetricsResponse>() => message,
             };
             let message = match message {
                 Ok(Some(message)) => Ok(message.to_owned_message()),

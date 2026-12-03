@@ -302,6 +302,7 @@ impl DaemonService for DaemonServiceImpl {
     type ForwardTcpStream = ReceiverStream<Result<v1::ForwardTcpMessage, Status>>;
     type ForwardUnixStream = ReceiverStream<Result<v1::ForwardTcpMessage, Status>>;
     type AttachSessionStream = ReceiverStream<Result<v1::SessionAttachMessage, Status>>;
+    type StreamMetricsStream = ReceiverStream<Result<v1::StreamMetricsResponse, Status>>;
     type CredentialBridgeStream = codewire_credential_bridge::CredentialBridgeOutput;
     #[cfg(unix)]
     type IdentityBridgeStream = crate::identity_bridge::IdentityBridgeOutput;
@@ -428,6 +429,46 @@ impl DaemonService for DaemonServiceImpl {
             last_active_at: crate::activity::last_active(include_guest_cpu)
                 .map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
         }))
+    }
+
+    async fn stream_metrics(
+        &self,
+        request: Request<v1::StreamMetricsRequest>,
+    ) -> Result<Response<Self::StreamMetricsStream>, Status> {
+        self.authorize(&request)?;
+        let req = request.into_inner();
+        let window =
+            v1::MetricsWindow::try_from(req.window).unwrap_or(v1::MetricsWindow::MetricsWindow15m);
+        let include_guest_metrics = req.include_guest_metrics;
+        let (snapshot, mut rx) = crate::metrics::subscribe(window, include_guest_metrics);
+        let (tx, receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let initial = v1::StreamMetricsResponse {
+                event: Some(v1::stream_metrics_response::Event::Snapshot(snapshot)),
+            };
+            if tx.send(Ok(initial)).await.is_err() {
+                return;
+            }
+            loop {
+                let sample = tokio::select! {
+                    () = tx.closed() => return,
+                    result = rx.recv() => match result {
+                        Ok(sample) => sample,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                };
+                let frame = v1::StreamMetricsResponse {
+                    event: Some(v1::stream_metrics_response::Event::Sample(
+                        sample.to_proto(include_guest_metrics),
+                    )),
+                };
+                if tx.send(Ok(frame)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(receiver)))
     }
 
     async fn credential_bridge(

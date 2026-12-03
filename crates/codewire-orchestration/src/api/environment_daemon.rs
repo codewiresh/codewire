@@ -45,6 +45,7 @@ mod activity;
 mod app_ports;
 mod desktop;
 mod host_daemon;
+mod metrics;
 #[cfg(test)]
 mod repair_database_tests;
 mod session_client;
@@ -59,6 +60,7 @@ use app_ports::send_app_ports;
 pub(crate) use app_ports::{push_environment_access_refresh, push_environment_app_ports};
 pub(crate) use desktop::environment_desktop_daemon_core;
 pub(crate) use hibernate::{DaemonHibernate, environment_daemon_hibernate_for_worker};
+pub(crate) use metrics::{MetricsWindowChoice, open_environment_metrics_stream};
 use session_client::session_client_for_target;
 #[cfg(test)]
 pub(crate) use session_mutation::setup_admits_sessions;

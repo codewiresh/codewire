@@ -38,6 +38,11 @@ service DaemonService {
   // Sandbox running. Only the time is kept, never what passed.
   rpc GetActivity(GetActivityRequest) returns (GetActivityResponse);
 
+  // Streams live and buffered CPU, memory, /workspace disk, and network usage
+  // metrics from the daemon's in-memory ring buffer (#7012). The first frame
+  // is a snapshot for the requested window, followed by live samples.
+  rpc StreamMetrics(StreamMetricsRequest) returns (stream StreamMetricsResponse);
+
   // A hosted standard Sandbox's suspend (#5529, docs/dev/IDLE-STOP.md,
   // "Suspend"): the daemon holds closed its platform connections whose far
   // end sends periodic traffic, ends the credential relay's open epoch and
@@ -1055,5 +1060,47 @@ message IdentityBridgeHostMessage {
 message IdentityBridgeGuestMessage {
   oneof payload {
     IdentityBridgeTokenRequest token_request = 1;
+  }
+}
+
+enum MetricsWindow {
+  METRICS_WINDOW_UNSPECIFIED = 0;
+  METRICS_WINDOW_15M = 1;
+  METRICS_WINDOW_1H = 2;
+  METRICS_WINDOW_6H = 3;
+  METRICS_WINDOW_24H = 4;
+  METRICS_WINDOW_7D = 5;
+}
+
+message StreamMetricsRequest {
+  MetricsWindow window = 1;
+  // True on VM profiles where /proc/stat and /proc/meminfo belong solely to
+  // this Sandbox (including sibling Docker containers); false on container
+  // profiles where cgroup v2 files scope the workspace container.
+  bool include_guest_metrics = 2;
+}
+
+message MetricsSample {
+  int64 timestamp_ms = 1;
+  // CPU consumption in millicores (1000 = 1 full vCPU).
+  uint32 cpu_millicores = 2;
+  uint64 memory_used_bytes = 3;
+  uint64 memory_total_bytes = 4;
+  uint64 disk_used_bytes = 5;
+  uint64 disk_total_bytes = 6;
+  uint64 net_rx_bytes_per_sec = 7;
+  uint64 net_tx_bytes_per_sec = 8;
+}
+
+message MetricsSnapshot {
+  MetricsWindow window = 1;
+  uint32 interval_seconds = 2;
+  repeated MetricsSample samples = 3;
+}
+
+message StreamMetricsResponse {
+  oneof event {
+    MetricsSnapshot snapshot = 1;
+    MetricsSample sample = 2;
   }
 }

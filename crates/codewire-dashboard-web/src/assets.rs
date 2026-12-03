@@ -37,7 +37,7 @@ pub(crate) const SANDBOX_AUDIT_SCRIPT_PATH: &str = "/assets/codewire/sandbox-aud
 pub(crate) const SECRET_MANAGEMENT_STYLE_PATH: &str =
     "/assets/codewire/routes/secret-management-v1.css";
 pub(crate) const ENVIRONMENTS_STYLE_PATH: &str = "/assets/codewire/routes/environments-v3.css";
-pub(crate) const TERMINAL_STYLE_PATH: &str = "/assets/codewire/routes/terminal-v7.css";
+pub(crate) const TERMINAL_STYLE_PATH: &str = "/assets/codewire/routes/terminal-v8.css";
 pub(crate) const BILLING_ADMIN_STYLE_PATH: &str = "/assets/codewire/routes/billing-admin-v1.css";
 pub(crate) const OVERVIEW_STYLE_PATH: &str = "/assets/codewire/routes/overview-v1.css";
 pub(crate) const UPDATES_STYLE_PATH: &str = "/assets/codewire/routes/updates-v1.css";
@@ -57,6 +57,7 @@ pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
 pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v7.js";
 pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v1.js";
+pub(crate) const SANDBOX_METRICS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-metrics-v1.js";
 pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v8.js";
 pub(crate) const SANDBOX_RESIZE_SCRIPT_PATH: &str = "/assets/codewire/sandbox-resize-v3.js";
 /// The Billing page's card form, over Stripe's Payment Element (#4750).
@@ -155,6 +156,8 @@ const TERMINAL_READINESS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/terminal-readiness.js");
 const SUSPEND_SCREEN_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/suspend-screen.js");
+const SANDBOX_METRICS_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/sandbox-metrics.js");
 const SETUP_PROGRESS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/setup-progress.js");
 const SANDBOX_RESIZE_SCRIPT: &str =
@@ -309,6 +312,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         SUSPEND_SCREEN_SCRIPT_PATH,
         JS,
         SUSPEND_SCREEN_SCRIPT.as_bytes(),
+    ),
+    (
+        SANDBOX_METRICS_SCRIPT_PATH,
+        JS,
+        SANDBOX_METRICS_SCRIPT.as_bytes(),
     ),
     (
         SETUP_PROGRESS_SCRIPT_PATH,

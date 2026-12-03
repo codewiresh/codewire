@@ -48,6 +48,7 @@ pub mod login_cleanup;
 #[cfg(target_os = "linux")]
 mod login_hotsync;
 pub mod login_readiness;
+pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod platform_managed;
 pub mod platform_refusal;

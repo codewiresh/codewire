@@ -137,6 +137,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.EnvironmentService/RevokeEnvironmentAccess", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/WatchEnvironmentCreate", EveryKey),
     ("/codewire.v1.EnvironmentService/StreamLogs", EveryKey),
+    ("/codewire.v1.EnvironmentService/StreamEnvironmentMetrics", EveryKey),
 
     ("/codewire.v1.EnvironmentSessionService/LaunchSession", EveryKey),
     ("/codewire.v1.EnvironmentSessionService/ListSessions", EveryKey),

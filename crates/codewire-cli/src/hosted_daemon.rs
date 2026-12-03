@@ -517,6 +517,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         codewire_daemon::activity::touch();
         codewire_workspace_access::activity::set_hook(codewire_daemon::activity::touch);
         let _cpu_sampler = codewire_daemon::activity::spawn_cpu_sampler();
+        let _metrics_sampler = codewire_daemon::metrics::spawn_default_sampler();
         let (access_shutdown, access_shutdown_rx) = tokio::sync::watch::channel(false);
         let daemon_port = daemon_config
             .listen_addr

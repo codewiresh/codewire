@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'nonce-codewire-terminal-design-preview'; style-src-attr 'none'">
+  <title>Sandbox usage metrics fixture (#7012)</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/environments.css"><link rel="stylesheet" href="../../routes/terminal.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="../../sandbox-metrics.js" defer></script>
+  <script src="sandbox-metrics-preview.js" defer></script>
+</head>
+<body class="cw-body cw-terminal-page">
+  <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+    <aside class="cw-sidebar-slot">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button><button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button></header>
+        <div class="cw-console-org-switcher">
+          <details class="cw-menu cw-org-switcher">
+            <summary class="cw-button cw-button--outline cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-org-switcher-label">Personal</span><svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu"><h2 class="cw-menu-heading">Organizations</h2><ul><li><a href="#personal">Personal <span class="cw-menu-meta">owner</span></a></li></ul></section>
+          </details>
+        </div>
+        <section class="cw-console-sandboxes" aria-label="Sandboxes">
+          <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+          <header class="cw-console-rail-heading"><button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button><h2>Sandboxes</h2><a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a></header>
+          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false">
+            <ul class="cw-rail-list">
+              <li class="cw-rail-item"><a class="cw-rail-row" href="#quiet-mesa" aria-current="page"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">quiet-mesa</span><span class="cw-rail-state">eu</span></a></li>
+              <li class="cw-rail-item"><a class="cw-rail-row" href="#amber-loop"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">amber-loop</span><span class="cw-rail-state">eu</span></a></li>
+              <li class="cw-rail-item"><a class="cw-rail-row" href="#dry-harbor"><span class="cw-rail-dot" aria-hidden="true"></span><span class="cw-rail-name">dry-harbor</span><span class="cw-rail-state">us</span></a></li>
+            </ul>
+          </div>
+        </section>
+        <div class="cw-console-footer"><details class="cw-menu cw-account-menu"><summary class="cw-button cw-button--ghost"><span class="cw-org-initial" aria-hidden="true">N</span><span class="cw-account-name">Preview owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary><div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up"><button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span data-theme-label>Theme: System</span></button></div></details></div>
+      </nav>
+    </aside>
+    <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+    <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+    <aside class="cw-mobile-drawer">
+      <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Close navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header>
+      </nav>
+    </aside>
+
+    <div class="cw-main cw-workspace" data-sandbox-observation data-sandbox-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+      <header class="cw-workspace-header">
+        <div class="cw-workspace-title">
+          <a class="cw-terminal-back" href="sandboxes.html" aria-label="Back to Sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></a>
+          <h1><button class="cw-workspace-title-trigger" type="button" popovertarget="sandbox-details-card" popovertargetaction="show" data-field-help-trigger>quiet-mesa</button></h1>
+          <div class="cw-field-help-popover cw-workspace-details-popover cw-workspace-details-popover--metrics" id="sandbox-details-card" popover="auto" data-field-help-popover>
+            <section class="cw-metrics-panel" aria-label="Sandbox usage history" data-metrics-view>
+              <header class="cw-metrics-head">
+                <h2 class="cw-metrics-title">Usage</h2>
+                <div class="cw-metrics-ranges" role="group" aria-label="Usage time range">
+                  <button class="cw-metrics-range" type="button" data-metrics-range="15m" aria-pressed="true">15m</button>
+                  <button class="cw-metrics-range" type="button" data-metrics-range="1h" aria-pressed="false">1h</button>
+                  <button class="cw-metrics-range" type="button" data-metrics-range="6h" aria-pressed="false">6h</button>
+                </div>
+              </header>
+              <div class="cw-metrics-grid">
+                <article class="cw-metric-card" data-metric-card="cpu">
+                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">CPU</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                  <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="CPU usage over time"></svg>
+                  <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                </article>
+                <article class="cw-metric-card" data-metric-card="memory">
+                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">Memory</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                  <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Memory usage over time"></svg>
+                  <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                </article>
+                <article class="cw-metric-card" data-metric-card="disk">
+                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk (/workspace)</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                  <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Workspace disk usage over time"></svg>
+                  <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                </article>
+                <article class="cw-metric-card" data-metric-card="network">
+                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">Network</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                  <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Network receive and transmit throughput over time"></svg>
+                  <div class="cw-metric-card-foot"><span class="cw-metric-legend"><span class="cw-metric-legend-rx">↓RX</span><span class="cw-metric-legend-tx">↑TX</span></span><span data-metric-card-end>now</span></div>
+                </article>
+              </div>
+              <footer class="cw-metrics-popover-foot">
+                <span data-metrics-view-status>Live · 2s samples</span>
+                <button class="cw-link-button" type="button" data-metrics-float-open>Expand</button>
+              </footer>
+            </section>
+            <hr class="cw-menu-separator">
+            <section class="cw-workspace-details" aria-label="Sandbox details">
+              <dl>
+                <div><dt>Preset</dt><dd>Rust Dev</dd></div>
+                <div><dt>Resources</dt><dd data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</dd></div>
+                <div><dt>Credential profile</dt><dd>Work</dd></div>
+                <div><dt>Network policy</dt><dd>open</dd></div>
+                <div><dt>Running time</dt><dd>1h 42m</dd></div>
+                <div><dt>Rate</dt><dd>$0.1457/h</dd></div>
+                <div><dt>ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div>
+              </dl>
+            </section>
+          </div>
+          <span class="cw-status cw-status--pill" data-sandbox-state data-tone="success">running</span>
+          <span class="cw-workspace-resources" data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</span>
+        </div>
+        <div class="cw-workspace-actions">
+          <button class="cw-button cw-button--outline cw-button--small" type="button">Edit</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button">Stop</button>
+          <details class="cw-menu" data-sandbox-menu data-menu-close-on-action>
+            <summary class="cw-button cw-button--outline cw-button--small cw-workspace-more" title="More actions"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg><span class="cw-sr-only">More actions</span></summary>
+            <div class="cw-menu-panel cw-menu-panel--end cw-workspace-menu-panel">
+              <section class="cw-workspace-details" aria-label="Sandbox details">
+                <dl>
+                  <div><dt>Preset</dt><dd>Rust Dev</dd></div>
+                  <div><dt>Resources</dt><dd>2 vCPU · 4 GiB · 20 GiB</dd></div>
+                  <div><dt>Usage</dt><dd data-metrics-summary>—</dd></div>
+                  <div><dt>Credential profile</dt><dd>Work</dd></div>
+                  <div><dt>Network policy</dt><dd>open</dd></div>
+                  <div><dt>Running time</dt><dd>1h 42m</dd></div>
+                  <div><dt>ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div>
+                </dl>
+              </section>
+              <hr class="cw-menu-separator">
+              <a class="cw-menu-item" href="#vscode"><span>Open in VS Code</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a>
+              <button class="cw-menu-item" type="button" data-metrics-float-open>Usage &amp; history</button>
+              <a class="cw-menu-item" href="sandbox-audit.html">Audit log</a>
+              <button class="cw-menu-item" type="button">Suspend</button>
+              <button class="cw-menu-item" type="button">Hibernate</button>
+              <button class="cw-menu-item" type="button">Fork</button>
+              <button class="cw-menu-item" type="button">Resize</button>
+              <hr class="cw-menu-separator">
+              <button class="cw-menu-item cw-menu-danger" type="button">Delete</button>
+            </div>
+          </details>
+        </div>
+      </header>
+
+      <main class="cw-workspace-main">
+        <section class="cw-metrics-preview-bar" aria-label="Fixture preview controls">
+          <span class="cw-metrics-preview-label">Preview (#7012):</span>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-preview-scenario="normal" aria-pressed="true">Normal load</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-preview-scenario="spike" aria-pressed="false">High load (warn/danger)</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-preview-scenario="suspended" aria-pressed="false">Suspended</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-preview-step>+2s sample</button>
+          <button class="cw-button cw-button--outline cw-button--small" type="button" data-metrics-float-open>Expand floating window</button>
+        </section>
+
+        <section class="cw-sandbox-terminal cw-durable-terminal" aria-label="Sandbox terminal" data-durable-terminal data-terminal-suspended="false" data-terminal-running="true">
+          <header class="cw-terminal-tabs-bar">
+            <nav aria-label="Sandbox tabs">
+              <ul role="tablist" aria-label="Sandbox tabs">
+                <li class="cw-terminal-tab-item" role="presentation"><button class="cw-terminal-tab" type="button" role="tab" aria-selected="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-prompt"/></svg><span class="cw-terminal-tab-label">Terminal 1</span></button><button class="cw-terminal-tab-close" type="button" aria-label="Close Terminal 1"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li>
+              </ul>
+            </nav>
+            <button class="cw-icon-button cw-terminal-new" type="button" aria-label="New tab" title="New tab"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+          </header>
+
+          <div class="cw-terminal-empty">
+            <p>Hover <strong>quiet-mesa</strong> in the header, hover or click the live meters in the footer, or click <strong>Expand</strong> / <strong>••• → Usage &amp; history</strong> to open the floating draggable &amp; resizable charts window.</p>
+          </div>
+
+          <aside class="cw-metrics-float" aria-label="Sandbox usage charts" data-metrics-float data-metrics-view data-paused="false" hidden>
+            <div class="cw-metrics-float-bar" data-metrics-float-bar title="Drag to move · double-click to reset">
+              <span class="cw-metrics-float-status"><span class="cw-metrics-float-dot" aria-hidden="true"></span><span data-metrics-view-status data-metrics-status-compact="true">—</span></span>
+              <div class="cw-metrics-float-controls">
+                <div class="cw-metrics-ranges" role="group" aria-label="Usage time range">
+                  <button class="cw-metrics-range" type="button" data-metrics-range="15m" aria-pressed="true">15m</button>
+                  <button class="cw-metrics-range" type="button" data-metrics-range="1h" aria-pressed="false">1h</button>
+                  <button class="cw-metrics-range" type="button" data-metrics-range="6h" aria-pressed="false">6h</button>
+                </div>
+                <button class="cw-metrics-float-close" type="button" data-metrics-float-close aria-label="Close usage window" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+              </div>
+            </div>
+            <div class="cw-metrics-float-grid">
+              <article class="cw-metric-card" data-metric-card="cpu">
+                <div class="cw-metric-card-head"><span class="cw-metric-card-title">CPU</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="CPU usage over time"></svg>
+                <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+              </article>
+              <article class="cw-metric-card" data-metric-card="memory">
+                <div class="cw-metric-card-head"><span class="cw-metric-card-title">Memory</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Memory usage over time"></svg>
+                <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+              </article>
+              <article class="cw-metric-card" data-metric-card="disk">
+                <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Workspace disk usage over time"></svg>
+                <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+              </article>
+              <article class="cw-metric-card" data-metric-card="network">
+                <div class="cw-metric-card-head"><span class="cw-metric-card-title">Network</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Network receive and transmit throughput over time"></svg>
+                <div class="cw-metric-card-foot"><span class="cw-metric-legend"><span class="cw-metric-legend-rx">↓RX</span><span class="cw-metric-legend-tx">↑TX</span></span><span data-metric-card-end>now</span></div>
+              </article>
+            </div>
+            <button class="cw-metrics-float-resize cw-metrics-float-resize--nw" type="button" data-metrics-float-resize="nw" aria-label="Resize usage window from top-left" tabindex="-1"></button>
+            <button class="cw-metrics-float-resize cw-metrics-float-resize--se" type="button" data-metrics-float-resize="se" aria-label="Resize usage window from bottom-right" tabindex="-1"></button>
+          </aside>
+
+          <footer class="cw-workspace-statusbar">
+            <div class="cw-terminal-statuses">
+              <div class="cw-terminal-session-status">
+                <p class="cw-terminal-connection" role="status" data-tone="success"><span>Connected</span></p>
+              </div>
+            </div>
+
+            <button class="cw-metrics-strip" type="button" popovertarget="sandbox-metrics-card" popovertargetaction="show" data-field-help-trigger data-metrics-strip aria-label="Sandbox resource usage">
+              <span class="cw-metric-item" data-metric-item="cpu"><span class="cw-metric-label">CPU</span><progress class="cw-metric-meter" max="100" value="0" aria-hidden="true"></progress><span class="cw-metric-value cw-metric-value--full" data-metric-full>—</span><span class="cw-metric-value cw-metric-value--compact" data-metric-compact>—</span></span>
+              <span class="cw-metric-item" data-metric-item="memory"><span class="cw-metric-label">RAM</span><progress class="cw-metric-meter" max="100" value="0" aria-hidden="true"></progress><span class="cw-metric-value cw-metric-value--full" data-metric-full>—</span><span class="cw-metric-value cw-metric-value--compact" data-metric-compact>—</span></span>
+              <span class="cw-metric-item" data-metric-item="disk"><span class="cw-metric-label">Disk</span><progress class="cw-metric-meter" max="100" value="0" aria-hidden="true"></progress><span class="cw-metric-value cw-metric-value--full" data-metric-full>—</span><span class="cw-metric-value cw-metric-value--compact" data-metric-compact>—</span></span>
+              <span class="cw-metric-item cw-metric-item--net" data-metric-item="network"><span class="cw-metric-label">Net</span><span class="cw-metric-value" data-metric-full>—</span></span>
+            </button>
+            <p class="cw-metrics-paused" data-metrics-paused hidden>Metrics paused</p>
+
+            <div class="cw-field-help-popover cw-workspace-details-popover cw-workspace-details-popover--metrics" id="sandbox-metrics-card" popover="auto" data-field-help-popover>
+              <section class="cw-metrics-panel" aria-label="Sandbox usage history" data-metrics-view>
+                <header class="cw-metrics-head">
+                  <h2 class="cw-metrics-title">Usage</h2>
+                  <div class="cw-metrics-ranges" role="group" aria-label="Usage time range">
+                    <button class="cw-metrics-range" type="button" data-metrics-range="15m" aria-pressed="true">15m</button>
+                    <button class="cw-metrics-range" type="button" data-metrics-range="1h" aria-pressed="false">1h</button>
+                    <button class="cw-metrics-range" type="button" data-metrics-range="6h" aria-pressed="false">6h</button>
+                  </div>
+                </header>
+                <div class="cw-metrics-grid">
+                  <article class="cw-metric-card" data-metric-card="cpu">
+                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">CPU</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                    <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="CPU usage over time"></svg>
+                    <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                  </article>
+                  <article class="cw-metric-card" data-metric-card="memory">
+                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">Memory</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                    <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Memory usage over time"></svg>
+                    <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                  </article>
+                  <article class="cw-metric-card" data-metric-card="disk">
+                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk (/workspace)</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                    <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Workspace disk usage over time"></svg>
+                    <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
+                  </article>
+                  <article class="cw-metric-card" data-metric-card="network">
+                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">Network</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                    <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Network receive and transmit throughput over time"></svg>
+                    <div class="cw-metric-card-foot"><span class="cw-metric-legend"><span class="cw-metric-legend-rx">↓RX</span><span class="cw-metric-legend-tx">↑TX</span></span><span data-metric-card-end>now</span></div>
+                  </article>
+                </div>
+                <footer class="cw-metrics-popover-foot">
+                  <span data-metrics-view-status>Live · 2s samples</span>
+                  <button class="cw-link-button" type="button" data-dialog-open="sandbox-usage">Expand</button>
+                </footer>
+              </section>
+            </div>
+
+            <dl class="cw-workspace-facts">
+              <div><dt>Last event</dt><dd data-sandbox-last-event>just now</dd></div>
+              <div><dt>Auto-delete</dt><dd data-sandbox-lifetime>off</dd></div>
+              <div class="cw-workspace-fact-id"><dt class="cw-sr-only">Sandbox ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div>
+            </dl>
+          </footer>
+        </section>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

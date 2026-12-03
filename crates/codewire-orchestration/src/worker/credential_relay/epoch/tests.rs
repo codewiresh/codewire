@@ -105,6 +105,7 @@ macro_rules! daemon_service {
             type AttachSessionStream = ReceiverStream<Result<daemon_v1::SessionAttachMessage, Status>>;
             type CredentialBridgeStream = ReceiverStream<Result<v1::CredentialBridgeGuestMessage, Status>>;
             type IdentityBridgeStream = ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
+            type StreamMetricsStream = ReceiverStream<Result<daemon_v1::StreamMetricsResponse, Status>>;
             async fn identity_bridge(&self, _request: Request<Streaming<daemon_v1::IdentityBridgeHostMessage>>) -> Result<Response<Self::IdentityBridgeStream>, Status> {
                 Err(Status::unimplemented("fixture unused identity bridge RPC"))
             }
@@ -131,6 +132,7 @@ daemon_service! {
     set_app_ports(daemon_v1::SetAppPortsRequest) -> daemon_v1::SetAppPortsResponse,
     refresh_workspace_access(daemon_v1::RefreshWorkspaceAccessRequest) -> daemon_v1::RefreshWorkspaceAccessResponse,
     get_activity(daemon_v1::GetActivityRequest) -> daemon_v1::GetActivityResponse,
+    stream_metrics(daemon_v1::StreamMetricsRequest) -> Self::StreamMetricsStream,
     suspend(daemon_v1::SuspendRequest) -> daemon_v1::SuspendResponse,
     hibernate(daemon_v1::HibernateRequest) -> daemon_v1::HibernateResponse,
     get_capabilities(daemon_v1::GetCapabilitiesRequest) -> daemon_v1::GetCapabilitiesResponse,

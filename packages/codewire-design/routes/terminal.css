@@ -236,6 +236,96 @@
 .cw-workspace-fact-id { margin-left: auto; }
 .cw-workspace-fact-id dd { color: var(--fg-tertiary); font-family: var(--font-mono); }
 
+/* Sandbox usage metrics (#7012): compact inline meters in the footer,
+   historical SVG charts in the title/footer popovers and Usage dialog. */
+.cw-metrics-strip { display: inline-flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); padding: var(--space-0-5) var(--space-1-5); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-small); line-height: var(--leading-tight); cursor: pointer; }
+.cw-metrics-strip:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-metrics-strip[hidden] { display: none; }
+.cw-metric-item { display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
+.cw-metric-label { color: var(--fg-tertiary); }
+.cw-metric-value { color: var(--fg-secondary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.cw-metric-value--compact { display: none; }
+.cw-metric-item[data-tone="warning"] .cw-metric-value { color: var(--warning); }
+.cw-metric-item[data-tone="danger"] .cw-metric-value { color: var(--destructive); }
+.cw-metric-meter { display: inline-block; width: var(--meter-inline-width); height: var(--meter-inline-height); overflow: hidden; border: 0; border-radius: var(--radius-pill); background: var(--border); appearance: none; }
+.cw-metric-meter::-webkit-progress-bar { border-radius: var(--radius-pill); background: var(--border); }
+.cw-metric-meter::-webkit-progress-value { border-radius: var(--radius-pill); background: var(--accent); }
+.cw-metric-meter::-moz-progress-bar { border-radius: var(--radius-pill); background: var(--accent); }
+.cw-metric-item[data-tone="warning"] .cw-metric-meter::-webkit-progress-value { background: var(--warning); }
+.cw-metric-item[data-tone="warning"] .cw-metric-meter::-moz-progress-bar { background: var(--warning); }
+.cw-metric-item[data-tone="danger"] .cw-metric-meter::-webkit-progress-value { background: var(--destructive); }
+.cw-metric-item[data-tone="danger"] .cw-metric-meter::-moz-progress-bar { background: var(--destructive); }
+.cw-metrics-paused { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-tight); }
+.cw-metrics-paused[hidden] { display: none; }
+
+.cw-workspace-details-popover--metrics,
+.cw-workspace-details-popover:has(> .cw-metrics-panel:not([hidden])) { width: min(var(--metrics-popover-width), calc(100vw - var(--space-4))); max-height: calc(100vh - var(--space-6)); }
+.cw-metrics-panel { display: grid; gap: var(--space-3); }
+.cw-metrics-panel[hidden], .cw-workspace-details dl div[hidden], .cw-workspace-details-popover [data-metrics-summary-row] { display: none; }
+.cw-metrics-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.cw-metrics-title { margin: 0; color: var(--fg-heading); font-size: var(--text-secondary); font-weight: var(--weight-semibold); line-height: var(--leading-tight); }
+.cw-metrics-ranges { display: inline-flex; align-items: center; gap: var(--space-0-5); padding: var(--space-0-5); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
+.cw-metrics-range { padding: var(--space-0-5) var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: var(--leading-ui); cursor: pointer; }
+.cw-metrics-range:hover { color: var(--fg-primary); }
+.cw-metrics-range[aria-pressed="true"] { background: var(--bg-inverse); color: var(--fg-inverse); }
+.cw-metrics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.cw-metric-card { display: grid; gap: var(--space-1); padding: var(--space-2); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
+.cw-metric-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.cw-metric-card-title { color: var(--fg-tertiary); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
+.cw-metric-card-value { color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-small); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); white-space: nowrap; }
+.cw-metric-card[data-tone="warning"] .cw-metric-card-value { color: var(--warning); }
+.cw-metric-card[data-tone="danger"] .cw-metric-card-value { color: var(--destructive); }
+.cw-metric-chart { display: block; width: 100%; height: var(--metrics-chart-height); overflow: visible; cursor: crosshair; }
+.cw-metric-chart-grid { fill: none; stroke: var(--border-subtle); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 2 3; }
+.cw-metric-chart-area { fill: var(--accent); opacity: 0.14; }
+.cw-metric-chart-line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.cw-metric-card[data-tone="warning"] .cw-metric-chart-line { stroke: var(--warning); }
+.cw-metric-card[data-tone="warning"] .cw-metric-chart-area { fill: var(--warning); }
+.cw-metric-card[data-tone="danger"] .cw-metric-chart-line { stroke: var(--destructive); }
+.cw-metric-card[data-tone="danger"] .cw-metric-chart-area { fill: var(--destructive); }
+.cw-metric-chart-area--rx { fill: var(--info); opacity: 0.14; }
+.cw-metric-chart-line--rx { fill: none; stroke: var(--info); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.cw-metric-chart-area--tx { fill: var(--accent-text); opacity: 0.12; }
+.cw-metric-chart-line--tx { fill: none; stroke: var(--accent-text); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; stroke-dasharray: 3 2; }
+.cw-metric-chart-cursor { fill: none; stroke: var(--border-hover); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.cw-metric-chart-dot { fill: var(--accent); }
+.cw-metric-chart-dot--rx { fill: var(--info); }
+.cw-metric-chart-dot--tx { fill: var(--accent-text); }
+.cw-metric-card[data-tone="warning"] .cw-metric-chart-dot { fill: var(--warning); }
+.cw-metric-card[data-tone="danger"] .cw-metric-chart-dot { fill: var(--destructive); }
+.cw-metric-card-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); }
+.cw-metric-legend { display: inline-flex; align-items: center; gap: var(--space-2); }
+.cw-metric-legend-rx { color: var(--info); }
+.cw-metric-legend-tx { color: var(--accent-text); }
+.cw-metrics-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--fg-tertiary); font-size: var(--text-micro); line-height: var(--leading-tight); }
+
+/* Floating draggable & resizable usage window docked bottom-right over the
+   Sandbox viewport (#7012). Non-modal so the user can keep working while
+   watching live charts. */
+.cw-metrics-float { position: absolute; right: var(--space-4); bottom: calc(var(--status-bar-height) + var(--space-3)); z-index: 30; display: flex; width: min(var(--metrics-float-width), calc(100% - var(--space-8))); height: var(--metrics-float-height); min-width: min(var(--metrics-float-min-width), calc(100% - var(--space-4))); min-height: var(--metrics-float-min-height); max-width: min(var(--metrics-float-max-width), calc(100% - var(--space-4))); max-height: calc(100% - var(--tab-bar-height) - var(--status-bar-height) - var(--space-6)); flex-direction: column; overflow: hidden; border: var(--border-width) solid var(--border-hover); border-radius: var(--radius-lg); background: var(--bg-overlay); box-shadow: var(--shadow-overlay); }
+.cw-metrics-float[hidden] { display: none; }
+.cw-metrics-float[data-dragging="true"] { user-select: none; }
+.cw-metrics-float-bar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-4); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); cursor: grab; touch-action: none; user-select: none; }
+.cw-metrics-float[data-dragging="true"] .cw-metrics-float-bar { cursor: grabbing; }
+.cw-metrics-float-status { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1-5); color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-variant-numeric: tabular-nums; line-height: var(--leading-none); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cw-metrics-float-dot { width: var(--space-1-5); height: var(--space-1-5); flex: none; border-radius: var(--radius-pill); background: var(--success); }
+.cw-metrics-float[data-paused="true"] .cw-metrics-float-dot { background: var(--warning); }
+.cw-metrics-float-controls { display: inline-flex; flex: none; align-items: center; gap: var(--space-1-5); }
+.cw-metrics-float-close { display: inline-grid; width: var(--touch-target); height: var(--touch-target); place-items: center; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); cursor: pointer; }
+.cw-metrics-float-close:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-metrics-float-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
+.cw-metrics-float-grid { display: grid; flex: 1 1 auto; min-height: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: var(--space-2); padding: var(--space-2); }
+.cw-metrics-float .cw-metric-card { display: grid; min-height: 0; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--space-1); padding: var(--space-2); }
+.cw-metrics-float .cw-metric-chart { height: 100%; min-height: var(--metrics-chart-height); }
+.cw-metrics-float-resize { position: absolute; z-index: 2; width: var(--space-4); height: var(--space-4); padding: 0; border: 0; background: transparent; touch-action: none; }
+.cw-metrics-float-resize--nw { top: 0; left: 0; cursor: nwse-resize; }
+.cw-metrics-float-resize--se { right: 0; bottom: 0; cursor: nwse-resize; }
+.cw-metrics-float-resize--se::after { position: absolute; right: var(--space-0-5); bottom: var(--space-0-5); width: var(--space-3); height: var(--space-3); border-right: var(--focus-ring-width) solid var(--border-hover); border-bottom: var(--focus-ring-width) solid var(--border-hover); border-radius: 0 0 calc(var(--radius-lg) - var(--border-width) - var(--space-0-5)) 0; content: ""; opacity: 0.65; }
+.cw-metrics-float-resize--nw::after { position: absolute; top: var(--space-0-5); left: var(--space-0-5); width: var(--space-3); height: var(--space-3); border-top: var(--focus-ring-width) solid var(--border-hover); border-left: var(--focus-ring-width) solid var(--border-hover); border-radius: calc(var(--radius-lg) - var(--border-width) - var(--space-0-5)) 0 0 0; content: ""; opacity: 0.5; }
+.cw-metrics-float-resize:hover::after { opacity: 1; border-color: var(--fg-secondary); }
+.cw-metrics-preview-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--cw-workspace-gutter); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); font-size: var(--text-small); color: var(--fg-secondary); }
+.cw-metrics-preview-label { color: var(--fg-tertiary); font-weight: var(--weight-medium); }
+
 /* Copy feedback and the presentation fixture's toolbar. An empty live region
    stays in the accessibility tree without taking a place in the row. */
 .cw-terminal-copy-status { margin: 0; color: var(--fg-secondary); font-family: var(--font-mono); font-size: var(--text-small); }
@@ -303,7 +393,14 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
   .cw-durable-terminal .cw-terminal-panel .terminal { padding-inline: var(--space-3); }
   .cw-terminal-tab { padding-left: var(--space-3); }
   .cw-workspace-statusbar { gap: var(--space-1) var(--space-4); }
+  .cw-metrics-strip { gap: var(--space-1) var(--space-3); padding-inline: var(--space-1); }
+  .cw-metric-item--net, .cw-metric-meter, .cw-metric-value--full { display: none; }
+  .cw-metric-value--compact { display: inline; }
   .cw-terminal-drawer { height: 55vh; }
+}
+
+@media (max-width: 34rem) {
+  .cw-metrics-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* The Desktop panel (#3223): mounted as a tab inside the unified workspace

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
+from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -135,6 +135,9 @@ class EnvironmentService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def stream_logs(self, request: StreamLogsRequest, ctx: RequestContext[StreamLogsRequest, StreamLogsResponse]) -> AsyncIterator[StreamLogsResponse]:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def stream_environment_metrics(self, request: StreamEnvironmentMetricsRequest, ctx: RequestContext[StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse]) -> AsyncIterator[StreamEnvironmentMetricsResponse]:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -490,6 +493,16 @@ class EnvironmentServiceASGIApplication(ConnectASGIApplication[EnvironmentServic
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.stream_logs,
+                ),
+                "/codewire.v1.EnvironmentService/StreamEnvironmentMetrics": Endpoint.server_stream(
+                    method=MethodInfo(
+                        name="StreamEnvironmentMetrics",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=StreamEnvironmentMetricsRequest,
+                        output=StreamEnvironmentMetricsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.stream_environment_metrics,
                 ),
             },
             interceptors=interceptors,
@@ -1227,6 +1240,26 @@ class EnvironmentServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    def stream_environment_metrics(
+        self,
+        request: StreamEnvironmentMetricsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AsyncIterator[StreamEnvironmentMetricsResponse]:
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="StreamEnvironmentMetrics",
+                service_name="codewire.v1.EnvironmentService",
+                input=StreamEnvironmentMetricsRequest,
+                output=StreamEnvironmentMetricsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class EnvironmentServiceSync(Protocol):
     def list_environments(self, request: ListEnvironmentsRequest, ctx: RequestContext[ListEnvironmentsRequest, ListEnvironmentsResponse]) -> ListEnvironmentsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -1328,6 +1361,9 @@ class EnvironmentServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def stream_logs(self, request: StreamLogsRequest, ctx: RequestContext[StreamLogsRequest, StreamLogsResponse]) -> Iterator[StreamLogsResponse]:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def stream_environment_metrics(self, request: StreamEnvironmentMetricsRequest, ctx: RequestContext[StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse]) -> Iterator[StreamEnvironmentMetricsResponse]:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -1681,6 +1717,16 @@ class EnvironmentServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.stream_logs,
+                ),
+                "/codewire.v1.EnvironmentService/StreamEnvironmentMetrics": EndpointSync.server_stream(
+                    method=MethodInfo(
+                        name="StreamEnvironmentMetrics",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=StreamEnvironmentMetricsRequest,
+                        output=StreamEnvironmentMetricsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.stream_environment_metrics,
                 ),
             },
             interceptors=interceptors,
@@ -2379,6 +2425,25 @@ class EnvironmentServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.EnvironmentService",
                 input=StreamLogsRequest,
                 output=StreamLogsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def stream_environment_metrics(
+        self,
+        request: StreamEnvironmentMetricsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> Iterator[StreamEnvironmentMetricsResponse]:
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="StreamEnvironmentMetrics",
+                service_name="codewire.v1.EnvironmentService",
+                input=StreamEnvironmentMetricsRequest,
+                output=StreamEnvironmentMetricsResponse,
                 idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
             ),
             headers=headers,

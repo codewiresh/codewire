@@ -123,6 +123,15 @@ class EnvironmentDaemonState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ENVIRONMENT_DAEMON_STATE_READY: _ClassVar[EnvironmentDaemonState]
     ENVIRONMENT_DAEMON_STATE_UNHEALTHY: _ClassVar[EnvironmentDaemonState]
     ENVIRONMENT_DAEMON_STATE_UPGRADE_REQUIRED: _ClassVar[EnvironmentDaemonState]
+
+class EnvironmentMetricsWindow(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    ENVIRONMENT_METRICS_WINDOW_UNSPECIFIED: _ClassVar[EnvironmentMetricsWindow]
+    ENVIRONMENT_METRICS_WINDOW_15M: _ClassVar[EnvironmentMetricsWindow]
+    ENVIRONMENT_METRICS_WINDOW_1H: _ClassVar[EnvironmentMetricsWindow]
+    ENVIRONMENT_METRICS_WINDOW_6H: _ClassVar[EnvironmentMetricsWindow]
+    ENVIRONMENT_METRICS_WINDOW_24H: _ClassVar[EnvironmentMetricsWindow]
+    ENVIRONMENT_METRICS_WINDOW_7D: _ClassVar[EnvironmentMetricsWindow]
 ENVIRONMENT_STATE_UNSPECIFIED: EnvironmentState
 ENVIRONMENT_STATE_PENDING: EnvironmentState
 ENVIRONMENT_STATE_PENDING_BUILD: EnvironmentState
@@ -194,6 +203,12 @@ ENVIRONMENT_DAEMON_STATE_STARTING: EnvironmentDaemonState
 ENVIRONMENT_DAEMON_STATE_READY: EnvironmentDaemonState
 ENVIRONMENT_DAEMON_STATE_UNHEALTHY: EnvironmentDaemonState
 ENVIRONMENT_DAEMON_STATE_UPGRADE_REQUIRED: EnvironmentDaemonState
+ENVIRONMENT_METRICS_WINDOW_UNSPECIFIED: EnvironmentMetricsWindow
+ENVIRONMENT_METRICS_WINDOW_15M: EnvironmentMetricsWindow
+ENVIRONMENT_METRICS_WINDOW_1H: EnvironmentMetricsWindow
+ENVIRONMENT_METRICS_WINDOW_6H: EnvironmentMetricsWindow
+ENVIRONMENT_METRICS_WINDOW_24H: EnvironmentMetricsWindow
+ENVIRONMENT_METRICS_WINDOW_7D: EnvironmentMetricsWindow
 
 class Environment(_message.Message):
     __slots__ = ("id", "org_id", "created_by", "preset_id", "type", "name", "state", "desired_state", "error_reason", "recoverable", "state_changed_at", "retry_count", "setup_phase", "setup_complete", "setup_error", "ttl_seconds", "shutdown_at", "cpu_millicores", "memory_mb", "disk_gb", "total_running_seconds", "created_at", "started_at", "stopped_at", "destroyed_at", "protected", "deletion_requested_at", "deletion_grace_until", "preset_name", "network", "ports", "isolation_tier", "operation_generation", "source_selection", "network_state", "network_failure", "error_code", "network_policy", "stop_reason", "idle_stop_seconds", "idle_stop_enforced", "restarted_at", "restart_cause", "host", "idle_suspend_seconds", "suspended_at", "idle_hibernate_seconds", "hibernated_at", "hibernate_reason", "hibernate_fallback_reason", "labels", "tailscale")
@@ -1304,3 +1319,67 @@ class RetryEnvironmentSetupRequest(_message.Message):
 class RetryEnvironmentSetupResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class StreamEnvironmentMetricsRequest(_message.Message):
+    __slots__ = ("org_id", "environment_id", "window")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    environment_id: str
+    window: EnvironmentMetricsWindow
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., window: _Optional[_Union[EnvironmentMetricsWindow, str]] = ...) -> None: ...
+
+class EnvironmentMetricsSample(_message.Message):
+    __slots__ = ("timestamp_ms", "cpu_millicores", "memory_used_bytes", "memory_total_bytes", "disk_used_bytes", "disk_total_bytes", "net_rx_bytes_per_sec", "net_tx_bytes_per_sec")
+    TIMESTAMP_MS_FIELD_NUMBER: _ClassVar[int]
+    CPU_MILLICORES_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_USED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DISK_USED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DISK_TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    NET_RX_BYTES_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    NET_TX_BYTES_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    timestamp_ms: int
+    cpu_millicores: int
+    memory_used_bytes: int
+    memory_total_bytes: int
+    disk_used_bytes: int
+    disk_total_bytes: int
+    net_rx_bytes_per_sec: int
+    net_tx_bytes_per_sec: int
+    def __init__(self, timestamp_ms: _Optional[int] = ..., cpu_millicores: _Optional[int] = ..., memory_used_bytes: _Optional[int] = ..., memory_total_bytes: _Optional[int] = ..., disk_used_bytes: _Optional[int] = ..., disk_total_bytes: _Optional[int] = ..., net_rx_bytes_per_sec: _Optional[int] = ..., net_tx_bytes_per_sec: _Optional[int] = ...) -> None: ...
+
+class EnvironmentMetricsSnapshot(_message.Message):
+    __slots__ = ("window", "interval_seconds", "cpu_limit_millicores", "memory_limit_bytes", "disk_limit_bytes", "samples")
+    WINDOW_FIELD_NUMBER: _ClassVar[int]
+    INTERVAL_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    CPU_LIMIT_MILLICORES_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_LIMIT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DISK_LIMIT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    SAMPLES_FIELD_NUMBER: _ClassVar[int]
+    window: EnvironmentMetricsWindow
+    interval_seconds: int
+    cpu_limit_millicores: int
+    memory_limit_bytes: int
+    disk_limit_bytes: int
+    samples: _containers.RepeatedCompositeFieldContainer[EnvironmentMetricsSample]
+    def __init__(self, window: _Optional[_Union[EnvironmentMetricsWindow, str]] = ..., interval_seconds: _Optional[int] = ..., cpu_limit_millicores: _Optional[int] = ..., memory_limit_bytes: _Optional[int] = ..., disk_limit_bytes: _Optional[int] = ..., samples: _Optional[_Iterable[_Union[EnvironmentMetricsSample, _Mapping]]] = ...) -> None: ...
+
+class EnvironmentMetricsStatus(_message.Message):
+    __slots__ = ("state",)
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    state: str
+    def __init__(self, state: _Optional[str] = ...) -> None: ...
+
+class StreamEnvironmentMetricsResponse(_message.Message):
+    __slots__ = ("snapshot", "sample", "status", "heartbeat")
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    SAMPLE_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
+    snapshot: EnvironmentMetricsSnapshot
+    sample: EnvironmentMetricsSample
+    status: EnvironmentMetricsStatus
+    heartbeat: StreamHeartbeat
+    def __init__(self, snapshot: _Optional[_Union[EnvironmentMetricsSnapshot, _Mapping]] = ..., sample: _Optional[_Union[EnvironmentMetricsSample, _Mapping]] = ..., status: _Optional[_Union[EnvironmentMetricsStatus, _Mapping]] = ..., heartbeat: _Optional[_Union[StreamHeartbeat, _Mapping]] = ...) -> None: ...

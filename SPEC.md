@@ -854,6 +854,40 @@ the **GitHub connection** dialog with **Configure GitHub access**,
 **Reconnect**, and **Disconnect**. The connected GitHub row's actions menu also
 offers **Configure GitHub access** directly (#6950).
 
+### Sandbox usage metrics
+
+A running Sandbox's daemon samples CPU, memory, `/workspace` disk, and network
+receive/transmit rates every two seconds into a fixed-size in-memory ring buffer
+covering the last `15m`, `1h`, and `6h` (#7012). Under VM profiles (`standard`,
+`commodity`, `confidential`, and local VMs) CPU and memory reflect the guest
+kernel (`/proc/stat`, `/proc/meminfo`), including sibling Docker containers;
+under `gvisor` and non-VM profiles they reflect the workspace cgroup
+(`/sys/fs/cgroup/cpu.stat`, `memory.current` minus `inactive_file`) with procfs
+fallback. Network prefers `cwegress0` when hosted egress is active and falls
+back to non-virtual primary interfaces (`eth0`), excluding `lo` and container
+bridges.
+
+Orchestration streams samples over `EnvironmentService.StreamEnvironmentMetrics`
+with zero polling, and the dashboard relays them over
+`GET /{slug}/{environment_id}/_events/metrics`. Neither orchestration nor the
+browser connects to a suspended Sandbox's daemon, so observing metrics never
+wakes a suspended VM (`docs/dev/IDLE-STOP.md`). Older daemons that do not
+implement `StreamMetrics` degrade silently.
+
+In the Sandbox workspace, the footer status bar shows compact inline meters and
+values for CPU, RAM, `/workspace` Disk, and Network (`↓/↑`) on desktop (and
+compact `%` values for CPU, RAM, and Disk on mobile), tinting at `>= 80%`
+warning and `>= 92%` danger. Hovering or clicking the Sandbox title shows the
+four historical SVG charts (`15m | 1h | 6h`, with synchronized hover scrubbing)
+stacked above Sandbox details; hovering or clicking the footer metrics opens the
+same charts above the status bar; the `•••` menu shows a one-line `Usage`
+summary plus `Usage & history`. Clicking **Expand** or **Usage & history** opens
+a non-modal, draggable, and corner-resizable floating window docked in the
+bottom-right of the workspace showing only the live/scrubbed clock, the
+`15m | 1h | 6h` range picker, and the four charts. See
+[docs/journeys/sandbox-tabs.md](docs/journeys/sandbox-tabs.md)
+(`sandbox-tabs-usage-metrics`).
+
 ## 5. Local VMs and trusted hosts
 
 ### Runtime

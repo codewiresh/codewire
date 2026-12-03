@@ -653,6 +653,7 @@ pub async fn run_daemon() -> Result<()> {
         &codex_home,
         config.interception.is_some(),
     );
+    let _metrics_sampler = codewire_daemon::metrics::spawn_sampler(PathBuf::from(WORKSPACE_PATH));
     // A share's files can belong to someone other than the workload user, so
     // the workload user's Git trusts the shares' repositories (#5478). It runs
     // as that user once the workspace container does, and never blocks the

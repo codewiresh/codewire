@@ -135,6 +135,9 @@ const (
 	// EnvironmentServiceStreamLogsProcedure is the fully-qualified name of the EnvironmentService's
 	// StreamLogs RPC.
 	EnvironmentServiceStreamLogsProcedure = "/codewire.v1.EnvironmentService/StreamLogs"
+	// EnvironmentServiceStreamEnvironmentMetricsProcedure is the fully-qualified name of the
+	// EnvironmentService's StreamEnvironmentMetrics RPC.
+	EnvironmentServiceStreamEnvironmentMetricsProcedure = "/codewire.v1.EnvironmentService/StreamEnvironmentMetrics"
 )
 
 // EnvironmentServiceClient is a client for the codewire.v1.EnvironmentService service.
@@ -206,6 +209,9 @@ type EnvironmentServiceClient interface {
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
 	WatchEnvironmentCreate(context.Context, *connect.Request[v1.WatchEnvironmentCreateRequest]) (*connect.ServerStreamForClient[v1.WatchEnvironmentCreateResponse], error)
 	StreamLogs(context.Context, *connect.Request[v1.StreamLogsRequest]) (*connect.ServerStreamForClient[v1.StreamLogsResponse], error)
+	// Streams live and buffered CPU, memory, /workspace disk, and network usage
+	// metrics for a running Sandbox (#7012). Never wakes a suspended Sandbox.
+	StreamEnvironmentMetrics(context.Context, *connect.Request[v1.StreamEnvironmentMetricsRequest]) (*connect.ServerStreamForClient[v1.StreamEnvironmentMetricsResponse], error)
 }
 
 // NewEnvironmentServiceClient constructs a client for the codewire.v1.EnvironmentService service.
@@ -434,6 +440,13 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		streamEnvironmentMetrics: connect.NewClient[v1.StreamEnvironmentMetricsRequest, v1.StreamEnvironmentMetricsResponse](
+			httpClient,
+			baseURL+EnvironmentServiceStreamEnvironmentMetricsProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("StreamEnvironmentMetrics")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -473,6 +486,7 @@ type environmentServiceClient struct {
 	revokeEnvironmentAccess       *connect.Client[v1.RevokeEnvironmentAccessRequest, v1.RevokeEnvironmentAccessResponse]
 	watchEnvironmentCreate        *connect.Client[v1.WatchEnvironmentCreateRequest, v1.WatchEnvironmentCreateResponse]
 	streamLogs                    *connect.Client[v1.StreamLogsRequest, v1.StreamLogsResponse]
+	streamEnvironmentMetrics      *connect.Client[v1.StreamEnvironmentMetricsRequest, v1.StreamEnvironmentMetricsResponse]
 }
 
 // ListEnvironments calls codewire.v1.EnvironmentService.ListEnvironments.
@@ -645,6 +659,11 @@ func (c *environmentServiceClient) StreamLogs(ctx context.Context, req *connect.
 	return c.streamLogs.CallServerStream(ctx, req)
 }
 
+// StreamEnvironmentMetrics calls codewire.v1.EnvironmentService.StreamEnvironmentMetrics.
+func (c *environmentServiceClient) StreamEnvironmentMetrics(ctx context.Context, req *connect.Request[v1.StreamEnvironmentMetricsRequest]) (*connect.ServerStreamForClient[v1.StreamEnvironmentMetricsResponse], error) {
+	return c.streamEnvironmentMetrics.CallServerStream(ctx, req)
+}
+
 // EnvironmentServiceHandler is an implementation of the codewire.v1.EnvironmentService service.
 type EnvironmentServiceHandler interface {
 	ListEnvironments(context.Context, *connect.Request[v1.ListEnvironmentsRequest]) (*connect.Response[v1.ListEnvironmentsResponse], error)
@@ -714,6 +733,9 @@ type EnvironmentServiceHandler interface {
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
 	WatchEnvironmentCreate(context.Context, *connect.Request[v1.WatchEnvironmentCreateRequest], *connect.ServerStream[v1.WatchEnvironmentCreateResponse]) error
 	StreamLogs(context.Context, *connect.Request[v1.StreamLogsRequest], *connect.ServerStream[v1.StreamLogsResponse]) error
+	// Streams live and buffered CPU, memory, /workspace disk, and network usage
+	// metrics for a running Sandbox (#7012). Never wakes a suspended Sandbox.
+	StreamEnvironmentMetrics(context.Context, *connect.Request[v1.StreamEnvironmentMetricsRequest], *connect.ServerStream[v1.StreamEnvironmentMetricsResponse]) error
 }
 
 // NewEnvironmentServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -938,6 +960,13 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	environmentServiceStreamEnvironmentMetricsHandler := connect.NewServerStreamHandler(
+		EnvironmentServiceStreamEnvironmentMetricsProcedure,
+		svc.StreamEnvironmentMetrics,
+		connect.WithSchema(environmentServiceMethods.ByName("StreamEnvironmentMetrics")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.EnvironmentService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case EnvironmentServiceListEnvironmentsProcedure:
@@ -1008,6 +1037,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceWatchEnvironmentCreateHandler.ServeHTTP(w, r)
 		case EnvironmentServiceStreamLogsProcedure:
 			environmentServiceStreamLogsHandler.ServeHTTP(w, r)
+		case EnvironmentServiceStreamEnvironmentMetricsProcedure:
+			environmentServiceStreamEnvironmentMetricsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1151,4 +1182,8 @@ func (UnimplementedEnvironmentServiceHandler) WatchEnvironmentCreate(context.Con
 
 func (UnimplementedEnvironmentServiceHandler) StreamLogs(context.Context, *connect.Request[v1.StreamLogsRequest], *connect.ServerStream[v1.StreamLogsResponse]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.StreamLogs is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) StreamEnvironmentMetrics(context.Context, *connect.Request[v1.StreamEnvironmentMetricsRequest], *connect.ServerStream[v1.StreamEnvironmentMetricsResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.StreamEnvironmentMetrics is not implemented"))
 }

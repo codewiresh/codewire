@@ -1460,6 +1460,8 @@ mod tests {
     impl DaemonService for RecordingDaemon {
         type IdentityBridgeStream =
             tokio_stream::wrappers::ReceiverStream<Result<v1::IdentityBridgeGuestMessage, Status>>;
+        type StreamMetricsStream =
+            tokio_stream::wrappers::ReceiverStream<Result<v1::StreamMetricsResponse, Status>>;
 
         async fn identity_bridge(
             &self,
@@ -1522,6 +1524,13 @@ mod tests {
             _request: Request<v1::GetActivityRequest>,
         ) -> Result<Response<v1::GetActivityResponse>, Status> {
             Err(Status::unimplemented("fixture unused activity RPC"))
+        }
+
+        async fn stream_metrics(
+            &self,
+            _request: Request<v1::StreamMetricsRequest>,
+        ) -> Result<Response<Self::StreamMetricsStream>, Status> {
+            Err(Status::unimplemented("fixture unused metrics RPC"))
         }
 
         async fn suspend(
