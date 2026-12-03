@@ -92,6 +92,9 @@ const (
 	// AdminServiceSetOrganizationGvisorEnvironmentsProcedure is the fully-qualified name of the
 	// AdminService's SetOrganizationGvisorEnvironments RPC.
 	AdminServiceSetOrganizationGvisorEnvironmentsProcedure = "/codewire.admin.v1.AdminService/SetOrganizationGvisorEnvironments"
+	// AdminServiceSetOrganizationAssistantChannelsProcedure is the fully-qualified name of the
+	// AdminService's SetOrganizationAssistantChannels RPC.
+	AdminServiceSetOrganizationAssistantChannelsProcedure = "/codewire.admin.v1.AdminService/SetOrganizationAssistantChannels"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -191,6 +194,9 @@ type AdminServiceClient interface {
 	// creation for one organization, and writes an audit entry when that value
 	// changes (#6935). Existing gVisor environments keep running if disabled.
 	SetOrganizationGvisorEnvironments(context.Context, *connect.Request[v1.SetOrganizationGvisorEnvironmentsRequest]) (*connect.Response[v1.SetOrganizationGvisorEnvironmentsResponse], error)
+	// SetOrganizationAssistantChannels changes one organization's access to
+	// Assistant channels and writes an audit entry when that value changes.
+	SetOrganizationAssistantChannels(context.Context, *connect.Request[v1.SetOrganizationAssistantChannelsRequest]) (*connect.Response[v1.SetOrganizationAssistantChannelsResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -385,6 +391,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationGvisorEnvironments")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationAssistantChannels: connect.NewClient[v1.SetOrganizationAssistantChannelsRequest, v1.SetOrganizationAssistantChannelsResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationAssistantChannelsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAssistantChannels")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -459,6 +471,7 @@ type adminServiceClient struct {
 	setOrganizationAgentChat          *connect.Client[v1.SetOrganizationAgentChatRequest, v1.SetOrganizationAgentChatResponse]
 	setOrganizationAutomations        *connect.Client[v1.SetOrganizationAutomationsRequest, v1.SetOrganizationAutomationsResponse]
 	setOrganizationGvisorEnvironments *connect.Client[v1.SetOrganizationGvisorEnvironmentsRequest, v1.SetOrganizationGvisorEnvironmentsResponse]
+	setOrganizationAssistantChannels  *connect.Client[v1.SetOrganizationAssistantChannelsRequest, v1.SetOrganizationAssistantChannelsResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -572,6 +585,12 @@ func (c *adminServiceClient) SetOrganizationAutomations(ctx context.Context, req
 // codewire.admin.v1.AdminService.SetOrganizationGvisorEnvironments.
 func (c *adminServiceClient) SetOrganizationGvisorEnvironments(ctx context.Context, req *connect.Request[v1.SetOrganizationGvisorEnvironmentsRequest]) (*connect.Response[v1.SetOrganizationGvisorEnvironmentsResponse], error) {
 	return c.setOrganizationGvisorEnvironments.CallUnary(ctx, req)
+}
+
+// SetOrganizationAssistantChannels calls
+// codewire.admin.v1.AdminService.SetOrganizationAssistantChannels.
+func (c *adminServiceClient) SetOrganizationAssistantChannels(ctx context.Context, req *connect.Request[v1.SetOrganizationAssistantChannelsRequest]) (*connect.Response[v1.SetOrganizationAssistantChannelsResponse], error) {
+	return c.setOrganizationAssistantChannels.CallUnary(ctx, req)
 }
 
 // ListStandardRuntimeOrganizations calls
@@ -693,6 +712,9 @@ type AdminServiceHandler interface {
 	// creation for one organization, and writes an audit entry when that value
 	// changes (#6935). Existing gVisor environments keep running if disabled.
 	SetOrganizationGvisorEnvironments(context.Context, *connect.Request[v1.SetOrganizationGvisorEnvironmentsRequest]) (*connect.Response[v1.SetOrganizationGvisorEnvironmentsResponse], error)
+	// SetOrganizationAssistantChannels changes one organization's access to
+	// Assistant channels and writes an audit entry when that value changes.
+	SetOrganizationAssistantChannels(context.Context, *connect.Request[v1.SetOrganizationAssistantChannelsRequest]) (*connect.Response[v1.SetOrganizationAssistantChannelsResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -883,6 +905,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationGvisorEnvironments")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationAssistantChannelsHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationAssistantChannelsProcedure,
+		svc.SetOrganizationAssistantChannels,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationAssistantChannels")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -974,6 +1002,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationAutomationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationGvisorEnvironmentsProcedure:
 			adminServiceSetOrganizationGvisorEnvironmentsHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationAssistantChannelsProcedure:
+			adminServiceSetOrganizationAssistantChannelsHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -1077,6 +1107,10 @@ func (UnimplementedAdminServiceHandler) SetOrganizationAutomations(context.Conte
 
 func (UnimplementedAdminServiceHandler) SetOrganizationGvisorEnvironments(context.Context, *connect.Request[v1.SetOrganizationGvisorEnvironmentsRequest]) (*connect.Response[v1.SetOrganizationGvisorEnvironmentsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationGvisorEnvironments is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationAssistantChannels(context.Context, *connect.Request[v1.SetOrganizationAssistantChannelsRequest]) (*connect.Response[v1.SetOrganizationAssistantChannelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationAssistantChannels is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {

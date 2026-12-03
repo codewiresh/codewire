@@ -487,6 +487,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         automations: membership.automations,
         cloud_activation_pending: membership.cloud_activation_pending,
         gvisor_environments: membership.gvisor_environments,
+        assistant_channels: membership.assistant_channels,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -536,6 +537,7 @@ fn proto_organization_with_members(
         automations: organization.automations,
         cloud_activation_pending: organization.cloud_activation_pending,
         gvisor_environments: organization.gvisor_environments,
+        assistant_channels: organization.assistant_channels,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -680,6 +682,7 @@ mod tests {
             automations: false,
             cloud_activation_pending: false,
             gvisor_environments: false,
+            assistant_channels: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

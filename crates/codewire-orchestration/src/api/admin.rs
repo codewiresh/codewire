@@ -25,6 +25,8 @@ use super::environments::{
 #[cfg(test)]
 mod agent_chat_database_tests;
 #[cfg(test)]
+mod assistant_channels_database_tests;
+#[cfg(test)]
 mod automations_database_tests;
 pub mod capacity;
 pub mod credit;
@@ -164,13 +166,15 @@ pub struct AdminOrg {
     pub agent_chat: bool,
     pub automations: bool,
     pub gvisor_environments: bool,
+    pub assistant_channels: bool,
 }
 
 /// Shared global organization query used by AdminService.
 pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult<Vec<AdminOrg>> {
     let rows = sqlx::query(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
-                  agent_chat, automations_enabled, gvisor_environments_enabled
+                  agent_chat, automations_enabled, gvisor_environments_enabled,
+                  assistant_channels_enabled
            FROM organizations
            ORDER BY name ASC"#,
     )
@@ -196,6 +200,9 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             automations: r.try_get("automations_enabled").map_err(AppError::from)?,
             gvisor_environments: r
                 .try_get("gvisor_environments_enabled")
+                .map_err(AppError::from)?,
+            assistant_channels: r
+                .try_get("assistant_channels_enabled")
                 .map_err(AppError::from)?,
         });
     }
@@ -1064,6 +1071,61 @@ pub(crate) async fn set_organization_gvisor_environments_core(
     Ok(previous)
 }
 
+/// Updates the organization Assistant channels switch and its audit entry in one transaction.
+pub(crate) async fn set_organization_assistant_channels_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    assistant_channels: bool,
+) -> AppResult<bool> {
+    let failure = |action: &'static str| {
+        move |error| {
+            tracing::error!(error = %error, action, "admin: organization assistant_channels");
+            AppError::InternalMsg(
+                "failed to update the organization's Assistant channels setting".into(),
+            )
+        }
+    };
+    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
+    let previous: Option<bool> = sqlx::query_scalar(
+        "SELECT assistant_channels_enabled FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("read the organization"))?;
+    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous == assistant_channels {
+        return Ok(previous);
+    }
+    sqlx::query(
+        "UPDATE organizations SET assistant_channels_enabled = $2, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(organization_id)
+    .bind(assistant_channels)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("update the organization"))?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.assistant_channels_set', $1, $2, 'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({
+        "organization_id": organization_id,
+        "previous": previous,
+        "assistant_channels": assistant_channels,
+    }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("record the audit entry"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit the update"))?;
+    Ok(previous)
+}
+
 /// Shared quota read used by AdminService.
 pub(crate) async fn get_organization_environment_quota_core(
     pool: &sqlx::PgPool,
@@ -1358,6 +1420,7 @@ pub struct AdminOrganizationOverview {
     pub agent_chat: bool,
     pub automations: bool,
     pub gvisor_environments: bool,
+    pub assistant_channels: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1385,10 +1448,12 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
+        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
-                  dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled
+                  dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
+                  assistant_channels_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1407,6 +1472,7 @@ pub(crate) async fn get_organization_overview_core(
         agent_chat,
         automations,
         gvisor_environments,
+        assistant_channels,
     )) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1504,6 +1570,7 @@ pub(crate) async fn get_organization_overview_core(
         agent_chat,
         automations,
         gvisor_environments,
+        assistant_channels,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

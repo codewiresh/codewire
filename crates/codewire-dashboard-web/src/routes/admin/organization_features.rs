@@ -37,6 +37,8 @@ pub(in crate::routes) struct FeaturesSubmission {
     automations: Option<String>,
     gvisor_environments_was: Option<bool>,
     gvisor_environments: Option<String>,
+    assistant_channels_was: Option<bool>,
+    assistant_channels: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,7 @@ pub(super) enum Feature {
     AgentChat,
     Automations,
     GvisorEnvironments,
+    AssistantChannels,
 }
 
 /// The switches the administrator changed, with their new values: each one
@@ -76,6 +79,11 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             Feature::GvisorEnvironments,
             form.gvisor_environments_was,
             form.gvisor_environments.is_some(),
+        ),
+        (
+            Feature::AssistantChannels,
+            form.assistant_channels_was,
+            form.assistant_channels.is_some(),
         ),
     ]
     .into_iter()
@@ -143,6 +151,15 @@ pub(in crate::routes) async fn set_organization_features(
             }
             Feature::GvisorEnvironments => {
                 admin_connect::set_organization_gvisor_environments(
+                    &state,
+                    cookie,
+                    organization_id,
+                    enabled,
+                )
+                .await
+            }
+            Feature::AssistantChannels => {
+                admin_connect::set_organization_assistant_channels(
                     &state,
                     cookie,
                     organization_id,

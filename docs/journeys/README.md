@@ -73,6 +73,7 @@ runs the same commands and holds the result to the same standard.
 | [dashboard-keyboard.md](dashboard-keyboard.md) | Keyboard focus in the dashboard (#4531, #4533): the Create Sandbox drawer is modal and returns focus to its opener, and a control waiting on its request keeps focus. Written first; every step is not yet observed |
 | [desktop.md](desktop.md) | An environment's desktop (#3223): `cw desktop`, the dashboard's Desktop tab, an agent drawing on `DISPLAY=:1`, its Codewire look and Chromium, who may open it, and what ends it. `cw desktop` observed from Linux on Dev, Production and a Linux local VM, and from macOS on Dev; the Desktop viewer partly on Kind and Dev, not yet in Production |
 | [sandbox-tabs.md](sandbox-tabs.md) | Unified Sandbox workspace tabs: Tab Home Page on empty Sandbox and `+`, Desktop as a tab with Close confirmation, and Agent composer with cascading agent/model picker. Written first; every step is not yet observed |
+| [assistant-channels.md](assistant-channels.md) | Per-organization Assistant channels opt-in, Gmail/Slack OAuth & BYO Linq/Blooio credentials behind the TLS front door, and per-Sandbox inbound webhook wake-up. Written first; every step is not yet observed |
 | [edge-caching.md](edge-caching.md) | Caching at the edge (#5054, #5123, #5072): no cache in front of Codewire keeps one caller's response for another; the homepage is the one reviewed exception. Observed on Dev 2026-11-21 |
 
 ## What a journey file holds

@@ -26,6 +26,8 @@ fn submission(
         automations: None,
         gvisor_environments_was: None,
         gvisor_environments: None,
+        assistant_channels_was: None,
+        assistant_channels: None,
     }
 }
 
@@ -51,6 +53,18 @@ fn automations_has_its_own_switch() {
     form.automations_was = Some(true);
     form.automations = None;
     assert_eq!(changes(&form), [(Feature::Automations, false)]);
+}
+
+#[test]
+fn assistant_channels_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.assistant_channels_was = Some(false);
+    form.assistant_channels = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::AssistantChannels, true)]);
+
+    form.assistant_channels_was = Some(true);
+    form.assistant_channels = None;
+    assert_eq!(changes(&form), [(Feature::AssistantChannels, false)]);
 }
 
 #[test]

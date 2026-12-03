@@ -37,6 +37,7 @@ use codewire_admin_proto::codewire::admin::v1::{
     PrepareNodeMaintenanceResponse, SandboxCounts as ProtoSandboxCounts,
     SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse,
     SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse,
+    SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse,
     SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse,
     SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse,
     SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse,
@@ -503,6 +504,31 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn set_organization_assistant_channels(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationAssistantChannelsRequest>,
+    ) -> ServiceResult<SetOrganizationAssistantChannelsResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_assistant_channels_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.assistant_channels,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationAssistantChannelsResponse {
+            organization_id: organization_id.to_owned(),
+            assistant_channels: request.assistant_channels,
+            previous_assistant_channels: previous,
+            ..Default::default()
+        })
+    }
+
     async fn list_standard_runtime_organizations(
         &self,
         ctx: RequestContext,
@@ -775,6 +801,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         agent_chat: value.agent_chat,
         automations: value.automations,
         gvisor_environments: value.gvisor_environments,
+        assistant_channels: value.assistant_channels,
         ..Default::default()
     })
 }
@@ -897,6 +924,7 @@ fn proto_organization_overview(
             agent_chat: value.agent_chat,
             automations: value.automations,
             gvisor_environments: value.gvisor_environments,
+            assistant_channels: value.assistant_channels,
             ..Default::default()
         })
         .into(),

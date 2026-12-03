@@ -141,6 +141,10 @@ service AdminService {
   // changes (#6935). Existing gVisor environments keep running if disabled.
   rpc SetOrganizationGvisorEnvironments(SetOrganizationGvisorEnvironmentsRequest)
       returns (SetOrganizationGvisorEnvironmentsResponse);
+  // SetOrganizationAssistantChannels changes one organization's access to
+  // Assistant channels and writes an audit entry when that value changes.
+  rpc SetOrganizationAssistantChannels(SetOrganizationAssistantChannelsRequest)
+      returns (SetOrganizationAssistantChannelsResponse);
 
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
@@ -238,6 +242,7 @@ message Organization {
   bool agent_chat = 8;
   bool automations = 9;
   bool gvisor_environments = 10;
+  bool assistant_channels = 11;
 }
 
 message ListOrganizationsRequest {}
@@ -669,6 +674,17 @@ message SetOrganizationGvisorEnvironmentsResponse {
   string organization_id = 1;
   bool gvisor_environments = 2;
   bool previous_gvisor_environments = 3;
+}
+
+message SetOrganizationAssistantChannelsRequest {
+  string organization_id = 1;
+  bool assistant_channels = 2;
+}
+
+message SetOrganizationAssistantChannelsResponse {
+  string organization_id = 1;
+  bool assistant_channels = 2;
+  bool previous_assistant_channels = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}
