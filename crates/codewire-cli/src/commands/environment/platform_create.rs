@@ -20,7 +20,7 @@ pub(super) async fn handle_platform_env_create(
     let mut prepared = prepare_platform_env_create(&args, &source)?;
     if matches!(args.output, OutputFormat::Text) {
         for notice in prepared.1.notices() {
-            eprintln!("Configuration: {notice}");
+            eprintln!("{notice}");
         }
     }
     let guided_flow = args.guided && super::super::guided::available(args.output) && !args.yes;
@@ -81,6 +81,7 @@ pub(super) async fn handle_platform_env_create(
         &args,
         &mut request,
         provenance.card_label(),
+        provenance.file_chose_sources,
     )
     .await?;
     // Only the guided create reviews, and it already knows its organization.

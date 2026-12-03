@@ -45,6 +45,8 @@ pub(crate) fn env_create_request_from_source(
             }
             None => (codewire_project::ProjectSpec::default(), None, None, None),
         };
+    provenance.file_chose_sources =
+        crate::commands::lifecycle_output::source_preview::file_chose_sources(&project_spec, args);
     let idle_stop_seconds = match args.idle_stop.as_deref() {
         Some(value) => {
             Some(codewire_project::parse_idle_stop(value).context("invalid --idle-stop")?)

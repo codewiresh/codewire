@@ -371,6 +371,7 @@ pub(super) async fn prepare_create_sources(
     args: &EnvCreateArgs,
     request: &mut CreateEnvironmentRequest,
     config_source: Option<String>,
+    file_chose_sources: bool,
 ) -> anyhow::Result<(super::lifecycle::SourceNames, bool)> {
     let mut selection = EnvironmentSourceSelection {
         secrets: request.project_spec.secrets.clone(),
@@ -389,9 +390,11 @@ pub(super) async fn prepare_create_sources(
     let org_id = org.id().await?;
     let names =
         resolve_platform_sources(platform, client, org_id, &mut selection, true, true).await?;
-    if from_default && selection.secrets.is_empty() {
-        // The user's own standing choice: no further confirmation.
-        if matches!(args.output, OutputFormat::Text) {
+    if !file_chose_sources {
+        // Every effective source came from CLI flags or the user's standing
+        // default profile, so no confirmation is needed (#6291).
+        if from_default && selection.secrets.is_empty() && matches!(args.output, OutputFormat::Text)
+        {
             eprintln!(
                 "Credential profile: {} (your default; --no-profile creates without one)",
                 names.profile.as_deref().unwrap_or("default")
@@ -412,7 +415,7 @@ pub(super) async fn prepare_create_sources(
         );
         eprint!("{}", card.render(caps.stderr_style()));
     }
-    source_preview::confirm(args.yes, args.output)?;
+    source_preview::confirm_create(args.yes, args.output)?;
     Ok((apply_create_selection(request, selection, names), true))
 }
 

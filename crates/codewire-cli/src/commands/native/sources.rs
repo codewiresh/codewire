@@ -1170,7 +1170,7 @@ pub(super) fn confirm_create_sources(
         "{}",
         source_preview::create_preview(name, VmLocation::Local, &rows)
     );
-    source_preview::confirm(yes, output)
+    source_preview::confirm_create(yes, output)
 }
 
 pub(super) struct LocalCreateCard<'a> {
@@ -1185,12 +1185,13 @@ pub(super) struct LocalCreateCard<'a> {
 
 pub(super) fn present_local_create_card(
     card: LocalCreateCard<'_>,
+    validate_sources: bool,
     confirm_sources: bool,
     yes: bool,
     output: OutputFormat,
     caps: &crate::output::Capabilities,
 ) -> anyhow::Result<()> {
-    if confirm_sources {
+    if validate_sources {
         validate_exact_sources(
             card.spec,
             card.selected.profile.as_ref(),
@@ -1213,7 +1214,7 @@ pub(super) fn present_local_create_card(
         eprint!("{}", rendered.render(caps.stderr_style()));
     }
     if confirm_sources {
-        source_preview::confirm(yes, output)?;
+        source_preview::confirm_create(yes, output)?;
     } else if !caps.is_machine() {
         eprintln!();
     }

@@ -3527,6 +3527,13 @@ fn cloud_create_accepts_vm_only_and_refuses_other_local_settings_naming_the_file
     let source = project_file::select_from(&root.join("web"), &[], false).unwrap();
     let (_, provenance) = prepare_platform_env_create(&args, &source).unwrap();
     assert_eq!(provenance.unused_fields, ["workspace.vm_only"]);
+    assert!(!provenance.file_chose_sources);
+    assert!(
+        provenance
+            .notices()
+            .iter()
+            .any(|line| line.starts_with("Not used for a cloud VM: workspace.vm_only (in "))
+    );
     assert!(
         provenance
             .text()
@@ -3882,32 +3889,36 @@ fn cloud_create_profile_precedence_is_flag_then_no_profile_then_file() {
     )
     .unwrap();
     let file = file.to_str().unwrap();
-    let request = |flags: &[&str]| {
+    let request_and_provenance = |flags: &[&str]| {
         let mut argv = vec!["cw", "--cloud", "create", "--file", file];
         argv.extend_from_slice(flags);
         let (_, _, EnvCommand::Create(args)) = env_operation(Cli::try_parse_from(argv).unwrap())
         else {
             panic!("create");
         };
-        prepare_platform_env_create_request(&args).unwrap()
+        let source = project_file::ConfigSource::Files(args.file.clone());
+        prepare_platform_env_create(&args, &source).unwrap()
     };
-    // The file's profile; with none named the default applies at the platform.
+    // The file's profile counts as file-chosen; overriding it with --profile or --no-profile does not.
+    let (from_file, from_file_prov) = request_and_provenance(&[]);
     assert_eq!(
-        request(&[]).project_spec.credentials.unwrap().profile,
+        from_file.project_spec.credentials.unwrap().profile,
         "platform:user/work"
     );
+    assert!(from_file_prov.file_chose_sources);
+
+    let (from_flag, from_flag_prov) = request_and_provenance(&["--profile", "platform:user/other"]);
     assert_eq!(
-        request(&["--profile", "platform:user/other"])
-            .project_spec
-            .credentials
-            .unwrap()
-            .profile,
+        from_flag.project_spec.credentials.unwrap().profile,
         "platform:user/other"
     );
+    assert!(!from_flag_prov.file_chose_sources);
+
     // --no-profile (and its --no-credentials alias) overrides the file, and so also the default.
     for flag in ["--no-profile", "--no-credentials"] {
-        let none = request(&[flag]);
+        let (none, none_prov) = request_and_provenance(&[flag]);
         assert!(none.project_spec.credentials.is_none() && !none.confirm_personal_credentials);
+        assert!(!none_prov.file_chose_sources);
         assert!(Cli::try_parse_from(["cw", "create", "--profile", "platform:work", flag]).is_err());
         let local = Cli::try_parse_from(["cw", "--local", "create", flag]).unwrap();
         let (_, _, EnvCommand::Create(local_args)) = env_operation(local) else {

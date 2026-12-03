@@ -260,25 +260,41 @@ impl<W: Write> StartProgress<W> {
         let repo = repository_scope(event.metadata.as_ref());
         let key = stage_key(&event.phase, repo);
         let pod_timing = pod_timing_uid(event);
+        let start_path = event
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("start_path"))
+            .and_then(Value::as_str);
+        if !self.bookkeeping && pod_timing.is_some() && start_path == Some("warm") {
+            // A warm start is a single "Starting the sandbox" line with no
+            // pre-create pod breakdown (#6291).
+            self.refresh()?;
+            return Ok(None);
+        }
         let depth = if pod_timing.is_some() {
             pod_timing_depth(&event.phase)
         } else {
             usize::from(repo.is_some())
         };
-        let label = hidden.map_or_else(|| display_label(event), str::to_owned);
+        let label = hidden.map_or_else(|| display_label(event, self.bookkeeping), str::to_owned);
         if hidden.is_none() {
             self.last_hidden = None;
         }
         let mut failure = None;
-        // Pod start timing is measured after access is ready, and its time
-        // is part of "SSH access ready", so it sits under a header of its
-        // own instead of reading as further stages.
+        // Pod start timing is measured after access is ready, and its time is
+        // part of "Starting the sandbox". Create/start shows a cold-start line
+        // indented under that step (omitting warm starts above); `cw logs`
+        // keeps the full server breakdown header.
         if let Some(pod_uid) = pod_timing
             && self.pod_breakdown.as_deref() != Some(pod_uid)
         {
             self.pod_breakdown = Some(pod_uid.to_owned());
-            self.status
-                .record(0, None, pod_breakdown_header(event), None)?;
+            if self.bookkeeping {
+                self.status
+                    .record(0, None, pod_breakdown_header(event), None)?;
+            } else if let Some(header) = cold_start_header(event, start_path) {
+                self.status.record(1, None, &header, None)?;
+            }
         }
         match event.status.as_str() {
             "started" => {
@@ -986,6 +1002,7 @@ fn server_step(phase: &str) -> Option<&'static str> {
     setup::server_step(phase).map(|step| match step {
         ServerStep::DaemonWait => "Waiting for the workspace daemon",
         ServerStep::SandboxPrep => "Preparing the sandbox",
+        ServerStep::SandboxStart => SANDBOX_START_LABEL,
     })
 }
 
@@ -1074,9 +1091,8 @@ pub(crate) fn format_clone_progress(
     }
 }
 
-/// Heads the Pod start timing rows (`pod_scheduled` and the rest).
-/// Heads the Pod start timing rows (`pod_scheduled` and the rest). A warm
-/// pool member booted before this create claimed it, so its start is not
+/// Heads the Pod start timing rows (`pod_scheduled` and the rest) in `cw logs`.
+/// A warm pool member booted before this create claimed it, so its start is not
 /// part of this create's time.
 fn pod_breakdown_header(event: &EnvironmentLog) -> &'static str {
     let warm = event
@@ -1089,6 +1105,50 @@ fn pod_breakdown_header(event: &EnvironmentLog) -> &'static str {
         "Warm pool member, started before this create:"
     } else {
         "SSH access ready included:"
+    }
+}
+
+/// The cold-start header line shown under "Starting the sandbox" on a cold
+/// create (#6291). A resume (`start_path == "resume"`) is not a cold create
+/// and omits this line while still showing its pod stages indented.
+fn cold_start_header(event: &EnvironmentLog, start_path: Option<&str>) -> Option<String> {
+    if start_path == Some("resume") {
+        return None;
+    }
+    match cold_start_reason(event.metadata.as_ref()) {
+        Some(reason) => Some(format!("Cold start: {reason}")),
+        None => Some("Cold start".to_owned()),
+    }
+}
+
+fn cold_start_reason(metadata: Option<&Value>) -> Option<&'static str> {
+    match metadata
+        .and_then(|metadata| metadata.get("cold_reason"))
+        .and_then(Value::as_str)
+    {
+        Some("no_ready_sandbox") => Some("no ready sandbox of this size"),
+        Some("image_not_warm") => Some("this image isn't kept warm"),
+        Some("warm_pool_disabled") => Some("warm pool turned off"),
+        _ => None,
+    }
+}
+
+/// User-facing stage label for a known `environment_logs` phase during
+/// `cw create` and `cw start` (#6291). Unknown phases fall back to the
+/// server's message (or a humanized phase name).
+fn phase_display_label(phase: &str) -> Option<&'static str> {
+    match phase {
+        "create_claim" => Some("Request accepted"),
+        "access_ready" => Some(SANDBOX_START_LABEL),
+        "pod_created" => Some("Sandbox created"),
+        "pod_scheduled" => Some("Placed on a node"),
+        "pod_volume_provisioned" => Some("Disk provisioned"),
+        "pod_volume_bound" => Some("Disk ready"),
+        "pod_initialized" => Some("Sandbox initialized"),
+        "pod_running" => Some("Containers started"),
+        "pod_sandbox_ready" => Some("Sandbox started"),
+        "pod_containers_ready" => Some("Containers ready"),
+        _ => None,
     }
 }
 
@@ -1120,9 +1180,15 @@ fn pod_timing_depth(phase: &str) -> usize {
     }
 }
 
-/// The row's label. The server substitutes the raw phase name for an unknown
-/// phase with no message, so that case is humanized here.
-fn display_label(event: &EnvironmentLog) -> String {
+/// The row's label. During `cw create` and `cw start` (`!bookkeeping`), known
+/// phases are worded by their phase key (#6291) so server wording changes do
+/// not require a client release; `cw logs` keeps the server's message. The
+/// server substitutes the raw phase name for an unknown phase with no message,
+/// so that case is humanized here.
+fn display_label(event: &EnvironmentLog, bookkeeping: bool) -> String {
+    if !bookkeeping && let Some(label) = phase_display_label(&event.phase) {
+        return label.to_owned();
+    }
     let message = terminal_text(&event.message);
     if message.is_empty() || message == event.phase {
         humanize_phase(&event.phase)

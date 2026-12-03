@@ -10,7 +10,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use anyhow::Context;
 use codewire_project::SecretBindings;
 
-use super::super::OutputFormat;
+use super::super::{EnvCreateArgs, OutputFormat};
 use super::{credential_ref, secret_refs};
 use crate::commands::progress::terminal_text;
 use crate::output::{Allocation, Charset, NetworkRef, Role, SourceRef, Style, VmLocation};
@@ -303,15 +303,44 @@ pub(crate) fn print_result(name: &str, location: VmLocation, effect: UpdateEffec
     );
 }
 
+/// Whether any effective credential profile or application-secret source came
+/// from a configuration file rather than from command-line flags or the user's
+/// default profile. Only file-chosen sources require create-time confirmation
+/// (#6291).
+pub(crate) fn file_chose_sources(
+    file_spec: &codewire_project::ProjectSpec,
+    args: &EnvCreateArgs,
+) -> bool {
+    let file_profile =
+        file_spec.credentials.is_some() && args.profile.is_none() && !args.no_profile;
+    let file_project = (!file_spec.secrets.project.trim().is_empty()
+        || !file_spec.secrets.environment.trim().is_empty())
+        && args.secrets.is_none();
+    let file_user = file_spec.secrets.user.is_some() && args.user_secrets.is_none();
+    let file_org = file_spec.secrets.organization && !args.org_secrets;
+    file_profile || file_project || file_user || file_org
+}
+
+/// Asks to create with the previewed file-chosen sources at a terminal; `--yes`
+/// proceeds without asking. Without a terminal, or with JSON output, it refuses
+/// and names `--yes`.
+pub(crate) fn confirm_create(yes: bool, output: OutputFormat) -> anyhow::Result<()> {
+    confirm_prompt(yes, output, "\nCreate it? [y/N]: ")
+}
+
 /// Asks to apply the previewed sources at a terminal; `--yes` applies them
 /// without asking. Without a terminal, or with JSON output, it refuses and
 /// names `--yes`.
 pub(crate) fn confirm(yes: bool, output: OutputFormat) -> anyhow::Result<()> {
+    confirm_prompt(yes, output, "\nApply these sources? [y/N]: ")
+}
+
+fn confirm_prompt(yes: bool, output: OutputFormat, prompt_text: &str) -> anyhow::Result<()> {
     let interactive = !matches!(output, OutputFormat::Json)
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
     confirm_with(yes, interactive, || {
-        eprint!("\nApply these sources? [y/N]: ");
+        eprint!("{prompt_text}");
         std::io::stderr()
             .flush()
             .context("flush source confirmation")?;
@@ -497,5 +526,100 @@ mod tests {
         }
         assert!(read_confirmation("yes\n".as_bytes()).unwrap());
         assert!(!read_confirmation(format!("yes{}", " ".repeat(100)).as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn only_effective_file_chosen_sources_require_create_confirmation() {
+        use clap::Parser as _;
+        let parse_args = |flags: &[&str]| -> EnvCreateArgs {
+            let mut argv = vec!["cw", "--cloud", "create"];
+            argv.extend_from_slice(flags);
+            let cli = crate::Cli::try_parse_from(argv).unwrap();
+            match cli.command {
+                crate::Command::Create(args) => *args,
+                other => panic!("expected create, got {other:?}"),
+            }
+        };
+
+        let empty_file = codewire_project::ProjectSpec::default();
+        // Sources from CLI flags never count as file-chosen.
+        assert!(!file_chose_sources(
+            &empty_file,
+            &parse_args(&[
+                "--profile",
+                "default",
+                "--secrets",
+                "app-dev",
+                "--user-secrets",
+                "platform",
+                "--org-secrets",
+            ])
+        ));
+
+        // File chooses credential profile: requires confirmation unless overridden by flag.
+        let file_profile = codewire_project::ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "platform:work".to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert!(file_chose_sources(&file_profile, &parse_args(&[])));
+        assert!(!file_chose_sources(
+            &file_profile,
+            &parse_args(&["--profile", "platform:other"])
+        ));
+        assert!(!file_chose_sources(
+            &file_profile,
+            &parse_args(&["--no-profile"])
+        ));
+
+        // File chooses secret project (or environment): requires confirmation unless --secrets overrides.
+        let file_project = codewire_project::ProjectSpec {
+            secrets: bindings("platform:app-dev", false, None),
+            ..Default::default()
+        };
+        assert!(file_chose_sources(&file_project, &parse_args(&[])));
+        assert!(!file_chose_sources(
+            &file_project,
+            &parse_args(&["--secrets", "platform:other"])
+        ));
+
+        // File chooses personal or organization secrets.
+        let file_user = codewire_project::ProjectSpec {
+            secrets: bindings("", false, Some(StoragePlacement::Platform)),
+            ..Default::default()
+        };
+        assert!(file_chose_sources(&file_user, &parse_args(&[])));
+        assert!(!file_chose_sources(
+            &file_user,
+            &parse_args(&["--user-secrets", "platform"])
+        ));
+
+        let file_org = codewire_project::ProjectSpec {
+            secrets: bindings("", true, None),
+            ..Default::default()
+        };
+        assert!(file_chose_sources(&file_org, &parse_args(&[])));
+        assert!(!file_chose_sources(
+            &file_org,
+            &parse_args(&["--org-secrets"])
+        ));
+
+        // Overriding only the profile still requires confirmation when secrets came from the file.
+        let file_both = codewire_project::ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "platform:work".to_owned(),
+            }),
+            secrets: bindings("platform:app-dev", false, None),
+            ..Default::default()
+        };
+        assert!(file_chose_sources(
+            &file_both,
+            &parse_args(&["--profile", "platform:other"])
+        ));
+        assert!(!file_chose_sources(
+            &file_both,
+            &parse_args(&["--profile", "platform:other", "--secrets", "platform:other"])
+        ));
     }
 }

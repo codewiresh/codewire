@@ -727,8 +727,8 @@ Issues: #4850, #4717 (C2). The screens are the approved screens 3 and 4.
   ```
 
   A bare word after `create` is read as a repository, so the name takes
-  `--name`. Locally without a terminal, `create` also needs `--yes` to
-  confirm its source selection (found in #5237's walk). Then delete the
+  `--name`. Because the profile comes from the user's standing default (not a
+  file), `create` needs no confirmation or `--yes` (#6291). Then delete the
   environments, make `parity-default-a` the default, and
   delete both profiles' credentials and `parity-default-b`.
 - **Proof:**
@@ -794,8 +794,10 @@ lines are in its Pod log.
   cw --local daemon logs diag-env
   ```
 
-  A create that selects a profile shows its sources and asks before it
-  submits them; `--yes` answers that where there is no terminal. In a fresh
+  A create that selects a profile shows its sources in the environment card;
+  when the profile came from `--profile` or the user's default it proceeds
+  without prompting, while a profile chosen by a configuration file asks
+  `Create it? [y/N]` (answered with `--yes` off a terminal; #6291). In a fresh
   store `diag-profile` becomes the default profile
   (`profile-default`), so `diag-bare` needs its `--no-profile`. The sign-in
   state uses the profile from `cred-claude-sign-in` in place of

@@ -1897,8 +1897,19 @@ silently breaking the protected route. YAML never holds secret values, key-file
 paths or protected-store references. The retired `access.profile` key has no
 compatibility alias; use `credentials.profile`.
 
-Create and update preview source ownership, profile revision and impact before
-the confirmation prompt or `--yes`; there is no consent ID to copy. Update
+Create previews selected sources in its environment card and requires
+confirmation (`Create it? [y/N]` at a terminal, or `--yes` off a terminal or
+with JSON output) whenever a configuration file (`codewire.yaml`,
+`codewire.local.yaml`, or `--file`) chose an effective credential profile or
+application-secret source (#6291). When every effective source came from
+command-line flags (`--profile`, `--secrets`, `--user-secrets`, `--org-secrets`)
+or from the user's standing default profile, `cw create` prints the card and
+proceeds without prompting while sending the same personal-secret and
+personal-credential confirmations (`confirm_personal_secrets`,
+`confirm_personal_credentials`, `expected_profile_revision`) to the server.
+Update always previews source ownership, profile revision and impact before
+its confirmation prompt (`Apply these sources? [y/N]`) or `--yes`; there is no
+consent ID to copy. Update
 changes and clears only these selections; it does not edit the rest of the
 environment's specification. The one other in-place change, a cloud Sandbox's
 `startup_script` through `cw update ENV --file` (#5949), is its

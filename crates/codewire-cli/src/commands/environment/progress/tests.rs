@@ -315,15 +315,17 @@ fn a_create_shows_its_stages_and_leaves_the_servers_bookkeeping_to_cw_logs() {
     assert_eq!(
         stages,
         [
-            "Creating sandbox",
-            "Waiting for sandbox ready",
-            "SSH access ready",
+            "Request accepted",
+            "Starting the sandbox",
             "Configuring environment",
         ],
         "{shown}"
     );
     for internal in [
         "Creating namespace",
+        "Creating sandbox",
+        "Waiting for sandbox ready",
+        "SSH access ready",
         "Binding workspace",
         "Workspace daemon ready",
         "Checking sidecar readiness",
@@ -606,7 +608,7 @@ fn clone_progress_fixture_updates_one_live_line_on_a_terminal() {
     assert_eq!(
         permanent_lines(&rendered),
         [
-            "  ✓ Creating sandbox  21s",
+            "  ✓ Request accepted  21s",
             "    ✓ Cloned repository 1 of 2  3s",
             "    ✓ Cloned repository 2 of 2  2s",
             "  ✓ Cloning repositories  5s",
@@ -984,7 +986,7 @@ fn a_container_that_could_not_start_fails_the_sandbox_start_not_the_open_wait() 
     assert!(failure.sandbox_start);
     assert_eq!(
         output(view),
-        format!("  ◐ Waiting for SSH access\n  ✗ Starting the sandbox: {told}  1m 12s\n")
+        format!("  ◐ Starting the sandbox\n  ✗ Starting the sandbox: {told}  1m 12s\n")
     );
     assert_eq!(failure.into_error("env-1").to_string(), told);
 }
@@ -1051,8 +1053,8 @@ async fn follow_resumes_after_the_last_row_when_the_stream_fails() {
     assert_eq!(cursor.as_deref(), Some("log-3"));
     assert_eq!(
         output(view),
-        "  ◐ Creating sandbox\n\
-         \x20 ✓ Creating sandbox  20s\n\
+        "  ◐ Request accepted\n\
+         \x20 ✓ Request accepted  20s\n\
          \x20 ! Log stream interrupted (connection reset); resuming, attempt 1 of 3\n"
     );
 }
@@ -1093,7 +1095,7 @@ async fn follow_resumes_silently_when_the_call_deadline_rotates_a_healthy_stream
     );
     assert_eq!(
         output(view),
-        "  ◐ Creating sandbox\n\
+        "  ◐ Request accepted\n\
          \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n"
     );
 }
@@ -1559,8 +1561,7 @@ async fn live_start_never_flashes_daemon_wait_when_daemon_is_ready_before_comple
     assert_eq!(
         permanent_lines(&rendered),
         [
-            "  ✓ Waiting for sandbox ready  7.2s",
-            "  ✓ SSH access ready  170ms",
+            "  ✓ Starting the sandbox  170ms",
             "  ✓ Start complete",
             "  ✓ Workspace daemon ready",
         ]
@@ -1665,7 +1666,7 @@ async fn start_fails_naming_the_open_server_stage_when_the_environment_leaves() 
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "stopped at stage \"Waiting for sandbox ready\": environment env-1 became stopping before its start finished"
+        "stopped at stage \"Starting the sandbox\": environment env-1 became stopping before its start finished"
     );
 }
 
@@ -2081,16 +2082,209 @@ fn pod_start_timing_header_is_drawn_once_per_pod_on_a_terminal() {
     assert_eq!(
         permanent_lines(&output(view)),
         [
-            "  ✓ SSH access ready  10s",
-            "  ✓ Waiting for sandbox ready  600ms",
-            "  · SSH access ready included:",
-            "    ✓ Workspace pod scheduled  4.0s",
-            "    ✓ Workspace containers started  5.0s",
-            "    ✓ Workspace containers ready  2.0s",
-            "  · SSH access ready included:",
-            "    ✓ Workspace pod scheduled  1.0s",
+            "  ✓ Starting the sandbox  10s",
+            "    · Cold start",
+            "    ✓ Placed on a node  4.0s",
+            "    ✓ Containers started  5.0s",
+            "    ✓ Containers ready  2.0s",
+            "    · Cold start",
+            "    ✓ Placed on a node  1.0s",
         ]
     );
+}
+
+#[test]
+fn warm_start_renders_a_single_starting_the_sandbox_line_without_pod_parts() {
+    let t0 = Instant::now();
+    let mut view = live_view(t0);
+    let rows = [
+        row(
+            "log-1",
+            "ensure_namespace",
+            "completed",
+            "Creating namespace",
+            "2026-10-27T10:00:00Z",
+            None,
+        ),
+        row(
+            "log-2",
+            "create_claim",
+            "completed",
+            "Creating sandbox",
+            "2026-10-27T10:00:00Z",
+            Some(json!({"duration_ms": 200})),
+        ),
+        row(
+            "log-3",
+            "access_ready",
+            "completed",
+            "SSH access ready",
+            "2026-10-27T10:00:01Z",
+            Some(json!({"duration_ms": 1_200})),
+        ),
+        row(
+            "log-4",
+            "wait_for_ready",
+            "completed",
+            "Waiting for sandbox ready",
+            "2026-10-27T10:00:01Z",
+            Some(json!({"duration_ms": 50})),
+        ),
+        row(
+            "log-5",
+            "pod_scheduled",
+            "completed",
+            "Workspace pod scheduled",
+            "2026-10-27T10:00:01Z",
+            Some(json!({"duration_ms": 4_000, "pod_uid": "pod-1", "start_path": "warm"})),
+        ),
+        row(
+            "log-6",
+            "pod_containers_ready",
+            "completed",
+            "Workspace containers ready",
+            "2026-10-27T10:00:01Z",
+            Some(json!({"duration_ms": 2_000, "pod_uid": "pod-1", "start_path": "warm"})),
+        ),
+        row(
+            "log-7",
+            "mark_running",
+            "completed",
+            "Marking running",
+            "2026-10-27T10:00:01Z",
+            None,
+        ),
+        complete_row("log-8"),
+    ];
+    for (offset, log) in rows.iter().enumerate() {
+        view.apply(log, t0 + Duration::from_secs(offset as u64))
+            .unwrap();
+    }
+    view.finish().unwrap();
+
+    assert_eq!(
+        permanent_lines(&output(view)),
+        [
+            "  ✓ Request accepted  200ms",
+            "  ✓ Starting the sandbox  1.2s",
+        ]
+    );
+}
+
+#[test]
+fn cold_start_renders_reason_and_plain_pod_parts_and_resume_omits_cold_header() {
+    let pod = |id: &str, phase: &str, millis: u64, meta: serde_json::Value| {
+        row(
+            id,
+            phase,
+            "completed",
+            phase,
+            "2026-10-27T10:00:16Z",
+            Some({
+                let mut map = meta.as_object().cloned().unwrap_or_default();
+                map.insert("duration_ms".to_owned(), json!(millis));
+                serde_json::Value::Object(map)
+            }),
+        )
+    };
+    let t0 = Instant::now();
+    let mut view = plain_view(t0);
+    let rows = [
+        row(
+            "log-1",
+            "create_claim",
+            "completed",
+            "Creating sandbox",
+            "2026-10-27T10:00:00Z",
+            Some(json!({"duration_ms": 200})),
+        ),
+        row(
+            "log-2",
+            "access_ready",
+            "completed",
+            "SSH access ready",
+            "2026-10-27T10:00:16Z",
+            Some(json!({"duration_ms": 16_000})),
+        ),
+        pod(
+            "log-3",
+            "pod_scheduled",
+            4_000,
+            json!({"pod_uid": "pod-1", "start_path": "cold", "cold_reason": "no_ready_sandbox"}),
+        ),
+        pod(
+            "log-4",
+            "pod_volume_provisioned",
+            3_000,
+            json!({"pod_uid": "pod-1", "start_path": "cold"}),
+        ),
+        pod(
+            "log-5",
+            "pod_volume_bound",
+            1_000,
+            json!({"pod_uid": "pod-1", "start_path": "cold"}),
+        ),
+        pod(
+            "log-6",
+            "pod_running",
+            5_000,
+            json!({"pod_uid": "pod-1", "start_path": "cold"}),
+        ),
+        pod(
+            "log-7",
+            "pod_containers_ready",
+            2_000,
+            json!({"pod_uid": "pod-1", "start_path": "cold"}),
+        ),
+    ];
+    for log in &rows {
+        view.apply(log, t0).unwrap();
+    }
+    let rendered = output(view);
+    assert!(
+        !rendered.contains('\x1b'),
+        "piped output must have no escapes"
+    );
+    assert_eq!(
+        rendered,
+        "  ✓ Request accepted  200ms\n\
+         \x20 ✓ Starting the sandbox  16s\n\
+         \x20   · Cold start: no ready sandbox of this size\n\
+         \x20   ✓ Placed on a node  4.0s\n\
+         \x20     ✓ Disk provisioned  3.0s\n\
+         \x20     ✓ Disk ready  1.0s\n\
+         \x20   ✓ Containers started  5.0s\n\
+         \x20   ✓ Containers ready  2.0s\n"
+    );
+
+    // Other closed cold reasons are worded cleanly.
+    assert_eq!(
+        cold_start_reason(Some(&json!({"cold_reason": "image_not_warm"}))),
+        Some("this image isn't kept warm")
+    );
+    assert_eq!(
+        cold_start_reason(Some(&json!({"cold_reason": "warm_pool_disabled"}))),
+        Some("warm pool turned off")
+    );
+    assert_eq!(
+        cold_start_reason(Some(&json!({"cold_reason": "unknown_token"}))),
+        None
+    );
+
+    // A resumed start (`start_path == "resume"`) shows pod parts without a Cold start line.
+    let mut resumed = plain_view(t0);
+    resumed
+        .apply(
+            &pod(
+                "log-r1",
+                "pod_scheduled",
+                1_500,
+                json!({"pod_uid": "pod-r", "start_path": "resume"}),
+            ),
+            t0,
+        )
+        .unwrap();
+    assert_eq!(output(resumed), "    ✓ Placed on a node  1.5s\n");
 }
 
 #[test]

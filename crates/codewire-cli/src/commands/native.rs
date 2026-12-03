@@ -469,7 +469,7 @@ pub(crate) async fn create_native_environment(
     anchor_workspace(&mut workspace, &source, implicit);
     if !reviewed && matches!(args.output, OutputFormat::Text) {
         for notice in provenance.notices() {
-            eprintln!("Configuration: {notice}");
+            eprintln!("{notice}");
         }
         if let Some(notice) = &workspace.notice {
             eprintln!("{notice}");
@@ -524,9 +524,9 @@ pub(crate) async fn create_native_environment(
         args.no_network,
         MeshJoinConsent::from_process(args.yes),
     )?;
-    let confirm_sources = native_project_requires_credential_authority(&project.spec);
+    let needs_authority = native_project_requires_credential_authority(&project.spec);
     let mut credentials = connect_native_credential_authority_if_required(
-        confirm_sources,
+        needs_authority,
         connect_local_credential_authority_for_boot,
     )
     .await?;
@@ -589,7 +589,8 @@ pub(crate) async fn create_native_environment(
             network: lifecycle::network_ref(mesh.as_ref()),
             policy: Some(policy.text()),
         },
-        confirm_sources,
+        needs_authority,
+        provenance.file_chose_sources,
         args.yes,
         args.output,
         caps,
@@ -3010,6 +3011,8 @@ fn native_plan(
     let source = native_source(args)?;
     let mut project = native_codewire_yaml(&source.project_directory, &source.config)?;
     let mut provenance = project_file::Provenance::new(source.config.clone());
+    provenance.file_chose_sources =
+        crate::commands::lifecycle_output::source_preview::file_chose_sources(&project.spec, args);
     provenance.repositories_from_flags = project_file::apply_repository_flags(
         &mut project.spec,
         &args.repo_urls,

@@ -226,11 +226,13 @@ impl CodewireClient {
 pub enum ServerStep {
     DaemonWait,
     SandboxPrep,
+    SandboxStart,
 }
 
 pub fn server_step(phase: &str) -> Option<ServerStep> {
     match phase {
         "health_check" | "daemon_ready" => Some(ServerStep::DaemonWait),
+        "wait_for_ready" => Some(ServerStep::SandboxStart),
         "ensure_namespace"
         | "workspace_bind"
         | "store_backend"

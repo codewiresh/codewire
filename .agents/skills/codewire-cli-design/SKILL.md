@@ -72,8 +72,12 @@ the docs, and nothing on screen is internal.
   placement, size and configuration source, `Credentials:`, `Secrets:` and
   `Network:`, with `via credential proxy — keys never enter the VM` under a
   selected credential profile and `injected into the VM — visible to workload
-  processes` under selected application secrets), confirms sources there when
-  needed (`Apply these sources? [y/N]`), shows the progress stages without a
+  processes` under selected application secrets), confirms there only when a
+  configuration file chose a source (`Create it? [y/N]`; flags and the default
+  profile proceed without asking, #6291), notes ignored local-only file fields
+  with `Not used for a cloud VM: FIELD (in FILE)`, shows plain-word progress
+  stages (`Request accepted`, `Starting the sandbox` — one line on a warm
+  start, or `Cold start` plus node/container parts on a cold start) without a
   redundant `Setup complete` row, and finishes on a terminal with the compact
   outcome line (`✓ Environment app created · 0.8s`), any `!` withheld-credential
   attention block, and one `→` line with the most useful next command (piped

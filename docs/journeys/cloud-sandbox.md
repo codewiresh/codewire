@@ -16,7 +16,7 @@ Updated 2026-12-01.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
-| `sandbox-create` | cw-cleanup | observed 2026-11-14; a taken name refused (#4717) not yet observed; 120 GiB default disk (CLI and dashboard create form) not yet observed | not yet observed |
+| `sandbox-create` | cw-cleanup | observed 2026-11-14; a taken name refused (#4717) not yet observed; 120 GiB default disk (CLI and dashboard create form) not yet observed; file-only source confirmation, unused-field notice and plain start progress steps (#6291) not yet observed | not yet observed |
 | `sandbox-create-fails` | cw-cleanup | observed 2026-11-17 (#4483) | not yet observed; v0.4.21 lacks #4483's reasons |
 | `sandbox-credential-links` | cw-accounts | partly observed 2026-11-24 (Create's GitHub link, on every delivery) | not yet observed |
 | `sandbox-failure-trace-id` | cw-tracing | observed 2026-11-23 (#5633) | not yet observed |
@@ -71,7 +71,15 @@ Updated 2026-12-01.
     `cw ls`;
   - a create the platform ends (see `sandbox-create-fails`);
   - a second create under the name of a live environment in the
-    organization (#4717).
+    organization (#4717);
+  - a create whose profile or secrets came from CLI flags or the default
+    profile (no confirmation prompt) vs from a `codewire.yaml` (asks
+    `Create it? [y/N]`, answered with `--yes`, refused off-TTY without
+    `--yes`, or cancelled cleanly), with local-only `workspace.vm_only`
+    reported as `Not used for a cloud VM: workspace.vm_only (in FILE)` and
+    plain start progress (`Request accepted`, `Starting the sandbox`, warm
+    start as one line, cold start with `Cold start` and node/container parts;
+    #6291).
 - **Driving it:**
 
   ```sh
@@ -93,7 +101,18 @@ Updated 2026-12-01.
     "walk" already exists (remove it with `cw --cloud rm walk` or choose
     another --name)``, the sentence a local VM gives, and `cw ls` still
     shows one `walk` (not yet observed);
-  - after `cw rm`, `cw ls` no longer shows it.
+  - after `cw rm`, `cw ls` no longer shows it;
+  - `cw create` with `--profile` or `--secrets` from flags (or the default
+    profile) creates without prompting; a `codewire.yaml` naming a profile or
+    secrets prints the environment card and prompts `Create it? [y/N]` (or
+    refuses off-TTY without `--yes`, and exits non-zero with "Canceled;
+    nothing was changed" when declined); a cloud create with `workspace.vm_only`
+    in `codewire.yaml` prints `Not used for a cloud VM: workspace.vm_only (in
+    codewire.yaml)`; start progress prints `Request accepted` and `Starting
+    the sandbox` (one line on a warm start, or `Cold start` followed by
+    `Placed on a node`, `Containers started`, `Containers ready` on a cold
+    start) with no `Creating namespace`, `SSH access ready`, `Waiting for
+    sandbox ready` or `Marking running` rows (#6291; not yet observed).
 - **Gotchas:**
   - `--no-file` keeps a `codewire.yaml` in the current directory out of the
     walk. Without it the create takes that file's image, repositories and

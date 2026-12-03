@@ -218,6 +218,10 @@ pub(crate) struct Provenance {
     /// The `codewire.local.yaml` beside the file a cloud create found, which
     /// only a local create reads.
     pub(crate) skipped_local_file: Option<PathBuf>,
+    /// Whether a configuration file selected any effective credential profile
+    /// or application-secret source, rather than CLI flags or the default
+    /// profile (#6291).
+    pub(crate) file_chose_sources: bool,
 }
 
 impl Provenance {
@@ -229,6 +233,7 @@ impl Provenance {
             repository_defaults: None,
             unused_fields: Vec::new(),
             skipped_local_file: None,
+            file_chose_sources: false,
         }
     }
 
@@ -279,25 +284,37 @@ impl Provenance {
         parts.join("; ")
     }
 
+    /// The short file label when configuration came from one or more files.
+    fn file_label(&self) -> Option<String> {
+        match &self.source {
+            ConfigSource::Discovered(path) => Some(shown_file_or_path(path)),
+            ConfigSource::DiscoveredWithLocal(path, _) => {
+                Some(format!("{} + {LOCAL_FILE_NAME}", shown_file_or_path(path)))
+            }
+            ConfigSource::Files(paths) => Some(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| match path.file_name() {
+                        Some(name) if index > 0 && path.parent() == paths[0].parent() => {
+                            terminal_text(&name.to_string_lossy())
+                        }
+                        _ => shown_file_or_path(path),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            ),
+            ConfigSource::Flags | ConfigSource::NoFile => None,
+        }
+    }
+
     /// The short configuration label for a create card's subtitle, such as
     /// `default image` or `codewire.yaml`.
     pub(crate) fn card_label(&self) -> Option<String> {
+        if let Some(label) = self.file_label() {
+            return Some(label);
+        }
         let label = match &self.source {
-            ConfigSource::Discovered(path) => shown_file_or_path(path),
-            ConfigSource::DiscoveredWithLocal(path, _) => {
-                format!("{} + {LOCAL_FILE_NAME}", shown_file_or_path(path))
-            }
-            ConfigSource::Files(paths) => paths
-                .iter()
-                .enumerate()
-                .map(|(index, path)| match path.file_name() {
-                    Some(name) if index > 0 && path.parent() == paths[0].parent() => {
-                        terminal_text(&name.to_string_lossy())
-                    }
-                    _ => shown_file_or_path(path),
-                })
-                .collect::<Vec<_>>()
-                .join(" + "),
             ConfigSource::Flags => {
                 if self.default_image {
                     "default image".to_owned()
@@ -312,28 +329,35 @@ impl Provenance {
                     "--no-file".to_owned()
                 }
             }
+            ConfigSource::Discovered(_)
+            | ConfigSource::DiscoveredWithLocal(..)
+            | ConfigSource::Files(_) => unreachable!("handled by file_label"),
         };
         Some(label)
     }
 
-    /// Caveats that are not part of [`Self::card_label`], such as ignored
-    /// local settings on a cloud create.
+    /// Ready-to-print caveat lines that are not part of [`Self::card_label`],
+    /// such as ignored local-only file settings on a cloud create.
     pub(crate) fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         if self.repositories_from_flags && self.source.path().is_some() {
-            notices.push("repositories from --repo, not the file".to_owned());
+            notices.push("Configuration: repositories from --repo, not the file".to_owned());
         }
         if let Some(repository) = &self.repository_defaults {
             notices.push(format!(
-                "Codewire Cloud fills omitted settings from the defaults saved for {}",
+                "Configuration: Codewire Cloud fills omitted settings from the defaults saved for {}",
                 terminal_text(repository)
             ));
         }
+        let file = self.file_label();
         for field in &self.unused_fields {
-            notices.push(format!("{field} applies to local VMs only"));
+            match &file {
+                Some(file) => notices.push(format!("Not used for a cloud VM: {field} (in {file})")),
+                None => notices.push(format!("Not used for a cloud VM: {field}")),
+            }
         }
         if self.skipped_local_file.is_some() {
-            notices.push(format!("{LOCAL_FILE_NAME} applies to local VMs only"));
+            notices.push(format!("Not used for a cloud VM: {LOCAL_FILE_NAME}"));
         }
         notices
     }
@@ -651,6 +675,13 @@ mod tests {
         assert_eq!(
             provenance.text(),
             "/srv/app/codewire.yaml; repositories from --repo, not the file; default workspace image; workspace.vm_only applies to local VMs only"
+        );
+        assert_eq!(
+            provenance.notices(),
+            vec![
+                "Configuration: repositories from --repo, not the file",
+                "Not used for a cloud VM: workspace.vm_only (in /srv/app/codewire.yaml)",
+            ]
         );
         assert_eq!(
             provenance.json()["unused_fields"],
