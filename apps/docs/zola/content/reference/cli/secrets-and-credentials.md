@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-11-26
+updated: 2026-12-03
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -96,15 +96,16 @@ cw credentials --local|--cloud [--profile NAME] SUBCOMMAND
 ### Add and connect
 
 ```sh
-cw credentials --cloud add|connect codex|github|claude|claude-token --name NAME [-y]
-cw credentials --cloud add|connect anthropic|openai --name NAME [--expires-at DATE]
+cw credentials --cloud add|connect codex|github|claude-token|antigravity --name NAME [-y]
+cw credentials --cloud add|connect anthropic|openai|gemini --name NAME [--expires-at DATE]
 cw credentials --cloud add|connect ssh --name NAME [--key-file PATH] [--expires-at DATE]
 cw credentials --cloud generate ssh --name NAME [--expires-at DATE]
 ```
 
 `add` and `connect` take every type below and run that type's own flow,
 whichever you typed: `add codex` signs in, and `connect anthropic` asks for the
-key. Without a type, at a terminal, both show one picker of all seven. `ssh`
+key. Without a type, at a terminal, both show one picker of the offered types
+(native `claude` stays accepted when named explicitly, and hidden from pickers). `ssh`
 without `--key-file` asks whether to generate a key or import a file; without a
 terminal it needs `--key-file`. A flag the type doesn't take, such as
 `--key-file` with `codex` or `-y` with an API key, is refused.
@@ -159,7 +160,7 @@ Unix seconds.
 ### Profiles
 
 ```sh
-cw credentials --cloud --profile NAME set codex|openai|anthropic|ssh CREDENTIAL   # creates the profile on first set
+cw credentials --cloud --profile NAME set codex|openai|anthropic|gemini|antigravity|ssh CREDENTIAL   # creates the profile on first set
 cw credentials --cloud --profile NAME unset SLOT
 cw credentials --cloud --profile NAME get [--revision N]
 cw credentials --cloud --profile NAME list
@@ -179,10 +180,11 @@ offers the supported connection, API-key, or SSH setup route and returns to the
 profile selection. Canceling before enrollment leaves the profile unchanged.
 
 A profile names one identity per slot. The `codex` slot takes a Codex sign-in
-or an OpenAI API key, `openai` an OpenAI API key, `anthropic` an API key, a
-subscription token or a Claude sign-in, and `ssh` an SSH key. There is no
-`github` slot: every profile includes your one GitHub connection. Each change
-makes a new revision; environments keep the revision they selected.
+or an OpenAI API key, `openai` an OpenAI API key, `anthropic` (alias `claude`)
+an Anthropic API key, a Claude (token), or a Claude (sign-in), `gemini` a
+Gemini API key, `antigravity` an Antigravity sign-in, and `ssh` an SSH key.
+There is no `github` slot: every profile includes your one GitHub connection.
+Each change makes a new revision; environments keep the revision they selected.
 
 Profiles are referenced from environments as `local:NAME` or `platform:NAME`
 (`cw create --profile`, `cw update ENV --profile`).

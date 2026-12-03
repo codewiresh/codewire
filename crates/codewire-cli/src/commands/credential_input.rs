@@ -755,7 +755,7 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 12] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 13] = [
     "codex",
     "openai",
     "github",
@@ -766,6 +766,7 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 12] = [
     "claude-subscription",
     "mistral",
     "gemini",
+    "antigravity",
     "google",
     "unknown",
 ];
@@ -1426,6 +1427,20 @@ mod tests {
             .map(|row| row.provider)
             .collect();
         assert_eq!(BTreeSet::from(PROFILE_PROVIDERS), providers);
+        let probe_words = BTreeSet::from(PROVIDER_WORDS_FOR_TESTS);
+        for row in &codewire_access::CREDENTIAL_TYPES {
+            assert!(
+                probe_words.contains(row.word),
+                "PROVIDER_WORDS_FOR_TESTS must cover {}",
+                row.word
+            );
+        }
+        for slot in PROFILE_SLOTS {
+            assert!(
+                probe_words.contains(slot),
+                "PROVIDER_WORDS_FOR_TESTS must cover slot {slot}"
+            );
+        }
     }
 
     /// Each provider's prompt says what to paste and where to get it, in the

@@ -160,14 +160,7 @@ pub(in crate::commands) const CANCELED: &str = "canceled; no credential was chan
 
 /// The provider a `connect` names, as both stores record it.
 pub(in crate::commands) fn provider_id(provider: CredentialConnectProviderArg) -> &'static str {
-    match provider {
-        CredentialConnectProviderArg::Codex => "openai",
-        CredentialConnectProviderArg::Github => "github",
-        CredentialConnectProviderArg::Claude | CredentialConnectProviderArg::ClaudeToken => {
-            "anthropic"
-        }
-        CredentialConnectProviderArg::Antigravity => "google",
-    }
+    credential_type_of_arg(provider).provider
 }
 
 /// What a connect saves, in a sentence: "your {noun} wasn't saved".

@@ -78,14 +78,7 @@ pub(super) async fn complete(
             let slots = set_slots();
             let choices = slots
                 .iter()
-                .map(|slot| {
-                    let detail = if *slot == "anthropic" {
-                        "Claude (token) or Anthropic API key"
-                    } else {
-                        ""
-                    };
-                    Choice::new(*slot, detail)
-                })
+                .map(|slot| Choice::new(*slot, set_slot_detail(slot)))
                 .collect::<Vec<_>>();
             a.slot = Some(
                 slots[guided::choose("Which provider should this profile use?", &choices)?].into(),
@@ -112,6 +105,21 @@ fn set_slots() -> Vec<&'static str> {
         .into_iter()
         .filter(|slot| *slot != "github")
         .collect()
+}
+
+/// Secondary picker detail for a profile slot, derived from the registry's
+/// offered picker types so typing `claude` matches `anthropic` while keeping
+/// hidden forms out of the picker (#6286, #6929).
+fn set_slot_detail(slot: &str) -> String {
+    if slot == "anthropic" {
+        enroll_options_for_slot(slot)
+            .into_iter()
+            .map(|row| row.label)
+            .collect::<Vec<_>>()
+            .join(" or ")
+    } else {
+        String::new()
+    }
 }
 
 fn fill_name(name: &mut Option<String>) -> anyhow::Result<()> {
@@ -290,109 +298,33 @@ async fn enroll_for_profile(
         anyhow::bail!(super::credentials::output::refusal::CANCELLED);
     }
     let slot = canonical_profile_slot(slot).context(UNSUPPORTED_PROFILE_SLOT)?;
-    let command = match slot {
-        "codex" => {
-            let method = guided::choose(
-                "How should this profile access Codex?",
-                &[
-                    Choice::new("Codex sign-in", "Sign in with your ChatGPT account"),
-                    Choice::new("OpenAI API key", "Paste an API key"),
-                ],
-            )?;
-            if method == 0 {
-                CredentialsCommand::Connect(CredentialConnectArgs {
-                    credential_type: None,
-                    provider: Some(CredentialConnectProviderArg::Codex),
-                    name: None,
-                    yes: false,
-                    output: crate::commands::OutputFormat::Text,
-                    expires_at: None,
-                    key_file: None,
-                    account_hint: None,
-                    guided: false,
-                })
-            } else {
-                CredentialsCommand::Add(CredentialAddArgs {
-                    provider: Some("openai".into()),
-                    name: None,
-                    account_hint: None,
-                    expires_at: None,
-                    key_file: None,
-                    yes: false,
-                    output: crate::commands::OutputFormat::Text,
-                    guided: false,
-                })
-            }
-        }
-        // `complete` asks whether to generate a key or import one.
-        "ssh" => CredentialsCommand::Add(CredentialAddArgs {
-            provider: Some("ssh".into()),
-            name: None,
-            account_hint: None,
-            expires_at: None,
-            key_file: None,
-            yes: false,
-            output: crate::commands::OutputFormat::Text,
-            guided: false,
-        }),
-        "anthropic" => {
-            let options = anthropic_enroll_options();
-            let labels = options
+    let options = enroll_options_for_slot(slot);
+    let chosen = match options.as_slice() {
+        [] => anyhow::bail!(UNSUPPORTED_PROFILE_SLOT),
+        [only] => *only,
+        many => {
+            let choices = many
                 .iter()
-                .map(|(_, _, label, detail)| Choice::new(*label, *detail))
+                .map(|row| Choice::new(row.label, row.detail))
                 .collect::<Vec<_>>();
-            match options[guided::choose("Connect Anthropic access", &labels)?] {
-                (Some(provider), _, _, _) => CredentialsCommand::Connect(CredentialConnectArgs {
-                    credential_type: None,
-                    provider: Some(provider),
-                    name: None,
-                    yes: false,
-                    output: crate::commands::OutputFormat::Text,
-                    expires_at: None,
-                    key_file: None,
-                    account_hint: None,
-                    guided: false,
-                }),
-                (None, provider, _, _) => CredentialsCommand::Add(CredentialAddArgs {
-                    provider: Some(provider.into()),
-                    name: None,
-                    account_hint: None,
-                    expires_at: None,
-                    key_file: None,
-                    yes: false,
-                    output: crate::commands::OutputFormat::Text,
-                    guided: false,
-                }),
-            }
-        }
-        "openai" | "gemini" => CredentialsCommand::Add(CredentialAddArgs {
-            provider: Some(slot.into()),
-            name: None,
-            account_hint: None,
-            expires_at: None,
-            key_file: None,
-            yes: false,
-            output: crate::commands::OutputFormat::Text,
-            guided: false,
-        }),
-        "antigravity" => CredentialsCommand::Connect(CredentialConnectArgs {
-            credential_type: None,
-            provider: Some(CredentialConnectProviderArg::Antigravity),
-            name: None,
-            yes: false,
-            output: crate::commands::OutputFormat::Text,
-            expires_at: None,
-            key_file: None,
-            account_hint: None,
-            guided: false,
-        }),
-        _ => {
-            anyhow::bail!(UNSUPPORTED_PROFILE_SLOT)
+            let prompt = enroll_prompt_for_slot(slot);
+            many[guided::choose(&prompt, &choices)?]
         }
     };
+    // `complete` routes every registry word to its own flow (`add`, `connect`,
+    // or the SSH generate-or-import prompt).
     let mut args = CredentialsArgs {
         profile: None,
-        command,
+        command: CredentialsCommand::Add(CredentialAddArgs {
+            provider: Some(chosen.word.into()),
+            name: None,
+            account_hint: None,
+            expires_at: None,
+            key_file: None,
+            yes: false,
+            output: crate::commands::OutputFormat::Text,
+            guided: false,
+        }),
     };
     Box::pin(complete(globals, &mut args, placement, false)).await?;
     let operation = resolve_credential_operation(None, args.command, placement)?;
@@ -406,41 +338,43 @@ async fn enroll_for_profile(
     }
 }
 
-fn anthropic_enroll_options() -> [(
-    Option<CredentialConnectProviderArg>,
-    &'static str,
-    &'static str,
-    &'static str,
-); 2] {
-    [
-        (
-            Some(CredentialConnectProviderArg::ClaudeToken),
-            "anthropic",
-            "Claude (token)",
-            "your subscription; uses claude setup-token",
-        ),
-        (None, "anthropic", "Anthropic API key", "Paste an API key"),
-    ]
+/// The credential types offered when setting up a credential for `slot`
+/// during guided `profile set`: the registry rows shown in pickers whose slots
+/// include `slot`, in registry order (#6286, #6929).
+fn enroll_options_for_slot(slot: &str) -> Vec<&'static codewire_access::CredentialType> {
+    types::picker_credential_types()
+        .into_iter()
+        .filter(|row| row.slots.contains(&slot))
+        .collect()
+}
+
+fn enroll_prompt_for_slot(slot: &str) -> String {
+    match slot {
+        "codex" => "How should this profile access Codex?".to_owned(),
+        "anthropic" => "Connect Anthropic access".to_owned(),
+        other => format!("How should this profile access {other}?"),
+    }
 }
 
 pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
-    let slot = match command {
+    let word = match command {
         CredentialsCommand::Add(a) if a.guided => match a.provider.as_deref()? {
-            "claude-subscription" => "anthropic",
+            super::credential_input::connect::CLAUDE_SUBSCRIPTION_ALIAS => "claude-token",
             provider => provider,
         },
-        CredentialsCommand::Connect(a) if a.guided => match a.provider? {
-            CredentialConnectProviderArg::Codex => "codex",
-            CredentialConnectProviderArg::Claude | CredentialConnectProviderArg::ClaudeToken => {
-                "anthropic"
-            }
-            CredentialConnectProviderArg::Antigravity => "antigravity",
-            CredentialConnectProviderArg::Github => return None,
-        },
+        CredentialsCommand::Connect(a) if a.guided => {
+            super::credential_input::connect::credential_type_of_arg(a.provider?).word
+        }
         CredentialsCommand::Generate(a) if a.guided => "ssh",
         _ => return None,
     };
-    Some(slot.to_owned())
+    let row = codewire_access::credential_type(word)?;
+    let slot = if row.slots.contains(&row.word) {
+        row.word
+    } else {
+        *row.slots.first()?
+    };
+    (slot != "github").then(|| slot.to_owned())
 }
 
 pub(super) async fn offer_assignment(
@@ -774,9 +708,9 @@ mod tests {
 
     #[test]
     fn anthropic_enroll_picker_offers_only_token_and_api_key() {
-        let labels = anthropic_enroll_options()
+        let labels = enroll_options_for_slot("anthropic")
             .into_iter()
-            .map(|(_, _, label, detail)| (label, detail))
+            .map(|row| (row.label, row.detail))
             .collect::<Vec<_>>();
         assert_eq!(
             labels,
@@ -785,9 +719,89 @@ mod tests {
                     "Claude (token)",
                     "your subscription; uses claude setup-token",
                 ),
-                ("Anthropic API key", "Paste an API key"),
+                (
+                    "Anthropic API key",
+                    "paste a key from console.anthropic.com"
+                ),
             ]
         );
+        assert_eq!(
+            set_slot_detail("anthropic"),
+            "Claude (token) or Anthropic API key"
+        );
+    }
+
+    #[test]
+    fn profile_enroll_options_and_assignment_slots_read_the_registry() {
+        assert_eq!(
+            enroll_options_for_slot("codex")
+                .into_iter()
+                .map(|row| (row.word, row.label, row.detail))
+                .collect::<Vec<_>>(),
+            [
+                ("codex", "Codex", "sign in with your ChatGPT account"),
+                (
+                    "openai",
+                    "OpenAI API key",
+                    "paste a key from platform.openai.com"
+                ),
+            ]
+        );
+        for slot in set_slots() {
+            let options = enroll_options_for_slot(slot);
+            assert!(!options.is_empty(), "slot {slot} has no enroll option");
+            for row in options {
+                assert!(row.slots.contains(&slot), "{} not in {slot}", row.word);
+                assert_ne!(
+                    row.form,
+                    codewire_access::CredentialAuthKind::ClaudeSignIn,
+                    "native Claude sign-in stays hidden from pickers"
+                );
+            }
+        }
+        for row in &codewire_access::CREDENTIAL_TYPES {
+            let mut command = CredentialsCommand::Add(CredentialAddArgs {
+                provider: Some(row.word.into()),
+                name: Some("w".into()),
+                account_hint: None,
+                expires_at: None,
+                key_file: None,
+                yes: false,
+                output: OutputFormat::Text,
+                guided: true,
+            });
+            types::route(&mut command).unwrap();
+            let slot = assignment_slot(&command);
+            if row.slots == ["github"] {
+                assert_eq!(slot, None, "github has no profile slot");
+            } else {
+                let assigned = slot.expect("every non-github type has an assignment slot");
+                assert!(
+                    row.slots.contains(&assigned.as_str()),
+                    "{} assigned {assigned}, expected one of {:?}",
+                    row.word,
+                    row.slots
+                );
+            }
+        }
+        let alias = CredentialsCommand::Add(CredentialAddArgs {
+            provider: Some(super::credential_input::connect::CLAUDE_SUBSCRIPTION_ALIAS.into()),
+            name: Some("w".into()),
+            account_hint: None,
+            expires_at: None,
+            key_file: None,
+            yes: false,
+            output: OutputFormat::Text,
+            guided: true,
+        });
+        assert_eq!(assignment_slot(&alias).as_deref(), Some("anthropic"));
+        let generated = CredentialsCommand::Generate(CredentialGenerateArgs {
+            provider: Some("ssh".into()),
+            name: Some("w".into()),
+            expires_at: None,
+            guided: true,
+        });
+        assert_eq!(assignment_slot(&generated).as_deref(), Some("ssh"));
     }
 
     #[test]

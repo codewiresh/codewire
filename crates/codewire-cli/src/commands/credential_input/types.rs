@@ -57,7 +57,7 @@ pub(crate) struct CredentialAddArgs {
 /// The credential types shown in user-facing pickers and help. Native
 /// `claude` (`ClaudeSignIn`) remains accepted when named explicitly and for
 /// existing stored credentials.
-pub(super) fn picker_credential_types() -> Vec<&'static CredentialType> {
+pub(in crate::commands) fn picker_credential_types() -> Vec<&'static CredentialType> {
     CREDENTIAL_TYPES
         .iter()
         .filter(|row| row.form != CredentialAuthKind::ClaudeSignIn)

@@ -253,22 +253,66 @@ mod tests {
 
     #[test]
     fn a_providers_host_is_served_only_when_its_credential_is_selected() {
-        assert!(names(clients(&[])).is_empty());
-        assert!(names(clients(&["ssh"])).is_empty());
-        assert_eq!(names(clients(&["anthropic"])), [ANTHROPIC_API_HOST]);
-        assert_eq!(names(clients(&["openai"])), [OPENAI_API_HOST]);
-        assert_eq!(names(clients(&["codex"])), [CHATGPT_HOST, CODEX_TOKEN_HOST]);
+        let exact = |host| FrontDoorHost {
+            host,
+            suffix: false,
+        };
+        let suffix = |host| FrontDoorHost { host, suffix: true };
+        assert!(front_door_hosts(clients(&[])).is_empty());
+        assert!(front_door_hosts(clients(&["ssh"])).is_empty());
         assert_eq!(
-            names(clients(&["openai", "codex", "ssh"])),
-            [OPENAI_API_HOST, CHATGPT_HOST, CODEX_TOKEN_HOST]
+            front_door_hosts(clients(&["anthropic"])),
+            [exact(ANTHROPIC_API_HOST)]
         );
         let token = clients(&["anthropic"])
             .with_anthropic_subscription_token()
             .unwrap();
-        assert_eq!(names(token), [ANTHROPIC_API_HOST]);
+        assert_eq!(front_door_hosts(token), [exact(ANTHROPIC_API_HOST)]);
+        let sign_in = clients(&["anthropic"]).with_anthropic_sign_in().unwrap();
+        assert_eq!(
+            front_door_hosts(sign_in),
+            [exact(ANTHROPIC_API_HOST), exact(CLAUDE_TOKEN_HOST)]
+        );
+        assert_eq!(
+            front_door_hosts(clients(&["openai"])),
+            [exact(OPENAI_API_HOST)]
+        );
+        assert_eq!(
+            front_door_hosts(clients(&["codex"])),
+            [
+                exact(CHATGPT_HOST),
+                suffix(CHATGPT_HOST),
+                exact(CODEX_TOKEN_HOST),
+            ]
+        );
+        assert_eq!(
+            front_door_hosts(clients(&["github"])),
+            GITHUB_HOSTS.map(exact)
+        );
+        assert_eq!(
+            front_door_hosts(clients(&["gemini"])),
+            [exact(GEMINI_API_HOST)]
+        );
+        assert_eq!(
+            front_door_hosts(clients(&["antigravity"])),
+            ANTIGRAVITY_HOSTS.map(exact)
+        );
+        assert_eq!(
+            names(clients(&["openai", "codex", "ssh"])),
+            [OPENAI_API_HOST, CHATGPT_HOST, CODEX_TOKEN_HOST]
+        );
         // Every host served is one of the table's.
         let every = clients(&["anthropic", "openai", "codex"]);
         assert_eq!(front_door_hosts(every), FRONT_DOOR_HOSTS);
+        let selection_slots: std::collections::BTreeSet<&str> = every_selection()
+            .into_iter()
+            .flat_map(|(chosen, _)| chosen)
+            .collect();
+        let registry_slots: std::collections::BTreeSet<&str> = crate::CREDENTIAL_TYPES
+            .iter()
+            .flat_map(|row| row.slots.iter().copied())
+            .collect();
+        assert_eq!(selection_slots, registry_slots);
     }
 
     /// The checked-in list of every name any selection serves, which a Dev
@@ -380,34 +424,21 @@ mod tests {
     /// other selection's, whatever else it holds (#6197).
     #[test]
     fn codex_token_host_is_served_for_the_codex_slot_only() {
-        let slots = ["anthropic", "openai", "codex", "ssh", "github"];
-        for bits in 0..(1_u8 << slots.len()) {
-            let chosen: Vec<&str> = (0..slots.len())
-                .filter(|bit| bits & (1 << bit) != 0)
-                .map(|bit| slots[bit])
-                .collect();
-            let base = clients(&chosen);
-            let forms = [
-                Some(base),
-                base.with_anthropic_subscription_token().ok(),
-                base.with_anthropic_sign_in().ok(),
-            ];
-            for selection in forms.into_iter().flatten() {
-                let served = front_door_hosts(selection);
-                assert_eq!(
-                    served.contains(&FrontDoorHost {
-                        host: CODEX_TOKEN_HOST,
-                        suffix: false,
-                    }),
-                    chosen.contains(&"codex"),
-                    "{chosen:?}"
-                );
-                assert!(
-                    served
-                        .iter()
-                        .all(|host| host.host != CODEX_TOKEN_HOST || !host.suffix)
-                );
-            }
+        for (chosen, selection) in every_selection() {
+            let served = front_door_hosts(selection);
+            assert_eq!(
+                served.contains(&FrontDoorHost {
+                    host: CODEX_TOKEN_HOST,
+                    suffix: false,
+                }),
+                chosen.contains(&"codex"),
+                "{chosen:?}"
+            );
+            assert!(
+                served
+                    .iter()
+                    .all(|host| host.host != CODEX_TOKEN_HOST || !host.suffix)
+            );
         }
     }
 

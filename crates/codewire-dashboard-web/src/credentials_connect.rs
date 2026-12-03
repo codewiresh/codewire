@@ -2503,6 +2503,22 @@ mod tests {
                 row.word,
                 form.word
             );
+            assert!(
+                !attention_notice(form.word).is_empty(),
+                "{} has no attention_notice",
+                row.word
+            );
+            assert_eq!(
+                attention_view(form.word, "00000000-0000-4000-8000-000000000099").notice,
+                attention_notice(form.word)
+            );
+            for slot in row.slots {
+                assert!(
+                    slot_label(slot).is_some(),
+                    "slot {slot} for {} has no dashboard slot_label",
+                    row.word
+                );
+            }
         }
     }
 

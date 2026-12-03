@@ -100,17 +100,17 @@ pub(in crate::commands) fn profile_set_credential(
 }
 
 /// The provider whose credentials a profile slot takes, so `set SLOT NAME`
-/// needs no `PROVIDER/` (#4928): codex and openai take OpenAI's, anthropic
-/// (or its `claude` alias) Anthropic's, gemini and antigravity Google's,
-/// ssh the SSH keys.
+/// needs no `PROVIDER/` (#4928): derived from `CREDENTIAL_TYPES` for every
+/// selectable slot (GitHub has no profile slot).
 pub(in crate::commands) fn slot_provider(slot: &str) -> Option<&'static str> {
-    match canonical_profile_slot(slot)? {
-        "codex" | "openai" => Some("openai"),
-        "anthropic" => Some("anthropic"),
-        "gemini" | "antigravity" => Some("google"),
-        "ssh" => Some("ssh"),
-        _ => None,
+    let canonical = canonical_profile_slot(slot)?;
+    if canonical == "github" {
+        return None;
     }
+    codewire_access::CREDENTIAL_TYPES
+        .iter()
+        .find(|row| row.slots.contains(&canonical))
+        .map(|row| row.provider)
 }
 
 pub(in crate::commands) fn supported_profile_slot(
@@ -237,6 +237,24 @@ mod tests {
                 .to_string()
                 .contains("anthropic (or claude)")
         );
+    }
+
+    #[test]
+    fn each_selectable_slot_maps_to_one_registry_provider() {
+        for slot in PROFILE_SLOTS {
+            if slot == "github" {
+                assert_eq!(slot_provider(slot), None);
+                continue;
+            }
+            let providers: std::collections::BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
+                .iter()
+                .filter(|row| row.slots.contains(&slot))
+                .map(|row| row.provider)
+                .collect();
+            assert_eq!(providers.len(), 1, "slot {slot} maps to {providers:?}");
+            let expected = *providers.iter().next().unwrap();
+            assert_eq!(slot_provider(slot), Some(expected), "{slot}");
+        }
     }
 
     #[test]

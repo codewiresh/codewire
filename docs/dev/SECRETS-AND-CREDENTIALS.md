@@ -376,9 +376,9 @@ across Claude sign-in, Claude token, and Anthropic API key (#6820).
 `add` and `connect` take every credential type, by the same words and flags,
 and run each type's own flow whichever verb was typed (#6286):
 
-- a sign-in (Codex, GitHub, Claude (sign-in)) runs that sign-in;
-- a key or token (Claude (token), Anthropic API key, OpenAI API key) runs the
-  hidden paste;
+- a sign-in (Codex, GitHub, Claude (sign-in), Antigravity) runs that sign-in;
+- a key or token (Claude (token), Anthropic API key, OpenAI API key, Gemini API
+  key) runs the hidden paste;
 - an SSH key with `--key-file` imports it. Without one, at a terminal, it
   asks whether to generate a key, which is `generate ssh`'s flow, or import a
   file; without a terminal it is refused, naming both.
@@ -396,10 +396,12 @@ their pickers are the same rows in the same order. A test holds each picker's
 rows to its command's accepted set in each placement, so a type or slot can't
 be added to a command without its row (#5446):
 
-- `add` and `connect` ask "Which credential?", with one row per type from the
-  registry below, in its order (#6286, #6555): Codex, GitHub, Claude
-  (sign-in), Claude (token), Anthropic API key, OpenAI API key, Gemini API
-  key, Antigravity and SSH key.
+- `add` and `connect` ask "Which credential?", with one row per offered type
+  from the registry below, in its order (#6286, #6555, #6929): Codex, GitHub,
+  Claude (token), Anthropic API key, OpenAI API key, Gemini API key,
+  Antigravity and SSH key. Native `Claude (sign-in)` stays in the registry and
+  remains accepted when named explicitly, but is hidden from pickers and help
+  (#6929).
 - `set` asks "Which provider should this profile use?": codex, openai,
   anthropic, gemini, antigravity and ssh, every slot but GitHub's.
 

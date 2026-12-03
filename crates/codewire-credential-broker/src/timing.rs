@@ -965,15 +965,24 @@ pub(crate) mod tests {
 
     #[test]
     fn guest_slot_and_route_values_become_closed_labels() {
-        for slot in ["codex", "openai", "anthropic", "github"] {
-            assert_eq!(slot_label(slot), slot);
+        let http_slots: std::collections::BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
+            .iter()
+            .filter(|row| row.http.is_some())
+            .flat_map(|row| row.slots.iter().copied())
+            .collect();
+        for slot in &http_slots {
+            assert_eq!(slot_label(slot), *slot, "missing broker timing slot {slot}");
         }
+        assert_eq!(slot_label("ssh"), "invalid");
         for route in [
             "openai-api",
             "anthropic-api",
             "claude-oauth-token",
             "github-api",
             "github-https",
+            "gemini-api",
+            "antigravity-api",
+            "antigravity-oauth-token",
         ] {
             assert_eq!(route_label(route), route);
         }

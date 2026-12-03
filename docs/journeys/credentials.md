@@ -1246,16 +1246,19 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
   nothing.
 - **Driving it:**
   - `add` or `connect` with no type. Expect the same picker from both, in
-    both placements: "Which credential?", with seven rows, label then
-    detail, in this order:
+    both placements: "Which credential?", with the eight offered rows from
+    `codewire_access::CREDENTIAL_TYPES` (hiding native `Claude (sign-in)` per
+    #6929 while keeping explicit `claude` accepted), label then detail, in this
+    order:
 
     ```text
     Codex              sign in with your ChatGPT account
     GitHub             sign in with your GitHub account
-    Claude (sign-in)   your subscription; shows your plan and usage
     Claude (token)     your subscription; uses claude setup-token
     Anthropic API key  paste a key from console.anthropic.com
     OpenAI API key     paste a key from platform.openai.com
+    Gemini API key     paste a key from aistudio.google.com
+    Antigravity        sign in with Google for Antigravity
     SSH key            generate one, or import an OpenSSH key file
     ```
 

@@ -550,9 +550,35 @@ pub(in crate::commands) mod refusal {
 
     /// `add` takes this provider's key from neither placement.
     pub(in crate::commands) fn add_unsupported(provider: &str) -> String {
+        let api_keys = join_or(
+            codewire_access::credential_types_for(codewire_access::CredentialVerb::Add)
+                .filter(|row| row.flow == codewire_access::CredentialFlow::Paste)
+                .map(|row| row.word.to_owned())
+                .collect(),
+        );
+        let connect_types = join_or(
+            codewire_access::credential_types_for(codewire_access::CredentialVerb::Connect)
+                .filter(|row| row.form != codewire_access::CredentialAuthKind::ClaudeSignIn)
+                .map(|row| {
+                    if row.word == "claude-token" {
+                        format!("{} (`connect {}`)", row.label, row.word)
+                    } else {
+                        row.label.to_owned()
+                    }
+                })
+                .collect(),
+        );
         format!(
-            "{provider} has no key to add; `add` takes an openai or anthropic API key, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub or Claude (token) (`connect claude-token`)"
+            "{provider} has no key to add; `add` takes an API key ({api_keys}), or an SSH key with `add ssh --key-file PATH`. Use `connect` for {connect_types}"
         )
+    }
+
+    fn join_or(items: Vec<String>) -> String {
+        match items.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
     }
 
     /// `--account-hint` on `add`, which neither placement records (#4717 C5).
@@ -1373,7 +1399,21 @@ mod tests {
         assert_eq!(label("openai", Kind::ApiKey), "OpenAI API key");
         assert_eq!(label("openai", Kind::Oauth), "Codex");
         assert_eq!(label("github", Kind::GithubApp), "GitHub");
+        assert_eq!(label("google", Kind::ApiKey), "Gemini API key");
+        assert_eq!(label("google", Kind::Oauth), "Antigravity");
         assert_eq!(label("ssh", Kind::SshKey), "SSH key");
+        for row in &codewire_access::CREDENTIAL_TYPES {
+            assert_eq!(
+                kind_label(row.provider, authentication_kind_label(row.form)),
+                row.label,
+                "{}",
+                row.word
+            );
+        }
+        assert_eq!(
+            refusal::add_unsupported("mistral"),
+            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
+        );
     }
 
     /// The broker withholds a credential past its recorded hard expiry
