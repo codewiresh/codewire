@@ -991,7 +991,7 @@ pub(crate) fn lifecycle_actions(row: &EnvironmentRow) -> LifecycleActions {
 
 pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
     let sources = source_summary(&environment);
-    let (deletion_state, shutdown_at, shutdown_at_label) = deletion_deadline(&environment);
+    let deletion = deletion_deadline(&environment);
     let state = state_name(environment.state.to_i32());
     // Mirrors orchestration's setup window for a running Sandbox (#2328).
     let setup_running = state == "running"
@@ -1070,9 +1070,10 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         // Priced from the organization's rate card by whoever read it.
         cost: String::new(),
         running_seconds: i64::from(environment.total_running_seconds),
-        deletion_state,
-        shutdown_at,
-        shutdown_at_label,
+        deletion_state: deletion.state,
+        shutdown_at: deletion.shutdown_at,
+        shutdown_at_label: deletion.label,
+        ttl_label: deletion.ttl_label,
         running_time: duration_label(environment.total_running_seconds),
         resources: format!(
             "{} vCPU · {} · {} GiB",
@@ -1371,34 +1372,84 @@ fn memory_label(mib: i32) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DeletionDeadline {
+    state: &'static str,
+    shutdown_at: Option<String>,
+    label: String,
+    ttl_label: String,
+}
+
 /// Only the source deadline is authoritative. Neither activity nor a passed
 /// deadline changes observed lifecycle state; backend cleanup can be pending.
-fn deletion_deadline(environment: &Environment) -> (&'static str, Option<String>, String) {
+fn deletion_deadline(environment: &Environment) -> DeletionDeadline {
+    deletion_deadline_at(environment, chrono::Utc::now())
+}
+
+fn deletion_deadline_at(
+    environment: &Environment,
+    now: chrono::DateTime<chrono::Utc>,
+) -> DeletionDeadline {
     if environment.protected {
-        return (
-            "protected",
-            None,
-            "Protected from automatic deletion".into(),
-        );
+        return DeletionDeadline {
+            state: "protected",
+            shutdown_at: None,
+            label: "Protected from automatic deletion".into(),
+            ttl_label: "Protected".into(),
+        };
     }
     let Some(timestamp) = environment.shutdown_at.as_option() else {
-        return ("unscheduled", None, "Not currently scheduled".into());
+        return DeletionDeadline {
+            state: "unscheduled",
+            shutdown_at: None,
+            label: "Not currently scheduled".into(),
+            ttl_label: "—".into(),
+        };
     };
     // Bound the canonical wire value to four-digit UTC years and valid nanos.
     if !(-62_135_596_800..=253_402_300_799).contains(&timestamp.seconds)
         || !(0..=999_999_999).contains(&timestamp.nanos)
     {
-        return ("unavailable", None, "Deletion deadline unavailable".into());
+        return DeletionDeadline {
+            state: "unavailable",
+            shutdown_at: None,
+            label: "Deletion deadline unavailable".into(),
+            ttl_label: "—".into(),
+        };
     }
     let Some(date) = chrono::DateTime::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
     else {
-        return ("unavailable", None, "Deletion deadline unavailable".into());
+        return DeletionDeadline {
+            state: "unavailable",
+            shutdown_at: None,
+            label: "Deletion deadline unavailable".into(),
+            ttl_label: "—".into(),
+        };
     };
-    (
-        "scheduled",
-        Some(date.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
-        date.format("%d %b %Y, %H:%M UTC").to_string(),
-    )
+    DeletionDeadline {
+        state: "scheduled",
+        shutdown_at: Some(date.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+        label: date.format("%d %b %Y, %H:%M UTC").to_string(),
+        ttl_label: compact_ttl_label(date, now),
+    }
+}
+
+fn compact_ttl_label(
+    deadline: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use chrono::Datelike as _;
+
+    let remaining = deadline.timestamp().saturating_sub(now.timestamp());
+    match remaining {
+        ..=0 => "Due".to_owned(),
+        1..=59 => "<1m".to_owned(),
+        60..=3_599 => format!("{}m", remaining / 60),
+        3_600..=86_399 => format!("{}h", remaining / 3_600),
+        86_400..=2_591_999 => format!("{}d", remaining / 86_400),
+        _ if deadline.year() == now.year() => deadline.format("%-d %b").to_string(),
+        _ => deadline.format("%-d %b %Y").to_string(),
+    }
 }
 
 fn past_time(seconds: i64) -> String {
@@ -1815,7 +1866,12 @@ mod tests {
     fn deletion_deadline_distinguishes_absence_protection_and_invalid_source() {
         assert_eq!(
             deletion_deadline(&Environment::default()),
-            ("unscheduled", None, "Not currently scheduled".into())
+            DeletionDeadline {
+                state: "unscheduled",
+                shutdown_at: None,
+                label: "Not currently scheduled".into(),
+                ttl_label: "—".into(),
+            }
         );
         for (seconds, nanos) in [
             (-62_135_596_801, 0),
@@ -1826,30 +1882,67 @@ mod tests {
             let mut environment = with_deadline(seconds, nanos);
             assert_eq!(
                 deletion_deadline(&environment),
-                ("unavailable", None, "Deletion deadline unavailable".into())
+                DeletionDeadline {
+                    state: "unavailable",
+                    shutdown_at: None,
+                    label: "Deletion deadline unavailable".into(),
+                    ttl_label: "—".into(),
+                }
             );
             environment.protected = true;
             assert_eq!(
                 deletion_deadline(&environment),
-                (
-                    "protected",
-                    None,
-                    "Protected from automatic deletion".into()
-                )
+                DeletionDeadline {
+                    state: "protected",
+                    shutdown_at: None,
+                    label: "Protected from automatic deletion".into(),
+                    ttl_label: "Protected".into(),
+                }
             );
         }
         assert_eq!(
             deletion_deadline(&with_deadline(-62_135_596_800, 0))
-                .1
+                .shutdown_at
                 .as_deref(),
             Some("0001-01-01T00:00:00.000000000Z")
         );
         assert_eq!(
             deletion_deadline(&with_deadline(253_402_300_799, 999_999_999))
-                .1
+                .shutdown_at
                 .as_deref(),
             Some("9999-12-31T23:59:59.999999999Z")
         );
+    }
+
+    #[test]
+    fn compact_ttl_label_formats_relative_durations_and_short_dates() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (delta_secs, expected) in [
+            (-300, "Due"),
+            (0, "Due"),
+            (1, "<1m"),
+            (59, "<1m"),
+            (60, "1m"),
+            (90, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (4 * 3_600, "4h"),
+            (86_399, "23h"),
+            (86_400, "1d"),
+            (3 * 86_400, "3d"),
+            (29 * 86_400 + 86_399, "29d"),
+            (47 * 86_400, "17 Sep"),
+            (200 * 86_400, "17 Feb 2027"),
+        ] {
+            let deadline = now + chrono::TimeDelta::seconds(delta_secs);
+            assert_eq!(
+                compact_ttl_label(deadline, now),
+                expected,
+                "delta {delta_secs}s"
+            );
+        }
     }
 
     fn resize_identity_fixture() -> (Environment, EnvironmentResizeOperation) {

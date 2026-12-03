@@ -2533,6 +2533,7 @@ pub(super) fn environments_path(slug: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod inventory_columns;
     mod journey;
     use super::*;
     use crate::templates::EnvironmentCreateFormTemplate;
@@ -3320,6 +3321,7 @@ mod tests {
                 deletion_state: "unscheduled",
                 shutdown_at: None,
                 shutdown_at_label: "Not currently scheduled".into(),
+                ttl_label: "—".into(),
                 cost: String::new(),
                 running_seconds: 0,
                 running_time: String::new(),
@@ -3365,7 +3367,7 @@ mod tests {
         .unwrap();
         assert!(rendered.contains(">Stop</button>"));
         assert!(rendered.contains("Delete permanently"));
-        assert_eq!(rendered.matches("scope=\"col\"").count(), 6);
+        assert_eq!(rendered.matches("scope=\"col\"").count(), 7);
         assert!(!rendered.contains("<th>"));
         assert!(!rendered.contains("Snapshots are coming soon"));
         assert!(!rendered.contains("Region unavailable"));
@@ -3386,8 +3388,8 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert_eq!(rendered.matches("scope=\"col\"").count(), 6);
-        assert!(rendered.contains("colspan=\"6\""));
+        assert_eq!(rendered.matches("scope=\"col\"").count(), 7);
+        assert!(rendered.contains("colspan=\"7\""));
         assert!(!rendered.contains("Region unavailable"));
     }
 
@@ -3418,6 +3420,7 @@ mod tests {
             deletion_state: "unscheduled",
             shutdown_at: None,
             shutdown_at_label: "Not currently scheduled".into(),
+            ttl_label: "—".into(),
             cost: String::new(),
             running_seconds: 0,
             running_time: String::new(),

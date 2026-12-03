@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::fmt;
 
 mod account_access;
+mod environment_display;
 mod invitation;
 mod profile_delivery;
 
@@ -1177,6 +1178,7 @@ pub(crate) struct EnvironmentRow {
     pub(crate) deletion_state: &'static str,
     pub(crate) shutdown_at: Option<String>,
     pub(crate) shutdown_at_label: String,
+    pub(crate) ttl_label: String,
     /// What its running time has cost at the organization's rate card, such
     /// as "€0.42"; empty where nothing is charged or billing is unavailable
     /// (`billing_banner::price_sandbox`).

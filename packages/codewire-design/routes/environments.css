@@ -12,11 +12,12 @@
 [data-restore-create-draft][hidden] { display: none; }
 .cw-sandbox-table-shell { overflow: visible; }
 .cw-sandbox-table { table-layout: fixed; }
-.cw-sandbox-table th:nth-child(1) { width: 24%; }
-.cw-sandbox-table th:nth-child(2) { width: 8.5rem; }
-.cw-sandbox-table th:nth-child(3) { width: 23%; }
-.cw-sandbox-table th:nth-child(4) { width: 20%; }
+.cw-sandbox-table th:nth-child(1) { width: 23%; }
+.cw-sandbox-table th:nth-child(2) { width: 8rem; }
+.cw-sandbox-table th:nth-child(3) { width: 21%; }
+.cw-sandbox-table th:nth-child(4) { width: 7rem; }
 .cw-sandbox-table th:nth-child(5) { width: 14%; }
+.cw-sandbox-table th:nth-child(6) { width: 13%; }
 .cw-sandbox-table th:last-child { width: var(--space-12); }
 .cw-sandbox-table td { overflow: hidden; color: var(--fg-secondary); text-overflow: ellipsis; white-space: nowrap; }
 .cw-sandbox-table .cw-action-cell { overflow: visible; text-align: right; }
@@ -29,7 +30,9 @@
 .cw-environment-status[data-tone="danger"] { color: var(--destructive); }
 .cw-environment-status[data-tone="info"] { color: var(--info); }
 .cw-environment-status[data-tone="warning"] { color: var(--warning); }
-.cw-sandbox-table .cw-sandbox-lifetime { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.cw-sandbox-table .cw-sandbox-lifetime { font-variant-numeric: tabular-nums; }
+.cw-sandbox-event-action, .cw-sandbox-event-time { display: block; overflow: hidden; line-height: var(--leading-ui); text-overflow: ellipsis; white-space: nowrap; }
+.cw-sandbox-event-time { margin-top: var(--space-0-5); color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-environment-table .cw-status > span { width: var(--icon-size-sm); text-align: center; }
 .cw-row-menu { display: inline-block; }
 /* A click anywhere on a row opens its Sandbox: the name link's hit area
@@ -171,9 +174,9 @@
 .cw-port-dialog { width: min(42rem, calc(100% - var(--space-8))); }
 
 /* Below 64rem the sidebar still takes its width, so the table has a phone's
-   room: it keeps the name, state and actions. */
+   room: it keeps the name, state, TTL and actions. */
 @media (max-width: 64rem) {
-  .cw-sandbox-table :is(th, td):is(:nth-child(3), :nth-child(4), :nth-child(5)) { display: none; }
+  .cw-sandbox-table :is(th, td):is(:nth-child(3), :nth-child(5), :nth-child(6)) { display: none; }
   .cw-sandbox-table th:nth-child(1) { width: auto; }
 }
 
@@ -185,6 +188,10 @@
   .cw-environment-filters .cw-input, .cw-environment-filters .cw-select { width: 100%; }
   .cw-environment-toolbar > .cw-button { width: 100%; margin-left: 0; }
   .cw-filter-menu-panel { right: 0; left: auto; }
+  .cw-sandbox-table :is(th, td) { padding-inline: var(--space-2); }
+  .cw-sandbox-table :is(thead, tbody) :is(th, td):nth-child(4) { display: table-cell; }
+  .cw-sandbox-table th:nth-child(2) { width: 6.5rem; }
+  .cw-sandbox-table th:nth-child(4) { width: 5.25rem; }
   .cw-sandbox-table th:last-child { width: var(--space-10); }
   .cw-create-resources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cw-port-form, .cw-port-row, .cw-snapshot-row { grid-template-columns: minmax(0, 1fr); }

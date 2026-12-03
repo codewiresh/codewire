@@ -2916,10 +2916,16 @@ test("inventory keeps scheduled and protected deletion metadata visible on mobil
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
-  await expect(page.locator("#quiet-mesa .cw-sandbox-lifetime")).toBeVisible();
-  await expect(page.locator("#quiet-mesa time")).toHaveAttribute("datetime", "2026-09-17T00:26:00.123456789Z");
-  await expect(page.locator("#dry-harbor .cw-sandbox-lifetime")).toBeVisible();
-  await expect(page.locator("#dry-harbor .cw-sandbox-lifetime")).toContainText("Protected from automatic deletion");
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(page.locator("#quiet-mesa .cw-sandbox-lifetime")).toBeVisible();
+    await expect(page.locator("#quiet-mesa .cw-sandbox-lifetime time")).toHaveAttribute("datetime", "2026-09-17T00:26:00.123456789Z");
+    await expect(page.locator("#quiet-mesa .cw-sandbox-lifetime time")).toHaveAttribute("title", "Automatic deletion: 17 Sep 2026, 00:26 UTC");
+    await expect(page.locator("#dry-harbor .cw-sandbox-lifetime")).toBeVisible();
+    await expect(page.locator("#dry-harbor .cw-sandbox-lifetime")).toHaveText("Protected");
+    await expect(page.locator("#dry-harbor .cw-sandbox-lifetime span")).toHaveAttribute("title", "Protected from automatic deletion");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
 });
 
 test("inventory retains usable Actions at each responsive breakpoint and quick search offers supported destinations", async ({ page }) => {

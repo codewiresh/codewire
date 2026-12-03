@@ -12,7 +12,7 @@ yet; its owner adds it. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-01.
+Updated 2026-12-03.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ Updated 2026-12-01.
 | `sandbox-session-stop` | cw-cleanup | observed 2026-11-20 (#5490) | not yet observed |
 | `sandbox-start-list` | cw-fast-start | not yet observed | not yet observed |
 | `sandbox-list-live` | cw-placement | not yet observed | not yet observed |
+| `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
 | `sandbox-unplanned-restart` | cw-hosted-runtime | not yet observed | not yet observed |
@@ -1108,6 +1109,44 @@ Issue: #4762.
   fallback: it refreshes when the tab is focused or shown, and once a minute
   while visible. A walk that sees list requests once a minute has lost the
   stream; that is not the journey working.
+- **Observed:** not yet observed.
+
+## `sandbox-list-ttl-and-last-event`: the Sandboxes list shows a compact TTL column and a two-line Last event cell
+
+Issue: #7016. Code: `crates/codewire-dashboard-web/templates/environment-list.html`,
+`crates/codewire-dashboard-web/templates/environment-row.html`,
+`crates/codewire-dashboard-web/templates/environment-lifetime.html`,
+`crates/codewire-dashboard-web/src/environment_connect.rs`,
+`crates/codewire-dashboard-web/src/view.rs`,
+`packages/codewire-design/routes/environments.css`.
+
+- **Entry points:** the Sandboxes page (`/<org>/`), on initial load and after a
+  live row refresh (`GET /<org>/_fragments/sandboxes/<id>`).
+- **States to exercise:**
+  - a Sandbox with a scheduled deletion deadline (relative `<1m`, `Nm`, `Nh`,
+    `Nd`, or compact date for 30d+, and `Due` when past);
+  - a Sandbox with no deletion scheduled (`—`) and one protected from automatic
+    deletion (`Protected`);
+  - running, stopped, suspended, hibernated and deleting rows showing the event
+    name on line 1 (`Started`, `Stopped`, `Suspended`, `Hibernated`, `Deleting`)
+    and relative time on line 2 (`2m ago`, `just now`, `3h ago`);
+  - desktop 1440 and phone 390.
+- **Driving it:** open `/<org>/` with Sandboxes covering scheduled, unscheduled
+  and protected lifetimes, trigger a state change (such as Stop or Suspend) so
+  the live row fragment replaces the row, and check both desktop and phone
+  widths.
+- **Proof:**
+  - the Name cell contains no "Automatic deletion:" sub-line;
+  - the table has a dedicated `TTL` column whose value uses a compact relative
+    duration or short date (with `<time datetime="...">` and the full UTC
+    timestamp in `title`), `Protected` for protected Sandboxes, and `—` when
+    unscheduled (with explanation in `title`);
+  - the `Last event` cell stacks the event action on line 1 and the relative
+    time on line 2;
+  - `TTL` remains visible beside Name, State and Actions at 390 px with no
+    horizontal overflow;
+  - fixture specs in `apps/dashboard/e2e/ssr-dashboard.sandbox-inventory.ssr.ts`
+    and `apps/dashboard/e2e/ssr-dashboard.durable-terminal.ssr.ts`.
 - **Observed:** not yet observed.
 
 ## `sandbox-row-menu`: a Sandboxes row's menu reaches every action

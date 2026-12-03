@@ -305,6 +305,7 @@ mod tests {
                 deletion_state: "unscheduled",
                 shutdown_at: None,
                 shutdown_at_label: String::new(),
+                ttl_label: "—".into(),
                 cost: String::new(),
                 running_seconds: 0,
                 running_time: String::new(),

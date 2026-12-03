@@ -539,3 +539,55 @@ test("row overflow menus offer Suspend, Hibernate, Snapshot, and Fork with nativ
   await stoppedFork.getByRole("button", { name: "Close", exact: true }).click();
   await expect(stoppedFork).toBeHidden();
 });
+
+test("sandbox list shows compact TTL column without Name automatic-deletion sub-line and stacks Last event on two lines (#7016)", { tag: "@mobile" }, async ({ page }) => {
+  const { rows } = await openLiveInventory(page);
+  const table = page.locator("table.cw-sandbox-table");
+  await expect(table.locator("tbody")).not.toContainText("Automatic deletion:");
+  await expect(table.getByRole("columnheader", { name: "TTL", exact: true })).toBeVisible();
+
+  const quietMesaRow = table.locator(`tr[data-environment-id="${quietMesa}"]`);
+  const brightCoveRow = table.locator('tr[data-environment-id="00000000-0000-0000-0000-000000000002"]');
+  const dryHarborRow = table.locator(`tr[data-environment-id="${dryHarbor}"]`);
+
+  await expect(quietMesaRow.locator(".cw-sandbox-lifetime time")).toHaveText("4h");
+  await expect(quietMesaRow.locator(".cw-sandbox-lifetime time")).toHaveAttribute("datetime", "2026-09-17T00:26:00.123456789Z");
+  await expect(quietMesaRow.locator(".cw-sandbox-lifetime time")).toHaveAttribute("title", "Automatic deletion: 17 Sep 2026, 00:26 UTC");
+  await expect(brightCoveRow.locator(".cw-sandbox-lifetime")).toHaveText("—");
+  await expect(brightCoveRow.locator(".cw-sandbox-lifetime span")).toHaveAttribute("title", "Not currently scheduled");
+  await expect(dryHarborRow.locator(".cw-sandbox-lifetime")).toHaveText("Protected");
+  await expect(dryHarborRow.locator(".cw-sandbox-lifetime span")).toHaveAttribute("title", "Protected from automatic deletion");
+
+  // No horizontal overflow at desktop or mobile widths.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  const viewportWidth = page.viewportSize()!.width;
+  if (viewportWidth > 1024) {
+    await expect(table.getByRole("columnheader", { name: "Last event", exact: true })).toBeVisible();
+    const action = quietMesaRow.locator(".cw-sandbox-event-action");
+    const time = quietMesaRow.locator(".cw-sandbox-event-time");
+    await expect(action).toHaveText("Started");
+    await expect(time).toHaveText("2m ago");
+    const actionBox = (await action.boundingBox())!;
+    const timeBox = (await time.boundingBox())!;
+    expect(timeBox.y).toBeGreaterThanOrEqual(actionBox.y + actionBox.height - 1);
+  }
+
+  // Live SSE row replacement updates TTL and 2-line Last event in place.
+  const updatedRow = await quietMesaRow.evaluate((row) => {
+    const copy = row.cloneNode(true) as HTMLElement;
+    copy.dataset.environmentState = "stopped";
+    copy.querySelector(".cw-sandbox-lifetime")!.innerHTML = '<time datetime="2026-09-18T00:26:00.000000000Z" title="Automatic deletion: 18 Sep 2026, 00:26 UTC">1d</time>';
+    copy.querySelector(".cw-sandbox-event-action")!.textContent = "Stopped";
+    copy.querySelector(".cw-sandbox-event-time")!.textContent = "just now";
+    return copy.outerHTML;
+  });
+  rows.set(quietMesa, { status: 200, body: updatedRow });
+  await live(page, "sandbox", quietMesa);
+  await page.clock.runFor(300);
+  await expect(quietMesaRow.locator(".cw-sandbox-lifetime time")).toHaveText("1d");
+  if (viewportWidth > 1024) {
+    await expect(quietMesaRow.locator(".cw-sandbox-event-action")).toHaveText("Stopped");
+    await expect(quietMesaRow.locator(".cw-sandbox-event-time")).toHaveText("just now");
+  }
+});
