@@ -81,7 +81,7 @@
 [data-dashboard-app] .cw-profile-form { margin-top: 0; }
 [data-dashboard-app] .cw-profile-form .cw-profile-name { grid-column: 1 / -1; }
 [data-dashboard-app] .cw-profile-row header { display: flex; justify-content: space-between; gap: var(--space-4); }
-[data-dashboard-app] .cw-credential-row > .cw-credential-identity:first-child { display: flex; align-items: start; gap: var(--space-3); }
+[data-dashboard-app] .cw-credential-row > .cw-credential-identity:first-child { display: flex; align-items: center; gap: var(--space-3); }
 [data-dashboard-app] .cw-credential-identity > div { display: grid; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
 [data-dashboard-app] .cw-credential-action-list { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 [data-dashboard-app] .cw-credential-secondary { grid-column: 1 / -1; }

@@ -784,3 +784,24 @@ test("Add credential renders its providers directly inside the modal with separa
   expect(rows.every((r) => r.hasDescription)).toBe(true);
   await fits(page, add);
 });
+
+test("each credential row vertically centers its icon with its text, status and actions menu", { tag: "@mobile" }, async ({ page }) => {
+  const rows = page.locator(".cw-credential-row");
+  const count = await rows.count();
+  expect(count).toBeGreaterThanOrEqual(6);
+  for (let i = 0; i < count; i += 1) {
+    const row = rows.nth(i);
+    const name = (await row.locator(".cw-credential-identity strong").textContent())?.trim() ?? `row ${i}`;
+    const icon = (await row.locator(".cw-credential-identity > svg.cw-icon").boundingBox())!;
+    const text = (await row.locator(".cw-credential-identity > div").boundingBox())!;
+    const status = (await row.locator(":scope > .cw-credential-status").boundingBox())!;
+    const trigger = (await row.locator(":scope > details.cw-menu > summary").boundingBox())!;
+    const iconCenter = icon.y + icon.height / 2;
+    const textCenter = text.y + text.height / 2;
+    const statusCenter = status.y + status.height / 2;
+    const triggerCenter = trigger.y + trigger.height / 2;
+    expect(Math.abs(iconCenter - textCenter), `${name}: icon vs text`).toBeLessThanOrEqual(1);
+    expect(Math.abs(iconCenter - statusCenter), `${name}: icon vs status`).toBeLessThanOrEqual(1);
+    expect(Math.abs(iconCenter - triggerCenter), `${name}: icon vs menu`).toBeLessThanOrEqual(1);
+  }
+});
