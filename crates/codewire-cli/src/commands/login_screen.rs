@@ -420,9 +420,13 @@ pub(super) fn device_sign_in_url(
 /// Scripts read the three stdout lines from a pipe, so they stay as they
 /// are; at a terminal the link is clickable and `c` copies it while the
 /// login waits (#4850).
+///
+/// The caller owns `keys` so its signal listener and sticky Ctrl-C flag stay
+/// live after raw mode ends, until the issued tokens are saved or revoked.
 pub(super) async fn device_login_wait<T>(
     url: &str,
     code: &str,
+    keys: &KeyWatch,
     polled: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     // The server names the page; nothing else reaches the terminal or the
@@ -453,14 +457,9 @@ pub(super) async fn device_login_wait<T>(
     } else {
         eprintln!("Waiting for authorization...");
     }
-    let keys = KeyWatch::new();
     keys.watch(url, LOGIN_HINT_ROWS_ABOVE);
-    let polled = tokio::select! {
-        result = polled => result,
-        () = keys.cancelled() => anyhow::bail!("login cancelled; nothing was saved"),
-    };
-    // A Ctrl-C that came as the login finished still saves nothing.
-    anyhow::ensure!(!keys.was_cancelled(), "login cancelled; nothing was saved");
+    let polled = polled.await;
+    keys.stop_keys();
     polled
 }
 

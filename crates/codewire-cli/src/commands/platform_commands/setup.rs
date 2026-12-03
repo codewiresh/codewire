@@ -44,14 +44,21 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
         eprintln!("Server: {server_url}");
     }
 
-    let (credentials, user) = login_with_device(&login_client).await?;
-    eprintln!("Logged in as {}.", oauth_user_display_name(&user));
+    let keys = super::login_screen::KeyWatch::new();
+    let (credentials, user) = super::login::login_with_device(&login_client, &keys).await?;
 
-    if let Err(error) = save_login(&paths, &server_url, &credentials, None, &user, None) {
+    let save_result = if keys.was_cancelled() {
+        Err(anyhow::anyhow!(super::login::LOGIN_CANCELLED_MESSAGE))
+    } else {
+        save_login(&paths, &server_url, &credentials, None, &user, None)
+    };
+    if let Err(error) = save_result {
         let revocation = super::login::revoke_unsaved_login(&login_client, &credentials).await;
         eprintln!("{}", revocation.notice());
         return Err(error);
     }
+    drop(keys);
+    eprintln!("Logged in as {}.", oauth_user_display_name(&user));
 
     let authed_platform = config::ResolvedPlatformConfig::oauth_credentials(
         server_url.clone(),

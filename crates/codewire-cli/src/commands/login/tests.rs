@@ -56,9 +56,11 @@ async fn picker_cancel_revokes_issued_tokens_and_saves_nothing() {
     ];
     let mut save_called = false;
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let result = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: None,
@@ -95,9 +97,11 @@ async fn failed_org_list_revokes_issued_tokens_and_saves_nothing() {
     let mut picker_called = false;
     let mut save_called = false;
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let result = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: None,
@@ -137,9 +141,11 @@ async fn failed_org_resolution_revokes_issued_tokens_and_saves_nothing() {
     let orgs = vec![test_org("org_1", "Noel Labs", "noel-labs", "owner")];
     let mut save_called = false;
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let result = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: Some("missing-org"),
@@ -170,9 +176,11 @@ async fn failed_save_revokes_issued_tokens() {
     let credentials = issued_credentials(&server.uri());
     let orgs = vec![test_org("org_1", "Noel Labs", "noel-labs", "owner")];
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let result = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: None,
@@ -204,9 +212,11 @@ async fn successful_login_does_not_revoke_tokens() {
     let orgs = vec![test_org("org_1", "Noel Labs", "noel-labs", "owner")];
     let mut saved_org = None;
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let finished = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: None,
@@ -253,9 +263,11 @@ async fn revocation_failure_reports_unconfirmed_and_preserves_original_error() {
             test_org("org_2", "Codewire", "codewire", "admin"),
         ];
 
+        let keys = super::super::login_screen::KeyWatch::new();
         let Err((error, revocation)) = finish_login_with(
             &client,
             &credentials,
+            &keys,
             LoginOrgChoice {
                 configured_org: None,
                 requested_org: None,
@@ -295,9 +307,11 @@ async fn unreachable_revocation_endpoint_reports_unconfirmed_and_preserves_origi
     let client = OAuthClient::for_server_url(server_url).unwrap();
     let credentials = issued_credentials(server_url);
 
+    let keys = super::super::login_screen::KeyWatch::new();
     let Err((error, revocation)) = finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: None,
             requested_org: None,
@@ -352,4 +366,240 @@ fn login_outcome_notes_waiting_for_activation_only_when_pending() {
             && waiting_text.contains("cw create --local"),
         "{waiting_text}"
     );
+}
+
+#[tokio::test]
+async fn ctrl_c_while_waiting_between_device_polls_cancels_without_revoking() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/oauth/token"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 0).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 0).await;
+
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let keys = super::super::login_screen::KeyWatch::new();
+    let poll = poll_device_authorization(
+        &client,
+        "device-code-6365",
+        Duration::from_secs(60),
+        Instant::now() + Duration::from_secs(120),
+        &keys,
+    );
+    let result = tokio::join!(poll, async {
+        tokio::task::yield_now().await;
+        keys.cancel_for_test();
+    })
+    .0
+    .unwrap();
+    assert!(result.is_none(), "cancel before poll must issue no tokens");
+}
+
+#[tokio::test]
+async fn ctrl_c_during_device_token_exchange_still_returns_and_revokes_issued_tokens() {
+    struct CancelDuringExchange(std::sync::Arc<super::super::login_screen::KeyWatch>);
+    impl wiremock::Respond for CancelDuringExchange {
+        fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.0.cancel_for_test();
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "access-token-6365",
+                "refresh_token": "refresh-token-6365",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "openid codewire.api"
+            }))
+        }
+    }
+
+    let server = wiremock::MockServer::start().await;
+    let keys = std::sync::Arc::new(super::super::login_screen::KeyWatch::new());
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/oauth/token"))
+        .respond_with(CancelDuringExchange(keys.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 1).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 1).await;
+
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let credentials = poll_device_authorization(
+        &client,
+        "device-code-6365",
+        Duration::ZERO,
+        Instant::now() + Duration::from_secs(30),
+        &keys,
+    )
+    .await
+    .unwrap()
+    .expect("in-flight token exchange must return issued credentials for revocation");
+
+    let mut userinfo_called = false;
+    let Err((error, revocation)) =
+        complete_device_login_with(&client, credentials, &keys, |_bearer| {
+            userinfo_called = true;
+            async { unreachable!("cancelled login must not fetch userinfo") }
+        })
+        .await
+    else {
+        panic!("expected cancelled post-exchange completion to fail and revoke");
+    };
+    assert_eq!(error.to_string(), LOGIN_CANCELLED_MESSAGE);
+    assert_eq!(revocation, UnsavedLoginRevocation::Revoked);
+    assert!(!userinfo_called);
+}
+
+#[tokio::test]
+async fn ctrl_c_during_pending_device_poll_stops_without_revoking() {
+    struct CancelDuringPending(std::sync::Arc<super::super::login_screen::KeyWatch>);
+    impl wiremock::Respond for CancelDuringPending {
+        fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.0.cancel_for_test();
+            wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "authorization_pending"
+            }))
+        }
+    }
+
+    let server = wiremock::MockServer::start().await;
+    let keys = std::sync::Arc::new(super::super::login_screen::KeyWatch::new());
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/oauth/token"))
+        .respond_with(CancelDuringPending(keys.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 0).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 0).await;
+
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let result = poll_device_authorization(
+        &client,
+        "device-code-6365",
+        Duration::ZERO,
+        Instant::now() + Duration::from_secs(30),
+        &keys,
+    )
+    .await
+    .unwrap();
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn ctrl_c_during_userinfo_cancels_and_revokes_issued_tokens() {
+    let server = wiremock::MockServer::start().await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 1).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 1).await;
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let credentials = issued_credentials(&server.uri());
+    let keys = super::super::login_screen::KeyWatch::new();
+    let started = tokio::sync::Notify::new();
+
+    let completion = complete_device_login_with(&client, credentials, &keys, |_bearer| {
+        started.notify_one();
+        async { std::future::pending::<anyhow::Result<OAuthUserInfo>>().await }
+    });
+    let Err((error, revocation)) = tokio::join!(completion, async {
+        started.notified().await;
+        keys.cancel_for_test();
+    })
+    .0
+    else {
+        panic!("expected Ctrl-C during userinfo to fail and revoke");
+    };
+    assert_eq!(error.to_string(), LOGIN_CANCELLED_MESSAGE);
+    assert_eq!(revocation, UnsavedLoginRevocation::Revoked);
+}
+
+#[tokio::test]
+async fn ctrl_c_during_org_list_cancels_and_revokes_issued_tokens() {
+    let server = wiremock::MockServer::start().await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 1).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 1).await;
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let credentials = issued_credentials(&server.uri());
+    let keys = super::super::login_screen::KeyWatch::new();
+    let started = tokio::sync::Notify::new();
+    let mut picker_called = false;
+    let mut save_called = false;
+
+    let finish = finish_login_with(
+        &client,
+        &credentials,
+        &keys,
+        LoginOrgChoice {
+            configured_org: None,
+            requested_org: None,
+            interactive: true,
+        },
+        |_bearer| {
+            started.notify_one();
+            async { std::future::pending::<anyhow::Result<Vec<OrgWithRole>>>().await }
+        },
+        |_orgs| {
+            picker_called = true;
+            unreachable!("picker must not run after Ctrl-C during org list")
+        },
+        |_default_org| {
+            save_called = true;
+            Ok(None)
+        },
+    );
+    let Err((error, revocation)) = tokio::join!(finish, async {
+        started.notified().await;
+        keys.cancel_for_test();
+    })
+    .0
+    else {
+        panic!("expected Ctrl-C during org list to fail and revoke");
+    };
+    assert_eq!(error.to_string(), LOGIN_CANCELLED_MESSAGE);
+    assert_eq!(revocation, UnsavedLoginRevocation::Revoked);
+    assert!(!picker_called);
+    assert!(!save_called);
+}
+
+#[tokio::test]
+async fn ctrl_c_before_save_aborts_and_revokes_issued_tokens() {
+    let server = wiremock::MockServer::start().await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 1).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 1).await;
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let credentials = issued_credentials(&server.uri());
+    let keys = super::super::login_screen::KeyWatch::new();
+    let orgs = vec![
+        test_org("org_1", "Noel Labs", "noel-labs", "owner"),
+        test_org("org_2", "Codewire", "codewire", "admin"),
+    ];
+    let mut save_called = false;
+
+    let Err((error, revocation)) = finish_login_with(
+        &client,
+        &credentials,
+        &keys,
+        LoginOrgChoice {
+            configured_org: None,
+            requested_org: None,
+            interactive: true,
+        },
+        |_bearer| async move { Ok(orgs) },
+        |orgs| {
+            keys.cancel_for_test();
+            Ok(orgs[0].clone())
+        },
+        |_default_org| {
+            save_called = true;
+            Ok(None)
+        },
+    )
+    .await
+    else {
+        panic!("expected Ctrl-C before save to fail and revoke");
+    };
+    assert_eq!(error.to_string(), LOGIN_CANCELLED_MESSAGE);
+    assert_eq!(revocation, UnsavedLoginRevocation::Revoked);
+    assert!(!save_called, "cancelled login must never save credentials");
 }

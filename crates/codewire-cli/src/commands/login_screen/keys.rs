@@ -69,6 +69,13 @@ impl KeyWatch {
         self.cancel.set.load(Ordering::SeqCst)
     }
 
+    /// Trigger the same sticky cancellation path as Ctrl-C without sending
+    /// process-wide SIGINT in unit tests.
+    #[cfg(test)]
+    pub(in crate::commands) fn cancel_for_test(&self) {
+        self.cancel.cancel();
+    }
+
     /// Start reading keys for `url`, only at an interactive terminal. A
     /// second call keeps the first watch. `hint_rows_above` is how many rows
     /// above the waiting line the "Press c to copy the link" hint sits, so

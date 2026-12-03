@@ -60,7 +60,8 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
         }
     };
 
-    let (credentials, user) = login_with_device(&client).await?;
+    let keys = super::login_screen::KeyWatch::new();
+    let (credentials, user) = login_with_device(&client, &keys).await?;
     let FinishedLogin {
         orgs,
         org_resolution,
@@ -68,6 +69,7 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
     } = match finish_login_with(
         &client,
         &credentials,
+        &keys,
         LoginOrgChoice {
             configured_org: configured_org.as_deref(),
             requested_org: args.org.as_deref(),
@@ -109,6 +111,7 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
             return Err(error);
         }
     };
+    drop(keys);
     if pin.is_none() {
         config::delete_deployment_ca(&paths.platform_config_dir)?;
     }
@@ -118,6 +121,139 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
         crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();
     eprintln!("{}", login_outcome(&org_resolution, &orgs, style));
     Ok(())
+}
+
+/// Message returned when a device login is cancelled by Ctrl-C before saving.
+pub(crate) const LOGIN_CANCELLED_MESSAGE: &str = "login cancelled; nothing was saved";
+
+/// Run the OAuth device-code flow and fetch user info while watching `keys`
+/// for Ctrl-C. Once the server issues tokens, any cancellation or userinfo
+/// failure revokes them server-side and prints the revocation notice (#6365).
+pub(crate) async fn login_with_device(
+    client: &OAuthClient,
+    keys: &super::login_screen::KeyWatch,
+) -> anyhow::Result<(OAuthCredentials, OAuthUserInfo)> {
+    let auth = client
+        .authorize_device()
+        .await
+        .context("device auth failed")?;
+
+    let interval = Duration::from_secs(auth.interval.max(5));
+    let deadline = Instant::now() + Duration::from_secs(auth.expires_in.max(1));
+    let sign_in_url = super::login_screen::device_sign_in_url(
+        &auth.verification_uri,
+        &auth.verification_uri_complete,
+        &auth.user_code,
+    );
+    let polled = poll_device_authorization(client, &auth.device_code, interval, deadline, keys);
+    let Some(credentials) =
+        super::login_screen::device_login_wait(&sign_in_url, &auth.user_code, keys, polled).await?
+    else {
+        anyhow::bail!(LOGIN_CANCELLED_MESSAGE);
+    };
+    match complete_device_login_with(client, credentials, keys, |bearer| async move {
+        client
+            .userinfo(&bearer)
+            .await
+            .context("read OAuth user info")
+    })
+    .await
+    {
+        Ok(pair) => Ok(pair),
+        Err((error, revocation)) => {
+            eprintln!("{}", revocation.notice());
+            Err(error)
+        }
+    }
+}
+
+async fn poll_device_authorization(
+    client: &OAuthClient,
+    device_code: &str,
+    mut interval: Duration,
+    deadline: Instant,
+    keys: &super::login_screen::KeyWatch,
+) -> anyhow::Result<Option<OAuthCredentials>> {
+    loop {
+        if keys.was_cancelled() {
+            return Ok(None);
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("timed out waiting for authorization");
+        }
+        tokio::select! {
+            biased;
+            () = keys.cancelled() => return Ok(None),
+            () = tokio::time::sleep(interval) => {}
+        }
+        if keys.was_cancelled() {
+            return Ok(None);
+        }
+
+        // Let an in-flight token exchange finish so tokens issued as Ctrl-C
+        // arrives are still returned and revoked rather than leaked live (#6365).
+        let poll = match client.exchange_device_code(device_code).await {
+            Ok(poll) => poll,
+            Err(_) if keys.was_cancelled() => return Ok(None),
+            // Each HTTP poll has its own bounded request budget; this loop's
+            // device-code expiry remains the overall authorization deadline.
+            Err(error) if error.oauth_code() == Some("authorization_pending") => continue,
+            // The edge's rate limit answers 429 without an OAuth body; back
+            // off as the token endpoint asks with `slow_down`, to at most a
+            // minute between polls.
+            Err(error) if error.oauth_code() == Some("slow_down") || error.is_rate_limited() => {
+                interval = interval
+                    .saturating_add(Duration::from_secs(5))
+                    .min(Duration::from_secs(60));
+                continue;
+            }
+            Err(error) if error.oauth_code() == Some("access_denied") => {
+                anyhow::bail!("authorization denied")
+            }
+            Err(error) if error.oauth_code() == Some("expired_token") => {
+                anyhow::bail!("device code expired")
+            }
+            Err(error) => return Err(error).context("device authorization poll"),
+        };
+        let credentials = client
+            .credentials_from_device_token(poll)
+            .context("validate OAuth device token")?;
+        return Ok(Some(credentials));
+    }
+}
+
+async fn complete_device_login_with<FetchUser, UserFut>(
+    client: &OAuthClient,
+    credentials: OAuthCredentials,
+    keys: &super::login_screen::KeyWatch,
+    fetch_userinfo: FetchUser,
+) -> Result<(OAuthCredentials, OAuthUserInfo), (anyhow::Error, UnsavedLoginRevocation)>
+where
+    FetchUser: FnOnce(codewire_client::BearerToken) -> UserFut,
+    UserFut: std::future::Future<Output = anyhow::Result<OAuthUserInfo>>,
+{
+    let attempt = async {
+        anyhow::ensure!(!keys.was_cancelled(), LOGIN_CANCELLED_MESSAGE);
+        let bearer = credentials
+            .bearer_token()
+            .context("validate OAuth access token")?;
+        let user = tokio::select! {
+            biased;
+            () = keys.cancelled() => anyhow::bail!(LOGIN_CANCELLED_MESSAGE),
+            result = fetch_userinfo(bearer) => result?,
+        };
+        anyhow::ensure!(!keys.was_cancelled(), LOGIN_CANCELLED_MESSAGE);
+        Ok::<OAuthUserInfo, anyhow::Error>(user)
+    }
+    .await;
+
+    match attempt {
+        Ok(user) => Ok((credentials, user)),
+        Err(error) => {
+            let revocation = revoke_unsaved_login(client, &credentials).await;
+            Err((error, revocation))
+        }
+    }
 }
 
 /// Outcome of revoking a device-flow sign-in that was issued by the server
@@ -196,11 +332,13 @@ struct FinishedLogin {
 }
 
 /// Complete `cw login` after `credentials` have been issued by the server.
-/// Any failure before `save` succeeds revokes `credentials` server-side and
-/// returns the revocation outcome alongside the original error (#6365).
+/// Any failure or Ctrl-C before `save` succeeds revokes `credentials`
+/// server-side and returns the revocation outcome alongside the original
+/// error (#6365).
 async fn finish_login_with<ListOrgs, ListFut, PickOrg, Save>(
     client: &OAuthClient,
     credentials: &OAuthCredentials,
+    keys: &super::login_screen::KeyWatch,
     org_choice: LoginOrgChoice<'_>,
     list_orgs: ListOrgs,
     pick_org: PickOrg,
@@ -213,12 +351,16 @@ where
     Save: FnOnce(Option<&str>) -> anyhow::Result<Option<config::PinnedCa>>,
 {
     let attempt = async {
+        anyhow::ensure!(!keys.was_cancelled(), LOGIN_CANCELLED_MESSAGE);
         let bearer = credentials
             .bearer_token()
             .context("validate OAuth access token")?;
-        let orgs = list_orgs(&bearer)
-            .await
-            .context("list organizations after login")?;
+        let orgs = tokio::select! {
+            biased;
+            () = keys.cancelled() => anyhow::bail!(LOGIN_CANCELLED_MESSAGE),
+            result = list_orgs(&bearer) => result.context("list organizations after login")?,
+        };
+        anyhow::ensure!(!keys.was_cancelled(), LOGIN_CANCELLED_MESSAGE);
         let org_resolution =
             resolve_login_org(&orgs, org_choice.configured_org, org_choice.requested_org)?;
         let org_resolution = match org_resolution {
@@ -227,6 +369,7 @@ where
             }
             resolution => resolution,
         };
+        anyhow::ensure!(!keys.was_cancelled(), LOGIN_CANCELLED_MESSAGE);
         let default_org = match &org_resolution {
             LoginOrgResolution::Selected(org) => Some(org.id.as_str()),
             LoginOrgResolution::NoOrganizations | LoginOrgResolution::SelectionRequired => None,
