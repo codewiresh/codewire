@@ -41,7 +41,9 @@ spec:
           effect: NoSchedule
       containers:
         - name: plugin
-          image: git.example.com/codewire/services
+          # The component's images entry pins this to a signed digest; no
+          # overlay sets it (#6202).
+          image: git.example.com/codewire/kvm-device-plugin
           # 110 is the kubelet's default Pod limit, so the device count never
           # binds before the node's own limits do.
           command: ["/cw-kvm-device-plugin", "--devices", "110"]

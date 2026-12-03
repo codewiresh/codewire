@@ -35,8 +35,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PIN = "deployments/k8s/kvm-device-plugin/image.digest"
+COMPONENT = "deployments/k8s/kvm-device-plugin/kustomization.yaml"
+PLACEHOLDER = "git.example.com/codewire/kvm-device-plugin"
 UNPINNED = "unpinned"
 ARTIFACT = "kvm_device_plugin_image"
+HEADER = "images:\n"
+ENTRY = f"  - name: {PLACEHOLDER}\n    digest: {{digest}}\n"
+PIN_BLOCK = re.compile(
+    r"^images:\n  - name: " + re.escape(PLACEHOLDER) + r"\n    digest: (\S+)\n", re.MULTILINE
+)
 
 # The egress pin's checked helpers: one implementation of running, git, exact
 # commits, containment and the signature verifier's location.
@@ -58,8 +65,31 @@ def pinned(text: str) -> str:
     return lines[0]
 
 
+def component_pinned(text: str) -> str:
+    """The pinned digest in the component's kustomization.yaml, or "" when it pins none."""
+    if "images:" not in text:
+        return ""
+    matches = PIN_BLOCK.findall(text)
+    after = text[text.index("images:"):]
+    entry = after.split("\n\n", 1)[0]
+    if len(matches) != 1 or text.count("images:") != 1 or len(re.findall(r"^  - ", entry, re.MULTILINE)) != 1:
+        raise PinError(f"{COMPONENT} must hold exactly one images entry, the digest of {PLACEHOLDER}")
+    if not egress.DIGEST.fullmatch(matches[0]):
+        raise PinError(f"{COMPONENT} pins {matches[0]!r}, not a sha256 digest")
+    if re.search(r"^\s+(newName|newTag):", entry, re.MULTILINE):
+        raise PinError(f"{COMPONENT} must pin only a digest: overlays name the registry, and no tag is used")
+    return matches[0]
+
+
 def show(sha: str) -> str:
-    return pinned(egress.git("show", f"{egress.commit(sha)}:{PIN}"))
+    sha = egress.commit(sha)
+    pin = pinned(egress.git("show", f"{sha}:{PIN}"))
+    component = egress.run(["git", "-C", str(ROOT), "show", f"{sha}:{COMPONENT}"], 120)
+    if component.returncode == 0 and "images:" in component.stdout:
+        comp_pin = component_pinned(component.stdout)
+        if comp_pin != pin:
+            raise PinError(f"{COMPONENT} pins {comp_pin}, but {PIN} pins {pin or UNPINNED}")
+    return pin
 
 
 def fingerprint(sha: str) -> str:
@@ -109,6 +139,25 @@ def render(digest: str) -> None:
     path = ROOT / PIN
     pinned(path.read_text())
     path.write_text(digest + "\n")
+    component_path = ROOT / COMPONENT
+    if component_path.exists():
+        text = component_path.read_text()
+        component_pinned(text)
+        block = HEADER + ENTRY.format(digest=digest)
+        if "images:" in text:
+            text = PIN_BLOCK.sub(block, text)
+        else:
+            text = text.rstrip("\n") + "\n\n" + block
+        component_path.write_text(text)
+
+
+def check() -> None:
+    pin = pinned((ROOT / PIN).read_text())
+    component_path = ROOT / COMPONENT
+    if component_path.exists():
+        comp_pin = component_pinned(component_path.read_text())
+        if comp_pin != pin:
+            raise PinError(f"{COMPONENT} pins {comp_pin or UNPINNED}, but {PIN} pins {pin or UNPINNED}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             source = verify(args.commit, args.digest, registry)
             print(f"device plugin image pin: {args.digest} is the pin at {args.commit}, signed by main CI from {source}")
         else:
-            pinned((ROOT / PIN).read_text())
+            check()
     except PinError as error:
         print(f"device plugin image pin: {error}", file=sys.stderr)
         return 1

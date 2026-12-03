@@ -28,9 +28,16 @@ git -C "$repo" config commit.gpgsign false
 mkdir -p "$repo/scripts/ci/images" "$repo/scripts/ci/trust" "$repo/deployments/k8s/kvm-device-plugin"
 install -m 755 "$ROOT/scripts/ci/images/kvm-device-plugin-image-pin.py" "$ROOT/scripts/ci/images/egress-image-pin.py" \
   "$repo/scripts/ci/images/"
-# The fixture starts unpinned, whatever main pins now: the pin file is
+# The fixture starts unpinned, whatever main pins now: the pin files are
 # rewritten, never copied.
 printf 'unpinned\n' >"$repo/deployments/k8s/kvm-device-plugin/image.digest"
+cat >"$repo/deployments/k8s/kvm-device-plugin/kustomization.yaml" <<'YAML'
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - daemonset.yaml
+YAML
 printf 'synthetic public key\n' >"$repo/scripts/ci/trust/codewire-runtime-signing.pub"
 cat >"$repo/scripts/ci/images/verify-runtime-image-signatures.sh" <<'MOCK'
 #!/usr/bin/env bash
@@ -49,10 +56,12 @@ unpinned="$(git -C "$repo" rev-parse HEAD)"
 python3 "$tool" check || fail 'the unpinned file failed its check'
 [[ -z "$(python3 "$tool" show --commit "$unpinned")" ]] || fail 'an unpinned commit showed a digest'
 
-# render writes exactly one digest line, and only a digest.
+# render writes exactly one digest line and updates kustomization.yaml in lockstep.
 python3 "$tool" render --digest "$DIGEST"
 [[ "$(cat "$repo/deployments/k8s/kvm-device-plugin/image.digest")" == "$DIGEST" ]] ||
   fail 'render did not write the digest'
+grep -Fq "    digest: $DIGEST" "$repo/deployments/k8s/kvm-device-plugin/kustomization.yaml" ||
+  fail 'render did not write the digest into kustomization.yaml'
 python3 "$tool" check || fail 'a rendered pin failed its check'
 if python3 "$tool" render --digest latest 2>/dev/null; then fail 'render accepted a tag'; fi
 git -C "$repo" commit -qam 'pin the signed image'
@@ -63,6 +72,13 @@ for bad in "$DIGEST"$'\n'"$DIGEST" 'sha256:abc' "${DIGEST^^}" ''; do
   if python3 "$tool" check 2>/dev/null; then fail "check accepted a pin of: $bad"; fi
 done
 git -C "$repo" checkout -q -- deployments/k8s/kvm-device-plugin/image.digest
+# Drift between image.digest and kustomization.yaml, or newName/newTag in the component, is refused.
+printf '%s\n' "$OTHER_DIGEST" >"$repo/deployments/k8s/kvm-device-plugin/image.digest"
+if python3 "$tool" check 2>/dev/null; then fail 'check accepted drift between image.digest and kustomization.yaml'; fi
+git -C "$repo" checkout -q -- deployments/k8s/kvm-device-plugin/image.digest
+printf '    newName: registry.example.invalid/codewire/kvm-device-plugin\n' >>"$repo/deployments/k8s/kvm-device-plugin/kustomization.yaml"
+if python3 "$tool" check 2>/dev/null; then fail 'check accepted newName in kustomization.yaml'; fi
+git -C "$repo" checkout -q -- deployments/k8s/kvm-device-plugin/kustomization.yaml
 
 git -C "$repo" switch -q -c side "$unpinned"
 printf 'side\n' >"$repo/side.txt"

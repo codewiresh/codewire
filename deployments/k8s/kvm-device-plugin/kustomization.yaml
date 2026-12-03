@@ -1,9 +1,16 @@
 # cw-kvm-device-plugin, the node's /dev/kvm device plugin for the `standard`
-# runtime profile (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md, "The
-# device"). A Component, not part of base: an overlay opts in. It runs from
-# the services image, so the overlay's services image decides what runs.
+# runtime profile (#5602, #6202; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
+# "The device"). A Component, not part of base: an overlay opts in.
+#
+# The image is pinned here, by digest, in lockstep with image.digest, only by a
+# merged pull request (scripts/ci/images/kvm-device-plugin-image-pin.py); no
+# overlay sets a tag or digest.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 
 resources:
   - daemonset.yaml
+
+images:
+  - name: git.example.com/codewire/kvm-device-plugin
+    digest: sha256:dfb3dbc956b3c6ecd63643f61a2f589103c890da1343e5c80e60577fdccc2ea9

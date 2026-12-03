@@ -43,12 +43,19 @@ images:
     newTag: local
 
 patches:
-  # Kind's one node is labelled as the sandbox pool, not as a runtime node.
+  # Kind's one node is labelled as the sandbox pool, not as a runtime node, and
+  # the plugin runs the locally built services image.
   - patch: |-
       - op: replace
         path: /spec/template/spec/nodeSelector
         value:
           codewire.sh/node-pool: sandbox
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: codewire-services:local
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
     target:
       kind: DaemonSet
       name: codewire-kvm-device-plugin

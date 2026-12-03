@@ -160,7 +160,10 @@ def service_workloads(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         document
         for document in documents
         if document.get("kind") in WORKLOAD_KINDS
-        and any(runs_services_image(container) for container in document["spec"]["template"]["spec"]["containers"])
+        and (
+            document["metadata"]["name"] == KVM_DEVICE_PLUGIN
+            or any(runs_services_image(container) for container in document["spec"]["template"]["spec"]["containers"])
+        )
     ]
 
 
@@ -265,6 +268,20 @@ class Renders(unittest.TestCase):
         problems = [problem for render, (documents, expected) in renders().items()
                     for problem in check(documents, expected, render)]
         self.assertEqual(problems, [])
+
+    def test_dedicated_kvm_device_plugin_component_is_pinned_and_hardened(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            component = os.path.relpath(K8S / "kvm-device-plugin", scratch)
+            Path(scratch, "kustomization.yaml").write_text(f"components:\n  - {component}\n")
+            documents = objects(run(["kustomize", "build", scratch]))
+        self.assertEqual(check(documents, {KVM_DEVICE_PLUGIN}, "kvm-device-plugin (Kustomize)"), [])
+        plugin = next(d for d in documents if d["metadata"]["name"] == KVM_DEVICE_PLUGIN)
+        pin = (K8S / "kvm-device-plugin/image.digest").read_text().strip()
+        self.assertEqual(
+            plugin["spec"]["template"]["spec"]["containers"][0]["image"],
+            f"git.example.com/codewire/kvm-device-plugin@{pin}",
+        )
+        run([sys.executable, str(ROOT / "scripts/ci/images/kvm-device-plugin-image-pin.py"), "check"])
 
 
 class HardeningRules(unittest.TestCase):
