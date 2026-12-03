@@ -75,6 +75,7 @@ pub(super) fn require_managed_agent_client(
             codewire_access::ManagedAgent::Codex => "Codex or OpenAI",
             codewire_access::ManagedAgent::Claude => "Anthropic",
             codewire_access::ManagedAgent::Agy => "Antigravity or Gemini",
+            codewire_access::ManagedAgent::Pi => "Anthropic, Codex, OpenAI, Antigravity or Gemini",
         };
         anyhow::bail!(
             "the native environment's selected credential profile has no {provider} provider"

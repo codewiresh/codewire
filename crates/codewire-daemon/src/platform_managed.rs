@@ -39,6 +39,7 @@ pub enum Agent {
     Codex,
     Claude,
     Agy,
+    Pi,
 }
 impl TryFrom<i32> for Agent {
     type Error = Error;
@@ -47,6 +48,7 @@ impl TryFrom<i32> for Agent {
             1 => Ok(Self::Codex),
             2 => Ok(Self::Claude),
             3 => Ok(Self::Agy),
+            4 => Ok(Self::Pi),
             _ => Err(Error::Refused),
         }
     }
@@ -57,6 +59,7 @@ impl Agent {
             Self::Codex => 1,
             Self::Claude => 2,
             Self::Agy => 3,
+            Self::Pi => 4,
         }
     }
 
@@ -66,6 +69,7 @@ impl Agent {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Pi => "codewire-pi-durable",
         }
     }
 
@@ -77,6 +81,11 @@ impl Agent {
             Self::Codex => codewire_access::ManagedAgent::Codex,
             Self::Claude => codewire_access::ManagedAgent::Claude,
             Self::Agy => codewire_access::ManagedAgent::Agy,
+            Self::Pi => {
+                return selected
+                    .managed_agent_client(codewire_access::ManagedAgent::Pi)
+                    .map(|_| Route::Pi);
+            }
         };
         match selected.managed_agent_client(agent)? {
             ManagedCredentialClient::Codex => Some(Route::Codex),
@@ -114,6 +123,10 @@ pub enum Route {
     /// (`--settings '{"modelProvider":"gemini"}'`, front-door intercepted).
     #[serde(rename = "gemini")]
     Gemini,
+    /// Pi Durable (`codewire-pi-durable`) multi-provider route using the
+    /// Sandbox's projected provider slots (loopback and/or front-door).
+    #[serde(rename = "pi")]
+    Pi,
 }
 
 impl Route {
@@ -122,6 +135,7 @@ impl Route {
             Self::Codex | Self::OpenAi => Agent::Codex,
             Self::Anthropic => Agent::Claude,
             Self::Antigravity | Self::Gemini => Agent::Agy,
+            Self::Pi => Agent::Pi,
         }
     }
 }
@@ -878,12 +892,19 @@ mod tests {
             Some(Route::Antigravity)
         );
         assert_eq!(route(Agent::Agy, &["codex", "anthropic"]), None);
+        assert_eq!(route(Agent::Pi, &["anthropic"]), Some(Route::Pi));
+        assert_eq!(route(Agent::Pi, &["codex"]), Some(Route::Pi));
+        assert_eq!(route(Agent::Pi, &["openai"]), Some(Route::Pi));
+        assert_eq!(route(Agent::Pi, &["gemini"]), Some(Route::Pi));
+        assert_eq!(route(Agent::Pi, &["antigravity"]), Some(Route::Pi));
+        assert_eq!(route(Agent::Pi, &["github", "ssh"]), None);
         for (route, agent, wire) in [
             (Route::Codex, Agent::Codex, "\"codex\""),
             (Route::OpenAi, Agent::Codex, "\"openai\""),
             (Route::Anthropic, Agent::Claude, "\"anthropic\""),
             (Route::Antigravity, Agent::Agy, "\"antigravity\""),
             (Route::Gemini, Agent::Agy, "\"gemini\""),
+            (Route::Pi, Agent::Pi, "\"pi\""),
         ] {
             assert_eq!(route.agent(), agent);
             assert_eq!(serde_json::to_string(&route).unwrap(), wire);

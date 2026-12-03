@@ -256,6 +256,7 @@ pub(super) fn agent(agent: AgentKind) -> codewire_daemon::platform_managed::Agen
         AgentKind::Codex => codewire_daemon::platform_managed::Agent::Codex,
         AgentKind::Claude => codewire_daemon::platform_managed::Agent::Claude,
         AgentKind::Agy => codewire_daemon::platform_managed::Agent::Agy,
+        AgentKind::Pi => codewire_daemon::platform_managed::Agent::Pi,
         AgentKind::Noel => unreachable!("validate_envelope refuses noel"),
     }
 }
@@ -643,7 +644,7 @@ pub(crate) async fn run_platform_agent_peer(
     // Claude arguments name its saved conversation, which the driver keeps in
     // its state record; Codex and Antigravity ACP negotiate resume over RPC.
     let state: Option<DriverState> = match config.agent {
-        AgentKind::Codex | AgentKind::Agy => None,
+        AgentKind::Codex | AgentKind::Agy | AgentKind::Pi => None,
         AgentKind::Claude => Some(private_record(&dir.join("state.json"))?),
         AgentKind::Noel => anyhow::bail!("{NOEL_HOST_ONLY}"),
     };
@@ -691,6 +692,9 @@ fn check_peer_arguments(
         AgentKind::Agy => {
             // A hosted Sandbox is a Sandbox placement: auto-approve tools included.
             ensure!(native == agy_arguments(true), "platform Agy peer differs");
+        }
+        AgentKind::Pi => {
+            ensure!(native == pi_arguments(config), "platform Pi peer differs");
         }
     }
     Ok(())
@@ -759,7 +763,7 @@ fn handle_fixed(environment: &DriverEnvironment, request: Envelope) -> anyhow::R
                 "platform driver differs"
             );
             id(message_id)?;
-            if !matches!(action, MessageAction::Message) {
+            if matches!(action, MessageAction::Steer | MessageAction::Interrupt) {
                 let state: DriverState = private_record(&dir.join("state.json"))?;
                 ensure!(
                     state.active_message_id == *expected_active_message_id

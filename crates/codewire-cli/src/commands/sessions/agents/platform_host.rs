@@ -520,6 +520,7 @@ fn agent_name(agent: &codewire_client::EnumValue<rpc::EnvironmentAgentKind>) -> 
         Some(rpc::EnvironmentAgentKind::Codex) => "codex",
         Some(rpc::EnvironmentAgentKind::Claude) => "claude",
         Some(rpc::EnvironmentAgentKind::Agy) => "agy",
+        Some(rpc::EnvironmentAgentKind::Pi) => "pi",
         _ => "unknown",
     }
 }
@@ -563,13 +564,17 @@ pub(super) async fn run(
         Some("codex") => AgentKind::Codex,
         Some("claude") => AgentKind::Claude,
         Some("agy") => AgentKind::Agy,
-        _ => anyhow::bail!("managed platform conversations support --agent codex, claude or agy"),
+        Some("pi") => AgentKind::Pi,
+        _ => {
+            anyhow::bail!("managed platform conversations support --agent codex, claude, agy or pi")
+        }
     };
     let (endpoint, support) = capture(&target).await?;
     let kind = match agent {
         AgentKind::Codex => rpc::EnvironmentAgentKind::Codex,
         AgentKind::Claude => rpc::EnvironmentAgentKind::Claude,
         AgentKind::Agy => rpc::EnvironmentAgentKind::Agy,
+        AgentKind::Pi => rpc::EnvironmentAgentKind::Pi,
         AgentKind::Noel => anyhow::bail!("{NOEL_HOST_ONLY}"),
     };
     let provider = support

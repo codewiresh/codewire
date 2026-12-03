@@ -20,6 +20,7 @@ pub(super) fn stale_image_text(stale: &[native::StaleImageClient]) -> String {
         match agent {
             private::PlatformManagedAgent::Claude => "Claude Code",
             private::PlatformManagedAgent::Agy => "Antigravity CLI",
+            private::PlatformManagedAgent::Pi => "Pi Durable",
             _ => "Codex",
         }
     }
@@ -141,6 +142,7 @@ pub(super) fn agent(
         proto::EnvironmentAgentKind::Codex => Ok(private::PlatformManagedAgent::Codex),
         proto::EnvironmentAgentKind::Claude => Ok(private::PlatformManagedAgent::Claude),
         proto::EnvironmentAgentKind::Agy => Ok(private::PlatformManagedAgent::Agy),
+        proto::EnvironmentAgentKind::Pi => Ok(private::PlatformManagedAgent::Pi),
         proto::EnvironmentAgentKind::Noel => Err(AppError::Precondition(NOEL_REFUSAL.into())),
         _ => Err(invalid()),
     }
@@ -150,6 +152,7 @@ pub(super) fn public_agent(value: i32) -> AppResult<proto::EnvironmentAgentKind>
         Ok(private::PlatformManagedAgent::Codex) => Ok(proto::EnvironmentAgentKind::Codex),
         Ok(private::PlatformManagedAgent::Claude) => Ok(proto::EnvironmentAgentKind::Claude),
         Ok(private::PlatformManagedAgent::Agy) => Ok(proto::EnvironmentAgentKind::Agy),
+        Ok(private::PlatformManagedAgent::Pi) => Ok(proto::EnvironmentAgentKind::Pi),
         _ => Err(unavailable()),
     }
 }
@@ -163,6 +166,9 @@ fn action(value: proto::EnvironmentAgentAction) -> AppResult<private::PlatformMa
         P::Stop => Ok(N::Stop),
         P::Restart => Ok(N::Restart),
         P::Resume => Ok(N::Resume),
+        P::Continue => Ok(N::Continue),
+        P::CancelQueued => Ok(N::CancelQueued),
+        P::Fork => Ok(N::Fork),
         _ => Err(invalid()),
     }
 }
@@ -411,6 +417,7 @@ mod tests {
         launch(proto::EnvironmentAgentKind::Claude.into())
             .expect("the same Claude launch is valid");
         launch(proto::EnvironmentAgentKind::Agy.into()).expect("the same Agy launch is valid");
+        launch(proto::EnvironmentAgentKind::Pi.into()).expect("the same Pi launch is valid");
         match launch(buffa::EnumValue::Unknown(99)) {
             Err(AppError::BadRequest(reason)) => {
                 assert_eq!(reason, "platform agent request metadata is invalid")

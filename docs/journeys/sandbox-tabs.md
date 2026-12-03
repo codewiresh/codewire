@@ -20,6 +20,7 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
 | `sandbox-tabs-desktop` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-composer` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-streaming` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
 
 ## `sandbox-tabs-home`: Tab Home Page on empty Sandbox and `+`
@@ -112,7 +113,27 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
   - managed `agy` sessions require front-door interception (`antigravity` sign-in or `gemini` API key route with `--settings '{"modelProvider":"gemini"}'`), keeping real Google credentials outside the Sandbox;
   - closing an Agent tab calls `EventSource.close()` so the server detaches the upstream session stream promptly;
   - every `/_fragments/agents*`, `/_actions/agents/*`, and `/_events/agents/*` route rejects organizations with `agent_chat == false` with `403`.
-- **Gotchas:** managed `pi` execution wires up in Slice 4; selecting it keeps the honest fallback notice directing the user to a Terminal tab.
+- **Gotchas:** managed `pi` execution (`sandbox-tabs-agent-pi-durable`, `#6882`) adds follow-up queueing, Continue, and Fork on top of `@earendil-works/pi-durable`.
+- **Observed:** not yet observed.
+
+## `sandbox-tabs-agent-pi-durable`: Managed Pi Durable sessions with follow-up queue, Continue, and Fork (#6882)
+
+- **Entry points:** Tab Home Page → **Agent** → Agent picker → **Pi Durable** (with any model backed by an attached Sandbox credential profile).
+- **States to exercise:**
+  - selecting **Pi Durable** and a cross-provider model (for example `Opus 5.5` or `GPT-6.1 Sol`) and verifying the tab strip keeps the Pi mark (`icon-pi`) while the composer pill shows `Pi Durable · <Model>`;
+  - submitting follow-up prompts while a Pi Durable turn is still running (optimistically queued in the `Queued · N` tray above the composer, reconciled against `docs["pi.inbox"]`, cancellable with `×`, and auto-dequeued when the active turn ends);
+  - clicking **Stop** (`■`) mid-turn (or hitting a provider error) and clicking **Continue** (`action: "continue"`) to resume the durable run without re-typing;
+  - clicking **Fork** (`action: "fork"`) on any settled turn to open a new branched Agent tab from that point in history while leaving the original tab intact.
+- **Driving it:**
+  1. Open an Agent tab, pick **Pi Durable → Opus 5.5**, and confirm the tab icon shows `icon-pi` and the composer pill reads `Pi Durable · Opus 5.5`.
+  2. Send a prompt and, while Pi is streaming, submit two follow-up prompts; verify both appear in `Queued · 2`, cancel the second with `×`, and confirm the first runs automatically as soon as Turn 1 settles.
+  3. Send another prompt, click **Stop** mid-stream, verify **Continue** appears beside the interrupted status, and click **Continue** to resume to completion.
+  4. Click **Fork** on Turn 1 and verify a second Agent tab opens hydrated with Turn 1's transcript while the original tab keeps all later turns.
+- **Proof:**
+  - Pi Durable stores conversation state in SQLite on the Sandbox's persistent disk and routes model requests through Codewire's existing credential placeholders and TLS front-door interception (zero raw provider keys in the Sandbox);
+  - follow-up queueing, `×` cancellation, `Continue`, and `Fork` all operate through `EnvironmentAgentService` with same-origin CSRF checks and bounded payloads;
+  - zero horizontal scroll at 390 px and zero CSP violations.
+- **Gotchas:** requires a Sandbox image shipping `@earendil-works/pi-durable` and at least one attached provider credential (Anthropic, OpenAI/Codex, or Google/Gemini).
 - **Observed:** not yet observed.
 
 ## `sandbox-tabs-suspend-screen`: Cryo-Frost suspend screen and explicit Resume flow

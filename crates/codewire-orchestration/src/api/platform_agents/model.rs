@@ -25,6 +25,12 @@ pub enum ManagedAction {
     Restart,
     /// Continue a conversation of an earlier Pod in this one (#2705).
     Resume,
+    /// Continue an interrupted or failed durable turn without a new user prompt.
+    Continue,
+    /// Remove a queued follow-up item from a durable inbox before it runs.
+    CancelQueued,
+    /// Fork a durable conversation from a prior entry into a new branch.
+    Fork,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +38,7 @@ pub enum ManagedAgent {
     Codex,
     Claude,
     Agy,
+    Pi,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +122,7 @@ impl ManagedMutation {
                             private::PlatformManagedAgent::Codex => ManagedAgent::Codex,
                             private::PlatformManagedAgent::Claude => ManagedAgent::Claude,
                             private::PlatformManagedAgent::Agy => ManagedAgent::Agy,
+                            private::PlatformManagedAgent::Pi => ManagedAgent::Pi,
                             _ => return Err(invalid()),
                         },
                     ),
@@ -141,6 +149,9 @@ impl ManagedMutation {
                         private::PlatformManagedAction::Stop => ManagedAction::Stop,
                         private::PlatformManagedAction::Restart => ManagedAction::Restart,
                         private::PlatformManagedAction::Resume => ManagedAction::Resume,
+                        private::PlatformManagedAction::Continue => ManagedAction::Continue,
+                        private::PlatformManagedAction::CancelQueued => ManagedAction::CancelQueued,
+                        private::PlatformManagedAction::Fork => ManagedAction::Fork,
                         _ => return Err(invalid()),
                     };
                     (
@@ -153,6 +164,7 @@ impl ManagedMutation {
                                     private::PlatformManagedAgent::Codex => ManagedAgent::Codex,
                                     private::PlatformManagedAgent::Claude => ManagedAgent::Claude,
                                     private::PlatformManagedAgent::Agy => ManagedAgent::Agy,
+                                    private::PlatformManagedAgent::Pi => ManagedAgent::Pi,
                                     _ => return Err(invalid()),
                                 },
                             )
@@ -166,6 +178,9 @@ impl ManagedMutation {
                             ManagedAction::Message
                                 | ManagedAction::Steer
                                 | ManagedAction::Interrupt
+                                | ManagedAction::Continue
+                                | ManagedAction::CancelQueued
+                                | ManagedAction::Fork
                         ) {
                             Some(request_id)
                         } else {
@@ -250,7 +265,12 @@ impl ManagedMutation {
             || (self.action != ManagedAction::Launch && self.parent_session_id.is_some())
             || (matches!(
                 self.action,
-                ManagedAction::Message | ManagedAction::Steer | ManagedAction::Interrupt
+                ManagedAction::Message
+                    | ManagedAction::Steer
+                    | ManagedAction::Interrupt
+                    | ManagedAction::Continue
+                    | ManagedAction::CancelQueued
+                    | ManagedAction::Fork
             ) && self.message_id != Some(self.request_id))
             || (matches!(
                 self.action,
@@ -440,7 +460,11 @@ impl ManagedReceipt {
                 {
                     return Err(invalid());
                 }
-                ManagedAction::Message | ManagedAction::Steer
+                ManagedAction::Message
+                | ManagedAction::Steer
+                | ManagedAction::Continue
+                | ManagedAction::CancelQueued
+                | ManagedAction::Fork
                     if !self.pipe_acknowledged
                         || !matches!(self.lifecycle, ManagedLifecycle::Running) =>
                 {
@@ -573,6 +597,9 @@ pub(super) fn request_blocked(
         ManagedAction::Stop => "stop",
         ManagedAction::Restart => "restart",
         ManagedAction::Resume => "resume",
+        ManagedAction::Continue => "continue",
+        ManagedAction::CancelQueued => "cancel_queued",
+        ManagedAction::Fork => "fork",
     };
     let detail = match (unknown, action) {
         (false, _) => format!("{name} {request_id} is still in progress; try again shortly"),

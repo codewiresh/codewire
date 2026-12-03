@@ -603,7 +603,7 @@ impl SessionEngine {
             }
             let id=&owner.request().request_id;
             let queued=image.helper(&origin,&control.session_id,control.expected_launch_generation,json!({"op":"queue","driver_id":control.driver_id,"session_id":control.session_id,
-                "message_id":id,"action":match action{A::Message=>"message",A::Steer=>"steer",A::Interrupt=>"interrupt",_=>return Err(Error::Refused)},
+                "message_id":id,"action":match action{A::Message=>"message",A::Steer=>"steer",A::Interrupt=>"interrupt",A::Continue=>"continue",A::CancelQueued=>"cancel_queued",A::Fork=>"fork",_=>return Err(Error::Refused)},
                 "text":control.text,"reply_to":control.reply_to,"expected_turn_id":control.expected_turn_id,"expected_active_message_id":control.expected_active_message_id})).await?;
             if queued["record"]["id"].as_str()!=Some(id)||queued["record"]["platform_launch_generation"].as_u64()!=Some(control.expected_launch_generation){return Err(Error::Unknown);}
             let delivered=engine.host_managed_input(captured.control.ok_or(Error::Refused)?,crate::host_control::managed::line(&control.driver_id,id,false).map_err(|_|Error::Refused)?).await;

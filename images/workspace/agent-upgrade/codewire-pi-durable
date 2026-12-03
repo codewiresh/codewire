@@ -1,0 +1,356 @@
+#!/usr/bin/env node
+// Codewire managed guest runner for Pi Durable (@earendil-works/pi-durable).
+// Speaks newline-delimited JSON on stdin/stdout to `cw _agent-driver` and
+// persists conversation journals in SQLite under XDG_DATA_HOME.
+// Provider auth uses Codewire's projected Sandbox placeholders; the Sandbox's
+// loopback ingress / TLS front-door swaps real credentials outside the VM.
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const readline = require("node:readline");
+const { pathToFileURL } = require("node:url");
+
+const SHIPPED_MODULES = "/opt/codewire/agents/npm/lib/node_modules";
+
+function resolvePackageRoot(pkgName) {
+  const candidates = [
+    process.env.CODEWIRE_PI_DURABLE_MODULES,
+    SHIPPED_MODULES,
+    path.join(os.homedir(), ".npm-global/lib/node_modules"),
+  ].filter(Boolean);
+  for (const base of candidates) {
+    const dir = path.join(base, ...pkgName.split("/"));
+    if (fs.existsSync(path.join(dir, "package.json"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function readInstalledVersion() {
+  const root = resolvePackageRoot("@earendil-works/pi-durable");
+  if (root) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+      if (pkg && typeof pkg.version === "string" && /^\d/.test(pkg.version)) {
+        return pkg.version;
+      }
+    } catch {
+      // Fall through to shipped default version.
+    }
+  }
+  return "1.7.0";
+}
+
+function parseArgs(argv) {
+  const args = {
+    version: false,
+    driverId: "",
+    model: "claude-opus-4-6",
+    effort: "",
+    cwd: process.cwd(),
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--version" || arg === "-V") {
+      args.version = true;
+    } else if (arg === "--driver-id" && i + 1 < argv.length) {
+      args.driverId = argv[++i];
+    } else if (arg === "--model" && i + 1 < argv.length) {
+      args.model = argv[++i];
+    } else if (arg === "--effort" && i + 1 < argv.length) {
+      args.effort = argv[++i];
+    } else if (arg === "--cwd" && i + 1 < argv.length) {
+      args.cwd = argv[++i];
+    }
+  }
+  return args;
+}
+
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+function mapModel(rawModel) {
+  const id = String(rawModel || "").trim();
+  const lower = id.toLowerCase();
+  if (!id || lower.includes("opus")) {
+    return { provider: "anthropic", modelId: "claude-opus-4-6" };
+  }
+  if (lower.includes("sonnet")) {
+    return { provider: "anthropic", modelId: "claude-sonnet-4-6" };
+  }
+  if (lower.includes("haiku")) {
+    return { provider: "anthropic", modelId: "claude-haiku-4-5" };
+  }
+  if (lower.includes("gemini")) {
+    return { provider: "google", modelId: id.startsWith("gemini-") ? id : "gemini-2.5-pro" };
+  }
+  if (lower.includes("gpt") || lower.includes("codex") || lower.includes("sol")) {
+    const hasCodexAuth = fs.existsSync(path.join(os.homedir(), ".codex", "auth.json"));
+    return {
+      provider: hasCodexAuth ? "openai-codex" : "openai",
+      modelId: id.startsWith("gpt-") ? id : "gpt-5.3-codex",
+    };
+  }
+  return { provider: "anthropic", modelId: id };
+}
+
+function readProjectedAuth() {
+  const auth = {};
+  const home = os.homedir();
+  const anthropicToken =
+    process.env.ANTHROPIC_OAUTH_TOKEN ||
+    process.env.ANTHROPIC_AUTH_TOKEN ||
+    process.env.ANTHROPIC_API_KEY ||
+    "";
+  if (anthropicToken) {
+    auth.anthropic = anthropicToken;
+  } else {
+    try {
+      const creds = JSON.parse(
+        fs.readFileSync(path.join(home, ".claude", ".credentials.json"), "utf8"),
+      );
+      const token = creds?.claudeAiOauth?.accessToken || creds?.accessToken;
+      if (typeof token === "string" && token.length > 0) {
+        auth.anthropic = token;
+      }
+    } catch {
+      // Optional projected file.
+    }
+  }
+  if (process.env.OPENAI_API_KEY) {
+    auth.openai = process.env.OPENAI_API_KEY;
+  }
+  try {
+    const codex = JSON.parse(fs.readFileSync(path.join(home, ".codex", "auth.json"), "utf8"));
+    const token = codex?.tokens?.access_token || codex?.OPENAI_API_KEY;
+    if (typeof token === "string" && token.length > 0) {
+      auth["openai-codex"] = token;
+    }
+  } catch {
+    // Optional projected file.
+  }
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+  if (geminiKey) {
+    auth.google = geminiKey;
+  }
+  return auth;
+}
+
+async function importFromShipped(pkgName, subpath) {
+  const root = resolvePackageRoot(pkgName);
+  if (!root) {
+    throw new Error(`unable to locate ${pkgName}`);
+  }
+  const target = subpath ? path.join(root, subpath) : root;
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+    return import(pathToFileURL(target).href);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const entry = pkg.exports?.["."]?.import || pkg.module || pkg.main || "dist/index.js";
+  const resolved = typeof entry === "string" ? entry : entry.default || "dist/index.js";
+  return import(pathToFileURL(path.join(root, resolved)).href);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.version) {
+    process.stdout.write(`${readInstalledVersion()} (Pi Durable)\n`);
+    return;
+  }
+
+  const driverId = args.driverId || `pi-${process.pid}`;
+  const dataRoot =
+    process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  const dbDir = path.join(dataRoot, "codewire", "pi-durable");
+  fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 });
+  const dbPath = path.join(dbDir, `${driverId}.sqlite`);
+
+  const durable = await importFromShipped("@earendil-works/pi-durable");
+  const piAi = await importFromShipped("@earendil-works/pi-ai");
+  const chord = await importFromShipped("@earendil-works/chord");
+
+  const ctx = chord.BACKGROUND_CONTEXT;
+  let storage;
+  try {
+    const sqliteMod = await importFromShipped(
+      "@earendil-works/pi-durable",
+      "dist/storage/sqlite/node/index.js",
+    );
+    const Ctor = sqliteMod.NodeSqliteConversationStorage || sqliteMod.default;
+    storage = new Ctor(dbPath);
+  } catch {
+    storage = new durable.MemoryConversationStorage();
+  }
+
+  const providers = [];
+  if (typeof piAi.anthropicProvider === "function") providers.push(piAi.anthropicProvider());
+  if (typeof piAi.openaiCodexProvider === "function") providers.push(piAi.openaiCodexProvider());
+  if (typeof piAi.openaiResponsesProvider === "function") {
+    providers.push(piAi.openaiResponsesProvider());
+  }
+  if (typeof piAi.googleProvider === "function") providers.push(piAi.googleProvider());
+
+  const projectedAuth = readProjectedAuth();
+  const target = mapModel(args.model);
+
+  const agent = durable.createDurableAgent({
+    storage,
+    providers,
+    resolveAuth: async ({ provider }) => {
+      const apiKey = projectedAuth[provider];
+      return apiKey ? { apiKey } : undefined;
+    },
+    defaultModel: target,
+    workingDirectory: args.cwd,
+  });
+
+  const conversation = await agent.open(driverId, ctx);
+  emit({
+    type: "ready",
+    driver_id: driverId,
+    version: readInstalledVersion(),
+    model: `${target.provider}/${target.modelId}`,
+  });
+
+  const publishInbox = async () => {
+    try {
+      const state = await conversation.state(ctx);
+      const items = Array.isArray(state?.inbox) ? state.inbox : [];
+      emit({
+        type: "inbox",
+        items: items.map((item) => ({
+          id: String(item.id || ""),
+          text: String(item.text || item.prompt || ""),
+          mode: String(item.mode || "followUp"),
+        })),
+      });
+    } catch {
+      // Best-effort inbox sync.
+    }
+  };
+
+  if (typeof conversation.subscribe === "function") {
+    (async () => {
+      try {
+        for await (const event of conversation.subscribe(ctx)) {
+          if (!event || typeof event !== "object") continue;
+          const kind = String(event.type || "");
+          if (kind === "turn_start" || kind === "run_start") {
+            emit({
+              type: "turn_start",
+              turn_id: event.turnId || event.runId || "",
+              message_id: event.messageId || "",
+            });
+          } else if (kind === "text_delta" || kind === "delta") {
+            emit({
+              type: "delta",
+              text: String(event.delta || event.text || ""),
+              turn_id: event.turnId || "",
+            });
+          } else if (kind === "tool_start" || kind === "tool_execution_start") {
+            emit({
+              type: "tool_start",
+              tool_call_id: String(event.toolCallId || event.id || ""),
+              name: String(event.toolName || event.name || "tool"),
+            });
+          } else if (kind === "tool_end" || kind === "tool_execution_end") {
+            emit({
+              type: "tool_end",
+              tool_call_id: String(event.toolCallId || event.id || ""),
+              name: String(event.toolName || event.name || "tool"),
+              failed: Boolean(event.isError || event.failed),
+            });
+          } else if (kind === "turn_end" || kind === "run_end") {
+            emit({
+              type: "turn_end",
+              turn_id: event.turnId || event.runId || "",
+              entry_id: event.entryId || "",
+              status: String(event.status || "completed"),
+              reason: event.reason ? String(event.reason) : "",
+            });
+            await publishInbox();
+          } else if (kind === "inbox_updated" || kind === "inbox") {
+            await publishInbox();
+          }
+        }
+      } catch (err) {
+        emit({ type: "error", message: String(err && err.message ? err.message : err) });
+      }
+    })();
+  }
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let cmd;
+    try {
+      cmd = JSON.parse(trimmed);
+    } catch {
+      emit({ type: "error", message: "invalid control frame" });
+      continue;
+    }
+    try {
+      switch (cmd.op) {
+        case "message": {
+          const text = String(cmd.text || "");
+          if (!text) break;
+          await conversation.submit(text, ctx);
+          await publishInbox();
+          break;
+        }
+        case "steer": {
+          const text = String(cmd.text || "");
+          if (text && typeof conversation.steer === "function") {
+            await conversation.steer(text, ctx);
+          }
+          break;
+        }
+        case "interrupt": {
+          if (typeof conversation.abort === "function") {
+            await conversation.abort(ctx);
+          }
+          break;
+        }
+        case "continue": {
+          if (typeof conversation.continue === "function") {
+            await conversation.continue(ctx);
+          }
+          break;
+        }
+        case "cancel_queued": {
+          const itemId = String(cmd.item_id || cmd.text || "");
+          if (itemId && typeof conversation.cancelQueued === "function") {
+            await conversation.cancelQueued(itemId, ctx);
+          }
+          await publishInbox();
+          break;
+        }
+        case "fork": {
+          const entryId = String(cmd.entry_id || cmd.text || "");
+          if (entryId && typeof conversation.fork === "function") {
+            const forked = await conversation.fork(entryId, ctx);
+            emit({
+              type: "forked",
+              entry_id: entryId,
+              conversation_id: String(forked?.id || ""),
+            });
+          }
+          break;
+        }
+        default:
+          emit({ type: "error", message: `unknown op: ${String(cmd.op || "")}` });
+      }
+    } catch (err) {
+      emit({ type: "error", message: String(err && err.message ? err.message : err) });
+    }
+  }
+}
+
+main().catch((err) => {
+  emit({ type: "error", message: String(err && err.message ? err.message : err) });
+  process.exit(1);
+});

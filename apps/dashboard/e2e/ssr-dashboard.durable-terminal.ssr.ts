@@ -3541,7 +3541,7 @@ test("Agent tab composer opens stable one-level-at-a-time cascading menus with r
   const box1AfterL2 = (await menu1.boundingBox())!;
   expect(Math.abs(box1AfterL2.x - box1.x)).toBeLessThanOrEqual(1);
 
-  await expect(menu2.getByRole("menuitem", { name: "Pi", exact: true })).toBeDisabled();
+  await expect(menu2.getByRole("menuitem", { name: "Pi Durable", exact: true })).toBeEnabled();
   await menu2.getByRole("menuitem", { name: "Claude Code", exact: true }).hover();
   await expect(menu3).toBeVisible();
   const box1AfterL3 = (await menu1.boundingBox())!;
@@ -4661,4 +4661,151 @@ test("Sandbox stop and hibernate banners clear immediately once settled (#6952)"
   await settleReadiness(page);
   await expect(banner).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
+});
+
+test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Continue, and Fork (#6882)", async ({ page }) => {
+  await transport(page);
+  const launched: Array<Record<string, unknown>> = [];
+  const controls: Array<Record<string, unknown>> = [];
+  const driverId = "33333333-3333-4333-8333-333333333333";
+  const agentSessionId = `session-${driverId}`;
+  const msg1 = "44444444-4444-4444-8444-444444444444";
+  let sseBodies = [
+    [
+      "retry: 50\n",
+      `event: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1 })}\n\n`,
+      `event: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1, text: "Partial durable output" })}\n\n`,
+    ].join(""),
+  ];
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [{ agent: "pi", steer: true, interrupt: true }],
+        sessions: [],
+      },
+    });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    const body = route.request().postDataJSON();
+    launched.push(body);
+    await route.fulfill({
+      json: {
+        requestId: msg1,
+        sessionId: agentSessionId,
+        driverId,
+        agent: body.agent,
+        model: body.model,
+        launchGeneration: 1,
+        phase: "completed",
+        lifecycle: "running",
+        messageId: msg1,
+      },
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    const body = route.request().postDataJSON();
+    controls.push(body);
+    if (body.action === "interrupt") {
+      sseBodies.push(
+        `retry: 50\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "interrupted" })}\n\n`,
+      );
+    } else if (body.action === "continue") {
+      const msgCont = body.requestId;
+      sseBodies.push(
+        [
+          "retry: 50\n",
+          `event: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msgCont })}\n\n`,
+          `event: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msgCont, text: "Resumed durable output." })}\n\n`,
+          `event: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msgCont, state: "completed" })}\n\n`,
+        ].join(""),
+      );
+    } else if (body.action === "fork") {
+      await route.fulfill({
+        json: {
+          requestId: body.requestId,
+          sessionId: "session-55555555-5555-4555-8555-555555555555",
+          driverId: "55555555-5555-4555-8555-555555555555",
+          launchGeneration: 1,
+          phase: "completed",
+          lifecycle: "running",
+          name: "Pi Durable (fork)",
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        requestId: body.requestId,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        phase: "completed",
+        lifecycle: "running",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}**`, async (route) => {
+    const body = sseBodies.shift() ?? "retry: 50\n: keepalive\n\n";
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+      body,
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+
+  // Select Pi Durable -> Opus 5.5 and verify tab + pill show Pi icon and "Pi Durable · Opus 5.5".
+  const trigger = agentPanel.locator("[data-agent-menu-trigger]");
+  await trigger.click();
+  const menu1 = agentPanel.locator("[data-agent-menu-root]");
+  const menu2 = agentPanel.locator("[data-agent-menu-l2]");
+  await menu1.locator('[data-agent-menu-cat="agent"]').hover();
+  await menu2.getByRole("menuitem", { name: "Pi Durable", exact: true }).hover();
+  await agentPanel.locator(".cw-agent-menu-models").getByRole("menuitemradio", { name: "Opus 5.5", exact: true }).click();
+  await expect(trigger.locator("[data-agent-trigger-model]")).toHaveText("Pi Durable · Opus 5.5");
+  await expect(trigger.locator("use").first()).toHaveAttribute("href", /#icon-pi$/);
+  await expect(page.locator('[role="tab"][aria-selected="true"] use')).toHaveAttribute("href", /#icon-pi$/);
+
+  // Send Turn 1 and verify launch payload targets agent: "pi".
+  const input = agentPanel.locator("[data-agent-input]");
+  await input.fill("Audit the durable journal");
+  await input.press("Enter");
+  await expect.poll(() => launched.length).toBe(1);
+  expect(launched[0].agent).toBe("pi");
+  await expect(agentPanel.locator(".cw-agent-prose").first()).toContainText("Partial durable output");
+
+  // Queue two follow-up prompts while Turn 1 is still active.
+  await input.fill("Follow-up one");
+  await input.press("Enter");
+  await input.fill("Follow-up two");
+  await input.press("Enter");
+  const queue = agentPanel.locator(".cw-agent-queue");
+  await expect(queue).toBeVisible();
+  await expect(queue.locator(".cw-agent-queue-head")).toContainText("Queued · 2");
+
+  // Cancel the second queued item.
+  await queue.locator(".cw-agent-queue-cancel").nth(1).click();
+  await expect(queue.locator(".cw-agent-queue-head")).toContainText("Queued · 1");
+  await expect.poll(() => controls.some((c) => c.action === "cancel_queued")).toBe(true);
+
+  // Stop the active turn, verify Continue appears, click Continue, then complete and Fork.
+  await agentPanel.locator("[data-agent-stop]").click();
+  await expect.poll(() => controls.some((c) => c.action === "interrupt")).toBe(true);
+
+  const continueBtn = agentPanel.locator("[data-agent-continue]").first();
+  await expect(continueBtn).toBeVisible();
+  await continueBtn.click();
+  await expect.poll(() => controls.some((c) => c.action === "continue")).toBe(true);
+  await expect(agentPanel.locator(".cw-agent-prose").last()).toContainText("Resumed durable output.");
+
+  const tabsBeforeFork = await page.locator('[role="tab"]').count();
+  const forkBtn = agentPanel.locator("[data-agent-fork]").first();
+  await expect(forkBtn).toBeVisible();
+  await forkBtn.click();
+  await expect.poll(() => controls.some((c) => c.action === "fork")).toBe(true);
+  await expect(page.locator('[role="tab"]')).toHaveCount(tabsBeforeFork + 1);
 });

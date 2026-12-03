@@ -32,7 +32,7 @@ fn codex_provider(route: Route) -> Option<CodexProviderProjection> {
     CodexProviderProjection::for_managed_client(match route {
         Route::Codex => ManagedCredentialClient::Codex,
         Route::OpenAi => ManagedCredentialClient::OpenAi,
-        Route::Anthropic | Route::Antigravity | Route::Gemini => return None,
+        Route::Anthropic | Route::Antigravity | Route::Gemini | Route::Pi => return None,
     })
 }
 /// The private Codex configuration: the login lockdown, then the shared
@@ -81,6 +81,7 @@ pub(super) fn prepare(stage: &Path, config: &AgentConfig, route: Route) -> anyho
             )
         }
         (AgentKind::Claude, Route::Anthropic, None) => Ok(()),
+        (AgentKind::Pi, Route::Pi, None) => Ok(()),
         (AgentKind::Agy, Route::Antigravity, None) => {
             make_directory(&stage.join(AGY_ROUTE_DIR))?;
             write_config(
@@ -124,6 +125,9 @@ fn codex_route(bytes: &[u8], working_dir: &str) -> anyhow::Result<Option<Route>>
 pub(super) fn check(dir: &Path, config: &AgentConfig) -> anyhow::Result<Route> {
     if config.agent == AgentKind::Claude {
         return Ok(Route::Anthropic);
+    }
+    if config.agent == AgentKind::Pi {
+        return Ok(Route::Pi);
     }
     if config.agent == AgentKind::Agy {
         return check_agy_route(dir);
@@ -245,7 +249,7 @@ pub(super) fn environment(
             "CODEX_HOME".into(),
             dir.join(CODEX_HOME).to_string_lossy().into_owned(),
         )],
-        AgentKind::Claude | AgentKind::Agy => Vec::new(),
+        AgentKind::Claude | AgentKind::Agy | AgentKind::Pi => Vec::new(),
         AgentKind::Noel => anyhow::bail!("{NOEL_HOST_ONLY}"),
     })
 }

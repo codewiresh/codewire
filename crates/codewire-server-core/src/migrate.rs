@@ -105,6 +105,7 @@ mod tests {
     mod owner_sources;
     mod placeholder_keys;
     mod platform_agent_agy;
+    mod platform_agent_pi;
     mod preview_browser;
     mod rate_limit_settings;
     mod refresh_rate_limited;
@@ -138,9 +139,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0083.
+    // (which equals the 41-migration history it replaced), 0002 to 0084.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "aa3a4adfda867813ee9a960f048d83d0e9aa1f0706efc46e2bf8cf8038b14fd1";
+        "6f07831c306a2abf3647f4d7471e26be9970ef8b6a455677edc29475649ffebe";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -328,6 +329,8 @@ mod tests {
     const APPLIED_ORGANIZATION_GVISOR_CHECKSUM: &str = "0f0540de8497459fec41a2d19b9f3285449037115bfd69b7c190b459cc48f1c1e324250a7ee70358389aa59e6495c488";
     // SHA-384 of 0083_tailscale_connections.sql (#5741).
     const APPLIED_TAILSCALE_CONNECTIONS_CHECKSUM: &str = "daaefe456cd0485fe3fa8ddf3c2cb0afcb4fd928ed0fb351340d21b45de3cbc2d491a7caa72973b05a3beb6614df60c9";
+    // SHA-384 of 0084_platform_agent_pi.sql (#6882).
+    const APPLIED_PLATFORM_AGENT_PI_CHECKSUM: &str = "4f86d2df950b3f1f2217271fc1940c1525a944b21c73e6a02ac639753820e561de8a5e8242c688cc311dfc99106e8456";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1492,6 +1495,7 @@ mod tests {
             (81, APPLIED_API_KEY_PERMISSIONS_CHECKSUM),
             (82, APPLIED_ORGANIZATION_GVISOR_CHECKSUM),
             (83, APPLIED_TAILSCALE_CONNECTIONS_CHECKSUM),
+            (84, APPLIED_PLATFORM_AGENT_PI_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1522,8 +1526,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 83
-                    && first.iter().map(|migration| migration.0).eq(1..=83)
+                first.len() == 84
+                    && first.iter().map(|migration| migration.0).eq(1..=84)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

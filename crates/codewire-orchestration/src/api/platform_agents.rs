@@ -261,6 +261,7 @@ fn fill_resume(
         ManagedAgent::Codex => private::PlatformManagedAgent::Codex,
         ManagedAgent::Claude => private::PlatformManagedAgent::Claude,
         ManagedAgent::Agy => private::PlatformManagedAgent::Agy,
+        ManagedAgent::Pi => private::PlatformManagedAgent::Pi,
     } as i32;
     let support = info
         .agents

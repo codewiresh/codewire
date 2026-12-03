@@ -782,6 +782,9 @@ fn queue(
         MessageAction::Message | MessageAction::Steer => validate_text(&text)?,
         MessageAction::Interrupt if text.is_empty() => {}
         MessageAction::Interrupt => anyhow::bail!("an interrupt carries no message text"),
+        MessageAction::Continue if text.is_empty() => {}
+        MessageAction::Continue => anyhow::bail!("a continue carries no message text"),
+        MessageAction::CancelQueued | MessageAction::Fork => validate_token("target ID", &text)?,
         MessageAction::Prompt | MessageAction::Notification => anyhow::bail!(
             "the {} records are created by launch and workers; queue a message, steer or interrupt",
             action.name()
@@ -789,7 +792,14 @@ fn queue(
     }
     // The flag rules of `cw msg`, `cw steer` and `cw interrupt`.
     let reply_to = reply_to.as_deref().map(canonical_uuid).transpose()?;
-    if action == MessageAction::Interrupt && reply_to.is_some() {
+    if matches!(
+        action,
+        MessageAction::Interrupt
+            | MessageAction::Continue
+            | MessageAction::CancelQueued
+            | MessageAction::Fork
+    ) && reply_to.is_some()
+    {
         anyhow::bail!("--reply-to applies only to `cw msg` and `cw steer`");
     }
     if action != MessageAction::Steer && turn_id.is_some() {

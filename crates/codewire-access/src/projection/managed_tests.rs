@@ -1259,16 +1259,28 @@ fn github_cli_names_do_not_change_the_reserved_set() {
 #[test]
 fn a_managed_agent_uses_the_codex_slot_first_and_the_api_key_slot_only_without_it() {
     use ManagedCredentialClient::{Anthropic, Antigravity, Codex, Gemini, OpenAi};
-    for (slots, codex, claude, agy) in [
-        (&[][..], None, None, None),
-        (&["codex"], Some(Codex), None, None),
-        (&["openai"], Some(OpenAi), None, None),
-        (&["codex", "openai"], Some(Codex), None, None),
-        (&["anthropic"], None, Some(Anthropic), None),
-        (&["antigravity"], None, None, Some(Antigravity)),
-        (&["gemini"], None, None, Some(Gemini)),
-        (&["antigravity", "gemini"], None, None, Some(Antigravity)),
-        (&["ssh", "github"], None, None, None),
+    for (slots, codex, claude, agy, pi) in [
+        (&[][..], None, None, None, None),
+        (&["codex"], Some(Codex), None, None, Some(Codex)),
+        (&["openai"], Some(OpenAi), None, None, Some(OpenAi)),
+        (&["codex", "openai"], Some(Codex), None, None, Some(Codex)),
+        (&["anthropic"], None, Some(Anthropic), None, Some(Anthropic)),
+        (
+            &["antigravity"],
+            None,
+            None,
+            Some(Antigravity),
+            Some(Antigravity),
+        ),
+        (&["gemini"], None, None, Some(Gemini), Some(Gemini)),
+        (
+            &["antigravity", "gemini"],
+            None,
+            None,
+            Some(Antigravity),
+            Some(Gemini),
+        ),
+        (&["ssh", "github"], None, None, None, None),
         (
             &[
                 "codex",
@@ -1282,6 +1294,7 @@ fn a_managed_agent_uses_the_codex_slot_first_and_the_api_key_slot_only_without_i
             Some(Codex),
             Some(Anthropic),
             Some(Antigravity),
+            Some(Anthropic),
         ),
     ] {
         let selected = clients(slots);
@@ -1298,6 +1311,11 @@ fn a_managed_agent_uses_the_codex_slot_first_and_the_api_key_slot_only_without_i
         assert_eq!(
             selected.managed_agent_client(ManagedAgent::Agy),
             agy,
+            "{slots:?}"
+        );
+        assert_eq!(
+            selected.managed_agent_client(ManagedAgent::Pi),
+            pi,
             "{slots:?}"
         );
     }

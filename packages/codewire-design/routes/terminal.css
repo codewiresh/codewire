@@ -348,6 +348,7 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-panel[data-agent-active="true"] .cw-agent-empty-title { display: none; }
 .cw-agent-panel[data-agent-active="true"] .cw-agent-empty { width: 100%; padding: var(--space-3) var(--space-5) var(--space-5); border-top: var(--border-width) solid var(--border-subtle); background: var(--bg-base); }
 .cw-agent-panel[data-agent-active="true"] .cw-agent-empty > .cw-agent-composer,
+.cw-agent-panel[data-agent-active="true"] .cw-agent-empty > .cw-agent-queue,
 .cw-agent-panel[data-agent-active="true"] .cw-agent-empty > .cw-agent-note { width: min(100%, var(--measure)); margin-inline: auto; }
 .cw-agent-thread { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-6) var(--space-5); }
 .cw-agent-thread[hidden] { display: none; }
@@ -397,8 +398,19 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-codeblock-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1-5) var(--space-3); border-bottom: var(--border-width) solid var(--border-subtle); color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); }
 .cw-agent-codeblock pre { margin: 0; padding: var(--space-3); overflow-x: auto; font-family: var(--font-mono); font-size: var(--text-code); line-height: var(--leading-body); }
 .cw-agent-codeblock pre code { padding: 0; border-radius: 0; background: transparent; }
+.cw-agent-turn-meta-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.cw-agent-turn-meta-row[hidden] { display: none; }
 .cw-agent-turn-meta { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-tight); }
-.cw-agent-turn-meta[data-tone="danger"] { padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--destructive-border); border-radius: var(--radius-md); background: var(--destructive-muted); color: var(--destructive); line-height: var(--leading-body); }
+.cw-agent-turn-meta[data-tone="danger"] { flex: 1 1 auto; padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--destructive-border); border-radius: var(--radius-md); background: var(--destructive-muted); color: var(--destructive); line-height: var(--leading-body); }
+.cw-agent-turn-actions { display: inline-flex; flex: none; align-items: center; gap: var(--space-3); }
+.cw-agent-queue { display: grid; gap: var(--space-1-5); padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-secondary); }
+.cw-agent-queue[hidden] { display: none; }
+.cw-agent-queue-head { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
+.cw-agent-queue-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.cw-agent-queue-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1-5) var(--space-2); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--fg-primary); font-size: var(--text-secondary); line-height: var(--leading-tight); }
+.cw-agent-queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-agent-queue-cancel { display: inline-grid; width: var(--space-5); height: var(--space-5); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; }
+.cw-agent-queue-cancel:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
 .cw-agent-stop { display: inline-grid; width: var(--control-height-sm); height: var(--control-height-sm); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: var(--destructive); color: var(--fg-inverse); cursor: pointer; }
 .cw-agent-stop[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
 .cw-agent-stop[hidden] { display: none; }

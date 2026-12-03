@@ -109,7 +109,7 @@ for component in / /usr /usr/local "$bin_root"; do
   esac
 done
 
-for agent in codex claude gemini kimi pi amp aider agy; do
+for agent in codex claude gemini kimi pi codewire-pi-durable amp aider agy; do
   executable="$(command -v "$agent")"
   test -n "$executable"
   resolved="$(readlink -f "$executable")"
@@ -120,6 +120,7 @@ for agent in codex claude gemini kimi pi amp aider agy; do
       amp:/opt/codewire/agents/upgrade/amp:/opt/codewire/agents/upgrade/amp) ;;
       codex:/opt/codewire/agents/npm/bin/codex:/opt/codewire/agents/npm/lib/node_modules/*) ;;
       claude:/opt/codewire/agents/upgrade/claude:/opt/codewire/agents/upgrade/claude) ;;
+      codewire-pi-durable:/opt/codewire/agents/upgrade/codewire-pi-durable:/opt/codewire/agents/upgrade/codewire-pi-durable) ;;
       gemini:/opt/codewire/agents/npm/bin/gemini:/opt/codewire/agents/npm/lib/node_modules/*) ;;
       kimi:/opt/codewire/agents/upgrade/kimi:/opt/codewire/agents/upgrade/kimi) ;;
       pi:/opt/codewire/agents/upgrade/pi:/opt/codewire/agents/upgrade/pi) ;;

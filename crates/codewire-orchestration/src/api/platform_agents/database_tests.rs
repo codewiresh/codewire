@@ -252,6 +252,9 @@ fn control_with_id(
         ManagedAction::Interrupt => private::PlatformManagedAction::Interrupt,
         ManagedAction::Stop => private::PlatformManagedAction::Stop,
         ManagedAction::Restart => private::PlatformManagedAction::Restart,
+        ManagedAction::Continue => private::PlatformManagedAction::Continue,
+        ManagedAction::CancelQueued => private::PlatformManagedAction::CancelQueued,
+        ManagedAction::Fork => private::PlatformManagedAction::Fork,
         ManagedAction::Launch | ManagedAction::Resume => panic!("plain control action"),
     };
     ManagedMutation::from_private(&private::PlatformManagedMutationRequest {

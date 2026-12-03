@@ -86,6 +86,7 @@ fn agent_name(agent: v1::PlatformManagedAgent) -> Option<&'static str> {
         v1::PlatformManagedAgent::Codex => Some("codex"),
         v1::PlatformManagedAgent::Claude => Some("claude"),
         v1::PlatformManagedAgent::Agy => Some("agy"),
+        v1::PlatformManagedAgent::Pi => Some("pi"),
         _ => None,
     }
 }
@@ -133,6 +134,7 @@ pub fn stale_image_clients(message: &str) -> Option<Vec<StaleImageClient>> {
             "codex" => v1::PlatformManagedAgent::Codex,
             "claude" => v1::PlatformManagedAgent::Claude,
             "agy" => v1::PlatformManagedAgent::Agy,
+            "pi" => v1::PlatformManagedAgent::Pi,
             _ => return None,
         };
         if clients.iter().any(|client| client.agent == agent)
@@ -236,8 +238,14 @@ pub fn validate_mutation(r: &v1::PlatformManagedMutationRequest) -> Result<(), &
                         && c.reply_to.is_none()
                         && c.expected_active_message_id.is_some()
                 }
-                Ok(A::Stop | A::Restart | A::Resume) => {
+                Ok(A::Stop | A::Restart | A::Resume | A::Continue) => {
                     c.text.is_empty()
+                        && c.reply_to.is_none()
+                        && c.expected_turn_id.is_none()
+                        && c.expected_active_message_id.is_none()
+                }
+                Ok(A::CancelQueued | A::Fork) => {
+                    token(&c.text, 128)
                         && c.reply_to.is_none()
                         && c.expected_turn_id.is_none()
                         && c.expected_active_message_id.is_none()
@@ -492,6 +500,7 @@ mod tests {
             (A::Claude, "2.1.292"),
             (A::Claude, "2.2.0-beta.1"),
             (A::Agy, "1.5.18"),
+            (A::Pi, "1.7.0"),
         ] {
             assert!(launch(agent, version).is_ok(), "{agent:?} {version}");
         }

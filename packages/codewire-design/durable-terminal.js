@@ -53,7 +53,15 @@
         { id: "gpt-6.0-codex", label: "GPT-6.0 Codex", icon: "icon-codex" },
       ],
     },
-    { id: "pi", name: "Pi", icon: "icon-pi", cmd: "pi", ready: false, models: [] },
+    {
+      id: "pi", name: "Pi Durable", icon: "icon-pi", cmd: "pi", ready: true,
+      models: [
+        { id: "claude-opus-5-5", label: "Opus 5.5", icon: "icon-claude" },
+        { id: "claude-sonnet-5-5", label: "Sonnet 5.5", icon: "icon-claude" },
+        { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", icon: "icon-codex" },
+        { id: "gemini-4-neon-high", label: "Gemini 4 Neon", icon: "icon-antigravity" },
+      ],
+    },
   ];
   const agentEfforts = ["Default", "Low", "Medium", "High", "Max"];
 
@@ -1490,8 +1498,70 @@
       let stopping = false;
       let stickToBottom = true;
       let lastScrollTop = 0;
+      let queuedItems = [];
       const turnsByMessage = new Map();
       const userBubblesByKey = new Map();
+
+      const queueBox = document.createElement("section");
+      queueBox.className = "cw-agent-queue";
+      queueBox.setAttribute("aria-label", "Queued follow-up messages");
+      queueBox.hidden = true;
+      const queueHead = document.createElement("p");
+      queueHead.className = "cw-agent-queue-head";
+      const queueList = document.createElement("ul");
+      queueList.className = "cw-agent-queue-list";
+      queueBox.append(queueHead, queueList);
+      form?.insertAdjacentElement("beforebegin", queueBox);
+
+      async function cancelQueuedItem(item) {
+        queuedItems = queuedItems.filter((entry) => entry.id !== item.id && entry.requestId !== item.requestId);
+        renderQueue();
+        if (!tab.agentSession) return;
+        const accountId = await ensureAgentAccount();
+        if (!accountId || tab.disposed) return;
+        await fetch(`${basePrefix}/_actions/agents/control`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            _csrf: csrf || "",
+            account_id: accountId,
+            request_id: clientUuid(),
+            action: "cancel_queued",
+            session_id: tab.agentSession.sessionId,
+            driver_id: tab.agentSession.driverId,
+            launch_generation: tab.agentSession.launchGeneration,
+            text: item.id || item.requestId,
+          }),
+        }).catch(() => {});
+      }
+
+      function renderQueue() {
+        queueList.replaceChildren();
+        if (!queuedItems.length) {
+          queueBox.hidden = true;
+          return;
+        }
+        queueHead.textContent = `Queued · ${queuedItems.length}`;
+        for (const entry of queuedItems) {
+          const li = document.createElement("li");
+          li.className = "cw-agent-queue-item";
+          li.dataset.queueId = entry.id || entry.requestId;
+          const textSpan = document.createElement("span");
+          textSpan.className = "cw-agent-queue-text";
+          textSpan.textContent = entry.text;
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "cw-agent-queue-cancel";
+          cancelBtn.setAttribute("aria-label", `Cancel queued message: ${entry.text.slice(0, 40)}`);
+          cancelBtn.title = "Cancel queued message";
+          cancelBtn.append(spriteIcon(iconsBase, "icon-close"));
+          cancelBtn.addEventListener("click", () => { void cancelQueuedItem(entry); });
+          li.append(textSpan, cancelBtn);
+          queueList.append(li);
+        }
+        queueBox.hidden = false;
+      }
 
       const currentAgent = () => agentCatalog.find((a) => a.id === selectedAgentId) || agentCatalog[0];
       const currentModel = () => currentAgent().models.find((m) => m.id === selectedModelId) || currentAgent().models[0];
@@ -1569,7 +1639,7 @@
       function canSubmit() {
         const hasText = input.value.trim().length > 0;
         if (!hasText || submitting) return false;
-        if (tab.busy && !tab.agentSession?.steer) return false;
+        if (tab.busy && !tab.agentSession?.steer && !tab.agentSession?.queueFollowUps) return false;
         return true;
       }
 
@@ -1655,10 +1725,15 @@
         activity.append(summary, stepsList);
         const prose = document.createElement("div");
         prose.className = "cw-agent-prose";
+        const metaRow = document.createElement("div");
+        metaRow.className = "cw-agent-turn-meta-row";
+        metaRow.hidden = true;
         const meta = document.createElement("p");
         meta.className = "cw-agent-turn-meta";
-        meta.hidden = true;
-        wrap.append(activity, prose, meta);
+        const actions = document.createElement("div");
+        actions.className = "cw-agent-turn-actions";
+        metaRow.append(meta, actions);
+        wrap.append(activity, prose, metaRow);
         threadInner?.append(wrap);
         const turn = {
           messageId,
@@ -1672,7 +1747,9 @@
           summaryText,
           stepsList,
           prose,
+          metaRow,
           meta,
+          actions,
           settled: false,
           optimistic,
           confirmed: !optimistic,
@@ -1724,6 +1801,91 @@
         scrollThreadIfNearBottom();
       }
 
+      async function continueDurableRun(sourceTurn) {
+        if (!tab.agentSession || tab.busy || submitting) return;
+        const accountId = await ensureAgentAccount();
+        if (!accountId || tab.disposed) return;
+        clearNote();
+        sourceTurn.actions.querySelector("[data-agent-continue]")?.remove();
+        const requestId = clientUuid();
+        tab.busy = true;
+        const resumedTurn = createAssistantTurn(requestId, tab.agentSession.agentName, {
+          optimistic: true,
+          label: "Resuming…",
+        });
+        syncBusyControls();
+        try {
+          const response = await fetch(`${basePrefix}/_actions/agents/control`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              _csrf: csrf || "",
+              account_id: accountId,
+              request_id: requestId,
+              action: "continue",
+              session_id: tab.agentSession.sessionId,
+              driver_id: tab.agentSession.driverId,
+              launch_generation: tab.agentSession.launchGeneration,
+              text: "",
+            }),
+          });
+          if (tab.disposed) return;
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok || payload.phase === "rejected") {
+            settleTurn(resumedTurn, "failed", "Could not resume that run right now.");
+            return;
+          }
+          const serverMsgId = payload.messageId || requestId;
+          rekeyTurn(resumedTurn, serverMsgId);
+          resumedTurn.optimistic = false;
+          resumedTurn.confirmed = true;
+        } catch {
+          if (!tab.disposed) settleTurn(resumedTurn, "failed", "Could not reach the Sandbox agent endpoint.");
+        }
+      }
+
+      async function forkDurableTurn(sourceTurn, forkBtn) {
+        if (!tab.agentSession || tabs.size >= maxTabs) return;
+        const accountId = await ensureAgentAccount();
+        if (!accountId || tab.disposed) return;
+        forkBtn.setAttribute("aria-disabled", "true");
+        try {
+          const response = await fetch(`${basePrefix}/_actions/agents/control`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              _csrf: csrf || "",
+              account_id: accountId,
+              request_id: clientUuid(),
+              action: "fork",
+              session_id: tab.agentSession.sessionId,
+              driver_id: tab.agentSession.driverId,
+              launch_generation: tab.agentSession.launchGeneration,
+              text: sourceTurn.messageId,
+            }),
+          });
+          if (tab.disposed) return;
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok || !payload.sessionId) {
+            showNote("Could not fork that conversation right now.", "danger");
+            return;
+          }
+          openAgentFrom(null, {
+            sessionId: payload.sessionId,
+            driverId: payload.driverId || payload.sessionId.replace(/^session-/, ""),
+            launchGeneration: payload.launchGeneration || 1,
+            name: payload.name || `${tab.agentSession.agentName} (fork)`,
+            workingDir: tab.agentSession.workingDir,
+          });
+        } catch {
+          if (!tab.disposed) showNote("Could not reach the Sandbox agent endpoint.", "danger");
+        } finally {
+          forkBtn.setAttribute("aria-disabled", "false");
+        }
+      }
+
       function settleTurn(turn, state, errorText) {
         if (!turn || turn.settled) return;
         turn.settled = true;
@@ -1744,19 +1906,36 @@
             ? `Worked for ${elapsedSec}s · ${stepCount} ${stepCount === 1 ? "step" : "steps"}`
             : `Worked for ${elapsedSec}s`;
         }
+        turn.actions.replaceChildren();
         if (state === "error" || state === "failed") {
           turn.meta.dataset.tone = "danger";
           turn.meta.textContent = errorText || "The turn failed.";
-          turn.meta.hidden = false;
         } else if (state === "interrupted") {
           turn.meta.dataset.tone = "neutral";
           turn.meta.textContent = `${turn.agentName} · Interrupted after ${elapsedSec}s`;
-          turn.meta.hidden = false;
         } else {
           turn.meta.dataset.tone = "neutral";
           turn.meta.textContent = `${turn.agentName} · ${elapsedSec}s`;
-          turn.meta.hidden = false;
         }
+        if (tab.agentSession?.durable) {
+          if (state === "interrupted" || state === "failed" || state === "error") {
+            const contBtn = document.createElement("button");
+            contBtn.type = "button";
+            contBtn.className = "cw-button cw-button--outline cw-button--small";
+            contBtn.dataset.agentContinue = "true";
+            contBtn.textContent = "Continue";
+            contBtn.addEventListener("click", () => { void continueDurableRun(turn); });
+            turn.actions.append(contBtn);
+          }
+          const forkBtn = document.createElement("button");
+          forkBtn.type = "button";
+          forkBtn.className = "cw-link-button";
+          forkBtn.dataset.agentFork = "true";
+          forkBtn.textContent = "Fork";
+          forkBtn.addEventListener("click", () => { void forkDurableTurn(turn, forkBtn); });
+          turn.actions.append(forkBtn);
+        }
+        turn.metaRow.hidden = false;
         if (activeTurn === turn) activeTurn = null;
         tab.busy = false;
         syncBusyControls();
@@ -1857,6 +2036,26 @@
         const parseData = (event) => {
           try { return JSON.parse(event.data || "{}"); } catch { return null; }
         };
+        source.addEventListener("inbox", (event) => {
+          const data = parseData(event);
+          if (!data || !Array.isArray(data.items)) return;
+          const serverItems = data.items
+            .filter((item) => item && typeof item.text === "string")
+            .map((item) => ({
+              id: String(item.id || item.requestId || ""),
+              requestId: String(item.requestId || item.id || ""),
+              text: item.text,
+              pending: false,
+            }));
+          // Preserve any still-in-flight optimistic queued items until their POST commits.
+          const pendingLocal = queuedItems.filter(
+            (local) => local.pending && !serverItems.some(
+              (s) => s.id === local.id || s.requestId === local.requestId || s.text === local.text,
+            ),
+          );
+          queuedItems = [...serverItems, ...pendingLocal];
+          renderQueue();
+        });
         source.addEventListener("user_message", (event) => {
           const data = parseData(event);
           if (!data || typeof data.text !== "string") return;
@@ -1941,11 +2140,13 @@
         const lowerName = String(session.name || "").toLowerCase();
         const inferredAgentId = lowerName.includes("codex")
           ? "codex"
-          : lowerName.includes("antigravity") || lowerName === "agy"
-            ? "agy"
-            : lowerName.includes("claude")
-              ? "claude"
-              : selectedAgentId;
+          : lowerName.includes("pi")
+            ? "pi"
+            : lowerName.includes("antigravity") || lowerName === "agy"
+              ? "agy"
+              : lowerName.includes("claude")
+                ? "claude"
+                : selectedAgentId;
         tab.agentSession = {
           sessionId: session.sessionId,
           driverId: session.driverId,
@@ -1955,7 +2156,11 @@
           workingDir: session.workingDir || workingDir,
           steer: inferredAgentId === "codex",
           interrupt: true,
+          durable: inferredAgentId === "pi",
+          queueFollowUps: inferredAgentId === "pi",
         };
+        selectedAgentId = inferredAgentId;
+        syncTrigger();
         if (projectLabel) projectLabel.textContent = tab.agentSession.workingDir;
         lockSessionContext();
         activateThreadView();
@@ -1979,13 +2184,17 @@
       }
 
       function syncTrigger() {
+        const agent = currentAgent();
         const model = currentModel();
-        const icon = model?.icon || currentAgent().icon;
-        triggerIcon?.setAttribute("href", `${iconsBase}#${icon}`);
-        tabIcon?.setAttribute("href", `${iconsBase}#${icon}`);
-        if (triggerModel) triggerModel.textContent = model?.label || currentAgent().name;
+        const agentIcon = agent.icon;
+        const modelLabel = model?.label || agent.name;
+        const showAgentPrefix = agent.id === "pi" || (model?.icon && model.icon !== agent.icon);
+        const displayLabel = showAgentPrefix ? `${agent.name} · ${modelLabel}` : modelLabel;
+        triggerIcon?.setAttribute("href", `${iconsBase}#${agentIcon}`);
+        tabIcon?.setAttribute("href", `${iconsBase}#${agentIcon}`);
+        if (triggerModel) triggerModel.textContent = displayLabel;
         if (triggerEffort) triggerEffort.textContent = selectedEffort;
-        if (l1Model) l1Model.textContent = model?.label || currentAgent().name;
+        if (l1Model) l1Model.textContent = displayLabel;
         if (l1Effort) l1Effort.textContent = selectedEffort;
       }
       function fitSubmenu(el) {
@@ -2254,11 +2463,16 @@
       async function submitPrompt(rawPrompt) {
         const promptText = String(rawPrompt || "").trim();
         if (!promptText || submitting) return;
-        if (tab.busy && !tab.agentSession?.steer) return;
+        if (tab.busy && !tab.agentSession?.steer && !tab.agentSession?.queueFollowUps) return;
         const agent = currentAgent();
         const model = currentModel();
         const isLaunch = !tab.agentSession;
-        const action = isLaunch ? "launch" : (tab.busy && tab.agentSession.steer ? "steer" : "message");
+        const isQueueFollowUp = !isLaunch && tab.busy && Boolean(tab.agentSession?.queueFollowUps);
+        const action = isLaunch
+          ? "launch"
+          : isQueueFollowUp
+            ? "message"
+            : (tab.busy && tab.agentSession.steer ? "steer" : "message");
         const prevTabLabel = tab.label;
         const prevActive = panel.dataset.agentActive;
         const prevThreadHidden = thread ? thread.hidden : true;
@@ -2266,13 +2480,78 @@
         const requestId = clientUuid();
 
         // Optimistically update UI synchronously before awaiting any network I/O.
-        submitting = true;
         clearNote();
         if (input.value.trim() === promptText) {
           input.value = "";
           resetComposerHeight();
         }
         input.focus({ preventScroll: true });
+        if (isQueueFollowUp) {
+          queuedItems = [...queuedItems, { id: requestId, requestId, text: promptText, pending: true }];
+          renderQueue();
+          syncBusyControls();
+          try {
+            const accountId = await ensureAgentAccount();
+            if (tab.disposed) return;
+            if (!accountId) {
+              queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
+              renderQueue();
+              if (input.value.trim().length === 0) {
+                input.value = promptText;
+                resizeComposer();
+              }
+              showNote("Session identity is still loading. Refresh the page and try again.", "danger");
+              return;
+            }
+            const response = await fetch(`${basePrefix}/_actions/agents/control`, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify({
+                _csrf: csrf || "",
+                account_id: accountId,
+                request_id: requestId,
+                action: "message",
+                session_id: tab.agentSession.sessionId,
+                driver_id: tab.agentSession.driverId,
+                launch_generation: tab.agentSession.launchGeneration,
+                text: promptText,
+              }),
+            });
+            if (tab.disposed) return;
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || payload.phase === "rejected") {
+              queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
+              renderQueue();
+              if (input.value.trim().length === 0) {
+                input.value = promptText;
+                resizeComposer();
+              }
+              showNote("Could not queue that follow-up message. Try again.", "danger");
+              return;
+            }
+            queuedItems = queuedItems.map((item) =>
+              item.requestId === requestId
+                ? { ...item, id: payload.messageId || item.id, pending: false }
+                : item,
+            );
+            renderQueue();
+          } catch {
+            if (!tab.disposed) {
+              queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
+              renderQueue();
+              if (input.value.trim().length === 0) {
+                input.value = promptText;
+                resizeComposer();
+              }
+              showNote("Could not reach the Sandbox agent endpoint. Try again.", "danger");
+            }
+          } finally {
+            syncBusyControls();
+          }
+          return;
+        }
+        submitting = true;
         if (isLaunch) {
           setTabTitle(promptText);
           lockSessionContext();
@@ -2368,6 +2647,8 @@
               workingDir,
               steer: agent.id === "codex",
               interrupt: true,
+              durable: agent.id === "pi",
+              queueFollowUps: agent.id === "pi",
             };
             const serverMsgId = payload.messageId || requestId;
             confirmUserBubble(userEntry, serverMsgId);

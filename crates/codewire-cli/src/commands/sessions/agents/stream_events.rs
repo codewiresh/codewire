@@ -83,6 +83,14 @@ pub(super) fn emit_turn_start(message_id: &str) {
     }));
 }
 
+pub(super) fn emit_inbox(items: &Value) {
+    emit(&json!({
+        "v": 1,
+        "t": "inbox",
+        "items": items,
+    }));
+}
+
 pub(super) fn emit_delta(message_id: &str, text: &str) {
     if text.is_empty() {
         return;

@@ -152,6 +152,7 @@ pub enum ManagedAgent {
     Codex,
     Claude,
     Agy,
+    Pi,
 }
 
 /// Stock clients configured by selected profile slots, not credential auth
@@ -579,6 +580,21 @@ impl ManagedCredentialClients {
             }
             ManagedAgent::Agy if self.contains(ManagedCredentialClient::Gemini) => {
                 Some(ManagedCredentialClient::Gemini)
+            }
+            ManagedAgent::Pi if self.contains(ManagedCredentialClient::Anthropic) => {
+                Some(ManagedCredentialClient::Anthropic)
+            }
+            ManagedAgent::Pi if self.contains(ManagedCredentialClient::Codex) => {
+                Some(ManagedCredentialClient::Codex)
+            }
+            ManagedAgent::Pi if self.contains(ManagedCredentialClient::OpenAi) => {
+                Some(ManagedCredentialClient::OpenAi)
+            }
+            ManagedAgent::Pi if self.contains(ManagedCredentialClient::Gemini) => {
+                Some(ManagedCredentialClient::Gemini)
+            }
+            ManagedAgent::Pi if self.contains(ManagedCredentialClient::Antigravity) => {
+                Some(ManagedCredentialClient::Antigravity)
             }
             _ => None,
         }

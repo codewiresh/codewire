@@ -473,6 +473,7 @@ impl ManagedJournal {
                         ManagedAgent::Codex => "codex",
                         ManagedAgent::Claude => "claude",
                         ManagedAgent::Agy => "agy",
+                        ManagedAgent::Pi => "pi",
                     };
                     // The new Pod's row starts at the predecessor's generation
                     // and advances once when the Resume completes, as Restart.
@@ -514,6 +515,7 @@ impl ManagedJournal {
                 ManagedAgent::Codex => "codex",
                 ManagedAgent::Claude => "claude",
                 ManagedAgent::Agy => "agy",
+                ManagedAgent::Pi => "pi",
             };
             sqlx::query("INSERT INTO environment_platform_agent_conversations(environment_id,pod_uid,session_id,driver_id,\
                 binding_json,support_image_sha256,support_image_size,agent,launch_generation,active_request_id) \
@@ -1111,6 +1113,7 @@ async fn resume_predecessor_in(
             "codex" => ManagedAgent::Codex,
             "claude" => ManagedAgent::Claude,
             "agy" => ManagedAgent::Agy,
+            "pi" => ManagedAgent::Pi,
             _ => return Err(unavailable()),
         },
     })

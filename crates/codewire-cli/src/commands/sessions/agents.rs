@@ -113,9 +113,11 @@ fn agent_policy(sandbox: bool, agent: AgentKind) -> &'static str {
         (false, AgentKind::Codex) => CODEX_POLICY,
         (false, AgentKind::Claude) => CLAUDE_POLICY,
         (false, AgentKind::Agy) => AGY_POLICY,
+        (false, AgentKind::Pi) => PI_POLICY,
         (true, AgentKind::Codex) => CODEX_SANDBOX_POLICY,
         (true, AgentKind::Claude) => CLAUDE_SANDBOX_POLICY,
         (true, AgentKind::Agy) => AGY_SANDBOX_POLICY,
+        (true, AgentKind::Pi) => PI_SANDBOX_POLICY,
         (false, AgentKind::Noel) => NOEL_POLICY,
         // No launch path admits noel in a Sandbox.
         (true, AgentKind::Noel) => NOEL_HOST_ONLY,
@@ -157,12 +159,15 @@ pub(crate) const CODEX_DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub(crate) const CODEX_DEFAULT_EFFORT: &str = "medium";
 pub(crate) const CLAUDE_DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub(crate) const AGY_DEFAULT_MODEL: &str = "gemini-4-neon-high";
+pub(crate) const PI_DEFAULT_MODEL: &str = "claude-opus-5-5";
 const CODEX_POLICY: &str = "trusted host execution: Codex app-server danger-full-access and approvalPolicy never; native approval requests are declined";
 const CLAUDE_POLICY: &str = "trusted host execution: installed Claude CLI with the user's ordinary settings, MCP configuration and permission rules; no permission mode is passed, so the user's own default mode decides which tools run";
 const AGY_POLICY: &str = "trusted host execution: installed Antigravity CLI (agy) with the user's ordinary settings, MCP configuration and permission rules";
+const PI_POLICY: &str = "trusted host execution: Pi Durable harness (codewire-pi-durable) with SQLite conversation journal and configured provider credentials";
 const CODEX_SANDBOX_POLICY: &str = "Sandbox execution: Codex app-server danger-full-access and approvalPolicy never, through the environment's selected typed provider projection; provider material remains outside the Sandbox";
 const CLAUDE_SANDBOX_POLICY: &str = "Sandbox execution: installed Claude CLI in bypass permissions mode (--permission-mode bypassPermissions), as `claude` runs for the user in this Sandbox, with the user's and the repository's Claude settings, MCP configuration and permission rules; by default it uses the selected credential through the broker, and those settings or the declared environment can choose another provider or credential; no Codewire-held credential material enters the Sandbox either way";
 const AGY_SANDBOX_POLICY: &str = "Sandbox execution: installed Antigravity CLI (agy) with --dangerously-skip-permissions through the environment's front-door intercepted Antigravity sign-in or Gemini API-key route; no Codewire-held credential material enters the Sandbox";
+const PI_SANDBOX_POLICY: &str = "Sandbox execution: Pi Durable harness (codewire-pi-durable) with SQLite conversation journal through the environment's projected provider routes; no Codewire-held credential material enters the Sandbox";
 /// Managed Claude's permission mode on a Sandbox placement, a local VM or a
 /// hosted Sandbox: bypass permissions, the same default `claude` typed there
 /// gets (#5813; CLI-ORCHESTRATION.md), so a headless turn runs every tool with
@@ -187,16 +192,19 @@ enum AgentKind {
     Claude,
     Noel,
     Agy,
+    Pi,
 }
 
 impl AgentKind {
-    /// Also the program looked up on PATH: `noel`, never an installed `pi`.
+    /// Also the program looked up on PATH: `noel`, never an installed `pi`
+    /// (`codewire-pi-durable` is the Pi Durable runner).
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Noel => "noel",
             Self::Agy => "agy",
+            Self::Pi => "codewire-pi-durable",
         }
     }
 
@@ -206,6 +214,7 @@ impl AgentKind {
             Self::Codex => Some(CODEX_DEFAULT_MODEL),
             Self::Claude => Some(CLAUDE_DEFAULT_MODEL),
             Self::Agy => Some(AGY_DEFAULT_MODEL),
+            Self::Pi => Some(PI_DEFAULT_MODEL),
             Self::Noel => None,
         }
     }
@@ -222,7 +231,7 @@ impl AgentKind {
 fn agent_effort(agent: AgentKind, requested: Option<&str>) -> anyhow::Result<Option<String>> {
     let effort = match agent {
         AgentKind::Codex => Some(requested.unwrap_or(CODEX_DEFAULT_EFFORT)),
-        AgentKind::Claude | AgentKind::Noel | AgentKind::Agy => requested,
+        AgentKind::Claude | AgentKind::Noel | AgentKind::Agy | AgentKind::Pi => requested,
     };
     if let Some(effort) = effort {
         validate_token("effort", effort)?;
@@ -234,6 +243,10 @@ fn agent_effort(agent: AgentKind, requested: Option<&str>) -> anyhow::Result<Opt
         if agent == AgentKind::Agy && !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
         {
             anyhow::bail!("Antigravity --effort supports low, medium, high, xhigh or max");
+        }
+        if agent == AgentKind::Pi && !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+        {
+            anyhow::bail!("Pi Durable --effort supports low, medium, high, xhigh or max");
         }
         // noel takes the level as `--thinking`; it has no ultra.
         if agent == AgentKind::Noel
@@ -345,6 +358,9 @@ enum MessageAction {
     Steer,
     Interrupt,
     Notification,
+    Continue,
+    CancelQueued,
+    Fork,
 }
 
 impl MessageAction {
@@ -355,6 +371,9 @@ impl MessageAction {
             Self::Steer => "steer",
             Self::Interrupt => "interrupt",
             Self::Notification => "notification",
+            Self::Continue => "continue",
+            Self::CancelQueued => "cancel_queued",
+            Self::Fork => "fork",
         }
     }
 
@@ -635,7 +654,11 @@ impl MessageRecord {
     fn decided(&self) -> bool {
         self.state.is_terminal()
             || match self.action {
-                MessageAction::Steer | MessageAction::Interrupt => self.native_acknowledged,
+                MessageAction::Steer
+                | MessageAction::Interrupt
+                | MessageAction::Continue
+                | MessageAction::CancelQueued
+                | MessageAction::Fork => self.native_acknowledged,
                 _ => self.state.rank() >= MessageState::Accepted.rank(),
             }
     }
@@ -1350,6 +1373,7 @@ pub(super) async fn handle_agent_run_command(
         Some("codex") => AgentKind::Codex,
         Some("claude") => AgentKind::Claude,
         Some("agy") => AgentKind::Agy,
+        Some("pi") => AgentKind::Pi,
         Some("noel") => AgentKind::Noel,
         Some("kimi") => anyhow::bail!(
             "Kimi managed conversations are not qualified yet: its ACP adapter has not passed Codewire qualification. Use --agent codex or --agent claude"
@@ -2729,6 +2753,22 @@ fn agy_acp_request_response(method: &str, id: Value) -> Value {
     }
 }
 
+/// Arguments for `codewire-pi-durable` managed peer.
+fn pi_arguments(config: &AgentConfig) -> Vec<String> {
+    let mut arguments = vec![
+        "--driver-id".to_owned(),
+        config.driver_id.clone(),
+        "--model".to_owned(),
+        config.model.clone(),
+        "--cwd".to_owned(),
+        config.working_dir.clone(),
+    ];
+    if let Some(effort) = &config.effort {
+        arguments.extend(["--effort".to_owned(), effort.clone()]);
+    }
+    arguments
+}
+
 /// `value` as a TOML basic string, which is also a quoted TOML key.
 fn toml_basic_string(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
@@ -3196,6 +3236,7 @@ enum Decision {
     Queue,
     Steer(String),
     Interrupt(Option<String>),
+    PiControl(&'static str),
 }
 
 enum DriverEvent {
@@ -3539,6 +3580,7 @@ impl Driver {
             ),
             AgentKind::Claude => self.spawn_claude(),
             AgentKind::Agy => self.spawn_agy(),
+            AgentKind::Pi => self.spawn_pi(),
             AgentKind::Noel => self.spawn_noel(),
         }
     }
@@ -3548,6 +3590,7 @@ impl Driver {
             AgentKind::Codex => self.initialize_codex(peer).await,
             AgentKind::Claude => self.initialize_claude(peer).await,
             AgentKind::Agy => self.initialize_agy(peer).await,
+            AgentKind::Pi => self.initialize_pi(),
             AgentKind::Noel => self.initialize_noel(peer).await,
         }
     }
@@ -3972,6 +4015,28 @@ impl Driver {
         Ok(())
     }
 
+    fn spawn_pi(&mut self) -> anyhow::Result<Peer> {
+        let arguments = pi_arguments(&self.config);
+        Peer::spawn(
+            &self.config.program,
+            &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+            &self.config.working_dir,
+            self,
+            "pi",
+        )
+    }
+
+    fn initialize_pi(&mut self) -> anyhow::Result<()> {
+        self.state.capabilities = AgentCapabilities {
+            steer: true,
+            interrupt: true,
+            resume: true,
+            note: "Pi Durable SQLite conversation journal with inbox queueing, steer, abort, continue, and fork".into(),
+        };
+        self.persist_state()?;
+        Ok(())
+    }
+
     async fn start_next(&mut self, peer: &mut Peer) -> anyhow::Result<()> {
         if self.stopping {
             return Ok(());
@@ -4055,6 +4120,14 @@ impl Driver {
                         active.turn_id = Some(turn.clone());
                     }
                     self.record_turn(&record.id, &turn)?;
+                }
+                AgentKind::Pi => {
+                    peer.send(&json!({
+                        "op": "message",
+                        "message_id": record.id,
+                        "text": text,
+                    }))
+                    .await?;
                 }
                 AgentKind::Noel => self.start_noel_turn(peer, &record.id, &text).await?,
             }
@@ -4202,6 +4275,18 @@ impl Driver {
                         decision = Decision::Interrupt(turn.clone());
                     }
                 },
+                MessageAction::Continue | MessageAction::CancelQueued | MessageAction::Fork => {
+                    if agent != AgentKind::Pi {
+                        r.fail(
+                            MessageState::Error,
+                            format!("{} is only supported for Pi Durable", r.action.name()),
+                        );
+                    } else {
+                        r.transition(MessageState::Accepted);
+                        r.transition(MessageState::Running);
+                        decision = Decision::PiControl(r.action.name());
+                    }
+                }
             }
         }) {
             Ok(record) => record,
@@ -4242,6 +4327,18 @@ impl Driver {
                         .await?;
                     debug_assert!(self.pending.contains_key(&request));
                 }
+                AgentKind::Pi => {
+                    peer.send(&json!({
+                        "op": "steer",
+                        "message_id": record.id,
+                        "text": turn_text(&record),
+                    }))
+                    .await?;
+                    update_message(&self.dir, &record.id, |r| {
+                        r.native_acknowledged = true;
+                        r.transition(MessageState::Completed);
+                    })?;
+                }
                 AgentKind::Noel => self.steer_noel(peer, &record, &expected).await?,
             },
             Decision::Interrupt(turn) => match agent {
@@ -4277,8 +4374,27 @@ impl Driver {
                         r.transition(MessageState::Completed);
                     })?;
                 }
+                AgentKind::Pi => {
+                    peer.send(&json!({"op": "interrupt"})).await?;
+                    update_message(&self.dir, &record.id, |r| {
+                        r.native_acknowledged = true;
+                        r.transition(MessageState::Completed);
+                    })?;
+                }
                 AgentKind::Noel => self.interrupt_noel(peer, &record, turn).await?,
             },
+            Decision::PiControl(op) => {
+                let payload = match op {
+                    "cancel_queued" => json!({"op": "cancel_queued", "item_id": record.text}),
+                    "fork" => json!({"op": "fork", "entry_id": record.text}),
+                    _ => json!({"op": op}),
+                };
+                peer.send(&payload).await?;
+                update_message(&self.dir, &record.id, |r| {
+                    r.native_acknowledged = true;
+                    r.transition(MessageState::Completed);
+                })?;
+            }
         }
         Ok(())
     }
@@ -4288,6 +4404,7 @@ impl Driver {
             AgentKind::Codex => self.on_codex(peer, value).await,
             AgentKind::Claude => self.on_claude(peer, value).await,
             AgentKind::Agy => self.on_agy(peer, value).await,
+            AgentKind::Pi => self.on_pi(value).await,
             AgentKind::Noel => self.on_noel(peer, value).await,
         }
     }
@@ -4912,6 +5029,117 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    async fn on_pi(&mut self, value: Value) -> anyhow::Result<()> {
+        match value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "ready" => Ok(()),
+            "turn_start" => {
+                if let Some(turn_id) = value
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    && let Some(active) = self.active.as_mut()
+                {
+                    active.turn_id = Some(turn_id.clone());
+                    active.acknowledged = true;
+                    let msg_id = active.message_id.clone();
+                    self.record_turn(&msg_id, &turn_id)?;
+                }
+                Ok(())
+            }
+            "delta" => {
+                if let Some(delta) = value.get("text").and_then(Value::as_str)
+                    && !delta.is_empty()
+                    && let Some(active) = self.active.as_mut()
+                {
+                    active.streamed_delta = true;
+                    stream_events::emit_delta(&active.message_id, delta);
+                    active.texts.push(delta.to_owned());
+                }
+                Ok(())
+            }
+            "tool_start" => {
+                let id = value
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
+                log(format!("tool {name}"));
+                if let Some(active) = self.active.as_ref() {
+                    stream_events::emit_tool_start(&active.message_id, id, "tool", name);
+                }
+                Ok(())
+            }
+            "tool_end" => {
+                let id = value
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let ok = !value
+                    .get("failed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(active) = self.active.as_ref() {
+                    stream_events::emit_tool_end(&active.message_id, id, ok, name);
+                }
+                Ok(())
+            }
+            "inbox" => {
+                if let Some(items) = value.get("items") {
+                    stream_events::emit_inbox(items);
+                }
+                Ok(())
+            }
+            "turn_end" => {
+                let Some(active) = self.active.as_ref() else {
+                    return Ok(());
+                };
+                let text = (!active.texts.is_empty()).then(|| active.texts.concat());
+                let status_str = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                let (status, error) = match status_str {
+                    "completed" => (TurnStatus::Completed, None),
+                    "interrupted" | "aborted" => (TurnStatus::Interrupted, None),
+                    _ => {
+                        let detail = value
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Pi Durable turn failed");
+                        (TurnStatus::Failed, Some(turn_failure::sanitize(detail)))
+                    }
+                };
+                self.finish_turn(status, text, error, None).await
+            }
+            "error" => {
+                let detail = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Pi Durable runner error");
+                log(format!("pi error: {}", turn_failure::sanitize(detail)));
+                if self.active.is_some() {
+                    self.finish_turn(
+                        TurnStatus::Failed,
+                        None,
+                        Some(turn_failure::sanitize(detail)),
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn finish_turn(

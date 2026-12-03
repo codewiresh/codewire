@@ -465,6 +465,7 @@ lock = json.load(open(sys.argv[2]))
 agents = {
     "@anthropic-ai/claude-code": "2.1.332",
     "@earendil-works/pi-coding-agent": "1.0.0",
+    "@earendil-works/pi-durable": "1.7.0",
     "@google/gemini-cli": "0.62.0",
     "@moonshot-ai/kimi-code": "2.1.1",
     "@openai/codex": "0.172.0",

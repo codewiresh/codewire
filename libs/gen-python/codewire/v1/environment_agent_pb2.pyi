@@ -16,6 +16,7 @@ class EnvironmentAgentKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ENVIRONMENT_AGENT_KIND_CLAUDE: _ClassVar[EnvironmentAgentKind]
     ENVIRONMENT_AGENT_KIND_NOEL: _ClassVar[EnvironmentAgentKind]
     ENVIRONMENT_AGENT_KIND_AGY: _ClassVar[EnvironmentAgentKind]
+    ENVIRONMENT_AGENT_KIND_PI: _ClassVar[EnvironmentAgentKind]
 
 class EnvironmentAgentAction(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -26,6 +27,9 @@ class EnvironmentAgentAction(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ENVIRONMENT_AGENT_ACTION_STOP: _ClassVar[EnvironmentAgentAction]
     ENVIRONMENT_AGENT_ACTION_RESTART: _ClassVar[EnvironmentAgentAction]
     ENVIRONMENT_AGENT_ACTION_RESUME: _ClassVar[EnvironmentAgentAction]
+    ENVIRONMENT_AGENT_ACTION_CONTINUE: _ClassVar[EnvironmentAgentAction]
+    ENVIRONMENT_AGENT_ACTION_CANCEL_QUEUED: _ClassVar[EnvironmentAgentAction]
+    ENVIRONMENT_AGENT_ACTION_FORK: _ClassVar[EnvironmentAgentAction]
 
 class EnvironmentAgentPhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -46,6 +50,7 @@ ENVIRONMENT_AGENT_KIND_CODEX: EnvironmentAgentKind
 ENVIRONMENT_AGENT_KIND_CLAUDE: EnvironmentAgentKind
 ENVIRONMENT_AGENT_KIND_NOEL: EnvironmentAgentKind
 ENVIRONMENT_AGENT_KIND_AGY: EnvironmentAgentKind
+ENVIRONMENT_AGENT_KIND_PI: EnvironmentAgentKind
 ENVIRONMENT_AGENT_ACTION_UNSPECIFIED: EnvironmentAgentAction
 ENVIRONMENT_AGENT_ACTION_MESSAGE: EnvironmentAgentAction
 ENVIRONMENT_AGENT_ACTION_STEER: EnvironmentAgentAction
@@ -53,6 +58,9 @@ ENVIRONMENT_AGENT_ACTION_INTERRUPT: EnvironmentAgentAction
 ENVIRONMENT_AGENT_ACTION_STOP: EnvironmentAgentAction
 ENVIRONMENT_AGENT_ACTION_RESTART: EnvironmentAgentAction
 ENVIRONMENT_AGENT_ACTION_RESUME: EnvironmentAgentAction
+ENVIRONMENT_AGENT_ACTION_CONTINUE: EnvironmentAgentAction
+ENVIRONMENT_AGENT_ACTION_CANCEL_QUEUED: EnvironmentAgentAction
+ENVIRONMENT_AGENT_ACTION_FORK: EnvironmentAgentAction
 ENVIRONMENT_AGENT_PHASE_UNSPECIFIED: EnvironmentAgentPhase
 ENVIRONMENT_AGENT_PHASE_ADMITTED: EnvironmentAgentPhase
 ENVIRONMENT_AGENT_PHASE_ISSUED: EnvironmentAgentPhase

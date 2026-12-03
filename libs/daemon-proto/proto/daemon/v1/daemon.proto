@@ -835,6 +835,7 @@ enum PlatformManagedAgent {
   PLATFORM_MANAGED_AGENT_CODEX = 1;
   PLATFORM_MANAGED_AGENT_CLAUDE = 2;
   PLATFORM_MANAGED_AGENT_AGY = 3;
+  PLATFORM_MANAGED_AGENT_PI = 4;
 }
 enum PlatformManagedAction {
   PLATFORM_MANAGED_ACTION_UNSPECIFIED = 0;
@@ -846,6 +847,9 @@ enum PlatformManagedAction {
   // A conversation of an earlier Pod of this environment continues in this
   // Pod from its own saved native session (#2705).
   PLATFORM_MANAGED_ACTION_RESUME = 6;
+  PLATFORM_MANAGED_ACTION_CONTINUE = 7;
+  PLATFORM_MANAGED_ACTION_CANCEL_QUEUED = 8;
+  PLATFORM_MANAGED_ACTION_FORK = 9;
 }
 enum PlatformManagedRequestPhase {
   PLATFORM_MANAGED_REQUEST_PHASE_UNSPECIFIED = 0;

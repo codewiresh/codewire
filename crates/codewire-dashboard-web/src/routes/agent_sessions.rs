@@ -234,6 +234,7 @@ fn parse_agent_kind(value: &str) -> Option<EnvironmentAgentKind> {
         "codex" => Some(EnvironmentAgentKind::Codex),
         "claude" => Some(EnvironmentAgentKind::Claude),
         "agy" => Some(EnvironmentAgentKind::Agy),
+        "pi" => Some(EnvironmentAgentKind::Pi),
         _ => None,
     }
 }
@@ -243,6 +244,7 @@ fn agent_kind_name(kind: i32) -> Option<&'static str> {
         v if v == EnvironmentAgentKind::Codex as i32 => Some("codex"),
         v if v == EnvironmentAgentKind::Claude as i32 => Some("claude"),
         v if v == EnvironmentAgentKind::Agy as i32 => Some("agy"),
+        v if v == EnvironmentAgentKind::Pi as i32 => Some("pi"),
         _ => None,
     }
 }
@@ -254,6 +256,9 @@ fn parse_agent_action(value: &str) -> Option<EnvironmentAgentAction> {
         "interrupt" => Some(EnvironmentAgentAction::Interrupt),
         "stop" => Some(EnvironmentAgentAction::Stop),
         "resume" => Some(EnvironmentAgentAction::Resume),
+        "continue" => Some(EnvironmentAgentAction::Continue),
+        "cancel_queued" => Some(EnvironmentAgentAction::CancelQueued),
+        "fork" => Some(EnvironmentAgentAction::Fork),
         _ => None,
     }
 }
@@ -556,7 +561,10 @@ pub(super) async fn control(
     };
     let needs_text = matches!(
         action,
-        EnvironmentAgentAction::Message | EnvironmentAgentAction::Steer
+        EnvironmentAgentAction::Message
+            | EnvironmentAgentAction::Steer
+            | EnvironmentAgentAction::CancelQueued
+            | EnvironmentAgentAction::Fork
     );
     if !canonical_environment_id(&body.request_id)
         || !valid_session_id(&body.session_id)
@@ -855,6 +863,7 @@ fn parse_event_line(raw: &[u8]) -> Option<(&'static str, String)> {
         "tool_start" => "tool_start",
         "tool_end" => "tool_end",
         "turn_end" => "turn_end",
+        "inbox" => "inbox",
         _ => return None,
     };
     let canonical = serde_json::to_string(&parsed).ok()?;
@@ -1165,6 +1174,23 @@ mod tests {
         );
         assert_eq!(parse_agent_kind("codex"), Some(EnvironmentAgentKind::Codex));
         assert_eq!(parse_agent_kind("agy"), Some(EnvironmentAgentKind::Agy));
+        assert_eq!(parse_agent_kind("pi"), Some(EnvironmentAgentKind::Pi));
+        assert_eq!(agent_kind_name(EnvironmentAgentKind::Pi as i32), Some("pi"));
+        assert_eq!(
+            parse_agent_action("continue"),
+            Some(EnvironmentAgentAction::Continue)
+        );
+        assert_eq!(
+            parse_agent_action("cancel_queued"),
+            Some(EnvironmentAgentAction::CancelQueued)
+        );
+        assert_eq!(
+            parse_agent_action("fork"),
+            Some(EnvironmentAgentAction::Fork)
+        );
+        let inbox_line =
+            b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"inbox\",\"items\":[{\"id\":\"q1\",\"text\":\"next\"}]}";
+        assert_eq!(parse_event_line(inbox_line).map(|(t, _)| t), Some("inbox"));
         assert_eq!(parse_agent_kind("bash"), None);
         assert_eq!(normalize_effort(Some("Default")), Ok(None));
         assert_eq!(normalize_effort(Some("High")), Ok(Some("high".into())));

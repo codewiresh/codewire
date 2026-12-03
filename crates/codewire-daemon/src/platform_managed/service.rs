@@ -777,7 +777,9 @@ fn valid_settlement(
                 return false;
             }
             match A::try_from(c.action) {
-                Ok(A::Message | A::Steer) => r.state == S::Running as i32 && pipe,
+                Ok(A::Message | A::Steer | A::Continue | A::CancelQueued | A::Fork) => {
+                    r.state == S::Running as i32 && pipe
+                }
                 Ok(A::Interrupt) => {
                     matches!(S::try_from(r.state), Ok(S::Running | S::Interrupted))
                         && pipe
@@ -810,7 +812,7 @@ impl PlatformManagedService for Service {
         self.check_info(&r).map_err(status)?;
         let (hash, size) = ImagePin::identity().map_err(status)?;
         let mut agents = Vec::new();
-        for agent in [Agent::Codex, Agent::Claude, Agent::Agy] {
+        for agent in [Agent::Codex, Agent::Claude, Agent::Agy, Agent::Pi] {
             if agent == Agent::Agy && self.inner.config.interception.is_none() {
                 continue;
             }
@@ -833,8 +835,11 @@ impl PlatformManagedService for Service {
                     provider_size: pin.identity.size,
                     provider_version: pin.identity.version.clone(),
                     proxy_only_qualified: true,
-                    steer: agent == Agent::Codex,
-                    interrupt: matches!(agent, Agent::Codex | Agent::Claude | Agent::Agy),
+                    steer: matches!(agent, Agent::Codex | Agent::Pi),
+                    interrupt: matches!(
+                        agent,
+                        Agent::Codex | Agent::Claude | Agent::Agy | Agent::Pi
+                    ),
                 });
             }
         }
