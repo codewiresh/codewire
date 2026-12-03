@@ -54,9 +54,10 @@ use credential_names::{
 use default_profile::{
     DEFAULT_PROFILE_SCHEMA, make_first_profile_default, upgrade_default_profile_schema,
 };
+pub use profile_rows::LocalProfileEditReach;
 use profile_rows::{
-    insert_profile_revision, load_profile, load_profile_revision, profile_exists,
-    profile_is_default,
+    LocalProfileUpdate, insert_profile_revision, load_profile, load_profile_revision,
+    profile_exists, profile_is_default, update_profile_with_bindings,
 };
 use refresh_journal::delete_credential_refresh_journal;
 use workload_secret::{
@@ -1623,59 +1624,25 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, LocalCredentialError> {
+        Ok(self
+            .update_profile_with_bindings(id, expected_revision, entries)?
+            .record)
+    }
+
+    pub(crate) fn update_profile_with_bindings(
+        &self,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+    ) -> Result<LocalProfileUpdate, LocalCredentialError> {
         let mut connection = self.connection()?;
-        let current = load_profile(&connection, id)?;
-        if current.profile.revision != expected_revision {
-            return Err(LocalCredentialError::StaleProfileRevision);
-        }
-        let revision = expected_revision
-            .checked_add(1)
-            .ok_or(LocalCredentialError::CorruptMetadata)?;
-        let profile = AccessProfile {
-            revision,
-            entries,
-            ..current.profile
-        };
-        validate_profile_entries(
-            &profile,
-            &load_ready_credential_metadata(&connection)?,
+        update_profile_with_bindings(
+            &mut connection,
             &self.catalog,
-        )?;
-        let now = unix_millis()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database_error)?;
-        let changed = transaction
-            .execute(
-                "UPDATE profiles SET current_revision = ?3, updated_at_unix_ms = ?4
-                 WHERE id = ?1 AND current_revision = ?2",
-                params![
-                    id.as_str(),
-                    i64::try_from(expected_revision)
-                        .map_err(|_| LocalCredentialError::CorruptMetadata)?,
-                    i64::try_from(revision).map_err(|_| LocalCredentialError::CorruptMetadata)?,
-                    i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
-                ],
-            )
-            .map_err(database_error)?;
-        if changed != 1 {
-            return Err(LocalCredentialError::StaleProfileRevision);
-        }
-        insert_profile_revision(&transaction, &profile, now)?;
-        transaction
-            .execute(
-                "UPDATE environment_access_bindings
-                 SET profile_revision = ?2, updated_at_unix_ms = ?3
-                 WHERE profile_id = ?1 AND profile_revision < ?2",
-                params![
-                    id.as_str(),
-                    i64::try_from(revision).map_err(|_| LocalCredentialError::CorruptMetadata)?,
-                    i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
-                ],
-            )
-            .map_err(database_error)?;
-        transaction.commit().map_err(database_error)?;
-        load_profile(&connection, id)
+            id,
+            expected_revision,
+            entries,
+        )
     }
 
     pub fn get_profile(

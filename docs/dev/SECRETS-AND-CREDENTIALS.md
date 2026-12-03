@@ -1973,10 +1973,16 @@ restart or manual revision re-bind:
     added or removed.
 - **Local profiles and VMs.** Updating a local profile advances its
   `environment_access_bindings` to the new revision in the same SQLite
-  transaction, allows running local brokers to replace onto the advanced
-  revision of the same profile (preserving the slot's `cwp1_` placeholder for
-  already-running processes), and lets stopped or restarted local VMs boot
-  directly on the advanced revision.
+  transaction, replaces running local brokers onto the advanced revision of the
+  same profile (preserving the slot's `cwp1_` placeholder for already-running
+  processes, and keeping a broker serving when all slots are cleared so stale
+  placeholders fail closed with `403 no_credential_selected` and later `set`
+  edits still hot-sync), lets stopped or restarted local VMs boot directly on
+  the advanced revision, reports the same `Applied to …` reach counts in
+  `cw credentials --local --profile NAME set|unset`, and records an
+  `access_profile_updated` audit line (profile, revision, slot before/after
+  credential IDs, and reach counts; never a value) in `logs/brokers.log` (#6736,
+  #6339).
 - **Plain secret edits.** Adding, updating, renaming, or deleting plain
   organization, project, or user secrets takes effect on the next managed
   launch (new terminal tab or Agent Chat session) without restarting the

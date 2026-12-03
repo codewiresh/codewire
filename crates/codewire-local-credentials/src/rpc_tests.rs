@@ -2909,3 +2909,5 @@ async fn an_authority_reports_the_runner_protocol_its_brokers_accept() {
 mod store_refusal;
 
 mod abandoned_ssh_enrollment;
+
+mod live_profile_edit;

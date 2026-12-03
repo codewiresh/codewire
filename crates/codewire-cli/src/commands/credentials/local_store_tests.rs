@@ -649,3 +649,75 @@ async fn claude_slot_alias_sets_replaces_and_unsets_canonical_anthropic_slot_loc
         "local profile \"work\" has no anthropic credential to unset"
     );
 }
+
+/// #6339: updating a local profile returns reach counts for bound VMs and
+/// formats the same owner-approved reach line as cloud profile edits.
+#[tokio::test]
+async fn local_profile_edit_reports_stopped_reach_with_owner_wording() {
+    let (_authority, mut client) = serve(Store::default()).await;
+    let first = client
+        .add_credential(
+            codewire_local_credentials::NewCredential {
+                provider: codewire_access::ProviderId::parse("anthropic").unwrap(),
+                authentication_kind: codewire_access::CredentialAuthKind::ApiKey,
+                display_name: "key-a".into(),
+                account_hint: None,
+                expires_at_unix: None,
+            },
+            ProtectedValue::from_slice(b"sk-ant-synthetic-a").unwrap(),
+        )
+        .await
+        .unwrap();
+    let second = client
+        .add_credential(
+            codewire_local_credentials::NewCredential {
+                provider: codewire_access::ProviderId::parse("anthropic").unwrap(),
+                authentication_kind: codewire_access::CredentialAuthKind::ApiKey,
+                display_name: "key-b".into(),
+                account_hint: None,
+                expires_at_unix: None,
+            },
+            ProtectedValue::from_slice(b"sk-ant-synthetic-b").unwrap(),
+        )
+        .await
+        .unwrap();
+    let profile = client
+        .create_profile(
+            &codewire_access::AccessProfileName::parse("dev").unwrap(),
+            &std::collections::BTreeMap::from([(
+                codewire_access::CapabilitySlot::anthropic(),
+                first.metadata.id.clone(),
+            )]),
+        )
+        .await
+        .unwrap();
+    let stopped_vm =
+        codewire_access::EnvironmentId::parse(uuid::Uuid::new_v4().to_string()).unwrap();
+    client
+        .create_environment_access_binding(&codewire_access::EnvironmentAccessBinding {
+            environment_id: stopped_vm,
+            profile_id: profile.profile.id.clone(),
+            profile_revision: profile.profile.revision,
+        })
+        .await
+        .unwrap();
+
+    let (_, reach) = client
+        .update_profile_with_reach(
+            &profile.profile.id,
+            profile.profile.revision,
+            &std::collections::BTreeMap::from([(
+                codewire_access::CapabilitySlot::anthropic(),
+                second.metadata.id.clone(),
+            )]),
+        )
+        .await
+        .unwrap();
+    let reach = reach.expect("local authority reports edit reach");
+    assert_eq!(reach.applied, 0);
+    assert_eq!(reach.stopped, 1);
+    assert_eq!(
+        output::edit_reach(reach.applied, 0, reach.stopped).as_deref(),
+        Some("1 stopped one gets it when it starts.")
+    );
+}

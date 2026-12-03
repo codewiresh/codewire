@@ -643,7 +643,13 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
                 Ok::<_, Status>((binding.clone(), connector))
             })
             .transpose()?;
-        if !has_grants && request.projection.is_none() && platform.is_none() {
+        let keep_local_profile_broker =
+            request.local_profile.is_some() && entries.contains_key(&request.environment_id);
+        if !has_grants
+            && !keep_local_profile_broker
+            && request.projection.is_none()
+            && platform.is_none()
+        {
             if let Some(existing) = entries.get_mut(&request.environment_id) {
                 stop_broker_entry(existing, &self.ssh_runtime).await?;
             }
@@ -746,42 +752,22 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
         Ok(broker_runtime(config, running))
     }
 
-    async fn refresh_profile(&self, profile_id: &AccessProfileId, new_revision: u64) {
-        let requests: Vec<BrokerEnsureRequest> = {
+    async fn refresh_profile(
+        &self,
+        profile_id: &AccessProfileId,
+        new_revision: u64,
+    ) -> BTreeSet<EnvironmentId> {
+        let (mut running, requests) = {
             let entries = self.entries.lock().await;
-            entries
-                .values()
-                .filter_map(|entry| {
-                    let binding = entry.local_profile.as_ref()?;
-                    if &binding.profile_id != profile_id || binding.profile_revision >= new_revision
-                    {
-                        return None;
-                    }
-                    let mut updated = binding.clone();
-                    updated.profile_revision = new_revision;
-                    Some(BrokerEnsureRequest {
-                        environment_id: entry.config.environment_id.clone(),
-                        environment_generation: entry.generation,
-                        environment_name: entry.config.environment_name.clone(),
-                        runner_socket: entry.config.runner_socket.clone(),
-                        projection: entry.projection.clone(),
-                        platform: entry.platform.clone(),
-                        local_profile: Some(updated),
-                        network_policy_allows_github: entry.config.network_policy_allows_github,
-                        network_policy_allowed_hosts: entry
-                            .config
-                            .network_policy_allowed_hosts
-                            .clone(),
-                        boot_secrets: entry.boot_secrets.clone(),
-                    })
-                })
-                .collect()
+            profiles::collect_profile_refresh_requests(&entries, profile_id, new_revision)
         };
         for request in requests {
-            // Best-effort hot-sync refresh: the profile revision already
-            // committed; any broker start outcome is recorded by `ensure`.
-            let _ = self.ensure(request).await;
+            let environment_id = request.environment_id.clone();
+            if self.ensure(request).await.is_ok() {
+                running.insert(environment_id);
+            }
         }
+        running
     }
 
     async fn stop(
@@ -1604,13 +1590,19 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         let id = profile_id(request.profile_id)?;
         let entries = profile_entries(request.entries)?;
         let authority = Arc::clone(&self.authority);
-        let profile =
-            run_blocking(move || authority.update_profile(&id, request.expected_revision, entries))
-                .await?;
-        self.brokers
-            .refresh_profile(&profile.profile.id, profile.profile.revision)
+        let updated = run_blocking(move || {
+            authority.update_profile_with_bindings(&id, request.expected_revision, entries)
+        })
+        .await?;
+        let running = self
+            .brokers
+            .refresh_profile(&updated.record.profile.id, updated.record.profile.revision)
             .await;
-        Ok(Response::new(profile_record_to_proto(profile)))
+        Ok(Response::new(profiles::finish_profile_update(
+            &self.brokers.log,
+            updated,
+            &running,
+        )))
     }
 
     async fn list_access_profiles(

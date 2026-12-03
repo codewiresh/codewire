@@ -72,6 +72,11 @@ pub enum LocalCredentialError {
     /// withholds, and why: its broker answers the reason (#5593).
     #[error("local credential needs reconnecting")]
     CredentialWithheld(WithheldReason),
+    /// A lease for a slot that the environment's current profile revision does
+    /// not select (for example after a live `unset`): its broker answers
+    /// `no_credential_selected` (#6339).
+    #[error("no local credential is selected for this capability")]
+    CredentialNotSelected,
     #[error("local credential material is missing from protected storage")]
     CredentialMaterialMissing,
     #[error("SSH credentials require the dedicated enrollment operation")]

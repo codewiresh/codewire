@@ -27,6 +27,10 @@ fn retry_after(status: &Status) -> u64 {
 /// an id.
 const WITHHELD_KEY: &str = "codewire-credential-withheld";
 
+/// The metadata key marking that the environment's current profile revision
+/// selects no credential for the requested slot (#6339).
+const NOT_SELECTED_KEY: &str = "codewire-credential-not-selected";
+
 fn withheld_name(reason: WithheldReason) -> &'static str {
     match reason {
         WithheldReason::Revoked => "revoked",
@@ -43,6 +47,25 @@ fn withheld(reason: WithheldReason) -> Status {
         MetadataValue::from_static(withheld_name(reason)),
     );
     status
+}
+
+/// A denial saying the profile selects no credential for this slot (#6339).
+fn not_selected() -> Status {
+    let mut status = Status::failed_precondition("credential broker lease was denied");
+    status
+        .metadata_mut()
+        .insert(NOT_SELECTED_KEY, MetadataValue::from_static("1"));
+    status
+}
+
+/// Whether a denial carries exactly the `not_selected` marker and no withheld
+/// reason.
+fn is_not_selected(status: &Status) -> bool {
+    if status.metadata().get(WITHHELD_KEY).is_some() {
+        return false;
+    }
+    let mut values = status.metadata().get_all(NOT_SELECTED_KEY).iter();
+    values.next().and_then(|value| value.to_str().ok()) == Some("1") && values.next().is_none()
 }
 
 /// The reason a denial carries, if it names exactly one this broker knows:
@@ -72,6 +95,7 @@ pub(super) fn map_client_status(status: Status) -> BrokerLeaseChannelError {
         },
         tonic::Code::FailedPrecondition => match withheld_of(&status) {
             Some(reason) => BrokerLeaseChannelError::Withheld(reason),
+            None if is_not_selected(&status) => BrokerLeaseChannelError::NotSelected,
             None => BrokerLeaseChannelError::Denied,
         },
         tonic::Code::PermissionDenied => BrokerLeaseChannelError::Denied,
@@ -82,6 +106,7 @@ pub(super) fn map_client_status(status: Status) -> BrokerLeaseChannelError {
 pub(super) fn map_server_error(error: LocalCredentialError) -> Status {
     match error {
         LocalCredentialError::CredentialWithheld(reason) => withheld(reason),
+        LocalCredentialError::CredentialNotSelected => not_selected(),
         LocalCredentialError::StaleCredentialRefresh => {
             Status::out_of_range("credential refresh generation changed")
         }

@@ -46,4 +46,25 @@ fn a_withheld_reason_crosses_the_lease_channel() {
         MetadataValue::try_from(&b"revoked\xff"[..]).unwrap(),
     );
     assert_eq!(map_client_status(opaque), BrokerLeaseChannelError::Denied);
+
+    // An unselected slot crosses as NotSelected and degrades to Denied on
+    // malformed or conflicting metadata (#6339).
+    let status = map_server_error(LocalCredentialError::CredentialNotSelected);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        map_client_status(status),
+        BrokerLeaseChannelError::NotSelected
+    );
+    let mut conflict = withheld(WithheldReason::Revoked);
+    conflict
+        .metadata_mut()
+        .insert(NOT_SELECTED_KEY, MetadataValue::from_static("1"));
+    assert_eq!(
+        map_client_status(conflict),
+        BrokerLeaseChannelError::Withheld(WithheldReason::Revoked)
+    );
+    let mut dup = not_selected();
+    dup.metadata_mut()
+        .append(NOT_SELECTED_KEY, MetadataValue::from_static("1"));
+    assert_eq!(map_client_status(dup), BrokerLeaseChannelError::Denied);
 }

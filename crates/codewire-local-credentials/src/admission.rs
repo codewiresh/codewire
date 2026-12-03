@@ -70,7 +70,15 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             .grants
             .into_iter()
             .find(|grant| grant.capability_slot == *slot)
-            .ok_or(LocalCredentialError::CredentialOperationLeaseDenied)
+            .ok_or_else(|| {
+                if *slot == CapabilitySlot::github()
+                    && available.ungranted_github != codewire_access::UngrantedGitHub::None
+                {
+                    LocalCredentialError::CredentialOperationLeaseDenied
+                } else {
+                    LocalCredentialError::CredentialNotSelected
+                }
+            })
     }
 
     /// The credential whose lifecycle (revoked, expired or needing

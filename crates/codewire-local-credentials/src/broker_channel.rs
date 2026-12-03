@@ -120,7 +120,6 @@ pub struct StartedBrokerCredentialRefresh {
     execution_deadline_unix_ms: u64,
 }
 
-/// Stable failures safe to retain outside the credential-bearing broker.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum BrokerLeaseChannelError {
     #[error("credential broker lease request is invalid")]
@@ -135,9 +134,10 @@ pub enum BrokerLeaseChannelError {
     RefreshInProgress,
     #[error("credential refresh generation changed")]
     StaleRefresh,
-    /// The slot's credential is withheld, and why (#5593).
     #[error("the selected credential needs reconnecting")]
     Withheld(codewire_access::WithheldReason),
+    #[error("no credential is selected for this capability")]
+    NotSelected,
     #[error("credential refresh is rate-limited by the provider")]
     RateLimited { retry_after_seconds: u64 },
 }

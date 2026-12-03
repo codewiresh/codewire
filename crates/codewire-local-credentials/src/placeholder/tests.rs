@@ -725,7 +725,7 @@ fn the_unleased_placeholder_is_refused_wherever_a_lease_is() {
             &fixture.environment,
             anthropic,
             &fixture.first,
-            LocalCredentialError::CredentialOperationLeaseDenied,
+            LocalCredentialError::CredentialNotSelected,
         ),
     ] {
         assert_eq!(

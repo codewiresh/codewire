@@ -3,6 +3,109 @@
 
 use super::*;
 
+/// Environments reached by one committed local profile edit (#6339).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalProfileEditReach {
+    /// Running local VMs whose brokers advanced live.
+    pub applied: u32,
+    /// Stopped local VMs bound to the profile that pick it up when they start.
+    pub stopped: u32,
+}
+
+/// Result of committing a local profile revision, with the bound environments
+/// and prior entries observed inside the same transaction (#6339).
+pub(crate) struct LocalProfileUpdate {
+    pub(crate) record: AccessProfileRecord,
+    pub(crate) previous_entries: BTreeMap<CapabilitySlot, CredentialId>,
+    pub(crate) bound_environments: BTreeSet<EnvironmentId>,
+}
+
+pub(crate) fn update_profile_with_bindings(
+    connection: &mut Connection,
+    catalog: &ProviderCatalog,
+    id: &AccessProfileId,
+    expected_revision: u64,
+    entries: BTreeMap<CapabilitySlot, CredentialId>,
+) -> Result<LocalProfileUpdate, LocalCredentialError> {
+    let current = load_profile(connection, id)?;
+    if current.profile.revision != expected_revision {
+        return Err(LocalCredentialError::StaleProfileRevision);
+    }
+    let revision = expected_revision
+        .checked_add(1)
+        .ok_or(LocalCredentialError::CorruptMetadata)?;
+    let previous_entries = current.profile.entries.clone();
+    let profile = AccessProfile {
+        revision,
+        entries,
+        ..current.profile
+    };
+    validate_profile_entries(
+        &profile,
+        &load_ready_credential_metadata(connection)?,
+        catalog,
+    )?;
+    let now = unix_millis()?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let changed = transaction
+        .execute(
+            "UPDATE profiles SET current_revision = ?3, updated_at_unix_ms = ?4
+             WHERE id = ?1 AND current_revision = ?2",
+            params![
+                id.as_str(),
+                i64::try_from(expected_revision)
+                    .map_err(|_| LocalCredentialError::CorruptMetadata)?,
+                i64::try_from(revision).map_err(|_| LocalCredentialError::CorruptMetadata)?,
+                i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
+            ],
+        )
+        .map_err(database_error)?;
+    if changed != 1 {
+        return Err(LocalCredentialError::StaleProfileRevision);
+    }
+    insert_profile_revision(&transaction, &profile, now)?;
+    transaction
+        .execute(
+            "UPDATE environment_access_bindings
+             SET profile_revision = ?2, updated_at_unix_ms = ?3
+             WHERE profile_id = ?1 AND profile_revision < ?2",
+            params![
+                id.as_str(),
+                i64::try_from(revision).map_err(|_| LocalCredentialError::CorruptMetadata)?,
+                i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
+            ],
+        )
+        .map_err(database_error)?;
+    let bound_environments = load_profile_bound_environments(&transaction, id)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(LocalProfileUpdate {
+        record: load_profile(connection, id)?,
+        previous_entries,
+        bound_environments,
+    })
+}
+
+fn load_profile_bound_environments(
+    transaction: &rusqlite::Transaction<'_>,
+    profile_id: &AccessProfileId,
+) -> Result<BTreeSet<EnvironmentId>, LocalCredentialError> {
+    let mut statement = transaction
+        .prepare("SELECT environment_id FROM environment_access_bindings WHERE profile_id = ?1")
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([profile_id.as_str()], |row| row.get::<_, String>(0))
+        .map_err(database_error)?;
+    let mut environments = BTreeSet::new();
+    for row in rows {
+        let id = EnvironmentId::parse(row.map_err(database_error)?)
+            .map_err(|_| LocalCredentialError::CorruptMetadata)?;
+        environments.insert(id);
+    }
+    Ok(environments)
+}
+
 pub(crate) fn insert_profile_revision(
     transaction: &rusqlite::Transaction<'_>,
     profile: &AccessProfile,

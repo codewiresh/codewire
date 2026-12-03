@@ -118,28 +118,7 @@ where
             route,
         )
         .await
-        .map_err(|error| match error {
-            codewire_local_credentials::BrokerLeaseChannelError::InvalidRequest => {
-                BrokerLeaseError::InvalidRequest
-            }
-            codewire_local_credentials::BrokerLeaseChannelError::Denied => BrokerLeaseError::Denied,
-            codewire_local_credentials::BrokerLeaseChannelError::Withheld(reason) => {
-                BrokerLeaseError::ReconnectRequired(reason)
-            }
-            codewire_local_credentials::BrokerLeaseChannelError::RefreshInProgress => {
-                BrokerLeaseError::Denied
-            }
-            codewire_local_credentials::BrokerLeaseChannelError::StaleRefresh => {
-                BrokerLeaseError::Denied
-            }
-            codewire_local_credentials::BrokerLeaseChannelError::Unavailable
-            | codewire_local_credentials::BrokerLeaseChannelError::RateLimited { .. } => {
-                BrokerLeaseError::Unavailable
-            }
-            codewire_local_credentials::BrokerLeaseChannelError::InvalidResponse => {
-                BrokerLeaseError::InvalidResponse
-            }
-        })
+        .map_err(map_local_lease_error)
     }
 
     /// The listed direct delivery exceptions on a local VM: the local
@@ -396,9 +375,10 @@ fn map_local_refresh_error(
         codewire_local_credentials::BrokerLeaseChannelError::InvalidRequest => {
             BrokerRefreshError::InvalidRequest
         }
-        // A withheld credential is not refreshed: its owner reconnects it.
+        // A withheld or unselected slot is not refreshed.
         codewire_local_credentials::BrokerLeaseChannelError::Denied
-        | codewire_local_credentials::BrokerLeaseChannelError::Withheld(_) => {
+        | codewire_local_credentials::BrokerLeaseChannelError::Withheld(_)
+        | codewire_local_credentials::BrokerLeaseChannelError::NotSelected => {
             BrokerRefreshError::Denied
         }
         codewire_local_credentials::BrokerLeaseChannelError::Unavailable => {
@@ -434,7 +414,8 @@ fn map_local_unrefused_error(
             BrokerLeaseError::InvalidRequest
         }
         codewire_local_credentials::BrokerLeaseChannelError::Denied
-        | codewire_local_credentials::BrokerLeaseChannelError::Withheld(_) => {
+        | codewire_local_credentials::BrokerLeaseChannelError::Withheld(_)
+        | codewire_local_credentials::BrokerLeaseChannelError::NotSelected => {
             BrokerLeaseError::Denied
         }
         codewire_local_credentials::BrokerLeaseChannelError::InvalidResponse => {
@@ -454,6 +435,9 @@ fn map_local_lease_error(
         codewire_local_credentials::BrokerLeaseChannelError::Denied => BrokerLeaseError::Denied,
         codewire_local_credentials::BrokerLeaseChannelError::Withheld(reason) => {
             BrokerLeaseError::ReconnectRequired(reason)
+        }
+        codewire_local_credentials::BrokerLeaseChannelError::NotSelected => {
+            BrokerLeaseError::NotSelected
         }
         codewire_local_credentials::BrokerLeaseChannelError::RefreshInProgress => {
             BrokerLeaseError::Denied
@@ -518,6 +502,18 @@ mod tests {
                 BrokerLeaseError::Denied
             );
         }
+        assert_eq!(
+            map_local_lease_error(BrokerLeaseChannelError::NotSelected),
+            BrokerLeaseError::NotSelected
+        );
+        assert_eq!(
+            map_local_refresh_error(BrokerLeaseChannelError::NotSelected),
+            BrokerRefreshError::Denied
+        );
+        assert_eq!(
+            map_local_unrefused_error(BrokerLeaseChannelError::NotSelected),
+            BrokerLeaseError::Denied
+        );
         assert_eq!(
             map_local_lease_error(BrokerLeaseChannelError::Denied),
             BrokerLeaseError::Denied

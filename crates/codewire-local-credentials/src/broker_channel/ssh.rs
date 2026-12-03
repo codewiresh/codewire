@@ -668,6 +668,7 @@ fn map_authority_error(error: LocalCredentialError) -> LocalSshSignError {
         // slot by its reason (#5593). SSH has no refusal body to carry the
         // reason, so each is a denial with its audit decision.
         | LocalCredentialError::CredentialWithheld(_)
+        | LocalCredentialError::CredentialNotSelected
         | LocalCredentialError::Access(_) => LocalSshSignError::Denied,
         _ => LocalSshSignError::Unavailable,
     }

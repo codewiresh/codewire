@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 
 use anyhow::Context as _;
 #[cfg(test)]
-use codewire_access::{AccessProfileId, CredentialId, Owner};
+use codewire_access::{AccessProfileId, AccessProfileName, CredentialId, Owner};
 use codewire_access::{
-    AccessProfileName, CapabilitySlot, CredentialAuthKind, CredentialStatus, ProviderId,
-    builtin_provider_catalog,
+    CapabilitySlot, CredentialAuthKind, CredentialStatus, ProviderId, builtin_provider_catalog,
 };
 use codewire_local_credentials::{
     AccessProfileRecord, CredentialRecord, LocalCredentialClient, NewCredential,
@@ -24,11 +23,15 @@ pub(crate) use codewire_credential_broker::GitHubAccountKind;
 pub(in crate::commands) mod confirm;
 mod delete;
 mod github_reach;
+mod local_profiles;
 mod names;
 pub(in crate::commands) mod output;
 mod store_notice;
 mod store_wait;
 
+#[cfg(test)]
+use local_profiles::now_default_message;
+use local_profiles::{local_profile_for_set, set_profile_entry, unset_profile_entry};
 use names::{local_kind, local_lookups, resolve_credential};
 use output::save_refusal::{Answer, Kind, Save, save_error};
 
@@ -1312,108 +1315,6 @@ async fn profile_command(
             Ok(())
         }
     }
-}
-
-async fn set_profile_entry(
-    client: &mut LocalCredentialClient,
-    args: CredentialProfileSetArgs,
-) -> anyhow::Result<()> {
-    let selector = profile_set_credential(&args)?;
-    let slot = args.slot.as_deref().context("a provider is required")?;
-    let credential = resolve_credential(client, selector, slot_provider(slot)).await?;
-    let slot = profile_slot_for(
-        &credential.metadata.display_name,
-        slot,
-        &credential.metadata.provider,
-        credential.metadata.authentication_kind,
-    )?;
-    let (existing, name) = local_profile_for_set(client, &args.profile).await?;
-    let mut entries = existing
-        .as_ref()
-        .map(|record| record.profile.entries.clone())
-        .unwrap_or_default();
-    entries.insert(slot, credential.metadata.id);
-    // Creation publishes the first complete selection atomically. An existing
-    // profile gets exactly one immutable CAS update, with no conflict retry.
-    let created = existing.is_none();
-    let updated = match existing {
-        Some(profile) => client
-            .update_profile(&profile.profile.id, profile.profile.revision, &entries)
-            .await.context("update the exact revision of the profile on this computer")?,
-        None => client.create_profile(&name.context("new profiles require a name")?, &entries)
-            .await.context("create local profile with its first selection; inspect before retrying an uncertain result")?,
-    };
-    let profile = updated.profile.name.to_string();
-    let held = &credential.metadata.display_name;
-    output::print_done(&if created {
-        output::profile_created(&profile, held)
-    } else {
-        output::profile_now_holds(&profile, held)
-    });
-    if created && updated.is_default {
-        eprintln!("{}", now_default_message(&updated.profile.name.to_string()));
-    }
-    Ok(())
-}
-
-/// What a set says when the profile it created is the store's first, and so
-/// its default (#4717).
-fn now_default_message(name: &str) -> String {
-    format!(
-        "{name:?} is now your default profile: a local `cw create` uses it when you name no profile."
-    )
-}
-
-async fn local_profile_for_set(
-    client: &mut LocalCredentialClient,
-    selector: &str,
-) -> anyhow::Result<(Option<AccessProfileRecord>, Option<AccessProfileName>)> {
-    let name = match parse_profile_selector(selector)? {
-        ParsedProfileSelector::Id(_) => {
-            return Ok((Some(resolve_profile(client, selector).await?), None));
-        }
-        ParsedProfileSelector::Name(name) => name,
-        ParsedProfileSelector::Reference(reference) => {
-            anyhow::ensure!(
-                reference.scope() == codewire_access::AccessProfileScope::User,
-                "local storage supports user profiles only"
-            );
-            reference.name().clone()
-        }
-    };
-    // A successful complete metadata listing proves absence; a backend failure
-    // is never converted into permission to create a new profile.
-    let profiles = client
-        .list_profiles()
-        .await
-        .context("list local profiles before setting an exact selection")?;
-    let profile = optional_profile_by_name(&profiles, name.as_str())?.cloned();
-    Ok((profile, Some(name)))
-}
-
-async fn unset_profile_entry(
-    client: &mut LocalCredentialClient,
-    args: CredentialProfileSlotArgs,
-) -> anyhow::Result<()> {
-    let slot = profile_unset_slot(&args.slot)?;
-    let profile = resolve_profile(client, &args.profile).await?;
-    let mut entries = profile.profile.entries.clone();
-    if entries.remove(&slot).is_none() {
-        anyhow::bail!(output::refusal::slot_not_selected(
-            "local",
-            &profile.profile.name.to_string(),
-            slot.as_str()
-        ));
-    }
-    let updated = client
-        .update_profile(&profile.profile.id, profile.profile.revision, &entries)
-        .await
-        .context("update the profile on this computer")?;
-    output::print_done(&output::profile_removed(
-        &updated.profile.name.to_string(),
-        slot.as_str(),
-    ));
-    Ok(())
 }
 
 async fn delete_profile(

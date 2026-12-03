@@ -481,3 +481,76 @@ async fn an_advanced_local_profile_revision_replaces_the_running_broker() {
     );
     withheld.end().await;
 }
+
+/// #6339: unsetting the last slot of a running VM's local profile replaces the
+/// broker with an empty provider set rather than stopping and forgetting the
+/// entry, so the front door keeps answering `no_credential_selected` and a
+/// later `set` hot-syncs back into the same running VM without a restart.
+#[tokio::test(start_paused = true)]
+async fn unsetting_the_last_local_profile_slot_keeps_the_broker_for_refusal_and_readd() {
+    let directory = tempfile::tempdir().unwrap();
+    let withheld = Withheld::new(directory.path(), &[OpenAiApiKey, AnthropicApiKey]).await;
+    let openai_id = withheld
+        .authority
+        .get_profile(&withheld.binding.profile_id)
+        .unwrap()
+        .profile
+        .entries[&CapabilitySlot::openai()]
+        .clone();
+
+    let cleared = withheld
+        .authority
+        .update_profile(
+            &withheld.binding.profile_id,
+            withheld.binding.profile_revision,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    let refreshed = withheld
+        .manager
+        .refresh_profile(&cleared.profile.id, cleared.profile.revision)
+        .await;
+    assert_eq!(
+        refreshed,
+        BTreeSet::from([withheld.binding.environment_id.clone()])
+    );
+    assert!(withheld.stopped());
+    let empty_launches = withheld.launches();
+    assert!(
+        !empty_launches.is_empty()
+            && empty_launches.iter().all(|config| {
+                config.http_providers.is_empty()
+                    && config.managed_credential_clients
+                        == Some(codewire_access::ManagedCredentialClients::default())
+            }),
+        "{empty_launches:?}"
+    );
+
+    // Re-adding a credential afterwards still reaches the same running VM.
+    let restored = withheld
+        .authority
+        .update_profile(
+            &withheld.binding.profile_id,
+            cleared.profile.revision,
+            BTreeMap::from([(CapabilitySlot::openai(), openai_id)]),
+        )
+        .unwrap();
+    withheld.launches.lock().unwrap().clear();
+    let refreshed_again = withheld
+        .manager
+        .refresh_profile(&restored.profile.id, restored.profile.revision)
+        .await;
+    assert_eq!(
+        refreshed_again,
+        BTreeSet::from([withheld.binding.environment_id.clone()])
+    );
+    let restored_launches = withheld.launches();
+    assert!(
+        !restored_launches.is_empty()
+            && restored_launches
+                .iter()
+                .all(|config| config.http_providers == set(&[OpenAiApiKey])),
+        "{restored_launches:?}"
+    );
+    withheld.end().await;
+}

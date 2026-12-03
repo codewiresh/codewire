@@ -25,16 +25,34 @@ impl LocalCredentialClient {
         expected_revision: u64,
         entries: &BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, Status> {
-        profile_record_from_proto(
-            self.inner
-                .update_access_profile(v1::UpdateAccessProfileRequest {
-                    profile_id: id.to_string(),
-                    expected_revision,
-                    entries: profile_entries_to_proto(entries),
-                })
-                .await?
-                .into_inner(),
-        )
+        Ok(self
+            .update_profile_with_reach(id, expected_revision, entries)
+            .await?
+            .0)
+    }
+
+    pub async fn update_profile_with_reach(
+        &mut self,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: &BTreeMap<CapabilitySlot, CredentialId>,
+    ) -> Result<(AccessProfileRecord, Option<crate::LocalProfileEditReach>), Status> {
+        let response = self
+            .inner
+            .update_access_profile(v1::UpdateAccessProfileRequest {
+                profile_id: id.to_string(),
+                expected_revision,
+                entries: profile_entries_to_proto(entries),
+            })
+            .await?
+            .into_inner();
+        let reach = response
+            .edit_reach
+            .map(|reach| crate::LocalProfileEditReach {
+                applied: reach.applied,
+                stopped: reach.stopped,
+            });
+        Ok((profile_record_from_proto(response)?, reach))
     }
 
     pub async fn list_profiles(&mut self) -> Result<Vec<AccessProfileRecord>, Status> {
