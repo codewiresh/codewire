@@ -27,6 +27,10 @@ from repo_policy.trace_context_callers import check_trace_context_callers
 from repo_policy.identity_file_exclusions import check_identity_file_exclusions
 from repo_policy.mcp_settings import check_mcp_settings
 from repo_policy.merge_queue_boundary import check_merge_queue_boundary
+from repo_policy.migration_integrity import check_migration_integrity
+from repo_policy.public_api_semantics import check_public_api_semantics
+from repo_policy.dashboard_security import check_dashboard_security
+from repo_policy.design_dom_sinks import check_design_dom_sinks
 from repo_policy.mesh import check_mesh_surface_freeze
 from repo_policy.orchestration_security import check_orchestration_authz
 from repo_policy.os_splits import check_os_splits
@@ -211,6 +215,18 @@ def main(argv: list[str] | None = None) -> int:
     boundary_parser = subparsers.add_parser("merge-queue-boundary")
     boundary_parser.add_argument("--self-test", action="store_true")
     boundary_parser.set_defaults(func=check_merge_queue_boundary)
+    migration_integrity_parser = subparsers.add_parser("migration-integrity")
+    migration_integrity_parser.add_argument("--self-test", action="store_true")
+    migration_integrity_parser.set_defaults(func=check_migration_integrity)
+    public_api_parser = subparsers.add_parser("public-api-semantics")
+    public_api_parser.add_argument("--self-test", action="store_true")
+    public_api_parser.set_defaults(func=check_public_api_semantics)
+    dashboard_security_parser = subparsers.add_parser("dashboard-security")
+    dashboard_security_parser.add_argument("--self-test", action="store_true")
+    dashboard_security_parser.set_defaults(func=check_dashboard_security)
+    design_dom_sinks_parser = subparsers.add_parser("design-dom-sinks")
+    design_dom_sinks_parser.add_argument("--self-test", action="store_true")
+    design_dom_sinks_parser.set_defaults(func=check_design_dom_sinks)
 
     args = parser.parse_args(argv)
     return args.func(args)

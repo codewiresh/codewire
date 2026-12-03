@@ -81,6 +81,10 @@ shell_files=()
 python_files=()
 proto_changed=false
 dashboard_changed=false
+migrations_changed=false
+dashboard_web_changed=false
+design_js_changed=false
+darwin_cfg_paths=()
 
 while IFS= read -r path; do
   [ -n "$path" ] || continue
@@ -109,6 +113,22 @@ while IFS= read -r path; do
   case "$path" in
     proto/*) proto_changed=true ;;
     apps/dashboard/* | packages/*) dashboard_changed=true ;;
+  esac
+  case "$path" in
+    crates/codewire-server-core/migrations/* | crates/codewire-server-core/src/migrate.rs | crates/codewire-server-core/tests/org_deletion_lifecycle.rs)
+      migrations_changed=true
+      ;;
+    crates/codewire-dashboard-web/src/*)
+      dashboard_web_changed=true
+      ;;
+    packages/codewire-design/*.js)
+      design_js_changed=true
+      ;;
+  esac
+  case "$path" in
+    crates/codewire-cli/src/*.rs | crates/codewire-local-vmm/src/*.rs)
+      [ -f "$path" ] && grep -q 'target_os' "$path" && darwin_cfg_paths+=("$path") || true
+      ;;
   esac
   # Deleted files need no lint; pull-request CI checks the rest.
   [ -f "$path" ] || continue
@@ -247,6 +267,29 @@ dashboard_typecheck() {
 }
 if [ "$dashboard_changed" = true ]; then
   step dashboard-typecheck dashboard_typecheck
+fi
+
+# Fast (<2s) deterministic static guards (#6990): catch migration checksum/FK,
+# public_api proto semantics, dashboard cookie/body-limit/header, and JS DOM
+# sink regressions locally before pushing to CI.
+if [ "$migrations_changed" = true ]; then
+  step migration-integrity python3 scripts/checks/repo_checks.py migration-integrity
+fi
+if [ "$proto_changed" = true ]; then
+  step public-api-semantics python3 scripts/checks/repo_checks.py public-api-semantics
+fi
+if [ "$dashboard_web_changed" = true ]; then
+  step dashboard-security python3 scripts/checks/repo_checks.py dashboard-security
+fi
+if [ "$design_js_changed" = true ]; then
+  step design-dom-sinks python3 scripts/checks/repo_checks.py design-dom-sinks
+fi
+if [ "${#darwin_cfg_paths[@]}" -gt 0 ]; then
+  if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
+    step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
+  else
+    left_to_ci+=(darwin-cross-check)
+  fi
 fi
 
 timed total pass "$waited_total" "$((SECONDS - waited_total))"

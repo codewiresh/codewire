@@ -881,6 +881,14 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py kind-overlay-peers --self-test
   python3 scripts/checks/repo_checks.py merge-queue-boundary --self-test
   python3 scripts/checks/repo_checks.py merge-queue-boundary
+  python3 scripts/checks/repo_checks.py migration-integrity --self-test
+  python3 scripts/checks/repo_checks.py migration-integrity
+  python3 scripts/checks/repo_checks.py public-api-semantics --self-test
+  python3 scripts/checks/repo_checks.py public-api-semantics
+  python3 scripts/checks/repo_checks.py dashboard-security --self-test
+  python3 scripts/checks/repo_checks.py dashboard-security
+  python3 scripts/checks/repo_checks.py design-dom-sinks --self-test
+  python3 scripts/checks/repo_checks.py design-dom-sinks
 STEPS
   )
 }
