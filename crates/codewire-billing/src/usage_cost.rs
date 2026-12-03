@@ -16,7 +16,10 @@ use chrono::{DateTime, Utc};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 
-use crate::credit::{Rates, SessionWindow, UNLIMITED_RATE_CARD, usage_nano_eur};
+use crate::credit::{
+    BASIS_POINTS_FULL, Rates, SessionWindow, UNLIMITED_RATE_CARD, compute_multiplier_bps,
+    usage_nano_eur,
+};
 
 const MICROSECONDS_PER_HOUR: f64 = 3_600_000_000.0;
 
@@ -99,13 +102,14 @@ pub async fn sandbox_costs(
     month_start: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<SandboxCost>> {
-    type Row = (String, String, i32, i32, i32, i64, bool);
+    type Row = (String, String, i32, i32, i32, i64, bool, String);
     let rows: Vec<Row> = sqlx::query_as(
         r#"WITH bounded AS (
                SELECT s.environment_id,
                       COALESCE(e.name, s.runtime_name, s.environment_id) AS name,
                       s.cpu_millicores, s.memory_mib, s.disk_gib,
                       s.rate_kind IN ('paused', 'hibernated') AS paused,
+                      s.runtime_tier,
                       GREATEST(s.started_at, $2) AS bill_start,
                       LEAST(COALESCE(s.ended_at, s.last_observed_at), $3,
                             $2 + interval '1 month') AS bill_end
@@ -116,7 +120,8 @@ pub async fn sandbox_costs(
                  AND COALESCE(s.ended_at, s.last_observed_at) > $2
            )
            SELECT environment_id, name, cpu_millicores, memory_mib, disk_gib,
-                  (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8, paused
+                  (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8, paused,
+                  runtime_tier
            FROM bounded
            WHERE bill_end > bill_start
            ORDER BY environment_id, bill_start"#,
@@ -129,7 +134,8 @@ pub async fn sandbox_costs(
 
     let mut order: Vec<String> = Vec::new();
     let mut sandboxes: HashMap<String, (String, Vec<SessionWindow>)> = HashMap::new();
-    for (id, name, cpu_millicores, memory_mib, disk_gib, microseconds, paused) in rows {
+    for (id, name, cpu_millicores, memory_mib, disk_gib, microseconds, paused, runtime_tier) in rows
+    {
         let entry = sandboxes.entry(id.clone()).or_insert_with(|| {
             order.push(id);
             (name, Vec::new())
@@ -140,6 +146,7 @@ pub async fn sandbox_costs(
             disk_gib,
             microseconds,
             paused,
+            compute_multiplier_bps: compute_multiplier_bps(&runtime_tier),
         });
     }
     let mut costs: Vec<SandboxCost> = order
@@ -167,6 +174,10 @@ fn sandbox_cost(id: String, name: String, rates: Rates, windows: &[SessionWindow
         disk_gib: windows.iter().map(|w| w.disk_gib).max().unwrap_or(0),
         microseconds: 3_600_000_000,
         paused: false,
+        compute_multiplier_bps: windows
+            .last()
+            .map(|w| w.compute_multiplier_bps)
+            .unwrap_or(BASIS_POINTS_FULL),
     };
     SandboxCost {
         id,
@@ -188,7 +199,7 @@ pub async fn hourly_costs(
     since: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<HourCost>> {
-    type Row = (DateTime<Utc>, i32, i32, i32, i64, bool);
+    type Row = (DateTime<Utc>, i32, i32, i32, i64, bool, String);
     let rows: Vec<Row> = sqlx::query_as(
         r#"WITH hours AS (
                SELECT generate_series(date_trunc('hour', $2::timestamptz),
@@ -198,6 +209,7 @@ pub async fn hourly_costs(
            bounded AS (
                SELECT h.hour, s.cpu_millicores, s.memory_mib, s.disk_gib,
                       s.rate_kind IN ('paused', 'hibernated') AS paused,
+                      s.runtime_tier,
                       GREATEST(s.started_at, h.hour) AS bill_start,
                       LEAST(COALESCE(s.ended_at, s.last_observed_at), $3,
                             h.hour + interval '1 hour') AS bill_end
@@ -208,7 +220,8 @@ pub async fn hourly_costs(
                 AND COALESCE(s.ended_at, s.last_observed_at) > h.hour
            )
            SELECT hour, cpu_millicores, memory_mib, disk_gib,
-                  (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8, paused
+                  (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8, paused,
+                  runtime_tier
            FROM bounded
            WHERE bill_end > bill_start
            ORDER BY hour"#,
@@ -220,13 +233,14 @@ pub async fn hourly_costs(
     .await?;
 
     let mut hours: Vec<(DateTime<Utc>, Vec<SessionWindow>)> = Vec::new();
-    for (hour, cpu_millicores, memory_mib, disk_gib, microseconds, paused) in rows {
+    for (hour, cpu_millicores, memory_mib, disk_gib, microseconds, paused, runtime_tier) in rows {
         let window = SessionWindow {
             cpu_millicores,
             memory_mib,
             disk_gib,
             microseconds,
             paused,
+            compute_multiplier_bps: compute_multiplier_bps(&runtime_tier),
         };
         match hours.last_mut() {
             Some((last, windows)) if *last == hour => windows.push(window),

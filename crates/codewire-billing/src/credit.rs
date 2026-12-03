@@ -36,6 +36,23 @@ pub struct Rates {
     pub parked_storage_per_gib_hour: i64,
 }
 
+/// Basis-point denominator for full-rate compute (`100%`).
+pub const BASIS_POINTS_FULL: i32 = 10_000;
+/// Compute (CPU + memory) multiplier in basis points for the discounted
+/// `gvisor` isolation tier (`50%` off compute; persistent disk stays at the
+/// full rate, #6935).
+pub const GVISOR_COMPUTE_MULTIPLIER_BPS: i32 = 5_000;
+
+/// Compute (CPU + memory) multiplier in basis points for a sandbox session's
+/// `runtime_tier`. Persistent disk is always charged at [`BASIS_POINTS_FULL`].
+pub fn compute_multiplier_bps(runtime_tier: &str) -> i32 {
+    if runtime_tier == "gvisor" {
+        GVISOR_COMPUTE_MULTIPLIER_BPS
+    } else {
+        BASIS_POINTS_FULL
+    }
+}
+
 /// One session's allocated size and the time to draw for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionWindow {
@@ -46,31 +63,40 @@ pub struct SessionWindow {
     /// A paused `standard` session's (#5529): only its disk is drawn, at
     /// the storage rate.
     pub paused: bool,
+    /// Compute (CPU + memory) multiplier in basis points (`10_000` = full rate,
+    /// `5_000` = 50% off compute for `gvisor`). Persistent disk stays at full
+    /// rate.
+    pub compute_multiplier_bps: i32,
 }
 
 const HOUR_MICROSECONDS: i128 = 3_600_000_000;
-// Millicores per vCPU, MiB per GiB, and one hour in microseconds share one
-// denominator, so the sum is divided, and rounded down, once.
-const DENOMINATOR: i128 = 1_000 * 1_024 * HOUR_MICROSECONDS;
+// Millicores per vCPU, MiB per GiB, one hour in microseconds, and the basis
+// point denominator share one denominator, so the sum is divided, and rounded
+// down, once.
+const DENOMINATOR: i128 = 1_000 * 1_024 * HOUR_MICROSECONDS * (BASIS_POINTS_FULL as i128);
 
 /// What the windows cost at `rates`, in nano-euros, rounded down. A paused
 /// window costs only its disk, at the storage rate.
 pub fn usage_nano_eur(rates: Rates, windows: &[SessionWindow]) -> i64 {
+    let full_bps = i128::from(BASIS_POINTS_FULL);
     let numerator: i128 = windows
         .iter()
         .map(|window| {
             let time = i128::from(window.microseconds.max(0));
             let disk = i128::from(window.disk_gib.max(0)) * 1_024_000;
             if window.paused {
-                return disk * i128::from(rates.parked_storage_per_gib_hour) * time;
+                return disk * i128::from(rates.parked_storage_per_gib_hour) * full_bps * time;
             }
+            let bps = i128::from(window.compute_multiplier_bps.max(0));
             let cpu = i128::from(window.cpu_millicores.max(0))
                 * 1_024
-                * i128::from(rates.cpu_per_vcpu_hour);
+                * i128::from(rates.cpu_per_vcpu_hour)
+                * bps;
             let memory = i128::from(window.memory_mib.max(0))
                 * 1_000
-                * i128::from(rates.memory_per_gib_hour);
-            let disk = disk * i128::from(rates.disk_per_gib_hour);
+                * i128::from(rates.memory_per_gib_hour)
+                * bps;
+            let disk = disk * i128::from(rates.disk_per_gib_hour) * full_bps;
             (cpu + memory + disk) * time
         })
         .sum();
@@ -134,12 +160,22 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *transaction)
         .await?;
-    type Row = (String, i32, i32, i32, DateTime<Utc>, DateTime<Utc>, bool);
+    type Row = (
+        String,
+        i32,
+        i32,
+        i32,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        bool,
+        String,
+    );
     let due: Vec<Row> = sqlx::query_as(
         r#"SELECT id, cpu_millicores, memory_mib, disk_gib,
                   COALESCE(credit_drawn_through, started_at),
                   LEAST(COALESCE(ended_at, last_observed_at), $2),
-                  rate_kind IN ('paused', 'hibernated')
+                  rate_kind IN ('paused', 'hibernated'),
+                  runtime_tier
            FROM sandbox_running_sessions
            WHERE organization_id = $1
              AND (ended_at IS NULL OR credit_drawn_through IS NULL
@@ -153,7 +189,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .await?;
     let due: Vec<Row> = due
         .into_iter()
-        .filter(|(_, _, _, _, from, to, _)| to > from)
+        .filter(|(_, _, _, _, from, to, _, _)| to > from)
         .collect();
     if due.is_empty() {
         transaction.commit().await?;
@@ -162,13 +198,16 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
 
     let windows: Vec<SessionWindow> = due
         .iter()
-        .map(|(_, cpu, memory, disk, from, to, paused)| SessionWindow {
-            cpu_millicores: *cpu,
-            memory_mib: *memory,
-            disk_gib: *disk,
-            microseconds: (*to - *from).num_microseconds().unwrap_or(i64::MAX),
-            paused: *paused,
-        })
+        .map(
+            |(_, cpu, memory, disk, from, to, paused, runtime_tier)| SessionWindow {
+                cpu_millicores: *cpu,
+                memory_mib: *memory,
+                disk_gib: *disk,
+                microseconds: (*to - *from).num_microseconds().unwrap_or(i64::MAX),
+                paused: *paused,
+                compute_multiplier_bps: compute_multiplier_bps(runtime_tier),
+            },
+        )
         .collect();
     let amount = if rate_card == UNLIMITED_RATE_CARD {
         0
@@ -1011,7 +1050,24 @@ mod tests {
             disk_gib: disk,
             microseconds,
             paused: false,
+            compute_multiplier_bps: BASIS_POINTS_FULL,
         }
+    }
+
+    #[test]
+    fn gvisor_discounts_compute_by_half_and_keeps_disk_at_full_rate() {
+        let gvisor = SessionWindow {
+            compute_multiplier_bps: compute_multiplier_bps("gvisor"),
+            ..window(2_000, 4_096, 50, HOUR)
+        };
+        assert_eq!(gvisor.compute_multiplier_bps, GVISOR_COMPUTE_MULTIPLIER_BPS);
+        assert_eq!(compute_multiplier_bps("standard"), BASIS_POINTS_FULL);
+        assert_eq!(compute_multiplier_bps("confidential"), BASIS_POINTS_FULL);
+        // 2 vCPU * 50m * 50% = 50m; 4 GiB * 16m * 50% = 32m; 50 GiB * 100k * 100% = 5m.
+        assert_eq!(
+            usage_nano_eur(REGULAR, &[gvisor]),
+            50_000_000 + 32_000_000 + 5_000_000
+        );
     }
 
     #[test]

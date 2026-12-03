@@ -17,7 +17,20 @@ fn window(cpu_millicores: i32, memory_mib: i32, disk_gib: i32, seconds: i64) -> 
         disk_gib,
         microseconds: seconds * 1_000_000,
         paused: false,
+        compute_multiplier_bps: BASIS_POINTS_FULL,
     }
+}
+
+#[test]
+fn a_gvisor_sandbox_costs_half_compute_and_full_disk() {
+    let gvisor = SessionWindow {
+        compute_multiplier_bps: compute_multiplier_bps("gvisor"),
+        ..window(2000, 4096, 50, 3600)
+    };
+    let cost = sandbox_cost("env-gv".into(), "gv-a".into(), REGULAR, &[gvisor]);
+    // 2 vCPU * 50m * 50% + 4 GiB * 16m * 50% + 50 GiB * 100k * 100%.
+    assert_eq!(cost.cost_nano_eur, 50_000_000 + 32_000_000 + 5_000_000);
+    assert_eq!(cost.hourly_nano_eur, 50_000_000 + 32_000_000 + 5_000_000);
 }
 
 #[test]

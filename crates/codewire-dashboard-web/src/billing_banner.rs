@@ -92,6 +92,17 @@ impl CreditFacts {
     }
 }
 
+const BASIS_POINTS_FULL: i128 = 10_000;
+const GVISOR_COMPUTE_MULTIPLIER_BPS: i128 = 5_000;
+
+fn compute_multiplier_bps(isolation_tier: &str) -> i128 {
+    if isolation_tier == "gvisor" {
+        GVISOR_COMPUTE_MULTIPLIER_BPS
+    } else {
+        BASIS_POINTS_FULL
+    }
+}
+
 /// A Sandbox's size and whether it is running, the only things its cost
 /// depends on. A stopped Sandbox costs nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +111,7 @@ pub(crate) struct SandboxLoad {
     pub(crate) cpu_millicores: i32,
     pub(crate) memory_mib: i32,
     pub(crate) disk_gib: i32,
+    pub(crate) compute_multiplier_bps: i128,
 }
 
 impl From<&EnvironmentRow> for SandboxLoad {
@@ -109,6 +121,7 @@ impl From<&EnvironmentRow> for SandboxLoad {
             cpu_millicores: row.cpu_millicores,
             memory_mib: row.memory_mb,
             disk_gib: row.disk_gb,
+            compute_multiplier_bps: compute_multiplier_bps(row.isolation_tier),
         }
     }
 }
@@ -296,6 +309,7 @@ pub(crate) fn price_sandbox(facts: &CreditFacts, row: &mut EnvironmentRow) {
         cpu_millicores: row.cpu_millicores,
         memory_mib: row.memory_mb,
         disk_gib: row.disk_gb,
+        compute_multiplier_bps: compute_multiplier_bps(row.isolation_tier),
     };
     let hourly = hourly_cost_scaled(facts, &[size]);
     row.hourly_rate = format!("{}/h", euro_text((hourly / SIZE_DENOMINATOR) as i64));
@@ -310,12 +324,15 @@ fn hourly_cost_scaled(facts: &CreditFacts, sandboxes: &[SandboxLoad]) -> i128 {
         .iter()
         .filter(|load| load.running)
         .map(|load| {
-            i128::from(load.cpu_millicores.max(0))
+            let compute = (i128::from(load.cpu_millicores.max(0))
                 * 1_024
                 * i128::from(facts.cpu_nano_eur_per_vcpu_hour)
                 + i128::from(load.memory_mib.max(0))
                     * 1_000
-                    * i128::from(facts.memory_nano_eur_per_gib_hour)
+                    * i128::from(facts.memory_nano_eur_per_gib_hour))
+                * load.compute_multiplier_bps.max(0)
+                / BASIS_POINTS_FULL;
+            compute
                 + i128::from(load.disk_gib.max(0))
                     * SIZE_DENOMINATOR
                     * i128::from(facts.disk_nano_eur_per_gib_hour)
@@ -387,6 +404,7 @@ mod tests {
             cpu_millicores: 2_000,
             memory_mib: 8_192,
             disk_gib: 10,
+            compute_multiplier_bps: BASIS_POINTS_FULL,
         }
     }
     const HOURLY: i64 = 2 * 43_800_000 + 8 * 14_100_000 + 10 * 87_000;
@@ -775,6 +793,11 @@ mod tests {
         price_sandbox(&facts(), &mut row);
         assert_eq!(row.hourly_rate, "$0.14487/h");
         assert_eq!(row.cost, "$0.43461");
+        // Same shape on gvisor: 50% off compute ($0.07200/h) + full disk ($0.00087/h) = $0.07287/h.
+        row.isolation_tier = "gvisor";
+        price_sandbox(&facts(), &mut row);
+        assert_eq!(row.hourly_rate, "$0.07287/h");
+        assert_eq!(row.cost, "$0.21861");
         // Never run: nothing spent, at the same rate.
         let mut fresh = crate::environment_connect::environment_row(
             codewire_proto::codewire::v1::Environment {
