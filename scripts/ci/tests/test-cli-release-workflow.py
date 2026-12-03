@@ -1454,12 +1454,12 @@ def check_dry_run(text, release):
     # chooses, with main's own checkout, the commit every later job builds:
     # main's head, or the earlier main commit a dispatch names.
     guard_steps = steps(guard)
-    need("    runs-on: " + UNTRUSTED_LIGHT + "\n" in guard and len(guard_steps) == 3
+    need("    runs-on: " + UNTRUSTED_LIGHT + "\n" in guard and len(guard_steps) == 4
          and guard_steps[0][0] == "Refuse anything but protected main"
          and "[ \"$GITHUB_REF\" = 'refs/heads/main' ]" in guard_steps[0][1]
          and "[ \"$GITHUB_REF_NAME\" = 'main' ]" in guard_steps[0][1] and not re.search(r"^\s+if:", guard, re.M),
          "the dry run does not refuse every ref but main before the protected builders")
-    need(len(guard_steps) == 3 and "actions-checkout" in guard_steps[1][0]
+    need(len(guard_steps) == 4 and "actions-checkout" in guard_steps[1][0]
          and "          fetch-depth: 0\n" in guard_steps[1][1] and "ref:" not in guard_steps[1][1]
          and "        id: source\n" in guard_steps[2][1]
          and "          DISPATCH_SOURCE_SHA: ${{ github.event.inputs.source_sha }}\n" in guard_steps[2][1]
@@ -1467,6 +1467,11 @@ def check_dry_run(text, release):
          in guard_steps[2][1]
          and "      source_sha: ${{ steps.source.outputs.source_sha }}\n" in guard,
          "the dry run does not choose its commit with the checked-in rule from main's own checkout")
+    need("          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}\n" in guard_steps[3][1]
+         and '[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]' in guard_steps[3][1]
+         and 'python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$SOURCE_SHA"'
+         in guard_steps[3][1],
+         "a dispatched dry run does not fail fast on a stale or incomplete workspace image pin")
     # The skipped walk's reason reads no source: it checks out nothing and
     # runs on the untrusted light runner, only when no runtime was built.
     say = blocks.get("say-no-mac-walk", "")
@@ -1978,6 +1983,9 @@ DRY_RUN_MUTATIONS = {
     "guard takes the dispatched source unchecked": lambda t: t.replace(
         "        run: scripts/ci/select/dispatch-source.sh .gitea/workflows/cw-release-dry-run.yaml",
         '        run: echo "source_sha=$DISPATCH_SOURCE_SHA" >> "$GITHUB_OUTPUT"', 1),
+    "dispatched dry run skips workspace pin freshness check": lambda t: t.replace(
+        '            python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$SOURCE_SHA"\n',
+        '            true\n', 1),
     "dry-run Linux cw builds main's head": lambda t: in_job(
         t, "build-linux-musl", f"          ref: {DRY_RUN_SOURCE}\n", ""),
     "dry-run signing checks out main's head": lambda t: in_job(

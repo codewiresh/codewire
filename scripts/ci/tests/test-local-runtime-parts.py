@@ -632,6 +632,10 @@ class GuestRootBuilderTest(unittest.TestCase):
             (["--output", "relative.cpio"], "--output must be an absolute path"),
             (["--output", str(base / "missing/initramfs.cpio")], "output parent does not exist"),
             (["--output", str(files["runc"])], "output already exists"),
+            (["--cargo-cache", "relative-cache", "--output", str(base / "initramfs.cpio")],
+             "--cargo-cache must be an absolute path"),
+            (["--cargo-cache", str(files["runc"]), "--output", str(base / "initramfs.cpio")],
+             "--cargo-cache is not a regular directory"),
             (["--output", str(base / "initramfs.cpio")], "no --rust-std is the pinned aarch64-unknown-linux-musl tarball"),
         ):
             result = subprocess.run(["bash", script, *args, *extra], capture_output=True, text=True,
@@ -665,9 +669,14 @@ class CwRuntimeBuilderTest(unittest.TestCase):
         # producer that never passes CODEWIRE_LOCAL_RUNTIME to the build.
         self.assertIn('cargo-zigbuild --version \\"\\$ZIGBUILD\\"', script)
         self.assertIn("cargo install --locked ", script)
+        self.assertIn('actual_zigbuild=\\"\\$(\\"\\$ZIGBUILD_TOOLS/bin/cargo-zigbuild\\" --version)\\"', script)
         self.assertIn("scripts/dev/build-native-managed-agent.py", script)
         self.assertIn("check-cw-runtime", script)
         self.assertNotIn("CODEWIRE_LOCAL_RUNTIME=", script)
+        orchestrator = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
+        self.assertIn("prepare_rust_cache\n", orchestrator)
+        self.assertIn('--cargo-cache "$work/rust-cache/cargo-home"', orchestrator)
+        self.assertIn('--zigbuild-tools "$work/rust-cache/tools"', orchestrator)
         producer = (ROOT / "scripts/dev/build-native-managed-agent.py").read_text()
         self.assertNotIn("os.environ.copy()", producer)
         self.assertIn('"PATH": path,', producer)
@@ -696,6 +705,14 @@ class CwRuntimeBuilderTest(unittest.TestCase):
             ([*good, "--output", str(base / "missing/cw")], "output parent does not exist"),
             ([*good, "--output", str(inside / "cw-runtime-test-output")], "inside the checkout and not git-ignored"),
             ([*good, "--jobs", "16", "--output", str(base / "cw")], "--jobs must be 1 to 8"),
+            ([*good, "--cargo-cache", "relative-cache", "--output", str(base / "cw")],
+             "--cargo-cache must be an absolute path"),
+            ([*good, "--cargo-cache", str(files["zig.tar.xz"]), "--output", str(base / "cw")],
+             "--cargo-cache is not a regular directory"),
+            ([*good, "--zigbuild-tools", "relative-tools", "--output", str(base / "cw")],
+             "--zigbuild-tools must be an absolute path"),
+            ([*good, "--zigbuild-tools", str(base), "--output", str(base / "cw")],
+             "--zigbuild-tools does not contain bin/cargo-zigbuild"),
             ([*good, "--output", str(base / "cw")], "no --rust-std is the pinned aarch64-unknown-linux-musl tarball"),
         ):
             result = subprocess.run(["bash", script, *args], capture_output=True, text=True, check=False,

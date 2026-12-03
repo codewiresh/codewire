@@ -66,10 +66,13 @@ set -euo pipefail
 printf '%s\n' "$*" >>"${FAKE_COPY_CALLS:?}"
 call=1
 if [ -n "${FAKE_COPY_COUNTER:-}" ]; then
-  if [ -s "$FAKE_COPY_COUNTER" ]; then
-    call="$(( $(<"$FAKE_COPY_COUNTER") + 1 ))"
-  fi
-  printf '%s\n' "$call" >"$FAKE_COPY_COUNTER"
+  {
+    flock 9
+    if [ -s "$FAKE_COPY_COUNTER" ]; then
+      call="$(( $(<"$FAKE_COPY_COUNTER") + 1 ))"
+    fi
+    printf '%s\n' "$call" >"$FAKE_COPY_COUNTER"
+  } 9>"${FAKE_COPY_COUNTER}.lock"
 fi
 [ "${FAKE_COPY_FAIL_AT:-}" != "$call" ] || exit 1
 EOF
@@ -203,14 +206,29 @@ python3 "$ROOT/scripts/ci/images/image-bundle.py" create \
 mapfile -t runtime_copy_calls <"$FAKE_COPY_CALLS"
 [[ "${#runtime_copy_calls[@]}" -eq 5 ]] ||
   fail 'runtime bundle did not perform exactly five immutable copy operations'
-for index in "${!runtime_copy_calls[@]}"; do
-  family=(dashboard derp daemon services mesh)
-  expected_source="registry.example.invalid/codewire/${family[$index]}@$expected_digest"
-  expected_target="ghcr.io/codewiresh/${family[$index]}"
-  [[ "${runtime_copy_calls[$index]}" == "$expected_source $expected_target $source_sha" ]] ||
-    fail "runtime bundle copy order or source identity changed at ${family[$index]}"
-  grep -qxF "${family[$index]}_ghcr_public_ref=$expected_target@$expected_digest" \
-    "$GITHUB_OUTPUT" || fail "runtime bundle omitted ${family[$index]} output"
+for family in dashboard derp daemon services mesh; do
+  expected_source="registry.example.invalid/codewire/${family}@$expected_digest"
+  expected_target="ghcr.io/codewiresh/${family}"
+  grep -qxF "$expected_source $expected_target $source_sha" "$FAKE_COPY_CALLS" ||
+    fail "runtime bundle copy source or target identity changed at ${family}"
+  grep -qxF "${family}_ghcr_public_ref=$expected_target@$expected_digest" \
+    "$GITHUB_OUTPUT" || fail "runtime bundle omitted ${family} output"
+done
+
+: >"$FAKE_HARBOR_FETCH_CALLS"
+: >"$FAKE_GHCR_FETCH_CALLS"
+: >"$FAKE_COPY_CALLS"
+: >"$FAKE_COPY_COUNTER"
+: >"$FAKE_SKOPEO_CALLS"
+: >"$GITHUB_OUTPUT"
+"$PUBLISH_IMAGE" --runtime-bundle "$runtime_bundle" v1.2.3
+[[ "$(wc -l <"$FAKE_COPY_CALLS")" -eq 5 ]] ||
+  fail 'release runtime bundle did not perform exactly five copy operations'
+for family in dashboard derp daemon services mesh; do
+  expected_source="registry.example.invalid/codewire/${family}@$expected_digest"
+  expected_target="ghcr.io/codewiresh/${family}"
+  grep -qxF "$expected_source $expected_target $source_sha v1.2.3" "$FAKE_COPY_CALLS" ||
+    fail "release runtime bundle omitted release tag for ${family}"
 done
 
 : >"$FAKE_HARBOR_FETCH_CALLS"
@@ -291,14 +309,16 @@ fi
 mapfile -t pair_copy_calls <"$FAKE_COPY_CALLS"
 [[ "${#pair_copy_calls[@]}" -eq 4 ]] ||
   fail 'support pair does not perform exactly four ordered copy operations'
-[[ "${pair_copy_calls[0]}" == "$base_source_ref $base_repository $source_sha" ]] ||
-  fail 'support base immutable tag is not staged first'
-[[ "${pair_copy_calls[1]}" == "$workspace_source_ref $workspace_repository $source_sha" ]] ||
-  fail 'support workspace immutable tag is not staged second'
-[[ "${pair_copy_calls[2]}" == "$base_source_ref $base_repository latest" ]] ||
+immutable_pair_calls="$(printf '%s\n' "${pair_copy_calls[0]}" "${pair_copy_calls[1]}")"
+latest_pair_calls="$(printf '%s\n' "${pair_copy_calls[2]}" "${pair_copy_calls[3]}")"
+grep -qxF "$base_source_ref $base_repository $source_sha" <<<"$immutable_pair_calls" ||
+  fail 'support base immutable tag is not staged before latest aliases'
+grep -qxF "$workspace_source_ref $workspace_repository $source_sha" <<<"$immutable_pair_calls" ||
+  fail 'support workspace immutable tag is not staged before latest aliases'
+grep -qxF "$base_source_ref $base_repository latest" <<<"$latest_pair_calls" ||
   fail 'support base latest alias moved before both immutable tags verified'
-[[ "${pair_copy_calls[3]}" == "$workspace_source_ref $workspace_repository latest" ]] ||
-  fail 'support workspace latest alias ordering changed'
+grep -qxF "$workspace_source_ref $workspace_repository latest" <<<"$latest_pair_calls" ||
+  fail 'support workspace latest alias moved before both immutable tags verified'
 mapfile -t pair_skopeo_calls <"$FAKE_SKOPEO_CALLS"
 [[ "${pair_skopeo_calls[0]}" == '--check' ]] ||
   fail 'support publisher omitted the Skopeo runtime preflight'
@@ -320,11 +340,28 @@ grep -qxF "workspace_ghcr_public_ref=$workspace_repository@$workspace_digest" \
 : >"$GITHUB_OUTPUT"
 "$PUBLISH_IMAGE" --earlier-support-pair "$base_source_ref" "$workspace_source_ref" \
   "$source_sha"
-[[ "$(<"$FAKE_COPY_CALLS")" == "$base_source_ref $base_repository $source_sha
-$workspace_source_ref $workspace_repository $source_sha" ]] ||
-  fail 'an earlier commit'"'"'s support pair did not get exactly its immutable tags'
+[[ "$(wc -l <"$FAKE_COPY_CALLS")" -eq 2 ]] ||
+  fail 'an earlier commit'"'"'s support pair did not perform two copy operations'
+grep -qxF "$base_source_ref $base_repository $source_sha" "$FAKE_COPY_CALLS" ||
+  fail 'an earlier commit'"'"'s support base did not get its immutable tag'
+grep -qxF "$workspace_source_ref $workspace_repository $source_sha" "$FAKE_COPY_CALLS" ||
+  fail 'an earlier commit'"'"'s support workspace did not get its immutable tag'
 grep -qxF "workspace_ghcr_public_ref=$workspace_repository@$workspace_digest" \
   "$GITHUB_OUTPUT" || fail 'earlier support workspace immutable receipt is absent'
+
+: >"$FAKE_GHCR_FETCH_CALLS"
+: >"$FAKE_COPY_CALLS"
+: >"$FAKE_COPY_COUNTER"
+: >"$FAKE_SKOPEO_CALLS"
+: >"$GITHUB_OUTPUT"
+"$PUBLISH_IMAGE" --earlier-support-pair "$base_source_ref" "$workspace_source_ref" \
+  "$source_sha" v1.2.3
+[[ "$(wc -l <"$FAKE_COPY_CALLS")" -eq 2 ]] ||
+  fail 'release earlier support pair did not perform two copy operations'
+grep -qxF "$base_source_ref $base_repository $source_sha v1.2.3" "$FAKE_COPY_CALLS" ||
+  fail 'release earlier support base omitted the release tag'
+grep -qxF "$workspace_source_ref $workspace_repository $source_sha v1.2.3" "$FAKE_COPY_CALLS" ||
+  fail 'release earlier support workspace omitted the release tag'
 
 for unavailable_repository in "$base_repository" "$workspace_repository"; do
   : >"$FAKE_GHCR_FETCH_CALLS"

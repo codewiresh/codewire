@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit one canonical, log-transported receipt for successful PR verification."""
+"""Emit one canonical, log-transported receipt for successful PR or merge-queue verification."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ RECEIPT_SCHEMA = "codewire.ci-verification-receipt/v1"
 PREFIX = "CODEWIRE_CI_VERIFICATION_RECEIPT="
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 POSITIVE_RE = re.compile(r"^[1-9][0-9]*$")
+MQ_REF_RE = re.compile(r"^refs/heads/mq/[0-9A-Za-z._-]+$")
 
 
 class ReceiptError(RuntimeError):
@@ -45,34 +46,47 @@ def run_attempt(env: Mapping[str, str]) -> int:
 
 
 def build_receipt(env: Mapping[str, str]) -> dict[str, object]:
-    if require(env, "GITHUB_EVENT_NAME") != "pull_request":
-        raise ReceiptError("verification receipts are emitted only for pull requests")
+    event = require(env, "GITHUB_EVENT_NAME")
     repository = require(env, "GITHUB_REPOSITORY", re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
-    pr_number = require(env, "CODEWIRE_PR_NUMBER", POSITIVE_RE)
     base_commit = require(env, "CODEWIRE_BASE_COMMIT", HEX40_RE)
     head_commit = require(env, "CODEWIRE_HEAD_COMMIT", HEX40_RE)
     head_tree = require(env, "CODEWIRE_HEAD_TREE", HEX40_RE)
     if head_commit != require(env, "GITHUB_SHA", HEX40_RE):
         raise ReceiptError("receipt head does not equal the workflow head")
     require(env, "VERIFICATION_SELECTION", SELECTION_RE)
-
-    return {
-        "schema": RECEIPT_SCHEMA,
-        "repository": repository,
-        "event": "pull_request",
-        "pull_request": int(pr_number),
-        "workflow_path": f"ci.yaml@refs/pull/{pr_number}/head",
-        "run": {
-            "id": int(require(env, "GITHUB_RUN_ID", POSITIVE_RE)),
-            "attempt": run_attempt(env),
-            "job": "Required verification",
-        },
-        "source": {
-            "base_commit": base_commit,
-            "head_commit": head_commit,
-            "head_tree": head_tree,
-        },
+    run_info = {
+        "id": int(require(env, "GITHUB_RUN_ID", POSITIVE_RE)),
+        "attempt": run_attempt(env),
+        "job": "Required verification",
     }
+    source_info = {
+        "base_commit": base_commit,
+        "head_commit": head_commit,
+        "head_tree": head_tree,
+    }
+    if event == "pull_request":
+        pr_number = require(env, "CODEWIRE_PR_NUMBER", POSITIVE_RE)
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "repository": repository,
+            "event": "pull_request",
+            "pull_request": int(pr_number),
+            "workflow_path": f"ci.yaml@refs/pull/{pr_number}/head",
+            "run": run_info,
+            "source": source_info,
+        }
+    if event == "push":
+        ref = require(env, "GITHUB_REF", MQ_REF_RE)
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "repository": repository,
+            "event": "push",
+            "ref": ref,
+            "workflow_path": f"ci.yaml@{ref}",
+            "run": run_info,
+            "source": source_info,
+        }
+    raise ReceiptError("verification receipts are emitted only for pull requests and merge-queue batches")
 
 
 def encode_receipt(receipt: dict[str, object]) -> str:

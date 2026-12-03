@@ -192,6 +192,18 @@ jobs:
           DISPATCH_SOURCE_SHA: ${{ github.event.inputs.source_sha }}
         run: scripts/ci/select/dispatch-source.sh .gitea/workflows/cw-release-dry-run.yaml
 
+      # A dispatched dry run verifies a release candidate. Fail here in seconds
+      # if the candidate's workspace image pin is stale or lacks arm64, instead
+      # of spending ~50 minutes building a candidate deploy-prod will refuse.
+      - name: Require a fresh multi-platform workspace image pin for a dispatched release candidate
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$SOURCE_SHA"
+          fi
+
   superseded:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
     # Only the newest queued commit needs the protected builders and the

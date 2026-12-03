@@ -11,8 +11,8 @@ readonly source_pattern="^${HARBOR_HOST//./\\.}/codewire/(dashboard|derp|daemon|
 usage() {
   echo "Usage: $0 SOURCE_DIGEST_REF GHCR_REPOSITORY TAG [TAG...]" >&2
   echo "       $0 --support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA" >&2
-  echo "       $0 --earlier-support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA" >&2
-  echo "       $0 --runtime-bundle IMAGE_BUNDLE" >&2
+  echo "       $0 --earlier-support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA [TAG...]" >&2
+  echo "       $0 --runtime-bundle IMAGE_BUNDLE [TAG...]" >&2
   exit 2
 }
 
@@ -20,10 +20,14 @@ support_pair=false
 move_latest=false
 runtime_bundle=false
 runtime_entries=()
+runtime_extra_tags=()
+support_extra_tags=()
 if [ "${1:-}" = --runtime-bundle ]; then
-  [ "$#" -eq 2 ] || usage
+  [ "$#" -ge 2 ] || usage
   runtime_bundle=true
   bundle_file="$2"
+  shift 2
+  runtime_extra_tags=("$@")
   bundle_tool="$ROOT/scripts/ci/images/image-bundle.py"
   [[ -x "$bundle_tool" && -f "$bundle_file" && ! -L "$bundle_file" ]] || {
     echo 'Runtime bundle must be a regular nonsymlink file and the validator must be executable' >&2
@@ -51,14 +55,20 @@ if [ "${1:-}" = --runtime-bundle ]; then
     fi
   done
 elif [ "${1:-}" = --support-pair ] || [ "${1:-}" = --earlier-support-pair ]; then
-  [ "$#" -eq 4 ] || usage
+  if [ "$1" = --support-pair ]; then
+    [ "$#" -eq 4 ] || usage
+  else
+    [ "$#" -ge 4 ] || usage
+  fi
   support_pair=true
   # Main's own commit moves latest; an earlier main commit's pair, built for
-  # a release, gets only its own tag.
+  # a release, gets only its own tags.
   [ "$1" = --earlier-support-pair ] || move_latest=true
   base_source_ref="$2"
   workspace_source_ref="$3"
   source_sha="$4"
+  shift 4
+  support_extra_tags=("$@")
   [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "Support image source must be an exact Git object ID" >&2
     exit 1
@@ -161,34 +171,98 @@ verify_anonymous_digest() {
   printf 'Anonymous GHCR digest accepted: %s\n' "$public_ref"
 }
 
+run_parallel_copies() {
+  local batch="$1"
+  shift
+  local pids=() index rc failed=0
+  local -a specs=("$@")
+  for index in "${!specs[@]}"; do
+    local -a copy_args=()
+    IFS=$'\t' read -r -a copy_args <<<"${specs[$index]}"
+    (
+      GITHUB_OUTPUT='' copy_image "${copy_args[@]}" \
+        >"$work/${batch}-copy.${index}.out" 2>"$work/${batch}-copy.${index}.err"
+    ) &
+    pids+=("$!")
+  done
+  for index in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[$index]}" || rc=$?
+    [ -s "$work/${batch}-copy.${index}.out" ] && cat "$work/${batch}-copy.${index}.out"
+    [ -s "$work/${batch}-copy.${index}.err" ] && cat "$work/${batch}-copy.${index}.err" >&2
+    if [ "$rc" -ne 0 ]; then
+      failed=1
+    fi
+  done
+  [ "$failed" -eq 0 ] || exit 1
+}
+
+run_parallel_verifications() {
+  local batch="$1"
+  shift
+  local pids=() index rc failed=0 public_ref expected
+  local -a specs=("$@")
+  for index in "${!specs[@]}"; do
+    IFS=$'\t' read -r public_ref expected <<<"${specs[$index]}"
+    (
+      verify_anonymous_digest "$public_ref" "$expected" \
+        >"$work/${batch}-verify.${index}.out" 2>"$work/${batch}-verify.${index}.err"
+    ) &
+    pids+=("$!")
+  done
+  for index in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[$index]}" || rc=$?
+    [ -s "$work/${batch}-verify.${index}.out" ] && cat "$work/${batch}-verify.${index}.out"
+    [ -s "$work/${batch}-verify.${index}.err" ] && cat "$work/${batch}-verify.${index}.err" >&2
+    if [ "$rc" -ne 0 ]; then
+      failed=1
+    fi
+  done
+  [ "$failed" -eq 0 ] || exit 1
+}
+
+encode_copy_spec() {
+  local source_ref="$1" repository="$2"
+  shift 2
+  printf '%s\t%s' "$source_ref" "$repository"
+  if [ "$#" -gt 0 ]; then
+    printf '\t%s' "$@"
+  fi
+}
+
 if [ "$runtime_bundle" = true ]; then
   runtime_public_refs=()
   runtime_digests=()
   runtime_families=()
+  runtime_copy_specs=()
+  runtime_verify_specs=()
   for entry in "${runtime_entries[@]}"; do
     IFS=$'\t' read -r runtime_family runtime_source_ref <<<"$entry"
     runtime_repository="ghcr.io/codewiresh/$runtime_family"
     runtime_digest="${runtime_source_ref##*@}"
-    copy_image "$runtime_source_ref" "$runtime_repository" "$runtime_source_sha"
+    runtime_copy_specs+=("$(encode_copy_spec "$runtime_source_ref" "$runtime_repository" "$runtime_source_sha" "${runtime_extra_tags[@]}")")
     runtime_families+=("$runtime_family")
     runtime_public_refs+=("$runtime_repository@$runtime_digest")
     runtime_digests+=("$runtime_digest")
+    runtime_verify_specs+=("$(printf '%s\t%s' "$runtime_repository@$runtime_digest" "$runtime_digest")")
   done
+
+  run_parallel_copies runtime "${runtime_copy_specs[@]}"
 
   for token_file in "$harbor_username_file" "$harbor_password_file" \
       "$ghcr_username_file" "$ghcr_token_file"; do
     shred -u "$token_file" 2>/dev/null || rm -f "$token_file"
   done
 
-  for index in "${!runtime_public_refs[@]}"; do
-    verify_anonymous_digest \
-      "${runtime_public_refs[$index]}" "${runtime_digests[$index]}"
-    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  run_parallel_verifications runtime "${runtime_verify_specs[@]}"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    for index in "${!runtime_public_refs[@]}"; do
       printf '%s_ghcr_public_ref=%s\n' \
         "${runtime_families[$index]}" "${runtime_public_refs[$index]}" \
         >>"$GITHUB_OUTPUT"
-    fi
-  done
+    done
+  fi
   exit 0
 fi
 
@@ -196,14 +270,19 @@ if [ "$support_pair" = true ]; then
   base_public_ref="$base_repository@$base_digest"
   workspace_public_ref="$workspace_repository@$workspace_digest"
 
-  copy_image "$base_source_ref" "$base_repository" "$source_sha"
-  verify_anonymous_digest "$base_public_ref" "$base_digest"
-  copy_image "$workspace_source_ref" "$workspace_repository" "$source_sha"
-  verify_anonymous_digest "$workspace_public_ref" "$workspace_digest"
+  # Stage and anonymously verify both immutable tags before any latest alias
+  # can move.
+  run_parallel_copies pair-immutable \
+    "$(encode_copy_spec "$base_source_ref" "$base_repository" "$source_sha" "${support_extra_tags[@]}")" \
+    "$(encode_copy_spec "$workspace_source_ref" "$workspace_repository" "$source_sha" "${support_extra_tags[@]}")"
+  run_parallel_verifications pair-immutable \
+    "$(printf '%s\t%s' "$base_public_ref" "$base_digest")" \
+    "$(printf '%s\t%s' "$workspace_public_ref" "$workspace_digest")"
 
   if [ "$move_latest" = true ]; then
-    copy_image "$base_source_ref" "$base_repository" latest
-    copy_image "$workspace_source_ref" "$workspace_repository" latest
+    run_parallel_copies pair-latest \
+      "$(printf '%s\t%s\tlatest' "$base_source_ref" "$base_repository")" \
+      "$(printf '%s\t%s\tlatest' "$workspace_source_ref" "$workspace_repository")"
   fi
 
   for token_file in "$harbor_username_file" "$harbor_password_file" \
@@ -212,8 +291,9 @@ if [ "$support_pair" = true ]; then
   done
 
   if [ "$move_latest" = true ]; then
-    verify_anonymous_digest "$base_repository:latest" "$base_digest"
-    verify_anonymous_digest "$workspace_repository:latest" "$workspace_digest"
+    run_parallel_verifications pair-latest \
+      "$(printf '%s\t%s' "$base_repository:latest" "$base_digest")" \
+      "$(printf '%s\t%s' "$workspace_repository:latest" "$workspace_digest")"
   fi
 
   if [ -n "${GITHUB_OUTPUT:-}" ]; then

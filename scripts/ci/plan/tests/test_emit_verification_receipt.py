@@ -79,6 +79,26 @@ class ReceiptEmitterTests(unittest.TestCase):
         with self.assertRaisesRegex(emitter.ReceiptError, "workflow head"):
             emitter.build_receipt(env)
 
+    def test_merge_queue_push_emits_canonical_receipt(self) -> None:
+        env = environment()
+        del env["CODEWIRE_PR_NUMBER"]
+        env["GITHUB_EVENT_NAME"] = "push"
+        env["GITHUB_REF"] = "refs/heads/mq/1796317020972"
+        receipt = emitter.build_receipt(env)
+        self.assertEqual(receipt["event"], "push")
+        self.assertEqual(receipt["ref"], "refs/heads/mq/1796317020972")
+        self.assertEqual(receipt["workflow_path"], "ci.yaml@refs/heads/mq/1796317020972")
+        self.assertEqual(receipt["source"], {"base_commit": BASE, "head_commit": HEAD, "head_tree": TREE})
+
+    def test_non_merge_queue_push_is_refused(self) -> None:
+        for ref in ("refs/heads/main", "refs/heads/feature", "refs/heads/mq/bad/branch", ""):
+            env = environment()
+            del env["CODEWIRE_PR_NUMBER"]
+            env["GITHUB_EVENT_NAME"] = "push"
+            env["GITHUB_REF"] = ref
+            with self.assertRaisesRegex(emitter.ReceiptError, "GITHUB_REF"):
+                emitter.build_receipt(env)
+
 
 if __name__ == "__main__":
     unittest.main()

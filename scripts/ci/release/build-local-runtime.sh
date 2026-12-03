@@ -297,7 +297,7 @@ kernel_build() {
   recipe="$(python3 "$parts" recipe --part "$part")"
   mkdir -m 0700 "$work/$part-build"
   "$release_dir/build-runtime-kernel.sh" --arch "$arch" --source "$linux_source" --bc "$work/bc" \
-    --output "$work/$part-build/kernel" --jobs "${LOCAL_RUNTIME_JOBS:-4}" ${shared[@]+"${shared[@]}"}
+    --output "$work/$part-build/kernel" --jobs "${LOCAL_RUNTIME_JOBS:-4}" ${job_container_args[@]+"${job_container_args[@]}"}
   mkdir -m 0700 "$dir"
   outputs "$part" "$work/$part-build/kernel" "$dir"
   record "$part" "$recipe" "$dir" "$records"
@@ -321,6 +321,44 @@ side_by_side() {
   [ "$failed" = 0 ] || die "a part built side by side failed; its lines above say which"
 }
 
+# Fetch workspace Cargo dependencies and compile the pinned cargo-zigbuild once
+# inside the pinned Rust image so both target chains reuse them read-only
+# instead of repeating cargo-zigbuild compilation and four crates.io fetches.
+prepare_rust_cache() {
+  local prep="$work/rust-cache" image zigbuild uid gid started
+  image="$(pin guest_root_builder image)"
+  zigbuild="$(pin cw_runtime_builder cargo_zigbuild)"
+  uid="$(id -u)" gid="$(id -g)"
+  mkdir -m 0700 "$prep"
+  # shellcheck disable=SC2016 # expanded inside the container
+  local inner='
+set -euo pipefail
+groupadd -g "$BUILD_GID" builder 2>/dev/null || true
+getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
+mkdir "$PREP/cargo-home" "$PREP/home" "$PREP/tools"
+chown "$BUILD_UID:$BUILD_GID" "$PREP/cargo-home" "$PREP/home" "$PREP/tools"
+exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
+  env HOME="$PREP/home" CARGO_HOME="$PREP/cargo-home" \
+  bash -c "
+set -euo pipefail
+cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
+cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$PREP/tools\"
+"
+'
+  # shellcheck source=scripts/ci/release/runtime-container.sh
+  . "$release_dir/runtime-container.sh"
+  runtime_container_mounts "${LOCAL_RUNTIME_JOB_CONTAINER:-}" "$root" -- "$prep" ||
+    die "the shared Rust cache paths cannot be mounted"
+  cpu_slice_docker_args
+  started="$(date +%s)"
+  docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
+    -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$root" -e PREP="$prep" \
+    -e ZIGBUILD="$zigbuild" -e JOBS="${LOCAL_RUNTIME_JOBS:-4}" \
+    -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
+    "$image" bash -c "$inner" || die "shared Cargo cache and cargo-zigbuild preparation failed"
+  log "prepared shared Cargo cache and cargo-zigbuild in $(( $(date +%s) - started ))s"
+}
+
 # The TARGET guest root at FILE: the sealed probe built twice, with the pinned
 # Alpine BusyBox and official runc, in the pinned Rust container (not on the
 # runner's sealed toolchain).
@@ -333,7 +371,8 @@ guest_root() {
     die "the $target BusyBox package holds no $member"
   "$release_dir/build-runtime-guest-root.sh" --target "$target" --busybox "$work/busybox-$target/$member" \
     --runc "$work/runc-$target" "${rust_std[@]}" --protoc-zip "$work/protoc.zip" \
-    --output "$file" ${shared[@]+"${shared[@]}"}
+    --cargo-cache "$work/rust-cache/cargo-home" \
+    --output "$file" ${job_container_args[@]+"${job_container_args[@]}"}
 }
 
 # The sealed TARGET cw runtime in DIR, a cw of the release version built from
@@ -342,8 +381,9 @@ cw_runtime() {
   local target="$1" dir="$2"
   log "building the $target cw runtime"
   "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
-    --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" --output "$dir" \
-    --jobs "${LOCAL_RUNTIME_JOBS:-4}" ${shared[@]+"${shared[@]}"}
+    --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
+    --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
+    --output "$dir" --jobs "${LOCAL_RUNTIME_JOBS:-4}" ${job_container_args[@]+"${job_container_args[@]}"}
 }
 
 # The two targets' guest roots and sealed cw runtimes, one chain per target.
@@ -359,8 +399,8 @@ x86_64-parts() {
 }
 
 linux() {
-  shared=()
-  [ -z "${LOCAL_RUNTIME_JOB_CONTAINER:-}" ] || shared=(--job-container "$LOCAL_RUNTIME_JOB_CONTAINER")
+  job_container_args=()
+  [ -z "${LOCAL_RUNTIME_JOB_CONTAINER:-}" ] || job_container_args=(--job-container "$LOCAL_RUNTIME_JOB_CONTAINER")
   # The slow parts first: with LOCAL_RUNTIME_NO_BUILD a miss stops here.
   kernels_missing=()
   linux_target=true
@@ -396,7 +436,9 @@ linux() {
     side_by_side "${kernels_missing[@]/#/kernel-}"
   fi
   # Each target's guest root and cw runtime, beside the other target's, or
-  # the Linux x86_64 target's alone.
+  # the Linux x86_64 target's alone. Prepare the Cargo cache and cargo-zigbuild
+  # once first so the target chains reuse them read-only.
+  prepare_rust_cache
   if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
     side_by_side x86_64-parts

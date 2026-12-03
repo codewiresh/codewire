@@ -152,26 +152,187 @@ if [ -n "$merge_head_parent" ]; then
     || fallback 'canonical-merge-head-mismatch'
 fi
 
+canonical_tree="$(git rev-parse "${canonical_sha}^{tree}")" \
+  || fallback 'canonical-tree-unavailable'
+
+read_required_job_receipt() {
+  local run_id="$1" expected_head="$2" jobs_file="$3" log_file="$4" out_file="$5"
+  api_get "/actions/runs/${run_id}/jobs?page=1&limit=100" "$jobs_file" || {
+    receipt_failure='tested-run-jobs-unavailable'
+    return 1
+  }
+  local required_job
+  if ! required_job="$(jq -cer --arg head "$expected_head" --argjson run "$run_id" '
+      def bounded_jobs:
+        if type == "array" then
+          select(length <= 100)
+        elif type == "object"
+            and (.jobs | type == "array")
+            and (.total_count | type == "number" and . >= 0 and . <= 100)
+            and (.total_count == (.jobs | length)) then
+          .jobs
+        else
+          empty
+        end;
+      bounded_jobs
+      | [
+          .[]
+          | select(
+              .name == "Required verification"
+              and (.head_sha // $head) == $head
+              and (.run_id // $run) == $run
+              and (
+                (.status == "completed" and .conclusion == "success")
+                or (.status == "success" and (.conclusion // "success") == "success")
+              )
+            )
+        ]
+      | select(length == 1)
+      | .[0]
+      | {
+          id: (.id | select(type == "number" and . > 0)),
+          attempt: ((.run_attempt // .attempt) | select(type == "number" and . > 0))
+        }
+    ' "$jobs_file")"; then
+    receipt_failure='required-verification-not-successful'
+    return 1
+  fi
+  required_job_id="$(jq -er '.id' <<<"$required_job")" || {
+    receipt_failure='required-verification-job-invalid'
+    return 1
+  }
+  run_attempt="$(jq -er '.attempt' <<<"$required_job")" || {
+    receipt_failure='tested-run-attempt-unavailable'
+    return 1
+  }
+  [[ "$required_job_id" =~ ^[1-9][0-9]*$ ]] || {
+    receipt_failure='required-verification-job-invalid'
+    return 1
+  }
+  api_get "/actions/jobs/${required_job_id}/logs" "$log_file" || {
+    receipt_failure='required-verification-log-unavailable'
+    return 1
+  }
+  mapfile -t encoded_receipts < <(
+    grep -oE 'CODEWIRE_CI_VERIFICATION_RECEIPT=[A-Za-z0-9+/=]+' "$log_file" \
+      || true
+  )
+  if [ "${#encoded_receipts[@]}" -ne 1 ]; then
+    receipt_failure='verification-receipt-count-invalid'
+    return 1
+  fi
+  local encoded_receipt="${encoded_receipts[0]#CODEWIRE_CI_VERIFICATION_RECEIPT=}"
+  if ! printf '%s' "$encoded_receipt" | base64 --decode > "$out_file" 2>/dev/null; then
+    receipt_failure='verification-receipt-encoding-invalid'
+    return 1
+  fi
+  return 0
+}
+
+# Try reusing an exact merge-queue (`refs/heads/mq/*`) CI run of this exact
+# canonical commit when the PR head itself was based on an older main. Only
+# accepted when main does not require Kind (mq/ runs omit Kind, matching PRs).
+try_mq_receipt() {
+  if [[ "${VERIFICATION_SELECTION:-}" == *'|kind|'* ]]; then
+    return 1
+  fi
+  local mq_runs_json="$tmp/mq-runs.json"
+  api_get "/actions/runs?head_sha=${canonical_sha}&workflow_id=ci.yaml&page=1&limit=100" \
+    "$mq_runs_json" || return 1
+  if ! jq -e '.total_count | type == "number" and . >= 0 and . <= 100' "$mq_runs_json" >/dev/null; then
+    return 1
+  fi
+  local mq_entry
+  if ! mq_entry="$(jq -cer --arg head "$canonical_sha" '
+      [
+        .workflow_runs[]
+        | select((.head_sha // .commit_sha) == $head)
+        | select((.event // .trigger_event) == "push")
+        | select(
+            (.status == "completed" and .conclusion == "success")
+            or (.status == "success" and (.conclusion // "success") == "success")
+          )
+        | (
+            if (.prettyref // "") | test("^mq/[0-9A-Za-z._-]+$") then
+              "refs/heads/" + .prettyref
+            elif (.path // "") | test("^ci\\.yaml@refs/heads/mq/[0-9A-Za-z._-]+$") then
+              (.path | sub("^ci\\.yaml@"; ""))
+            else
+              empty
+            end
+          ) as $mq_ref
+        | {id: (.id | select(type == "number" and . > 0)), ref: $mq_ref}
+      ]
+      | sort_by(.id)
+      | last
+      | select(type == "object")
+    ' "$mq_runs_json")"; then
+    return 1
+  fi
+  local mq_run mq_ref mq_workflow
+  mq_run="$(jq -er '.id | tostring' <<<"$mq_entry")" || return 1
+  mq_ref="$(jq -er '.ref' <<<"$mq_entry")" || return 1
+  mq_workflow="ci.yaml@${mq_ref}"
+
+  local mq_jobs="$tmp/mq-jobs.json" mq_log="$tmp/mq-required-verification.log" mq_receipt="$tmp/mq-receipt.json"
+  read_required_job_receipt "$mq_run" "$canonical_sha" "$mq_jobs" "$mq_log" "$mq_receipt" || return 1
+  if ! jq -e \
+      --arg repository "$repository" \
+      --arg ref "$mq_ref" \
+      --arg workflow "$mq_workflow" \
+      --argjson run "$mq_run" \
+      --argjson attempt "$run_attempt" \
+      --arg base "$parent_sha" \
+      --arg head "$canonical_sha" \
+      --arg tree "$canonical_tree" '
+        select(type == "object")
+        | select(.schema == "codewire.ci-verification-receipt/v1")
+        | select(.repository == $repository and .event == "push")
+        | select(.ref == $ref and .workflow_path == $workflow)
+        | select(.run == {id: $run, attempt: $attempt, job: "Required verification"})
+        | select(.source == {base_commit: $base, head_commit: $head, head_tree: $tree})
+        | select((keys | sort) == ["event", "ref", "repository", "run", "schema", "source", "workflow_path"])
+      ' "$mq_receipt" >/dev/null; then
+    return 1
+  fi
+
+  tested_head="$canonical_sha"
+  tested_run="$mq_run"
+  receipt='accepted'
+  reason='exact-tested-tree'
+  printf 'tested-tree receipt: PR #%s merge-queue %s commit %s run %s base %s tree %s accepted for %s\n' \
+    "$pr_number" "$mq_ref" "$canonical_sha" "$mq_run" "$parent_sha" "$canonical_tree" \
+    "$canonical_sha"
+  emit_outputs
+  exit 0
+}
+
+fallback_or_mq() {
+  local pr_reason="$1"
+  if try_mq_receipt; then
+    exit 0
+  fi
+  fallback "$pr_reason"
+}
+
 remote="${VERIFICATION_REMOTE:-origin}"
 git remote get-url "$remote" >/dev/null 2>&1 || fallback 'verification-remote-unavailable'
 receipt_ref="refs/tmp/tested-tree-receipt/${pr_number}"
 if ! git fetch --quiet --no-tags --force "$remote" \
     "refs/pull/${pr_number}/head:${receipt_ref}"; then
-  fallback 'tested-head-ref-unavailable'
+  fallback_or_mq 'tested-head-ref-unavailable'
 fi
 fetched_head="$(git rev-parse --verify "${receipt_ref}^{commit}" 2>/dev/null)" \
-  || fallback 'tested-head-commit-unavailable'
-[ "$fetched_head" = "$tested_head" ] || fallback 'stale-tested-head'
+  || fallback_or_mq 'tested-head-commit-unavailable'
+[ "$fetched_head" = "$tested_head" ] || fallback_or_mq 'stale-tested-head'
 
 merge_base="$(git merge-base "$tested_head" "$parent_sha" 2>/dev/null)" \
-  || fallback 'tested-base-unavailable'
-[ "$merge_base" = "$parent_sha" ] || fallback 'tested-base-parent-mismatch'
+  || fallback_or_mq 'tested-base-unavailable'
+[ "$merge_base" = "$parent_sha" ] || fallback_or_mq 'tested-base-parent-mismatch'
 
-canonical_tree="$(git rev-parse "${canonical_sha}^{tree}")" \
-  || fallback 'canonical-tree-unavailable'
 tested_tree="$(git rev-parse "${tested_head}^{tree}")" \
-  || fallback 'tested-tree-unavailable'
-[ "$canonical_tree" = "$tested_tree" ] || fallback 'tested-tree-mismatch'
+  || fallback_or_mq 'tested-tree-unavailable'
+[ "$canonical_tree" = "$tested_tree" ] || fallback_or_mq 'tested-tree-mismatch'
 
 runs_json="$tmp/runs.json"
 # Forgejo stores force-updated PR runs as pull_request_sync even though the API
@@ -210,69 +371,15 @@ if ! tested_run="$(jq -er \
     | select(type == "number" and . > 0)
     | tostring
   ' "$runs_json")"; then
-  fallback 'exact-head-run-not-successful'
+  fallback_or_mq 'exact-head-run-not-successful'
 fi
 
 jobs_json="$tmp/jobs.json"
-api_get "/actions/runs/${tested_run}/jobs?page=1&limit=100" "$jobs_json" \
-  || fallback 'tested-run-jobs-unavailable'
-
-if ! required_job="$(jq -cer --arg head "$tested_head" --argjson run "$tested_run" '
-    def bounded_jobs:
-      if type == "array" then
-        select(length <= 100)
-      elif type == "object"
-          and (.jobs | type == "array")
-          and (.total_count | type == "number" and . >= 0 and . <= 100)
-          and (.total_count == (.jobs | length)) then
-        .jobs
-      else
-        empty
-      end;
-    bounded_jobs
-    | [
-        .[]
-        | select(
-            .name == "Required verification"
-            and (.head_sha // $head) == $head
-            and (.run_id // $run) == $run
-            and (
-              (.status == "completed" and .conclusion == "success")
-              or (.status == "success" and (.conclusion // "success") == "success")
-            )
-          )
-      ]
-    | select(length == 1)
-    | .[0]
-    | {
-        id: (.id | select(type == "number" and . > 0)),
-        attempt: ((.run_attempt // .attempt) | select(type == "number" and . > 0))
-      }
-  ' "$jobs_json")"; then
-  fallback 'required-verification-not-successful'
-fi
-required_job_id="$(jq -er '.id' <<<"$required_job")" \
-  || fallback 'required-verification-job-invalid'
-run_attempt="$(jq -er '.attempt' <<<"$required_job")" \
-  || fallback 'tested-run-attempt-unavailable'
-[[ "$required_job_id" =~ ^[1-9][0-9]*$ ]] \
-  || fallback 'required-verification-job-invalid'
-
 job_log="$tmp/required-verification.log"
-api_get "/actions/jobs/${required_job_id}/logs" "$job_log" \
-  || fallback 'required-verification-log-unavailable'
-
-mapfile -t encoded_receipts < <(
-  grep -oE 'CODEWIRE_CI_VERIFICATION_RECEIPT=[A-Za-z0-9+/=]+' "$job_log" \
-    || true
-)
-[ "${#encoded_receipts[@]}" -eq 1 ] \
-  || fallback 'verification-receipt-count-invalid'
-encoded_receipt="${encoded_receipts[0]#CODEWIRE_CI_VERIFICATION_RECEIPT=}"
 receipt_json="$tmp/verification-receipt.json"
-if ! printf '%s' "$encoded_receipt" | base64 --decode > "$receipt_json" 2>/dev/null; then
-  fallback 'verification-receipt-encoding-invalid'
-fi
+receipt_failure=''
+read_required_job_receipt "$tested_run" "$tested_head" "$jobs_json" "$job_log" "$receipt_json" \
+  || fallback "$receipt_failure"
 
 if ! jq -e \
     --arg repository "$repository" \

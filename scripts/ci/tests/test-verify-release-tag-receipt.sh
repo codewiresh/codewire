@@ -199,15 +199,29 @@ case "$repo:$verb:$target" in
         ;;
       cw-release-dry-run.yaml:)
         [ "$FIXTURE_MODE" != dry_runs_unavailable ] || exit 1
-        # 901: a deferred push run, which built nothing; 902: a dispatch.
-        runs="$(run 901 push success | dry)"
-        [ "$FIXTURE_MODE" = no_dry_run ] || [ "$source_mode" = true ] || runs="$runs,$(run 902 '' success | dry)"
+        if [[ "$FIXTURE_MODE" == ancestor_dry_* ]]; then
+          if [ "$status" = success ]; then
+            if [ "$FIXTURE_MODE" = ancestor_dry_dispatch ]; then
+              runs="$(run 943 '' success "$FIXTURE_MAIN_SHA" | dry)"
+            else
+              runs="$(run 942 push success "${FIXTURE_DRY_RUN_SHA:?}" | dry)"
+            fi
+          else
+            runs="$(run 901 push success | dry)"
+          fi
+        else
+          # 901: a deferred push run, which built nothing; 902: a dispatch.
+          runs="$(run 901 push success | dry)"
+          [ "$FIXTURE_MODE" = no_dry_run ] || [ "$source_mode" = true ] || runs="$runs,$(run 902 '' success | dry)"
+        fi
         ;;
       cw-release-dry-run.yaml:workflow_dispatch)
         [ "$FIXTURE_MODE" != dry_runs_unavailable ] || exit 1
         runs=''
-        [ "$FIXTURE_MODE" = no_dry_run ] || [ "$source_mode" = true ] || runs="$(run 902 '' success | dry)"
-        [ "$source_mode" = false ] || runs="$(run 932 '' success "$source_head" | dry)"
+        if [[ "$FIXTURE_MODE" != ancestor_dry_* ]]; then
+          [ "$FIXTURE_MODE" = no_dry_run ] || [ "$source_mode" = true ] || runs="$(run 902 '' success | dry)"
+          [ "$source_mode" = false ] || runs="$(run 932 '' success "$source_head" | dry)"
+        fi
         ;;
       *) exit 2 ;;
     esac
@@ -240,11 +254,19 @@ case "$repo:$verb:$target" in
       "$(job 737 731 'Edge / Kind verification (dashboard)' success)" \
       "$(job 732 731 'Required verification' success)"
     ;;
-  codewire:view:901|codewire:view:902|codewire:view:932)
+  codewire:view:901|codewire:view:902|codewire:view:932|codewire:view:942|codewire:view:943)
     run_head="$head" run_event=''
     [ "$target" != 901 ] || run_event=push
     [ "$target" != 932 ] || run_head="$source_head"
-    if [ "$target" = 901 ]; then assemble=skipped walk=skipped; else assemble="$dry_assemble" walk="$dry_walk"; fi
+    [ "$target" != 942 ] || { run_head="${FIXTURE_DRY_RUN_SHA:?}"; run_event=push; }
+    [ "$target" != 943 ] || { run_head="$FIXTURE_MAIN_SHA"; run_event=''; }
+    if [ "$target" = 901 ]; then
+      assemble=skipped walk=skipped
+    elif [ "$FIXTURE_MODE" = ancestor_dry_mac_walk_skipped ] && { [ "$target" = 942 ] || [ "$target" = 943 ]; }; then
+      assemble=success walk=skipped
+    else
+      assemble="$dry_assemble" walk="$dry_walk"
+    fi
     printf '{"schema_version":1,"run":%s,"jobs":[%s,%s,%s,%s]}' \
       "$(run "$target" "$run_event" success "$run_head" | dry)" \
       "$(job "${target}0" "$target" 'Refuse anything but protected main' success)" \
@@ -291,10 +313,14 @@ case "$repo:$verb:$target" in
     source_lines
     printf '2026-10-24T11:00:02.0000000Z selection=|valid:v3|edge_kind|kind|complete|\r\n'
     ;;
-  codewire:logs:902|codewire:logs:932)
+  codewire:logs:902|codewire:logs:932|codewire:logs:942|codewire:logs:943)
     if [ "$job" = "${target}0" ]; then
       printf '== job %s Refuse anything but protected main (success) ==\r\n' "$job"
       [ "$target" != 932 ] || [ "$FIXTURE_MODE" = source_dry_line_missing ] || source_lines
+      if [ "$target" = 943 ]; then
+        printf '2026-10-24T11:00:01.0000000Z dispatch source: %s on main %s\r\n' \
+          "${FIXTURE_DRY_RUN_SHA:?}" "$FIXTURE_MAIN_SHA"
+      fi
       exit 0
     fi
     if [ "$job" = "${target}3" ]; then
@@ -307,7 +333,7 @@ case "$repo:$verb:$target" in
     fi
     [ "$job" = "${target}2" ] || exit 2
     printf '== job %s Assemble and verify the unsigned four-target delivery (success) ==\r\n' "$job"
-    if [ "$FIXTURE_MODE" = dry_run_superseded ]; then
+    if [ "$FIXTURE_MODE" = dry_run_superseded ] || [ "$FIXTURE_MODE" = ancestor_dry_superseded ]; then
       printf "2026-10-20T14:01:00.0000000Z main is now %s; the queued dry run of %s builds this commit's changes\r\n" \
         "$FIXTURE_MAIN_SHA" "$FIXTURE_MAIN_SHA"
     else
@@ -505,6 +531,8 @@ case "$path" in
     case "$job" in
       9020|9022|9023) run=902 ;;
       9320|9322|9323) run=932 ;;
+      9420|9422|9423) run=942 ;;
+      9430|9432|9433) run=943 ;;
       70[0-9]) run=701 ;;
       71[0-9]) run=711 ;;
       72[0-9]) run=721 ;;
@@ -786,5 +814,124 @@ done
 if grep -qF "tags: ['v*']" "$ROOT/.gitea/workflows/ci.yaml"; then
   fail 'generic CI still runs redundantly for release tags'
 fi
+
+# Ancestor dry-run reuse: when no CLI, local-runtime, or cw_release.py source
+# input changed since a green dry run (with passing Mac VM walk) on an ancestor
+# commit on main, release selection reuses that dry run instead of forcing a
+# 53-minute dry run on a dashboard/server-only hotfix (#6989).
+ancestor_repo="$TMP/ancestor-repo"
+mkdir -p "$ancestor_repo/.gitea/workflows" "$ancestor_repo/scripts/ci/release" \
+  "$ancestor_repo/crates/codewire-dashboard-web/src/routes" \
+  "$ancestor_repo/crates/codewire-cli/src" \
+  "$ancestor_repo/crates/codewire-credential-service/src/mutation" \
+  "$ancestor_repo/packages/codewire-design/src"
+git init -q -b main "$ancestor_repo"
+git -C "$ancestor_repo" config user.name 'Release Receipt Test'
+git -C "$ancestor_repo" config user.email receipt@test.invalid
+git -C "$ancestor_repo" config tag.gpgSign false
+git -C "$ancestor_repo" remote add origin https://git.example.invalid/codewire/codewire.git
+cp "$ROOT/.gitea/workflows/cw-release-dry-run.yaml" "$ancestor_repo/.gitea/workflows/cw-release-dry-run.yaml"
+cp "$ROOT/scripts/ci/release/cw_release.py" "$ancestor_repo/scripts/ci/release/cw_release.py"
+printf '[package]\nname = "codewire-dashboard-web"\n' >"$ancestor_repo/crates/codewire-dashboard-web/Cargo.toml"
+printf 'pub fn route() {}\n' >"$ancestor_repo/crates/codewire-dashboard-web/src/routes/credentials.rs"
+printf 'fn main() {}\n' >"$ancestor_repo/crates/codewire-cli/src/main.rs"
+printf 'pub const WIRE: &str = "v1";\n' >"$ancestor_repo/crates/codewire-credential-service/src/mutation/wire.rs"
+printf ':root { --gap: 1rem; }\n' >"$ancestor_repo/packages/codewire-design/src/tokens.css"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'base'
+anc_base_sha="$(git -C "$ancestor_repo" rev-parse HEAD)"
+
+git -C "$ancestor_repo" switch -q -c side-dry
+printf 'pub fn side() {}\n' >"$ancestor_repo/crates/codewire-dashboard-web/src/routes/credentials.rs"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'side'
+anc_side_sha="$(git -C "$ancestor_repo" rev-parse HEAD)"
+git -C "$ancestor_repo" switch -q main
+
+printf 'pub fn route() { /* hotfix */ }\n' >"$ancestor_repo/crates/codewire-dashboard-web/src/routes/credentials.rs"
+printf ':root { --gap: 1.5rem; }\n' >"$ancestor_repo/packages/codewire-design/src/tokens.css"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'dashboard hotfix'
+anc_dash_sha="$(git -C "$ancestor_repo" rev-parse HEAD)"
+git -C "$ancestor_repo" tag -a -m v2.0.1 v2.0.1
+
+printf 'fn main() { println!("cli"); }\n' >"$ancestor_repo/crates/codewire-cli/src/main.rs"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'cli change'
+git -C "$ancestor_repo" tag -a -m v2.0.2 v2.0.2
+
+git -C "$ancestor_repo" checkout -q "$anc_dash_sha"
+git -C "$ancestor_repo" switch -q -c cred-branch
+printf 'pub const WIRE: &str = "v2";\n' >"$ancestor_repo/crates/codewire-credential-service/src/mutation/wire.rs"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'cred wire change'
+anc_cred_sha="$(git -C "$ancestor_repo" rev-parse HEAD)"
+git -C "$ancestor_repo" tag -a -m v2.0.3 v2.0.3
+
+git -C "$ancestor_repo" checkout -q "$anc_dash_sha"
+git -C "$ancestor_repo" switch -q -c manifest-branch
+printf '\n# manifest edit\n' >>"$ancestor_repo/crates/codewire-dashboard-web/Cargo.toml"
+git -C "$ancestor_repo" add -A
+git -C "$ancestor_repo" -c commit.gpgsign=false commit -q -m 'dashboard manifest change'
+anc_manifest_sha="$(git -C "$ancestor_repo" rev-parse HEAD)"
+git -C "$ancestor_repo" tag -a -m v2.0.4 v2.0.4
+git -C "$ancestor_repo" switch -q main
+
+run_ancestor_case() { # NAME MODE TAG MAIN_SHA DRY_SHA EXPECTED REASON
+  local name="$1" mode="$2" tag="$3" case_main="$4" dry_sha="$5" expected="$6" reason="$7"
+  local tag_object tag_commit output
+  tag_object="$(git -C "$ancestor_repo" rev-parse "refs/tags/$tag")"
+  tag_commit="$(git -C "$ancestor_repo" rev-parse "refs/tags/$tag^{commit}")"
+  output="$(cd "$ancestor_repo" && env \
+    PATH="$mock_bin:$PATH" \
+    REAL_GIT="$real_git" \
+    FIXTURE_MODE="$mode" \
+    FIXTURE_MAIN_SHA="$case_main" \
+    FIXTURE_ANCESTOR_SHA="$anc_base_sha" \
+    FIXTURE_DRY_RUN_SHA="$dry_sha" \
+    FIXTURE_TAG_COMMIT="$tag_commit" \
+    PREFLIGHT_RELEASE_TAG_REF="refs/tags/$tag" \
+    PREFLIGHT_RELEASE_TAG_OBJECT_SHA="$tag_object" \
+    PREFLIGHT_PUSH_REMOTE_NAME=origin \
+    GITHUB_SERVER_URL='https://git.example.invalid/' \
+    GITEA_TOKEN="$token_canary" \
+    FIXTURE_TOKEN="$token_canary" \
+    FIXTURE_CURL_ARGV_LOG="$curl_argv_log" \
+    "$CHECK_KIND_WAIVED" ${CASE_ARGS:+"$CASE_ARGS"} 2>&1)" || fail "$name checker returned failure"
+  case_output="$output"
+  if ! grep -Fxq "release_tag_receipt=$expected" <<<"$output" \
+      || ! grep -Fxq "release_tag_reason=$reason" <<<"$output"; then
+    printf '%s\n' "$output" >&2
+    fail "$name expected $expected ($reason)"
+  fi
+}
+
+anc_cli_sha="$(git -C "$ancestor_repo" rev-parse "refs/tags/v2.0.2^{commit}")"
+run_ancestor_case ancestor_dry_dashboard_full ancestor_dry_ok v2.0.1 "$anc_dash_sha" "$anc_base_sha" \
+  accepted signed-tag-at-exact-green-deployed-main
+grep -Fxq release_tag_dry_run=942 <<<"$case_output" || fail 'ancestor dry run 942 was not reported'
+grep -Fq "(unchanged CLI/runtime inputs since $anc_base_sha)" <<<"$case_output" ||
+  fail 'ancestor dry run message did not record the reused ancestor commit'
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_dashboard_source ancestor_dry_ok v2.0.1 "$anc_dash_sha" "$anc_base_sha" \
+  accepted tag-at-exact-green-main-source-evidence
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_dispatched ancestor_dry_dispatch v2.0.1 "$anc_dash_sha" "$anc_base_sha" \
+  accepted tag-at-exact-green-main-source-evidence
+grep -Fxq release_tag_dry_run=943 <<<"$case_output" || fail 'dispatched ancestor dry run 943 was not reported'
+# Changes to cw-release-dry-run.yaml paths, non-excluded cw_release.py inputs,
+# or workspace manifests must still require a fresh dry run.
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_cli_changed ancestor_dry_ok v2.0.2 "$anc_cli_sha" "$anc_base_sha" \
+  fallback exact-commit-dry-run-not-verified
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_cred_wire_changed ancestor_dry_ok v2.0.3 "$anc_cred_sha" "$anc_base_sha" \
+  fallback exact-commit-dry-run-not-verified
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_manifest_changed ancestor_dry_ok v2.0.4 "$anc_manifest_sha" "$anc_base_sha" \
+  fallback exact-commit-dry-run-not-verified
+# An ancestor dry run whose Mac walk skipped, that was superseded, or that sits
+# on a side branch is never accepted.
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_mac_walk_skipped ancestor_dry_mac_walk_skipped v2.0.1 "$anc_dash_sha" "$anc_base_sha" \
+  fallback exact-commit-dry-run-mac-walk-not-walked
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_superseded ancestor_dry_superseded v2.0.1 "$anc_dash_sha" "$anc_base_sha" \
+  fallback exact-commit-dry-run-not-verified
+CASE_ARGS=--source-evidence run_ancestor_case ancestor_dry_side_branch ancestor_dry_ok v2.0.1 "$anc_dash_sha" "$anc_side_sha" \
+  fallback exact-commit-dry-run-not-verified
 
 echo 'release tag tested-tree receipt fixtures: green'

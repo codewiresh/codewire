@@ -133,6 +133,23 @@
         "images/workspace/debian.sources",
         "images/base/apt-transport.conf",
         "images/base/apt-get-with-retry"
+      ],
+      "exclude_non_cli_crates": [
+        "crates/codewire-admin-proto",
+        "crates/codewire-billing",
+        "crates/codewire-client-ffi",
+        "crates/codewire-coordinator",
+        "crates/codewire-dashboard-web",
+        "crates/codewire-desktop",
+        "crates/codewire-egress-node",
+        "crates/codewire-email",
+        "crates/codewire-idp",
+        "crates/codewire-kvm-device-plugin",
+        "crates/codewire-oidc",
+        "crates/codewire-orchestration",
+        "crates/codewire-types",
+        "crates/codewire-udp-relay",
+        "crates/codewire-workspace-hack"
       ]
     },
     "desktop_package": {
@@ -208,6 +225,23 @@
         "images/workspace/debian.sources",
         "images/base/apt-transport.conf",
         "images/base/apt-get-with-retry"
+      ],
+      "exclude_non_cli_crates": [
+        "crates/codewire-admin-proto",
+        "crates/codewire-billing",
+        "crates/codewire-client-ffi",
+        "crates/codewire-coordinator",
+        "crates/codewire-dashboard-web",
+        "crates/codewire-desktop",
+        "crates/codewire-egress-node",
+        "crates/codewire-email",
+        "crates/codewire-idp",
+        "crates/codewire-kvm-device-plugin",
+        "crates/codewire-oidc",
+        "crates/codewire-orchestration",
+        "crates/codewire-types",
+        "crates/codewire-udp-relay",
+        "crates/codewire-workspace-hack"
       ]
     },
     "dashboard_image": {

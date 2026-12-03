@@ -112,14 +112,16 @@ calls() { cut -d' ' -f1 "$log" | tr '\n' ' '; }
 # The pair main published: verified, published, delivered, then mirrored.
 reset
 finish || fail "a reused pair did not finish: $(cat "$TMP/finish.out")"
-[ "$(calls)" = 'join-release-support-image.sh join-release-support-image.sh publish-image-to-harbor.sh publish-image-to-harbor.sh dispatch-deploy-prod.sh publish-image-to-ghcr.sh publish-image-to-ghcr.sh ' ] ||
+[ "$(calls)" = 'join-release-support-image.sh join-release-support-image.sh publish-image-to-harbor.sh dispatch-deploy-prod.sh publish-image-to-ghcr.sh ' ] ||
   fail "a reused pair finished in another order: $(calls)"
-[ "$(cat "$TMP/joins.log")" = 'join base
-join workspace' ] || fail "the pair was verified other than base then workspace: $(cat "$TMP/joins.log")"
-grep -Fxq "publish-image-to-harbor.sh registry.example.invalid/codewire/workspace@sha256:$(printf '%064d' 2) registry.example.invalid/codewire/workspace $SHA v1.2.3" "$log" ||
-  fail 'the workspace was published with other arguments'
+[ "$(sort "$TMP/joins.log")" = 'join base
+join workspace' ] || fail "the pair was not verified for both base and workspace: $(cat "$TMP/joins.log")"
+grep -Fxq "publish-image-to-harbor.sh --earlier-support-pair registry.example.invalid/codewire/base@sha256:$(printf '%064d' 2) registry.example.invalid/codewire/workspace@sha256:$(printf '%064d' 2) $SHA v1.2.3" "$log" ||
+  fail 'the support pair was published to Harbor with other arguments'
+grep -Fxq "publish-image-to-ghcr.sh --earlier-support-pair registry.example.invalid/codewire/base@sha256:$(printf '%064d' 2) registry.example.invalid/codewire/workspace@sha256:$(printf '%064d' 2) $SHA v1.2.3" "$log" ||
+  fail 'the support pair was mirrored to GHCR with other arguments'
 grep -Fxq 'dispatch-deploy-prod.sh v1.2.3' "$log" || fail 'the release was not dispatched with its tag alone'
-[ "$(cat "$TMP/provenance.log")" = "provenance base $SHA
+[ "$(sort "$TMP/provenance.log")" = "provenance base $SHA
 provenance workspace $SHA" ] || fail "a pair built for the release was verified against another commit: $(cat "$TMP/provenance.log")"
 # A pair main aliased from an earlier commit (#3504) is verified against the
 # commit that built it, which the pair step proved has the same support inputs.
@@ -127,10 +129,10 @@ readonly ORIGIN=3333333333333333333333333333333333333333
 reset
 finish SUPPORT_PROVENANCE_REVISION="$ORIGIN" ||
   fail "an aliased pair did not finish: $(cat "$TMP/finish.out")"
-[ "$(cat "$TMP/provenance.log")" = "provenance base $ORIGIN
+[ "$(sort "$TMP/provenance.log")" = "provenance base $ORIGIN
 provenance workspace $ORIGIN" ] || fail "an aliased pair was not verified against its building commit: $(cat "$TMP/provenance.log")"
-grep -Fxq "publish-image-to-harbor.sh registry.example.invalid/codewire/base@sha256:$(printf '%064d' 2) registry.example.invalid/codewire/base $SHA v1.2.3" "$log" ||
-  fail 'an aliased base was not published under the release source'
+grep -Fxq "publish-image-to-harbor.sh --earlier-support-pair registry.example.invalid/codewire/base@sha256:$(printf '%064d' 2) registry.example.invalid/codewire/workspace@sha256:$(printf '%064d' 2) $SHA v1.2.3" "$log" ||
+  fail 'an aliased pair was not published under the release source'
 grep -Fxq 'dispatch-deploy-prod.sh v1.2.3' "$log" || fail 'an aliased pair was not delivered'
 # A malformed provenance commit is refused before anything runs.
 reset

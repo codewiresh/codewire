@@ -5,6 +5,7 @@ usage() {
   cat <<'EOF'
 usage: build-runtime-cw.sh --target TARGET --version VERSION --rust-std FILE --rust-std FILE
                            --protoc-zip FILE --zig FILE --output DIR [--jobs N]
+                           [--cargo-cache DIR] [--zigbuild-tools DIR]
                            [--job-container CONTAINER]
 
 Builds a sealed cw runtime, DIR/cw-runtime.lock.json and DIR/runtime.pack, for
@@ -40,6 +41,7 @@ die() {
 }
 
 target="" version="" protoc_zip="" zig="" output="" jobs=4 job_container=""
+cargo_cache="" zigbuild_tools=""
 rust_std=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -50,6 +52,8 @@ while [ $# -gt 0 ]; do
     --zig) zig="${2:-}"; shift 2 ;;
     --output) output="${2:-}"; shift 2 ;;
     --jobs) jobs="${2:-}"; shift 2 ;;
+    --cargo-cache) cargo_cache="${2:-}"; shift 2 ;;
+    --zigbuild-tools) zigbuild_tools="${2:-}"; shift 2 ;;
     --job-container) job_container="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -65,12 +69,24 @@ absolute_file() {
   case "$2" in /*) ;; *) die "--$1 must be an absolute path" ;; esac
   [ "$1" = output ] || { [ -f "$2" ] && [ ! -L "$2" ]; } || die "--$1 is not a regular file"
 }
+absolute_dir() {
+  case "$2" in /*) ;; *) die "--$1 must be an absolute path" ;; esac
+  [ -d "$2" ] && [ ! -L "$2" ] || die "--$1 is not a regular directory"
+}
 for name in protoc_zip zig output; do
   absolute_file "${name//_/-}" "${!name}"
 done
 for file in ${rust_std[@]+"${rust_std[@]}"}; do
   absolute_file rust-std "$file"
 done
+if [ -n "$cargo_cache" ]; then
+  absolute_dir cargo-cache "$cargo_cache"
+fi
+if [ -n "$zigbuild_tools" ]; then
+  absolute_dir zigbuild-tools "$zigbuild_tools"
+  [ -x "$zigbuild_tools/bin/cargo-zigbuild" ] && [ ! -L "$zigbuild_tools/bin/cargo-zigbuild" ] ||
+    die "--zigbuild-tools does not contain bin/cargo-zigbuild"
+fi
 [ ! -e "$output" ] || die "output already exists"
 parent="$(dirname "$output")"
 [ -d "$parent" ] || die "output parent does not exist"
@@ -140,13 +156,33 @@ groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
 mkdir "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
 chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
+tools_path="$SCRATCH/tools/bin"
+if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
+  tools_path="$ZIGBUILD_TOOLS/bin"
+fi
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" \
-  PATH="/opt/zig:$SCRATCH/tools/bin:/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" SYSROOT="$sysroot" \
+  PATH="/opt/zig:$tools_path:/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" SYSROOT="$sysroot" \
   bash -c "
 set -euo pipefail
-cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$SCRATCH/tools\"
-cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
+if [ -n \"\${ZIGBUILD_TOOLS:-}\" ]; then
+  actual_zigbuild=\"\$(\"\$ZIGBUILD_TOOLS/bin/cargo-zigbuild\" --version)\"
+  [ \"\$actual_zigbuild\" = \"cargo-zigbuild \$ZIGBUILD\" ] || {
+    echo \"build-runtime-cw: --zigbuild-tools reports \$actual_zigbuild, expected cargo-zigbuild \$ZIGBUILD\" >&2
+    exit 1
+  }
+else
+  cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$SCRATCH/tools\"
+fi
+if [ -n \"\${CARGO_CACHE:-}\" ]; then
+  for subdir in registry git; do
+    if [ -d \"\$CARGO_CACHE/\$subdir\" ]; then
+      cp -a \"\$CARGO_CACHE/\$subdir\" \"\$SCRATCH/cargo-home/\$subdir\"
+    fi
+  done
+else
+  cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
+fi
 exec python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
   --rust-tools \"\$SYSROOT/bin\" --protoc /opt/protoc/bin/protoc --output \"\$SCRATCH/build\" \
   --target-dir \"\$SCRATCH/target\" --cargo-cache \"\$SCRATCH/cargo-home\" --jobs \"\$JOBS\"
@@ -154,7 +190,10 @@ exec python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$T
 '
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
-runtime_container_mounts "$job_container" "$repo" "$git_common" "${rust_std[@]}" "$protoc_zip" "$zig" -- "$parent" ||
+ro_mounts=("$repo" "$git_common" "${rust_std[@]}" "$protoc_zip" "$zig")
+[ -z "$cargo_cache" ] || ro_mounts+=("$cargo_cache")
+[ -z "$zigbuild_tools" ] || ro_mounts+=("$zigbuild_tools")
+runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
   die "the build's paths cannot be mounted"
 # shellcheck source=scripts/dev/cpu-slice.sh
 . "$repo/scripts/dev/cpu-slice.sh"
@@ -165,6 +204,7 @@ started="$(date +%s)"
 docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
   -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$repo" -e SCRATCH="$scratch" \
   -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" -e ZIG="$zig" -e ZIGBUILD="$zigbuild" \
+  -e CARGO_CACHE="$cargo_cache" -e ZIGBUILD_TOOLS="$zigbuild_tools" \
   -e TARGET="$target" -e VERSION="$version" -e JOBS="$jobs" \
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
   "$image" bash -c "$inner" || {

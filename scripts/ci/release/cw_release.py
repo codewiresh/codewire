@@ -85,6 +85,31 @@ SOURCE_PATHSPEC = ("*.rs", "*.toml", "*.lock", "*.proto",
                    "scripts/ci/images/run-rust-build.sh",
                    "scripts/ci/verify/kind/cw_runtime_probe.py",
                    "scripts/ci/verify/build-linux-vmm-kernel.py")
+# Workspace crates outside codewire-cli-bin's dependency closure (plus the
+# excluded desktop crate). Cargo reads a non-selected workspace member's
+# Cargo.toml and top-level target entrypoints when parsing the workspace
+# manifest, never its internal modules. Excluding their internal modules keeps
+# server/dashboard-only edits from invalidating cw's source digest and forcing
+# 24-minute multi-arch support-image rebuilds; admit_build still fails closed
+# against cw.d if Cargo ever compiles any excluded file.
+NON_CLI_EXCLUDED_CRATES = (
+    "crates/codewire-admin-proto",
+    "crates/codewire-billing",
+    "crates/codewire-client-ffi",
+    "crates/codewire-coordinator",
+    "crates/codewire-dashboard-web",
+    "crates/codewire-desktop",
+    "crates/codewire-egress-node",
+    "crates/codewire-email",
+    "crates/codewire-idp",
+    "crates/codewire-kvm-device-plugin",
+    "crates/codewire-oidc",
+    "crates/codewire-orchestration",
+    "crates/codewire-types",
+    "crates/codewire-udp-relay",
+    "crates/codewire-workspace-hack",
+)
+NON_CLI_MANIFEST_KEEP = frozenset({"Cargo.toml", "build.rs", "src/lib.rs", "src/main.rs"})
 # Cargo's server-core rerun-if-changed rule names this directory. Its leaves,
 # rather than the directory name, are source-digest inputs. No other directory
 # dependency is admitted by this exception.
@@ -308,11 +333,31 @@ def validate_identity(identity, target=None, targets=RELEASE_TARGETS):
     return identity
 
 
+def is_excluded_non_cli_source(path, excluded_crates=NON_CLI_EXCLUDED_CRATES):
+    """Whether `path` is an internal file of a crate outside codewire-cli-bin."""
+    for crate in excluded_crates:
+        prefix = crate + "/"
+        if not path.startswith(prefix):
+            continue
+        if crate == "crates/codewire-desktop":
+            return True
+        relative = path[len(prefix):]
+        if relative in NON_CLI_MANIFEST_KEEP:
+            return False
+        if relative.startswith("src/bin/") and "/" not in relative[len("src/bin/"):] and relative.endswith(".rs"):
+            return False
+        return True
+    return False
+
+
 def source_inputs(root):
     """Sorted repository paths (bytes) of the tracked and untracked digest inputs."""
     names = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                                      "--", *SOURCE_PATHSPEC], cwd=root).split(b"\0")
-    return sorted(set(name for name in names if name))
+    return sorted(set(
+        name for name in names
+        if name and not is_excluded_non_cli_source(os.fsdecode(name))
+    ))
 
 
 def source_directory_inventory(root, inputs):

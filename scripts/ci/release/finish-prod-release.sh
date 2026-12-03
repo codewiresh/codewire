@@ -31,7 +31,7 @@ fail() {
 readonly tag="${RELEASE_TAG:?RELEASE_TAG is required}"
 readonly source_sha="${SOURCE_SHA:?SOURCE_SHA is required}"
 readonly source_dir="${CODEWIRE_SOURCE_DIR:?CODEWIRE_SOURCE_DIR names the release checkout}"
-readonly registry="${CODEWIRE_IMAGE_REGISTRY:?CODEWIRE_IMAGE_REGISTRY is required}"
+: "${CODEWIRE_IMAGE_REGISTRY:?CODEWIRE_IMAGE_REGISTRY is required}"
 provenance_revision="${SUPPORT_PROVENANCE_REVISION:-$source_sha}"
 [[ "$provenance_revision" =~ ^[0-9a-f]{40}$ ]] ||
   fail 'SUPPORT_PROVENANCE_REVISION must be a full lowercase commit ID'
@@ -56,19 +56,30 @@ join() {
   printf '%s' "$ref" >"$work/$image.ref"
 }
 
-join base "$source_dir/images/base/Dockerfile" "$source_dir/images/base"
-join workspace "$source_dir/images/workspace/Dockerfile" "$source_dir"
+join base "$source_dir/images/base/Dockerfile" "$source_dir/images/base" \
+  >"$work/base.out" 2>"$work/base.err" &
+base_pid="$!"
+join workspace "$source_dir/images/workspace/Dockerfile" "$source_dir" \
+  >"$work/workspace.out" 2>"$work/workspace.err" &
+workspace_pid="$!"
 
+base_rc=0
+wait "$base_pid" || base_rc=$?
+workspace_rc=0
+wait "$workspace_pid" || workspace_rc=$?
 for image in base workspace; do
-  "$ROOT/scripts/ci/images/publish-image-to-harbor.sh" \
-    "$(<"$work/$image.ref")" "$registry/codewire/$image" "$source_sha" "$tag"
+  [ -s "$work/$image.out" ] && cat "$work/$image.out"
+  [ -s "$work/$image.err" ] && cat "$work/$image.err" >&2
 done
+[ "$base_rc" -eq 0 ] || exit "$base_rc"
+[ "$workspace_rc" -eq 0 ] || exit "$workspace_rc"
+
+"$ROOT/scripts/ci/images/publish-image-to-harbor.sh" --earlier-support-pair \
+  "$(<"$work/base.ref")" "$(<"$work/workspace.ref")" "$source_sha" "$tag"
 
 "$ROOT/scripts/ci/deploy/dispatch-deploy-prod.sh" "$tag"
 
 # Harbor serves every consumer; the public GHCR copy never gates release.
-for image in base workspace; do
-  "$ROOT/scripts/ci/images/publish-image-to-ghcr.sh" \
-    "$(<"$work/$image.ref")" "ghcr.io/codewiresh/$image" "$source_sha" "$tag" ||
-    printf '::warning::the %s GHCR mirror failed; Harbor holds the release\n' "$image"
-done
+"$ROOT/scripts/ci/images/publish-image-to-ghcr.sh" --earlier-support-pair \
+  "$(<"$work/base.ref")" "$(<"$work/workspace.ref")" "$source_sha" "$tag" ||
+  printf '::warning::the support pair GHCR mirror failed; Harbor holds the release\n'

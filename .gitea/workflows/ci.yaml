@@ -403,6 +403,7 @@ jobs:
           # A receipt covers only its pull request's change, so it stands for
           # a push only when main CI verified the commit it merged onto.
           PUSH_VERIFIED_BASE: ${{ steps.select.outputs.push_verified_base }}
+          VERIFICATION_SELECTION: ${{ steps.select.outputs.selection }}
         run: |
           set -euo pipefail
           receipt_checker='scripts/ci/receipts/verify-tested-tree-receipt.sh'
@@ -2662,10 +2663,10 @@ jobs:
         run: python3 -I -B scripts/ci/plan/main-ci-verdict.py emit
 
       - name: Emit exact-head verification receipt
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mq/')) }}
         env:
           CODEWIRE_PR_NUMBER: ${{ github.event.pull_request.number }}
-          CODEWIRE_BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+          CODEWIRE_BASE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || needs.verification-selection.outputs.push_base }}
           CODEWIRE_HEAD_COMMIT: ${{ needs.verification-selection.outputs.ci_head_commit }}
           CODEWIRE_HEAD_TREE: ${{ needs.verification-selection.outputs.ci_head_tree }}
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}

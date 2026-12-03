@@ -778,7 +778,7 @@ grep -Fq 'scripts/ci/images/image-bundle.py create' "$deploy_workflow"
 grep -Fq -- '--environment prod' "$deploy_workflow"
 # shellcheck disable=SC2016
 grep -Fq -- '--source-sha "$SOURCE_SHA"' "$deploy_workflow"
-[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' "$deploy_workflow")" -eq 5 ]]
+[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' "$deploy_workflow")" -eq 1 ]]
 # shellcheck disable=SC2016
 grep -Fxq '"$ROOT/scripts/ci/deploy/dispatch-deploy-prod.sh" "$tag"' "$ROOT/scripts/ci/release/finish-prod-release.sh"
 if grep -Fq 'CODEWIRE_DEPLOY_PROMOTION_TOKEN' "$deploy_workflow"; then

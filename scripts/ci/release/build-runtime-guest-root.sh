@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 usage: build-runtime-guest-root.sh --target TARGET --busybox FILE --runc FILE --rust-std FILE
                                    --rust-std FILE --protoc-zip FILE --output FILE
-                                   [--job-container CONTAINER]
+                                   [--cargo-cache DIR] [--job-container CONTAINER]
 
 Builds one of the local VM runtime's guest roots with
 scripts/ci/verify/build-local-vmm-initramfs.sh --verify-root --target TARGET,
@@ -30,7 +30,7 @@ die() {
   exit 1
 }
 
-target="" busybox="" runc="" protoc_zip="" output="" job_container=""
+target="" busybox="" runc="" protoc_zip="" output="" job_container="" cargo_cache=""
 rust_std=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -40,6 +40,7 @@ while [ $# -gt 0 ]; do
     --rust-std) rust_std+=("${2:-}"); shift 2 ;;
     --protoc-zip) protoc_zip="${2:-}"; shift 2 ;;
     --output) output="${2:-}"; shift 2 ;;
+    --cargo-cache) cargo_cache="${2:-}"; shift 2 ;;
     --job-container) job_container="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -59,6 +60,10 @@ done
 for file in ${rust_std[@]+"${rust_std[@]}"}; do
   absolute_file rust-std "$file"
 done
+if [ -n "$cargo_cache" ]; then
+  case "$cargo_cache" in /*) ;; *) die "--cargo-cache must be an absolute path" ;; esac
+  [ -d "$cargo_cache" ] && [ ! -L "$cargo_cache" ] || die "--cargo-cache is not a regular directory"
+fi
 [ ! -e "$output" ] || die "output already exists"
 parent="$(dirname "$output")"
 [ -d "$parent" ] || die "output parent does not exist"
@@ -125,13 +130,25 @@ mkdir "$SCRATCH/cargo-home" "$SCRATCH/home"
 chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home"
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" PATH="/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" \
-  "$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh" --verify-root --target "$TARGET" \
-  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
-  --runc "$RUNC" --runc-sha256 "$RUNC_SHA256" --output "$OUTPUT"
+  bash -c "
+set -euo pipefail
+if [ -n \"\${CARGO_CACHE:-}\" ]; then
+  for subdir in registry git; do
+    if [ -d \"\$CARGO_CACHE/\$subdir\" ]; then
+      cp -a \"\$CARGO_CACHE/\$subdir\" \"\$SCRATCH/cargo-home/\$subdir\"
+    fi
+  done
+fi
+exec \"\$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh\" --verify-root --target \"\$TARGET\" \
+  --busybox \"\$BUSYBOX\" --busybox-sha256 \"\$BUSYBOX_SHA256\" \
+  --runc \"\$RUNC\" --runc-sha256 \"\$RUNC_SHA256\" --output \"\$OUTPUT\"
+"
 '
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
-runtime_container_mounts "$job_container" "$repo" "$busybox" "${rust_std[@]}" "$protoc_zip" -- "$parent" ||
+ro_mounts=("$repo" "$busybox" "${rust_std[@]}" "$protoc_zip")
+[ -z "$cargo_cache" ] || ro_mounts+=("$cargo_cache")
+runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
   die "the build's paths cannot be mounted"
 # shellcheck source=scripts/dev/cpu-slice.sh
 . "$repo/scripts/dev/cpu-slice.sh"
@@ -142,7 +159,7 @@ started="$(date +%s)"
 # CARGO_BUILD_JOBS bounds its parallelism.
 docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
   -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$repo" -e SCRATCH="$scratch" -e TARGET="$target" \
-  -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" \
+  -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" -e CARGO_CACHE="$cargo_cache" \
   -e BUSYBOX="$busybox" -e BUSYBOX_SHA256="$busybox_sha256" -e RUNC="$scratch/runc" -e RUNC_SHA256="$runc_sha256" \
   -e OUTPUT="$output" \
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY -e CARGO_BUILD_JOBS \

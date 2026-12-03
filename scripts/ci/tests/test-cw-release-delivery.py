@@ -888,8 +888,7 @@ class EmbeddedSourceTest(unittest.TestCase):
         return found
 
     def test_every_embedded_file_is_in_the_source_capsule(self):
-        selected = set(subprocess.run(["git", "ls-files", "-z", "--", *release.SOURCE_PATHSPEC], cwd=ROOT,
-                                      check=True, capture_output=True).stdout.decode().split("\0"))
+        selected = {path.decode("utf-8") for path in release.source_inputs(ROOT)}
         embedded = self.embedded()
         # The scan sees what it guards: a regression in it would pass vacuously.
         self.assertIn("crates/codewire-cli/src/commands/rex/codewire.lua", embedded)
@@ -897,6 +896,18 @@ class EmbeddedSourceTest(unittest.TestCase):
         self.assertEqual(self.TEST_ONLY - embedded, set(), "a listed test-only embed is no longer embedded")
         self.assertEqual(sorted(embedded - self.TEST_ONLY - selected), [],
                          "add these to SOURCE_PATHSPEC (scripts/ci/release/cw_release.py)")
+
+    def test_non_cli_excluded_crates_are_outside_cli_closure_and_keep_manifests(self):
+        closure = {crate.relative_to(ROOT).as_posix() for crate in self.closure()}
+        overlap = sorted(set(release.NON_CLI_EXCLUDED_CRATES) & closure)
+        self.assertEqual(overlap, [], "a crate in NON_CLI_EXCLUDED_CRATES is compiled by codewire-cli-bin")
+        selected = {path.decode("utf-8") for path in release.source_inputs(ROOT)}
+        # Non-CLI internal modules stay out of the cw source digest while
+        # workspace manifests and target roots remain for Cargo workspace parsing.
+        self.assertIn("crates/codewire-dashboard-web/Cargo.toml", selected)
+        self.assertIn("crates/codewire-dashboard-web/src/lib.rs", selected)
+        self.assertNotIn("crates/codewire-dashboard-web/src/routes/credentials.rs", selected)
+        self.assertNotIn("crates/codewire-desktop/Cargo.toml", selected)
 
 
 class LocalRuntimeTest(unittest.TestCase):

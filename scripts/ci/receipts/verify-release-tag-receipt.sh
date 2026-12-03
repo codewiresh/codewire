@@ -406,12 +406,116 @@ else
 fi
 
 # The release dry run: a successful cw-release-dry-run.yaml run that verified
-# the exact commit, whose assembly job verified the unsigned four-target
-# delivery and whose Mac walked a local VM with that run's cw and runtime. A
-# superseded or deferred run skips that verification and does not count, and
-# neither does a run whose Mac walk was skipped or did not print its test's
-# own pass line: a walk that did not run is never green (#5253).
+# the exact commit, or an ancestor on main when neither cw-release-dry-run.yaml
+# push paths nor cw_release.py source inputs changed since that ancestor. The
+# run's assembly job must verify the unsigned four-target delivery and its Mac
+# must walk a local VM with that run's cw and runtime. A superseded or deferred
+# run skips that verification and does not count, and neither does a run whose
+# Mac walk was skipped or did not print its test's own pass line: a walk that
+# did not run is never green (#5253).
+dry_run_verified_commit() {
+  local view="$1" head log lines line
+  head="$(jq -r '.run.head_sha' "$view")" || return 1
+  [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+  log="$view.source.log"
+  if [ ! -s "$log" ]; then
+    job_log "$source_repo" "$view" 'Refuse anything but protected main' "$log" || return 1
+  fi
+  lines="$(grep -Ec '^[0-9T:.-]+Z dispatch source: ' "$log")" || true
+  case "$lines" in
+    0) printf '%s\n' "$head" ;;
+    1)
+      line="$(grep -E '^[0-9T:.-]+Z dispatch source: [0-9a-f]{40} on main [0-9a-f]{40}$' "$log" || true)"
+      [[ "$line" =~ dispatch\ source:\ ([0-9a-f]{40})\ on\ main\ ([0-9a-f]{40})$ ]] || return 1
+      [ "${BASH_REMATCH[2]}" = "$head" ] || return 1
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+dry_run_verified_assembly_and_walk() {
+  local candidate="$1" view="$2" assemble_log walk_log
+  assemble_log="$tmp/dry-assemble-$candidate.log"
+  job_log "$source_repo" "$view" 'Assemble and verify the unsigned four-target delivery' \
+    "$assemble_log" || return 1
+  grep -Eq '^[0-9T:.-]+Z cw-release: verified targets=4 version=v[0-9.]+ runtime_equal=true signed=false$' \
+    "$assemble_log" || return 1
+  if grep -Eq "^[0-9T:.-]+Z main is now [0-9a-f]{40}; the queued dry run of [0-9a-f]{40} builds this commit's changes$" \
+      "$assemble_log"; then
+    return 1
+  fi
+  walk_log="$tmp/dry-walk-$candidate.log"
+  if ! jq -e '[.jobs[] | select(.name == "Walk a local VM on the Mac")]
+        | length == 1 and .[0].status == "success"' "$view" >/dev/null 2>&1 \
+      || ! job_log "$source_repo" "$view" 'Walk a local VM on the Mac' "$walk_log" \
+      || ! grep -Eq '^[0-9T:.-]+Z local-vm: all checks PASS$' "$walk_log"; then
+    mac_walk_missing=true
+    return 1
+  fi
+  return 0
+}
+
+# Prepare the dry-run pathspecs and cw_release.py module from the tagged commit
+# itself so ancestor reuse fails closed unless every CLI, local-runtime, and
+# release-packaging input is byte-identical between ancestor and tag_commit.
+dry_run_ancestor_ready=false
+dry_run_pathspecs=()
+dry_run_cw_module="$tmp/scripts/ci/release/cw_release.py"
+prepare_dry_run_ancestor_inputs() {
+  local workflow_file="$tmp/tag-dry-run.yaml" pattern
+  command -v python3 >/dev/null 2>&1 || return 1
+  mkdir -p "$(dirname "$dry_run_cw_module")"
+  git show "$tag_commit:.gitea/workflows/cw-release-dry-run.yaml" >"$workflow_file" 2>/dev/null || return 1
+  git show "$tag_commit:scripts/ci/release/cw_release.py" >"$dry_run_cw_module" 2>/dev/null || return 1
+  [ -s "$workflow_file" ] && [ -s "$dry_run_cw_module" ] || return 1
+  dry_run_pathspecs=()
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] || continue
+    dry_run_pathspecs+=(":(glob)$pattern")
+  done < <(
+    awk '
+      /^    paths:$/ { scope = 1; next }
+      scope && /^      - / { line = substr($0, 9); gsub(/^'\''|'\''$/, "", line); print line; next }
+      scope { exit }
+    ' "$workflow_file"
+  )
+  [ "${#dry_run_pathspecs[@]}" -gt 0 ] || return 1
+  dry_run_ancestor_ready=true
+}
+
+dry_run_inputs_unchanged() {
+  local ancestor="$1" target="$2" changed
+  [ "$dry_run_ancestor_ready" = true ] || return 1
+  changed="$(git diff --no-renames --name-only "$ancestor" "$target" -- "${dry_run_pathspecs[@]}" 2>/dev/null)" \
+    || return 1
+  [ -z "$changed" ] || return 1
+  python3 - "$dry_run_cw_module" "$ancestor" "$target" <<'PY' >/dev/null 2>&1
+import importlib.util
+import subprocess
+import sys
+
+spec = importlib.util.spec_from_file_location("tag_cw_release", sys.argv[1])
+if spec is None or spec.loader is None:
+    raise SystemExit(1)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+pathspecs = list(module.SOURCE_PATHSPEC)
+if not pathspecs:
+    raise SystemExit(1)
+out = subprocess.check_output(
+    ["git", "diff", "--no-renames", "--name-only", "-z", sys.argv[2], sys.argv[3], "--", *pathspecs]
+)
+for raw in out.split(b"\0"):
+    if not raw:
+        continue
+    if not module.is_excluded_non_cli_source(raw.decode("utf-8")):
+        raise SystemExit(1)
+PY
+}
+
 mac_walk_missing=false
+dry_run_verified_sha=''
 dry_runs_json="$tmp/dry-runs.json"
 list_runs "$source_repo" "head_sha=$tag_commit&workflow_id=cw-release-dry-run.yaml" "$dry_runs_json" \
   || fallback 'exact-commit-dry-runs-unavailable'
@@ -432,29 +536,53 @@ while read -r candidate; do
         | length == 1 and .[0].status == "success")
     ' "$candidate_view" >/dev/null 2>&1 || continue
   verified_source "$candidate_view" 'Refuse anything but protected main' || continue
-  assemble_log="$tmp/dry-assemble-$candidate.log"
-  job_log "$source_repo" "$candidate_view" 'Assemble and verify the unsigned four-target delivery' \
-    "$assemble_log" || continue
-  grep -Eq '^[0-9T:.-]+Z cw-release: verified targets=4 version=v[0-9.]+ runtime_equal=true signed=false$' \
-    "$assemble_log" || continue
-  if grep -Eq "^[0-9T:.-]+Z main is now [0-9a-f]{40}; the queued dry run of [0-9a-f]{40} builds this commit's changes$" \
-      "$assemble_log"; then
-    continue
-  fi
-  walk_log="$tmp/dry-walk-$candidate.log"
-  if ! jq -e '[.jobs[] | select(.name == "Walk a local VM on the Mac")]
-        | length == 1 and .[0].status == "success"' "$candidate_view" >/dev/null 2>&1 \
-      || ! job_log "$source_repo" "$candidate_view" 'Walk a local VM on the Mac' "$walk_log" \
-      || ! grep -Eq '^[0-9T:.-]+Z local-vm: all checks PASS$' "$walk_log"; then
-    mac_walk_missing=true
-    continue
-  fi
+  dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
   dry_run_id="$candidate"
+  dry_run_verified_sha="$tag_commit"
   break
 done < <(candidates "$dry_runs_json" cw-release-dry-run.yaml "$tmp/dry-dispatched")
+if [ -z "$dry_run_id" ] && prepare_dry_run_ancestor_inputs; then
+  ancestor_dry_runs_json="$tmp/ancestor-dry-runs.json"
+  if list_runs "$source_repo" 'workflow_id=cw-release-dry-run.yaml&status=success' "$ancestor_dry_runs_json" \
+      && jq -e '.schema_version == 1 and (.runs | type == "array")' "$ancestor_dry_runs_json" >/dev/null 2>&1; then
+    while read -r candidate; do
+      [[ "$candidate" =~ ^[1-9][0-9]*$ ]] || continue
+      candidate_view="$tmp/dry-view-$candidate.json"
+      view_run "$source_repo" "$candidate" "$candidate_view" || continue
+      jq -e --argjson id "$candidate" '
+          .schema_version == 1
+          and .run.id == $id
+          and .run.workflow == "cw-release-dry-run.yaml"
+          and .run.ref == "main"
+          and .run.status == "success"
+          and ([.jobs[] | select(.name == "Assemble and verify the unsigned four-target delivery")]
+            | length == 1 and .[0].status == "success")
+        ' "$candidate_view" >/dev/null 2>&1 || continue
+      verified_commit="$(dry_run_verified_commit "$candidate_view")" || continue
+      [ "$verified_commit" != "$tag_commit" ] || continue
+      git cat-file -e "${verified_commit}^{commit}" 2>/dev/null || continue
+      git merge-base --is-ancestor "$verified_commit" "$tag_commit" 2>/dev/null || continue
+      dry_run_inputs_unchanged "$verified_commit" "$tag_commit" || continue
+      dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
+      dry_run_id="$candidate"
+      dry_run_verified_sha="$verified_commit"
+      break
+    done < <(jq -r '
+        [.runs[]
+          | select(.workflow == "cw-release-dry-run.yaml" and .ref == "main" and .status == "success"
+              and (.id | type == "number" and . > 0))
+          | .id]
+        | sort | reverse | .[]
+      ' "$ancestor_dry_runs_json")
+  fi
+fi
 if [ -z "$dry_run_id" ]; then
   [ "$mac_walk_missing" = false ] || fallback 'exact-commit-dry-run-mac-walk-not-walked'
   fallback 'exact-commit-dry-run-not-verified'
+fi
+dry_run_evidence="dry run $dry_run_id"
+if [ "$dry_run_verified_sha" != "$tag_commit" ]; then
+  dry_run_evidence="dry run $dry_run_id (unchanged CLI/runtime inputs since $dry_run_verified_sha)"
 fi
 
 # The source evidence is complete here.
@@ -465,8 +593,8 @@ if [ "$scope" = source-evidence ]; then
   else
     reason='tag-on-main-at-exact-green-commit-source-evidence'
   fi
-  printf 'release-tag source evidence: %s peels to %s on canonical main %s (CI run %s; %s; dry run %s)\n' \
-    "$tag_ref" "$tag_commit" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_id"
+  printf 'release-tag source evidence: %s peels to %s on canonical main %s (CI run %s; %s; %s)\n' \
+    "$tag_ref" "$tag_commit" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_evidence"
   emit_outputs
   exit 0
 fi
@@ -604,11 +732,11 @@ fi
 receipt='accepted'
 if [ "$tag_commit" = "$main_sha" ]; then
   reason='signed-tag-at-exact-green-deployed-main'
-  printf 'release-tag receipt: %s peels to green canonical main %s (CI run %s; %s; dry run %s; Dev acceptance run %s)\n' \
-    "$tag_ref" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_id" "$dev_run_id"
+  printf 'release-tag receipt: %s peels to green canonical main %s (CI run %s; %s; %s; Dev acceptance run %s)\n' \
+    "$tag_ref" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_evidence" "$dev_run_id"
 else
   reason='signed-tag-on-main-at-exact-green-deployed-commit'
-  printf 'release-tag receipt: %s peels to %s, green and deployed, on canonical main %s (CI run %s; %s; dry run %s; Dev acceptance run %s)\n' \
-    "$tag_ref" "$tag_commit" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_id" "$dev_run_id"
+  printf 'release-tag receipt: %s peels to %s, green and deployed, on canonical main %s (CI run %s; %s; %s; Dev acceptance run %s)\n' \
+    "$tag_ref" "$tag_commit" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_evidence" "$dev_run_id"
 fi
 emit_outputs

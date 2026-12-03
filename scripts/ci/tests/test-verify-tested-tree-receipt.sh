@@ -128,39 +128,58 @@ case "$url" in
     ;;
   */actions/runs\?*)
     case "$url" in
-      *"head_sha=${FIXTURE_HEAD_SHA}"*'workflow_id=ci.yaml'*) ;;
+      *"head_sha=${FIXTURE_HEAD_SHA}"*'workflow_id=ci.yaml'*)
+        case "$mode" in
+          missing_run)
+            body='{"workflow_runs":[],"total_count":0}'
+            ;;
+          ambiguous_runs)
+            body='{"workflow_runs":[],"total_count":101}'
+            ;;
+          run_failed)
+            body="{\"workflow_runs\":[{\"id\":501,\"path\":\"ci.yaml@refs/pull/${FIXTURE_PR_NUMBER}/head\",\"event\":\"pull_request\",\"run_attempt\":1,\"head_sha\":\"${FIXTURE_HEAD_SHA}\",\"status\":\"completed\",\"conclusion\":\"failure\"}],\"total_count\":1}"
+            ;;
+          native_success)
+            body="{\"workflow_runs\":[{\"id\":501,\"workflow_id\":\"ci.yaml\",\"event\":\"pull_request\",\"commit_sha\":\"${FIXTURE_HEAD_SHA}\",\"prettyref\":\"#${FIXTURE_PR_NUMBER}\",\"status\":\"success\"}],\"total_count\":1}"
+            ;;
+          synchronized_pr_success)
+            case "$url" in
+              *'event=pull_request'*)
+                body='{"workflow_runs":[],"total_count":0}'
+                ;;
+              *)
+                body="{\"workflow_runs\":[{\"id\":501,\"workflow_id\":\"ci.yaml\",\"event\":\"pull_request\",\"commit_sha\":\"${FIXTURE_HEAD_SHA}\",\"prettyref\":\"#${FIXTURE_PR_NUMBER}\",\"status\":\"success\"}],\"total_count\":1}"
+                ;;
+            esac
+            ;;
+          *)
+            body="{\"workflow_runs\":[{\"id\":501,\"path\":\"ci.yaml@refs/pull/${FIXTURE_PR_NUMBER}/head\",\"event\":\"pull_request\",\"run_attempt\":1,\"head_sha\":\"${FIXTURE_HEAD_SHA}\",\"status\":\"completed\",\"conclusion\":\"success\"}],\"total_count\":1}"
+            ;;
+        esac
+        ;;
+      *"head_sha=${FIXTURE_MERGE_SHA}"*'workflow_id=ci.yaml'*)
+        case "$mode" in
+          mq_success|mq_kind_selected|mq_wrong_base|mq_wrong_ref)
+            mq_pretty='mq/1796317020972'
+            if [ "$mode" = mq_wrong_ref ]; then mq_pretty='feature/not-mq'; fi
+            body="{\"workflow_runs\":[{\"id\":701,\"workflow_id\":\"ci.yaml\",\"event\":\"push\",\"commit_sha\":\"${FIXTURE_MERGE_SHA}\",\"prettyref\":\"${mq_pretty}\",\"status\":\"success\"}],\"total_count\":1}"
+            ;;
+          *)
+            body='{"workflow_runs":[],"total_count":0}'
+            ;;
+        esac
+        ;;
       *)
         echo "actions run lookup is not bound to the exact head and workflow: $url" >&2
         exit 2
         ;;
     esac
-    case "$mode" in
-      missing_run)
-        body='{"workflow_runs":[],"total_count":0}'
-        ;;
-      ambiguous_runs)
-        body='{"workflow_runs":[],"total_count":101}'
-        ;;
-      run_failed)
-        body="{\"workflow_runs\":[{\"id\":501,\"path\":\"ci.yaml@refs/pull/${FIXTURE_PR_NUMBER}/head\",\"event\":\"pull_request\",\"run_attempt\":1,\"head_sha\":\"${FIXTURE_HEAD_SHA}\",\"status\":\"completed\",\"conclusion\":\"failure\"}],\"total_count\":1}"
-        ;;
-      native_success)
-        body="{\"workflow_runs\":[{\"id\":501,\"workflow_id\":\"ci.yaml\",\"event\":\"pull_request\",\"commit_sha\":\"${FIXTURE_HEAD_SHA}\",\"prettyref\":\"#${FIXTURE_PR_NUMBER}\",\"status\":\"success\"}],\"total_count\":1}"
-        ;;
-      synchronized_pr_success)
-        case "$url" in
-          *'event=pull_request'*)
-            body='{"workflow_runs":[],"total_count":0}'
-            ;;
-          *)
-            body="{\"workflow_runs\":[{\"id\":501,\"workflow_id\":\"ci.yaml\",\"event\":\"pull_request\",\"commit_sha\":\"${FIXTURE_HEAD_SHA}\",\"prettyref\":\"#${FIXTURE_PR_NUMBER}\",\"status\":\"success\"}],\"total_count\":1}"
-            ;;
-        esac
-        ;;
-      *)
-        body="{\"workflow_runs\":[{\"id\":501,\"path\":\"ci.yaml@refs/pull/${FIXTURE_PR_NUMBER}/head\",\"event\":\"pull_request\",\"run_attempt\":1,\"head_sha\":\"${FIXTURE_HEAD_SHA}\",\"status\":\"completed\",\"conclusion\":\"success\"}],\"total_count\":1}"
-        ;;
-    esac
+    ;;
+  */actions/runs/701/jobs\?*)
+    body="[{\"id\":801,\"run_id\":701,\"name\":\"Required verification\",\"attempt\":1,\"status\":\"success\"}]"
+    ;;
+  */actions/jobs/801/logs)
+    body="2026-01-01T00:00:00Z CODEWIRE_CI_VERIFICATION_RECEIPT=${FIXTURE_MQ_RECEIPT_B64}"
     ;;
   */actions/runs/501/jobs\?*)
     conclusion=success
@@ -211,9 +230,14 @@ run_case() {
   local name="$1" expected="$2" merge_sha="$3" pr="$4" head="$5" mode="$6"
   # The newest main commit main CI verified (main-ci-verdict.py base).
   local verified_base="${7-$base_sha}"
+  local verification_selection="${8-|valid:v3|policy|complete|}"
+  local expected_run="${9-501}"
+  local expected_head="${10-$head}"
   local output="$TMP/${name}.output" log="$TMP/${name}.log"
-  local receipt_base="$base_sha" receipt_json receipt_b64
+  local receipt_base="$base_sha" mq_receipt_base="$verified_base" receipt_json receipt_b64 mq_receipt_json mq_receipt_b64 merge_tree
   if [ "$mode" = receipt_mismatch ]; then receipt_base="$unrelated_parent"; fi
+  if [ "$mode" = mq_wrong_base ]; then mq_receipt_base="$unrelated_parent"; fi
+  merge_tree="$(git -C "$repo" rev-parse "${merge_sha}^{tree}")"
   receipt_json="$(jq -cn \
     --arg repository codewire/codewire \
     --argjson pr "$pr" \
@@ -232,6 +256,24 @@ run_case() {
       }
     ')"
   receipt_b64="$(printf '%s' "$receipt_json" | base64 -w0)"
+  mq_receipt_json="$(jq -cn \
+    --arg repository codewire/codewire \
+    --arg ref 'refs/heads/mq/1796317020972' \
+    --arg workflow 'ci.yaml@refs/heads/mq/1796317020972' \
+    --arg base "$mq_receipt_base" \
+    --arg head "$merge_sha" \
+    --arg tree "$merge_tree" '
+      {
+        schema: "codewire.ci-verification-receipt/v1",
+        repository: $repository,
+        event: "push",
+        ref: $ref,
+        workflow_path: $workflow,
+        run: {id: 701, attempt: 1, job: "Required verification"},
+        source: {base_commit: $base, head_commit: $head, head_tree: $tree}
+      }
+    ')"
+  mq_receipt_b64="$(printf '%s' "$mq_receipt_json" | base64 -w0)"
   git -C "$repo" checkout -q --detach "$merge_sha"
   : > "$output"
   if ! (cd "$repo" && env \
@@ -242,8 +284,10 @@ run_case() {
       FIXTURE_BASE_SHA="$base_sha" \
       FIXTURE_PR_NUMBER="$pr" \
       FIXTURE_RECEIPT_B64="$receipt_b64" \
+      FIXTURE_MQ_RECEIPT_B64="$mq_receipt_b64" \
       GITEA_TOKEN=fixture-token \
       PUSH_VERIFIED_BASE="$verified_base" \
+      VERIFICATION_SELECTION="$verification_selection" \
       GITHUB_EVENT_NAME=push \
       GITHUB_REF=refs/heads/main \
       GITHUB_SHA="$merge_sha" \
@@ -264,8 +308,8 @@ run_case() {
   }
   if [ "$expected" = accepted ]; then
     grep -Fxq "tested_tree_pr=${pr}" "$output"
-    grep -Fxq "tested_tree_head=${head}" "$output"
-    grep -Fxq 'tested_tree_run=501' "$output"
+    grep -Fxq "tested_tree_head=${expected_head}" "$output"
+    grep -Fxq "tested_tree_run=${expected_run}" "$output"
   fi
 }
 
@@ -299,6 +343,23 @@ run_case emitter_self_certification fallback "$emitter_merge" 44 "$emitter_head"
 # push verifies everything since the verified base instead (#3176).
 run_case parent_superseded fallback "$good_merge" 42 "$tested_head" success "$unrelated_parent"
 run_case no_verified_base fallback "$good_merge" 42 "$tested_head" success ''
+# A merge-queue squash whose PR head was cut from an older main still reuses
+# the exact mq/ batch run that just passed Required verification on main's
+# exact squash commit, unless Kind is required or receipt control changed.
+git -C "$repo" checkout -q --detach "$base_sha"
+printf 'newer main\n' > "$repo/other.txt"
+git -C "$repo" add other.txt
+git -C "$repo" commit -q -m 'newer main'
+newer_main="$(git -C "$repo" rev-parse HEAD)"
+printf 'feature\n' > "$repo/product.txt"
+git -C "$repo" add product.txt
+git -C "$repo" commit -q -m 'mq squash'
+mq_squash="$(git -C "$repo" rev-parse HEAD)"
+run_case mq_accepted accepted "$mq_squash" 42 "$tested_head" mq_success "$newer_main" '|valid:v3|policy|complete|' 701 "$mq_squash"
+run_case mq_kind_fallback fallback "$mq_squash" 42 "$tested_head" mq_kind_selected "$newer_main" '|valid:v3|policy|kind|complete|'
+run_case mq_wrong_base fallback "$mq_squash" 42 "$tested_head" mq_wrong_base "$newer_main"
+run_case mq_wrong_ref fallback "$mq_squash" 42 "$tested_head" mq_wrong_ref "$newer_main"
+run_case mq_control_refused fallback "$control_merge" 43 "$control_head" mq_success "$base_sha"
 for name in parent_superseded no_verified_base; do
   grep -Fq 'full main verification required (parent-not-verified)' "$TMP/${name}.log" || {
     echo "${name}: an unverified parent did not refuse the receipt" >&2

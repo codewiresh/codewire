@@ -77,8 +77,8 @@ for image in daemon derp services mesh dashboard; do
       fail "production does not take the $image $field from the alias step"
   done
 done
-[[ "$(grep -oF '${{ steps.alias.outputs.' "$WORKFLOW" | wc -l)" -eq 20 ]] ||
-  fail "production consumes alias outputs outside the bundle, its publication and its mirror"
+[[ "$(grep -oF '${{ steps.alias.outputs.' "$WORKFLOW" | wc -l)" -eq 10 ]] ||
+  fail "production consumes alias outputs outside the validated runtime bundle"
 grep -Fq '[[ "${REQUIRE_EXISTING_SOURCE_IMAGE:-}" == 1 ]] ||' "$ALIASES" ||
   fail "the alias helper can build instead of reusing source images"
 for entry in 'daemon deployments/docker/daemon.Dockerfile' 'derp deployments/docker/derp.Dockerfile' \
@@ -88,18 +88,18 @@ for entry in 'daemon deployments/docker/daemon.Dockerfile' 'derp deployments/doc
 done
 [[ "$(grep -c "^  '[a-z]* [^']*'$" "$ALIASES")" -eq 5 ]] || fail 'the alias helper does not alias exactly five images'
 
-# Runtime images: five to Harbor and five mirrored to GHCR in the workflow;
-# the support pair: two of each in the finishing script.
-[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-harbor.sh' "$WORKFLOW")" -eq 5 ]] ||
-  fail "production must publish exactly five runtime manifests to Harbor"
-[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' "$WORKFLOW")" -eq 5 ]] ||
-  fail "production must mirror exactly five runtime manifests to GHCR"
+# Runtime images: the validated five-image bundle published once to Harbor and
+# mirrored once to GHCR in the workflow; the support pair in the finishing script.
+[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-harbor.sh' "$WORKFLOW")" -eq 1 ]] ||
+  fail "production must publish the validated runtime bundle to Harbor once"
+[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' "$WORKFLOW")" -eq 1 ]] ||
+  fail "production must mirror the validated runtime bundle to GHCR once"
 # shellcheck disable=SC2016
-[[ "$(grep -Fc '            "$SOURCE_SHA" "$RELEASE_TAG"' "$WORKFLOW")" -eq 10 ]] ||
-  fail "every production runtime image must receive source-SHA and stable SemVer aliases in Harbor and GHCR"
+[[ "$(grep -Fc '            --runtime-bundle "$bundle" "$RELEASE_TAG"' "$WORKFLOW")" -eq 2 ]] ||
+  fail "production runtime bundle must receive source-SHA and stable SemVer aliases in Harbor and GHCR"
 # Harbor gates release; every GHCR copy sits in a mirror step that continues on error.
 ghcr_steps="$(awk '/^      - name: / { capture = ($0 ~ /GHCR/) } capture' "$WORKFLOW")"
-[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' <<<"$ghcr_steps")" -eq 5 ]] ||
+[[ "$(grep -Fc 'scripts/ci/images/publish-image-to-ghcr.sh' <<<"$ghcr_steps")" -eq 1 ]] ||
   fail "a production GHCR copy is outside a named mirror step"
 [[ "$(grep -c '^      - name: ' <<<"$ghcr_steps")" -eq "$(grep -c '^        continue-on-error: true$' <<<"$ghcr_steps")" ]] ||
   fail "a production GHCR mirror step can fail release"
@@ -110,23 +110,25 @@ if grep -q continue-on-error <<<"$(awk '/^      - name: / { capture = ($0 !~ /GH
 fi
 
 # The finishing script verifies each published support image (the whole index),
-# checks its source, publishes both to Harbor, mirrors them without gating,
-# and only then dispatches the signed tag.
+# checks its source, publishes both to Harbor, dispatches the signed tag, and
+# only then mirrors both to GHCR without gating.
 # shellcheck disable=SC2016
 for expected in \
-    'join base "$source_dir/images/base/Dockerfile" "$source_dir/images/base"' \
-    'join workspace "$source_dir/images/workspace/Dockerfile" "$source_dir"' \
+    'join base "$source_dir/images/base/Dockerfile" "$source_dir/images/base" \' \
+    'join workspace "$source_dir/images/workspace/Dockerfile" "$source_dir" \' \
     '  [[ "$sha" == "$source_sha" ]] || fail "the $image index is from ${sha:-no source}, not $source_sha"' \
-    '    "$(<"$work/$image.ref")" "$registry/codewire/$image" "$source_sha" "$tag"' \
-    '    "$(<"$work/$image.ref")" "ghcr.io/codewiresh/$image" "$source_sha" "$tag" ||' \
-    '"$ROOT/scripts/ci/deploy/dispatch-deploy-prod.sh" "$tag"'; do
+    '"$ROOT/scripts/ci/images/publish-image-to-harbor.sh" --earlier-support-pair \' \
+    '  "$(<"$work/base.ref")" "$(<"$work/workspace.ref")" "$source_sha" "$tag"' \
+    '"$ROOT/scripts/ci/deploy/dispatch-deploy-prod.sh" "$tag"' \
+    '"$ROOT/scripts/ci/images/publish-image-to-ghcr.sh" --earlier-support-pair \' \
+    '  "$(<"$work/base.ref")" "$(<"$work/workspace.ref")" "$source_sha" "$tag" ||'; do
   grep -Fxq -- "$expected" "$FINISH" || fail "the finishing script omits: $expected"
 done
 finish_order="$(grep -nE '^[^#]*(join workspace|publish-image-to-harbor|publish-image-to-ghcr|dispatch-deploy-prod)' "$FINISH" | cut -d: -f1 | tr '\n' ' ')"
 read -r join_line harbor_line dispatch_line ghcr_line <<<"$finish_order"
 [[ "$join_line" -lt "$harbor_line" && "$harbor_line" -lt "$dispatch_line" && "$dispatch_line" -lt "$ghcr_line" ]] ||
   fail "the finishing script does not join, publish, dispatch and then mirror (#4492)"
-[[ "$(grep -n . "$FINISH" | tail -1 | cut -d: -f1)" -gt "$ghcr_line" && "$(tail -1 "$FINISH")" == 'done' ]] ||
+[[ "$(grep -n . "$FINISH" | tail -1 | cut -d: -f1)" -gt "$ghcr_line" && "$(tail -1 "$FINISH")" == *"GHCR mirror failed; Harbor holds the release\\n'" ]] ||
   fail "the finishing script does work other than the mirror after the dispatch"
 if grep -Fq 'build-support-platform.sh' "$FINISH"; then
   fail "the finishing script rebuilds a platform"

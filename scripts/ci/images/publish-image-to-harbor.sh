@@ -16,8 +16,8 @@ readonly PUBLIC_MIRROR='ghcr.io/codewiresh'
 usage() {
   echo "Usage: $0 HARBOR_DIGEST_REF HARBOR_REPOSITORY TAG [TAG...]" >&2
   echo "       $0 --support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA" >&2
-  echo "       $0 --earlier-support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA" >&2
-  echo "       $0 --runtime-bundle IMAGE_BUNDLE" >&2
+  echo "       $0 --earlier-support-pair BASE_DIGEST_REF WORKSPACE_DIGEST_REF SOURCE_SHA [TAG...]" >&2
+  echo "       $0 --runtime-bundle IMAGE_BUNDLE [TAG...]" >&2
   echo "       $0 --keep HARBOR_DIGEST_REF [HARBOR_DIGEST_REF...]" >&2
   echo "       $0 --pinned-defaults" >&2
   exit 2
@@ -53,9 +53,11 @@ add_copy() {
 mode=single
 case "${1:-}" in
   --runtime-bundle)
-    [ "$#" -eq 2 ] || usage
+    [ "$#" -ge 2 ] || usage
     mode=runtime
     bundle_file="$2"
+    shift 2
+    runtime_extra_tags=("$@")
     bundle_tool="$ROOT/scripts/ci/images/image-bundle.py"
     [[ -x "$bundle_tool" && -f "$bundle_file" && ! -L "$bundle_file" ]] || {
       echo 'Runtime bundle must be a regular nonsymlink file and the validator must be executable' >&2
@@ -76,30 +78,40 @@ case "${1:-}" in
         echo 'Runtime bundle entry does not preserve its validated image family' >&2
         exit 1
       fi
-      add_copy "$runtime_source_ref" "$runtime_source_sha"
+      add_copy "$runtime_source_ref" "$runtime_source_sha" "${runtime_extra_tags[@]}"
     done
     ;;
   --support-pair|--earlier-support-pair)
-    [ "$#" -eq 4 ] || usage
+    if [ "$1" = --support-pair ]; then
+      [ "$#" -eq 4 ] || usage
+    else
+      [ "$#" -ge 4 ] || usage
+    fi
     mode=support
-    [[ "$4" =~ ^[0-9a-f]{40}$ ]] || {
+    pair_mode="$1"
+    pair_base="$2"
+    pair_workspace="$3"
+    pair_source_sha="$4"
+    shift 4
+    pair_extra_tags=("$@")
+    [[ "$pair_source_sha" =~ ^[0-9a-f]{40}$ ]] || {
       echo "Support image source must be an exact Git object ID" >&2
       exit 1
     }
-    [[ "$(family_of "$2" | cut -f1)" == base ]] || {
+    [[ "$(family_of "$pair_base" | cut -f1)" == base ]] || {
       echo "Support base must be an exact Harbor base digest reference" >&2
       exit 1
     }
-    [[ "$(family_of "$3" | cut -f1)" == workspace ]] || {
+    [[ "$(family_of "$pair_workspace" | cut -f1)" == workspace ]] || {
       echo "Support workspace must be an exact Harbor workspace digest reference" >&2
       exit 1
     }
     # Main's own commit moves latest, which the next push plans against. An
-    # earlier main commit's pair, built for a release, gets only its own tag.
-    pair_tags=("$4" latest)
-    [ "$1" = --support-pair ] || pair_tags=("$4")
-    add_copy "$2" "${pair_tags[@]}"
-    add_copy "$3" "${pair_tags[@]}"
+    # earlier main commit's pair, built for a release, gets only its own tags.
+    pair_tags=("$pair_source_sha" latest)
+    [ "$pair_mode" = --support-pair ] || pair_tags=("$pair_source_sha" "${pair_extra_tags[@]}")
+    add_copy "$pair_base" "${pair_tags[@]}"
+    add_copy "$pair_workspace" "${pair_tags[@]}"
     ;;
   --keep)
     [ "$#" -ge 2 ] || usage
@@ -242,26 +254,92 @@ for import in "${imports[@]}"; do
   printf 'Imported pinned default into Harbor: %s\n' "$harbor_ref"
 done
 
-for copy in "${copies[@]}"; do
-  IFS=$'\t' read -r -a copy_args <<<"$copy"
-  HARBOR_PUBLISH_USERNAME="$(<"$work/harbor-username")" \
-  HARBOR_PUBLISH_PASSWORD_FILE="$work/harbor-password" \
-    "$copy_helper" "${copy_args[@]}"
-done
+if [ "${#copies[@]}" -le 1 ]; then
+  for copy in "${copies[@]}"; do
+    IFS=$'\t' read -r -a copy_args <<<"$copy"
+    HARBOR_PUBLISH_USERNAME="$(<"$work/harbor-username")" \
+    HARBOR_PUBLISH_PASSWORD_FILE="$work/harbor-password" \
+      "$copy_helper" "${copy_args[@]}"
+  done
+else
+  # Each copy uses its own temp directory and Docker auth volume; run the
+  # independent family copies in parallel and fail closed if any fails.
+  copy_pids=()
+  for index in "${!copies[@]}"; do
+    IFS=$'\t' read -r -a copy_args <<<"${copies[$index]}"
+    (
+      GITHUB_OUTPUT='' \
+      HARBOR_PUBLISH_USERNAME="$(<"$work/harbor-username")" \
+      HARBOR_PUBLISH_PASSWORD_FILE="$work/harbor-password" \
+        "$copy_helper" "${copy_args[@]}" \
+        >"$work/copy.${index}.out" 2>"$work/copy.${index}.err"
+    ) &
+    copy_pids+=("$!")
+  done
+  copy_failed=0
+  for index in "${!copy_pids[@]}"; do
+    rc=0
+    wait "${copy_pids[$index]}" || rc=$?
+    [ -s "$work/copy.${index}.out" ] && cat "$work/copy.${index}.out"
+    [ -s "$work/copy.${index}.err" ] && cat "$work/copy.${index}.err" >&2
+    if [ "$rc" -ne 0 ]; then
+      copy_failed=1
+    fi
+  done
+  if [ "$copy_failed" -ne 0 ]; then
+    exit 1
+  fi
+fi
 for token_file in "$work/harbor-username" "$work/harbor-password"; do
   shred -u "$token_file" 2>/dev/null || rm -f "$token_file"
 done
 
 # Prove the consumer path: the pull-only robot must read every exact digest.
-for verification in "${verifications[@]}"; do
-  IFS=$'\t' read -r family harbor_ref digest <<<"$verification"
-  pulled_digest="$(harbor_digest "$harbor_ref")"
-  if [ "$pulled_digest" != "$digest" ]; then
-    echo "Harbor pull identity does not read the canonical digest: $harbor_ref" >&2
+if [ "${#verifications[@]}" -le 1 ]; then
+  for verification in "${verifications[@]}"; do
+    IFS=$'\t' read -r family harbor_ref digest <<<"$verification"
+    pulled_digest="$(harbor_digest "$harbor_ref")"
+    if [ "$pulled_digest" != "$digest" ]; then
+      echo "Harbor pull identity does not read the canonical digest: $harbor_ref" >&2
+      exit 1
+    fi
+    printf 'Harbor pull identity accepted: %s\n' "$harbor_ref"
+    if [ -n "${GITHUB_OUTPUT:-}" ] && [ "$mode" != keep ]; then
+      printf '%s_harbor_ref=%s\n' "${family//-/_}" "$harbor_ref" >>"$GITHUB_OUTPUT"
+    fi
+  done
+else
+  verify_pids=()
+  for index in "${!verifications[@]}"; do
+    IFS=$'\t' read -r _family harbor_ref _digest <<<"${verifications[$index]}"
+    (
+      harbor_digest "$harbor_ref" \
+        >"$work/verify.${index}.digest" 2>"$work/verify.${index}.err"
+    ) &
+    verify_pids+=("$!")
+  done
+  verify_failed=0
+  for index in "${!verify_pids[@]}"; do
+    rc=0
+    wait "${verify_pids[$index]}" || rc=$?
+    [ -s "$work/verify.${index}.err" ] && cat "$work/verify.${index}.err" >&2
+    if [ "$rc" -ne 0 ]; then
+      verify_failed=1
+    fi
+  done
+  if [ "$verify_failed" -ne 0 ]; then
     exit 1
   fi
-  printf 'Harbor pull identity accepted: %s\n' "$harbor_ref"
-  if [ -n "${GITHUB_OUTPUT:-}" ] && [ "$mode" != keep ]; then
-    printf '%s_harbor_ref=%s\n' "${family//-/_}" "$harbor_ref" >>"$GITHUB_OUTPUT"
-  fi
-done
+  for index in "${!verifications[@]}"; do
+    IFS=$'\t' read -r family harbor_ref digest <<<"${verifications[$index]}"
+    pulled_digest="$(<"$work/verify.${index}.digest")"
+    if [ "$pulled_digest" != "$digest" ]; then
+      echo "Harbor pull identity does not read the canonical digest: $harbor_ref" >&2
+      exit 1
+    fi
+    printf 'Harbor pull identity accepted: %s\n' "$harbor_ref"
+    if [ -n "${GITHUB_OUTPUT:-}" ] && [ "$mode" != keep ]; then
+      printf '%s_harbor_ref=%s\n' "${family//-/_}" "$harbor_ref" >>"$GITHUB_OUTPUT"
+    fi
+  done
+fi

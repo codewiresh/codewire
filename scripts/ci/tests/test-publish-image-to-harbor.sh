@@ -141,14 +141,36 @@ grep -qxF "$harbor/base@$digest $harbor/base $source_sha latest" "$FAKE_COPY_LOG
 grep -qxF "$harbor/workspace@$digest $harbor/workspace $source_sha latest" "$FAKE_COPY_LOG" ||
   fail 'support workspace did not receive its source tag and latest alias'
 
-# An earlier main commit's pair, built for a release, gets only its own tag.
+# An earlier main commit's pair, built for a release, gets only its own tags.
 reset_logs
 "$PUBLISH" --earlier-support-pair "$harbor/base@$digest" "$harbor/workspace@$digest" "$source_sha" \
   >"$work/earlier-support.out" 2>&1 ||
   { cat "$work/earlier-support.out" >&2; fail 'earlier support pair publication failed'; }
-[[ "$(<"$FAKE_COPY_LOG")" == "$harbor/base@$digest $harbor/base $source_sha
-$harbor/workspace@$digest $harbor/workspace $source_sha" ]] ||
-  fail 'an earlier commit'"'"'s support pair did not get exactly its source tags'
+[[ "$(wc -l <"$FAKE_COPY_LOG")" -eq 2 ]] ||
+  fail 'an earlier commit'"'"'s support pair did not perform two copy operations'
+grep -qxF "$harbor/base@$digest $harbor/base $source_sha" "$FAKE_COPY_LOG" ||
+  fail 'an earlier commit'"'"'s support base did not get its source tag'
+grep -qxF "$harbor/workspace@$digest $harbor/workspace $source_sha" "$FAKE_COPY_LOG" ||
+  fail 'an earlier commit'"'"'s support workspace did not get its source tag'
+reset_logs
+"$PUBLISH" --runtime-bundle "$bundle" v1.2.3 >"$work/runtime-release.out" 2>&1 ||
+  { cat "$work/runtime-release.out" >&2; fail 'release runtime bundle publication failed'; }
+[[ "$(wc -l <"$FAKE_COPY_LOG")" -eq 5 ]] ||
+  fail 'release runtime bundle did not publish five images'
+for family in dashboard derp daemon services mesh; do
+  grep -qxF "$harbor/$family@$digest $harbor/$family $source_sha v1.2.3" "$FAKE_COPY_LOG" ||
+    fail "release runtime publication for $family omitted the release tag"
+done
+reset_logs
+"$PUBLISH" --earlier-support-pair "$harbor/base@$digest" "$harbor/workspace@$digest" "$source_sha" v1.2.3 \
+  >"$work/earlier-support-release.out" 2>&1 ||
+  { cat "$work/earlier-support-release.out" >&2; fail 'earlier support pair release publication failed'; }
+[[ "$(wc -l <"$FAKE_COPY_LOG")" -eq 2 ]] ||
+  fail 'earlier support pair release did not perform two copy operations'
+grep -qxF "$harbor/base@$digest $harbor/base $source_sha v1.2.3" "$FAKE_COPY_LOG" ||
+  fail 'earlier support base release omitted the release tag'
+grep -qxF "$harbor/workspace@$digest $harbor/workspace $source_sha v1.2.3" "$FAKE_COPY_LOG" ||
+  fail 'earlier support workspace release omitted the release tag'
 if "$PUBLISH" --earlier-support-pair "$harbor/workspace@$digest" "$harbor/base@$digest" "$source_sha" \
     >"$work/earlier-swapped.out" 2>&1; then
   fail 'an earlier support pair with its images swapped was accepted'

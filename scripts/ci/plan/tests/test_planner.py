@@ -1708,9 +1708,52 @@ class PlannerFixtureTests(unittest.TestCase):
         expected.extend(path for path in ast.literal_eval(declaration.value) if path not in expected)
         self.assertEqual(CW_RUNTIME_ASSET_SPEC["inputs"], expected)
         self.assertTrue(set(expected) <= set(PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"]["explicit_inputs"]))
+        excluded_decl = next(
+            node for node in ast.parse(release_path.read_text()).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "NON_CLI_EXCLUDED_CRATES"
+                    for target in node.targets)
+        )
+        expected_excluded = list(ast.literal_eval(excluded_decl.value))
+        self.assertEqual(CW_RUNTIME_ASSET_SPEC.get("exclude_non_cli_crates"), expected_excluded)
+        self.assertEqual(
+            PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"].get("exclude_non_cli_crates"),
+            expected_excluded,
+        )
         self.assertEqual(PRODUCTION_GRAPH["artifacts"]["workspace_cw_binary"]["profiles"], ["release", "ci"])
         self.assertIn("x86_64-unknown-linux-musl",
                       PRODUCTION_GRAPH["artifacts"]["workspace_cw_binary"]["release_targets"])
+
+    def test_non_cli_crate_internal_module_does_not_invalidate_workspace_support_pair(self) -> None:
+        graph_path = "scripts/ci/plan/artifact-graph.json"
+        graph = json.loads((self.repo.root / graph_path).read_text())
+        graph["artifacts"]["cw_cli_release_assets"]["explicit_inputs"] = list(
+            PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"]["explicit_inputs"]
+        )
+        graph["artifacts"]["cw_cli_release_assets"]["exclude_non_cli_crates"] = list(
+            PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"]["exclude_non_cli_crates"]
+        )
+        self.repo.write(graph_path, json.dumps(graph, sort_keys=True, indent=2) + "\n")
+        self.repo.write("crates/codewire-dashboard-web/Cargo.toml", '[package]\nname = "codewire-dashboard-web"\nversion = "0.1.0"\n')
+        self.repo.write("crates/codewire-dashboard-web/src/lib.rs", "pub mod routes;\n")
+        self.repo.write("crates/codewire-dashboard-web/src/routes/credentials.rs", "pub fn v1() {}\n")
+        self.repo.base = self.repo.commit("add non-cli dashboard crate")
+
+        self.repo.change("crates/codewire-dashboard-web/src/routes/credentials.rs", "pub fn v2() {}\n")
+        document = self.repo.plan()
+        for artifact in (
+            "cw_cli_release_assets",
+            "cw_runtime_image_asset",
+            "workspace_image_verification",
+            "workspace_image",
+        ):
+            self.assertEqual(document["artifacts"][artifact]["state"], "unaffected", artifact)
+
+        self.repo.base = run(["git", "rev-parse", "HEAD"], self.repo.root)
+        self.repo.change("crates/codewire-dashboard-web/Cargo.toml", '[package]\nname = "codewire-dashboard-web"\nversion = "0.1.1"\n')
+        document = self.repo.plan()
+        self.assertEqual(document["artifacts"]["cw_runtime_image_asset"]["state"], "affected")
+        self.assertEqual(document["artifacts"]["workspace_image"]["state"], "affected")
 
     def test_compile_time_package_metadata_change_affects_cli(self) -> None:
         manifest = (self.repo.root / "cli/Cargo.toml").read_text().replace(

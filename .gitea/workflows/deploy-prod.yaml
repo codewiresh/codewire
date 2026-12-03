@@ -244,25 +244,7 @@ jobs:
           scripts/ci/images/verify-runtime-image-signatures.sh \
             "$bundle" scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/publish-image-to-harbor.sh \
-            "${{ steps.alias.outputs.dashboard_candidate_ref }}" \
-            "$CODEWIRE_IMAGE_REGISTRY/codewire/dashboard" \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-harbor.sh \
-            "${{ steps.alias.outputs.derp_candidate_ref }}" \
-            "$CODEWIRE_IMAGE_REGISTRY/codewire/derp" \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-harbor.sh \
-            "${{ steps.alias.outputs.daemon_candidate_ref }}" \
-            "$CODEWIRE_IMAGE_REGISTRY/codewire/daemon" \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-harbor.sh \
-            "${{ steps.alias.outputs.services_candidate_ref }}" \
-            "$CODEWIRE_IMAGE_REGISTRY/codewire/services" \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-harbor.sh \
-            "${{ steps.alias.outputs.mesh_candidate_ref }}" \
-            "$CODEWIRE_IMAGE_REGISTRY/codewire/mesh" \
-            "$SOURCE_SHA" "$RELEASE_TAG"
+            --runtime-bundle "$bundle" "$RELEASE_TAG"
 
       - name: Publish the reused support pair and deliver the release to Production
         env:
@@ -282,26 +264,8 @@ jobs:
         continue-on-error: true
         env:
           RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
-          SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}
         run: |
           set -euo pipefail
+          bundle="${RUNNER_TEMP:?}/codewire-prod-image-bundle.json"
           scripts/ci/images/publish-image-to-ghcr.sh \
-            "${{ steps.alias.outputs.dashboard_candidate_ref }}" \
-            ghcr.io/codewiresh/dashboard \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-ghcr.sh \
-            "${{ steps.alias.outputs.derp_candidate_ref }}" \
-            ghcr.io/codewiresh/derp \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-ghcr.sh \
-            "${{ steps.alias.outputs.daemon_candidate_ref }}" \
-            ghcr.io/codewiresh/daemon \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-ghcr.sh \
-            "${{ steps.alias.outputs.services_candidate_ref }}" \
-            ghcr.io/codewiresh/services \
-            "$SOURCE_SHA" "$RELEASE_TAG"
-          scripts/ci/images/publish-image-to-ghcr.sh \
-            "${{ steps.alias.outputs.mesh_candidate_ref }}" \
-            ghcr.io/codewiresh/mesh \
-            "$SOURCE_SHA" "$RELEASE_TAG"
+            --runtime-bundle "$bundle" "$RELEASE_TAG"
