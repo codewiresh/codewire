@@ -33,6 +33,10 @@ tailscale.com, and Production.
 | `own-tailnet-bad-key` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-leave` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-sandbox-unchanged` | observed 2026-11-23 and 2026-12-03, but `cw network connect` | not yet observed |
+| `own-tailnet-org-connection` | not yet observed | not yet observed |
+| `own-tailnet-wif-create` | not yet observed | not yet observed |
+| `own-tailnet-workspace-status` | not yet observed | not yet observed |
+| `own-tailnet-disconnect` | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -295,3 +299,88 @@ tailscale.com, and Production.
 - **Not yet observed:**
   - `cw network connect`: Dev's Mesh refused the smoke identity
     ("forbidden"), so the sandbox had no Mesh member.
+
+## `own-tailnet-org-connection`: add an organization Tailscale or Headscale WIF connection
+
+- **Driving it:**
+  1. As an organization admin, open `Organization → Tailscale` in the dashboard.
+  2. Click `Add connection`, choose Tailscale or Headscale (with its `https://`
+     control URL), copy the organization's OIDC Issuer URL, SPIFFE Subject
+     pattern, and custom audience to register a federated identity on the
+     control server, then enter the public `client_id`, ACL `tag`, and optional
+     required identity group, and save.
+  3. Reload the page and inspect the `Connections` list and `How it works`
+     section.
+- **Proof:**
+  - The connection appears under `Connections` with no secret stored in
+    Codewire; Headscale connections display the Tailscale icon with a blue
+    border.
+  - The connection's canonical `https://` audience is registered on the
+    organization's Sandbox OIDC issuer (`identity_audiences`) with the
+    configured `visible_groups` gate.
+  - Non-admin members cannot create or delete organization connections.
+  - Deleting the connection removes it from the list and unregisters its
+    audience.
+- **Observed:** not yet observed.
+
+## `own-tailnet-wif-create`: select Tailscale on Create Sandbox and auto-join via OIDC WIF
+
+- **Driving it:**
+  1. Open `Create Sandbox`, open the `Tailscale` secondary screen, and select
+     an organization OIDC connection.
+  2. Switch `Network policy` to `locked` and observe the compatibility warning,
+     then switch back to `open` (or a policy allowing the control server) and
+     create the Sandbox.
+  3. Once running, check the Sandbox via `curl --proxy http://127.0.0.1:1056`
+     against a tailnet target permitted by the connection's tag.
+- **Proof:**
+  - The `Create Sandbox` drawer opens `Tailscale` as a secondary screen (with
+    the `←` back button and vertically centered title) and warns when `locked`
+    is selected.
+  - The workspace daemon starts unprivileged userspace `tailscaled`, mints a
+    short-lived ES256 Sandbox Identity JWT on tmpfs, runs `tailscale up` with
+    `--client-id`, `--id-token`, `--advertise-tags`, and `--shields-up`, and
+    deletes the JWT file immediately after `up`.
+  - The Sandbox joins as an ephemeral tagged node with zero static keys stored
+    in Codewire, reaches the tailnet target through `127.0.0.1:1056`, and
+    leaves `cwegress0`, routes, and `/etc/resolv.conf` unchanged.
+  - Preview port creation refuses ports `1055` and `1056`.
+- **Observed:** not yet observed.
+
+## `own-tailnet-workspace-status`: compact Workspace icon, hover card, details, and SSE panel
+
+- **Driving it:**
+  1. Open the running Sandbox's Workspace page.
+  2. Hover the compact Tailscale icon in the Workspace header and sweep
+     diagonally into the hover card; click the IP, MagicDNS, or proxy value to
+     copy it.
+  3. Open the top-right `•••` menu and inspect Sandbox details.
+  4. Click `Manage in Edit Sandbox →` (or `Edit → Tailscale`) and observe live
+     state updates without reloading.
+  5. Test failure and recovery: pause identity minting (`cw identity stop`) or
+     switch Network policy to `locked`, observe the error state over SSE, then
+     resume/re-open and re-authenticate.
+- **Proof:**
+  - The Workspace header shows only the compact Tailscale icon when active (no
+    long text pill); the hover card stays open during diagonal pointer
+    movement and copies IP, MagicDNS, and proxy inline on click with check-icon
+    confirmation.
+  - The `•••` menu's Sandbox details include Tailscale and proxy status.
+  - `Edit Sandbox → Tailscale` updates live via `codewire:live:sandbox` SSE
+    with zero polling, showing `starting`, `connected`, `needs_login` (with
+    copyable sign-in URL), `needs_approval`, `disconnected`, and `error`
+    states cleanly.
+- **Observed:** not yet observed.
+
+## `own-tailnet-disconnect`: clean logout on Disconnect and Sandbox stop
+
+- **Driving it:**
+  1. Click `Disconnect` in `Edit Sandbox → Tailscale`, verify status changes to
+     `Disconnected` over SSE and the Workspace header icon disappears.
+  2. Re-connect, then stop or delete the Sandbox.
+- **Proof:**
+  - Disconnect runs `tailscale logout`, stops `tailscaled`, removes the tmpfs
+    runtime directory, and removes the ephemeral node from the control server.
+  - Stopping or deleting the Sandbox runs `tailscale logout` so the ephemeral
+    node disappears promptly.
+- **Observed:** not yet observed.

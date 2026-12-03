@@ -1768,11 +1768,49 @@ unaffected.
 
   Each of these would open the sandbox to the tailnet or the internet past
   Codewire's controls.
-- **Codewire's part.** It neither brokers the key nor starts `tailscaled`.
+- **Codewire's part (manual join, shipped).** When no managed Tailscale
+  connection is selected, Codewire neither brokers a key nor starts
+  `tailscaled`.
 
 Observed on Dev against a Headscale tailnet, including the hosted refusal log;
 `cw network connect` while joined, tailscale.com and Production are not yet
 observed (`docs/journeys/own-tailnet.md`).
+
+Target, not yet shipped (#5741): **managed Tailscale client setup via OIDC
+Workload Identity Federation.** An organization admin may configure named
+Tailscale or Headscale connections under `Organization → Tailscale` without
+storing any long-lived Tailscale OAuth secret or static auth key in Codewire:
+- **Zero-secret OIDC Workload Identity Federation (primary).** Each federated
+  connection stores only public metadata: connection name, provider
+  (`tailscale` or `headscale`), optional `https://` control server URL (omitted
+  for tailscale.com), public `client_id`, canonical `https://` audience
+  (automatically registered in `identity_audiences` for the organization with
+  no projected file slot consumed), ACL `tag`, optional `required_group`
+  (enforced as `visible_groups` on the registered audience so forks or
+  unprivileged Sandboxes cannot mint the token), and `accept_routes` default.
+  Every token mint honors the organization's `cw identity stop` kill switch and
+  is recorded in `identity_mints`.
+- **Interactive browser sign-in (fallback).** A connection (or an ad-hoc
+  Workspace action) may use interactive browser sign-in instead of OIDC
+  federation; Codewire surfaces the control server's sign-in URL in the
+  Workspace without storing credentials.
+- **Managed userspace lifecycle.** When a Sandbox selects a Tailscale
+  connection (at Create Sandbox or in Edit Sandbox), the workspace daemon
+  starts unprivileged `tailscaled` in userspace mode
+  (`--tun=userspace-networking --state=mem: --socket=/dev/shm/cw-tailscale/tailscaled.sock --outbound-http-proxy-listen=127.0.0.1:1056 --socks5-server=127.0.0.1:1055`),
+  mints a short-lived ES256 Sandbox Identity JWT into a `0600` file on tmpfs,
+  runs `tailscale up --client-id="<id>?ephemeral=true&preauthorized=true" --id-token="file:..." --advertise-tags="<tag>" --shields-up` (plus `--login-server=...` for Headscale and `--accept-routes` when enabled), removes the JWT file immediately, and reports live status (`starting`, `connected`, `needs_login`, `needs_approval`, `disconnected`, `error`, with tailnet name, IP, MagicDNS, transport, and auth URL) back to orchestration. Disconnect and Sandbox stop run `tailscale logout` and stop `tailscaled` so ephemeral nodes are removed promptly. Preview ports refuse loopback proxy ports `1055` and `1056`. All egress rules above remain unchanged (under `locked`, the UI warns and `cw-egress` refuses the control server).
+- **Dashboard surfaces.** `Organization → Tailscale` manages org connections;
+  `Create Sandbox` adds a `Tailscale` secondary screen beside `Network policy`
+  and `Ports`; the Workspace header shows a compact Tailscale icon when active
+  with a hover card (tailnet name, status, clickable inline copy for IP,
+  MagicDNS and proxy, and link to Edit Sandbox), `•••` Sandbox details include
+  Tailscale and proxy state, and `Edit Sandbox → Tailscale` reflects live state
+  over SSE (`codewire:live:sandbox`, no polling).
+
+Not yet observed (`own-tailnet-org-connection`, `own-tailnet-wif-create`,
+`own-tailnet-workspace-status`, `own-tailnet-disconnect` in
+`docs/journeys/own-tailnet.md`).
 
 Hosted network policy today
 (`crates/codewire-orchestration/src/sandbox/template/network.rs`):
