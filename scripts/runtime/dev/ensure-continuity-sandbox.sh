@@ -2,11 +2,14 @@
 # Make sure Dev acceptance's continuity Sandbox exists and runs (#6095).
 #
 # Dev acceptance reads this Sandbox's Pod before and after each delivery; a
-# delivery that replaces it fails acceptance. It is a plain Sandbox in the
-# smoke identity's organization, with no credential profile: the smoke key is
-# organization-scoped and cannot make account-global credentials or
-# profiles. It is still bound (Pod-scope), so the running bootstrap check
-# covers it. It never stops when idle.
+# delivery that replaces it fails acceptance. It runs in the smoke identity's
+# organization with --no-profile and --org-secrets: the organization-scoped
+# smoke key cannot make account-global personal credentials or profiles, while
+# selecting organization secrets gives the Sandbox a non-empty
+# PlatformProjectionSelection (projection_selection_sha256) so the running
+# bootstrap check compares both its selection digest (#6005) and its operation
+# generation (#5950). Without a projection selection, binding_bootstrap_check
+# skips both checks. It never stops when idle.
 #
 # Usage, inside deploy's acceptance container or by hand on Dev:
 #   scripts/runtime/dev/with-dev-smoke-auth.sh -- \
@@ -67,12 +70,13 @@ named() {
 
 uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
-# The running Sandbox, never stopped for being idle. --no-profile: the
-# account's default profile is account-global, out of this key's reach.
+# The running Sandbox, never stopped for being idle. --no-profile keeps it off
+# account-global profile APIs; --org-secrets selects an organization-scoped
+# projection so binding_bootstrap_check checks both digest and generation.
 run list-sandboxes "$work/sandboxes.json" --cloud ls --output json
 named "$work/sandboxes.json" "$work/sandbox.json" || refuse sandbox-list
 if [[ ! -s "$work/sandbox.json" ]]; then
-  run create-sandbox "$work/created.json" --cloud create --no-file --no-profile \
+  run create-sandbox "$work/created.json" --cloud create --no-file --no-profile --org-secrets \
     --name "$name" --image workspace \
     --cpu 2000m --memory 4096 --disk 10 --idle-stop off --no-network \
     --no-wait --yes --output json
@@ -81,10 +85,11 @@ if [[ ! -s "$work/sandbox.json" ]]; then
   say created
   exit 0
 fi
-# The list entry has no idle stop or TTL; info has both.
+# The list entry has no idle stop, TTL or source selection; info has all three.
 run info-sandbox "$work/info.json" --cloud info "$name" --output json
 jq -e --arg id "$(jq -r '.id' "$work/sandbox.json")" '
   .id == $id and .type == "sandbox" and .idle_stop_seconds == 0 and .ttl_seconds == null
+  and (.source_selection.secrets.organization == true)
 ' "$work/info.json" >/dev/null 2>&1 || refuse sandbox
 case "$(jq -r '.state' "$work/info.json")" in
   stopped)

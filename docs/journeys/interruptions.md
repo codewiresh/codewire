@@ -59,8 +59,10 @@ Issues: #6095, #6093, #6105.
     (R9).
 - **Driving it:** create a Sandbox with a credential profile, open
   `cw shell --durable NAME` running a counter, and note the time. After
-  the next delivery, run `cw --cloud info NAME`. Checking that the Pod is the
-  same has no command yet (#6095).
+  the next delivery, run `cw --cloud info NAME`. Dev acceptance checks the
+  standing projected continuity Sandbox
+  (`scripts/runtime/dev/ensure-continuity-sandbox.sh`, with `--org-secrets`)
+  before and after every delivery (#6095).
 - **Proof:** `cw --cloud info` shows no unplanned restart after the noted
   time, and the counter kept counting through the delivery.
 - **Gotchas:** an orchestration rollout closes terminals with 1012 and

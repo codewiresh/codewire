@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # scripts/runtime/dev/ensure-continuity-sandbox.sh against a fake cw (#6095):
-# it creates the plain continuity Sandbox only when it is missing, starts a
-# stopped one, changes nothing that exists, and refuses a same-named Sandbox
-# in another shape. It never touches credentials or profiles, which the
-# organization-scoped smoke key cannot reach.
+# it creates the continuity Sandbox with organization-secret projection only
+# when it is missing, starts a stopped one, changes nothing that exists, and
+# refuses a same-named Sandbox in another shape (including one with no
+# projection selection). It never touches personal credentials or profiles,
+# which the organization-scoped smoke key cannot reach.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -58,7 +59,8 @@ elif args[:2] == ["--cloud", "create"]:
     sandboxes = load()
     environment = {"id": "00000000-0000-4000-8000-000000000003", "type": "sandbox",
                    "name": args[args.index("--name") + 1], "state": "pending",
-                   "idle_stop_seconds": 0, "ttl_seconds": None}
+                   "idle_stop_seconds": 0, "ttl_seconds": None,
+                   "source_selection": {"secrets": {"organization": "--org-secrets" in args}}}
     sandboxes.append(environment)
     save(sandboxes)
     print(json.dumps(environment))
@@ -93,12 +95,12 @@ expect_line() { # LINE: the run printed exactly this one line
 
 mutations() { grep -cE '^--cloud (create|start)' "$TEST_TMP/state/calls" || true; }
 
-# An organization without it gets one plain Sandbox.
+# An organization without it gets one Sandbox with organization-secret projection.
 reset '[]'
 ensure || fail "a fresh organization failed: $(cat "$TEST_TMP/out")"
 expect_line '[pod-continuity] ensure created'
 create="$(grep '^--cloud create ' "$TEST_TMP/state/calls")" || fail 'no Sandbox was created'
-for flag in "--name $NAME" "--idle-stop off" --no-file --no-profile --no-network --no-wait; do
+for flag in "--name $NAME" "--idle-stop off" --no-file --no-profile --org-secrets --no-network --no-wait; do
   [[ " $create " == *" $flag "* ]] || fail "the create lacks $flag: $create"
 done
 [[ " $create " != *' --ttl '* && " $create " != *' --profile '* ]] ||
@@ -126,10 +128,12 @@ refused() { # REASON SANDBOXES
   expect_line "[pod-continuity] ensure refused reason=$reason"
   [[ "$(mutations)" == 0 ]] || fail "a refused run ($reason) changed something: $(cat "$TEST_TMP/state/calls")"
 }
-sandbox='{"id":"00000000-0000-4000-8000-000000000003","type":"sandbox","name":"continuity-walk","state":"running","idle_stop_seconds":0,"ttl_seconds":null}'
+sandbox='{"id":"00000000-0000-4000-8000-000000000003","type":"sandbox","name":"continuity-walk","state":"running","idle_stop_seconds":0,"ttl_seconds":null,"source_selection":{"secrets":{"organization":true}}}'
 refused sandbox "[${sandbox/\"idle_stop_seconds\":0/\"idle_stop_seconds\":21600}]"
 refused sandbox "[${sandbox/\"ttl_seconds\":null/\"ttl_seconds\":7200}]"
 refused sandbox "[${sandbox/\"type\":\"sandbox\"/\"type\":\"host\"}]"
+refused sandbox "[${sandbox/\"organization\":true/\"organization\":false}]"
+refused sandbox '[{"id":"00000000-0000-4000-8000-000000000003","type":"sandbox","name":"continuity-walk","state":"running","idle_stop_seconds":0,"ttl_seconds":null}]'
 refused sandbox-state "[${sandbox/running/error}]"
 refused sandbox-list "[$sandbox,$sandbox]"
 refused sandbox-list '{}'
