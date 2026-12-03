@@ -228,3 +228,281 @@ test("terminal presentation preserves colors, metrics, selection and strict CSP"
   expect(blockedColor).not.toBe("rgb(4, 5, 6)");
   await expect.poll(() => page.evaluate(() => (window as Window & { terminalStyleViolations?: string[] }).terminalStyleViolations)).toEqual(expect.arrayContaining(["style-src-attr", "style-src-elem"]));
 });
+
+type CapturedTerminal = {
+  options: { disableStdin: boolean };
+  modes: { mouseTrackingMode: string; bracketedPasteMode: boolean };
+  write: (data: string, callback?: () => void) => void;
+  onData: (listener: (data: string) => void) => { dispose: () => void };
+  hasSelection: () => boolean;
+  getSelection: () => string;
+  clearSelection: () => void;
+};
+
+type PresentationWindow = Window & {
+  CodewireTerminalPresentation?: {
+    open: (...args: unknown[]) => { terminal: CapturedTerminal };
+  };
+  capturedTerminal?: CapturedTerminal;
+  capturedTerminalData?: string[];
+  terminalStyleViolations?: string[];
+};
+
+test("terminal copy, paste, right-click menu and Ctrl+C SIGINT work while TUI mouse tracking is active", { tag: "@mobile" }, async ({ page, context }) => {
+  const designOrigin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!designOrigin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for the focused fixture check");
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: designOrigin! });
+  await page.addInitScript(() => {
+    const w = window as PresentationWindow;
+    const violations: string[] = [];
+    w.terminalStyleViolations = violations;
+    document.addEventListener("securitypolicyviolation", (event) => violations.push(event.violatedDirective));
+    Object.defineProperty(window, "CodewireTerminalPresentation", {
+      configurable: true,
+      set(factory: PresentationWindow["CodewireTerminalPresentation"]) {
+        Object.defineProperty(window, "CodewireTerminalPresentation", {
+          configurable: true,
+          value: Object.freeze({
+            open(...args: unknown[]) {
+              const presentation = factory!.open(...args);
+              w.capturedTerminal = presentation.terminal;
+              w.capturedTerminalData = [];
+              presentation.terminal.onData((data) => w.capturedTerminalData!.push(data));
+              return presentation;
+            },
+          }),
+        });
+      },
+    });
+  });
+
+  await page.goto(`${designOrigin}/reference/fixtures/terminal.html`);
+  const rows = page.locator(".xterm-rows");
+  const canary = rows.getByText("codewire-terminal-copy-234", { exact: true });
+  await expect(canary).toBeVisible({ timeout: 15_000 });
+  await page.evaluate(async () => {
+    const family = getComputedStyle(document.querySelector("[data-terminal-root]")!).getPropertyValue("--font-mono").trim();
+    await Promise.all([document.fonts.load(`400 13px ${family}`), document.fonts.load(`600 13px ${family}`)]);
+  });
+  const settledFrames = () => page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  let measured: Awaited<ReturnType<typeof canary.boundingBox>> = null;
+  await expect.poll(async () => {
+    const before = await canary.boundingBox();
+    await settledFrames();
+    const after = await canary.boundingBox();
+    measured = before && after && before.x === after.x && before.y === after.y ? after : null;
+    return measured;
+  }).not.toBeNull();
+  const bounds = measured!;
+
+  // Enable stdin and simulate a TUI (like Claude Code) activating SGR drag
+  // mouse tracking (?1000h/?1002h/?1006h) and bracketed paste (?2004h).
+  const modes = await page.evaluate(() => new Promise<{ mouseTrackingMode: string; bracketedPasteMode: boolean }>((resolve) => {
+    const w = window as PresentationWindow;
+    const term = w.capturedTerminal!;
+    term.options.disableStdin = false;
+    term.write("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h", () => {
+      w.capturedTerminalData!.length = 0;
+      resolve({
+        mouseTrackingMode: term.modes.mouseTrackingMode,
+        bracketedPasteMode: term.modes.bracketedPasteMode,
+      });
+    });
+  }));
+  expect(modes).toEqual({ mouseTrackingMode: "drag", bracketedPasteMode: true });
+
+  // Plain drag goes to TUI mouse tracking instead of selecting text.
+  await page.mouse.move(bounds.x, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width, bounds.y + bounds.height / 2, { steps: 10 });
+  await page.mouse.up();
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminal!.hasSelection())).toBe(false);
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData!.some((chunk) => chunk.startsWith("\x1b[<")))).toBe(true);
+
+  // Shift+drag forces terminal selection without leaking mouse reports to the TUI.
+  await page.evaluate(() => { (window as PresentationWindow).capturedTerminalData!.length = 0; });
+  await page.keyboard.down("Shift");
+  await page.mouse.move(bounds.x, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width, bounds.y + bounds.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminal!.getSelection())).toBe("codewire-terminal-copy-234");
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual([]);
+
+  // Ctrl+Shift+C and Cmd+C copy the selection without sending stdin.
+  await page.locator(".xterm textarea").focus();
+  await page.evaluate(() => navigator.clipboard.writeText("before-ctrl-shift-c"));
+  await page.keyboard.press("Control+Shift+C");
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("codewire-terminal-copy-234");
+  await page.evaluate(() => navigator.clipboard.writeText("before-meta-c"));
+  await page.keyboard.press("Meta+C");
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("codewire-terminal-copy-234");
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual([]);
+
+  // Right-click opens the clipboard menu without leaking button-2 mouse reports
+  // and copies the active selection.
+  await page.evaluate(() => { (window as PresentationWindow).capturedTerminalData!.length = 0; });
+  await page.evaluate(() => navigator.clipboard.writeText("before-context-copy"));
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { button: "right" });
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual([]);
+  const menu = page.getByRole("menu", { name: "Terminal clipboard actions", exact: true });
+  await expect(menu).toBeVisible();
+  const copyItem = menu.getByRole("menuitem", { name: "Copy", exact: true });
+  const pasteItem = menu.getByRole("menuitem", { name: "Paste", exact: true });
+  await expect(copyItem).toBeEnabled();
+  await expect(pasteItem).toBeEnabled();
+  await copyItem.click();
+  await expect(menu).not.toBeVisible();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("codewire-terminal-copy-234");
+  await expect(page.getByRole("status")).toHaveText("Selection copied.");
+
+  // Ctrl+Shift+V, Cmd+V and native paste each send one bracketed paste payload (no double-paste).
+  await page.evaluate(() => navigator.clipboard.writeText("line one\nline two"));
+  await page.evaluate(() => { (window as PresentationWindow).capturedTerminalData!.length = 0; });
+  await page.keyboard.press("Control+Shift+V");
+  await expect.poll(() => page.evaluate(() => (window as PresentationWindow).capturedTerminalData!.length)).toBe(1);
+  await settledFrames();
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual(["\x1b[200~line one\rline two\x1b[201~"]);
+
+  await page.evaluate(() => { (window as PresentationWindow).capturedTerminalData!.length = 0; });
+  await page.keyboard.press("Meta+V");
+  await expect.poll(() => page.evaluate(() => (window as PresentationWindow).capturedTerminalData!.length)).toBe(1);
+  await settledFrames();
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual(["\x1b[200~line one\rline two\x1b[201~"]);
+
+  await page.evaluate(() => {
+    const w = window as PresentationWindow;
+    w.capturedTerminalData!.length = 0;
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "native\npaste");
+    const textarea = document.querySelector(".xterm textarea")!;
+    textarea.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await settledFrames();
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual(["\x1b[200~native\rpaste\x1b[201~"]);
+
+  // Right-click Paste delivers one bracketed paste payload.
+  await page.evaluate(() => navigator.clipboard.writeText("from context menu"));
+  await page.evaluate(() => { (window as PresentationWindow).capturedTerminalData!.length = 0; });
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { button: "right" });
+  await expect(menu).toBeVisible();
+  await pasteItem.click();
+  await expect(menu).not.toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as PresentationWindow).capturedTerminalData!.length)).toBe(1);
+  await settledFrames();
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual(["\x1b[200~from context menu\x1b[201~"]);
+
+  // With no selection, Copy is disabled in the menu, Escape restores terminal focus,
+  // and plain Ctrl+C sends SIGINT (\x03).
+  await page.evaluate(() => {
+    const w = window as PresentationWindow;
+    w.capturedTerminal!.clearSelection();
+    w.capturedTerminalData!.length = 0;
+  });
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { button: "right" });
+  await expect(menu).toBeVisible();
+  await expect(copyItem).toBeDisabled();
+  await expect(pasteItem).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(menu).not.toBeVisible();
+  await expect(page.locator(".xterm textarea")).toBeFocused();
+
+  await page.keyboard.press("Control+c");
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual(["\x03"]);
+  expect(await page.evaluate(() => (window as PresentationWindow).terminalStyleViolations)).toEqual([]);
+});
+
+test("terminal OSC 52 writes clipboard safely and strictly refuses clipboard read queries", async ({ page, context }) => {
+  const designOrigin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!designOrigin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for the focused fixture check");
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: designOrigin! });
+  await page.addInitScript(() => {
+    const w = window as PresentationWindow;
+    Object.defineProperty(window, "CodewireTerminalPresentation", {
+      configurable: true,
+      set(factory: PresentationWindow["CodewireTerminalPresentation"]) {
+        Object.defineProperty(window, "CodewireTerminalPresentation", {
+          configurable: true,
+          value: Object.freeze({
+            open(...args: unknown[]) {
+              const presentation = factory!.open(...args);
+              w.capturedTerminal = presentation.terminal;
+              w.capturedTerminalData = [];
+              presentation.terminal.onData((data) => w.capturedTerminalData!.push(data));
+              return presentation;
+            },
+          }),
+        });
+      },
+    });
+  });
+
+  await page.goto(`${designOrigin}/reference/fixtures/terminal.html`);
+  await expect(page.locator(".xterm-rows").getByText("codewire-terminal-copy-234", { exact: true })).toBeVisible({ timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const w = window as PresentationWindow;
+    w.capturedTerminal!.options.disableStdin = false;
+    w.capturedTerminalData!.length = 0;
+  });
+
+  // Valid OSC 52 writes (BEL and ST terminators, including UTF-8) update the clipboard.
+  const asciiPayload = Buffer.from("copied via osc52", "utf8").toString("base64");
+  await page.evaluate((payload) => new Promise<void>((resolve) => {
+    (window as PresentationWindow).capturedTerminal!.write(`\x1b]52;c;${payload}\x07`, resolve);
+  }), asciiPayload);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("copied via osc52");
+
+  const utf8Payload = Buffer.from("café — claude", "utf8").toString("base64");
+  await page.evaluate((payload) => new Promise<void>((resolve) => {
+    (window as PresentationWindow).capturedTerminal!.write(`\x1b]52;c;${payload}\x1b\\`, resolve);
+  }), utf8Payload);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("café — claude");
+
+  // OSC 52 "?" clipboard reads must NEVER read the clipboard or send data back to the PTY.
+  await page.evaluate(() => navigator.clipboard.writeText("host-clipboard-sentinel"));
+  const readCount = await page.evaluate(async () => {
+    const w = window as PresentationWindow;
+    w.capturedTerminalData!.length = 0;
+    let reads = 0;
+    const originalReadText = navigator.clipboard.readText.bind(navigator.clipboard);
+    Object.defineProperty(navigator.clipboard, "readText", {
+      configurable: true,
+      value: () => {
+        reads += 1;
+        return originalReadText();
+      },
+    });
+    await new Promise<void>((resolve) => {
+      w.capturedTerminal!.write("\x1b]52;c;?\x07\x1b]52;;?\x1b\\\x1b]52;p;?\x07", resolve);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    Object.defineProperty(navigator.clipboard, "readText", {
+      configurable: true,
+      value: originalReadText,
+    });
+    return reads;
+  });
+  expect(readCount).toBe(0);
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual([]);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("host-clipboard-sentinel");
+
+  // Malformed, invalid-UTF-8, empty, unknown-target and oversized OSC 52 payloads are ignored.
+  const oversizedPayload = Buffer.alloc(101 * 1024, 0x41).toString("base64");
+  await page.evaluate((oversized) => new Promise<void>((resolve) => {
+    const term = (window as PresentationWindow).capturedTerminal!;
+    term.write([
+      "\x1b]52;c;not!valid*base64\x07",
+      "\x1b]52;c;\x07",
+      `\x1b]52;xyz;${btoa("bad-target")}\x07`,
+      "\x1b]52;c;/+8=\x07",
+      `\x1b]52;c;${oversized}\x07`,
+    ].join(""), resolve);
+  }), oversizedPayload);
+  await page.waitForTimeout(50);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("host-clipboard-sentinel");
+  expect(await page.evaluate(() => (window as PresentationWindow).capturedTerminalData)).toEqual([]);
+});
