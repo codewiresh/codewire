@@ -46,8 +46,6 @@
 .cw-device-code-field > .cw-label { margin-inline: auto; }
 .cw-device-code-field .cw-field-help,
 .cw-device-code-field .cw-field-error { text-align: center; }
-.cw-device-code-copy { justify-self: center; margin-top: var(--space-1); }
-.cw-device-code-copy[hidden] { display: none; }
 
 /* Two-factor setup and recovery codes. The QR code and recovery-code list
    are shared components; this sheet lays out the setup page around them. */

@@ -683,7 +683,9 @@ mod tests {
             assert!(html.contains("data-device-code-slots"));
             assert!(html.contains("data-device-code-help"));
             assert!(html.contains("aria-live=\"polite\""));
-            assert!(html.contains("data-device-code-copy"));
+            assert!(!html.contains("data-device-code-copy"));
+            assert!(!html.contains("cw-device-code-copy"));
+            assert!(!html.contains("Copy code"));
             assert!(html.contains("cw-device-code-separator\" aria-hidden=\"true\">-"));
             assert!(!html.contains("name=\"user_code\""));
         }

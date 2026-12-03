@@ -240,8 +240,8 @@ test.describe("server-rendered public, auth, and account routes", () => {
     expect(await slotValues()).toEqual(["B", "C", "D", "F", "G", "H", "", ""]);
 
     const help = group.locator("[data-device-code-help]");
-    const copyButton = group.getByRole("button", { name: "Copy code" });
-    await expect(copyButton).toBeHidden();
+    await expect(page.getByRole("button", { name: /copy code/i })).toHaveCount(0);
+    await expect(page.locator("[data-device-code-copy]")).toHaveCount(0);
 
     const paste = async (value: string) => slots.first().evaluate((input, pasted) => {
       const clipboard = new DataTransfer();
@@ -266,7 +266,7 @@ test.describe("server-rendered public, auth, and account routes", () => {
       const expected = sample.toLowerCase().includes("bcdf") ? "BCDFGHJK" : "MFGPTJKL";
       expect(await slotValues()).toEqual(expected.split(""));
       await expect(help).not.toHaveClass(/cw-field-error/);
-      await expect(copyButton).toBeVisible();
+      await expect(page.getByRole("button", { name: /copy code/i })).toHaveCount(0);
     }
 
     const copiedFromSlot = await slots.nth(2).evaluate((input) => {

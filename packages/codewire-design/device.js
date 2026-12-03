@@ -3,7 +3,6 @@
 
   const deviceCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ";
   const invalidPasteMessage = "That doesn't look like an 8-letter code";
-  const copyFallbackMessage = "Couldn't copy automatically. Press Ctrl+C to copy.";
   const deviceCodeWrapperEdge = /^[\s*'"`\u2018\u2019\u201c\u201d]+|[\s*'"`\u2018\u2019\u201c\u201d]+$/g;
   const deviceCodeSeparators = /[\s\-\u2010-\u2014\u2212]+/g;
   const deviceCodePattern = /(?<![A-Za-z0-9])(?<![A-Za-z0-9][\-\u2010-\u2014\u2212])([BCDFGHJKLMNPQRSTVWXZ]{4})(?:[\s\-\u2010-\u2014\u2212]+)?([BCDFGHJKLMNPQRSTVWXZ]{4})(?![A-Za-z0-9])(?![\-\u2010-\u2014\u2212][A-Za-z0-9])/gi;
@@ -51,31 +50,6 @@
     return `${left}${right}`;
   };
 
-  const writeClipboard = async (text) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard && globalThis.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-    if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") {
-      return false;
-    }
-    const probe = document.createElement("textarea");
-    probe.value = text;
-    probe.setAttribute("readonly", "");
-    probe.style.position = "fixed";
-    probe.style.opacity = "0";
-    probe.style.pointerEvents = "none";
-    document.body.appendChild(probe);
-    probe.select();
-    let copied = false;
-    try {
-      copied = document.execCommand("copy");
-    } finally {
-      probe.remove();
-    }
-    return copied;
-  };
-
   const attachDeviceCodeField = (field) => {
     const inputs = Array.from(field.querySelectorAll("[data-device-code-slot]"))
       .filter((input) => input instanceof HTMLInputElement);
@@ -84,19 +58,6 @@
     const slotsContainer = field.querySelector("[data-device-code-slots]");
     const help = field.querySelector("[data-device-code-help]") || field.querySelector(".cw-field-help");
     const defaultHelpText = help ? help.textContent : "";
-    const copyButton = field.querySelector("[data-device-code-copy]");
-    const copyLabel = copyButton?.querySelector("span") || null;
-    const copyUse = copyButton?.querySelector("use") || null;
-    const defaultCopyLabel = copyLabel ? copyLabel.textContent : "Copy code";
-    let copyTimer = 0;
-
-    const setCopyIcon = (name) => {
-      if (!copyUse) return;
-      const href = copyUse.getAttribute("href");
-      if (href) {
-        copyUse.setAttribute("href", href.replace(/#icon-[a-z-]+$/, `#icon-${name}`));
-      }
-    };
 
     const showHelpError = (message) => {
       if (!help) return;
@@ -113,18 +74,11 @@
     };
 
     const acceptedValues = inputs.map((input) => deviceCodeCharacter(input.value) || "");
-    const hasCompleteCode = () => acceptedValues.every((value) => value.length === 1);
-    const syncCopyButton = () => {
-      if (!copyButton) return;
-      copyButton.hidden = !hasCompleteCode();
-    };
     const setSlot = (index, value) => {
       inputs[index].value = value;
       acceptedValues[index] = value;
-      syncCopyButton();
     };
     inputs.forEach((input, index) => { input.value = acceptedValues[index]; });
-    syncCopyButton();
 
     // A complete one-time-code autofill must reach the input handler so it can
     // be distributed; ordinary typing is still reduced to one character below.
@@ -189,32 +143,6 @@
         if (/[A-Za-z0-9]/.test(selection.toString())) return;
         event.clipboardData.setData("text/plain", code);
         event.preventDefault();
-      });
-    }
-
-    if (copyButton) {
-      copyButton.addEventListener("click", async () => {
-        if (!hasCompleteCode()) return;
-        const code = formatDeviceCode(acceptedValues);
-        globalThis.clearTimeout(copyTimer);
-        let copied = false;
-        try {
-          copied = await writeClipboard(code);
-        } catch {
-          copied = false;
-        }
-        if (!copied) {
-          showHelpError(copyFallbackMessage);
-          focusAt(0);
-          return;
-        }
-        clearHelpError();
-        if (copyLabel) copyLabel.textContent = "Copied";
-        setCopyIcon("check");
-        copyTimer = globalThis.setTimeout(() => {
-          if (copyLabel) copyLabel.textContent = defaultCopyLabel;
-          setCopyIcon("copy");
-        }, 1600);
       });
     }
 

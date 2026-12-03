@@ -63,9 +63,6 @@ type DeviceCodeApi = {
 
 function loadDeviceModule(options: {
   initialSlots?: string[];
-  clipboardWrites?: string[];
-  clipboardReject?: boolean;
-  secureContext?: boolean;
   selection?: {
     isCollapsed: boolean;
     rangeCount: number;
@@ -82,17 +79,6 @@ function loadDeviceModule(options: {
   const slotsContainer = new FakeElement(["cw-device-code"]);
   const help = new FakeElement(["cw-field-help"]);
   help.textContent = "Enter the 8-character code. The separator is added automatically.";
-  const copyLabel = new FakeElement();
-  copyLabel.textContent = "Copy code";
-  const copyUse = new FakeElement();
-  copyUse.setAttribute("href", "/assets/codewire/icons-v2.svg#icon-copy");
-  const copyButton = new FakeElement(["cw-button", "cw-device-code-copy"]);
-  copyButton.hidden = true;
-  (copyButton as FakeElement & { querySelector(selector: string): FakeElement | null }).querySelector = (selector: string) => {
-    if (selector === "span") return copyLabel;
-    if (selector === "use") return copyUse;
-    return null;
-  };
 
   const field = new FakeElement(["cw-field", "cw-device-code-field"]) as FakeElement & {
     querySelectorAll(selector: string): FakeElement[];
@@ -102,14 +88,10 @@ function loadDeviceModule(options: {
   field.querySelector = (selector: string) => {
     if (selector === "[data-device-code-slots]") return slotsContainer;
     if (selector === "[data-device-code-help]" || selector === ".cw-field-help") return help;
-    if (selector === "[data-device-code-copy]") return copyButton;
     return null;
   };
 
   const docListeners = new Map<string, Listener[]>();
-  const pendingTimers: Array<{ id: number; fn: () => void; ms: number }> = [];
-  let nextTimerId = 1;
-  const clipboardWrites = options.clipboardWrites ?? [];
   let selection = options.selection ?? null;
 
   const mockDocument = {
@@ -127,15 +109,6 @@ function loadDeviceModule(options: {
   const scope: Record<string, unknown> = {
     HTMLInputElement: FakeInputElement,
     document: mockDocument,
-    isSecureContext: options.secureContext ?? true,
-    navigator: options.secureContext === false ? {} : {
-      clipboard: {
-        writeText: async (text: string) => {
-          if (options.clipboardReject) throw new Error("denied");
-          clipboardWrites.push(text);
-        },
-      },
-    },
     getSelection: () => {
       if (!selection) return null;
       return {
@@ -147,15 +120,6 @@ function loadDeviceModule(options: {
         }),
       };
     },
-    setTimeout: (fn: () => void, ms: number) => {
-      const id = nextTimerId++;
-      pendingTimers.push({ id, fn, ms });
-      return id;
-    },
-    clearTimeout: (id: number) => {
-      const idx = pendingTimers.findIndex((timer) => timer.id === id);
-      if (idx >= 0) pendingTimers.splice(idx, 1);
-    },
   };
   scope.globalThis = scope;
   runInNewContext(deviceScript, scope);
@@ -166,11 +130,6 @@ function loadDeviceModule(options: {
     inputs,
     field,
     help,
-    copyButton,
-    copyLabel,
-    copyUse,
-    clipboardWrites,
-    pendingTimers,
     mockDocument,
     setSelection: (next: typeof selection) => { selection = next; },
     slotValues: () => inputs.map((input) => input.value),
@@ -271,7 +230,6 @@ test("normalizeDeviceCode rejects unreadable, invalid-alphabet, or ambiguous pas
 
 test("invalid paste shows the help-line error without wiping existing slots, and valid input clears it", () => {
   const env = loadDeviceModule({ initialSlots: ["B", "C", "D", "F", "G", "H", "J", "K"] });
-  assert.equal(env.copyButton.hidden, false);
 
   const bad = env.pasteInto(0, "not a code");
   assert.equal(bad.defaultPrevented, true);
@@ -296,9 +254,8 @@ test("invalid paste shows the help-line error without wiping existing slots, and
   assert.equal(env.help.classList.contains("cw-field-error"), false);
 });
 
-test("copying from a slot, dragging across the slots, and clicking Copy code all copy XXXX-XXXX", async () => {
+test("copying from a slot and dragging across the slots copy XXXX-XXXX", () => {
   const env = loadDeviceModule({ initialSlots: ["M", "F", "G", "P", "T", "J", "K", "L"] });
-  assert.equal(env.copyButton.hidden, false);
 
   // Ctrl+C / Cmd+C while focused in any slot copies the full formatted code.
   const slotCopy = env.copyFromSlot(5);
@@ -316,32 +273,4 @@ test("copying from a slot, dragging across the slots, and clicking Copy code all
   const proseCopy = env.copyFromDocument();
   assert.equal(proseCopy.event.defaultPrevented, false);
   assert.equal(proseCopy.written.size, 0);
-
-  // Clicking the Copy code button writes the formatted code and flashes "Copied".
-  env.copyButton.dispatch("click");
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(env.clipboardWrites, ["MFGP-TJKL"]);
-  assert.equal(env.copyLabel.textContent, "Copied");
-  assert.equal(env.copyUse.getAttribute("href"), "/assets/codewire/icons-v2.svg#icon-check");
-  assert.equal(env.pendingTimers.length, 1);
-  env.pendingTimers[0].fn();
-  assert.equal(env.copyLabel.textContent, "Copy code");
-  assert.equal(env.copyUse.getAttribute("href"), "/assets/codewire/icons-v2.svg#icon-copy");
-});
-
-test("Copy code button stays hidden until all 8 characters are filled and explains clipboard failures", async () => {
-  const empty = loadDeviceModule();
-  assert.equal(empty.copyButton.hidden, true);
-  empty.pasteInto(0, "MFGP-TJKL");
-  assert.equal(empty.copyButton.hidden, false);
-
-  const blocked = loadDeviceModule({
-    initialSlots: ["M", "F", "G", "P", "T", "J", "K", "L"],
-    clipboardReject: true,
-  });
-  blocked.copyButton.dispatch("click");
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(blocked.help.textContent, "Couldn't copy automatically. Press Ctrl+C to copy.");
-  assert.equal(blocked.help.classList.contains("cw-field-error"), true);
-  assert.equal(blocked.inputs[0].focused, true);
 });

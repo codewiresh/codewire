@@ -463,6 +463,7 @@ test.describe.serial("server-rendered identity flows", () => {
     )));
     await expect(deviceCodeSlots).toHaveCount(8);
     expect(await deviceCodeValues()).toEqual(device.user_code.replace("-", "").split(""));
+    await expect(page.getByRole("button", { name: /copy code/i })).toHaveCount(0);
 
     // Exercise the compact form accepted by both one-time-code autofill and
     // the server boundary instead of resubmitting the prefilled representation.
