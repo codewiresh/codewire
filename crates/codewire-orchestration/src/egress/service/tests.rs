@@ -31,6 +31,7 @@ use crate::worker::environment_auth::WorkspaceCredentialScope;
 use crate::workspace_binding::store::{BindingStoreUnavailable, LiveBinding};
 
 mod front_door;
+mod hibernate_restore;
 mod image_pull;
 
 const SERVER: &str = "dev";

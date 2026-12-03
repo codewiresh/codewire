@@ -27,6 +27,16 @@ fn pod(uid: &str) -> InterceptedPod<'_> {
         uid,
         namespace: "sandboxes",
         name: "workspace",
+        restoring: false,
+    }
+}
+
+fn restoring_pod(uid: &str) -> InterceptedPod<'_> {
+    InterceptedPod {
+        uid,
+        namespace: "sandboxes",
+        name: "workspace",
+        restoring: true,
     }
 }
 
@@ -46,7 +56,12 @@ const LEAF_KEY: [u8; 91] = {
     spki
 };
 
-async fn environment(db: &TestDatabase, org: &str, id: &str) -> Result<()> {
+async fn environment_with_profile(
+    db: &TestDatabase,
+    org: &str,
+    id: &str,
+    runtime_profile: &str,
+) -> Result<()> {
     sqlx::query(
         r#"INSERT INTO environment_presets(id,org_id,name,slug,project_spec)
            VALUES ($1,$2,$1,$1,'{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
@@ -56,17 +71,22 @@ async fn environment(db: &TestDatabase, org: &str, id: &str) -> Result<()> {
     .execute(&db.pool)
     .await?;
     sqlx::query(
-        r#"INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state,
+        r#"INSERT INTO environments(id,org_id,created_by,type,preset_id,runtime_profile,state,desired_state,
            environment_operation_generation,project_spec)
-           VALUES ($1,$2,'fixture-admin','sandbox',$3,'running','started',7,
+           VALUES ($1,$2,'fixture-admin','sandbox',$3,$4,'running','started',7,
                    '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
     )
     .bind(id)
     .bind(org)
     .bind(format!("preset-{id}"))
+    .bind(runtime_profile)
     .execute(&db.pool)
     .await?;
     Ok(())
+}
+
+async fn environment(db: &TestDatabase, org: &str, id: &str) -> Result<()> {
+    environment_with_profile(db, org, id, "commodity").await
 }
 
 /// Orchestration's claim-time binding of `pod` to `environment`.
@@ -541,6 +561,165 @@ async fn the_sweep_forgets_only_a_pod_with_no_live_binding() -> Result<()> {
             !store.forget_interception_ca(POD).await?,
             "forgetting twice is a no-op"
         );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Hibernating a `standard` Sandbox parks its interception CA so the restoring
+/// Pod inherits the exact same CA certificate and signing key across multiple
+/// hibernate/restore cycles, while dead Pods lose all signing authority and
+/// plain stops or other environments never reuse the key (#7009).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn a_hibernated_standard_sandbox_keeps_its_ca_across_restore_cycles_without_sharing()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        const POD_2: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        const POD_3: &str = "9a1f8f0c-2f2e-4f17-9e6d-1234567890ab";
+        const POD_4: &str = "c1b2a3d4-5e6f-4789-8abc-def012345678";
+
+        db.organization("org-a").await?;
+        environment_with_profile(&db, "org-a", "env-a", "standard").await?;
+        environment_with_profile(&db, "org-a", "env-b", "standard").await?;
+
+        let kek = Arc::new(SyntheticKek::default());
+        let (store, _) = broker_store(&db, &kek).await?;
+
+        // Boot 1 (POD): mint CA1, bind to env-a, verify leaf L1 chains to CA1.
+        let ca1_der = store.ensure_interception_ca(pod(POD)).await?;
+        bind(&db.pool, POD, "env-a").await?;
+        let ca1 = store.open_interception_ca(POD, "env-a").await?;
+        let leaf1_der = ca1
+            .sign_leaf(&valid_leaf_key(), &[HOST], MAX_LEAF_LIFETIME)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let (_, ca1_cert) = X509Certificate::from_der(&ca1_der)?;
+        let (_, leaf1_cert) = X509Certificate::from_der(&leaf1_der)?;
+        leaf1_cert.verify_signature(Some(ca1_cert.public_key()))?;
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == 1);
+
+        // Hibernate 1: transition to stopping (hibernate_user) and release POD.
+        sqlx::query(
+            "UPDATE environments SET state = 'stopping', desired_state = 'stopped', \
+             stop_reason = 'hibernate_user' WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+        release(&db.pool, POD).await?;
+
+        // While hibernated: dead POD cannot open, read, or re-ensure its CA,
+        // and the sweep must not delete the parked row.
+        ensure!(matches!(
+            store.open_interception_ca(POD, "env-a").await,
+            Err(Error::NotFound)
+        ));
+        ensure!(store.interception_ca_certificate(POD).await?.is_none());
+        ensure!(matches!(
+            store.ensure_interception_ca(pod(POD)).await,
+            Err(Error::NotFound)
+        ));
+        ensure!(!store.forget_interception_ca(POD).await?);
+
+        // Mark hibernated.
+        sqlx::query(
+            "UPDATE environments SET state = 'stopped', hibernated_at = now(), \
+             hibernate_reason = 'user', hibernate_record = '{\"restore_generation\":1}'::jsonb \
+             WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        // Before POD_2's workspace binding attaches, a restoring Pod must fail
+        // retryably rather than minting a brand-new unbound CA.
+        let before_restore = kek.generate_calls.load(Ordering::SeqCst);
+        ensure!(matches!(
+            store.ensure_interception_ca(restoring_pod(POD_2)).await,
+            Err(Error::ProviderUnavailable)
+        ));
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_restore);
+
+        // Bind POD_2 to env-a -> inherits exact CA1 without generating a new KEK.
+        bind(&db.pool, POD_2, "env-a").await?;
+        let restored_der = store.ensure_interception_ca(restoring_pod(POD_2)).await?;
+        ensure!(
+            restored_der == ca1_der,
+            "restored Pod must keep the pre-hibernate CA"
+        );
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_restore);
+
+        // Another environment cannot open POD_2's CA.
+        ensure!(matches!(
+            store.open_interception_ca(POD_2, "env-b").await,
+            Err(Error::NotFound)
+        ));
+
+        // POD_2 opens the CA via key_pod_uid (POD) and signs leaf L2 that
+        // verifies against CA1 (the cert held in memory by resumed processes).
+        let ca_after_restore = store.open_interception_ca(POD_2, "env-a").await?;
+        ensure!(ca_after_restore.certificate_der() == ca1_der);
+        let leaf2_der = ca_after_restore
+            .sign_leaf(&valid_leaf_key(), &[HOST], MAX_LEAF_LIFETIME)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let (_, leaf2_cert) = X509Certificate::from_der(&leaf2_der)?;
+        leaf2_cert.verify_signature(Some(ca1_cert.public_key()))?;
+
+        // Finalize start (clears environments.hibernated_at) -> POD_2 keeps CA1.
+        sqlx::query(
+            "UPDATE environments SET state = 'running', desired_state = 'started', \
+             hibernated_at = NULL, hibernate_reason = NULL, hibernate_record = NULL \
+             WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+        ensure!(store.open_interception_ca(POD_2, "env-a").await.is_ok());
+
+        // Hibernate 2 -> restore into POD_3: still keeps exact CA1!
+        sqlx::query(
+            "UPDATE environments SET state = 'stopping', desired_state = 'stopped', \
+             stop_reason = 'hibernate_idle' WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+        release(&db.pool, POD_2).await?;
+        sqlx::query(
+            "UPDATE environments SET state = 'stopped', hibernated_at = now(), \
+             hibernate_reason = 'idle', hibernate_record = '{\"restore_generation\":2}'::jsonb \
+             WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+        bind(&db.pool, POD_3, "env-a").await?;
+        let third_der = store.ensure_interception_ca(restoring_pod(POD_3)).await?;
+        ensure!(third_der == ca1_der);
+        let ca_third = store.open_interception_ca(POD_3, "env-a").await?;
+        let leaf3_der = ca_third
+            .sign_leaf(&valid_leaf_key(), &[HOST], MAX_LEAF_LIFETIME)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let (_, leaf3_cert) = X509Certificate::from_der(&leaf3_der)?;
+        leaf3_cert.verify_signature(Some(ca1_cert.public_key()))?;
+
+        // Ordinary plain stop deletes CA1; subsequent cold-boot POD_4 gets a fresh CA.
+        sqlx::query(
+            "UPDATE environments SET state = 'stopping', desired_state = 'stopped', \
+             stop_reason = 'user', hibernated_at = NULL, hibernate_reason = NULL, \
+             hibernate_record = NULL WHERE id = 'env-a'",
+        )
+        .execute(&db.pool)
+        .await?;
+        release(&db.pool, POD_3).await?;
+        ensure!(matches!(
+            store.open_interception_ca(POD_3, "env-a").await,
+            Err(Error::NotFound)
+        ));
+        bind(&db.pool, POD_4, "env-a").await?;
+        let ca4_der = store.ensure_interception_ca(pod(POD_4)).await?;
+        ensure!(
+            ca4_der != ca1_der,
+            "cold start after plain stop must mint a fresh CA"
+        );
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_restore + 1);
         Ok(())
     }
     .await;

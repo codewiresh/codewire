@@ -221,7 +221,11 @@ the hibernate timeout is reached.
     until the restored daemon completes its new bind (see ["After a
     restore"](#after-a-restore)).
   - **Kept across restore:** running processes, durable sessions, files,
-    Sandbox name, preview URL, and tailnet name and address.
+    Sandbox name, preview URL, tailnet name and address, and the Sandbox's own
+    interception CA certificate (parked while hibernated so no old Pod can sign
+    under it, and handed off to the restoring Pod on bind so already-running
+    processes that loaded `NODE_EXTRA_CA_CERTS` at startup continue verifying
+    fresh front-door leaves without restarting, `#7009`).
   - **Lost at hibernate:** open network connections through the old Pod's
     address, both ways.
 

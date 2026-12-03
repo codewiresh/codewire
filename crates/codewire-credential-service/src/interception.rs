@@ -42,6 +42,7 @@ pub enum PodRead {
         uid: String,
         broker_mode: bool,
         terminating: bool,
+        restoring: bool,
     },
     /// The API answered that no Pod has that name.
     NotFound,
@@ -76,6 +77,17 @@ impl PodReader for KubernetesPods {
                 let Some(uid) = pod.metadata.uid else {
                     return PodRead::Unavailable;
                 };
+                let restoring = pod
+                    .spec
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|spec| spec.containers.iter())
+                    .filter(|container| container.name == "workspace")
+                    .flat_map(|container| container.env.iter().flatten())
+                    .any(|var| {
+                        var.name == codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV
+                            && var.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    });
                 PodRead::Found {
                     uid,
                     broker_mode: pod
@@ -85,6 +97,7 @@ impl PodReader for KubernetesPods {
                         .and_then(|labels| labels.get(EGRESS_MODE_LABEL))
                         .is_some_and(|mode| mode == EGRESS_MODE_BROKER),
                     terminating: pod.metadata.deletion_timestamp.is_some(),
+                    restoring,
                 }
             }
             Ok(None) => PodRead::NotFound,
@@ -114,6 +127,7 @@ pub struct CheckedPod {
     uid: String,
     namespace: String,
     name: String,
+    restoring: bool,
 }
 
 impl CheckedPod {
@@ -123,6 +137,7 @@ impl CheckedPod {
             uid: &self.uid,
             namespace: &self.namespace,
             name: &self.name,
+            restoring: self.restoring,
         }
     }
 }
@@ -147,6 +162,7 @@ impl<R: PodReader> SandboxPods<R> {
                 uid: found,
                 broker_mode,
                 terminating,
+                restoring,
             } => {
                 if found != uid {
                     Err(PodRefusal::NotFoundOrOtherUid)
@@ -159,6 +175,7 @@ impl<R: PodReader> SandboxPods<R> {
                         uid: found,
                         namespace: self.namespace.clone(),
                         name: name.to_owned(),
+                        restoring,
                     })
                 }
             }

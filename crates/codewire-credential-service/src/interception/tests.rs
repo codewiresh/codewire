@@ -36,6 +36,7 @@ fn running(uid: &str) -> PodRead {
         uid: uid.to_owned(),
         broker_mode: true,
         terminating: false,
+        restoring: false,
     }
 }
 
@@ -59,6 +60,7 @@ async fn the_check_admits_only_the_named_pods_running_broker_mode_self() {
                 uid: POD.to_owned(),
                 broker_mode: false,
                 terminating: false,
+                restoring: false,
             },
             PodRefusal::NotBrokerMode,
         ),
@@ -67,6 +69,7 @@ async fn the_check_admits_only_the_named_pods_running_broker_mode_self() {
                 uid: POD.to_owned(),
                 broker_mode: true,
                 terminating: true,
+                restoring: false,
             },
             PodRefusal::Terminating,
         ),
@@ -253,6 +256,27 @@ async fn only_a_not_found_answer_reads_as_a_missing_pod() {
         PodRead::Found {
             broker_mode: true,
             terminating: false,
+            restoring: false,
+            ..
+        }
+    ));
+    let restoring_pod = serde_json::json!({
+        "kind": "Pod", "apiVersion": "v1",
+        "metadata": {"name": "workspace", "uid": POD, "labels": {EGRESS_MODE_LABEL: EGRESS_MODE_BROKER}},
+        "spec": {
+            "containers": [{
+                "name": "workspace",
+                "env": [{"name": "CODEWIRE_VM_RESTORE_GENERATION", "value": "2"}]
+            }]
+        }
+    })
+    .to_string();
+    assert!(matches!(
+        read(200, restoring_pod).await,
+        PodRead::Found {
+            broker_mode: true,
+            terminating: false,
+            restoring: true,
             ..
         }
     ));

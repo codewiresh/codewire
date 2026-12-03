@@ -255,6 +255,65 @@ pub(super) async fn mark_hibernated(
     Ok(())
 }
 
+/// Finalizes hibernate state after a stop: marks the environment hibernated
+/// when a host-observed `hibernated` record was captured, or discards any
+/// parked hibernate interception CA when the stop fell back to a plain stop
+/// (#7009).
+pub(super) async fn finalize_stop_hibernate(
+    pool: &PgPool,
+    authority: &ActivityAuthority,
+    env_id: &str,
+    outcome: Option<(&str, HibernatedRecord)>,
+) {
+    if let Some((reason, record)) = outcome {
+        if let Err(error) = mark_hibernated(authority, env_id, reason, &record).await {
+            tracing::warn!(
+                environment_id = env_id,
+                error = %error,
+                "environment.stop: mark hibernated failed"
+            );
+        }
+    } else {
+        discard_hibernated_interception_ca(pool, env_id).await;
+    }
+}
+
+/// Returns the restore generation for `plan` and discards any parked hibernate
+/// interception CA when the start will cold-boot instead of restoring (#7009).
+pub(super) async fn prepare_start_restore_generation(
+    pool: &PgPool,
+    env_id: &str,
+    plan: &StartRestorePlan,
+) -> Option<u64> {
+    match plan {
+        StartRestorePlan::Restore { restore_generation } => Some(*restore_generation),
+        _ => {
+            discard_hibernated_interception_ca(pool, env_id).await;
+            None
+        }
+    }
+}
+
+/// Discards any parked hibernate interception CA for `env_id` when a
+/// hibernate stop falls back to a plain stop or a start cold-boots instead
+/// of restoring (#7009).
+async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
+    if let Err(error) = sqlx::query(
+        "DELETE FROM platform_interception_cas \
+         WHERE environment_id = $1 AND hibernated_at IS NOT NULL",
+    )
+    .bind(env_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            error = %error,
+            "failed to discard parked hibernate interception CA"
+        );
+    }
+}
+
 /// Decision made before scaling up a stopped `standard` Sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StartRestorePlan {

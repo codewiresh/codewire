@@ -227,6 +227,30 @@ fn binding_intercepts(
         .map_err(|error| unavailable("select the binding's interception hosts", error))
 }
 
+/// Whether `facts` belongs to a `standard` Pod restoring a hibernated VM
+/// (`CODEWIRE_VM_RESTORE_GENERATION` set on the `workspace` container).
+fn is_hibernate_restore_pod(facts: &crate::runtime::MemberFacts) -> bool {
+    facts
+        .spec_json
+        .get("containers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|container| {
+            container.get("name").and_then(serde_json::Value::as_str) == Some("workspace")
+        })
+        .filter_map(|container| container.get("env").and_then(serde_json::Value::as_array))
+        .flatten()
+        .any(|var| {
+            var.get("name").and_then(serde_json::Value::as_str)
+                == Some(codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV)
+                && var
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty())
+        })
+}
+
 fn unavailable(what: &str, error: impl std::fmt::Display) -> ConnectError {
     tracing::warn!(%error, "egress service: {what}");
     ConnectError::unavailable("egress assignment is unavailable")
@@ -1001,6 +1025,16 @@ impl EgressService for EgressConnectService {
                 )
                 .await?;
             let binding = self.state.live_binding(&guest).await?;
+            if binding.is_none() && is_hibernate_restore_pod(&facts) {
+                // A restoring Pod inherits its environment's hibernated CA
+                // when its workspace binding inserts (#7009). Front-door hosts
+                // are already recorded above, so retrying Admit avoids minting
+                // a fresh unbound CA.
+                return Err(unavailable(
+                    "wait for restoring Pod's workspace binding",
+                    "not recorded yet",
+                ));
+            }
             let binding = self
                 .state
                 .wait_for_interception_decision(&guest, binding, FIRST_BIND_DECISION_WAIT)

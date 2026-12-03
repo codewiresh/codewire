@@ -236,6 +236,7 @@ impl TestDatabase {
             "EXECUTE ON FUNCTION public.codewire_platform_lock_profile(text,text,text)",
             "EXECUTE ON FUNCTION public.codewire_platform_lock_credential(text,text,text)",
             "SELECT,INSERT ON public.platform_interception_cas",
+            "SELECT (environment_id,pod_uid,released_at) ON public.sandbox_workspace_bindings",
             "EXECUTE ON FUNCTION public.forget_interception_ca(text)",
         ] {
             sqlx::query(&format!("GRANT {grant} TO {role_ident}"))

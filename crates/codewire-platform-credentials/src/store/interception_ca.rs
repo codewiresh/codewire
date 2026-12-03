@@ -298,6 +298,9 @@ pub struct InterceptedPod<'a> {
     pub uid: &'a str,
     pub namespace: &'a str,
     pub name: &'a str,
+    /// True when the Pod's spec carries `CODEWIRE_VM_RESTORE_GENERATION`,
+    /// meaning it is restoring a hibernated `standard` VM (#7009).
+    pub restoring: bool,
 }
 
 /// An unbound Pod's CA row, as the sweep reads it: the Pod to look for.
@@ -308,12 +311,13 @@ pub struct UnboundInterceptionCa {
     pub pod_name: String,
 }
 
-/// The stored row's public part.
+/// The stored row's public part and originating key scope.
 #[derive(sqlx::FromRow)]
 struct CaRow {
     certificate_der: Vec<u8>,
     not_before: i64,
     not_after: i64,
+    key_pod_uid: Option<String>,
 }
 
 impl PlatformCredentialStore {
@@ -323,9 +327,19 @@ impl PlatformCredentialStore {
     /// then reads the row that is stored, never the CA it generated, so both
     /// return the one CA that won. The database refuses a Pod whose binding
     /// was released, and fills the row's environment from a live binding.
+    /// A restoring `standard` Pod waits until its live binding attaches its
+    /// environment's hibernated CA (#7009).
     pub async fn ensure_interception_ca(&self, pod: InterceptedPod<'_>) -> Result<Vec<u8>, Error> {
         if let Some(row) = self.interception_ca_row(pod.uid).await? {
             return Ok(row.certificate_der);
+        }
+        if pod.restoring {
+            if !self.has_live_binding(pod.uid).await? {
+                return Err(Error::ProviderUnavailable);
+            }
+            if let Some(row) = self.interception_ca_row(pod.uid).await? {
+                return Ok(row.certificate_der);
+            }
         }
         self.insert_interception_ca(pod).await?;
         self.interception_ca_row(pod.uid)
@@ -353,15 +367,17 @@ impl PlatformCredentialStore {
         pod_uid: &str,
         environment_id: &str,
     ) -> Result<InterceptionCa, Error> {
-        // One read, so the row whose key opens is the row attached to
-        // `environment_id`.
+        // One read, so the row whose key opens is the live row attached to
+        // `environment_id`; parked hibernate rows (`hibernated_at IS NOT NULL`)
+        // are refused until a restoring Pod binds and takes ownership.
         let (row, material): (CaRow, MaterialRow) = sqlx::query(
             "SELECT certificate_der, \
              EXTRACT(EPOCH FROM not_before)::bigint AS not_before, \
              EXTRACT(EPOCH FROM not_after)::bigint AS not_after, \
+             key_pod_uid, \
              kek_provider, key_name, key_version, wrapped_dek, wrapped_format, ciphertext, \
              nonce, format FROM platform_interception_cas \
-             WHERE pod_uid=$1 AND environment_id=$2",
+             WHERE pod_uid=$1 AND environment_id=$2 AND hibernated_at IS NULL",
         )
         .bind(pod_uid)
         .bind(environment_id)
@@ -372,10 +388,11 @@ impl PlatformCredentialStore {
         .transpose()
         .map_err(|_| Error::CorruptRecord)?
         .ok_or(Error::NotFound)?;
-        let context = DekContext::interception_ca(pod_uid).map_err(|_| Error::InvalidInput)?;
+        let key_pod_uid = row.key_pod_uid.as_deref().unwrap_or(pod_uid);
+        let context = DekContext::interception_ca(key_pod_uid).map_err(|_| Error::InvalidInput)?;
         let prepared = material.prepared(self.provider.kind())?;
         let dek = provider_call(self.provider.unwrap(&context, &prepared.wrapped)).await?;
-        let path = path(pod_uid);
+        let path = path(key_pod_uid);
         let pkcs8 = decrypt_secret(
             &dek,
             &SecretCoordinates {
@@ -425,12 +442,24 @@ impl PlatformCredentialStore {
             .map_err(database_error)
     }
 
+    async fn has_live_binding(&self, pod_uid: &str) -> Result<bool, Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sandbox_workspace_bindings \
+             WHERE pod_uid=$1 AND released_at IS NULL)",
+        )
+        .bind(pod_uid)
+        .fetch_one(&self.reader.pool)
+        .await
+        .map_err(database_error)
+    }
+
     async fn interception_ca_row(&self, pod_uid: &str) -> Result<Option<CaRow>, Error> {
         sqlx::query_as(
             "SELECT certificate_der, \
              EXTRACT(EPOCH FROM not_before)::bigint AS not_before, \
-             EXTRACT(EPOCH FROM not_after)::bigint AS not_after \
-             FROM platform_interception_cas WHERE pod_uid=$1",
+             EXTRACT(EPOCH FROM not_after)::bigint AS not_after, \
+             key_pod_uid \
+             FROM platform_interception_cas WHERE pod_uid=$1 AND hibernated_at IS NULL",
         )
         .bind(pod_uid)
         .fetch_optional(&self.reader.pool)

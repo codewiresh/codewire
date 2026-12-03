@@ -435,15 +435,7 @@ pub async fn handle_environment_stop(
         authority.ensure().await?;
         tracing::warn!(environment_id = env_id, error = %e, "environment.stop: mark stopped failed");
     }
-    if let Some((reason, record)) = hibernated_outcome
-        && let Err(error) = hibernate::mark_hibernated(authority, env_id, reason, &record).await
-    {
-        tracing::warn!(
-            environment_id = env_id,
-            error = %error,
-            "environment.stop: mark hibernated failed"
-        );
-    }
+    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
     let _ = authority
         .execute_for_states(
             &["stopped"],
@@ -638,18 +630,12 @@ async fn restart_workspace_bootstrap_with_restore(
     authority
         .run_external_mutation(states, runtime.reconcile_identity(&claim))
         .await?;
-    let restore_generation = match restore_plan {
-        hibernate::StartRestorePlan::Restore { restore_generation } => Some(restore_generation),
-        _ => None,
-    };
+    let restore_generation =
+        hibernate::prepare_start_restore_generation(&ctx.pool, &env.id, restore_plan).await;
     authority
         .run_external_mutation(
             states,
-            runtime.set_vm_restore_generation(
-                &claim.placement,
-                &env.id,
-                restore_generation.copied(),
-            ),
+            runtime.set_vm_restore_generation(&claim.placement, &env.id, restore_generation),
         )
         .await?;
     run_template_mutation(

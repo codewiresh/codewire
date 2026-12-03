@@ -30,7 +30,7 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 | `standard-all-orgs-default` | not yet observed | not yet observed | not yet observed |
 | `standard-suspend` | not yet observed | not yet observed | not yet observed |
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
-| `standard-hibernate` | not yet observed | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
+| `standard-hibernate` | `#7009` observed 2026-12-03 on Kind (pre-hibernate Node.js PID 17 using `NODE_EXTRA_CA_CERTS` verified `https://api.anthropic.com/v1/messages` HTTP 200 across 2 hibernate/resume cycles with identical CA SHA-256 and fresh CA after plain `cw stop`) | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); `#7009` Dev walk, idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | not yet observed | not yet observed |
@@ -472,7 +472,12 @@ workspace binding", `#6647`).
     storage rate (`0` until set, `#5782`);
   - `#6367`: no-token-at-rest scan of the hibernate memory image finds
     placeholders only, and proxied credentials still work / honor revocation
-    after restore.
+    after restore;
+  - `#7009` (observed on Kind 2026-12-03; Dev not yet observed): a long-running
+    process started before hibernate that loads `NODE_EXTRA_CA_CERTS` once at
+    startup (such as Claude Code / Node.js) still verifies the restored front
+    door's freshly signed leaf and completes an intercepted HTTPS request after
+    hibernate/resume without restarting the process.
 - **Driving it:**
   1. `cw --cloud create --name std-h --idle-hibernate 5m`, start a background
      loop writing its PID and counter to `/tmp/beat` and a file in
