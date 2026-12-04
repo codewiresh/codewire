@@ -31,9 +31,11 @@ pub(crate) async fn environment_desktop_daemon_core(
         state.runtime.as_deref(),
         &state.session_secret,
         &target.environment_id,
-        state
-            .environment_daemon_endpoints
-            .endpoint(&target.namespace, &target.environment_id),
+        state.environment_daemon_endpoints.endpoint_for_pod(
+            &target.namespace,
+            &target.environment_id,
+            Some(&target.pod_ip),
+        ),
         budget,
     )
     .await?;

@@ -108,6 +108,7 @@ impl CaptureBackend for DatabaseBackend {
             environment_id: env.into(),
             namespace: "runtime-sandboxes".into(),
             pod_name: format!("sandbox-{env}"),
+            pod_ip: String::new(),
         })
     }
 

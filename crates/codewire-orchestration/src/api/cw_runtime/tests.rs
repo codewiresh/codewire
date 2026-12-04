@@ -137,6 +137,7 @@ impl CaptureBackend for FixtureBackend {
             environment_id: state.target.0.clone(),
             namespace: state.target.1.clone(),
             pod_name: state.target.2.clone(),
+            pod_ip: String::new(),
         })
     }
 

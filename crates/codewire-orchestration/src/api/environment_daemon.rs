@@ -183,6 +183,23 @@ impl EnvironmentDaemonEndpointOverrides {
             .cloned()
             .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id))
     }
+
+    /// Resolves the daemon endpoint for a live-verified sandbox Pod IP, keeping
+    /// explicit testing overrides first and falling back to the cluster Service
+    /// when no valid Pod IP is available.
+    pub(crate) fn endpoint_for_pod(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        pod_ip: Option<&str>,
+    ) -> String {
+        if let Some(override_endpoint) = self.endpoints.get(environment_id) {
+            return override_endpoint.clone();
+        }
+        pod_ip
+            .and_then(pod_daemon_endpoint)
+            .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,14 +324,9 @@ pub(crate) async fn environment_daemon_status_for_worker_at_pod_ip(
     environment_id: &str,
     pod_ip: Option<&str>,
 ) -> AppResult<EnvironmentDaemonStatus> {
-    let endpoint = match pod_ip
-        .map(str::trim)
-        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-    {
-        Some(std::net::IpAddr::V4(ip)) => format!("http://{ip}:{WORKSPACE_DAEMON_PORT}"),
-        Some(std::net::IpAddr::V6(ip)) => format!("http://[{ip}]:{WORKSPACE_DAEMON_PORT}"),
-        None => cluster_daemon_endpoint(namespace, environment_id),
-    };
+    let endpoint = pod_ip
+        .and_then(pod_daemon_endpoint)
+        .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
     let (channel, token) = daemon_channel_for_endpoint(
         pool,
         runtime,
@@ -622,8 +634,7 @@ pub(crate) async fn environment_daemon_bridge_client_core(
         ));
     }
     let target = resolve_target(state, user, org_id, environment_id).await?;
-    let (channel, token) =
-        daemon_channel_for_target(state, &target.namespace, &target.environment_id).await?;
+    let (channel, token) = daemon_channel_for_target(state, &target).await?;
     DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }
@@ -1117,17 +1128,18 @@ async fn get_daemon_session(
 
 async fn daemon_channel_for_target(
     state: &ApiState,
-    namespace: &str,
-    environment_id: &str,
+    target: &super::proxy::SandboxTarget,
 ) -> AppResult<(Channel, String)> {
     daemon_channel_for_endpoint(
         &state.pool,
         state.runtime.as_deref(),
         &state.session_secret,
-        environment_id,
-        state
-            .environment_daemon_endpoints
-            .endpoint(namespace, environment_id),
+        &target.environment_id,
+        state.environment_daemon_endpoints.endpoint_for_pod(
+            &target.namespace,
+            &target.environment_id,
+            Some(&target.pod_ip),
+        ),
         DaemonRequestBudget::Control,
     )
     .await
@@ -1172,6 +1184,13 @@ pub(crate) async fn streaming_daemon_client(
     .await?;
     codewire_daemon::client::SessionClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+}
+
+pub(super) fn pod_daemon_endpoint(pod_ip: &str) -> Option<String> {
+    match pod_ip.trim().parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(ip) => Some(format!("http://{ip}:{WORKSPACE_DAEMON_PORT}")),
+        std::net::IpAddr::V6(ip) => Some(format!("http://[{ip}]:{WORKSPACE_DAEMON_PORT}")),
+    }
 }
 
 pub(crate) fn cluster_daemon_endpoint(namespace: &str, environment_id: &str) -> String {
@@ -1608,6 +1627,29 @@ mod tests {
         );
         assert_eq!(
             overrides.endpoint("wire", "env_other"),
+            "http://cw-daemon-env-other.wire.svc.cluster.local:7777"
+        );
+        // Explicit testing overrides always win over direct pod IP dialing.
+        assert_eq!(
+            overrides.endpoint_for_pod("wire", "env_wire", Some("10.244.0.12")),
+            "http://127.0.0.1:7777"
+        );
+        // Verified IPv4/IPv6 pod IPs dial the Pod directly without ClusterIP wait.
+        assert_eq!(
+            overrides.endpoint_for_pod("wire", "env_other", Some("10.244.0.12")),
+            "http://10.244.0.12:7777"
+        );
+        assert_eq!(
+            overrides.endpoint_for_pod("wire", "env_other", Some("fd00::12")),
+            "http://[fd00::12]:7777"
+        );
+        // Empty or invalid pod IPs fall back to the cluster Service endpoint.
+        assert_eq!(
+            overrides.endpoint_for_pod("wire", "env_other", Some("")),
+            "http://cw-daemon-env-other.wire.svc.cluster.local:7777"
+        );
+        assert_eq!(
+            overrides.endpoint_for_pod("wire", "env_other", None),
             "http://cw-daemon-env-other.wire.svc.cluster.local:7777"
         );
     }

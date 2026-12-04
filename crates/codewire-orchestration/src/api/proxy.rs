@@ -19,6 +19,7 @@ pub(crate) struct SandboxTarget {
     pub environment_id: String,
     pub namespace: String,
     pub pod_name: String,
+    pub pod_ip: String,
 }
 
 /// Resolves a running sandbox target or returns its typed gate failure.
@@ -220,11 +221,13 @@ async fn resolve_running_target_inner(
         ));
     }
     let pod_name = probe.pod_name;
+    let pod_ip = probe.pod_ip;
 
     Ok(RunningTarget::Sandbox(SandboxTarget {
         environment_id: id,
         namespace,
         pod_name,
+        pod_ip,
     }))
 }
 
