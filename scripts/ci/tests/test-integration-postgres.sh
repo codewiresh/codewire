@@ -1229,36 +1229,42 @@ archive_build_check() {
 EXPECTED_DATABASE_ARCHIVES='nextest archive --locked --timings -p codewire-credential-service --features enrollment --lib --archive-file OUT/codewire-credential-service--features-enrollment.tar.zst
 nextest archive --locked --timings -p codewire-credential-broker --no-default-features --features platform --lib --archive-file OUT/codewire-credential-broker--no-default--features-platform.tar.zst
 nextest archive --locked --timings -p codewire-credential-broker --no-default-features --features platform,ssh-agent --lib --archive-file OUT/codewire-credential-broker--no-default--features-platform-ssh-agent.tar.zst'
-# Old per-batch folders from before default-feature suites moved to archive.tar.zst go.
+# Old per-batch folders from before default-feature suites moved to archive.tar.zst go,
+# while the active parallel broker batch folders stay warm.
 mkdir -p "$TMP/archive-build-database/build/targets/database/batch-migration-runner/ci" \
-  "$TMP/archive-build-database/build/targets/database/batch-orchestration/debug"
-archive_build_case database database-archives database 1 '|valid:v3|database|complete|' ||
+  "$TMP/archive-build-database/build/targets/database/batch-orchestration/debug" \
+  "$TMP/archive-build-database/build/targets/database/batch-credential-broker/debug" \
+  "$TMP/archive-build-database/build/targets/database/batch-credential-broker-ssh/debug"
+archive_build_case database database-archives database 3 '|valid:v3|database|complete|' ||
   { cat "$TMP/archive-build-database/log" >&2; echo 'the database archive build failed' >&2; exit 1; }
 archive_build_check database "$EXPECTED_DATABASE_ARCHIVES" 'database:
   nextest archive --locked --timings -p codewire-credential-service --features enrollment --lib --archive-file OUT/codewire-credential-service--features-enrollment.tar.zst
+database/batch-credential-broker:
   nextest archive --locked --timings -p codewire-credential-broker --no-default-features --features platform --lib --archive-file OUT/codewire-credential-broker--no-default--features-platform.tar.zst
-  nextest archive --locked --timings -p codewire-credential-broker --no-default-features --features platform,ssh-agent --lib --archive-file OUT/codewire-credential-broker--no-default--features-platform-ssh-agent.tar.zst' 1
+database/batch-credential-broker-ssh:
+  nextest archive --locked --timings -p codewire-credential-broker --no-default-features --features platform,ssh-agent --lib --archive-file OUT/codewire-credential-broker--no-default--features-platform-ssh-agent.tar.zst' 3
 [ ! -e "$TMP/archive-build-database/build/targets/database/batch-migration-runner" ] &&
   [ ! -e "$TMP/archive-build-database/build/targets/database/batch-orchestration" ] ||
   { echo 'old database batch folders from before were kept' >&2; exit 1; }
+[ -d "$TMP/archive-build-database/build/targets/database/batch-credential-broker/debug" ] &&
+  [ -d "$TMP/archive-build-database/build/targets/database/batch-credential-broker-ssh/debug" ] ||
+  { echo 'active parallel database batch folders were removed' >&2; exit 1; }
 [ "$(find "$TMP/archive-build-database/out" -name '*.tar.zst' | wc -l)" -eq 3 ] ||
   { echo 'the database archive build did not write exactly the three non-default-feature archives' >&2; exit 1; }
-# The batch reports its time and folder size, and each archive reports its slowest units.
-grep -q '^\[build batch\] credential_service_enrollment: finish (elapsed_seconds=[0-9]* folder_size=[0-9.]\+[KMG])$' "$TMP/archive-build-database/log" ||
-  { grep '^\[build batch\]' "$TMP/archive-build-database/log" >&2; echo 'the database build batch did not report its time and folder size' >&2; exit 1; }
+# Each batch reports its time and folder size, and each archive reports its slowest units.
+for batch in credential_service_enrollment credential_broker credential_broker_ssh; do
+  grep -q "^\\[build batch\\] ${batch}: finish (elapsed_seconds=[0-9]* folder_size=[0-9.]\\+[KMG])\$" "$TMP/archive-build-database/log" ||
+    { grep '^\[build batch\]' "$TMP/archive-build-database/log" >&2; echo "the $batch build batch did not report its time and folder size" >&2; exit 1; }
+done
 grep -qxF '[build batch] codewire-credential-service--features-enrollment timings: longest    2.5 s at    1.0 s  codewire-credential-service "lib" (test)' \
   "$TMP/archive-build-database/log" ||
   { grep '^\[build batch\]' "$TMP/archive-build-database/log" >&2; echo 'the enrollment archive did not report its slowest units' >&2; exit 1; }
-# A failing build stops its batch at once and fails the build.
-if archive_build_case database-failed database-archives database 1 '|valid:v3|database|complete|' codewire-credential-service; then
+# A failing batch fails the build and reports which batch failed.
+if archive_build_case database-failed database-archives database 3 '|valid:v3|database|complete|' codewire-credential-service; then
   echo 'a failed database build batch passed' >&2; exit 1
 fi
 grep -qF '::error::the credential_service_enrollment build batch failed' "$TMP/archive-build-database-failed/log" ||
   { cat "$TMP/archive-build-database-failed/log" >&2; echo 'the failed build batch was not reported' >&2; exit 1; }
-! grep -qE 'codewire-credential-broker' "$TMP/archive-build-database-failed/trace/calls" ||
-  { echo 'a batch went on after its failed build' >&2; exit 1; }
-[ "$(wc -l < "$TMP/archive-build-database-failed/trace/calls")" -eq 1 ] ||
-  { echo 'a failed single-batch build ran extra calls' >&2; exit 1; }
 
 EXPECTED_SERVICES_CONTROL_ARCHIVES='build --timings --locked -p codewire-server-core --bin codewire-db-migrate
 build --timings --locked -p codewire-idp -p codewire-coordinator -p codewire-billing

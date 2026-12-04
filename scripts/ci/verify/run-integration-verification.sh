@@ -3134,11 +3134,20 @@ case "$MODE" in
     # The build runner's half of compile once: no PostgreSQL, no tests.
     # Every default-feature database crate and codewire-db-migrate come from
     # leg_archive's archive.tar.zst; this leg compiles only the three
-    # non-default-feature suites in one warm target folder (infra#1534).
+    # non-default-feature suites in parallel batches (infra#1534).
     : "${ARCHIVE_BUILD_DIR:?ARCHIVE_BUILD_DIR is required}"
     mkdir -p "$ARCHIVE_BUILD_DIR"
-    rm -rf -- "$CARGO_CI_TARGET_DIR"/batch-*
-    compile_batches database_build 'credential_service_enrollment credential_broker credential_broker_ssh'
+    for dir in "$CARGO_CI_TARGET_DIR"/batch-*; do
+      [ -e "$dir" ] || continue
+      case "${dir##*/}" in
+        batch-credential-broker|batch-credential-broker-ssh) ;;
+        *) rm -rf -- "$dir" ;;
+      esac
+    done
+    compile_batches database_build \
+      credential_service_enrollment \
+      credential_broker \
+      credential_broker_ssh
     log "database archives built: $(find "$ARCHIVE_BUILD_DIR" -name '*.tar.zst' | wc -l)"
     exit 0
     ;;
