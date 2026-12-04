@@ -2,8 +2,8 @@
 
 ## Developer tools
 
-`tools/rex.png` is Rex's official application mark, downloaded from
-[Superlogical](https://www.superlogical.com/rex-icon.png) on 17 November 2026.
+`tools/rex.png` is Rex's official application mark, converted from
+[Superlogical](https://www.superlogical.com/Icon@3x.webp) on 4 December 2026.
 `tools/orca.svg` uses the unmodified paths from [Orca's official mark](https://orca.dev/logo.svg),
 with its fill set to `currentColor` so it follows the page theme. The docs keep
 the same artwork under `static/tools/`.
@@ -14,6 +14,14 @@ with monochrome fills for the page theme. Its `crispEdges` rendering and 4-by-4
 viewBox are retained in the homepage's inline marks and in `icons.svg#icon-pi`.
 
 These marks identify the compatible tools. They do not imply endorsement.
+
+## Platform and cloud marks
+
+The homepage uses unmodified monochrome SVG paths for Linux (Tux), Apple,
+Windows, and Amazon Web Services from [Simple Icons](https://simpleicons.org/)
+(CC0 1.0 Universal), with `fill="currentColor"` so they follow the page theme.
+These marks belong to their respective owners and identify supported operating
+systems and cloud deployments without implying endorsement.
 
 ## Claude, OpenAI, Gemini, and Antigravity
 

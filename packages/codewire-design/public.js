@@ -1,4 +1,4 @@
-// The public homepage: theme, the steel wire behind the page (WebGL), the grid, and one live diagram per section.
+// The public homepage: theme, the steel wire behind the page (WebGL), and one live diagram per section.
 // The wire's fragment shader:
 const WIRE_SHADER = `
 precision highp float;
@@ -172,117 +172,408 @@ void main() {
 `;
 
 (async () => {
-  document.documentElement.classList.add('js');   // the page's script runs: see html:not(.js) in public.css
+  document.documentElement.classList.add('js');
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
-  // a WebGL context with KHR_parallel_shader_compile turned on before anything compiles: a program linked before the
-  // extension is enabled still compiles synchronously, and the first status query holds the page until it is done
   const webgl = (canvas, opts) => { const c = canvas.getContext('webgl', opts); c?.getExtension('KHR_parallel_shader_compile'); return c; };
-  // whether a WebGL program linked, once it has: with the extension the GPU compiles while the page runs,
-  // where asking for COMPILE_STATUS or LINK_STATUS at once holds the page until it is done (a quarter second for each shader on a first visit)
   const linked = async (c, pr) => {
     const par = c.getExtension('KHR_parallel_shader_compile');
     if (par) while (!c.getProgramParameter(pr, par.COMPLETION_STATUS_KHR)) await new Promise(requestAnimationFrame);
     return c.getProgramParameter(pr, c.LINK_STATUS);
   };
   const NS_SVG = 'http://www.w3.org/2000/svg';
-  $$('[data-agent-picker]').forEach((picker) => {
-    const items = $$('.cw-tools-agent-list > li', picker);
-    const controls = $('.cw-tools-agent-controls', picker);
-    const toggle = $('[data-agent-toggle]', picker);
-    if (items.length < 2 || !controls || !toggle) return;
-    const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
-    let selected = 0, paused = motionPreference.matches, visible = false, hovering = false, focused = false, frame = 0, changedAt = 0;
-    const show = (index) => {
-      selected = (index + items.length) % items.length;
-      items.forEach((item, i) => { item.hidden = i !== selected; });
-    };
-    const tick = (now) => {
-      if (!changedAt) changedAt = now;
-      if (now - changedAt >= 4000) { show(selected + 1); changedAt = now; }
-      frame = requestAnimationFrame(tick);
-    };
-    const sync = () => {
-      cancelAnimationFrame(frame); frame = 0; changedAt = 0;
-      picker.dataset.rotation = paused || motionPreference.matches ? 'paused' : 'playing';
-      toggle.disabled = motionPreference.matches;
-      toggle.setAttribute('aria-label', paused || motionPreference.matches ? 'Play agent rotation' : 'Pause agent rotation');
-      if (!paused && !motionPreference.matches && visible && !hovering && !focused && !document.hidden) frame = requestAnimationFrame(tick);
-    };
-    controls.hidden = false;
-    $('[data-agent-previous]', picker).addEventListener('click', () => { paused = true; show(selected - 1); sync(); });
-    $('[data-agent-next]', picker).addEventListener('click', () => { paused = true; show(selected + 1); sync(); });
-    toggle.addEventListener('click', () => { paused = !paused; sync(); });
-    picker.addEventListener('pointerenter', () => { hovering = true; sync(); });
-    picker.addEventListener('pointerleave', () => { hovering = false; sync(); });
-    picker.addEventListener('focusin', () => { focused = true; sync(); });
-    picker.addEventListener('focusout', (event) => { focused = picker.contains(event.relatedTarget); sync(); });
-    document.addEventListener('visibilitychange', sync);
-    motionPreference.addEventListener('change', () => { if (motionPreference.matches) paused = true; sync(); });
-    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe(picker);
-    show(0); sync();
-  });
-  const el = (tag, attrs, parent) => { const e = document.createElementNS(NS_SVG, tag); for (const k in attrs) { const v = attrs[k]; if ((k === 'fill' || k === 'stroke') && String(v).startsWith('var(')) e.style[k] = v; else e.setAttribute(k, v); } if (parent) parent.appendChild(e); return e; };
-  const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-  const INK = 'var(--ink)', GREY = 'var(--grey)', SIG = 'var(--signal)', PAPER = 'var(--paper)';
+  const el = (tag, attrs, parent) => {
+    const e = document.createElementNS(NS_SVG, tag);
+    for (const k in attrs) {
+      const v = attrs[k];
+      if ((k === 'fill' || k === 'stroke') && String(v).startsWith('var(')) e.style[k] = v;
+      else e.setAttribute(k, v);
+    }
+    if (parent) parent.appendChild(e);
+    return e;
+  };
+  const appendTokens = (parent, tokens) => {
+    for (const tok of tokens) {
+      if (typeof tok === 'string') parent.appendChild(document.createTextNode(tok));
+      else {
+        const node = document.createElement(tok[0]);
+        if (tok[1]) node.className = tok[1];
+        node.textContent = tok[2];
+        parent.appendChild(node);
+      }
+    }
+  };
 
-  /* ---------- theme: system, light, dark ---------- */
+  /* ---------- theme & rain ---------- */
   const root = document.documentElement, mqDark = matchMedia('(prefers-color-scheme: dark)');
   const RKEY = 'codewire-rain';
-  // theme.js owns the choice (system, light or dark) and sets data-theme; this page only redraws when it changes
   const choice = () => root.getAttribute('data-theme') || 'system';
   const resolved = () => (choice() === 'system' ? (mqDark.matches ? 'dark' : 'light') : choice());
-  // the look: layout offsets, box padding and backgrounds, rhythm and effects. These are the shipped defaults.
-  // The colours are the stylesheet's (routes/public.css owns the palette); the canvases read them from there.
-  const PALETTE = { paper: '--paper', ink: '--ink', signal: '--signal', grid: '--colline', rain: '--wire-rain', steel: '--wire-steel', rim: '--wire-rim' };
-  const palette = () => { const cs = getComputedStyle(root); return Object.fromEntries(Object.entries(PALETTE).map(([k, name]) => [k, cs.getPropertyValue(name).trim()])); };
-  // colours are #RRGGBB or #RRGGBBAA
-  const hex6 = (h) => String(h).slice(0, 7);
-  const a01 = (h) => (String(h).length > 7 ? parseInt(String(h).slice(7, 9), 16) / 255 : 1);
-  const LAY0 = { wire: 28, text: -88, ledeC: 0, ledeY: 48, specC: 0, specY: -48 }, SIZE0 = 1.18;
-  // boxes that can carry padding, and whether they do by default (text boxes yes, graphics no)
-  const BOXES = [['lede', '.hero .lede', 1], ['spec', '.specwrap', 0], ['install', '#getrow .getbox', 1], ['sessions', '.sess', 1], ['fig1', '.xs', 0], ['ends', '.ends .note', 1],
-    ['fig3', '.net', 0], ['mesh', '.mside', 1], ['fig4', '.iso', 0], ['isolation', '.isoside', 1], ['sdks', '.langs', 1], ['code', '.code', 1], ['licences', '.facts', 1], ['compare', '.cmp', 1], ['footer-install', '.endget .getbox', 1]];
-  const PADS0 = Object.fromEntries(BOXES.map(([k, , d]) => [k, d]));
-  const RHY0 = { base: 8, gutter: 16, grid: 1, fig: 1, halfY: 0 };
-  const FX0 = { rain: 1, rainSize: 23, rainSpeed: 0.7, blur: 11, ripple: 1 };
-  const BGS0 = Object.fromEntries(BOXES.map(([k]) => [k, 1])), FIGS = BOXES.filter(([, , d]) => !d).map(([k]) => k);
-  const fresh = () => ({ size: SIZE0, soft: 0.7, layout: Object.assign({}, LAY0), pads: Object.assign({}, PADS0), rhythm: Object.assign({}, RHY0), bgs: Object.assign({}, BGS0), fx: Object.assign({}, FX0) });
-  const LOOK = fresh();
-  try { const r = localStorage.getItem(RKEY); if (r != null) LOOK.fx.rain = +r ? 1 : 0; } catch (e) {}   // the visitor's rain switch
-  const onLook = [], onLayout = [];   // renderers redraw on onLook
-  const applyLayout = () => {
-    const L = LOOK.layout, px = (v) => Math.round(v) + 'px';
-    root.style.setProperty('--text-dy', px(L.text)); root.style.setProperty('--lede-c', L.ledeC | 0); root.style.setProperty('--lede-y', px(L.ledeY));
-    root.style.setProperty('--spec-c', L.specC | 0); root.style.setProperty('--spec-y', px(L.specY));
-    const Rh = LOOK.rhythm;
-    root.style.setProperty('--base', Rh.base + 'px');
-    const gut = Rh.gutter > 0 ? Math.max(Rh.base, Math.round(Rh.gutter / Rh.base) * Rh.base) : 0;   // gutter in whole baseline units
-    if (gut) root.style.setProperty('--gap', gut + 'px'); else root.style.removeProperty('--gap');
-    if (Rh.halfY) root.style.setProperty('--pad-y', 'calc(var(--gap) / 2)'); else root.style.removeProperty('--pad-y');
-    const FX = LOOK.fx; document.body.classList.toggle('blurbox', FX.blur > 0); root.style.setProperty('--box-blur', FX.blur + 'px');
-    const rb = $('#rainBtn'); if (rb) { rb.setAttribute('aria-pressed', String(!!FX.rain)); rb.setAttribute('aria-label', 'Matrix rain: ' + (FX.rain ? 'on' : 'off')); }
-    BOXES.forEach(([k, sel]) => { const b = $(sel); if (!b) return; b.classList.add('box'); b.classList.toggle('padded', !!LOOK.pads[k]); b.classList.toggle('nobg', !LOOK.bgs[k]); });
-    onLayout.forEach((f) => f());
-    requestAnimationFrame(() => { window.cwPlaceMarks && window.cwPlaceMarks(); window.cwRelayout && window.cwRelayout(); window.cwOptical && window.cwOptical(); window.cwRhythm && window.cwRhythm(); });
+  const PALETTE = { paper: '--paper', ink: '--ink', signal: '--signal', rain: '--wire-rain', steel: '--wire-steel', rim: '--wire-rim' };
+  const palette = () => {
+    const cs = getComputedStyle(document.body);
+    return Object.fromEntries(Object.entries(PALETTE).map(([k, name]) => [k, cs.getPropertyValue(name).trim()]));
   };
+  const a01 = (h) => (String(h).length > 7 ? parseInt(String(h).slice(7, 9), 16) / 255 : 1);
+  const LOOK = { fx: { rain: 1, rainSize: 23, rainSpeed: 0.7, ripple: 1 }, soft: 0.65 };
+  try { const r = localStorage.getItem(RKEY); if (r != null) LOOK.fx.rain = +r ? 1 : 0; } catch (e) {}
+  const onLook = [];
   const applyLook = () => {
-    applyLayout();
+    const rb = $('#rainBtn');
+    if (rb) {
+      rb.setAttribute('aria-pressed', String(!!LOOK.fx.rain));
+      rb.setAttribute('aria-label', 'Matrix rain: ' + (LOOK.fx.rain ? 'on' : 'off'));
+    }
     const c = palette();
     onLook.forEach((f) => f(c));
   };
   document.addEventListener('codewire:themechange', () => applyLook());
   mqDark.addEventListener('change', () => { if (choice() === 'system') applyLook(); });
-  $('#rainBtn').addEventListener('click', () => { LOOK.fx.rain = LOOK.fx.rain ? 0 : 1; try { localStorage.setItem(RKEY, LOOK.fx.rain); } catch (e) {} applyLook(); });
+  $('#rainBtn')?.addEventListener('click', () => {
+    LOOK.fx.rain = LOOK.fx.rain ? 0 : 1;
+    try { localStorage.setItem(RKEY, LOOK.fx.rain); } catch (e) {}
+    applyLook();
+  });
   applyLook();
 
-  /* ---------- printer's marks on the boxes that carry them ---------- */
+  /* ---------- floating nav scroll state, mobile menu & monumental footer wordmark ---------- */
+  const floatNav = $('#floatNav');
+  if (floatNav) {
+    const syncNav = () => floatNav.classList.toggle('scrolled', scrollY > 220);
+    addEventListener('scroll', syncNav, { passive: true });
+    syncNav();
+  }
+  const menu = $('#menu'), menuBtn = $('#menuBtn');
+  if (menu && menuBtn) {
+    menuBtn.addEventListener('click', () => {
+      const open = !menu.classList.contains('open');
+      menu.classList.toggle('open', open);
+      menuBtn.setAttribute('aria-expanded', String(open));
+    });
+    $$('#menu a').forEach((a) => a.addEventListener('click', () => {
+      menu.classList.remove('open');
+      menuBtn.setAttribute('aria-expanded', 'false');
+    }));
+  }
+  const footMark = $('.footer-wordmark');
+  if (footMark) {
+    if (reduce) {
+      footMark.classList.add('in');
+    } else {
+      new IntersectionObserver((es) => {
+        const entry = es[0];
+        if (entry.isIntersecting) footMark.classList.add('in');
+        else if (entry.boundingClientRect.top > innerHeight) footMark.classList.remove('in');
+      }, { threshold: 0.28 }).observe(footMark);
+    }
+  }
+
+  /* ---------- printer's marks on any element carrying .reg ---------- */
   const TARGET = '<svg viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1"><circle cx="7.5" cy="7.5" r="4.5"/><circle cx="7.5" cy="7.5" r="1.6" fill="currentColor" stroke="none"/><path d="M7.5 0v15M0 7.5h15"/></svg>';
-  $$('.reg').forEach((el) => {
-    ['tl', 'tr', 'bl', 'br'].forEach((c) => { const m = document.createElement('i'); m.className = 'cm ' + c; m.setAttribute('aria-hidden', 'true'); el.appendChild(m); });
-    const t = document.createElement('i'); t.className = 'tg'; t.setAttribute('aria-hidden', 'true'); t.innerHTML = TARGET; el.appendChild(t);
-    if (el.dataset.plate) { const pl = document.createElement('i'); pl.className = 'pl'; pl.setAttribute('aria-hidden', 'true'); pl.textContent = el.dataset.plate.toUpperCase(); el.appendChild(pl); }
+  $$('.reg').forEach((box) => {
+    ['tl', 'tr', 'bl', 'br'].forEach((c) => { const m = document.createElement('i'); m.className = 'cm ' + c; m.setAttribute('aria-hidden', 'true'); box.appendChild(m); });
+    const t = document.createElement('i'); t.className = 'tg'; t.setAttribute('aria-hidden', 'true'); t.innerHTML = TARGET; box.appendChild(t);
+    if (box.dataset.plate) { const pl = document.createElement('i'); pl.className = 'pl'; pl.setAttribute('aria-hidden', 'true'); pl.textContent = box.dataset.plate.toUpperCase(); box.appendChild(pl); }
   });
+
+  /* ---------- copy buttons ---------- */
+  const toast = $('#toast');
+  const say = (t) => {
+    if (!toast) return;
+    toast.textContent = t;
+    toast.classList.add('on');
+    clearTimeout(say.t);
+    say.t = setTimeout(() => toast.classList.remove('on'), 1800);
+  };
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return; } catch (_) {}
+    const focus = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.readOnly = true;
+    field.hidden = false;
+    field.className = 'cw-copy-fallback';
+    document.body.append(field);
+    field.select();
+    let copied = false;
+    try { copied = document.execCommand('copy'); }
+    finally { field.remove(); focus?.focus({ preventScroll: true }); }
+    if (!copied) throw new Error('Copy failed');
+  }
+  $$('.cw-site-copy').forEach((button) => button.addEventListener('click', async () => {
+    const payload = button.dataset.copyTarget ? document.getElementById(button.dataset.copyTarget) : button.previousElementSibling;
+    const label = button.querySelector('[data-copy-label]');
+    const idle = button.dataset.copyIdle || (label ? label.textContent : button.getAttribute('aria-label'));
+    const idleAria = button.dataset.copyAria || button.getAttribute('aria-label') || idle;
+    button.dataset.copyIdle = idle;
+    button.dataset.copyAria = idleAria;
+    clearTimeout(button.t);
+    try {
+      await copyText(payload.textContent.trim());
+      button.classList.add('done');
+      button.setAttribute('aria-label', 'Copied');
+      if (label) label.textContent = 'Copied';
+      say('Copied to clipboard');
+    } catch (_) {
+      button.classList.remove('done');
+      button.setAttribute('aria-label', 'Copy failed. Try again');
+      if (label) label.textContent = 'Try copying again';
+      say('Could not copy. Please try again.');
+    }
+    button.t = setTimeout(() => {
+      button.classList.remove('done');
+      button.setAttribute('aria-label', idleAria);
+      if (label) label.textContent = idle;
+    }, 1600);
+  }));
+
+  /* ---------- hero live-typing terminal session ---------- */
+  {
+    const out = $('#heroTermOut');
+    const replayBtn = $('#heroTermReplay');
+    const heroWin = $('.hero-window');
+    if (out && heroWin) {
+      const SCRIPT = [
+        { type: 'cmd', text: 'cw create --name api --repo github.com/acme/api', pauseAfter: 320 },
+        { type: 'out', tokens: [['span', 'ok', '✓'], ' Environment ', ['strong', '', 'api'], ' created · cloud VM (2 vCPU · 8 GiB · 120 GiB)'], delay: 240 },
+        { type: 'out', tokens: [['span', 'dim', '  SSH verified · egress policy armed · ready in 440 ms'], '\n'], delay: 220 },
+        { type: 'cmd', text: 'cw run claude --in api -- "add idempotency keys & run docker tests"', pauseAfter: 380 },
+        { type: 'out', tokens: [['span', 'ok', '✓'], ' Attached to ', ['strong', '', 'api/claude'], ' · credential proxy active'], delay: 220 },
+        { type: 'out', tokens: [['span', 'dim', '  ● Read(src/payments/charge.ts) · 214 lines']], delay: 420 },
+        { type: 'out', tokens: [['span', 'dim', '  ● Edit(src/payments/charge.ts) · '], ['span', 'add', '+38'], ' ', ['span', 'del', '−6']], delay: 480 },
+        { type: 'out', tokens: [['span', 'dim', '  ● Bash(docker compose up -d postgres && pytest -q)']], delay: 520 },
+        { type: 'out', tokens: ['    ', ['span', 'ok', '✓ 18 passed in 1.42s'], '\n'], delay: 360 },
+        { type: 'cmd', text: 'cw ports api --publish 3000 --label web', pauseAfter: 280 },
+        { type: 'out', tokens: [['span', 'ok', '✓'], ' Port 3000 published · ', ['span', 'sig', 'https://web-28b97-acme.cwpreview.sh']], delay: 260 },
+      ];
+      let runId = 0, heroVis = true, timers = [];
+      const clearTimers = () => { timers.forEach(clearTimeout); timers = []; };
+      const wait = (ms, id) => new Promise((res) => {
+        const t = setTimeout(() => res(id === runId), ms);
+        timers.push(t);
+      });
+      const makeCursor = (typing) => {
+        const c = document.createElement('span');
+        c.className = typing ? 'win-cur typing' : 'win-cur';
+        return c;
+      };
+      const renderFull = () => {
+        const frag = document.createDocumentFragment();
+        SCRIPT.forEach((step, idx) => {
+          if (idx > 0) frag.appendChild(document.createTextNode('\n'));
+          if (step.type === 'cmd') appendTokens(frag, [['span', 'p', '$ '], step.text]);
+          else appendTokens(frag, step.tokens);
+        });
+        frag.appendChild(document.createTextNode('\n'));
+        appendTokens(frag, [['span', 'p', '$ ']]);
+        frag.appendChild(makeCursor(false));
+        out.replaceChildren(frag);
+      };
+      const play = async () => {
+        if (reduce) { renderFull(); return; }
+        clearTimers();
+        const id = ++runId;
+        out.replaceChildren();
+        const cursor = makeCursor(false);
+        const promptSpan = document.createElement('span');
+        promptSpan.className = 'p';
+        promptSpan.textContent = '$ ';
+        out.append(promptSpan, cursor);
+        if (!(await wait(550, id))) return;
+
+        for (const step of SCRIPT) {
+          while (!heroVis && id === runId) { if (!(await wait(200, id))) return; }
+          if (id !== runId) return;
+          if (step.type === 'cmd') {
+            if (!cursor.previousSibling || cursor.previousSibling.textContent !== '$ ') {
+              const p = document.createElement('span'); p.className = 'p'; p.textContent = '$ ';
+              cursor.before(p);
+            }
+            const cmdNode = document.createTextNode('');
+            cursor.before(cmdNode);
+            const t0 = performance.now();
+            const charMs = 24;
+            cursor.className = 'win-cur typing';
+            while (true) {
+              const n = Math.min(step.text.length, Math.floor((performance.now() - t0) / charMs) + 1);
+              cmdNode.textContent = step.text.slice(0, n);
+              if (n >= step.text.length) break;
+              if (!(await wait(22, id))) return;
+            }
+            cursor.className = 'win-cur';
+            if (!(await wait(step.pauseAfter || 240, id))) return;
+            cursor.before(document.createTextNode('\n'));
+          } else {
+            if (!(await wait(step.delay || 240, id))) return;
+            const frag = document.createDocumentFragment();
+            appendTokens(frag, step.tokens);
+            frag.appendChild(document.createTextNode('\n'));
+            cursor.before(frag);
+          }
+        }
+        const endPrompt = document.createElement('span'); endPrompt.className = 'p'; endPrompt.textContent = '$ ';
+        cursor.before(endPrompt);
+        if (!(await wait(5200, id))) return;
+        if (id === runId) play();
+      };
+      new IntersectionObserver((es) => { heroVis = es[0].isIntersecting; }).observe(heroWin);
+      replayBtn?.addEventListener('click', play);
+      play();
+    }
+  }
+
+  /* ---------- local / cloud mini terminal switcher ---------- */
+  {
+    const locBtn = $('#locBtn'), cldBtn = $('#cldBtn'), wherePre = $('#wherePre');
+    if (locBtn && cldBtn && wherePre) {
+      const setWhere = (isCloud) => {
+        locBtn.setAttribute('aria-pressed', String(!isCloud));
+        cldBtn.setAttribute('aria-pressed', String(isCloud));
+        const frag = document.createDocumentFragment();
+        appendTokens(frag, isCloud ? [
+          ['span', 'p', '$'], ' cw create --name my-app --image workspace\n',
+          ['span', 'ok', '✓'], ' Environment my-app created · cloud VM · 2 vCPU, 8 GiB RAM, 10 GiB disk\n',
+          ['span', 'p', '$'], ' cw run claude --in my-app\n',
+          ['span', 'ok', '✓'], ' Started Claude Code in ', ['span', 'acc', 'my-app/claude'], ' · cloud',
+        ] : [
+          ['span', 'p', '$'], ' cw create --local --name my-app --path .\n',
+          ['span', 'ok', '✓'], ' Environment my-app created · local VM · 2 vCPU, 4 GiB RAM, 20 GiB disk\n',
+          ['span', 'p', '$'], ' cw run claude --in my-app\n',
+          ['span', 'ok', '✓'], ' Started Claude Code in ', ['span', 'acc', 'my-app/claude'], ' · local VM',
+        ]);
+        wherePre.replaceChildren(frag);
+      };
+      locBtn.addEventListener('click', () => setWhere(false));
+      cldBtn.addEventListener('click', () => setWhere(true));
+    }
+  }
+
+  /* ---------- interactive workbench (CLI, previews, forks & SDKs) ---------- */
+  {
+    const wbSec = $('#workbench');
+    if (wbSec) {
+      const WB_TITLES = {
+        create: 'Terminal · cw create & run',
+        preview: 'Live preview · cw ports --publish',
+        fork: 'Live forks · cw checkpoint & fork',
+        sdk: 'Programmatic sandboxes · SDKs',
+      };
+      const wbItems = $$('.wb-item', wbSec);
+      const wbViews = $$('.wb-view', wbSec);
+      const WB_DURATION = 5200;
+      let wbIndex = 0, wbElapsed = 0, wbLast = 0, wbVis = false, wbHover = false, wbManualUntil = 0;
+
+      const setWorkbench = (index, manual) => {
+        wbIndex = (index + wbItems.length) % wbItems.length;
+        wbElapsed = 0;
+        if (manual) wbManualUntil = performance.now() + 18000;
+        const activeItem = wbItems[wbIndex];
+        const k = activeItem.dataset.wb;
+        wbItems.forEach((it, i) => {
+          const on = i === wbIndex;
+          it.classList.toggle('active', on);
+          $('.cw-wb-btn', it)?.setAttribute('aria-selected', String(on));
+          const bar = $('.wb-prog-bar', it);
+          if (bar) bar.style.width = '0%';
+        });
+        wbViews.forEach((v) => v.classList.toggle('active', v.dataset.wbView === k));
+        const titleEl = $('#wbStageTitle');
+        if (titleEl) titleEl.textContent = WB_TITLES[k] || 'Codewire';
+        const tabsEl = $('#sdkTabs');
+        if (tabsEl) tabsEl.hidden = k !== 'sdk';
+      };
+
+      wbItems.forEach((item, idx) => {
+        $('.cw-wb-btn', item)?.addEventListener('click', () => setWorkbench(idx, true));
+      });
+      wbSec.addEventListener('pointerenter', () => { wbHover = true; });
+      wbSec.addEventListener('pointerleave', () => { wbHover = false; wbLast = 0; });
+      new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.25 }).observe(wbSec);
+
+      if (!reduce) {
+        const wbTick = (now) => {
+          const dt = wbLast ? Math.min(100, now - wbLast) : 0;
+          wbLast = now;
+          const activeBar = $('.wb-prog-bar', wbItems[wbIndex]);
+          if (wbVis && !wbHover && !document.hidden && now > wbManualUntil) {
+            wbElapsed += dt;
+            if (activeBar) activeBar.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
+            if (wbElapsed >= WB_DURATION) setWorkbench(wbIndex + 1, false);
+          } else if (activeBar && now <= wbManualUntil) {
+            activeBar.style.width = '100%';
+          }
+          requestAnimationFrame(wbTick);
+        };
+        requestAnimationFrame(wbTick);
+      }
+
+      let previewCount = 3;
+      $('#previewCounter')?.addEventListener('click', (e) => {
+        previewCount++;
+        wbManualUntil = performance.now() + 18000;
+        e.currentTarget.textContent = 'Count is ' + previewCount;
+      });
+
+      const SDK_TOKENS = {
+        py: [
+          ['span', 'kw', 'from'], ' codewire ', ['span', 'kw', 'import'], ' ', ['span', 'ty', 'Codewire'], '\n\n',
+          'cw = ', ['span', 'ty', 'Codewire'], '()\n',
+          'env = cw.environments.', ['span', 'fn', 'create'], '(\n',
+          '    name=', ['span', 'str', '"api"'], ',\n',
+          '    repo_url=', ['span', 'str', '"https://github.com/acme/api"'], ',\n',
+          '    image=', ['span', 'str', '"workspace"'], ',\n',
+          '    wait=', ['span', 'num', 'True'], ',\n',
+          ')\n',
+          'result = env.', ['span', 'fn', 'exec'], '(command=[', ['span', 'str', '"pytest"'], ', ', ['span', 'str', '"-q"'], '])\n',
+          'port = env.', ['span', 'fn', 'create_port'], '(port=', ['span', 'num', '3000'], ', label=', ['span', 'str', '"app"'], ')  ', ['span', 'com', '# example.py'],
+        ],
+        ts: [
+          ['span', 'kw', 'import'], ' { ', ['span', 'ty', 'Codewire'], ' } ', ['span', 'kw', 'from'], ' ', ['span', 'str', '"@codewire/sdk"'], ';\n\n',
+          ['span', 'kw', 'const'], ' cw = ', ['span', 'kw', 'new'], ' ', ['span', 'ty', 'Codewire'], '();\n',
+          ['span', 'kw', 'const'], ' env = ', ['span', 'kw', 'await'], ' cw.environments.', ['span', 'fn', 'create'], '({\n',
+          '  name: ', ['span', 'str', '"api"'], ',\n',
+          '  repoUrl: ', ['span', 'str', '"https://github.com/acme/api"'], ',\n',
+          '  image: ', ['span', 'str', '"workspace"'], ',\n',
+          '  wait: ', ['span', 'num', 'true'], ',\n',
+          '});\n',
+          ['span', 'kw', 'const'], ' result = ', ['span', 'kw', 'await'], ' env.', ['span', 'fn', 'exec'], '([', ['span', 'str', '"npm"'], ', ', ['span', 'str', '"test"'], ']);\n',
+          ['span', 'kw', 'const'], ' port = ', ['span', 'kw', 'await'], ' env.', ['span', 'fn', 'createPort'], '({ port: ', ['span', 'num', '3000'], ', label: ', ['span', 'str', '"app"'], ' });  ', ['span', 'com', '// example.ts'],
+        ],
+        go: [
+          'cw, _ := codewire.', ['span', 'fn', 'NewClient'], '()\n',
+          'env, _ := cw.Environments.', ['span', 'fn', 'Create'], '(ctx, &codewire.', ['span', 'ty', 'CreateParams'], '{\n',
+          '    Name:    ', ['span', 'str', '"api"'], ',\n',
+          '    RepoURL: ', ['span', 'str', '"https://github.com/acme/api"'], ',\n',
+          '    Image:   ', ['span', 'str', '"workspace"'], ',\n',
+          '    Wait:    ', ['span', 'num', 'true'], ',\n',
+          '})\n',
+          'res, _ := env.', ['span', 'fn', 'Exec'], '(ctx, []', ['span', 'ty', 'string'], '{', ['span', 'str', '"go"'], ', ', ['span', 'str', '"test"'], ', ', ['span', 'str', '"./..."'], '})\n',
+          'port, _ := env.', ['span', 'fn', 'CreatePort'], '(ctx, ', ['span', 'num', '3000'], ', ', ['span', 'str', '"app"'], ')  ', ['span', 'com', '// example.go'],
+        ],
+        rs: [
+          ['span', 'kw', 'use'], ' codewire::{', ['span', 'ty', 'Codewire'], ', ', ['span', 'ty', 'CreateEnvironmentRequest'], ', ', ['span', 'ty', 'ExecRequest'], '};\n\n',
+          ['span', 'kw', 'let'], ' cw = ', ['span', 'ty', 'Codewire'], '::', ['span', 'fn', 'from_env'], '()?;\n',
+          ['span', 'kw', 'let mut'], ' env = cw.', ['span', 'fn', 'create_environment'], '(', ['span', 'ty', 'CreateEnvironmentRequest'], '::default()).', ['span', 'kw', 'await'], '?;\n',
+          'env.', ['span', 'fn', 'wait_ready'], '().', ['span', 'kw', 'await'], '?;\n',
+          ['span', 'kw', 'let'], ' out = env.', ['span', 'fn', 'exec'], '(', ['span', 'ty', 'ExecRequest'], ' {\n',
+          '    command: vec![', ['span', 'str', '"cargo"'], '.into(), ', ['span', 'str', '"test"'], '.into()],\n',
+          '    ..Default::default()\n',
+          '}).', ['span', 'kw', 'await'], '?;  ', ['span', 'com', '// main.rs'],
+        ],
+      };
+      $$('[data-sdk]', wbSec).forEach((btn) => btn.addEventListener('click', () => {
+        wbManualUntil = performance.now() + 18000;
+        $$('[data-sdk]', wbSec).forEach((b) => b.classList.toggle('active', b === btn));
+        const codeEl = $('#sdkCode');
+        const tokens = SDK_TOKENS[btn.dataset.sdk];
+        if (codeEl && tokens) {
+          const frag = document.createDocumentFragment();
+          appendTokens(frag, tokens);
+          codeEl.replaceChildren(frag);
+        }
+      }));
+    }
+  }
 
   /* ---------- safety: requests crossing the VM boundary, and the egress check one step at a time ---------- */
   $$('[data-proxy-pair]').forEach((sec) => {
@@ -290,18 +581,12 @@ void main() {
     if (!figure || !list || !cross || halves.length !== 2 || halves.some((half) => !$('.cw-cross-req', half))) return;
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const clamp = (n) => Math.max(0, Math.min(1, n)), seg = (t, a, b) => clamp((t - a) / (b - a)), mod = (n, m) => ((n % m) + m) % m;
-    // the egress timeline runs twice: an allowed destination, then one refused at the check. With reduced motion the
-    // panels hold one picture, the allowed run finished
     const ALLOWED_RUN = 12000, REFUSED_RUN = 9000, TOTAL = ALLOWED_RUN + REFUSED_RUN, STILL = ALLOWED_RUN - 200;
-    // milliseconds into a run: when each step's wire draws. A step stays current until the next one starts, so the check's
-    // verdict gets a beat of its own. The refused run ends at the check; its last two steps never start.
     const TIMES = [[300, 2400], [2600, 4500], [5500, 8000], [8200, 10700]];
     const REQUEST_EVERY = 3000, AGENT_EVERY = 3000;
     const REQUESTS = ['POST /v1/responses', 'GET /v1/models', 'POST /v1/embeddings', 'POST /v1/files'];
     let elapsed = 0, flow = 0, last = 0, frame = 0, visible = false, focused = -1, agent = 0, agentTime = 0, geo = null;
 
-    // a wire under each step, between the lanes of the two participants it joins: a guide, the stroke that draws over it,
-    // an arrowhead, the packet that rides the stroke, and on the check a cross for the refusal
     const events = $$('.cw-proxy-event', list).map((li, index) => {
       const wire = document.createElement('div'); wire.className = 'cw-proxy-wire'; wire.setAttribute('aria-hidden', 'true');
       const svg = el('svg', {}, wire), kind = li.dataset.kind;
@@ -313,16 +598,13 @@ void main() {
       return { li, index, kind, wire, svg, guide, guideHead, path, head, stop, dot, length: 0 };
     });
 
-    // requests stream down through the VM boundary. Each is drawn twice, one copy clipped above the line and one below,
-    // so its Authorization value changes exactly on the line. The page's own request is the first; the rest are copies.
     const stack = [{ line: 0, copies: halves.map((half) => $('.cw-cross-req', half)) }], blank = stack[0].copies.map((copy) => copy.cloneNode(true));
     const addRequest = () => stack.push({ line: 0, copies: blank.map((copy, i) => halves[i].appendChild(copy.cloneNode(true))) });
     const measure = () => {
       const h = cross.clientHeight, mid = Math.round(h / 2), probe = stack[0].copies[0], height = probe.offsetHeight, token = $('b', probe);
-      // at rest a request sits with the line just above its credential, in the gap between two lines of text.
-      // offsetTop is measured inside the request's border
+      if (!h || !height || !token) return;
       const rest = mid - probe.clientTop - token.offsetTop + Math.round((parseFloat(getComputedStyle(probe).lineHeight) - token.offsetHeight) / 2);
-      const gap = Math.max(height + 36, Math.min(height + 120, rest - 8, h - 24 - height - rest));
+      const gap = Math.max(height + 32, Math.min(height + 110, rest - 8, h - 20 - height - rest));
       cross.style.setProperty('--proxy-mid', mid + 'px');
       while (stack.length < Math.ceil((h + height) / gap) + 1) addRequest();
       geo = { h, mid, height, rest, gap };
@@ -330,7 +612,6 @@ void main() {
     const stream = () => {
       if (!geo) return;
       const turn = flow / REQUEST_EVERY, part = turn % 1;
-      // each request lingers just after its credential has crossed, then moves on
       const pos = turn - 0.8 * Math.sin(2 * Math.PI * part) / (2 * Math.PI), used = new Set();
       for (let j = Math.floor(pos - (geo.h - geo.rest) / geo.gap) + 1; ; j++) {
         const y = geo.rest + (pos - j) * geo.gap;
@@ -358,7 +639,7 @@ void main() {
       events.forEach((e) => {
         const [start, end] = TIMES[e.index], p = second && e.index > 1 ? 0 : seg(at, start, end), halted = second && e.index === 1;
         e.li.dataset.state = e.index < step ? 'done' : e.index === step ? 'current' : 'pending';
-        e.li.dataset.tone = e.index && e.index <= step ? tone : '';   // the wires drawn after the verdict take its colour
+        e.li.dataset.tone = e.index && e.index <= step ? tone : '';
         e.path.style.opacity = p > 0 ? '1' : '0';
         e.path.style.strokeDasharray = p === 1 ? 'none' : String(e.length);
         e.path.style.strokeDashoffset = String(e.length * (1 - p));
@@ -369,13 +650,12 @@ void main() {
       });
       stream();
     };
-    // each wire is drawn in its own pixels. The lanes are the participants' centres: a sixth, a half and five sixths across.
-    // The response comes back in one stroke, from the destination through the proxy's lane to the agent
     const layout = () => {
       events.forEach((e) => {
         const w = e.wire.clientWidth, h = e.wire.clientHeight, self = e.kind === 'check';
+        if (!w || !h) return;
         const from = e.kind === 'relay' ? w * 5 / 6 : e.kind === 'ask' ? w / 6 : w / 2, to = e.kind === 'open' ? w * 5 / 6 : e.kind === 'relay' ? w / 6 : w / 2;
-        const d = self ? `M${w / 2} 5H${w / 2 + 35}Q${w / 2 + 43} 5 ${w / 2 + 43} 13V${h - 13}Q${w / 2 + 43} ${h - 5} ${w / 2 + 35} ${h - 5}H${w / 2}` : `M${from} ${h / 2}H${to}`;
+        const d = self ? `M${w / 2} 5H${w / 2 + 34}Q${w / 2 + 42} 5 ${w / 2 + 42} 13V${h - 13}Q${w / 2 + 42} ${h - 5} ${w / 2 + 34} ${h - 5}H${w / 2}` : `M${from} ${h / 2}H${to}`;
         const x = self ? w / 2 : to, y = self ? h - 5 : h / 2, arrow = self || to < from ? `M${x + 7} ${y - 4}l-7 4 7 4` : `M${x - 7} ${y - 4}l7 4-7 4`;
         e.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
         e.guide.setAttribute('d', d); e.path.setAttribute('d', d); e.guideHead.setAttribute('d', arrow); e.head.setAttribute('d', arrow);
@@ -385,16 +665,12 @@ void main() {
       focused = -1; measure(); paint();
     };
 
-    // the example agent: the marks are the ones in the get-started box, shown one at a time in both panels
-    const choice = $('.cw-proxy-agent-choice', sec), pick = $('.cw-proxy-agent-pick', sec), slots = $$('.cw-proxy-agent-mark', sec);
-    const marks = $$('.cw-handoff-marks svg'), names = pick ? pick.dataset.proxyAgents.split(',') : [];
-    const rotates = marks.length > 1 && marks.length === names.length;
+    const slots = $$('.cw-proxy-agent-mark', sec), marks = $$('.cw-handoff-marks svg');
+    const rotates = marks.length > 1;
     const showAgent = (index) => {
-      agent = mod(index, names.length); agentTime = 0;
+      agent = mod(index, marks.length); agentTime = 0;
       slots.forEach((slot) => { const mark = marks[agent].cloneNode(true); $('title', mark)?.remove(); slot.replaceChildren(mark); });
-      pick.firstElementChild.textContent = names[agent];
     };
-    if (rotates) { choice.hidden = false; pick.addEventListener('click', () => showAgent(agent + 1)); }
 
     const tick = (now) => {
       const dt = last ? Math.min(100, now - last) : 0; last = now;
@@ -403,7 +679,6 @@ void main() {
       paint();
       frame = requestAnimationFrame(tick);
     };
-    // drawn only while the panels are on screen
     const sync = () => {
       cancelAnimationFrame(frame); frame = 0; last = 0;
       if (motion.matches) { elapsed = STILL; flow = 0; paint(); }
@@ -411,26 +686,23 @@ void main() {
     };
     sec.dataset.proxyLive = '';
     new ResizeObserver(layout).observe(sec);
-    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe($('.cw-proxy-pair', sec));
+    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe(sec);
     document.addEventListener('visibilitychange', sync);
     motion.addEventListener('change', sync);
     document.fonts.ready.then(layout);
     layout(); sync();
   });
-  /* ---------- speed: the warm start's bar sweeping left to right with its clock, and two drawings revealed in time ---------- */
+
+  /* ---------- speed: warm wake clock, 1:1 real-time 550 ms create sweep, and two drawings revealed in time ---------- */
   $$('[data-speed-trio]').forEach((sec) => {
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const clock = $('[data-start-clock]', sec), startFigure = clock && clock.closest('figure'), rungs = startFigure ? $$('[data-at]', startFigure) : [];
     const what = startFigure && $('.cw-start-what', startFigure), restLabel = what ? what.textContent : '';
-    // a drawing is revealed by widening the clip over it; the events beside it light up as the edge passes their tick
     const drawings = $$('[data-reveal-clip]', sec).map((rect) => {
       const svg = rect.closest('svg'), figure = svg.closest('figure'), box = svg.getAttribute('viewBox').split(/\s+/).map(Number);
       return { rect, figure, width: box[2], run: parseInt(svg.dataset.revealMs, 10) || 6000, cursor: $('[data-reveal-cursor]', svg), events: $$('[data-at]', figure) };
     });
     if (!clock || !what || !rungs.length || !drawings.length) return;
-    // the bar fills at one pace from its left end to its right, one segment after another as if it were one line, and
-    // the clock counts each stage's time as its segment fills; it holds the last time, then starts over empty. Each
-    // drawing reveals over its own span and holds
     const PER_STAGE = 800, READY = 600, HOLD = 2600, ats = rungs.map((rung) => parseFloat(rung.dataset.at)), RUN = rungs.length * PER_STAGE, LOOP = READY + RUN + HOLD;
     const show = (ms) => (ms >= 100 ? String(Math.round(ms)) : ms.toFixed(1));
     let elapsed = 0, last = 0, frame = 0, visible = false;
@@ -455,7 +727,6 @@ void main() {
       });
     };
     const tick = (now) => { elapsed += last ? Math.min(100, now - last) : 0; last = now; paint(false); frame = requestAnimationFrame(tick); };
-    // drawn only while the panels are on screen
     const sync = () => {
       cancelAnimationFrame(frame); frame = 0; last = 0;
       if (motion.matches) paint(true);
@@ -465,194 +736,62 @@ void main() {
     document.addEventListener('visibilitychange', sync);
     motion.addEventListener('change', sync);
     paint(motion.matches); sync();
+
+    const cb = $('[data-create-live]', sec);
+    if (cb) {
+      const cClock = $('[data-create-clock]', cb);
+      const cFill = $('[data-create-fill]', cb);
+      const cSteps = $$('[data-create-at]', cb);
+      const cReplay = $('[data-create-replay]', cb);
+      const cBar = $('[data-create-bar]', cb);
+      const C_READY = 500, C_RUN = 550, C_HOLD = 3400, C_LOOP = C_READY + C_RUN + C_HOLD;
+      let cT0 = 0, cFrame = 0, cVis = false;
+      const paintCreate = (ms, running) => {
+        const p = Math.min(1, Math.max(0, ms / C_RUN));
+        cFill.style.width = (p * 100).toFixed(1) + '%';
+        cClock.textContent = Math.round(ms) + ' ms';
+        cb.dataset.createState = running ? 'running' : 'done';
+        let firstPending = -1;
+        cSteps.forEach((li, i) => {
+          const at = parseFloat(li.dataset.createAt);
+          if (ms >= at) li.dataset.state = 'done';
+          else if (running && firstPending === -1) { firstPending = i; li.dataset.state = 'current'; }
+          else li.dataset.state = 'pending';
+        });
+      };
+      const cTick = (now) => {
+        if (!cT0) cT0 = now;
+        const at = (now - cT0) % C_LOOP;
+        if (at < C_READY) paintCreate(0, true);
+        else if (at < C_READY + C_RUN) paintCreate(at - C_READY, true);
+        else paintCreate(C_RUN, false);
+        cFrame = requestAnimationFrame(cTick);
+      };
+      const cSync = () => {
+        cancelAnimationFrame(cFrame); cFrame = 0;
+        if (motion.matches) paintCreate(C_RUN, false);
+        else if (cVis && !document.hidden) cFrame = requestAnimationFrame(cTick);
+      };
+      const triggerReplay = () => {
+        if (motion.matches) return;
+        cT0 = performance.now() - C_READY;
+        paintCreate(0, true);
+        if (!cFrame && cVis) cFrame = requestAnimationFrame(cTick);
+      };
+      cReplay?.addEventListener('click', triggerReplay);
+      cBar?.addEventListener('click', triggerReplay);
+      new IntersectionObserver((es) => {
+        cVis = es[0].isIntersecting;
+        if (cVis && !cT0) cT0 = performance.now();
+        cSync();
+      }, { threshold: 0.2 }).observe(cb);
+      document.addEventListener('visibilitychange', cSync);
+      motion.addEventListener('change', cSync);
+      paintCreate(C_RUN, false);
+    }
   });
 
-  // whole-pixel grid: integer column width and gutter, the spare pixels go to the margins (left gets the smaller half); N columns from --cols
-  const fitGrid = () => {
-    root.style.removeProperty('--col'); root.style.removeProperty('--ml'); root.style.removeProperty('--mr');
-    const vw = document.documentElement.clientWidth, pg = getComputedStyle($('.page'));
-    const m0 = Math.ceil(parseFloat(pg.paddingLeft)), m1 = Math.ceil(parseFloat(pg.paddingRight));
-    const g = Math.round(parseFloat(getComputedStyle($('.cols div')).columnGap) || 0);
-    const N = parseInt(getComputedStyle(root).getPropertyValue('--cols')) || 12;
-    const col = Math.floor((vw - m0 - m1 - (N - 1) * g) / N), spare = vw - N * col - (N - 1) * g, ml = Math.floor(spare / 2);
-    root.style.setProperty('--col', col + 'px'); root.style.setProperty('--ml', ml + 'px'); root.style.setProperty('--mr', (spare - ml) + 'px');
-  };
-  window.cwFitGrid = fitGrid;
-  // grid: read the column lines that are drawn, use them for the drag step and to seat each registration target on a line
-  const colEls = $$('.cols i'), heroFoot = $('.hero .foot'), getRow = $('#getrow'), ledeEl = $('.hero .lede'), runsOn = $$('.hero .spec > div')[1];
-  const gap = () => parseFloat(getComputedStyle(root).getPropertyValue('--gap'));
-  // the headline's and spec list's tops meet (public.css). Given room, the headline comes down, at most until its first capitals
-  // sit level with the rule above "Runs on", while the install box still fits two gutters below it and two above the first
-  // screen's bottom. It glides with the window's height between the two.
-  const fitLede = () => {
-    if (!heroFoot || !ledeEl || !runsOn || !getRow) return;
-    heroFoot.style.removeProperty('--lede-fit');
-    const cs = getComputedStyle(ledeEl); if (cs.transform === 'none') return;   // stacked on a narrow screen
-    const g = document.createElement('canvas').getContext('2d'); g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    const m = g.measureText('A'), half = (parseFloat(cs.lineHeight) - m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2;
-    const box = ledeEl.getBoundingClientRect(), capTop = box.top + parseFloat(cs.paddingTop) + half + m.fontBoundingBoxAscent - m.actualBoundingBoxAscent;
-    const runs = runsOn.getBoundingClientRect().top - 1 - capTop, room = innerHeight - scrollY - 4 * gap() - getRow.offsetHeight - box.bottom;
-    const down = Math.round(Math.max(0, Math.min(runs, room)));
-    if (down) heroFoot.style.setProperty('--lede-fit', `calc(var(--spec-y) - var(--lede-y) + ${down}px)`);
-  };
-  // the install box ends two gutters above the first screen's bottom, level with the beta label, so the command is on screen;
-  // it never comes within two gutters of what is drawn above it in its own columns: the headline, not the spec list
-  const placeInstall = () => {
-    if (!heroFoot || !getRow) return;
-    const ib = (getRow.querySelector('.getbox') || getRow).getBoundingClientRect(), fr = heroFoot.getBoundingClientRect().bottom;
-    const above = [...heroFoot.children].map((c) => c.getBoundingClientRect()).filter((r) => r.width && r.right > ib.left && r.left < ib.right);
-    const fb = above.length ? Math.max(...above.map((r) => r.bottom)) : fr;   // the row may rise beside a taller spec list
-    const bu = LOOK.rhythm.base, gap2 = 2 * gap(), want = innerHeight - scrollY - gap2 - getRow.offsetHeight;
-    getRow.style.marginTop = Math.max(Math.ceil((fb + gap2 - fr) / bu) * bu, Math.round(want - fr)) + 'px';
-  };
-  window.cwPlaceMarks = () => {
-    fitLede();
-    placeInstall();
-    fitGrid();
-    const cr = colEls.filter((c) => c.offsetWidth > 0).map((c) => c.getBoundingClientRect()), pitch = cr.length > 1 ? cr[1].left - cr[0].left : 100;
-    root.style.setProperty('--pitch', pitch.toFixed(3) + 'px');
-    const lines = []; cr.forEach((r) => lines.push(r.left + 0.5, r.right - 0.5));
-    $$('.reg').forEach((el) => {
-      const r = el.getBoundingClientRect(), t = el.querySelector(':scope > .tg'); if (!t || !r.width) return;
-      const mid = r.left + r.width / 2, inside = lines.filter((x) => x > r.left + 24 && x < r.right - 24);
-      const x = inside.length ? inside.reduce((b, v) => (Math.abs(v - mid) < Math.abs(b - mid) ? v : b)) : mid;
-      t.style.left = (x - r.left) + 'px';
-    });
-  };
-  addEventListener('resize', () => window.cwPlaceMarks()); window.cwPlaceMarks();
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => window.cwPlaceMarks());
-
-  /* ---------- rhythm: top up aspect-ratio boxes to whole units so everything below stays on the baseline ---------- */
-  {
-    const unit = () => LOOK.rhythm.base;
-    // aspect-ratio drawings, and heading rows whose labels hang on the heading's baseline
-    const SNAP = '[data-snap], .sec .head, .end .ask';
-    const snap = () => $$(SNAP).forEach((el) => {
-      el.style.paddingBottom = '';
-      const h = el.getBoundingClientRect().height, u = unit(), extra = Math.ceil(h / u - 0.001) * u - h;
-      if (extra > 0.01) el.style.paddingBottom = (parseFloat(getComputedStyle(el).paddingBottom) + extra).toFixed(2) + 'px';
-    });
-    const ro = new ResizeObserver(() => { cancelAnimationFrame(snap.f); snap.f = requestAnimationFrame(() => window.cwRhythm()); });
-    $$(SNAP).forEach((el) => ro.observe(el));
-    window.cwRhythm = () => { snap(); };
-    snap(); if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => window.cwRhythm());
-  }
-
-  /* ---------- optical alignment: the first letter of each big heading sits on its column line ---------- */
-  {
-    const cv = document.createElement('canvas').getContext('2d');
-    window.cwOptical = () => $$('.sec h2, .end h2, .ends .big').forEach((h) => {
-      const cs = getComputedStyle(h), ch = h.textContent.trim().charAt(0); if (!ch) return;
-      cv.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-      const lsb = -cv.measureText(ch).actualBoundingBoxLeft;   // how far the ink starts right of the glyph's origin
-      h.style.marginLeft = (Math.abs(lsb) < 0.3 ? 0 : -lsb).toFixed(2) + 'px';
-    });
-    window.cwOptical(); let ot = 0; addEventListener('resize', () => { clearTimeout(ot); ot = setTimeout(window.cwOptical, 120); });
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(window.cwOptical);
-  }
-
-  /* ---------- menu (phones) ---------- */
-  const menu = $('#menu'), menuBtn = $('#menuBtn');
-  menuBtn.addEventListener('click', () => { const open = !menu.classList.contains('open'); menu.classList.toggle('open', open); menuBtn.setAttribute('aria-expanded', String(open)); });
-  $$('#menu a').forEach((a) => a.addEventListener('click', () => { menu.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); }));
-
-  /* ---------- 2.0 terminals: type the command, run the steps, print what cw prints ---------- */
-  {
-    const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', PROMPT = '~/my-app $ ';
-    const fmt = (v) => (v < 60 ? v.toFixed(1) + 's' : Math.floor(v / 60) + 'm ' + Math.floor(v % 60) + 's');
-    // the commands and output are the quickstart's; the step times are its first-run numbers, played back faster
-    const SCRIPTS = {
-      termL: [
-        { c: 'cw create --local --name my-app --path .' },
-        { s: 'Preparing sources', t: 0, d: 260 },
-        { s: 'Checking the VM runtime', t: 1.2, d: 640 },
-        { s: 'Preparing the workspace disk', t: 0, d: 260 },
-        { s: 'Pulling the image', t: 87, d: 1900 },
-        { s: 'Starting the VM', t: 76, d: 1700 },
-        { s: 'Booting the workspace', t: 1.8, d: 720 },
-        { o: '✓ Environment my-app created · local VM', k: 'ok' },
-        { o: '  2 vCPU · 4 GiB RAM · 20 GiB disk', k: 'd' },
-        { c: 'cw run claude --in my-app' },
-        { w: 520 },
-        { o: '✓ Started Claude Code in my-app/claude · local VM', k: 'ok' },
-        { o: '  Detach: Ctrl-B, then D', k: 'd' },
-      ],
-      termC: [
-        { c: 'cw create --name my-app --image workspace' },
-        { s: '', d: 1500 },
-        { o: 'my-app · cloud VM', k: 'b' },
-        { o: '  2 vCPU · 8 GiB RAM · 10 GiB disk', k: 'd' },
-        { c: 'cw run claude --in my-app' },
-        { w: 520 },
-        { o: '✓ Started Claude Code in my-app/claude · cloud', k: 'ok' },
-        { o: '  Detach: Ctrl-B, then D · Reconnect: cw --cloud attach my-app --session claude', k: 'd' },
-      ],
-    };
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
-    const makeTerm = (box) => {
-      const body = box.querySelector('.tbody'), st = box.querySelector('.tst'), script = SCRIPTS[box.id], cur = el('span', 'cur blink');
-      const state = (k, t) => { box.dataset.state = k; st.textContent = t; };
-      let smooth = false;
-      const keep = () => { body.scrollTo({ top: body.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }); };
-      const line = (k) => { const l = el('div', 'ln' + (k ? ' ' + k : '')); body.appendChild(l); keep(); return l; };
-      const prompt = () => { const l = line(), c = el('span', 'c', ''); l.append(el('span', 'p', PROMPT), c, cur); return c; };
-      const reset = () => { body.textContent = ''; state('idle', 'Idle'); prompt(); };
-      const run = async (fast) => {
-        smooth = !fast; body.textContent = ''; body.scrollTop = 0;
-        let c = prompt();
-        for (const L of script) {
-          if (L.c != null) {
-            if (c == null) c = prompt();
-            if (!fast) { cur.classList.add('blink'); state('idle', 'Idle'); await sleep(640); cur.classList.remove('blink'); state('run', 'Running'); }
-            for (const ch of L.c) { c.textContent += ch; if (!fast) { keep(); await sleep(26 + Math.random() * 46 + (ch === ' ' ? 40 : 0)); } }
-            if (!fast) await sleep(260);
-            cur.remove(); c = null;
-          } else if (L.w) { if (!fast) await sleep(L.w); }
-          else if (L.s != null) {
-            const l = line('st'), m = el('span', 'm', SPIN[0]), lb = el('span', '', L.s ? ' ' + L.s.padEnd(30) : ''), tm = el('span', 'tm', L.s ? fmt(0) : '');
-            l.append(m, lb, tm);
-            if (!fast) { const t0 = performance.now(); for (let i = 0; ; i++) { const k = Math.min(1, (performance.now() - t0) / L.d); m.textContent = SPIN[i % SPIN.length]; if (L.s) tm.textContent = fmt(L.t * k); if (k >= 1) break; await sleep(80); } }
-            if (!L.s) l.remove(); else { m.textContent = '✓'; tm.textContent = fmt(L.t); }
-          } else { const l = line(L.k); if (L.o.startsWith('✓ ')) l.append(el('span', 'm', '✓'), document.createTextNode(L.o.slice(1))); else l.textContent = L.o; if (!fast) await sleep(110); }
-        }
-        prompt(); cur.classList.add('blink'); state('ready', 'Ready'); keep();
-      };
-      return { box, body, reset, run };
-    };
-    const terms = $$('.ends .term').map(makeTerm);
-    if (reduce) terms.forEach((t) => t.run(true));
-    else {
-      terms.forEach((t) => t.reset());
-      let vis = false;
-      new IntersectionObserver((es) => es.forEach((e) => (vis = e.isIntersecting)), { rootMargin: '-12% 0px -12% 0px' }).observe($('.ends .body'));
-      const ready = () => new Promise((r) => { const f = () => (vis && !document.hidden ? r() : setTimeout(f, 250)); f(); });
-      (async () => { for (;;) { await ready(); await Promise.all(terms.map((t) => t.run(false))); await sleep(6500); } })();
-    }
-  }
-
-  /* ---------- the wordmark: hero size at the top, glides into the bar's top-left corner as you scroll ---------- */
-  const flogo = $('#flogo'), heroLogo = $('.hero .logo'), slot = $('#slot');
-  const placeLogo = () => {
-    const a = heroLogo.getBoundingClientRect(), b = slot.getBoundingClientRect();
-    const p = Math.min(1, Math.max(0, scrollY / (innerHeight * 0.38))), e = p * p * (3 - 2 * p);
-    const x = a.left + (b.left - a.left) * e, y = a.top + (b.top - a.top) * e, w = a.width + (b.width - a.width) * e;
-    // the vector is laid out at its real size every frame, so it is drawn sharp at any size (scaling a cached layer pixelates)
-    flogo.style.width = w.toFixed(2) + 'px';
-    flogo.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px)`;
-  };
-  addEventListener('scroll', placeLogo, { passive: true }); addEventListener('resize', placeLogo); placeLogo();
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(placeLogo);
-
-  /* ---------- copy ---------- */
-  const toast = $('#toast'), say = (t) => { toast.textContent = t; toast.classList.add('on'); clearTimeout(say.t); say.t = setTimeout(() => toast.classList.remove('on'), 1400); };
-  /* ---------- the beta sticker: a silver holographic security label, laid straight and wrapped over the page's left edge
-     as if the page were the box. Drawn by a WebGL shader: mirror silver foil with diffraction gratings pressed in (rings
-     in the seal, a sweep across the field, a dot lattice, microtext), each splitting the light into its spectrum by the
-     grating equation, so the colours slide as the label tilts toward the pointer; a thin-film tint over the foil; glitter facets; black
-     print; a clear laminate with its glare, scratches and dust. Past the edge the label rolls away and darkens. The masks
-     (shape, print, microtext, wear) are drawn once in 2D and handed to the shader as one texture. Without WebGL the same
-     label is shaded per pixel on the CPU. ---------- */
+  /* ---------- holographic beta label (#betaC) ---------- */
   {
     let cv = $('#betaC');
     if (cv) {
@@ -960,50 +1099,15 @@ void main() {
       addEventListener('scroll', go, { passive: true });
     }
   }
-  async function copyText(text) {
-    try { await navigator.clipboard.writeText(text); return; } catch (_) {}
-    const focus = document.activeElement;
-    const field = document.createElement('textarea');
-    field.value = text;
-    field.readOnly = true;
-    field.hidden = false;
-    field.className = 'cw-copy-fallback';
-    document.body.append(field);
-    field.select();
-    let copied = false;
-    try { copied = document.execCommand('copy'); }
-    finally { field.remove(); focus?.focus({ preventScroll: true }); }
-    if (!copied) throw new Error('Copy failed');
-  }
-  $$('.cw-site-copy').forEach((button) => button.addEventListener('click', async () => {
-    const payload = button.dataset.copyTarget ? document.getElementById(button.dataset.copyTarget) : button.previousElementSibling;
-    const label = button.querySelector('[data-copy-label]');
-    const idle = button.dataset.copyIdle || button.getAttribute('aria-label');
-    button.dataset.copyIdle = idle;
-    clearTimeout(button.t);
-    try {
-      await copyText(payload.textContent.trim());
-      button.classList.add('done');
-      button.setAttribute('aria-label', 'Copied');
-      if (label) label.textContent = 'Copied';
-    } catch (_) {
-      button.classList.remove('done');
-      button.setAttribute('aria-label', 'Copy failed. Try again');
-      if (label) label.textContent = 'Try copying again';
-      say('Could not copy. Please try again.');
-    }
-    button.t = setTimeout(() => {
-      button.classList.remove('done');
-      button.setAttribute('aria-label', idle);
-      if (label) label.textContent = idle;
-    }, 1600);
-  }));
 
-  /* ---------- fig 3.1: a geodesic sphere of crimped strands; sessions clip onto nodes, you sit at the centre ---------- */
-  const COL = { ink: '#0C0D0D', paper: '#ECEDEA', signal: '#FF4A12', grey: '#73787A' };
+  /* ---------- geodesic mesh (#netc) ---------- */
+  const COL = { ink: '#0C0D0E', paper: '#F5F5F3', signal: '#0048BD', grey: '#5C6066' };
   const hexRgb = (h) => { const n = parseInt(h.slice(1, 7), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
   const mixHex = (a, b, t) => { const A = hexRgb(a), B = hexRgb(b); return 'rgb(' + A.map((v, k) => Math.round(v + (B[k] - v) * t)).join(',') + ')'; };
-  const setCol = (c) => { COL.ink = c.ink; COL.paper = c.paper.slice(0, 7); COL.signal = c.signal; COL.grey = mixHex(c.ink, c.paper, 0.48); };
+  const setCol = (c) => {
+    const cardSolid = getComputedStyle(document.body).getPropertyValue('--bento-card-solid').trim() || c.paper;
+    COL.ink = c.ink; COL.paper = cardSolid.slice(0, 7); COL.signal = c.signal; COL.grey = mixHex(c.ink, COL.paper, 0.48);
+  };
   onLook.push(setCol); setCol(palette());
   const net = (() => {
     // icosahedron, each face split in four, pushed out to the sphere: 42 nodes, 120 links
@@ -1041,20 +1145,20 @@ void main() {
   new ResizeObserver(fitNet).observe(netc); fitNet();
   let netVisible = true; new IntersectionObserver((es) => es.forEach((e) => (netVisible = e.isIntersecting)), { rootMargin: '200px' }).observe(netc);
 
-  // mode: switches by itself; a click takes over for a while
   let mode = 'ind', mval = 0, manualUntil = 0, phaseStart = performance.now(), mi = 0, nextMsg = 0;
   const PHASE = { ind: 8000, mesh: 12000 };
   const setMode = (m, manual) => {
     if (m !== mode) { mode = m; mi = 0; nextMsg = 0; }
     phaseStart = performance.now(); if (manual) manualUntil = performance.now() + 25000;
     $('#mA').setAttribute('aria-pressed', String(m === 'ind')); $('#mB').setAttribute('aria-pressed', String(m === 'mesh'));
-    $('#netcap').textContent = m === 'ind' ? 'Fig. 3.1 · Independent. Each sandbox is wired only to you.' : 'Fig. 3.1 · Mesh. Sandboxes reach each other hop by hop over encrypted links.';
+    $('#netcap').textContent = m === 'ind' ? 'Independent. Each sandbox is wired only to you.' : 'Mesh. Sandboxes reach each other hop by hop over encrypted links.';
+    if (reduce) drawNet(performance.now());
   };
   $('#mA').addEventListener('click', () => setMode('ind', true)); $('#mB').addEventListener('click', () => setMode('mesh', true));
   const flights = [], pulses = [];
   const pushLog = (m) => {
     const t = new Date().toTimeString().slice(3, 8);
-    lines.push([t, m[0] + ' → ' + m[1], m[2]]); while (lines.length > 6) lines.shift();
+    lines.push([t, m[0] + ' → ' + m[1], m[2]]); while (lines.length > 3) lines.shift();
     log.innerHTML = lines.map((l, k) => `<li class="${k === lines.length - 1 ? 'now' : ''}"><span>${l[0]}</span><span>${l[1]}</span><span>${l[2].replace(/</g, '&lt;')}</span></li>`).join('');
   };
   const launch = (now) => {
@@ -1066,9 +1170,9 @@ void main() {
     flights.push({ m, route, t0: now, dur: 450 + hops * 380 });
     pushLog(m);
   };
-  for (let k = 0; k < 4; k++) pushLog(MSG_IND[k]);
+  for (let k = 0; k < 3; k++) pushLog(MSG_IND[k]);
 
-  const drawNet = (now) => {
+  function drawNet(now) {
     if (!netVisible || !NW) return;
     const t = reduce ? 0 : now / 1000;
     if (!reduce && now > manualUntil && now - phaseStart > PHASE[mode]) setMode(mode === 'ind' ? 'mesh' : 'ind', false);
@@ -1078,7 +1182,7 @@ void main() {
     mval += ((mode === 'mesh' ? 1 : 0) - mval) * Math.min(1, reduce ? 1 : 0.06);
     if (!reduce && now > nextMsg) { launch(now); nextMsg = now + (mode === 'mesh' ? 1500 : 1900); }
 
-    const g = ng, W = NW, H = NH, cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.4;
+    const g = ng, W = NW, H = NH, cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.42;
     g.setTransform(NDPR, 0, 0, NDPR, 0, 0); g.clearRect(0, 0, W, H);
     const yaw = t * 0.12 + 0.6, tilt = 0.32, c1 = Math.cos(yaw), s1 = Math.sin(yaw), c2 = Math.cos(tilt), s2 = Math.sin(tilt);
     const rot = (v) => { const x = v[0] * c1 + v[2] * s1, z0 = -v[0] * s1 + v[2] * c1, y = v[1] * c2 - z0 * s2, z = v[1] * s2 + z0 * c2; return [x, y, z]; };
@@ -1086,10 +1190,9 @@ void main() {
     const P = net.verts.map((v) => proj(rot(v)));
     const arc = (a, b, n) => { const pts = []; for (let i = 0; i <= n; i++) pts.push(proj(rot(net.slerp(net.verts[a], net.verts[b], i / n)))); return pts; };
     const depthA = (z) => 0.16 + 0.84 * Math.min(1, Math.max(0, (z + 0.55) / 1.1));
-    const live = new Map();   // edges carrying a message right now
+    const live = new Map();
     flights.forEach((f) => { if (!f.route.spoke) for (let i = 0; i < f.route.path.length - 1; i++) { const a = f.route.path[i], b = f.route.path[i + 1]; live.set(a < b ? a + '_' + b : b + '_' + a, 1); } });
 
-    // links, back to front; in independent mode they recede to a faint guide
     const E = net.edges.map(([a, b]) => ({ a, b, z: (P[a][2] + P[b][2]) / 2 })).sort((x, y) => x.z - y.z);
     const drawEdge = (e, front) => {
       if ((e.z >= 0) !== front) return;
@@ -1097,30 +1200,27 @@ void main() {
       const strength = 0.14 + 0.86 * mval;
       g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])));
       g.lineCap = 'round'; g.strokeStyle = on ? COL.signal : COL.ink; g.globalAlpha = on ? 0.95 : da * strength;
-      g.lineWidth = (on ? 3.2 : 1 + 1.9 * da * (0.4 + 0.6 * mval)); g.stroke();
-      if (!on && front && mval > 0.5) { g.setLineDash([2, 3]); g.strokeStyle = COL.paper; g.globalAlpha = da * 0.8 * mval; g.lineWidth = 0.8; g.stroke(); g.setLineDash([]); }
+      g.lineWidth = (on ? 3.0 : 1 + 1.7 * da * (0.4 + 0.6 * mval)); g.stroke();
       g.globalAlpha = 1;
     };
     const drawCrimps = (front) => P.forEach((p, i) => {
       if ((p[2] >= 0) !== front || Object.values(net.node).includes(i)) return;
-      const da = depthA(p[2]), s = (3 + 3 * da) * (0.5 + 0.5 * mval), n = net.adj[i][0], ang = Math.atan2(P[n][1] - p[1], P[n][0] - p[0]);
-      g.save(); g.translate(p[0], p[1]); g.rotate(ang); g.globalAlpha = da * (0.25 + 0.75 * mval); g.fillStyle = COL.ink; g.fillRect(-s * 1.4, -s, s * 2.8, s * 2);
+      const da = depthA(p[2]), s = (2.5 + 2.5 * da) * (0.5 + 0.5 * mval), n = net.adj[i][0], ang = Math.atan2(P[n][1] - p[1], P[n][0] - p[0]);
+      g.save(); g.translate(p[0], p[1]); g.rotate(ang); g.globalAlpha = da * (0.25 + 0.75 * mval); g.fillStyle = COL.ink; g.fillRect(-s * 1.3, -s, s * 2.6, s * 2);
       g.globalAlpha = 1; g.restore();
     });
-    // spokes: you to each session, strong when independent
     const spokes = (front) => net.NAMES.forEach((nm) => {
       const v = net.node[nm], p = P[v]; if ((p[2] >= 0) !== front) return;
       const da = depthA(p[2] * 0.5), flying = flights.some((f) => f.route.spoke && f.route.v === v);
       g.beginPath(); g.moveTo(cx, cy); g.lineTo(p[0], p[1]);
-      g.strokeStyle = flying ? COL.signal : COL.ink; g.globalAlpha = flying ? 0.95 : da * (0.12 + 0.78 * (1 - mval)); g.lineWidth = flying ? 3 : 1 + 1.6 * (1 - mval);
+      g.strokeStyle = flying ? COL.signal : COL.ink; g.globalAlpha = flying ? 0.95 : da * (0.12 + 0.78 * (1 - mval)); g.lineWidth = flying ? 2.8 : 1 + 1.4 * (1 - mval);
       g.setLineDash(mval > 0.5 && !flying ? [3, 5] : []); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
     });
     const chip = (x, y, s, you, label, hot, da) => {
       g.globalAlpha = 0.35 + 0.65 * da;
       g.fillStyle = you ? COL.ink : COL.paper; g.fillRect(x - s / 2, y - s / 2, s, s);
-      g.strokeStyle = hot ? COL.signal : COL.ink; g.lineWidth = hot ? 2.4 : 1.4; g.strokeRect(x - s / 2, y - s / 2, s, s);
+      g.strokeStyle = hot ? COL.signal : COL.ink; g.lineWidth = hot ? 2.2 : 1.3; g.strokeRect(x - s / 2, y - s / 2, s, s);
       const ins = s * 0.42; g.strokeStyle = you ? COL.signal : COL.ink; g.lineWidth = 1; if (you) { g.fillStyle = COL.signal; g.fillRect(x - ins / 2, y - ins / 2, ins, ins); } else g.strokeRect(x - ins / 2, y - ins / 2, ins, ins);
-      g.fillStyle = hot ? COL.signal : COL.grey; g.fillRect(x + s / 2 - 6, y + s / 2 - 6, 3.5, 3.5);
       if (da > 0.45) {
         g.font = `500 ${you ? 12 : 11}px ${getComputedStyle(root).getPropertyValue('--f-mono')}`; g.fillStyle = COL.ink; g.textBaseline = 'middle';
         const tw = g.measureText(label).width, flip = x + s / 2 + 7 + tw > W - 4, ty = Math.min(H - 8, Math.max(8, y - s / 2 + 5));
@@ -1129,13 +1229,12 @@ void main() {
       g.globalAlpha = 1;
     };
     const hotNames = new Set(); flights.forEach((f) => { const u = (now - f.t0) / f.dur; if (u < 0.25) hotNames.add(f.m[0]); if (u > 0.75) hotNames.add(f.m[1]); });
-    const chips = (front) => net.NAMES.forEach((nm) => { const p = P[net.node[nm]]; if ((p[2] >= 0) !== front) return; const da = depthA(p[2]); chip(p[0], p[1], 16 + 14 * da, false, nm, hotNames.has(nm), da); });
+    const chips = (front) => net.NAMES.forEach((nm) => { const p = P[net.node[nm]]; if ((p[2] >= 0) !== front) return; const da = depthA(p[2]); chip(p[0], p[1], 14 + 12 * da, false, nm, hotNames.has(nm), da); });
 
     E.forEach((e) => drawEdge(e, false)); drawCrimps(false); spokes(false); chips(false);
-    chip(cx, cy, 36, true, 'you', hotNames.has('you'), 1);
+    chip(cx, cy, 32, true, 'you', hotNames.has('you'), 1);
     E.forEach((e) => drawEdge(e, true)); drawCrimps(true); spokes(true); chips(true);
 
-    // messages in flight: a dot with a short trail and its text riding beside it; a ring where it lands
     for (let q = flights.length - 1; q >= 0; q--) {
       const f = flights[q], u = (now - f.t0) / f.dur;
       if (u >= 1) { const to = f.m[1] === 'you' ? [cx, cy] : P[net.node[f.m[1]]]; pulses.push({ x: to[0], y: to[1], t0: now }); flights.splice(q, 1); continue; }
@@ -1145,33 +1244,32 @@ void main() {
         const n = f.route.path.length - 1, x = uu * n, i = Math.min(n - 1, Math.floor(x)), pts = arc(f.route.path[i], f.route.path[i + 1], 6), k = (x - i) * 6, j = Math.min(5, Math.floor(k)), r = k - j;
         return [pts[j][0] + (pts[j + 1][0] - pts[j][0]) * r, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * r];
       };
-      g.strokeStyle = COL.signal; g.lineWidth = 3; g.lineCap = 'round'; g.beginPath();
+      g.strokeStyle = COL.signal; g.lineWidth = 2.8; g.lineCap = 'round'; g.beginPath();
       for (let k = 0; k <= 10; k++) { const pt = at(Math.max(0, e - 0.12 + k * 0.012)); k ? g.lineTo(pt[0], pt[1]) : g.moveTo(pt[0], pt[1]); } g.stroke();
-      const d = at(e); g.fillStyle = COL.signal; g.beginPath(); g.arc(d[0], d[1], 5.5, 0, 7); g.fill();
+      const d = at(e); g.fillStyle = COL.signal; g.beginPath(); g.arc(d[0], d[1], 5, 0, 7); g.fill();
       const txt = f.m[2].startsWith('cw msg') ? f.m[2].replace(/^cw msg \S+ --session \S+ /, '') : f.m[2];
-      g.font = `400 11px ${getComputedStyle(root).getPropertyValue('--f-mono')}`; const tw = Math.min(W - 8, g.measureText(txt).width + 12), bx = Math.min(W - tw - 4, Math.max(4, d[0] + 10)), by = Math.min(H - 22, Math.max(4, d[1] - 26));
+      g.font = `400 11px ${getComputedStyle(root).getPropertyValue('--f-mono')}`; const tw = Math.min(W - 8, g.measureText(txt).width + 12), bx = Math.min(W - tw - 4, Math.max(4, d[0] + 10)), by = Math.min(H - 22, Math.max(4, d[1] - 24));
       g.fillStyle = COL.paper; g.fillRect(bx, by, tw, 18); g.strokeStyle = COL.signal; g.lineWidth = 1; g.strokeRect(bx + 0.5, by + 0.5, tw - 1, 17);
       g.fillStyle = COL.ink; g.textBaseline = 'middle'; g.fillText(txt, bx + 6, by + 9.5);
     }
     for (let q = pulses.length - 1; q >= 0; q--) {
       const pu = pulses[q], u = (now - pu.t0) / 700; if (u >= 1) { pulses.splice(q, 1); continue; }
-      g.strokeStyle = COL.signal; g.globalAlpha = 1 - u; g.lineWidth = 1.5; g.beginPath(); g.arc(pu.x, pu.y, 10 + 22 * u, 0, 7); g.stroke(); g.globalAlpha = 1;
+      g.strokeStyle = COL.signal; g.globalAlpha = 1 - u; g.lineWidth = 1.5; g.beginPath(); g.arc(pu.x, pu.y, 10 + 20 * u, 0, 7); g.stroke(); g.globalAlpha = 1;
     }
-  };
+  }
   setMode('ind', false);
+  if (reduce) onLook.push(() => drawNet(performance.now()));
 
-  /* ---------- fig 4.1: one sandbox, exploded. A parts diagram with registration pins and callouts.
-     It builds part by part when it first scrolls into view, then breathes; every few seconds a write traces
-     down through its own stack. Confidential mode adds the encrypted memory layer and seals the VM boundary. ---------- */
+  /* ---------- exploded isolation diagram (#isoc) ---------- */
   let confOn = false;
   const isoCv = $('#isoc'), isoBox = isoCv.parentNode, ig = isoCv.getContext('2d');
-  const IT = {}; const isoTok = () => { const cs = getComputedStyle(root); ['paper', 'ink', 'grey', 'signal'].forEach((k) => (IT[k] = cs.getPropertyValue('--' + k).trim())); IT.sans = cs.getPropertyValue('--f-sans'); IT.mono = cs.getPropertyValue('--f-mono'); };
-  isoTok(); onLook.push(() => requestAnimationFrame(isoTok));
+  const IT = {}; const isoTok = () => { const cs = getComputedStyle(document.body); ['paper', 'ink', 'grey', 'signal'].forEach((k) => (IT[k] = cs.getPropertyValue('--' + k).trim())); IT.paper = cs.getPropertyValue('--bento-card-solid').trim() || IT.paper; IT.sans = cs.getPropertyValue('--f-sans'); IT.mono = cs.getPropertyValue('--f-mono'); };
+  isoTok(); onLook.push(() => requestAnimationFrame((now) => { isoTok(); isoDraw(now); }));
   const rgbT = (c) => { c = String(c).trim(); if (c[0] === '#') { const n = parseInt(c.slice(1, 7), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; } const m = c.match(/[\d.]+/g); return m ? m.slice(0, 3).map(Number) : [0, 0, 0]; };
   const mixT = (a, b, t) => { const A = rgbT(a), B = rgbT(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`; };
   const easeT = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
   const ISOC = { w: 0, h: 0, k: 1, conf: 0, t0: null, oy: null, hover: -1, hoverKey: null, rects: [], keys: [], vis: false };
-  let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (force !== true && Math.abs(w - isoW) < 0.5) return; isoW = w; const h = Math.round(w * (w < 560 ? 1.2 : 0.95)), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
+  let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (force !== true && Math.abs(w - isoW) < 0.5) return; isoW = w; const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
   new ResizeObserver(() => isoFit()).observe(isoBox); isoFit(true); window.cwRelayout = () => isoFit();
   new IntersectionObserver((es) => es.forEach((e) => { ISOC.vis = e.isIntersecting; if (e.isIntersecting && ISOC.t0 == null) ISOC.t0 = performance.now() / 1000; }), { threshold: 0.3 }).observe(isoCv);
   isoCv.addEventListener('pointermove', (e) => { const r = isoCv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top; ISOC.hover = ISOC.rects.findIndex((q) => x >= q[0] - 4 && x <= q[2] + 4 && y >= q[1] - 4 && y <= q[3] + 4); isoCv.style.cursor = ISOC.hover >= 0 ? 'pointer' : 'default'; });
@@ -1328,20 +1426,19 @@ void main() {
     // the list beside the figure lights the same part
     $$('.layers > div').forEach((row) => row.classList.toggle('lit', row.dataset.k === hiKey));
   };
-  const isoLoop = (now) => { if (ISOC.vis || ISOC.oy == null) isoDraw(now); requestAnimationFrame(isoLoop); };
+  const isoLoop = (now) => { if (ISOC.vis || ISOC.oy == null) isoDraw(now); if (!reduce) requestAnimationFrame(isoLoop); };
   requestAnimationFrame(isoLoop);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => isoDraw(performance.now()));
   const setConf = (on) => {
     confOn = on;
+    if (reduce) requestAnimationFrame(isoDraw);
     $('#iA').setAttribute('aria-pressed', String(!on)); $('#iB').setAttribute('aria-pressed', String(on)); $('#confRow').classList.toggle('on', on);
-    $('#isocap').textContent = on ? 'Fig. 4.1 · Confidential. Its memory is encrypted with its own key; the hypervisor and host see only ciphertext.' : 'Fig. 4.1 · One sandbox, taken apart. Its own session, kernel and VM; three shared layers below.';
+    $('#isocap').textContent = on ? 'Confidential. Memory encrypted with its own key; hypervisor and host see only ciphertext.' : 'Hypervisor. Dedicated session, guest kernel, and VM above three shared layers.';
   };
   $('#iA').addEventListener('click', () => setConf(false)); $('#iB').addEventListener('click', () => setConf(true));
   setConf(false);
 
-  /* ---------- fig 1.1: sized to the work. Six VM columns on two trays, local and cloud. Each column's height follows
-     its memory limit, ruled every 2 GB, with live use filling it; now and then one hits its limit and holds there
-     while the others carry on. Each column carries its own label, printed up its front face. ---------- */
+  /* ---------- six VM memory columns (#szc) ---------- */
   {
     const SESS = [['1.1', 'auth', 'codex', 8], ['1.2', 'api', 'claude', 32], ['1.3', 'billing', 'claude', 16], ['1.4', 'docs', 'codex', 2], ['1.5', 'web', 'codex', 8], ['1.6', 'infra', 'claude', 16]];
     const POS = { auth: -11, docs: -7, api: -1.5, billing: 2.5, web: 6.5, infra: 10.5 }, ORDER = ['auth', 'docs', 'api', 'billing', 'web', 'infra'];
@@ -1354,7 +1451,7 @@ void main() {
     new IntersectionObserver((es) => es.forEach((e) => { Z.vis = e.isIntersecting; if (e.isIntersecting && Z.t0 == null) Z.t0 = performance.now() / 1000; }), { threshold: 0.3 }).observe(cv);
     cv.addEventListener('pointermove', (e) => { const r = cv.getBoundingClientRect(); Z.mx = e.clientX - r.left; Z.my = e.clientY - r.top; });
     cv.addEventListener('pointerleave', () => { Z.mx = Z.my = -1; });
-    const rows = $$('#sessions tbody tr'); rows.forEach((row, i) => { row.addEventListener('mouseenter', () => (Z.hoverRow = i)); row.addEventListener('mouseleave', () => (Z.hoverRow = -1)); });
+    const rows = $$('[data-sz-row]'); rows.forEach((row, i) => { row.addEventListener('mouseenter', () => (Z.hoverRow = i)); row.addEventListener('mouseleave', () => (Z.hoverRow = -1)); });
     // isometric helpers
     const Cc = Math.cos(Math.PI / 6), Sn = 0.5;
     const iso = (ox, oy, u) => {
@@ -1421,47 +1518,42 @@ void main() {
       });
       rows.forEach((row, i) => row.classList.toggle('lit', i === hi));
     };
-    let drawn = false; const loop = (now) => { if (Z.vis || !drawn) { draw(now); drawn = true; } requestAnimationFrame(loop); };
+    let drawn = false; const loop = (now) => { if (Z.vis || !drawn) { draw(now); drawn = true; } if (!reduce) requestAnimationFrame(loop); };
+    onLook.push(() => requestAnimationFrame((now) => { isoTok(); draw(now); }));
     requestAnimationFrame(loop);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => draw(performance.now()));
   }
 
   /* ---------- the wire behind the page ---------- */
   const canvas = $('#wire'), gl = webgl(canvas, { antialias: false, alpha: false, powerPreference: 'high-performance' });
+  if (!gl) { canvas.remove(); if (reduce) drawNet(performance.now()); return; }
   const ST = {
-    top:      { cam: [0.0, 0.0, 8.6],  tgt: [0.0, -0.9, 0],  roll: -0.03,  spread: 1.0, twist: 1.0, fade: 0.0,  fov: 40, ws: 1.0 },
-    sessions: { cam: [5.2, 1.2, 4.6],  tgt: [-0.6, 0.0, 0],   roll: 0.42,  spread: 1.9, twist: 0.45, fade: 0.55, fov: 42, ws: 1.0 },
-    // the rope keeps turning through Speed, Safety, Live previews and Your tools, and stands upright at Local + cloud
-    speed:    { cam: [4.16, 0.96, 5.48],  tgt: [-0.48, 0.0, 0.0],   roll: 0.65,  spread: 1.72, twist: 0.56, fade: 0.49, fov: 42, ws: 1.0 },
-    safety:   { cam: [3.12, 0.72, 6.36],  tgt: [-0.36, 0.0, 0.0],   roll: 0.88,  spread: 1.54, twist: 0.67, fade: 0.43, fov: 43, ws: 1.0 },
-    previews: { cam: [2.08, 0.48, 7.24],  tgt: [-0.24, 0.0, 0.0],   roll: 1.11,  spread: 1.36, twist: 0.78, fade: 0.37, fov: 43, ws: 1.0 },
-    tools:    { cam: [1.04, 0.24, 8.12],  tgt: [-0.12, 0.0, 0.0],   roll: 1.34,  spread: 1.18, twist: 0.89, fade: 0.31, fov: 44, ws: 1.0 },   // Local + cloud finishes the turn
-    ends:     { cam: [0.0, 0.0, 9.0],  tgt: [0.0, 0.0, 0],    roll: 1.5708, spread: 1.0, twist: 1.0, fade: 0.25, fov: 44, ws: 1.0 },
-    mesh:     { cam: [-1.0, 1.2, 15],  tgt: [0.6, -0.4, 0],   roll: 0.32,  spread: 5.2, twist: 0.32, fade: 0.42, fov: 44, ws: 2.6 },   // pulled apart: strands far out, wires spaced
-    iso:      { cam: [3.0, 1.4, 5.0],  tgt: [-1.4, -0.2, 0],  roll: -0.55, spread: 1.0, twist: 1.0, fade: 0.55, fov: 42, ws: 1.0 },
-    sdk:      { cam: [-1.2, 0.9, 1.9], tgt: [1.4, 0.15, -0.2], roll: 0.0,  spread: 1.0, twist: 1.0, fade: 0.15, fov: 40, ws: 1.0 },
-    open:     { cam: [0.0, 0.0, 12],   tgt: [0.0, 2.6, 0],    roll: 0.06,  spread: 1.0, twist: 1.0, fade: 0.7,  fov: 44, ws: 1.0 },
-    end:      { cam: [0.0, 0.0, 8.0],  tgt: [0.0, 1.2, 0],    roll: -0.1,  spread: 1.0, twist: 1.0, fade: 0.1,  fov: 40, ws: 1.0 },
+    top:       { cam: [-0.8, 0.0, 7.2],  tgt: [0.2, 0.0, 0],    roll: -0.14,  spread: 1.0, twist: 1.0,  fade: 0.0,  fov: 40, ws: 1.0 },
+    speed:     { cam: [4.2, 0.9, 5.8],   tgt: [-0.4, 0.0, 0],   roll: 0.52,   spread: 1.6, twist: 0.6,  fade: 0.18, fov: 42, ws: 1.0 },
+    sessions:  { cam: [5.0, 1.1, 4.8],   tgt: [-0.6, 0.0, 0],   roll: 0.40,   spread: 1.85, twist: 0.45, fade: 0.16, fov: 42, ws: 1.0 },
+    workbench: { cam: [2.2, 0.6, 7.4],   tgt: [-0.2, 0.0, 0],   roll: 1.05,   spread: 1.25, twist: 0.85, fade: 0.14, fov: 43, ws: 1.0 },
+    safety:    { cam: [0.0, 0.0, 8.6],   tgt: [0.0, 0.0, 0],    roll: 1.52,   spread: 1.05, twist: 1.0,  fade: 0.12, fov: 44, ws: 1.0 },
+    mesh:      { cam: [-1.0, 1.2, 13.5], tgt: [0.6, -0.3, 0],   roll: 0.32,   spread: 4.6, twist: 0.34, fade: 0.16, fov: 44, ws: 2.4 },
+    tools:     { cam: [2.8, 1.2, 5.4],   tgt: [-1.1, -0.2, 0],  roll: -0.48,  spread: 1.05, twist: 1.0,  fade: 0.18, fov: 42, ws: 1.0 },
+    open:      { cam: [0.0, 0.0, 10.2],  tgt: [0.0, 1.2, 0],    roll: 0.08,   spread: 1.0, twist: 1.0,  fade: 0.22, fov: 44, ws: 1.0 },
+    end:       { cam: [0.0, 0.0, 7.2],   tgt: [0.0, 1.15, 0],   roll: -0.10,  spread: 1.0, twist: 1.0,  fade: 0.06, fov: 40, ws: 1.0 },
   };
-  if (!gl) { canvas.remove(); return; }
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
   const prog = gl.createProgram(), vs = sh(gl.VERTEX_SHADER, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'), fs = sh(gl.FRAGMENT_SHADER, WIRE_SHADER);
   gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-  // the rest of the wire waits here for its shader, while the page carries on
   if (!(await linked(gl, prog))) [vs, fs].forEach((s) => gl.getShaderParameter(s, gl.COMPILE_STATUS) || console.error(gl.getShaderInfoLog(s)));
   gl.useProgram(prog);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   const U = {}; ['uRes', 'uTime', 'uTan', 'uRoll', 'uSpread', 'uTwist', 'uFade', 'uPulse', 'uWS', 'uCam', 'uTgt', 'uBg', 'uSteel', 'uSig', 'uRim', 'uSoft', 'uRainC', 'uRainH', 'uRain', 'uRainT', 'uPx', 'uRainG', 'uRainR', 'uRainN', 'uHov'].forEach((n) => (U[n] = gl.getUniformLocation(prog, n)));
-  // glyph atlas for the rain: mirrored half-width kana, digits and symbols
+
   {
     const N = 8, S2 = 64, cv = document.createElement('canvas'); cv.width = cv.height = N * S2;
     const g = cv.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
     g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
     g.font = '600 44px "MS Gothic","Hiragino Kaku Gothic ProN","Hiragino Sans","Noto Sans JP","Yu Gothic",monospace';
     const set = Array.from('ｦｱｳｴｵｶｷｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾊﾋﾎﾏﾐﾑﾒﾓﾔﾕﾗﾘﾜ0123456789Z:."=*+-<>¦|_');
-    for (let i = 0; i < N * N; i++) { g.save(); g.translate((i % N) * S2 + 32, Math.floor(i / N) * S2 + 33); g.scale(-1, 1); g.fillText(set[i % set.length], 0, 0); g.restore(); }   // mirrored, true proportions
-    // measure each glyph's ink and store its left and right edge (0..1 of the cell) in the cell's G and B channels
+    for (let i = 0; i < N * N; i++) { g.save(); g.translate((i % N) * S2 + 32, Math.floor(i / N) * S2 + 33); g.scale(-1, 1); g.fillText(set[i % set.length], 0, 0); g.restore(); }
     const img = g.getImageData(0, 0, cv.width, cv.height), d = img.data, W2 = cv.width;
     for (let i = 0; i < N * N; i++) {
       const x0 = (i % N) * S2, y0 = Math.floor(i / N) * S2; let L = S2, R = -1;
@@ -1480,23 +1572,20 @@ void main() {
   const setColours = (c) => {
     const pa = rgb(c.paper), st = rgb(c.steel), sa = a01(c.steel), ra = a01(c.rim);
     gl.uniform3f(U.uBg, ...pa); gl.uniform3f(U.uSteel, ...st.map((v, i) => pa[i] + (v - pa[i]) * sa)); gl.uniform3f(U.uSig, ...rgb(c.signal)); gl.uniform3f(U.uRim, ...rgb(c.rim).map((v) => v * ra));
-    const FX = LOOK.fx, rc = rgb(c.rain), hc = resolved() === 'dark' ? rc.map((v) => v + (1 - v) * 0.6) : rc.map((v, i) => v + (rgb(c.ink)[i] - v) * 0.45);   // the drop's head: lighter on dark paper, deeper on light
-    gl.uniform3f(U.uRainH, ...hc); gl.uniform3f(U.uRainC, ...rc); gl.uniform1f(U.uRain, FX.rain ? a01(c.rain) : 0);
+    const rc = rgb(c.rain), hc = resolved() === 'dark' ? rc.map((v) => v + (1 - v) * 0.6) : rc.map((v, i) => v + (rgb(c.ink)[i] - v) * 0.45);
+    gl.uniform3f(U.uRainH, ...hc); gl.uniform3f(U.uRainC, ...rc); gl.uniform1f(U.uRain, LOOK.fx.rain ? a01(c.rain) : 0);
+    if (reduce) requestAnimationFrame(frame);
   };
   onLook.push(setColours); setColours(palette());
 
   let scale = Math.min(devicePixelRatio || 1, 2);
-  const resize = () => { canvas.width = Math.max(2, Math.floor(innerWidth * scale)); canvas.height = Math.max(2, Math.floor(innerHeight * scale)); gl.viewport(0, 0, canvas.width, canvas.height); };
+  const resize = () => { canvas.width = Math.max(2, Math.floor(innerWidth * scale)); canvas.height = Math.max(2, Math.floor(innerHeight * scale)); gl.viewport(0, 0, canvas.width, canvas.height); if (reduce) requestAnimationFrame(frame); };
   addEventListener('resize', resize); resize();
 
-  const secs = $$('[data-st]'), keys = secs.map((s) => s.id), logoEl = $('.hero .logo');
+  const secs = $$('[data-st]'), keys = secs.map((s) => s.id);
   const lerp = (a, b, k) => a + (b - a) * k, ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
   const P = JSON.parse(JSON.stringify(ST.top));
-  const rainCols = $$('.cols i'), pageEl = $('.page');
   const TR = [], trU = gl.getUniformLocation(prog, 'uTrail'), trV = new Float32Array(96); let trLast = null;
-  // unlay under the pointer, as physics. Pushing into the rope kicks the opening open in proportion to how fast the pointer
-  // moved; a stiff, well-damped spring then lays it back within about a third of a second, like steel giving under a finger. Holding still adds
-  // nothing; every new push kicks it again. Each move is tested against the rope with the camera as last drawn.
   const HV = { px: null, py: null, x: 0, s: 0, v: 0, t: 0 }, CAMS = { ok: false };
   const nz = (v) => { const l = Math.hypot(...v) || 1; return v.map((q) => q / l); };
   const ropeAt = (px, py) => {
@@ -1515,63 +1604,55 @@ void main() {
     HV.px = e.clientX; HV.py = e.clientY;
     const x0 = moved > 0 ? ropeAt(HV.px, HV.py) : null;
     if (x0 != null) { HV.x = HV.s < 0.05 ? x0 : HV.x + (x0 - HV.x) * 0.5; HV.v = Math.min(9, HV.v + Math.min(moved, 30) * 0.28); }
+    if (LOOK.fx.rain && LOOK.fx.ripple) {
+      const x = e.clientX, y = e.clientY + scrollY;
+      if (!trLast || time - trLast[2] > 0.25) { TR.push({ x, y, t0: time }); if (TR.length > 24) TR.shift(); trLast = [x, y, time]; }
+    }
   }, { passive: true });
   document.addEventListener('pointerleave', () => { HV.px = null; });
   addEventListener('blur', () => { HV.px = null; });
-  addEventListener('pointermove', (e) => {
-    if (reduce || !LOOK.fx.rain || !LOOK.fx.ripple || e.pointerType === 'touch') return;
-    const x = e.clientX, y = e.clientY - pageEl.getBoundingClientRect().top, add = (px, py) => { TR.push({ x: px, y: py, t0: time }); if (TR.length > 24) TR.shift(); };
-    if (!trLast || time - trLast[2] > 0.3) { add(x, y); trLast = [x, y, time]; return; }
-    const dx = x - trLast[0], dy = y - trLast[1], dd = Math.hypot(dx, dy); if (dd < 12) return;
-    const n = Math.min(8, Math.floor(dd / 12)); for (let k = 1; k <= n; k++) add(trLast[0] + dx * k / n, trLast[1] + dy * k / n);
-    trLast = [x, y, time];
-  }, { passive: true });
+
   let time = 0, rainT = 0, last = performance.now(), acc = 0, frames = 0, placed = false;
   function frame(now) {
-    const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!reduce) { time += dt; rainT += dt * LOOK.fx.rainSpeed; }   // speed changes the rate only, never jumps the pattern
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!reduce) { time += dt; rainT += dt * LOOK.fx.rainSpeed; }
     acc += dt; frames++;
-    if (acc > 2) { const fps = frames / acc; if (fps < 28 && scale > 1) { scale = Math.max(1, scale * 0.85); resize(); } else if (fps > 52 && scale < Math.min(devicePixelRatio || 1, 2)) { scale = Math.min(Math.min(devicePixelRatio || 1, 2), scale / 0.85); resize(); } acc = 0; frames = 0; }
-    // which section owns the screen, and how far towards the next one
-    const mid = innerHeight * 0.55; let i = 0, prog = 0;
-    secs.forEach((s, k) => { const r = s.getBoundingClientRect(); if (r.top <= mid) { i = k; prog = Math.min(1, Math.max(0, (mid - r.top) / r.height)); } });
-    {
-      // the wordmark sits on the wire: size the rope from the logo, its top edge a little above the logo's baseline
-      const lr = logoEl.getBoundingClientRect(), H = innerHeight, th = Math.tan(ST.top.fov * Math.PI / 360);
-      const R = H * 0.15 * LOOK.size, yc = lr.bottom + 5 + R + LOOK.layout.wire;   // rope 30% of the window tall; the wordmark rests on its top edge
-      const d = H / (2 * th * R), ty = (yc - H / 2) * (2 * th * d / H);
-      ST.top.cam = [0, ty, d]; ST.top.tgt = [0, ty, 0];
+    if (!reduce && acc > 2) {
+      const fps = frames / acc;
+      if (fps < 28 && scale > 1) { scale = Math.max(1, scale * 0.85); resize(); }
+      else if (fps > 52 && scale < Math.min(devicePixelRatio || 1, 2)) { scale = Math.min(Math.min(devicePixelRatio || 1, 2), scale / 0.85); resize(); }
+      acc = 0; frames = 0;
     }
-    // the first frame puts the camera in place; after that it eases between sections as the page scrolls
-    const A = ST[keys[i]], B = ST[keys[Math.min(keys.length - 1, i + 1)]], k = ss(0.55, 1, prog), f = reduce || !placed ? 1 : Math.min(1, dt * 2.4);
+    const mid = innerHeight * 0.5; let i = 0, prog = 0;
+    secs.forEach((s, k) => { const r = s.getBoundingClientRect(); if (r.top <= mid) { i = k; prog = Math.min(1, Math.max(0, (mid - r.top) / r.height)); } });
+    const A = ST[keys[i]] || ST.top, B = ST[keys[Math.min(keys.length - 1, i + 1)]] || A;
+    const k = ss(0.55, 1, prog), f = reduce || !placed ? 1 : Math.min(1, dt * 2.4);
     placed = true;
     for (let j = 0; j < 3; j++) { P.cam[j] = lerp(P.cam[j], lerp(A.cam[j], B.cam[j], k), f); P.tgt[j] = lerp(P.tgt[j], lerp(A.tgt[j], B.tgt[j], k), f); }
     ['roll', 'spread', 'twist', 'fade', 'fov', 'ws'].forEach((n) => (P[n] = lerp(P[n], lerp(A[n], B[n], k), f)));
     const drift = reduce ? 0 : Math.sin(time * 0.3) * 0.04;
     gl.uniform2f(U.uRes, canvas.width, canvas.height); gl.uniform1f(U.uTime, time);
     gl.uniform1f(U.uTan, Math.tan(P.fov * Math.PI / 360)); gl.uniform1f(U.uRoll, P.roll + drift * 0.5);
-    gl.uniform1f(U.uSpread, P.spread); gl.uniform1f(U.uWS, P.ws); gl.uniform1f(U.uTwist, P.twist); gl.uniform1f(U.uFade, P.fade); gl.uniform1f(U.uPulse, 1); gl.uniform1f(U.uSoft, LOOK.soft); gl.uniform1f(U.uPx, scale); gl.uniform1f(U.uRainT, rainT);
+    gl.uniform1f(U.uSpread, P.spread); gl.uniform1f(U.uWS, P.ws); gl.uniform1f(U.uTwist, P.twist);
+    gl.uniform1f(U.uFade, P.fade); gl.uniform1f(U.uPulse, 1); gl.uniform1f(U.uSoft, LOOK.soft);
+    gl.uniform1f(U.uPx, scale); gl.uniform1f(U.uRainT, rainT);
     if (LOOK.fx.rain) {
-      const c0 = rainCols[0].getBoundingClientRect(), c1 = rainCols[1].getBoundingClientRect(), bu = LOOK.rhythm.base;
-      const rowH = Math.max(1, Math.round(LOOK.fx.rainSize / bu)) * bu, n = Math.max(1, Math.round(c0.width / rowH));   // near-square cells that fill the column edge to edge
-      const pageTop = pageEl.getBoundingClientRect().top;
-      gl.uniform4f(U.uRainG, c0.left * scale, c0.width * scale, (c1.left - c0.left) * scale, n);
-      gl.uniform2f(U.uRainR, rowH * scale, -pageTop * scale); gl.uniform1f(U.uRainN, rainCols.filter((c) => c.offsetWidth > 0).length);
-      trV.fill(0); TR.forEach((r, k) => { const age = time - r.t0; if (age < 0.6) trV.set([r.x * scale, r.y * scale, age, 1], k * 4); }); gl.uniform4fv(trU, trV);
+      const cols = innerWidth > 900 ? 12 : 6, gap = 16, colW = (innerWidth - gap * (cols + 1)) / cols;
+      const rowH = 24, n = Math.max(1, Math.round(colW / rowH));
+      gl.uniform4f(U.uRainG, gap * scale, colW * scale, (colW + gap) * scale, n);
+      gl.uniform2f(U.uRainR, rowH * scale, scrollY * scale); gl.uniform1f(U.uRainN, cols);
+      trV.fill(0); TR.forEach((r, idx) => { const age = time - r.t0; if (age < 0.6) trV.set([r.x * scale, r.y * scale, age, 1], idx * 4); }); gl.uniform4fv(trU, trV);
     }
     gl.uniform3f(U.uCam, P.cam[0] + drift, P.cam[1], P.cam[2]); gl.uniform3f(U.uTgt, ...P.tgt);
-    {
-      // the camera as drawn this frame, for the pointer tests
-      Object.assign(CAMS, { ok: true, W: canvas.width, H: canvas.height, th: Math.tan(P.fov * Math.PI / 360), cam: [P.cam[0] + drift, P.cam[1], P.cam[2]], tgt: P.tgt.slice(), roll: P.roll + drift * 0.5, outer: 0.6667 * P.spread + 0.3333 * P.ws, fade: P.fade });
-      // the spring: stiffness 90, damping ratio 0.8 (gives, then settles without wobbling), stepped in real time
-      const nowS = now / 1000, sdt = Math.min(0.05, HV.t ? Math.max(0, nowS - HV.t) : 0.016); HV.t = nowS;
-      HV.v += (-90 * HV.s - 2 * 0.8 * Math.sqrt(90) * HV.v) * sdt; HV.s += HV.v * sdt;
-      if (HV.s > 1) { HV.s = 1; HV.v = Math.min(HV.v, 0); }
-      const rest = Math.abs(HV.s) < 0.002 && Math.abs(HV.v) < 0.02; if (rest) { HV.s = 0; HV.v = 0; }
-      gl.uniform3f(U.uHov, HV.x, HV.s, 1.15);
-    }
+    Object.assign(CAMS, { ok: true, W: canvas.width, H: canvas.height, th: Math.tan(P.fov * Math.PI / 360), cam: [P.cam[0] + drift, P.cam[1], P.cam[2]], tgt: P.tgt.slice(), roll: P.roll + drift * 0.5, outer: 0.6667 * P.spread + 0.3333 * P.ws, fade: P.fade });
+    const nowS = now / 1000, sdt = Math.min(0.05, HV.t ? Math.max(0, nowS - HV.t) : 0.016); HV.t = nowS;
+    HV.v += (-90 * HV.s - 2 * 0.8 * Math.sqrt(90) * HV.v) * sdt; HV.s += HV.v * sdt;
+    if (HV.s > 1) { HV.s = 1; HV.v = Math.min(HV.v, 0); }
+    if (Math.abs(HV.s) < 0.002 && Math.abs(HV.v) < 0.02) { HV.s = 0; HV.v = 0; }
+    gl.uniform3f(U.uHov, HV.x, HV.s, 1.15);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     drawNet(now);
-    requestAnimationFrame(frame);
+    if (!reduce) requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
 })();

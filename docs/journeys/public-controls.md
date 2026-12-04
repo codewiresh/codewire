@@ -31,9 +31,14 @@ remain retryable after a failure, without selecting text for a manual copy.
 
 ## Local review evidence
 
-On 2026-11-17, the existing design-contract checks for `home.html` and
-`pricing.html` passed in Chromium at desktop and mobile widths (four tests).
-They checked scale, contrast, horizontal overflow and visible keyboard focus
-in both themes. The design-token guard also passed. These static-fixture
-checks are supplemented by the local Rust application observations above;
-Dev and Production delivery remain unobserved.
+On 2026-12-04, the design-contract checks (`ssr-dashboard.design-system.ssr.ts`
+and `ssr-dashboard.legal-pages.ssr.ts`) for `home.html`, `pricing.html`,
+`privacy.html`, `terms.html`, and `updates.html` passed in Chromium at desktop
+and mobile widths across light and dark themes (17 tests). They checked scale,
+contrast, horizontal overflow, and visible keyboard focus in both themes.
+Interactive controls on the bento homepage (floating navigation, mobile menu,
+live hero terminal, Local/Cloud switcher, Workbench CLI/preview/fork/SDK tabs
+including Rust, Independent/Mesh toggle, Hypervisor/Confidential toggle, and
+theme cycling) were also verified locally in Chromium with zero console errors.
+The `design-tokens` and `design-dom-sinks` repo checks passed. Dev and
+Production delivery remain unobserved.
