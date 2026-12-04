@@ -171,6 +171,7 @@ pub enum ManagedCredentialClient {
     Gmail,
     Slack,
     Messaging,
+    Notion,
 }
 
 impl ManagedCredentialClient {
@@ -186,6 +187,7 @@ impl ManagedCredentialClient {
             Self::Gmail => 512,
             Self::Slack => 1024,
             Self::Messaging => 2048,
+            Self::Notion => 4096,
         }
     }
 
@@ -225,6 +227,7 @@ impl ManagedCredentialClient {
             Self::Gmail => &["CODEWIRE_GMAIL_TOKEN"],
             Self::Slack => &["CODEWIRE_SLACK_TOKEN"],
             Self::Messaging => &["CODEWIRE_MESSAGING_TOKEN"],
+            Self::Notion => &["CODEWIRE_NOTION_TOKEN"],
         }
     }
 }
@@ -281,7 +284,7 @@ const ANTHROPIC_SUBSCRIPTION_TOKEN_BIT: u16 = 32;
 /// the subscription-token form.
 const ANTHROPIC_SIGN_IN_BIT: u16 = 64;
 /// Every bit a selection may set.
-const ALL_CLIENT_BITS: u16 = 0x0fff;
+const ALL_CLIENT_BITS: u16 = 0x1fff;
 
 mod binding_clients;
 mod v3_tables;
@@ -349,6 +352,7 @@ impl ManagedCredentialClients {
                 "gmail" => ManagedCredentialClient::Gmail.bit(),
                 "slack" => ManagedCredentialClient::Slack.bit(),
                 "messaging" => ManagedCredentialClient::Messaging.bit(),
+                "notion" => ManagedCredentialClient::Notion.bit(),
                 _ => return Err(ProjectionError::InvalidManagedClientSelection),
             };
             if seen & bit != 0 {
@@ -581,6 +585,11 @@ impl ManagedCredentialClients {
         Self(self.0 & !ManagedCredentialClient::Messaging.bit())
     }
 
+    /// This selection without the Notion client (#6875).
+    pub fn without_notion(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Notion.bit())
+    }
+
     /// Provider names owned only while their client is selected. Generic
     /// runtime and GitHub names remain their adapters' responsibility.
     pub fn reserved_environment_keys(self) -> BTreeSet<&'static str> {
@@ -595,6 +604,7 @@ impl ManagedCredentialClients {
             ManagedCredentialClient::Gmail,
             ManagedCredentialClient::Slack,
             ManagedCredentialClient::Messaging,
+            ManagedCredentialClient::Notion,
         ]
         .into_iter()
         .filter(|client| self.contains(*client))
@@ -870,6 +880,7 @@ pub struct Interception {
     gmail: Option<CredentialPlaceholder>,
     slack: Option<CredentialPlaceholder>,
     messaging: Option<CredentialPlaceholder>,
+    notion: Option<CredentialPlaceholder>,
     hosted_ca_installed: bool,
 }
 
@@ -891,6 +902,7 @@ impl Interception {
             gmail: None,
             slack: None,
             messaging: None,
+            notion: None,
             hosted_ca_installed: false,
         }
     }
@@ -909,6 +921,7 @@ impl Interception {
             gmail: self.gmail.clone(),
             slack: self.slack.clone(),
             messaging: self.messaging.clone(),
+            notion: self.notion.clone(),
             hosted_ca_installed: self.hosted_ca_installed,
         }
     }
@@ -976,6 +989,16 @@ impl Interception {
         self.messaging.as_ref()
     }
 
+    /// The same interception with the `notion` slot's placeholder (#6875).
+    pub fn with_notion(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.notion = Some(placeholder);
+        self
+    }
+
+    pub fn notion(&self) -> Option<&CredentialPlaceholder> {
+        self.notion.as_ref()
+    }
+
     /// A hosted daemon installed its egress CA before serving (#6072), so
     /// its launches name it. A local guest's PID 1 names its own.
     pub fn with_hosted_ca_installed(mut self) -> Self {
@@ -999,6 +1022,7 @@ impl PartialEq for Interception {
             && same_placeholder(self.gmail(), other.gmail())
             && same_placeholder(self.slack(), other.slack())
             && same_placeholder(self.messaging(), other.messaging())
+            && same_placeholder(self.notion(), other.notion())
     }
 }
 
@@ -1056,6 +1080,12 @@ impl ManagedCredentialClients {
                 ManagedCredentialClient::Messaging,
                 "CODEWIRE_MESSAGING_TOKEN",
                 interception.messaging(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Notion,
+                "CODEWIRE_NOTION_TOKEN",
+                interception.notion(),
             )
     }
 }
@@ -1325,7 +1355,8 @@ impl CodexProviderProjection {
             | ManagedCredentialClient::Antigravity
             | ManagedCredentialClient::Gmail
             | ManagedCredentialClient::Slack
-            | ManagedCredentialClient::Messaging => return None,
+            | ManagedCredentialClient::Messaging
+            | ManagedCredentialClient::Notion => return None,
         };
         Some(projection.expect("fixed managed HTTP port is unprivileged"))
     }

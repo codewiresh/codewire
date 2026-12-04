@@ -1593,6 +1593,7 @@ mod tests {
                 gmail: String::new(),
                 slack: String::new(),
                 messaging: String::new(),
+                notion: String::new(),
                 ssh: String::new(),
             }],
             choices: CredentialChoicesView::default(),

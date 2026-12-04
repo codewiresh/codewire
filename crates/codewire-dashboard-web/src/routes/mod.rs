@@ -531,6 +531,15 @@ fn credentials_routes() -> Router<AppState> {
             get(credentials::assistant_channels::slack_callback_action),
         )
         .route(
+            "/settings/credentials/_actions/notion/start",
+            post(credentials::assistant_channels::start_notion_sign_in_action)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/notion/callback",
+            get(credentials::assistant_channels::notion_callback_action),
+        )
+        .route(
             "/settings/credentials/_actions/credentials/ssh/generate",
             post(credentials::generate_ssh_action).layer(DefaultBodyLimit::max(8 * 1024)),
         )
@@ -1039,6 +1048,14 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_actions/tailscale",
             post(tailscale::update_sandbox).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/inbound-channels",
+            get(sandbox_settings::inbound_channels_fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/inbound-channels",
+            post(sandbox_settings::update_inbound_channels).layer(DefaultBodyLimit::max(8 * 1024)),
         )
 }
 

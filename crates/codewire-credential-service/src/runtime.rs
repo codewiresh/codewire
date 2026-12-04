@@ -525,6 +525,24 @@ async fn run_connected(
         }
         None => None,
     };
+    let notion_sign_in = match config.notion_oauth {
+        Some(notion_config) => {
+            let transport = Arc::new(
+                ProviderHttpsTransport::resolve(&std::collections::BTreeSet::from([
+                    HttpProvider::NotionSignInEnrollment,
+                ]))
+                .await
+                .map_err(|_| RuntimeError::Provider)?,
+            );
+            Some(
+                codewire_credential_broker::provider_oauth::notion::NotionSignIn::new(
+                    notion_config,
+                    transport,
+                ),
+            )
+        }
+        None => None,
+    };
     let mutation = Arc::new(
         CredentialMutationOwner::new(
             pool.clone(),
@@ -537,7 +555,8 @@ async fn run_connected(
         )
         .with_provider_revocation(revocation)
         .with_gmail_sign_in(gmail_sign_in)
-        .with_slack_sign_in(slack_sign_in),
+        .with_slack_sign_in(slack_sign_in)
+        .with_notion_sign_in(notion_sign_in),
     );
     serve_owned(
         Listeners {

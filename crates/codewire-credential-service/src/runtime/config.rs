@@ -82,6 +82,9 @@ pub struct CredentialServiceConfig {
     /// Optional Slack OAuth v2 App configuration (#6875).
     pub(super) slack_oauth:
         Option<codewire_credential_broker::provider_oauth::slack::SlackOAuthAppConfig>,
+    /// Optional Notion OAuth 2.0 public integration configuration (#6875).
+    pub(super) notion_oauth:
+        Option<codewire_credential_broker::provider_oauth::notion::NotionOAuthAppConfig>,
 }
 
 /// Where the credential-service's key-encryption keys come from.
@@ -213,6 +216,7 @@ impl CredentialServiceConfig {
         };
         let gmail_oauth = gmail_oauth_config(&lookup, &public_origin)?;
         let slack_oauth = slack_oauth_config(&lookup, &public_origin)?;
+        let notion_oauth = notion_oauth_config(&lookup, &public_origin)?;
         let config = Self {
             database_url,
             public_listen,
@@ -231,6 +235,7 @@ impl CredentialServiceConfig {
             shutdown_drain: shutdown_drain(&lookup)?,
             gmail_oauth,
             slack_oauth,
+            notion_oauth,
         };
         // Hosted placeholders serve intercepted Sandboxes, whose admission
         // needs the interception CAs; without them every intercepted
@@ -525,6 +530,42 @@ fn slack_oauth_config(
             );
             Ok(Some(
                 codewire_credential_broker::provider_oauth::slack::SlackOAuthAppConfig {
+                    client_id,
+                    client_secret: Zeroizing::new(client_secret),
+                    redirect_uri,
+                },
+            ))
+        }
+        _ => Err(invalid),
+    }
+}
+
+fn notion_oauth_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    public_origin: &http::HeaderValue,
+) -> Result<
+    Option<codewire_credential_broker::provider_oauth::notion::NotionOAuthAppConfig>,
+    RuntimeError,
+> {
+    let value = |name: &'static str| {
+        lookup(name)
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty() && v.len() <= 16 * 1024)
+    };
+    let (client_id, client_secret) = (
+        value("CREDENTIAL_NOTION_OAUTH_CLIENT_ID"),
+        value("CREDENTIAL_NOTION_OAUTH_CLIENT_SECRET"),
+    );
+    let invalid = RuntimeError::Configuration("Notion OAuth configuration");
+    match (client_id, client_secret) {
+        (None, None) => Ok(None),
+        (Some(client_id), Some(client_secret)) => {
+            let redirect_uri = format!(
+                "{}/settings/credentials/_actions/notion/callback",
+                public_origin.to_str().map_err(|_| invalid)?
+            );
+            Ok(Some(
+                codewire_credential_broker::provider_oauth::notion::NotionOAuthAppConfig {
                     client_id,
                     client_secret: Zeroizing::new(client_secret),
                     redirect_uri,

@@ -97,7 +97,8 @@ impl Agent {
             | ManagedCredentialClient::GitHub
             | ManagedCredentialClient::Gmail
             | ManagedCredentialClient::Slack
-            | ManagedCredentialClient::Messaging => None,
+            | ManagedCredentialClient::Messaging
+            | ManagedCredentialClient::Notion => None,
         }
     }
 }

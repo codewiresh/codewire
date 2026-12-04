@@ -227,6 +227,25 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                 policy(&[CredentialAuthKind::ApiKey], &[("messages", "blooio-api")]),
             )]),
         },
+        ProviderDefinition {
+            id: ProviderId::parse("sendblue").expect("built-in Sendblue provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::messaging(),
+                policy(
+                    &[CredentialAuthKind::ApiKey],
+                    &[("messages", "sendblue-api")],
+                ),
+            )]),
+        },
+        ProviderDefinition {
+            id: ProviderId::parse("notion").expect("built-in Notion provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::OAuth]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::notion(),
+                policy(&[CredentialAuthKind::OAuth], &[("api", "notion-api")]),
+            )]),
+        },
     ])
     .expect("built-in provider catalog")
 }

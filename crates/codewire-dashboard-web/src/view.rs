@@ -458,6 +458,7 @@ pub(crate) struct CredentialChoicesView {
     pub(crate) gmail: Vec<CredentialChoiceView>,
     pub(crate) slack: Vec<CredentialChoiceView>,
     pub(crate) messaging: Vec<CredentialChoiceView>,
+    pub(crate) notion: Vec<CredentialChoiceView>,
     pub(crate) ssh: Vec<CredentialChoiceView>,
 }
 
@@ -517,6 +518,7 @@ impl CredentialRowView {
                 "Antigravity" => "icon-antigravity",
                 "Gmail & Calendar" => "icon-gmail",
                 "Slack" => "icon-slack",
+                "Notion" => "icon-notion",
                 "iMessage / SMS (Linq)" | "iMessage / SMS (Blooio)" => "icon-imessage",
                 "Codex" => "icon-codex",
                 "GitHub" => "icon-github",
@@ -551,6 +553,7 @@ pub(crate) struct CredentialProfileRowView {
     pub(crate) gmail: String,
     pub(crate) slack: String,
     pub(crate) messaging: String,
+    pub(crate) notion: String,
     pub(crate) ssh: String,
 }
 
@@ -762,6 +765,8 @@ pub(crate) struct CredentialProfileCreateSubmission {
     #[serde(default)]
     pub(crate) messaging: String,
     #[serde(default)]
+    pub(crate) notion: String,
+    #[serde(default)]
     pub(crate) ssh: String,
 }
 
@@ -787,6 +792,8 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) slack: Option<String>,
     #[serde(default)]
     pub(crate) messaging: Option<String>,
+    #[serde(default)]
+    pub(crate) notion: Option<String>,
     #[serde(default)]
     pub(crate) ssh: String,
     /// The environments a confirmation dialog listed, space-separated;

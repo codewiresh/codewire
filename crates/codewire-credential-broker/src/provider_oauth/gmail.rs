@@ -90,6 +90,8 @@ struct HandlePayload {
     issued_at: u64,
     access_mode: GmailAccessMode,
     calendar_enabled: bool,
+    #[serde(default)]
+    drive_enabled: bool,
 }
 
 pub struct GmailSignIn {
@@ -106,6 +108,7 @@ impl GmailSignIn {
         &self,
         access_mode: GmailAccessMode,
         calendar_enabled: bool,
+        drive_enabled: bool,
     ) -> Result<StartedGmailSignIn, GmailSignInError> {
         let now = now_unix()?;
         let verifier = random_base64url();
@@ -124,6 +127,11 @@ impl GmailSignIn {
         }
         if calendar_enabled {
             scopes.push("https://www.googleapis.com/auth/calendar.events");
+        }
+        if drive_enabled {
+            scopes.push("https://www.googleapis.com/auth/drive");
+            scopes.push("https://www.googleapis.com/auth/documents");
+            scopes.push("https://www.googleapis.com/auth/spreadsheets");
         }
 
         let mut url = Url::parse(GMAIL_AUTHORIZE_URL).map_err(|_| GmailSignInError::Unavailable)?;
@@ -144,6 +152,7 @@ impl GmailSignIn {
             issued_at: now,
             access_mode,
             calendar_enabled,
+            drive_enabled,
         };
         let handle = Zeroizing::new(
             serde_json::to_string(&payload).map_err(|_| GmailSignInError::Unavailable)?,
@@ -240,6 +249,7 @@ impl GmailSignIn {
                 account_email: account_email.clone(),
                 access_mode: payload.access_mode,
                 calendar_enabled: payload.calendar_enabled,
+                drive_enabled: payload.drive_enabled,
             },
             account_hint: account_email,
         })
@@ -368,7 +378,7 @@ mod tests {
             Arc::new(PanicTransport),
         );
         let started = sign_in
-            .start(GmailAccessMode::ReadDraft, false)
+            .start(GmailAccessMode::ReadDraft, false, false)
             .expect("start gmail sign-in");
 
         assert!(matches!(

@@ -213,6 +213,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             gmail,
             slack,
             messaging,
+            notion,
         } = projected_grants(&available, github_bound);
         let mut projected = ProjectedPlaceholders::default();
         if let Some(grant) = anthropic {
@@ -238,6 +239,10 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         if let Some(grant) = messaging {
             projected =
                 projected.with_messaging(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = notion {
+            projected =
+                projected.with_notion(self.projected_placeholder(placeholders, grant).await?);
         }
         Ok(projected)
     }
@@ -280,6 +285,8 @@ struct ProjectedGrants<'a> {
     slack: Option<&'a DerivedGrant>,
     /// The `messaging` slot's, projected as `CODEWIRE_MESSAGING_TOKEN` (#6875).
     messaging: Option<&'a DerivedGrant>,
+    /// The `notion` slot's, projected as `CODEWIRE_NOTION_TOKEN` (#6875).
+    notion: Option<&'a DerivedGrant>,
 }
 
 /// The projected slots' grants among `available`; `github_bound` says
@@ -300,6 +307,7 @@ fn projected_grants(available: &AvailableGrants, github_bound: bool) -> Projecte
         gmail: granted(CapabilitySlot::gmail()),
         slack: granted(CapabilitySlot::slack()),
         messaging: granted(CapabilitySlot::messaging()),
+        notion: granted(CapabilitySlot::notion()),
     }
 }
 

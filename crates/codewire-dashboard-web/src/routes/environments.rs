@@ -173,6 +173,10 @@ struct EnvironmentSubmission {
     save_preset: bool,
     agent_secret_supplied: bool,
     sources: Result<crate::environment_source_forms::SourceSubmission, ()>,
+    inbound_channels: Option<(
+        crate::assistant_channels_connect::InboundChannelsView,
+        String,
+    )>,
 }
 
 impl EnvironmentSubmission {
@@ -238,6 +242,50 @@ impl EnvironmentSubmission {
             }
         }
 
+        let inbound_channels_enabled = matches!(
+            take(&mut values, "inbound_channels_enabled").as_str(),
+            "1" | "true" | "on"
+        );
+        let inbound_channels = if inbound_channels_enabled {
+            let agent = take(&mut values, "inbound_channels_agent");
+            let view = crate::assistant_channels_connect::InboundChannelsView {
+                environment_id: String::new(),
+                enabled: true,
+                agent: if agent.trim().is_empty() {
+                    "claude".to_owned()
+                } else {
+                    agent.trim().to_owned()
+                },
+                wake_on_event: matches!(
+                    take(&mut values, "inbound_channels_wake_on_event").as_str(),
+                    "1" | "true" | "on"
+                ),
+                gmail_enabled: matches!(
+                    take(&mut values, "inbound_channels_gmail").as_str(),
+                    "1" | "true" | "on"
+                ),
+                gmail_filter: take(&mut values, "inbound_channels_gmail_filter"),
+                slack_enabled: matches!(
+                    take(&mut values, "inbound_channels_slack").as_str(),
+                    "1" | "true" | "on"
+                ),
+                slack_channel_ids: take(&mut values, "inbound_channels_slack_channels"),
+                messaging_enabled: matches!(
+                    take(&mut values, "inbound_channels_messaging").as_str(),
+                    "1" | "true" | "on"
+                ),
+                messaging_allowed_senders: take(&mut values, "inbound_channels_messaging_senders"),
+                messaging_webhook_path: String::new(),
+                messaging_webhook_secret_configured: false,
+            };
+            Some((
+                view,
+                take(&mut values, "inbound_channels_messaging_webhook_secret"),
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             csrf: take(&mut values, "_csrf"),
             draft_id: take(&mut values, "creation_draft"),
@@ -265,6 +313,7 @@ impl EnvironmentSubmission {
             },
             agent_secret_supplied,
             sources: crate::environment_source_forms::SourceSubmission::parse(bytes),
+            inbound_channels,
         })
     }
 
@@ -1061,12 +1110,27 @@ pub(super) async fn create(
     };
     match create.await {
         // Land on the new Sandbox, where its setup stages stream live (A5c).
-        Ok(environment_id) => mutation_redirect(
-            super::terminal::terminal_path(&slug, &environment_id),
-            "environment-created",
-            "",
-            &headers,
-        ),
+        Ok(environment_id) => {
+            if organization.assistant_channels
+                && let Some((mut inbound, webhook_secret)) = submission.inbound_channels
+            {
+                inbound.environment_id = environment_id.clone();
+                let _ = crate::assistant_channels_connect::set_environment_inbound_channels(
+                    &state,
+                    cookie,
+                    &organization.id,
+                    &inbound,
+                    &webhook_secret,
+                )
+                .await;
+            }
+            mutation_redirect(
+                super::terminal::terminal_path(&slug, &environment_id),
+                "environment-created",
+                "",
+                &headers,
+            )
+        }
         Err(error) if error.code == ErrorCode::Unauthenticated => {
             login_redirect(&environments_path(&slug), &headers)
         }

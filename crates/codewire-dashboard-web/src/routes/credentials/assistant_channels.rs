@@ -27,6 +27,7 @@ use crate::{
 
 const GMAIL_HANDLE_COOKIE: &str = "cw_gmail_sign_in";
 const SLACK_HANDLE_COOKIE: &str = "cw_slack_sign_in";
+const NOTION_HANDLE_COOKIE: &str = "cw_notion_sign_in";
 
 #[derive(Deserialize)]
 pub(in crate::routes) struct AddMessagingCredentialForm {
@@ -40,6 +41,12 @@ pub(in crate::routes) struct AddMessagingCredentialForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::routes) struct StartNotionSignInForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::routes) struct StartGmailSignInForm {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -47,6 +54,8 @@ pub(in crate::routes) struct StartGmailSignInForm {
     access_mode: String,
     #[serde(default)]
     calendar_enabled: Option<String>,
+    #[serde(default)]
+    drive_enabled: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +154,7 @@ pub(in crate::routes) async fn add_messaging_credential_action(
         return response;
     }
     let dialog = match form.provider.as_str() {
+        "sendblue" => "connect-sendblue",
         "linq" => "add-linq-api-key",
         "blooio" => "add-blooio-api-key",
         _ => "add-credential",
@@ -154,9 +164,11 @@ pub(in crate::routes) async fn add_messaging_credential_action(
         Err(response) => return response,
     };
     let name = form.name.trim();
-    if !matches!(form.provider.as_str(), "linq" | "blooio")
+    let api_key_trimmed = form.api_key.trim();
+    let is_one_click_sendblue = form.provider == "sendblue" && api_key_trimmed.is_empty();
+    if !matches!(form.provider.as_str(), "sendblue" | "linq" | "blooio")
         || !valid_name(name)
-        || form.api_key.trim().is_empty()
+        || (!is_one_click_sendblue && api_key_trimmed.is_empty())
     {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
     }
@@ -167,12 +179,15 @@ pub(in crate::routes) async fn add_messaging_credential_action(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    if is_one_click_sendblue && recipients.len() != 1 {
+        return page_error_redirect("credential-invalid", dialog, &query, &headers);
+    }
     match credentials_connect::add_messaging_credential(
         &state,
         cookie,
         form.provider,
         name.to_owned(),
-        form.api_key.trim().as_bytes().to_vec(),
+        api_key_trimmed.as_bytes().to_vec(),
         recipients,
     )
     .await
@@ -202,8 +217,15 @@ pub(in crate::routes) async fn start_gmail_sign_in_action(
         "read_draft".to_owned()
     };
     let calendar_enabled = form.calendar_enabled.is_some();
-    match credentials_connect::start_gmail_sign_in(&state, cookie, access_mode, calendar_enabled)
-        .await
+    let drive_enabled = form.drive_enabled.is_some();
+    match credentials_connect::start_gmail_sign_in(
+        &state,
+        cookie,
+        access_mode,
+        calendar_enabled,
+        drive_enabled,
+    )
+    .await
     {
         Ok(started) => {
             let secure = state.public_origin.starts_with("https://");
@@ -353,6 +375,88 @@ pub(in crate::routes) async fn slack_callback_action(
     response
 }
 
+pub(in crate::routes) async fn start_notion_sign_in_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<StartNotionSignInForm>,
+) -> Response {
+    if let Some(response) = require_assistant_channels_enabled(&state, &headers, &query).await {
+        return response;
+    }
+    let dialog = "connect-notion";
+    let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    match credentials_connect::start_notion_sign_in(&state, cookie).await {
+        Ok(started) => {
+            let secure = state.public_origin.starts_with("https://");
+            let mut response = Redirect::to(&started.authorize_url).into_response();
+            let _ = started.expires_at_unix;
+            apply_oauth_security_headers(&mut response);
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                handle_cookie_header(NOTION_HANDLE_COOKIE, &started.handle, 900, secure),
+            );
+            response
+        }
+        Err(error) => mutation_error(error.code, false, dialog, &query, &headers),
+    }
+}
+
+pub(in crate::routes) async fn notion_callback_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(cb): Query<OAuthCallbackQuery>,
+) -> Response {
+    let query = QueryParameters::default();
+    if let Some(mut response) = require_assistant_channels_enabled(&state, &headers, &query).await {
+        apply_oauth_security_headers(&mut response);
+        return response;
+    }
+    let secure = state.public_origin.starts_with("https://");
+    let clear = handle_cookie_header(NOTION_HANDLE_COOKIE, "", 0, secure);
+    if !cb.error.is_empty() || cb.code.is_empty() || cb.state.is_empty() {
+        let mut response =
+            page_error_redirect("credential-invalid", "connect-notion", &query, &headers);
+        apply_oauth_security_headers(&mut response);
+        response.headers_mut().append(header::SET_COOKIE, clear);
+        return response;
+    }
+    let Some(handle) = read_cookie(&headers, NOTION_HANDLE_COOKIE) else {
+        let mut response =
+            page_error_redirect("credential-invalid", "connect-notion", &query, &headers);
+        apply_oauth_security_headers(&mut response);
+        response.headers_mut().append(header::SET_COOKIE, clear);
+        return response;
+    };
+    let Ok(cookie) = canonical_cookie(&headers) else {
+        let mut response = login_redirect("/settings/credentials/", &headers);
+        apply_oauth_security_headers(&mut response);
+        return response;
+    };
+    let pasted = format!(
+        "https://localhost/callback?code={}&state={}",
+        cb.code, cb.state
+    );
+    let mut response = match credentials_connect::complete_notion_sign_in(
+        &state,
+        cookie,
+        "Notion".to_owned(),
+        handle,
+        pasted.into_bytes(),
+    )
+    .await
+    {
+        Ok(()) => page_redirect("credential-added", false, &query, &headers),
+        Err(error) => mutation_error(error.code, false, "connect-notion", &query, &headers),
+    };
+    apply_oauth_security_headers(&mut response);
+    response.headers_mut().append(header::SET_COOKIE, clear);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use askama::Template as _;
@@ -404,19 +508,33 @@ mod tests {
         let disabled = render_credentials_page(false);
         assert!(!disabled.contains("id=\"connect-gmail\""));
         assert!(!disabled.contains("id=\"connect-slack\""));
+        assert!(!disabled.contains("id=\"connect-notion\""));
+        assert!(!disabled.contains("id=\"connect-sendblue\""));
         assert!(!disabled.contains("id=\"add-linq-api-key\""));
         assert!(!disabled.contains("id=\"add-blooio-api-key\""));
         assert!(!disabled.contains("id=\"create-gmail\""));
         assert!(!disabled.contains("id=\"create-slack\""));
+        assert!(!disabled.contains("id=\"create-notion\""));
         assert!(!disabled.contains("id=\"create-messaging\""));
 
         let enabled = render_credentials_page(true);
         assert!(enabled.contains("id=\"connect-gmail\""));
         assert!(enabled.contains("id=\"connect-slack\""));
-        assert!(enabled.contains("id=\"add-linq-api-key\""));
-        assert!(enabled.contains("id=\"add-blooio-api-key\""));
+        assert!(enabled.contains("id=\"connect-notion\""));
+        assert!(enabled.contains("id=\"connect-sendblue\""));
+        assert!(enabled.contains("id=\"connect-gmail-choice-name\""));
+        assert!(enabled.contains("id=\"connect-slack-choice-name\""));
+        assert!(enabled.contains("id=\"connect-notion-choice-name\""));
+        assert!(enabled.contains("id=\"connect-sendblue-choice-name\""));
+        assert!(enabled.contains("icons-v2.svg#icon-gmail"));
+        assert!(enabled.contains("icons-v2.svg#icon-slack"));
+        assert!(enabled.contains("icons-v2.svg#icon-notion"));
+        assert!(enabled.contains("icons-v2.svg#icon-imessage"));
+        assert!(!enabled.contains("id=\"add-linq-api-key\""));
+        assert!(!enabled.contains("id=\"add-blooio-api-key\""));
         assert!(enabled.contains("id=\"create-gmail\""));
         assert!(enabled.contains("id=\"create-slack\""));
+        assert!(enabled.contains("id=\"create-notion\""));
         assert!(enabled.contains("id=\"create-messaging\""));
     }
 

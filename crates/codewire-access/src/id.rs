@@ -127,6 +127,10 @@ impl CapabilitySlot {
         Self::parse("messaging").expect("canonical messaging capability slot")
     }
 
+    pub fn notion() -> Self {
+        Self::parse("notion").expect("canonical Notion capability slot")
+    }
+
     pub fn git_ssh() -> Self {
         Self::parse("git_ssh").expect("canonical Git SSH capability slot")
     }

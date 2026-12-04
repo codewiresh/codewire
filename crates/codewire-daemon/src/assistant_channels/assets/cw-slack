@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Codewire Slack Web API helper CLI.
+
+Uses CODEWIRE_SLACK_TOKEN (an opaque placeholder swapped for the real Slack
+token outside the Sandbox at Codewire's TLS front door). Never prints the
+token value.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SLACK_BASE = "https://slack.com/api"
+
+
+def _token() -> str:
+    tok = os.environ.get("CODEWIRE_SLACK_TOKEN", "").strip()
+    if not tok:
+        sys.stderr.write(
+            "cw-slack: CODEWIRE_SLACK_TOKEN is not set. Attach a Slack credential to this Sandbox.\n"
+        )
+        sys.exit(2)
+    return tok
+
+
+def _call(api_method: str, params: dict | None = None, post_json: dict | None = None) -> dict:
+    url = f"{SLACK_BASE}/{api_method}"
+    headers = {
+        "Authorization": f"Bearer {_token()}",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    data = None
+    method = "GET"
+    if post_json is not None:
+        method = "POST"
+        data = json.dumps(post_json).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"cw-slack: HTTP {exc.code}: {detail}\n")
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        sys.stderr.write(f"cw-slack: network error: {exc.reason}\n")
+        sys.exit(1)
+    if not payload.get("ok"):
+        sys.stderr.write(f"cw-slack: Slack API error: {payload.get('error', 'unknown')}\n")
+        sys.exit(1)
+    return payload
+
+
+def cmd_channels(args: argparse.Namespace) -> None:
+    resp = _call(
+        "conversations.list",
+        params={"types": args.types, "limit": str(args.limit), "exclude_archived": "true"},
+    )
+    channels = [
+        {
+            "id": ch.get("id", ""),
+            "name": ch.get("name", ""),
+            "is_private": ch.get("is_private", False),
+            "is_im": ch.get("is_im", False),
+        }
+        for ch in resp.get("channels", []) or []
+    ]
+    print(json.dumps({"channels": channels}, indent=2))
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    resp = _call(
+        "conversations.history",
+        params={"channel": args.channel, "limit": str(args.limit)},
+    )
+    messages = [
+        {
+            "ts": m.get("ts", ""),
+            "thread_ts": m.get("thread_ts", ""),
+            "user": m.get("user", ""),
+            "text": m.get("text", ""),
+        }
+        for m in resp.get("messages", []) or []
+    ]
+    print(json.dumps({"messages": messages}, indent=2))
+
+
+def cmd_reply(args: argparse.Namespace) -> None:
+    body: dict = {"channel": args.channel, "text": args.text}
+    if args.thread:
+        body["thread_ts"] = args.thread
+    resp = _call("chat.postMessage", post_json=body)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "channel": resp.get("channel", args.channel),
+                "ts": resp.get("ts", ""),
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_react(args: argparse.Namespace) -> None:
+    _call(
+        "reactions.add",
+        post_json={
+            "channel": args.channel,
+            "timestamp": args.timestamp,
+            "name": args.emoji.strip(":"),
+        },
+    )
+    print(json.dumps({"ok": True}, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="cw-slack", description="Codewire Slack CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ch = sub.add_parser("channels", help="List accessible Slack channels")
+    p_ch.add_argument("--types", default="public_channel,private_channel,im", help="Channel types")
+    p_ch.add_argument("--limit", type=int, default=50, help="Maximum channels to return")
+    p_ch.set_defaults(func=cmd_channels)
+
+    p_hist = sub.add_parser("history", help="Read recent messages in a channel or DM")
+    p_hist.add_argument("channel", help="Slack channel ID (e.g. C01234567)")
+    p_hist.add_argument("--limit", type=int, default=20, help="Maximum messages to return")
+    p_hist.set_defaults(func=cmd_history)
+
+    p_reply = sub.add_parser("reply", help="Post a message or reply in a Slack thread")
+    p_reply.add_argument("channel", help="Slack channel ID")
+    p_reply.add_argument("--thread", default="", help="Optional thread_ts to reply in")
+    p_reply.add_argument("--text", required=True, help="Message text")
+    p_reply.set_defaults(func=cmd_reply)
+
+    p_react = sub.add_parser("react", help="Add an emoji reaction to a Slack message")
+    p_react.add_argument("channel", help="Slack channel ID")
+    p_react.add_argument("timestamp", help="Message ts")
+    p_react.add_argument("emoji", help="Emoji name (e.g. thumbsup)")
+    p_react.set_defaults(func=cmd_react)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

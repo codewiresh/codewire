@@ -120,6 +120,8 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::SlackOAuth
         | HttpProvider::LinqApiKey
         | HttpProvider::BlooioApiKey
+        | HttpProvider::SendblueApiKey
+        | HttpProvider::NotionOAuth
         | HttpProvider::GitHubOAuth => true,
         HttpProvider::GitHubAppAuthorization
         | HttpProvider::CodexDeviceEnrollment
@@ -131,7 +133,8 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::GmailSignInEnrollment
         | HttpProvider::GmailTokenRevocation
         | HttpProvider::SlackSignInEnrollment
-        | HttpProvider::SlackTokenRevocation => false,
+        | HttpProvider::SlackTokenRevocation
+        | HttpProvider::NotionSignInEnrollment => false,
     };
     for provider in [
         HttpProvider::OpenAiApiKey,
@@ -145,6 +148,8 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::SlackOAuth,
         HttpProvider::LinqApiKey,
         HttpProvider::BlooioApiKey,
+        HttpProvider::SendblueApiKey,
+        HttpProvider::NotionOAuth,
         HttpProvider::GitHubOAuth,
         HttpProvider::GitHubAppAuthorization,
         HttpProvider::CodexDeviceEnrollment,
@@ -157,6 +162,7 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::GmailTokenRevocation,
         HttpProvider::SlackSignInEnrollment,
         HttpProvider::SlackTokenRevocation,
+        HttpProvider::NotionSignInEnrollment,
     ] {
         assert_eq!(
             CREDENTIAL_TYPES
@@ -194,7 +200,8 @@ fn projected_placeholder_slots_are_the_rows_with_a_placeholder() {
             "gemini",
             "gmail",
             "slack",
-            "messaging"
+            "messaging",
+            "notion"
         ]
     );
     let slots: BTreeSet<&str> = CREDENTIAL_TYPES
@@ -232,12 +239,21 @@ fn each_type_runs_one_subcommands_flow() {
             "claude-token",
             "antigravity",
             "gmail",
-            "slack"
+            "slack",
+            "notion"
         ]
     );
     assert_eq!(
         words(CredentialVerb::Add),
-        ["anthropic", "openai", "gemini", "ssh", "linq", "blooio"]
+        [
+            "anthropic",
+            "openai",
+            "gemini",
+            "ssh",
+            "linq",
+            "blooio",
+            "sendblue"
+        ]
     );
 }
 

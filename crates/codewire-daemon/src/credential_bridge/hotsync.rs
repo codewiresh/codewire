@@ -98,8 +98,12 @@ pub(super) fn apply_epoch_projection(
             Some(slack) => interception.with_slack(slack.clone()),
             None => interception,
         };
-        match projection.placeholders.messaging() {
+        let interception = match projection.placeholders.messaging() {
             Some(messaging) => interception.with_messaging(messaging.clone()),
+            None => interception,
+        };
+        match projection.placeholders.notion() {
+            Some(notion) => interception.with_notion(notion.clone()),
             None => interception,
         }
     });

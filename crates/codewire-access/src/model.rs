@@ -338,6 +338,13 @@ pub enum HttpProvider {
     /// BYO Blooio API key for iMessage/SMS assistant channels (#6875):
     /// front-door-only swap on `api.blooio.com` with E.164 recipient allowlist.
     BlooioApiKey,
+    /// Sendblue API key (1-click platform-managed or BYO) for iMessage/SMS
+    /// assistant channels (#6875): front-door-only swap on `api.sendblue.com`
+    /// with E.164 recipient allowlist.
+    SendblueApiKey,
+    /// Notion OAuth 2.0 sign-in for assistant channels (#6875): front-door-only
+    /// swap on `api.notion.com/v1/...`.
+    NotionOAuth,
     GitHubOAuth,
     /// Isolated GitHub App user-to-server authorization only. This is never
     /// selected by a Sandbox profile or exposed as a managed client route.
@@ -389,6 +396,10 @@ pub enum HttpProvider {
     /// on revoke/delete (#6875). Never profile-selected and never a Sandbox route.
     #[serde(skip)]
     SlackTokenRevocation,
+    /// Notion OAuth 2.0 code exchange during enrollment (#6875).
+    /// Never profile-selected and never a Sandbox route.
+    #[serde(skip)]
+    NotionSignInEnrollment,
 }
 
 impl HttpProvider {
@@ -411,7 +422,10 @@ impl HttpProvider {
             Self::AntigravityOAuth => &[],
             Self::GmailOAuth => &["CODEWIRE_GMAIL_TOKEN"],
             Self::SlackOAuth => &["CODEWIRE_SLACK_TOKEN"],
-            Self::LinqApiKey | Self::BlooioApiKey => &["CODEWIRE_MESSAGING_TOKEN"],
+            Self::LinqApiKey | Self::BlooioApiKey | Self::SendblueApiKey => {
+                &["CODEWIRE_MESSAGING_TOKEN"]
+            }
+            Self::NotionOAuth => &["CODEWIRE_NOTION_TOKEN"],
             Self::GitHubOAuth => &[
                 "GH_HOST",
                 "GH_TOKEN",
@@ -429,7 +443,8 @@ impl HttpProvider {
             | Self::GmailSignInEnrollment
             | Self::GmailTokenRevocation
             | Self::SlackSignInEnrollment
-            | Self::SlackTokenRevocation => &[],
+            | Self::SlackTokenRevocation
+            | Self::NotionSignInEnrollment => &[],
         }
     }
 
@@ -447,6 +462,8 @@ impl HttpProvider {
             Self::SlackOAuth => "slack-oauth",
             Self::LinqApiKey => "linq-api-key",
             Self::BlooioApiKey => "blooio-api-key",
+            Self::SendblueApiKey => "sendblue-api-key",
+            Self::NotionOAuth => "notion-oauth",
             Self::GitHubOAuth => "github-oauth",
             Self::GitHubAppAuthorization => "github-app-authorization",
             Self::CodexDeviceEnrollment => "codex-device-enrollment",
@@ -459,6 +476,7 @@ impl HttpProvider {
             Self::GmailTokenRevocation => "gmail-token-revocation",
             Self::SlackSignInEnrollment => "slack-sign-in-enrollment",
             Self::SlackTokenRevocation => "slack-token-revocation",
+            Self::NotionSignInEnrollment => "notion-sign-in-enrollment",
         }
     }
 
@@ -479,6 +497,8 @@ impl HttpProvider {
             "slack-oauth" => Some(Self::SlackOAuth),
             "linq-api-key" => Some(Self::LinqApiKey),
             "blooio-api-key" => Some(Self::BlooioApiKey),
+            "sendblue-api-key" => Some(Self::SendblueApiKey),
+            "notion-oauth" => Some(Self::NotionOAuth),
             "github-oauth" => Some(Self::GitHubOAuth),
             _ => None,
         }
@@ -507,6 +527,8 @@ impl HttpProvider {
             ("slack", "slack", CredentialAuthKind::OAuth) => Some(Self::SlackOAuth),
             ("messaging", "linq", CredentialAuthKind::ApiKey) => Some(Self::LinqApiKey),
             ("messaging", "blooio", CredentialAuthKind::ApiKey) => Some(Self::BlooioApiKey),
+            ("messaging", "sendblue", CredentialAuthKind::ApiKey) => Some(Self::SendblueApiKey),
+            ("notion", "notion", CredentialAuthKind::OAuth) => Some(Self::NotionOAuth),
             ("github", "github", CredentialAuthKind::OAuth) => Some(Self::GitHubOAuth),
             _ => None,
         }

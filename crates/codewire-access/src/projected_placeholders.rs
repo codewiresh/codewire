@@ -18,13 +18,14 @@ use std::fmt;
 use crate::{AccessError, CapabilitySlot, CredentialPlaceholder};
 
 /// The slots whose placeholders a Sandbox projects, in wire order.
-pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 6] = [
+pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 7] = [
     "anthropic",
     "github",
     "gemini",
     "gmail",
     "slack",
     "messaging",
+    "notion",
 ];
 
 /// One intercepted epoch's projected placeholders, at most one per slot of
@@ -37,6 +38,7 @@ pub struct ProjectedPlaceholders {
     gmail: Option<CredentialPlaceholder>,
     slack: Option<CredentialPlaceholder>,
     messaging: Option<CredentialPlaceholder>,
+    notion: Option<CredentialPlaceholder>,
 }
 
 impl ProjectedPlaceholders {
@@ -63,6 +65,8 @@ impl ProjectedPlaceholders {
                 &mut set.slack
             } else if slot == CapabilitySlot::messaging().as_str() {
                 &mut set.messaging
+            } else if slot == CapabilitySlot::notion().as_str() {
+                &mut set.notion
             } else {
                 return Err(invalid);
             };
@@ -156,6 +160,17 @@ impl ProjectedPlaceholders {
         self.messaging.as_ref()
     }
 
+    /// The `notion` slot's placeholder, projected as `CODEWIRE_NOTION_TOKEN`
+    /// behind the front door (#6875).
+    pub fn with_notion(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.notion = Some(placeholder);
+        self
+    }
+
+    pub fn notion(&self) -> Option<&CredentialPlaceholder> {
+        self.notion.as_ref()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.anthropic.is_none()
             && self.github.is_none()
@@ -163,11 +178,13 @@ impl ProjectedPlaceholders {
             && self.gmail.is_none()
             && self.slack.is_none()
             && self.messaging.is_none()
+            && self.notion.is_none()
     }
 
     /// Each `(slot, placeholder)`, in wire order.
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, &CredentialPlaceholder)> {
-        let [anthropic, github, gemini, gmail, slack, messaging] = PROJECTED_PLACEHOLDER_SLOTS;
+        let [anthropic, github, gemini, gmail, slack, messaging, notion] =
+            PROJECTED_PLACEHOLDER_SLOTS;
         self.anthropic
             .iter()
             .map(move |placeholder| (anthropic, placeholder))
@@ -196,6 +213,11 @@ impl ProjectedPlaceholders {
                     .iter()
                     .map(move |placeholder| (messaging, placeholder)),
             )
+            .chain(
+                self.notion
+                    .iter()
+                    .map(move |placeholder| (notion, placeholder)),
+            )
     }
 
     /// The admission header's one value; [`Self::from_header`] reads it back.
@@ -215,6 +237,7 @@ impl ProjectedPlaceholders {
             & same(&self.gmail, &other.gmail)
             & same(&self.slack, &other.slack)
             & same(&self.messaging, &other.messaging)
+            & same(&self.notion, &other.notion)
     }
 }
 

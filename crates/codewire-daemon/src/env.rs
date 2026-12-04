@@ -370,6 +370,17 @@ fn build_process_env_from(
     if !has_non_empty_env_value(&env, "PATH") && !override_keys.contains_key("PATH") {
         env.push(format!("PATH={DEFAULT_PATH}"));
     }
+    #[cfg(unix)]
+    if crate::assistant_channels::has_any_assistant_channel(config.managed_credential_clients) {
+        let local_bin = crate::assistant_channels::local_bin_dir(&config.home_root);
+        let local_bin = local_bin.to_string_lossy();
+        if let Some(path_entry) = env.iter_mut().find(|entry| entry.starts_with("PATH=")) {
+            let current = &path_entry["PATH=".len()..];
+            if !current.split(':').any(|segment| segment == local_bin) {
+                *path_entry = format!("PATH={local_bin}:{current}");
+            }
+        }
+    }
     if !term.is_empty() {
         env.push(format!("TERM={term}"));
     }

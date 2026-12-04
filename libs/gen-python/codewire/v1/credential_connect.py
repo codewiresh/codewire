@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -558,6 +558,12 @@ class CredentialMutationService(Protocol):
     async def complete_slack_sign_in(self, request: CompleteSlackSignInRequest, ctx: RequestContext[CompleteSlackSignInRequest, CompleteSlackSignInResponse]) -> CompleteSlackSignInResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def start_notion_sign_in(self, request: StartNotionSignInRequest, ctx: RequestContext[StartNotionSignInRequest, StartNotionSignInResponse]) -> StartNotionSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_notion_sign_in(self, request: CompleteNotionSignInRequest, ctx: RequestContext[CompleteNotionSignInRequest, CompleteNotionSignInResponse]) -> CompleteNotionSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -722,6 +728,26 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.complete_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartNotionSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="StartNotionSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartNotionSignInRequest,
+                        output=StartNotionSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.start_notion_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteNotionSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteNotionSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteNotionSignInRequest,
+                        output=CompleteNotionSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_notion_sign_in,
                 ),
                 "/codewire.v1.CredentialMutationService/AddMessagingCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -1091,6 +1117,46 @@ class CredentialMutationServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def start_notion_sign_in(
+        self,
+        request: StartNotionSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartNotionSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartNotionSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartNotionSignInRequest,
+                output=StartNotionSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def complete_notion_sign_in(
+        self,
+        request: CompleteNotionSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteNotionSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteNotionSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteNotionSignInRequest,
+                output=CompleteNotionSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def add_messaging_credential(
         self,
         request: AddMessagingCredentialRequest,
@@ -1271,6 +1337,12 @@ class CredentialMutationServiceSync(Protocol):
     def complete_slack_sign_in(self, request: CompleteSlackSignInRequest, ctx: RequestContext[CompleteSlackSignInRequest, CompleteSlackSignInResponse]) -> CompleteSlackSignInResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def start_notion_sign_in(self, request: StartNotionSignInRequest, ctx: RequestContext[StartNotionSignInRequest, StartNotionSignInResponse]) -> StartNotionSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_notion_sign_in(self, request: CompleteNotionSignInRequest, ctx: RequestContext[CompleteNotionSignInRequest, CompleteNotionSignInResponse]) -> CompleteNotionSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1433,6 +1505,26 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.complete_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartNotionSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="StartNotionSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartNotionSignInRequest,
+                        output=StartNotionSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.start_notion_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteNotionSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteNotionSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteNotionSignInRequest,
+                        output=CompleteNotionSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_notion_sign_in,
                 ),
                 "/codewire.v1.CredentialMutationService/AddMessagingCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -1784,6 +1876,44 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=CompleteSlackSignInRequest,
                 output=CompleteSlackSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def start_notion_sign_in(
+        self,
+        request: StartNotionSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartNotionSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartNotionSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartNotionSignInRequest,
+                output=StartNotionSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def complete_notion_sign_in(
+        self,
+        request: CompleteNotionSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteNotionSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteNotionSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteNotionSignInRequest,
+                output=CompleteNotionSignInResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

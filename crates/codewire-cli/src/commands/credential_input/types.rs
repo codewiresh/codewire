@@ -56,8 +56,8 @@ pub(crate) struct CredentialAddArgs {
 
 /// Org-gated hosted assistant-channel credential types enrolled through the
 /// dashboard rather than `cw credentials add`/`connect` (#6875).
-pub(in crate::commands) const DASHBOARD_ONLY_CREDENTIAL_WORDS: [&str; 4] =
-    ["gmail", "slack", "linq", "blooio"];
+pub(in crate::commands) const DASHBOARD_ONLY_CREDENTIAL_WORDS: [&str; 6] =
+    ["gmail", "slack", "linq", "blooio", "sendblue", "notion"];
 
 /// Whether `row` is enrolled through `cw credentials` on the CLI.
 pub(in crate::commands) fn is_cli_credential_type(row: &CredentialType) -> bool {

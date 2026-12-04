@@ -14,13 +14,14 @@ use super::{
     terminal::{canonical_environment_id, terminal_path},
 };
 use crate::{
+    assistant_channels_connect::{self, InboundChannelsView},
     environment_connect, environment_sources,
     error::WebError,
     network_policies_connect,
     response::{error_page, login_redirect, render_template},
     security::csrf_cookie_value,
     state::AppState,
-    templates::SandboxSettingsTemplate,
+    templates::{SandboxInboundChannelsTemplate, SandboxSettingsTemplate},
 };
 
 pub(super) async fn fragment(
@@ -129,6 +130,125 @@ pub(super) async fn update_network_policy(
         Ok(()) => mutation_redirect(path, "network-policy-updated", "", &headers),
         Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
         Err(_) => mutation_redirect(path, "", "network-policy-change-failed", &headers),
+    }
+}
+
+pub(super) async fn inbound_channels_fragment(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &path).await {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    if !organization.assistant_channels {
+        return error_page(WebError::Forbidden);
+    }
+    let channels = match assistant_channels_connect::get_environment_inbound_channels(
+        &state,
+        cookie,
+        &organization.id,
+        &environment_id,
+    )
+    .await
+    {
+        Ok(channels) => channels,
+        Err(_) => InboundChannelsView::disabled_default(environment_id.clone()),
+    };
+    render_template(
+        StatusCode::OK,
+        SandboxInboundChannelsTemplate {
+            organization: &organization,
+            environment_id: &environment_id,
+            channels: &channels,
+            csrf_token: csrf_cookie_value(&headers).unwrap_or_default(),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct InboundChannelsSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    wake_on_event: Option<String>,
+    #[serde(default)]
+    gmail_enabled: Option<String>,
+    #[serde(default)]
+    gmail_filter: String,
+    #[serde(default)]
+    slack_enabled: Option<String>,
+    #[serde(default)]
+    slack_channel_ids: String,
+    #[serde(default)]
+    messaging_enabled: Option<String>,
+    #[serde(default)]
+    messaging_allowed_senders: String,
+    #[serde(default)]
+    messaging_webhook_secret: String,
+}
+
+pub(super) async fn update_inbound_channels(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<InboundChannelsSubmission>,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    if !organization.assistant_channels {
+        return error_page(WebError::Forbidden);
+    }
+    let view = InboundChannelsView {
+        environment_id: environment_id.clone(),
+        enabled: form.enabled.is_some(),
+        agent: if form.agent.is_empty() {
+            "claude".to_owned()
+        } else {
+            form.agent
+        },
+        wake_on_event: form.wake_on_event.is_some(),
+        gmail_enabled: form.gmail_enabled.is_some(),
+        gmail_filter: form.gmail_filter,
+        slack_enabled: form.slack_enabled.is_some(),
+        slack_channel_ids: form.slack_channel_ids,
+        messaging_enabled: form.messaging_enabled.is_some(),
+        messaging_allowed_senders: form.messaging_allowed_senders,
+        messaging_webhook_path: String::new(),
+        messaging_webhook_secret_configured: false,
+    };
+    match assistant_channels_connect::set_environment_inbound_channels(
+        &state,
+        cookie,
+        &organization.id,
+        &view,
+        &form.messaging_webhook_secret,
+    )
+    .await
+    {
+        Ok(_) => mutation_redirect(path, "inbound-channels-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(_) => mutation_redirect(path, "", "inbound-channels-change-failed", &headers),
     }
 }
 
@@ -374,5 +494,70 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(format!("/login?return_to=%2Fsynthetic%2F{ENV_ID}%2F").as_str())
         );
+    }
+
+    #[test]
+    fn sandbox_settings_gates_inbound_channels_on_org_flag() {
+        let mut organization = OrganizationContext {
+            id: ORG.into(),
+            name: "Synthetic".into(),
+            slug: "synthetic".into(),
+            can_admin: true,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            cloud_activation_pending: false,
+            assistant_channels: false,
+            tailscale: false,
+            environments_url: "/synthetic/".into(),
+            presets_url: "/synthetic/presets/".into(),
+            secrets_url: "/synthetic/secrets/".into(),
+            api_keys_url: "/synthetic/api-keys/".into(),
+            members_url: "/synthetic/members/".into(),
+            billing_url: "/synthetic/billing/".into(),
+        };
+        let disabled_html = SandboxSettingsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            editor: None,
+            network_selection: "hosted-default",
+            network_policies: None,
+            tailscale: None,
+            tailscale_connections: None,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("sandbox settings template");
+        assert!(!disabled_html.contains("data-workspace-detail=\"inbound-channels\""));
+        assert!(!disabled_html.contains("_fragments/inbound-channels"));
+
+        organization.assistant_channels = true;
+        let enabled_html = SandboxSettingsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            editor: None,
+            network_selection: "hosted-default",
+            network_policies: None,
+            tailscale: None,
+            tailscale_connections: None,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("sandbox settings template");
+        assert!(enabled_html.contains("data-workspace-detail=\"inbound-channels\""));
+        assert!(enabled_html.contains("_fragments/inbound-channels"));
+
+        let fragment_html = crate::templates::SandboxInboundChannelsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            channels: &crate::assistant_channels_connect::InboundChannelsView::disabled_default(
+                ENV_ID.to_owned(),
+            ),
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("inbound channels fragment template");
+        assert!(fragment_html.contains("Enable inbound channels for this Sandbox"));
+        assert!(fragment_html.contains("cw-checkbox"));
     }
 }

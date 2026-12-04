@@ -1,0 +1,32 @@
+<form class="cw-form" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/inbound-channels">
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <p class="cw-field-help">Off by default. Only this Sandbox receives inbound events when enabled, and replies stay mapped 1-to-1 to the originating thread.</p>
+  <div class="cw-field">
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="1"{% if channels.enabled %} checked{% endif %}> Enable inbound channels for this Sandbox</label>
+  </div>
+  <div class="cw-field">
+    <label class="cw-label" for="edit-inbound-agent">Agent</label>
+    <select class="cw-select" id="edit-inbound-agent" name="agent">
+      <option value="claude"{% if channels.agent == "claude" %} selected{% endif %}>Claude Code</option>
+      <option value="codex"{% if channels.agent == "codex" %} selected{% endif %}>Codex</option>
+      <option value="agy"{% if channels.agent == "agy" %} selected{% endif %}>Antigravity</option>
+    </select>
+  </div>
+  <div class="cw-field">
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="wake_on_event" value="1"{% if channels.wake_on_event %} checked{% endif %}> Wake stopped or hibernated Sandbox on incoming message</label>
+  </div>
+  <div class="cw-field">
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="gmail_enabled" value="1"{% if channels.gmail_enabled %} checked{% endif %}> Gmail</label>
+    <input class="cw-input" id="edit-inbound-gmail-filter" name="gmail_filter" value="{{ channels.gmail_filter }}" placeholder="Optional inbox filter (e.g. label:assistant)">
+  </div>
+  <div class="cw-field">
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="slack_enabled" value="1"{% if channels.slack_enabled %} checked{% endif %}> Slack</label>
+    <input class="cw-input" id="edit-inbound-slack-channels" name="slack_channel_ids" value="{{ channels.slack_channel_ids }}" placeholder="Optional channel IDs (e.g. C01234567)">
+  </div>
+  <div class="cw-field">
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="messaging_enabled" value="1"{% if channels.messaging_enabled %} checked{% endif %}> iMessage / SMS (Sendblue)</label>
+    <textarea class="cw-textarea" id="edit-inbound-messaging-senders" name="messaging_allowed_senders" rows="2" placeholder="Required E.164 phone number (+15551234567)">{{ channels.messaging_allowed_senders }}</textarea>
+    <p class="cw-field-help">Fail-closed: only messages from numbers in this allowlist can wake or prompt this Sandbox.</p>
+  </div>
+  <button class="cw-button cw-button--accent cw-button--pill" type="submit">Save inbound channels</button>
+</form>

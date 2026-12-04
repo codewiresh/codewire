@@ -89,6 +89,12 @@ const (
 	// CredentialMutationServiceCompleteSlackSignInProcedure is the fully-qualified name of the
 	// CredentialMutationService's CompleteSlackSignIn RPC.
 	CredentialMutationServiceCompleteSlackSignInProcedure = "/codewire.v1.CredentialMutationService/CompleteSlackSignIn"
+	// CredentialMutationServiceStartNotionSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's StartNotionSignIn RPC.
+	CredentialMutationServiceStartNotionSignInProcedure = "/codewire.v1.CredentialMutationService/StartNotionSignIn"
+	// CredentialMutationServiceCompleteNotionSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's CompleteNotionSignIn RPC.
+	CredentialMutationServiceCompleteNotionSignInProcedure = "/codewire.v1.CredentialMutationService/CompleteNotionSignIn"
 	// CredentialMutationServiceAddMessagingCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddMessagingCredential RPC.
 	CredentialMutationServiceAddMessagingCredentialProcedure = "/codewire.v1.CredentialMutationService/AddMessagingCredential"
@@ -380,6 +386,9 @@ type CredentialMutationServiceClient interface {
 	// Slack OAuth v2 sign-in for assistant channels (#6875).
 	StartSlackSignIn(context.Context, *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error)
 	CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error)
+	// Notion OAuth 2.0 sign-in for assistant channels (#6875).
+	StartNotionSignIn(context.Context, *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error)
+	CompleteNotionSignIn(context.Context, *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error)
 	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
 	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
@@ -480,6 +489,18 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteSlackSignIn")),
 			connect.WithClientOptions(opts...),
 		),
+		startNotionSignIn: connect.NewClient[v1.StartNotionSignInRequest, v1.StartNotionSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceStartNotionSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("StartNotionSignIn")),
+			connect.WithClientOptions(opts...),
+		),
+		completeNotionSignIn: connect.NewClient[v1.CompleteNotionSignInRequest, v1.CompleteNotionSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceCompleteNotionSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteNotionSignIn")),
+			connect.WithClientOptions(opts...),
+		),
 		addMessagingCredential: connect.NewClient[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse](
 			httpClient,
 			baseURL+CredentialMutationServiceAddMessagingCredentialProcedure,
@@ -540,6 +561,8 @@ type credentialMutationServiceClient struct {
 	completeGmailSignIn                  *connect.Client[v1.CompleteGmailSignInRequest, v1.CompleteGmailSignInResponse]
 	startSlackSignIn                     *connect.Client[v1.StartSlackSignInRequest, v1.StartSlackSignInResponse]
 	completeSlackSignIn                  *connect.Client[v1.CompleteSlackSignInRequest, v1.CompleteSlackSignInResponse]
+	startNotionSignIn                    *connect.Client[v1.StartNotionSignInRequest, v1.StartNotionSignInResponse]
+	completeNotionSignIn                 *connect.Client[v1.CompleteNotionSignInRequest, v1.CompleteNotionSignInResponse]
 	addMessagingCredential               *connect.Client[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse]
 	renameCredential                     *connect.Client[v1.RenameCredentialRequest, v1.RenameCredentialResponse]
 	rotateApiKeyCredential               *connect.Client[v1.RotateApiKeyCredentialRequest, v1.RotateApiKeyCredentialResponse]
@@ -614,6 +637,16 @@ func (c *credentialMutationServiceClient) StartSlackSignIn(ctx context.Context, 
 // CompleteSlackSignIn calls codewire.v1.CredentialMutationService.CompleteSlackSignIn.
 func (c *credentialMutationServiceClient) CompleteSlackSignIn(ctx context.Context, req *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error) {
 	return c.completeSlackSignIn.CallUnary(ctx, req)
+}
+
+// StartNotionSignIn calls codewire.v1.CredentialMutationService.StartNotionSignIn.
+func (c *credentialMutationServiceClient) StartNotionSignIn(ctx context.Context, req *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error) {
+	return c.startNotionSignIn.CallUnary(ctx, req)
+}
+
+// CompleteNotionSignIn calls codewire.v1.CredentialMutationService.CompleteNotionSignIn.
+func (c *credentialMutationServiceClient) CompleteNotionSignIn(ctx context.Context, req *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error) {
+	return c.completeNotionSignIn.CallUnary(ctx, req)
 }
 
 // AddMessagingCredential calls codewire.v1.CredentialMutationService.AddMessagingCredential.
@@ -707,6 +740,9 @@ type CredentialMutationServiceHandler interface {
 	// Slack OAuth v2 sign-in for assistant channels (#6875).
 	StartSlackSignIn(context.Context, *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error)
 	CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error)
+	// Notion OAuth 2.0 sign-in for assistant channels (#6875).
+	StartNotionSignIn(context.Context, *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error)
+	CompleteNotionSignIn(context.Context, *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error)
 	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
 	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
@@ -803,6 +839,18 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteSlackSignIn")),
 		connect.WithHandlerOptions(opts...),
 	)
+	credentialMutationServiceStartNotionSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceStartNotionSignInProcedure,
+		svc.StartNotionSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("StartNotionSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceCompleteNotionSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceCompleteNotionSignInProcedure,
+		svc.CompleteNotionSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteNotionSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
 	credentialMutationServiceAddMessagingCredentialHandler := connect.NewUnaryHandler(
 		CredentialMutationServiceAddMessagingCredentialProcedure,
 		svc.AddMessagingCredential,
@@ -873,6 +921,10 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceStartSlackSignInHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceCompleteSlackSignInProcedure:
 			credentialMutationServiceCompleteSlackSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceStartNotionSignInProcedure:
+			credentialMutationServiceStartNotionSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceCompleteNotionSignInProcedure:
+			credentialMutationServiceCompleteNotionSignInHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddMessagingCredentialProcedure:
 			credentialMutationServiceAddMessagingCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRenameCredentialProcedure:
@@ -946,6 +998,14 @@ func (UnimplementedCredentialMutationServiceHandler) StartSlackSignIn(context.Co
 
 func (UnimplementedCredentialMutationServiceHandler) CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.CompleteSlackSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) StartNotionSignIn(context.Context, *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.StartNotionSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) CompleteNotionSignIn(context.Context, *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.CompleteNotionSignIn is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {

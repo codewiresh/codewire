@@ -12,8 +12,9 @@ use std::net::Ipv6Addr;
 use axum::http::{HeaderMap, Method, Uri, header::HOST, uri::Authority};
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
-    ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST, LINQ_API_HOST,
-    Refusal, SLACK_API_HOST, Unforwarded,
+    ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
+    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, NOTION_API_HOST, Refusal,
+    SENDBLUE_API_HOST, SLACK_API_HOST, Unforwarded,
 };
 
 pub use codewire_access::{
@@ -166,10 +167,14 @@ pub fn intercepted_host_route(host: &str) -> Option<(&'static str, &'static str)
             Some(("antigravity", "antigravity-api"))
         }
         ANTIGRAVITY_OAUTH_HOST => Some(("antigravity", "antigravity-oauth-token")),
-        GMAIL_API_HOST => Some(("gmail", "gmail-api")),
+        GMAIL_API_HOST | GOOGLE_DOCS_API_HOST | GOOGLE_SHEETS_API_HOST => {
+            Some(("gmail", "gmail-api"))
+        }
         SLACK_API_HOST => Some(("slack", "slack-api")),
         LINQ_API_HOST => Some(("messaging", "linq-api")),
         BLOOIO_API_HOST => Some(("messaging", "blooio-api")),
+        SENDBLUE_API_HOST => Some(("messaging", "sendblue-api")),
+        NOTION_API_HOST => Some(("notion", "notion-api")),
         _ => None,
     }
 }

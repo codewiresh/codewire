@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Codewire Gmail & Google Calendar helper CLI.
+
+Uses CODEWIRE_GMAIL_TOKEN (an opaque placeholder swapped for the real OAuth
+access token outside the Sandbox at Codewire's TLS front door). Never prints
+the token value.
+"""
+
+import argparse
+import base64
+import datetime
+import email.message
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+CALENDAR_BASE = "https://www.googleapis.com/calendar/v3/calendars/primary"
+
+
+def _token() -> str:
+    tok = os.environ.get("CODEWIRE_GMAIL_TOKEN", "").strip()
+    if not tok:
+        sys.stderr.write(
+            "cw-gmail: CODEWIRE_GMAIL_TOKEN is not set. Attach a Gmail credential to this Sandbox.\n"
+        )
+        sys.exit(2)
+    return tok
+
+
+def _request(method: str, url: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {_token()}",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"cw-gmail: HTTP {exc.code}: {detail}\n")
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        sys.stderr.write(f"cw-gmail: network error: {exc.reason}\n")
+        sys.exit(1)
+
+
+def _decode_b64url(data: str) -> str:
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+
+
+def _extract_body(payload: dict) -> str:
+    mime = payload.get("mimeType", "")
+    body_data = payload.get("body", {}).get("data")
+    if mime == "text/plain" and body_data:
+        return _decode_b64url(body_data)
+    for part in payload.get("parts", []) or []:
+        text = _extract_body(part)
+        if text:
+            return text
+    if body_data:
+        return _decode_b64url(body_data)
+    return ""
+
+
+def _build_raw_mime(to_addr: str, subject: str, body: str, reply_to_msg: str | None = None) -> str:
+    msg = email.message.EmailMessage()
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    if reply_to_msg:
+        msg["In-Reply-To"] = reply_to_msg
+        msg["References"] = reply_to_msg
+    msg.set_content(body)
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    params = {"maxResults": str(args.max)}
+    if args.query:
+        params["q"] = args.query
+    url = f"{GMAIL_BASE}/messages?{urllib.parse.urlencode(params)}"
+    resp = _request("GET", url)
+    messages = resp.get("messages", []) or []
+    results = []
+    for item in messages:
+        msg_id = item.get("id", "")
+        if not msg_id:
+            continue
+        meta = _request(
+            "GET",
+            f"{GMAIL_BASE}/messages/{urllib.parse.quote(msg_id, safe='')}?format=metadata"
+            "&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date",
+        )
+        headers = {
+            h.get("name", "").lower(): h.get("value", "")
+            for h in meta.get("payload", {}).get("headers", []) or []
+        }
+        results.append(
+            {
+                "id": msg_id,
+                "threadId": meta.get("threadId", ""),
+                "from": headers.get("from", ""),
+                "subject": headers.get("subject", ""),
+                "date": headers.get("date", ""),
+                "snippet": meta.get("snippet", ""),
+            }
+        )
+    print(json.dumps({"messages": results}, indent=2))
+
+
+def cmd_read(args: argparse.Namespace) -> None:
+    msg_id = urllib.parse.quote(args.message_id, safe="")
+    meta = _request("GET", f"{GMAIL_BASE}/messages/{msg_id}?format=full")
+    payload = meta.get("payload", {}) or {}
+    headers = {
+        h.get("name", "").lower(): h.get("value", "")
+        for h in payload.get("headers", []) or []
+    }
+    output = {
+        "id": meta.get("id", ""),
+        "threadId": meta.get("threadId", ""),
+        "from": headers.get("from", ""),
+        "to": headers.get("to", ""),
+        "subject": headers.get("subject", ""),
+        "date": headers.get("date", ""),
+        "messageIdHeader": headers.get("message-id", ""),
+        "body": _extract_body(payload),
+    }
+    print(json.dumps(output, indent=2))
+
+
+def cmd_draft(args: argparse.Namespace) -> None:
+    message: dict = {"raw": _build_raw_mime(args.to, args.subject, args.body, args.in_reply_to)}
+    if args.thread:
+        message["threadId"] = args.thread
+    resp = _request("POST", f"{GMAIL_BASE}/drafts", {"message": message})
+    print(json.dumps(resp, indent=2))
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    message: dict = {"raw": _build_raw_mime(args.to, args.subject, args.body, args.in_reply_to)}
+    if args.thread:
+        message["threadId"] = args.thread
+    resp = _request("POST", f"{GMAIL_BASE}/messages/send", message)
+    print(json.dumps(resp, indent=2))
+
+
+def cmd_calendar_list(args: argparse.Namespace) -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    end = now + datetime.timedelta(days=args.days)
+    params = urllib.parse.urlencode(
+        {
+            "timeMin": now.isoformat(),
+            "timeMax": end.isoformat(),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": str(args.max),
+        }
+    )
+    resp = _request("GET", f"{CALENDAR_BASE}/events?{params}")
+    events = [
+        {
+            "id": e.get("id", ""),
+            "summary": e.get("summary", ""),
+            "start": e.get("start", {}),
+            "end": e.get("end", {}),
+            "location": e.get("location", ""),
+            "description": e.get("description", ""),
+        }
+        for e in resp.get("items", []) or []
+    ]
+    print(json.dumps({"events": events}, indent=2))
+
+
+def cmd_calendar_create(args: argparse.Namespace) -> None:
+    payload: dict = {
+        "summary": args.summary,
+        "start": {"dateTime": args.start},
+        "end": {"dateTime": args.end},
+    }
+    if args.description:
+        payload["description"] = args.description
+    if args.attendee:
+        payload["attendees"] = [{"email": addr} for addr in args.attendee]
+    resp = _request("POST", f"{CALENDAR_BASE}/events", payload)
+    print(json.dumps(resp, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="cw-gmail", description="Codewire Gmail & Calendar CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="Search or list Gmail messages")
+    p_list.add_argument("--query", "-q", default="", help="Gmail search query (e.g. is:unread)")
+    p_list.add_argument("--max", type=int, default=10, help="Maximum messages to return")
+    p_list.set_defaults(func=cmd_list)
+
+    p_read = sub.add_parser("read", help="Read a Gmail message by ID")
+    p_read.add_argument("message_id", help="Gmail message ID")
+    p_read.set_defaults(func=cmd_read)
+
+    p_draft = sub.add_parser("draft", help="Create a Gmail draft (allowed in read_draft mode)")
+    p_draft.add_argument("--to", required=True, help="Recipient email address")
+    p_draft.add_argument("--subject", required=True, help="Email subject")
+    p_draft.add_argument("--body", required=True, help="Plain-text body")
+    p_draft.add_argument("--thread", default="", help="Optional Gmail threadId to reply in")
+    p_draft.add_argument("--in-reply-to", default="", help="Optional RFC 5322 Message-ID header")
+    p_draft.set_defaults(func=cmd_draft)
+
+    p_send = sub.add_parser("send", help="Send an email (requires read_draft_send access mode)")
+    p_send.add_argument("--to", required=True, help="Recipient email address")
+    p_send.add_argument("--subject", required=True, help="Email subject")
+    p_send.add_argument("--body", required=True, help="Plain-text body")
+    p_send.add_argument("--thread", default="", help="Optional Gmail threadId to reply in")
+    p_send.add_argument("--in-reply-to", default="", help="Optional RFC 5322 Message-ID header")
+    p_send.set_defaults(func=cmd_send)
+
+    p_cal = sub.add_parser("calendar", help="Google Calendar operations")
+    cal_sub = p_cal.add_subparsers(dest="cal_command", required=True)
+
+    p_cal_list = cal_sub.add_parser("list", help="List upcoming Calendar events")
+    p_cal_list.add_argument("--days", type=int, default=7, help="Lookahead window in days")
+    p_cal_list.add_argument("--max", type=int, default=20, help="Maximum events to return")
+    p_cal_list.set_defaults(func=cmd_calendar_list)
+
+    p_cal_create = cal_sub.add_parser("create", help="Create a Calendar event")
+    p_cal_create.add_argument("--summary", required=True, help="Event title")
+    p_cal_create.add_argument("--start", required=True, help="RFC3339 start timestamp")
+    p_cal_create.add_argument("--end", required=True, help="RFC3339 end timestamp")
+    p_cal_create.add_argument("--description", default="", help="Optional description")
+    p_cal_create.add_argument("--attendee", action="append", default=[], help="Attendee email")
+    p_cal_create.set_defaults(func=cmd_calendar_create)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -68,6 +68,14 @@ def assert_credential_service(
             "name: CREDENTIAL_GITHUB_APP_CLIENT_ID valueFrom: secretKeyRef: key: client-id name: codewire-github-app-authorization optional: true",
             "name: CREDENTIAL_GITHUB_APP_CLIENT_SECRET valueFrom: secretKeyRef: key: client-secret name: codewire-github-app-authorization optional: true",
             "name: CREDENTIAL_GITHUB_APP_SLUG valueFrom: secretKeyRef: key: slug name: codewire-github-app-authorization optional: true",
+            "name: CREDENTIAL_GMAIL_OAUTH_CLIENT_ID valueFrom: secretKeyRef: key: CREDENTIAL_GMAIL_OAUTH_CLIENT_ID name: codewire-credential-assistant-channels optional: true",
+            "name: CREDENTIAL_GMAIL_OAUTH_CLIENT_SECRET valueFrom: secretKeyRef: key: CREDENTIAL_GMAIL_OAUTH_CLIENT_SECRET name: codewire-credential-assistant-channels optional: true",
+            "name: CREDENTIAL_SLACK_OAUTH_CLIENT_ID valueFrom: secretKeyRef: key: CREDENTIAL_SLACK_OAUTH_CLIENT_ID name: codewire-credential-assistant-channels optional: true",
+            "name: CREDENTIAL_SLACK_OAUTH_CLIENT_SECRET valueFrom: secretKeyRef: key: CREDENTIAL_SLACK_OAUTH_CLIENT_SECRET name: codewire-credential-assistant-channels optional: true",
+            "name: CREDENTIAL_NOTION_OAUTH_CLIENT_ID valueFrom: secretKeyRef: key: CREDENTIAL_NOTION_OAUTH_CLIENT_ID name: codewire-credential-assistant-channels optional: true",
+            "name: CREDENTIAL_NOTION_OAUTH_CLIENT_SECRET valueFrom: secretKeyRef: key: CREDENTIAL_NOTION_OAUTH_CLIENT_SECRET name: codewire-credential-assistant-channels optional: true",
+            "name: CODEWIRE_SENDBLUE_API_KEY_ID valueFrom: secretKeyRef: key: CODEWIRE_SENDBLUE_API_KEY_ID name: codewire-credential-assistant-channels optional: true",
+            "name: CODEWIRE_SENDBLUE_API_SECRET_KEY valueFrom: secretKeyRef: key: CODEWIRE_SENDBLUE_API_SECRET_KEY name: codewire-credential-assistant-channels optional: true",
             "name: CREDENTIAL_RUNTIME_DIR value: /run/codewire-credentials",
             "name: broker-tls secret: defaultMode: 288 secretName: codewire-credential-broker-tls",
             "emptyDir: medium: Memory sizeLimit: 64Mi name: enrollment-runtime",
@@ -82,7 +90,7 @@ def assert_credential_service(
                           "CREDENTIAL_CODEX_EXECUTABLE", "CREDENTIAL_GITHUB_EXECUTABLE"]:
             if forbidden in shape:
                 failures.append(f"{label}: isolated credential Deployment contains {forbidden}")
-        if (shape.count("secretKeyRef:") != 4 or shape.count("secretName:") != 1
+        if (shape.count("secretKeyRef:") != 12 or shape.count("secretName:") != 1
                 or "SESSION_SECRET" in shape or "PGPASSWORD" in shape):
             failures.append(f"{label}: isolated credential Deployment has an unexpected secret input")
     if service and compact(top_level_block(service, "spec")) != (

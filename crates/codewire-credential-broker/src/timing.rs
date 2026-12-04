@@ -380,6 +380,7 @@ pub(crate) fn slot_label(slot: &str) -> &'static str {
         "gmail" => "gmail",
         "slack" => "slack",
         "messaging" => "messaging",
+        "notion" => "notion",
         _ => "invalid",
     }
 }
@@ -399,6 +400,8 @@ pub(crate) fn route_label(route: &str) -> &'static str {
         "slack-api" => "slack-api",
         "linq-api" => "linq-api",
         "blooio-api" => "blooio-api",
+        "sendblue-api" => "sendblue-api",
+        "notion-api" => "notion-api",
         _ => "invalid",
     }
 }
@@ -994,6 +997,8 @@ pub(crate) mod tests {
             "slack-api",
             "linq-api",
             "blooio-api",
+            "sendblue-api",
+            "notion-api",
         ] {
             assert_eq!(route_label(route), route);
         }

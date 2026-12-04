@@ -84,19 +84,34 @@ pub const ANTIGRAVITY_HOSTS: [&str; 4] = [
 ];
 /// Gmail REST API host (`gmail.googleapis.com`), front-door-only (#6875).
 pub const GMAIL_API_HOST: &str = "gmail.googleapis.com";
-/// Google Calendar REST API host (`www.googleapis.com`), used only on
-/// `/calendar/v3/...` when the `gmail` slot has calendar access enabled (#6875).
+/// Google Calendar & Drive REST API host (`www.googleapis.com`), used only on
+/// `/calendar/v3/...` (when Calendar is enabled) and `/drive/v3/...` /
+/// `/upload/drive/v3/...` (when Drive/Docs/Sheets is enabled) (#6875).
 pub const GMAIL_CALENDAR_HOST: &str = "www.googleapis.com";
-/// Front-door hosts served for a Gmail assistant channel credential (#6875).
-pub const GMAIL_HOSTS: [&str; 2] = [GMAIL_API_HOST, GMAIL_CALENDAR_HOST];
+/// Google Docs REST API host (`docs.googleapis.com`), front-door-only (#6875).
+pub const GOOGLE_DOCS_API_HOST: &str = "docs.googleapis.com";
+/// Google Sheets REST API host (`sheets.googleapis.com`), front-door-only (#6875).
+pub const GOOGLE_SHEETS_API_HOST: &str = "sheets.googleapis.com";
+/// Front-door hosts served for a Google Workspace (Gmail, Calendar, Drive,
+/// Docs, Sheets) assistant channel credential (#6875).
+pub const GMAIL_HOSTS: [&str; 4] = [
+    GMAIL_API_HOST,
+    GMAIL_CALENDAR_HOST,
+    GOOGLE_DOCS_API_HOST,
+    GOOGLE_SHEETS_API_HOST,
+];
 /// Slack Web API host (`slack.com`), front-door-only (#6875).
 pub const SLACK_API_HOST: &str = "slack.com";
 /// Linq iMessage/SMS API host (`api.linqapp.com`), front-door-only (#6875).
 pub const LINQ_API_HOST: &str = "api.linqapp.com";
 /// Blooio iMessage/SMS API host (`api.blooio.com`), front-door-only (#6875).
 pub const BLOOIO_API_HOST: &str = "api.blooio.com";
+/// Sendblue iMessage/SMS API host (`api.sendblue.com`), front-door-only (#6875).
+pub const SENDBLUE_API_HOST: &str = "api.sendblue.com";
 /// Front-door hosts served when the `messaging` slot is selected (#6875).
-pub const MESSAGING_HOSTS: [&str; 2] = [LINQ_API_HOST, BLOOIO_API_HOST];
+pub const MESSAGING_HOSTS: [&str; 3] = [LINQ_API_HOST, BLOOIO_API_HOST, SENDBLUE_API_HOST];
+/// Notion REST API host (`api.notion.com`), front-door-only (#6875).
+pub const NOTION_API_HOST: &str = "api.notion.com";
 /// Whether GitHub's hosts are served at all. On: a placeholder sent outside
 /// GitHub's route is refused on that route (#5087, #5149), and both
 /// placements deliver the `github` slot's placeholder and trust (#4001). A
@@ -207,6 +222,9 @@ pub fn front_door_hosts(clients: ManagedCredentialClients) -> Vec<FrontDoorHost>
     if clients.contains(ManagedCredentialClient::Messaging) {
         hosts.extend(MESSAGING_HOSTS.map(exact));
     }
+    if clients.contains(ManagedCredentialClient::Notion) {
+        hosts.push(exact(NOTION_API_HOST));
+    }
     hosts
 }
 
@@ -254,6 +272,13 @@ pub fn binds_messaging(clients: ManagedCredentialClients) -> bool {
         .any(|host| MESSAGING_HOSTS.contains(&host.host))
 }
 
+/// Whether the front door serves Notion's API host for `clients` (#6875).
+pub fn binds_notion(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| host.host == NOTION_API_HOST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +309,7 @@ mod tests {
             "gmail",
             "slack",
             "messaging",
+            "notion",
         ];
         let mut selections = Vec::new();
         for bits in 0..(1_u16 << slots.len()) {

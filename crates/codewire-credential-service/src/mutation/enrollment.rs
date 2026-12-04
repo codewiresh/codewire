@@ -2,6 +2,7 @@
 
 use codewire_access::CredentialAuthKind;
 use codewire_credential_broker::provider_oauth::gmail::GmailOAuthImport;
+use codewire_credential_broker::provider_oauth::notion::NotionOAuthImport;
 use codewire_credential_broker::provider_oauth::slack::SlackOAuthImport;
 use codewire_credential_broker::{
     AntigravityOAuthImport, ClaudeOAuthImport, CodexOAuthImport, GitHubAppAuthorizationImport,
@@ -19,6 +20,7 @@ pub(super) enum Completed {
     Antigravity(Option<AntigravityOAuthImport>),
     Gmail(Option<GmailOAuthImport>),
     Slack(Option<SlackOAuthImport>),
+    Notion(Option<NotionOAuthImport>),
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +39,7 @@ impl Completed {
             Self::Antigravity(_) => "google",
             Self::Gmail(_) => "gmail",
             Self::Slack(_) => "slack",
+            Self::Notion(_) => "notion",
         }
     }
 
@@ -47,7 +50,8 @@ impl Completed {
             | Self::GithubApp(_)
             | Self::Antigravity(_)
             | Self::Gmail(_)
-            | Self::Slack(_) => CredentialAuthKind::OAuth,
+            | Self::Slack(_)
+            | Self::Notion(_) => CredentialAuthKind::OAuth,
             Self::Claude(_) => CredentialAuthKind::ClaudeSignIn,
         }
     }
@@ -76,6 +80,12 @@ impl Completed {
                 (zeroize::Zeroizing::new(encoded), import.account_hint)
             }
             Self::Slack(value) => {
+                let import = value.take().ok_or(Error::EnrollmentFailed)?;
+                let encoded =
+                    serde_json::to_vec(&import.tokens).map_err(|_| Error::EnrollmentFailed)?;
+                (zeroize::Zeroizing::new(encoded), import.account_hint)
+            }
+            Self::Notion(value) => {
                 let import = value.take().ok_or(Error::EnrollmentFailed)?;
                 let encoded =
                     serde_json::to_vec(&import.tokens).map_err(|_| Error::EnrollmentFailed)?;

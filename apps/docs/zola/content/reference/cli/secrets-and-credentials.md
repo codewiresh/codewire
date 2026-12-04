@@ -123,7 +123,9 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
 | `gmail` | Gmail: Google OAuth sign-in; defaults to read and draft at the front door |
 | `slack` | Slack: Slack OAuth v2 sign-in |
+| `notion` | Notion: Notion OAuth 2.0 sign-in |
 | `linq`, `blooio` | API key from stdin |
+| `sendblue` | API key or 1-click pairing |
 
 <!-- /credential-types -->
 

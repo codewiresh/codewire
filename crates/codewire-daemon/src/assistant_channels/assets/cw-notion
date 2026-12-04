@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Codewire Notion REST API helper CLI.
+
+Uses CODEWIRE_NOTION_TOKEN (an opaque placeholder swapped for the real Notion
+OAuth 2.0 access token outside the Sandbox at Codewire's TLS front door).
+Never prints the token value.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+NOTION_BASE = "https://api.notion.com/v1"
+NOTION_VERSION = "2022-06-28"
+
+
+def _token() -> str:
+    tok = os.environ.get("CODEWIRE_NOTION_TOKEN", "").strip()
+    if not tok:
+        sys.stderr.write(
+            "cw-notion: CODEWIRE_NOTION_TOKEN is not set. Attach a Notion credential to this Sandbox.\n"
+        )
+        sys.exit(2)
+    return tok
+
+
+def _request(method: str, path: str, body: dict | None = None) -> dict:
+    url = f"{NOTION_BASE}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {_token()}",
+        "Notion-Version": NOTION_VERSION,
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"cw-notion: HTTP {exc.code}: {detail}\n")
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        sys.stderr.write(f"cw-notion: network error: {exc.reason}\n")
+        sys.exit(1)
+
+
+def _rich_text_plain(items: list) -> str:
+    return "".join(item.get("plain_text", "") for item in (items or []))
+
+
+def _page_title(obj: dict) -> str:
+    props = obj.get("properties") or {}
+    for prop in props.values():
+        if isinstance(prop, dict) and prop.get("type") == "title":
+            return _rich_text_plain(prop.get("title", []))
+    if "title" in obj and isinstance(obj["title"], list):
+        return _rich_text_plain(obj["title"])
+    return ""
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    body: dict = {"page_size": args.limit}
+    if args.query:
+        body["query"] = args.query
+    if args.filter:
+        body["filter"] = {"property": "object", "value": args.filter}
+    resp = _request("POST", "/search", body)
+    results = [
+        {
+            "id": item.get("id", ""),
+            "object": item.get("object", ""),
+            "title": _page_title(item),
+            "url": item.get("url", ""),
+            "last_edited_time": item.get("last_edited_time", ""),
+        }
+        for item in resp.get("results", []) or []
+    ]
+    print(json.dumps({"results": results}, indent=2))
+
+
+def cmd_page(args: argparse.Namespace) -> None:
+    page_id = urllib.parse.quote(args.page_id, safe="")
+    page = _request("GET", f"/pages/{page_id}")
+    blocks = _request("GET", f"/blocks/{page_id}/children?page_size=100")
+    lines = []
+    for block in blocks.get("results", []) or []:
+        btype = block.get("type", "")
+        bdata = block.get(btype) or {}
+        text = _rich_text_plain(bdata.get("rich_text", []))
+        if text:
+            lines.append({"type": btype, "text": text})
+    print(
+        json.dumps(
+            {
+                "id": page.get("id", ""),
+                "title": _page_title(page),
+                "url": page.get("url", ""),
+                "blocks": lines,
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_query(args: argparse.Namespace) -> None:
+    db_id = urllib.parse.quote(args.database_id, safe="")
+    body: dict = {"page_size": args.limit}
+    if args.filter_json:
+        body["filter"] = json.loads(args.filter_json)
+    resp = _request("POST", f"/databases/{db_id}/query", body)
+    rows = [
+        {
+            "id": item.get("id", ""),
+            "title": _page_title(item),
+            "url": item.get("url", ""),
+            "last_edited_time": item.get("last_edited_time", ""),
+        }
+        for item in resp.get("results", []) or []
+    ]
+    print(json.dumps({"results": rows}, indent=2))
+
+
+def cmd_create_page(args: argparse.Namespace) -> None:
+    if args.parent_database:
+        parent = {"database_id": args.parent_database}
+    elif args.parent_page:
+        parent = {"page_id": args.parent_page}
+    else:
+        sys.stderr.write("cw-notion: specify --parent-page or --parent-database\n")
+        sys.exit(2)
+    payload: dict = {
+        "parent": parent,
+        "properties": {
+            "title": {"title": [{"type": "text", "text": {"content": args.title}}]}
+        },
+    }
+    if args.body:
+        payload["children"] = [
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [{"type": "text", "text": {"content": args.body}}]
+                },
+            }
+        ]
+    resp = _request("POST", "/pages", payload)
+    print(json.dumps({"id": resp.get("id", ""), "url": resp.get("url", "")}, indent=2))
+
+
+def cmd_append(args: argparse.Namespace) -> None:
+    block_id = urllib.parse.quote(args.block_id, safe="")
+    payload = {
+        "children": [
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [{"type": "text", "text": {"content": args.text}}]
+                },
+            }
+        ]
+    }
+    resp = _request("PATCH", f"/blocks/{block_id}/children", payload)
+    print(json.dumps({"ok": True, "added": len(resp.get("results", []) or [])}, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="cw-notion", description="Codewire Notion CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_search = sub.add_parser("search", help="Search shared Notion pages and databases")
+    p_search.add_argument("--query", "-q", default="", help="Search query")
+    p_search.add_argument("--filter", choices=["page", "database"], default="", help="Filter object type")
+    p_search.add_argument("--limit", type=int, default=20, help="Maximum results")
+    p_search.set_defaults(func=cmd_search)
+
+    p_page = sub.add_parser("page", help="Read a Notion page's title and text blocks")
+    p_page.add_argument("page_id", help="Notion page ID")
+    p_page.set_defaults(func=cmd_page)
+
+    p_query = sub.add_parser("query", help="Query a Notion database")
+    p_query.add_argument("database_id", help="Notion database ID")
+    p_query.add_argument("--filter-json", default="", help="Optional Notion filter JSON")
+    p_query.add_argument("--limit", type=int, default=20, help="Maximum rows")
+    p_query.set_defaults(func=cmd_query)
+
+    p_create = sub.add_parser("create-page", help="Create a new Notion page")
+    p_create.add_argument("--parent-page", default="", help="Parent page ID")
+    p_create.add_argument("--parent-database", default="", help="Parent database ID")
+    p_create.add_argument("--title", required=True, help="Page title")
+    p_create.add_argument("--body", default="", help="Optional initial paragraph text")
+    p_create.set_defaults(func=cmd_create_page)
+
+    p_append = sub.add_parser("append", help="Append a paragraph block to a Notion page or block")
+    p_append.add_argument("block_id", help="Notion page or block ID")
+    p_append.add_argument("--text", required=True, help="Paragraph text to append")
+    p_append.set_defaults(func=cmd_append)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

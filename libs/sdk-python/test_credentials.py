@@ -101,6 +101,8 @@ class CredentialFixture:
     complete_gmail_sign_in = unsupported_mutation
     start_slack_sign_in = unsupported_mutation
     complete_slack_sign_in = unsupported_mutation
+    start_notion_sign_in = unsupported_mutation
+    complete_notion_sign_in = unsupported_mutation
     add_messaging_credential = unsupported_mutation
     rename_credential = unsupported_mutation
     rotate_api_key_credential = unsupported_mutation

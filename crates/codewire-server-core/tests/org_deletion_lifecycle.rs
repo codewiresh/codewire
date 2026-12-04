@@ -1963,6 +1963,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Plan cycle allowances go with their organization (0062, #6659).
             "billing_plan_allowances:cascade",
             "billing_top_ups:cascade",
+            // Inbound channel bindings go with their organization (0089, #6875).
+            "environment_inbound_channels:cascade",
             "environment_presets:no_action",
             "environment_quotas:no_action",
             "environment_resize_operations:cascade",
@@ -2015,10 +2017,14 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "confidential_activation_slots:cascade",
             "confidential_storage_keys:cascade",
             "environment_access:cascade",
+            // Inbound channel thread mappings and config go with their
+            // Sandbox (0089, #6875).
+            "environment_channel_threads:cascade",
             "environment_egress_records:cascade",
             // A Sandbox's identity groups and its stop go with it (0050,
             // #4663).
             "environment_identity_groups:cascade",
+            "environment_inbound_channels:cascade",
             "environment_lifecycle_journal:cascade",
             "environment_logs:cascade",
             "environment_mesh_attachments:cascade",

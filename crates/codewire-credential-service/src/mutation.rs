@@ -33,6 +33,7 @@ use codewire_credential_broker::provider_oauth::claude::ClaudeSignIn;
 use codewire_credential_broker::provider_oauth::codex::CodexDeviceLogin;
 use codewire_credential_broker::provider_oauth::github::GitHubDeviceLogin;
 use codewire_credential_broker::provider_oauth::gmail::GmailSignIn;
+use codewire_credential_broker::provider_oauth::notion::NotionSignIn;
 use codewire_credential_broker::provider_oauth::slack::SlackSignIn;
 use codewire_credential_broker::{
     CodexOAuthImport, GitHubAppAuthorizationImport, GitHubAppAuthorizationOwner,
@@ -95,6 +96,8 @@ pub enum CredentialMutationError {
     GmailOAuthNotConfigured,
     /// Slack OAuth client credentials are not configured on this server.
     SlackOAuthNotConfigured,
+    /// Notion OAuth client credentials are not configured on this server.
+    NotionOAuthNotConfigured,
 }
 
 type Error = CredentialMutationError;
@@ -107,6 +110,7 @@ struct Shared {
     antigravity_sign_in: AntigravitySignIn,
     gmail_sign_in: Option<GmailSignIn>,
     slack_sign_in: Option<SlackSignIn>,
+    notion_sign_in: Option<NotionSignIn>,
     /// Present exactly when the GitHub App is configured.
     github_login: Option<GitHubDeviceLogin>,
     github_app_authorization: Option<Arc<GitHubAppAuthorizationOwner>>,
@@ -153,6 +157,7 @@ impl CredentialMutationOwner {
                 antigravity_sign_in,
                 gmail_sign_in: None,
                 slack_sign_in: None,
+                notion_sign_in: None,
                 github_login,
                 github_app_authorization,
                 revocation: None,
@@ -188,6 +193,14 @@ impl CredentialMutationOwner {
         Arc::get_mut(&mut self.shared)
             .expect("an owner that has not served is not shared")
             .slack_sign_in = sign_in;
+        self
+    }
+
+    /// Configure Notion OAuth sign-in when server credentials are present (#6875).
+    pub fn with_notion_sign_in(mut self, sign_in: Option<NotionSignIn>) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("an owner that has not served is not shared")
+            .notion_sign_in = sign_in;
         self
     }
 

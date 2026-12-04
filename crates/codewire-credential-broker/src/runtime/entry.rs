@@ -203,13 +203,21 @@ where
             ("codex", Some(RouteHost::ChatGpt)) => self.execute_codex_swap(request, session).await,
             ("codex", Some(RouteHost::CodexToken)) => self.execute_codex_token(request).await,
             ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request).await,
-            ("gmail", Some(host @ (RouteHost::GmailApi | RouteHost::GmailCalendar))) => {
-                self.execute_gmail_swap(host, request).await
-            }
+            (
+                "gmail",
+                Some(
+                    host @ (RouteHost::GmailApi
+                    | RouteHost::GmailCalendar
+                    | RouteHost::GoogleDocs
+                    | RouteHost::GoogleSheets),
+                ),
+            ) => self.execute_gmail_swap(host, request).await,
             ("slack", Some(RouteHost::SlackApi)) => self.execute_slack_swap(request).await,
-            ("messaging", Some(host @ (RouteHost::LinqApi | RouteHost::BlooioApi))) => {
-                self.execute_messaging_swap(host, request).await
-            }
+            (
+                "messaging",
+                Some(host @ (RouteHost::LinqApi | RouteHost::BlooioApi | RouteHost::SendblueApi)),
+            ) => self.execute_messaging_swap(host, request).await,
+            ("notion", Some(RouteHost::NotionApi)) => self.execute_notion_swap(request).await,
             (
                 "antigravity",
                 Some(host @ (RouteHost::AntigravityDaily | RouteHost::AntigravityProd)),
@@ -261,7 +269,10 @@ pub(super) fn intercepted(
                 && request.route != crate::slack::ROUTE
                 && request.capability_slot != "messaging"
                 && request.route != crate::messaging::LINQ_ROUTE
-                && request.route != crate::messaging::BLOOIO_ROUTE =>
+                && request.route != crate::messaging::BLOOIO_ROUTE
+                && request.route != crate::messaging::SENDBLUE_ROUTE
+                && request.capability_slot != "notion"
+                && request.route != crate::notion::ROUTE =>
         {
             Ok((None, None))
         }

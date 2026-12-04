@@ -122,6 +122,12 @@
             <span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
+          {% if organization.assistant_channels %}
+          <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="inbound-channels">
+            <span class="cw-sandbox-section-name">Inbound channels</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Off</span>
+            <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+          </button>
+          {% endif %}
         </div>
       <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
         <div class="cw-field-label-row"><label class="cw-label" for="environment-image">Workspace image</label><span class="cw-badge" data-tone="info">Coming soon</span></div>
@@ -159,6 +165,18 @@
         </li>{% endfor %}</ul>
         <p class="cw-field-help" data-create-preview-hint>{% if form.options_loading %}Loading preview URL details…{% else if !form.preview_base_domain.is_empty() %}HTTP on each internal port opens at a preview URL like <code class="cw-preview-pattern">https://{label}-{sandbox-id-prefix}-{{ organization.slug }}.{{ form.preview_base_domain }}</code>, with the access selected above.{% else %}Preview URLs are unavailable on this deployment.{% endif %}</p>
       </section>
+      {% if organization.assistant_channels %}
+      <section class="cw-sandbox-inline" data-sandbox-detail="inbound-channels" aria-labelledby="inbound-channels-title">
+        <h3 id="inbound-channels-title" data-sandbox-detail-heading>Inbound channels</h3>
+        <p class="cw-field-help">Off by default. Opt this Sandbox in to receive verified Gmail, Slack, or iMessage/SMS events.</p>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_enabled" value="1"> Enable inbound channels for this Sandbox</label></div>
+        <div class="cw-field"><label class="cw-label" for="create-inbound-agent">Agent</label><select class="cw-select" id="create-inbound-agent" name="inbound_channels_agent"><option value="claude" selected>Claude Code</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select></div>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_wake_on_event" value="1" checked> Wake stopped or hibernated Sandbox on incoming message</label></div>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_gmail" value="1"> Gmail</label><input class="cw-input" id="create-inbound-gmail-filter" name="inbound_channels_gmail_filter" placeholder="Optional inbox filter (e.g. label:assistant)"></div>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_slack" value="1"> Slack</label><input class="cw-input" id="create-inbound-slack-channels" name="inbound_channels_slack_channels" placeholder="Optional channel IDs (e.g. C01234567)"></div>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_messaging" value="1"> iMessage / SMS</label><textarea class="cw-textarea" id="create-inbound-messaging-senders" name="inbound_channels_messaging_senders" rows="2" placeholder="Required E.164 numbers or Apple IDs (+15551234567)"></textarea><input class="cw-input" id="create-inbound-messaging-webhook-secret" name="inbound_channels_messaging_webhook_secret" type="password" autocomplete="new-password" placeholder="Optional Linq or Blooio webhook signing secret"></div>
+      </section>
+      {% endif %}
       </fieldset>
       {% if organization.can_admin && form.credit_refusal.is_none() %}
       <details class="cw-create-disclosure cw-disclosure" data-sandbox-detail="preset" hidden{% if !form.preset_error.is_empty() %} open data-sandbox-show-on-load{% endif %}>

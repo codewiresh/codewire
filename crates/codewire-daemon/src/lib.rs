@@ -8,6 +8,8 @@ mod agent_login;
 #[cfg(target_os = "linux")]
 pub mod antigravity_home;
 pub mod app_ports;
+#[cfg(unix)]
+pub(crate) mod assistant_channels;
 pub mod auth_rotation;
 #[cfg(target_os = "linux")]
 pub mod claude_home;

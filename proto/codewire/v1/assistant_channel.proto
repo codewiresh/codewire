@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+// AssistantChannelService manages per-Sandbox opt-in inbound channels for
+// Gmail, Slack, and BYO iMessage/SMS (#6875). Every RPC verifies current
+// organization membership and `organizations.assistant_channels_enabled`.
+service AssistantChannelService {
+  rpc GetEnvironmentInboundChannels(GetEnvironmentInboundChannelsRequest) returns (GetEnvironmentInboundChannelsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc SetEnvironmentInboundChannels(SetEnvironmentInboundChannelsRequest) returns (SetEnvironmentInboundChannelsResponse);
+}
+
+message EnvironmentInboundChannels {
+  string environment_id = 1;
+  bool enabled = 2;
+  // "claude" (default), "codex", or "agy".
+  string agent = 3;
+  bool wake_on_event = 4;
+  bool gmail_enabled = 5;
+  string gmail_filter = 6;
+  bool slack_enabled = 7;
+  repeated string slack_channel_ids = 8;
+  bool messaging_enabled = 9;
+  // Explicit E.164 or Apple ID sender allowlist; empty means no inbound
+  // messaging events are admitted.
+  repeated string messaging_allowed_senders = 10;
+  // Server-generated per-Sandbox webhook path for BYO Linq/Blooio inbound
+  // delivery (e.g. "/api/webhooks/channels/messaging/wh_..."). Read-only.
+  string messaging_webhook_path = 11;
+  // Whether a per-Sandbox BYO messaging webhook signing secret is saved.
+  // The secret itself is never returned.
+  bool messaging_webhook_secret_configured = 12;
+}
+
+message GetEnvironmentInboundChannelsRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message GetEnvironmentInboundChannelsResponse {
+  EnvironmentInboundChannels inbound_channels = 1;
+}
+
+message SetEnvironmentInboundChannelsRequest {
+  string org_id = 1;
+  EnvironmentInboundChannels inbound_channels = 2;
+  // Optional write-only BYO Linq/Blooio webhook signing secret. When empty,
+  // any previously saved signing secret for this Sandbox is preserved.
+  string messaging_webhook_secret = 3;
+}
+
+message SetEnvironmentInboundChannelsResponse {
+  EnvironmentInboundChannels inbound_channels = 1;
+}

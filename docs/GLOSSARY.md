@@ -216,6 +216,6 @@ names don't change: `profiles`, `rotate` and `--cloud` stay.
 | cancelled | stopped by the person, nothing changed: "Cancelled; nothing was changed." | canceled |
 
 The kinds, in lists and messages: `Claude (sign-in)`, `Claude (token)`,
-`Anthropic API key`, `OpenAI API key`, `Gemini API key`, `Antigravity`, `Codex`, `GitHub`, `SSH key`, `Gmail & Calendar`, `Slack`, `iMessage / SMS (Linq)` and `iMessage / SMS (Blooio)`.
+`Anthropic API key`, `OpenAI API key`, `Gemini API key`, `Antigravity`, `Codex`, `GitHub`, `SSH key`, `Gmail & Calendar`, `Slack`, `Notion`, `iMessage / SMS (Linq)`, `iMessage / SMS (Blooio)` and `iMessage / SMS (Sendblue)`.
 GitHub's account connection, which every cloud profile includes, is the one
 place "connection" names a credential.

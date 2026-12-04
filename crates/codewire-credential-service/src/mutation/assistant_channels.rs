@@ -7,6 +7,9 @@ use codewire_access::{CredentialAuthKind, CredentialId, CredentialMetadata, Owne
 use codewire_credential_broker::gmail::GmailAccessMode;
 use codewire_credential_broker::messaging::{MessagingCredentialMaterial, is_valid_e164};
 use codewire_credential_broker::provider_oauth::gmail::{GMAIL_SIGN_IN_LIFETIME, GmailSignInError};
+use codewire_credential_broker::provider_oauth::notion::{
+    NOTION_SIGN_IN_LIFETIME, NotionSignInError,
+};
 use codewire_credential_broker::provider_oauth::slack::{SLACK_SIGN_IN_LIFETIME, SlackSignInError};
 use codewire_credential_broker::slack::SlackIdentityMode;
 use codewire_platform_credentials::{CredentialRegistration, MAX_SEALED_TRANSIENT_TEXT_BYTES};
@@ -27,6 +30,8 @@ const GMAIL_HANDLE_VERSION: &str = "cwgm1";
 const GMAIL_HANDLE_PURPOSE: &str = "gmail-sign-in-handle";
 const SLACK_HANDLE_VERSION: &str = "cwsl1";
 const SLACK_HANDLE_PURPOSE: &str = "slack-sign-in-handle";
+const NOTION_HANDLE_VERSION: &str = "cwnt1";
+const NOTION_HANDLE_PURPOSE: &str = "notion-sign-in-handle";
 const MAX_HANDLE_BYTES: usize = 5 + 22 + MAX_SEALED_TRANSIENT_TEXT_BYTES;
 const MAX_MESSAGING_KEY_BYTES: usize = 2048;
 const MAX_MESSAGING_RECIPIENTS: usize = 64;
@@ -37,6 +42,7 @@ impl CredentialMutationOwner {
         authority: CredentialMutationAuthority,
         access_mode: String,
         calendar_enabled: bool,
+        drive_enabled: bool,
     ) -> Result<StartedSignIn, Error> {
         let access_mode = if access_mode.is_empty() {
             GmailAccessMode::ReadDraft
@@ -54,7 +60,7 @@ impl CredentialMutationOwner {
             self.admit(*accepting)?
         };
         let started = sign_in
-            .start(access_mode, calendar_enabled)
+            .start(access_mode, calendar_enabled, drive_enabled)
             .map_err(gmail_sign_in_error)?;
         let issued_at = started
             .expires_at_unix()
@@ -237,6 +243,101 @@ impl CredentialMutationOwner {
         }
     }
 
+    pub(super) async fn start_notion_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+    ) -> Result<StartedSignIn, Error> {
+        let sign_in = self
+            .shared
+            .notion_sign_in
+            .as_ref()
+            .ok_or(Error::NotionOAuthNotConfigured)?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_START_TIMEOUT)?;
+        let _permit = {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            self.admit(*accepting)?
+        };
+        let started = sign_in.start().map_err(notion_sign_in_error)?;
+        let issued_at = started
+            .expires_at_unix()
+            .checked_sub(NOTION_SIGN_IN_LIFETIME.as_secs())
+            .ok_or(Error::Unavailable)?;
+        let binding = issued_at.to_string();
+        let sealed = scope
+            .wait(self.shared.store.seal_transient(
+                &scope.owner,
+                NOTION_HANDLE_PURPOSE,
+                &binding,
+                started.handle().as_bytes(),
+            ))
+            .await?
+            .map_err(store_error)?;
+        Ok(StartedSignIn {
+            authorize_url: started.authorize_url().to_owned(),
+            handle: Zeroizing::new(format!(
+                "{NOTION_HANDLE_VERSION}.{binding}.{}",
+                sealed.as_str()
+            )),
+            expires_at_unix: started.expires_at_unix(),
+        })
+    }
+
+    pub(super) async fn complete_notion_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+        name: String,
+        handle: Zeroizing<String>,
+        authorization_code: Zeroizing<Vec<u8>>,
+        credential_id: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<CredentialMetadata, Error> {
+        if self.shared.notion_sign_in.is_none() {
+            return Err(Error::NotionOAuthNotConfigured);
+        }
+        validate_name(&name)?;
+        if handle.is_empty()
+            || handle.len() > MAX_HANDLE_BYTES
+            || authorization_code.is_empty()
+            || authorization_code.len() > MAX_AUTHORIZATION_CODE_BYTES
+        {
+            return Err(Error::InvalidInput);
+        }
+        let pasted = Zeroizing::new(
+            String::from_utf8(authorization_code.to_vec()).map_err(|_| Error::InvalidInput)?,
+        );
+        drop(authorization_code);
+        let replacement = replacement_selector(credential_id, expected_revision)?;
+        validate_target_name(&name, replacement.is_some())?;
+        check_handle_issued_at(
+            &handle,
+            NOTION_HANDLE_VERSION,
+            NOTION_SIGN_IN_LIFETIME.as_secs(),
+            unix_now()?,
+        )?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_COMPLETE_TIMEOUT)?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result =
+                    run_notion_complete(shared, &scope, name, handle, pasted, replacement).await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
     pub(super) async fn add_messaging_credential(
         &self,
         authority: CredentialMutationAuthority,
@@ -246,19 +347,13 @@ impl CredentialMutationOwner {
         allowed_recipients: Vec<String>,
         expires_at_unix: Option<u64>,
     ) -> Result<CredentialMetadata, Error> {
-        if !matches!(provider.as_str(), "linq" | "blooio") {
+        if !matches!(provider.as_str(), "linq" | "blooio" | "sendblue") {
             return Err(Error::InvalidInput);
         }
         validate_name(&name)?;
         validate_new_name(&name)?;
         if let Some(expiry) = expires_at_unix
             && expiry <= unix_now()?
-        {
-            return Err(Error::InvalidInput);
-        }
-        if api_key.is_empty()
-            || api_key.len() > MAX_MESSAGING_KEY_BYTES
-            || !api_key.iter().all(|b| b.is_ascii_graphic())
         {
             return Err(Error::InvalidInput);
         }
@@ -278,10 +373,47 @@ impl CredentialMutationOwner {
                 normalized.push(trimmed.to_owned());
             }
         }
-        let key_str = String::from_utf8(api_key.to_vec()).map_err(|_| Error::InvalidInput)?;
+        let (key_str, api_secret, account_hint) = if provider == "sendblue" && api_key.is_empty() {
+            // 1-click platform-managed Sendblue: uses the platform's Sendblue
+            // key pair (sandbox or dedicated line) and locks outbound sends
+            // strictly to the user's single E.164 phone number.
+            if normalized.len() != 1 {
+                return Err(Error::InvalidInput);
+            }
+            let platform_key = std::env::var("CODEWIRE_SENDBLUE_API_KEY_ID")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or(Error::Unavailable)?;
+            let platform_secret = std::env::var("CODEWIRE_SENDBLUE_API_SECRET_KEY")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or(Error::Unavailable)?;
+            let hint = normalized.first().cloned();
+            (platform_key, Some(platform_secret), hint)
+        } else {
+            if api_key.is_empty()
+                || api_key.len() > MAX_MESSAGING_KEY_BYTES
+                || !api_key.iter().all(|b| b.is_ascii_graphic())
+            {
+                return Err(Error::InvalidInput);
+            }
+            let raw = String::from_utf8(api_key.to_vec()).map_err(|_| Error::InvalidInput)?;
+            if provider == "sendblue" {
+                let Some((id, secret)) = raw.split_once(':') else {
+                    return Err(Error::InvalidInput);
+                };
+                if id.is_empty() || secret.is_empty() {
+                    return Err(Error::InvalidInput);
+                }
+                (id.to_owned(), Some(secret.to_owned()), None)
+            } else {
+                (raw, None, None)
+            }
+        };
         drop(api_key);
         let payload = MessagingCredentialMaterial {
             api_key: key_str,
+            api_secret,
             allowed_recipients: normalized,
         };
         let encoded =
@@ -294,7 +426,7 @@ impl CredentialMutationOwner {
             provider: ProviderId::parse(provider).map_err(|_| Error::InvalidInput)?,
             authentication_kind: CredentialAuthKind::ApiKey,
             display_name: name,
-            account_hint: None,
+            account_hint,
             expires_at_unix,
         };
         let scope = Scope::new(
@@ -414,6 +546,50 @@ async fn run_slack_complete(
         .result
 }
 
+async fn run_notion_complete(
+    shared: Arc<Shared>,
+    scope: &Scope,
+    name: String,
+    handle: Zeroizing<String>,
+    pasted: Zeroizing<String>,
+    replacement: Option<(CredentialId, u64)>,
+) -> Result<CredentialMetadata, Error> {
+    let inner = scope
+        .wait(open_handle(
+            &shared,
+            &scope.owner,
+            &handle,
+            NOTION_HANDLE_VERSION,
+            NOTION_HANDLE_PURPOSE,
+            NOTION_SIGN_IN_LIFETIME.as_secs(),
+        ))
+        .await??;
+    drop(handle);
+    let target = enrollment_target(
+        &shared,
+        scope,
+        "notion",
+        CredentialAuthKind::OAuth,
+        name,
+        replacement,
+    )
+    .await?;
+    let sign_in = shared
+        .notion_sign_in
+        .as_ref()
+        .ok_or(Error::NotionOAuthNotConfigured)?;
+    let import = scope
+        .wait(sign_in.complete(&inner, &pasted))
+        .await?
+        .map_err(notion_sign_in_error)?;
+    drop(pasted);
+    drop(inner);
+    let mut completed = Completed::Notion(Some(import));
+    publication::enroll(&shared, scope, &mut completed, target)
+        .await
+        .result
+}
+
 fn check_handle_issued_at(
     handle: &str,
     version: &str,
@@ -476,5 +652,14 @@ fn slack_sign_in_error(error: SlackSignInError) -> Error {
         SlackSignInError::Expired => Error::EnrollmentExpired,
         SlackSignInError::Unavailable => Error::Unavailable,
         SlackSignInError::Denied | SlackSignInError::InvalidResponse => Error::EnrollmentFailed,
+    }
+}
+
+fn notion_sign_in_error(error: NotionSignInError) -> Error {
+    match error {
+        NotionSignInError::InvalidCode => Error::InvalidInput,
+        NotionSignInError::Expired => Error::EnrollmentExpired,
+        NotionSignInError::Unavailable => Error::Unavailable,
+        NotionSignInError::Denied | NotionSignInError::InvalidResponse => Error::EnrollmentFailed,
     }
 }

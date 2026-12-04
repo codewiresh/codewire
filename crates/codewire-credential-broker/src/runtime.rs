@@ -866,9 +866,10 @@ pub struct OpenAiBroker<P, U> {
     anthropic_subscription_adapter: AnthropicSubscriptionTokenAdapter,
     anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter,
     gemini_adapter: GeminiApiKeyAdapter,
-    gmail_adapter: crate::gmail::GmailOAuthAdapter,
-    slack_adapter: crate::slack::SlackOAuthAdapter,
-    messaging_adapter: crate::messaging::MessagingApiKeyAdapter,
+    gmail_adapter: Box<crate::gmail::GmailOAuthAdapter>,
+    slack_adapter: Box<crate::slack::SlackOAuthAdapter>,
+    messaging_adapter: Box<crate::messaging::MessagingApiKeyAdapter>,
+    notion_adapter: Box<crate::notion::NotionOAuthAdapter>,
     antigravity_adapter: AntigravityApiAdapter,
     github_adapter: GitHubOAuthAdapter,
     github_app_authorization: Option<Arc<GitHubAppAuthorizationOwner>>,
@@ -1174,10 +1175,18 @@ where
             anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter::new()
                 .map_err(map_adapter_error)?,
             gemini_adapter: GeminiApiKeyAdapter::new().map_err(map_adapter_error)?,
-            gmail_adapter: crate::gmail::GmailOAuthAdapter::new().map_err(map_adapter_error)?,
-            slack_adapter: crate::slack::SlackOAuthAdapter::new().map_err(map_adapter_error)?,
-            messaging_adapter: crate::messaging::MessagingApiKeyAdapter::new()
-                .map_err(map_adapter_error)?,
+            gmail_adapter: Box::new(
+                crate::gmail::GmailOAuthAdapter::new().map_err(map_adapter_error)?,
+            ),
+            slack_adapter: Box::new(
+                crate::slack::SlackOAuthAdapter::new().map_err(map_adapter_error)?,
+            ),
+            messaging_adapter: Box::new(
+                crate::messaging::MessagingApiKeyAdapter::new().map_err(map_adapter_error)?,
+            ),
+            notion_adapter: Box::new(
+                crate::notion::NotionOAuthAdapter::new().map_err(map_adapter_error)?,
+            ),
             antigravity_adapter: AntigravityApiAdapter::new().map_err(map_adapter_error)?,
             github_adapter: GitHubOAuthAdapter::new().map_err(map_adapter_error)?,
             github_app_authorization: None,

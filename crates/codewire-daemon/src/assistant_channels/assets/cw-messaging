@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Codewire BYO iMessage / SMS helper CLI (Linq or Blooio).
+
+Uses CODEWIRE_MESSAGING_TOKEN (an opaque placeholder swapped for the user's
+Linq or Blooio API key outside the Sandbox at Codewire's TLS front door).
+Outbound recipients are enforced against the credential's E.164 allowlist by
+the front door. Never prints the token value.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PROVIDERS = {
+    "sendblue": "https://api.sendblue.com/api",
+    "linq": "https://api.linqapp.com/v1",
+    "blooio": "https://api.blooio.com/v1",
+}
+
+
+def _token() -> str:
+    tok = os.environ.get("CODEWIRE_MESSAGING_TOKEN", "").strip()
+    if not tok:
+        sys.stderr.write(
+            "cw-messaging: CODEWIRE_MESSAGING_TOKEN is not set. Attach a Sendblue, Linq, or Blooio credential to this Sandbox.\n"
+        )
+        sys.exit(2)
+    return tok
+
+
+def _selected_provider(provider: str) -> str:
+    selected = (provider or os.environ.get("CODEWIRE_MESSAGING_PROVIDER", "sendblue")).strip().lower()
+    if selected not in PROVIDERS:
+        sys.stderr.write(f"cw-messaging: unsupported provider '{selected}' (use sendblue, linq, or blooio)\n")
+        sys.exit(2)
+    return selected
+
+
+def _request(method: str, url: str, body: dict | None = None, provider: str = "sendblue") -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if provider == "sendblue":
+        headers["sb-api-key-id"] = _token()
+    else:
+        headers["Authorization"] = f"Bearer {_token()}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {"ok": True}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"cw-messaging: HTTP {exc.code}: {detail}\n")
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        sys.stderr.write(f"cw-messaging: network error: {exc.reason}\n")
+        sys.exit(1)
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    provider = _selected_provider(args.provider)
+    base = PROVIDERS[provider]
+    if provider == "sendblue":
+        payload = {"number": args.to.strip(), "content": args.text}
+        resp = _request("POST", f"{base}/send-message", payload, provider=provider)
+    else:
+        payload = {"to": args.to.strip(), "text": args.text}
+        resp = _request("POST", f"{base}/messages", payload, provider=provider)
+    print(json.dumps(resp, indent=2))
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    provider = _selected_provider(args.provider)
+    base = PROVIDERS[provider]
+    params = {"limit": str(args.limit)}
+    if args.peer:
+        params["number" if provider == "sendblue" else "with"] = args.peer.strip()
+    resp = _request("GET", f"{base}/messages?{urllib.parse.urlencode(params)}", provider=provider)
+    print(json.dumps(resp, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="cw-messaging", description="Codewire iMessage / SMS CLI (Sendblue, Linq, or Blooio)"
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["sendblue", "linq", "blooio"],
+        default="",
+        help="Messaging provider (defaults to CODEWIRE_MESSAGING_PROVIDER or sendblue)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_send = sub.add_parser("send", help="Send an iMessage or SMS to an allowlisted recipient")
+    p_send.add_argument("--to", required=True, help="Recipient E.164 number (+15551234567) or Apple ID")
+    p_send.add_argument("--text", required=True, help="Message text")
+    p_send.set_defaults(func=cmd_send)
+
+    p_hist = sub.add_parser("history", help="List recent messages")
+    p_hist.add_argument("--with", dest="peer", default="", help="Optional peer number or Apple ID")
+    p_hist.add_argument("--limit", type=int, default=20, help="Maximum messages to return")
+    p_hist.set_defaults(func=cmd_history)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

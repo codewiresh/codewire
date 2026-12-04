@@ -65,8 +65,8 @@ pub(crate) use antigravity_sign_in::{
 };
 mod assistant_channels;
 pub(crate) use assistant_channels::{
-    add_messaging_credential, complete_gmail_sign_in, complete_slack_sign_in, start_gmail_sign_in,
-    start_slack_sign_in,
+    add_messaging_credential, complete_gmail_sign_in, complete_notion_sign_in,
+    complete_slack_sign_in, start_gmail_sign_in, start_notion_sign_in, start_slack_sign_in,
 };
 mod claude_sign_in;
 pub(crate) use claude_sign_in::{
@@ -1057,6 +1057,7 @@ fn build_settings_data_at(
             "gmail" => choices.gmail.push(choice),
             "slack" => choices.slack.push(choice),
             "messaging" => choices.messaging.push(choice),
+            "notion" => choices.notion.push(choice),
             "ssh" => choices.ssh.push(choice),
             _ => unreachable!("credential_slot returns a closed slot"),
         }
@@ -1080,7 +1081,7 @@ fn build_settings_data_at(
                 "codex" => "codex",
                 "github" => "github",
                 "openai" | "anthropic" | "gemini" | "antigravity" | "claude-token" | "claude"
-                | "ssh" | "gmail" | "slack" | "linq" | "blooio" => "",
+                | "ssh" | "gmail" | "slack" | "linq" | "blooio" | "notion" => "",
                 _ => unreachable!("credential_form returns a closed form"),
             },
             account_hint: credential.account_hint.unwrap_or_default(),
@@ -1095,7 +1096,7 @@ fn build_settings_data_at(
             // marks it: only its recorded expiry asks its owner for a new one.
             reconnect_needed: (matches!(
                 form,
-                "codex" | "github" | "claude" | "antigravity" | "gmail" | "slack"
+                "codex" | "github" | "claude" | "antigravity" | "gmail" | "slack" | "notion"
             ) && credential.status == CredentialStatus::RefreshFailed)
                 || (form == "claude-token"
                     && credential.status == CredentialStatus::Active
@@ -1189,6 +1190,7 @@ fn build_settings_data_at(
             gmail: selected.remove("gmail").unwrap_or_default(),
             slack: selected.remove("slack").unwrap_or_default(),
             messaging: selected.remove("messaging").unwrap_or_default(),
+            notion: selected.remove("notion").unwrap_or_default(),
             ssh: selected.remove("ssh").unwrap_or_default(),
         });
     }
@@ -1412,7 +1414,7 @@ pub(crate) fn credential_form(credential: &Credential) -> Result<&'static str, C
 fn form_slot(form: &'static str) -> &'static str {
     match form {
         "claude-token" | "claude" => "anthropic",
-        "linq" | "blooio" => "messaging",
+        "linq" | "blooio" | "sendblue" => "messaging",
         form => form,
     }
 }
@@ -1446,8 +1448,10 @@ fn attention_notice(form: &str) -> &'static str {
         "antigravity" => "Antigravity sign-in needs Reconnect",
         "gmail" => "Gmail sign-in needs Reconnect",
         "slack" => "Slack sign-in needs Reconnect",
+        "notion" => "Notion sign-in needs Reconnect",
         "linq" => "Linq API key needs replacing",
         "blooio" => "Blooio API key needs replacing",
+        "sendblue" => "Sendblue iMessage credential needs replacing",
         "claude-token" => "Claude subscription token needs replacing",
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
@@ -1464,9 +1468,9 @@ fn attention_notice(form: &str) -> &'static str {
 fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
     let action = match form {
         "codex" | "github" => "reconnect",
-        "openai" | "anthropic" | "gemini" | "linq" | "blooio" => "rotate",
+        "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "gmail" | "slack" | "ssh" => "",
+        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" => "",
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -1500,6 +1504,7 @@ fn slot_label(slot: &str) -> Option<&'static str> {
         "gmail" => Some("Gmail"),
         "slack" => Some("Slack"),
         "messaging" => Some("Messaging"),
+        "notion" => Some("Notion"),
         "ssh" => Some("SSH"),
         _ => None,
     }

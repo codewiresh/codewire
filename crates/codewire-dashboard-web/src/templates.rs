@@ -637,6 +637,15 @@ impl SandboxSettingsTemplate<'_> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-inbound-channels.html")]
+pub(crate) struct SandboxInboundChannelsTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) environment_id: &'a str,
+    pub(crate) channels: &'a crate::assistant_channels_connect::InboundChannelsView,
+    pub(crate) csrf_token: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "error.html")]
 pub(crate) struct ErrorTemplate<'a> {
     pub(crate) message: &'a str,

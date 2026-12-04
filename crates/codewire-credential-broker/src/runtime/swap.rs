@@ -562,6 +562,73 @@ where
         .await
     }
 
+    /// A front-door Notion REST API request under the swap rule (#6875).
+    pub(super) async fn execute_notion_swap(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => return Err(BrokerRequestError::SelectedCredentialOnly),
+            Presented::Placeholder(placeholder) => placeholder,
+        };
+        let validated = self
+            .notion_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let operation = BrokerOperationId::parse(crate::notion::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let prepared = self
+            .notion_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        self.send_redacted_channel_request(
+            prepared.method,
+            prepared.target,
+            prepared.headers,
+            prepared.body,
+            prepared.response,
+        )
+        .await
+    }
+
     /// A front-door BYO messaging (Linq / Blooio) request under the swap rule
     /// (#6875), enforcing the E.164 outbound recipient allowlist outside the VM.
     pub(super) async fn execute_messaging_swap(

@@ -40,9 +40,10 @@ use axum::body::Body;
 use bytes::Bytes;
 use codewire_access::{
     ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST,
-    CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, LINQ_API_HOST,
-    MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX, ManagedCredentialClients,
-    OPENAI_API_HOST, Refusal, SLACK_API_HOST, Unforwarded, UpstreamFailure, one_label_under,
+    CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GOOGLE_DOCS_API_HOST,
+    GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, MANAGED_ANTHROPIC_API_PREFIX,
+    MANAGED_ANTHROPIC_OAUTH_PREFIX, ManagedCredentialClients, NOTION_API_HOST, OPENAI_API_HOST,
+    Refusal, SENDBLUE_API_HOST, SLACK_API_HOST, Unforwarded, UpstreamFailure, one_label_under,
 };
 use codewire_credential_bridge::{
     BoundSecretRoute, CredentialBridge, FrontDoorRequestId, MANAGED_GITHUB_GIT_PREFIX,
@@ -343,9 +344,13 @@ impl RouteTable {
             .then(|| {
                 [
                     GMAIL_API_HOST,
+                    GOOGLE_DOCS_API_HOST,
+                    GOOGLE_SHEETS_API_HOST,
                     SLACK_API_HOST,
                     LINQ_API_HOST,
                     BLOOIO_API_HOST,
+                    SENDBLUE_API_HOST,
+                    NOTION_API_HOST,
                 ]
                 .map(HostRoute::by_host)
             })

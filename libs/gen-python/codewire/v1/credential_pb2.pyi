@@ -345,12 +345,14 @@ class CompleteAntigravitySignInResponse(_message.Message):
     def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
 
 class StartGmailSignInRequest(_message.Message):
-    __slots__ = ("access_mode", "calendar_enabled")
+    __slots__ = ("access_mode", "calendar_enabled", "drive_enabled")
     ACCESS_MODE_FIELD_NUMBER: _ClassVar[int]
     CALENDAR_ENABLED_FIELD_NUMBER: _ClassVar[int]
+    DRIVE_ENABLED_FIELD_NUMBER: _ClassVar[int]
     access_mode: str
     calendar_enabled: bool
-    def __init__(self, access_mode: _Optional[str] = ..., calendar_enabled: _Optional[bool] = ...) -> None: ...
+    drive_enabled: bool
+    def __init__(self, access_mode: _Optional[str] = ..., calendar_enabled: _Optional[bool] = ..., drive_enabled: _Optional[bool] = ...) -> None: ...
 
 class StartGmailSignInResponse(_message.Message):
     __slots__ = ("authorize_url", "sign_in", "expires_at_unix")
@@ -413,6 +415,40 @@ class CompleteSlackSignInRequest(_message.Message):
     def __init__(self, name: _Optional[str] = ..., sign_in: _Optional[str] = ..., authorization_code: _Optional[bytes] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ...) -> None: ...
 
 class CompleteSlackSignInResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class StartNotionSignInRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class StartNotionSignInResponse(_message.Message):
+    __slots__ = ("authorize_url", "sign_in", "expires_at_unix")
+    AUTHORIZE_URL_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    authorize_url: str
+    sign_in: str
+    expires_at_unix: int
+    def __init__(self, authorize_url: _Optional[str] = ..., sign_in: _Optional[str] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class CompleteNotionSignInRequest(_message.Message):
+    __slots__ = ("name", "sign_in", "authorization_code", "credential_id", "expected_revocation_generation")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    AUTHORIZATION_CODE_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_REVOCATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    sign_in: str
+    authorization_code: bytes
+    credential_id: str
+    expected_revocation_generation: int
+    def __init__(self, name: _Optional[str] = ..., sign_in: _Optional[str] = ..., authorization_code: _Optional[bytes] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ...) -> None: ...
+
+class CompleteNotionSignInResponse(_message.Message):
     __slots__ = ("credential",)
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     credential: Credential

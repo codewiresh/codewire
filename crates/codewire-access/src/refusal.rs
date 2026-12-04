@@ -93,6 +93,7 @@ pub enum RefusalProvider {
     Gmail,
     Slack,
     Messaging,
+    Notion,
 }
 
 impl RefusalProvider {
@@ -107,6 +108,7 @@ impl RefusalProvider {
             "gmail" => Some(Self::Gmail),
             "slack" => Some(Self::Slack),
             "messaging" => Some(Self::Messaging),
+            "notion" => Some(Self::Notion),
             _ => None,
         }
     }
@@ -121,6 +123,7 @@ impl RefusalProvider {
             Self::Gmail => "Gmail",
             Self::Slack => "Slack",
             Self::Messaging => "Messaging",
+            Self::Notion => "Notion",
         }
     }
 
@@ -134,6 +137,7 @@ impl RefusalProvider {
             Self::Gmail => "a Gmail",
             Self::Slack => "a Slack",
             Self::Messaging => "a messaging",
+            Self::Notion => "a Notion",
         }
     }
 }

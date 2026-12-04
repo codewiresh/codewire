@@ -867,7 +867,7 @@ fn only_the_long_lived_broker_upstream_pools_provider_connections() {
     assert!(service.contains("let upstream = ProviderHttpsTransport::resolve_pooled("));
     assert_eq!(
         service.matches("ProviderHttpsTransport::resolve(").count(),
-        7
+        8
     );
     // The local broker builds its transports from one lookup of every host
     // (#5286); `available` gives each one connection per request.

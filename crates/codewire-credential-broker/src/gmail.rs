@@ -21,7 +21,10 @@ use av_credential_proxy::{
     CredentialSource, ProxyInjectionConfig, ProxyResponseMode, ProxyRouteConfig,
     prepare_credentials, validate_proxy_route,
 };
-use codewire_access::{CredentialAuthKind, CredentialStatus, GMAIL_API_HOST, GMAIL_CALENDAR_HOST};
+use codewire_access::{
+    CredentialAuthKind, CredentialStatus, GMAIL_API_HOST, GMAIL_CALENDAR_HOST,
+    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST,
+};
 use http::{HeaderMap, Method};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -36,6 +39,8 @@ pub(crate) const ROUTE: &str = "gmail-api";
 pub(crate) const OPERATION: &str = "api";
 const GMAIL_BASE_URL: &str = "https://gmail.googleapis.com";
 const CALENDAR_BASE_URL: &str = "https://www.googleapis.com";
+const DOCS_BASE_URL: &str = "https://docs.googleapis.com";
+const SHEETS_BASE_URL: &str = "https://sheets.googleapis.com";
 const CREDENTIAL_KEY: &str = "CODEWIRE_GMAIL_TOKEN";
 const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -84,6 +89,9 @@ pub struct GmailOAuthTokens {
     #[zeroize(skip)]
     #[serde(default)]
     pub calendar_enabled: bool,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub drive_enabled: bool,
 }
 
 impl GmailOAuthTokens {
@@ -126,7 +134,11 @@ impl GmailOAuthAdapter {
         headers: HeaderMap,
         body: Vec<u8>,
     ) -> Result<ValidatedGmailRequest, CredentialBrokerError> {
-        if host != GMAIL_API_HOST && host != GMAIL_CALENDAR_HOST {
+        if host != GMAIL_API_HOST
+            && host != GMAIL_CALENDAR_HOST
+            && host != GOOGLE_DOCS_API_HOST
+            && host != GOOGLE_SHEETS_API_HOST
+        {
             return Err(CredentialBrokerError::RequestDenied);
         }
         // Reject methods/paths that are forbidden under every access mode
@@ -158,6 +170,8 @@ impl GmailOAuthAdapter {
         let base_url = match request.host {
             GMAIL_API_HOST => GMAIL_BASE_URL,
             GMAIL_CALENDAR_HOST => CALENDAR_BASE_URL,
+            GOOGLE_DOCS_API_HOST => DOCS_BASE_URL,
+            GOOGLE_SHEETS_API_HOST => SHEETS_BASE_URL,
             _ => return Err(CredentialBrokerError::RequestDenied),
         };
         let target = request.inner.target(base_url)?;
@@ -170,6 +184,7 @@ impl GmailOAuthAdapter {
                 &request.inner.path,
                 tokens.access_mode,
                 tokens.calendar_enabled,
+                tokens.drive_enabled,
             ) {
                 return Err(CredentialBrokerError::RequestDenied);
             }
@@ -218,34 +233,68 @@ pub struct PreparedGmailRequest {
     pub response: crate::gemini::PreparedGeminiResponse,
 }
 
-/// Whether `(host, method, path)` is permitted under at least one Gmail policy
-/// (used before leasing material).
+/// Whether `(host, method, path)` is permitted under at least one Google
+/// Workspace policy (used before leasing material).
 pub fn is_path_ever_admitted(host: &str, method: &Method, path: &str) -> bool {
-    is_policy_allowed(host, method, path, GmailAccessMode::ReadDraftSend, true)
+    is_policy_allowed(
+        host,
+        method,
+        path,
+        GmailAccessMode::ReadDraftSend,
+        true,
+        true,
+    )
 }
 
-/// Enforce Gmail & Calendar front-door policy for the credential's settings.
+/// Enforce Gmail, Calendar, Drive, Docs, and Sheets front-door policy for the
+/// credential's settings.
 pub fn is_policy_allowed(
     host: &str,
     method: &Method,
     path: &str,
     access_mode: GmailAccessMode,
     calendar_enabled: bool,
+    drive_enabled: bool,
 ) -> bool {
     if path.contains("..") || path.contains('\\') || path.contains("//") {
         return false;
     }
     if host == GMAIL_CALENDAR_HOST {
-        if !calendar_enabled {
-            return false;
+        if path.starts_with("/calendar/v3/") {
+            if !calendar_enabled {
+                return false;
+            }
+            return matches!(
+                *method,
+                Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+            );
         }
-        if !path.starts_with("/calendar/v3/") {
-            return false;
+        if path.starts_with("/drive/v3/") || path.starts_with("/upload/drive/v3/") {
+            if !drive_enabled {
+                return false;
+            }
+            return matches!(
+                *method,
+                Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+            );
         }
-        return matches!(
-            *method,
-            Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
-        );
+        return false;
+    }
+    if host == GOOGLE_DOCS_API_HOST {
+        return drive_enabled
+            && path.starts_with("/v1/documents")
+            && matches!(
+                *method,
+                Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+            );
+    }
+    if host == GOOGLE_SHEETS_API_HOST {
+        return drive_enabled
+            && path.starts_with("/v4/spreadsheets")
+            && matches!(
+                *method,
+                Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+            );
     }
     if host != GMAIL_API_HOST {
         return false;
@@ -371,6 +420,7 @@ mod tests {
             &Method::GET,
             "/gmail/v1/users/me/messages",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(is_policy_allowed(
@@ -378,6 +428,7 @@ mod tests {
             &Method::POST,
             "/gmail/v1/users/me/drafts",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(is_policy_allowed(
@@ -385,6 +436,7 @@ mod tests {
             &Method::PUT,
             "/gmail/v1/users/me/drafts/r123",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(!is_policy_allowed(
@@ -392,6 +444,7 @@ mod tests {
             &Method::POST,
             "/gmail/v1/users/me/messages/send",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(!is_policy_allowed(
@@ -399,6 +452,7 @@ mod tests {
             &Method::POST,
             "/gmail/v1/users/me/drafts/send",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(!is_policy_allowed(
@@ -406,6 +460,7 @@ mod tests {
             &Method::DELETE,
             "/gmail/v1/users/me/messages/123",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
     }
@@ -417,6 +472,7 @@ mod tests {
             &Method::POST,
             "/gmail/v1/users/me/messages/send",
             GmailAccessMode::ReadDraftSend,
+            false,
             false
         ));
         assert!(is_policy_allowed(
@@ -424,6 +480,7 @@ mod tests {
             &Method::POST,
             "/gmail/v1/users/me/drafts/send",
             GmailAccessMode::ReadDraftSend,
+            false,
             false
         ));
         assert!(!is_policy_allowed(
@@ -431,17 +488,19 @@ mod tests {
             &Method::DELETE,
             "/gmail/v1/users/me/messages/123",
             GmailAccessMode::ReadDraftSend,
+            false,
             false
         ));
     }
 
     #[test]
-    fn calendar_host_requires_opt_in_and_calendar_prefix() {
+    fn calendar_and_drive_hosts_require_opt_in_and_exact_prefixes() {
         assert!(!is_policy_allowed(
             GMAIL_CALENDAR_HOST,
             &Method::GET,
             "/calendar/v3/calendars/primary/events",
             GmailAccessMode::ReadDraft,
+            false,
             false
         ));
         assert!(is_policy_allowed(
@@ -449,6 +508,55 @@ mod tests {
             &Method::GET,
             "/calendar/v3/calendars/primary/events",
             GmailAccessMode::ReadDraft,
+            true,
+            false
+        ));
+        assert!(!is_policy_allowed(
+            GMAIL_CALENDAR_HOST,
+            &Method::GET,
+            "/drive/v3/files",
+            GmailAccessMode::ReadDraft,
+            true,
+            false
+        ));
+        assert!(is_policy_allowed(
+            GMAIL_CALENDAR_HOST,
+            &Method::GET,
+            "/drive/v3/files",
+            GmailAccessMode::ReadDraft,
+            false,
+            true
+        ));
+        assert!(!is_policy_allowed(
+            GOOGLE_DOCS_API_HOST,
+            &Method::GET,
+            "/v1/documents/doc-123",
+            GmailAccessMode::ReadDraft,
+            false,
+            false
+        ));
+        assert!(is_policy_allowed(
+            GOOGLE_DOCS_API_HOST,
+            &Method::POST,
+            "/v1/documents/doc-123:batchUpdate",
+            GmailAccessMode::ReadDraft,
+            false,
+            true
+        ));
+        assert!(is_policy_allowed(
+            GOOGLE_SHEETS_API_HOST,
+            &Method::GET,
+            "/v4/spreadsheets/sheet-123/values/A1:B2",
+            GmailAccessMode::ReadDraft,
+            false,
+            true
+        ));
+        assert!(!is_policy_allowed(
+            GOOGLE_SHEETS_API_HOST,
+            &Method::DELETE,
+            "/v4/spreadsheets/sheet-123",
+            GmailAccessMode::ReadDraft,
+            false,
             true
         ));
         assert!(!is_policy_allowed(
@@ -456,6 +564,7 @@ mod tests {
             &Method::GET,
             "/oauth2/v2/userinfo",
             GmailAccessMode::ReadDraft,
+            true,
             true
         ));
     }

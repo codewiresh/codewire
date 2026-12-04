@@ -12,6 +12,7 @@ pub mod access_profiles;
 pub mod account;
 pub mod admin;
 pub mod api_keys;
+pub mod assistant_channels;
 pub mod audit;
 pub mod automations;
 pub mod credentials;

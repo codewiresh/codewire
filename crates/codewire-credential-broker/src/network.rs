@@ -9,14 +9,15 @@ use codewire_access::HttpProvider;
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
     ANTIGRAVITY_USERINFO_HOST, AvailableGrants, BLOOIO_API_HOST, CapabilitySlot, FRONT_DOOR_HOSTS,
-    GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, LINQ_API_HOST,
-    SLACK_API_HOST,
+    GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST,
+    GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
 };
 #[cfg(not(feature = "platform"))]
 use codewire_access::{
     ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
     ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
-    GMAIL_CALENDAR_HOST, LINQ_API_HOST, SLACK_API_HOST,
+    GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST,
+    NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
 };
 use codewire_egress_policy::intercept::InterceptBinding;
 use futures::StreamExt as _;
@@ -25,6 +26,7 @@ use reqwest::redirect::Policy;
 
 use crate::provider_oauth::antigravity::{GOOGLE_REVOKE_PATH, GOOGLE_TOKEN_PATH};
 use crate::provider_oauth::claude::{CLAUDE_PROFILE_PATH, CLAUDE_TOKEN_HOST, CLAUDE_TOKEN_PATH};
+use crate::provider_oauth::notion::NOTION_OAUTH_TOKEN_PATH;
 use crate::provider_oauth::slack::{SLACK_AUTH_REVOKE_PATH, SLACK_OAUTH_ACCESS_PATH};
 use crate::provider_oauth::{
     CODEX_DEVICE_TOKEN_PATH, CODEX_DEVICE_USERCODE_PATH, CODEX_TOKEN_REVOCATION_PATH,
@@ -750,9 +752,13 @@ pub(crate) enum RouteHost {
     AntigravityUserinfo,
     GmailApi,
     GmailCalendar,
+    GoogleDocs,
+    GoogleSheets,
     SlackApi,
     LinqApi,
     BlooioApi,
+    SendblueApi,
+    NotionApi,
 }
 
 impl RouteHost {
@@ -772,9 +778,13 @@ impl RouteHost {
             Self::AntigravityUserinfo => ANTIGRAVITY_USERINFO_HOST,
             Self::GmailApi => GMAIL_API_HOST,
             Self::GmailCalendar => GMAIL_CALENDAR_HOST,
+            Self::GoogleDocs => GOOGLE_DOCS_API_HOST,
+            Self::GoogleSheets => GOOGLE_SHEETS_API_HOST,
             Self::SlackApi => SLACK_API_HOST,
             Self::LinqApi => LINQ_API_HOST,
             Self::BlooioApi => BLOOIO_API_HOST,
+            Self::SendblueApi => SENDBLUE_API_HOST,
+            Self::NotionApi => NOTION_API_HOST,
         }
     }
 
@@ -797,10 +807,17 @@ impl RouteHost {
                 Self::AntigravityUserinfo,
             ],
             ("antigravity", "antigravity-oauth-token") => &[Self::AntigravityOAuth],
-            ("gmail", "gmail-api") => &[Self::GmailApi, Self::GmailCalendar],
+            ("gmail", "gmail-api") => &[
+                Self::GmailApi,
+                Self::GmailCalendar,
+                Self::GoogleDocs,
+                Self::GoogleSheets,
+            ],
             ("slack", "slack-api") => &[Self::SlackApi],
             ("messaging", "linq-api") => &[Self::LinqApi],
             ("messaging", "blooio-api") => &[Self::BlooioApi],
+            ("messaging", "sendblue-api") => &[Self::SendblueApi],
+            ("notion", "notion-api") => &[Self::NotionApi],
             _ => &[],
         }
     }
@@ -917,14 +934,22 @@ fn selected_hosts(
             | HttpProvider::AntigravityTokenRevocation
             | HttpProvider::GmailSignInEnrollment
             | HttpProvider::GmailTokenRevocation => &[ANTIGRAVITY_OAUTH_HOST][..],
-            HttpProvider::GmailOAuth => {
-                &[GMAIL_API_HOST, GMAIL_CALENDAR_HOST, ANTIGRAVITY_OAUTH_HOST][..]
-            }
+            HttpProvider::GmailOAuth => &[
+                GMAIL_API_HOST,
+                GMAIL_CALENDAR_HOST,
+                GOOGLE_DOCS_API_HOST,
+                GOOGLE_SHEETS_API_HOST,
+                ANTIGRAVITY_OAUTH_HOST,
+            ][..],
             HttpProvider::SlackOAuth
             | HttpProvider::SlackSignInEnrollment
             | HttpProvider::SlackTokenRevocation => &[SLACK_API_HOST][..],
             HttpProvider::LinqApiKey => &[LINQ_API_HOST][..],
             HttpProvider::BlooioApiKey => &[BLOOIO_API_HOST][..],
+            HttpProvider::SendblueApiKey => &[SENDBLUE_API_HOST][..],
+            HttpProvider::NotionOAuth | HttpProvider::NotionSignInEnrollment => {
+                &[NOTION_API_HOST][..]
+            }
             HttpProvider::GitHubOAuth => &[GITHUB_API_HOST, GITHUB_GIT_HOST][..],
             HttpProvider::GitHubAppAuthorization => &[GITHUB_API_HOST, GITHUB_GIT_HOST][..],
             HttpProvider::GitHubAppTokenRevocation => &[GITHUB_API_HOST][..],
@@ -998,12 +1023,26 @@ fn validate_target(
         Some(ANTIGRAVITY_USERINFO_HOST) => {
             (selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method))
                 || (selected.contains(&HttpProvider::GmailOAuth)
-                    && target.path().starts_with("/calendar/v3/")
+                    && (target.path().starts_with("/calendar/v3/")
+                        || target.path().starts_with("/drive/v3/")
+                        || target.path().starts_with("/upload/drive/v3/"))
                     && transparent_method(method))
         }
         Some(GMAIL_API_HOST) => {
             selected.contains(&HttpProvider::GmailOAuth)
                 && crate::gmail::is_path_ever_admitted(GMAIL_API_HOST, method, target.path())
+        }
+        Some(GOOGLE_DOCS_API_HOST) => {
+            selected.contains(&HttpProvider::GmailOAuth)
+                && crate::gmail::is_path_ever_admitted(GOOGLE_DOCS_API_HOST, method, target.path())
+        }
+        Some(GOOGLE_SHEETS_API_HOST) => {
+            selected.contains(&HttpProvider::GmailOAuth)
+                && crate::gmail::is_path_ever_admitted(
+                    GOOGLE_SHEETS_API_HOST,
+                    method,
+                    target.path(),
+                )
         }
         Some(ANTIGRAVITY_OAUTH_HOST) => {
             (selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method))
@@ -1039,6 +1078,14 @@ fn validate_target(
         }
         Some(BLOOIO_API_HOST) => {
             selected.contains(&HttpProvider::BlooioApiKey) && transparent_method(method)
+        }
+        Some(NOTION_API_HOST) => {
+            (selected.contains(&HttpProvider::NotionOAuth)
+                && crate::notion::is_notion_api_path_allowed(method, target.path()))
+                || (selected.contains(&HttpProvider::NotionSignInEnrollment)
+                    && method == Method::POST
+                    && target.path() == NOTION_OAUTH_TOKEN_PATH
+                    && target.query().is_none())
         }
         Some(GITHUB_API_HOST) => {
             (selected.contains(&HttpProvider::GitHubOAuth)
@@ -1661,7 +1708,7 @@ mod tests {
     /// what a credential reaches, so it fails here first (#6286).
     #[test]
     fn each_forms_hosts_are_pinned_and_match_its_registry_row() {
-        let golden: [(HttpProvider, &[&str]); 23] = [
+        let golden: [(HttpProvider, &[&str]); 25] = [
             (HttpProvider::OpenAiApiKey, &["api.openai.com"]),
             (
                 HttpProvider::CodexOAuth,
@@ -1694,12 +1741,16 @@ mod tests {
                 &[
                     "gmail.googleapis.com",
                     "www.googleapis.com",
+                    "docs.googleapis.com",
+                    "sheets.googleapis.com",
                     "oauth2.googleapis.com",
                 ],
             ),
             (HttpProvider::SlackOAuth, &["slack.com"]),
             (HttpProvider::LinqApiKey, &["api.linqapp.com"]),
             (HttpProvider::BlooioApiKey, &["api.blooio.com"]),
+            (HttpProvider::SendblueApiKey, &["api.sendblue.com"]),
+            (HttpProvider::NotionOAuth, &["api.notion.com"]),
             (HttpProvider::GitHubOAuth, &["api.github.com", "github.com"]),
             (
                 HttpProvider::GitHubAppAuthorization,

@@ -51,6 +51,7 @@ pub(in crate::routes) async fn create_profile_action(
         form.gmail,
         form.slack,
         form.messaging,
+        form.notion,
         form.ssh,
     ) {
         Ok(entries) => entries,
@@ -106,6 +107,10 @@ pub(in crate::routes) async fn update_profile_action(
         Some(value) => (value, false),
         None => (String::new(), true),
     };
+    let (explicit_notion, preserve_notion) = match form.notion {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
     let mut profile_entries = match entries(
         form.codex,
         form.openai,
@@ -115,6 +120,7 @@ pub(in crate::routes) async fn update_profile_action(
         explicit_gmail,
         explicit_slack,
         explicit_messaging,
+        explicit_notion,
         form.ssh,
     ) {
         Ok(entries) => entries,
@@ -125,6 +131,7 @@ pub(in crate::routes) async fn update_profile_action(
         || preserve_gmail
         || preserve_slack
         || preserve_messaging
+        || preserve_notion
     {
         let existing = match credentials_connect::get_profile_revision(
             &state,
@@ -159,6 +166,11 @@ pub(in crate::routes) async fn update_profile_action(
         }
         if preserve_messaging
             && append_preserved_slot(&existing, "messaging", &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_notion
+            && append_preserved_slot(&existing, "notion", &mut profile_entries).is_err()
         {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
@@ -275,6 +287,7 @@ pub(super) fn entries(
     gmail: String,
     slack: String,
     messaging: String,
+    notion: String,
     ssh: String,
 ) -> Result<Vec<AccessProfileEntry>, ()> {
     let mut entries = Vec::new();
@@ -287,6 +300,7 @@ pub(super) fn entries(
         ("gmail", gmail),
         ("slack", slack),
         ("messaging", messaging),
+        ("notion", notion),
         ("ssh", ssh),
     ] {
         if credential_id.is_empty() {

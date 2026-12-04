@@ -1,5 +1,6 @@
-//! BYO iMessage/SMS messaging adapter: front-door-only routes to
-//! `api.linqapp.com` (Linq) and `api.blooio.com` (Blooio) (#6875).
+//! iMessage/SMS messaging adapter: front-door-only routes to
+//! `api.linqapp.com` (Linq), `api.blooio.com` (Blooio), and
+//! `api.sendblue.com` (Sendblue — 1-click platform-managed or BYO) (#6875).
 //!
 //! Enforces an explicit E.164 outbound recipient allowlist outside the VM on
 //! every mutating (`POST`/`PUT`/`PATCH`) request:
@@ -15,8 +16,13 @@ use av_credential_proxy::{
     CredentialSource, ProxyInjectionConfig, ProxyResponseMode, ProxyRouteConfig,
     prepare_credentials, validate_proxy_route,
 };
-use codewire_access::{BLOOIO_API_HOST, CredentialAuthKind, CredentialStatus, LINQ_API_HOST};
-use http::{HeaderMap, Method, header};
+use codewire_access::{
+    BLOOIO_API_HOST, CredentialAuthKind, CredentialStatus, LINQ_API_HOST, SENDBLUE_API_HOST,
+};
+use http::{
+    HeaderMap, Method,
+    header::{self, HeaderName, HeaderValue},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -29,20 +35,24 @@ use crate::{BrokerCredentialLease, CredentialBrokerError};
 const SLOT: &str = "messaging";
 pub(crate) const LINQ_PROVIDER: &str = "linq";
 pub(crate) const BLOOIO_PROVIDER: &str = "blooio";
+pub(crate) const SENDBLUE_PROVIDER: &str = "sendblue";
 pub(crate) const LINQ_ROUTE: &str = "linq-api";
 pub(crate) const BLOOIO_ROUTE: &str = "blooio-api";
+pub(crate) const SENDBLUE_ROUTE: &str = "sendblue-api";
 pub(crate) const OPERATION: &str = "messages";
 pub(crate) const LINQ_BASE_URL: &str = "https://api.linqapp.com";
 pub(crate) const BLOOIO_BASE_URL: &str = "https://api.blooio.com";
+pub(crate) const SENDBLUE_BASE_URL: &str = "https://api.sendblue.com";
 const CREDENTIAL_KEY: &str = "CODEWIRE_MESSAGING_TOKEN";
 const MAX_KEY_BYTES: usize = 2048;
 const MAX_RECIPIENTS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-/// JSON keys treated as outbound message recipients across Linq & Blooio APIs.
-const RECIPIENT_KEYS: [&str; 13] = [
+/// JSON keys treated as outbound message recipients across Linq, Blooio & Sendblue APIs.
+const RECIPIENT_KEYS: [&str; 14] = [
     "to",
+    "number",
     "recipient",
     "recipients",
     "phone_number",
@@ -70,10 +80,13 @@ pub fn is_valid_e164(value: &str) -> bool {
     (b'1'..=b'9').contains(&bytes[0]) && bytes.iter().all(|b| b.is_ascii_digit())
 }
 
-/// Protected material stored for a BYO Linq or Blooio messaging credential.
+/// Protected material stored for a Linq, Blooio, or Sendblue messaging credential.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct MessagingCredentialMaterial {
     pub api_key: String,
+    /// Optional secondary API secret (required for Sendblue `sb-api-secret-key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_secret: Option<String>,
     #[zeroize(skip)]
     #[serde(default)]
     pub allowed_recipients: Vec<String>,
@@ -90,12 +103,20 @@ impl MessagingCredentialMaterial {
                 .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?;
             Self {
                 api_key: raw.to_owned(),
+                api_secret: None,
                 allowed_recipients: Vec::new(),
             }
         };
         if parsed.api_key.is_empty()
             || parsed.api_key.len() > MAX_KEY_BYTES
             || !parsed.api_key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(CredentialBrokerError::InvalidCredentialMaterial);
+        }
+        if let Some(secret) = parsed.api_secret.as_deref()
+            && (secret.is_empty()
+                || secret.len() > MAX_KEY_BYTES
+                || !secret.bytes().all(|b| b.is_ascii_graphic()))
         {
             return Err(CredentialBrokerError::InvalidCredentialMaterial);
         }
@@ -108,23 +129,28 @@ impl MessagingCredentialMaterial {
     }
 }
 
-/// Immutable BYO messaging adapter for Linq and Blooio.
+/// Immutable messaging adapter for Linq, Blooio, and Sendblue.
 pub struct MessagingApiKeyAdapter {
     linq_route: ProxyRouteConfig,
     blooio_route: ProxyRouteConfig,
+    sendblue_route: ProxyRouteConfig,
 }
 
 impl MessagingApiKeyAdapter {
     pub fn new() -> Result<Self, CredentialBrokerError> {
         let linq_route = route(LINQ_BASE_URL);
         let blooio_route = route(BLOOIO_BASE_URL);
+        let sendblue_route = sendblue_route();
         validate_proxy_route(LINQ_ROUTE, &linq_route, false, false)
             .map_err(|_| CredentialBrokerError::InvalidProviderPolicy)?;
         validate_proxy_route(BLOOIO_ROUTE, &blooio_route, false, false)
             .map_err(|_| CredentialBrokerError::InvalidProviderPolicy)?;
+        validate_proxy_route(SENDBLUE_ROUTE, &sendblue_route, false, false)
+            .map_err(|_| CredentialBrokerError::InvalidProviderPolicy)?;
         Ok(Self {
             linq_route,
             blooio_route,
+            sendblue_route,
         })
     }
 
@@ -137,7 +163,7 @@ impl MessagingApiKeyAdapter {
         headers: HeaderMap,
         body: Vec<u8>,
     ) -> Result<ValidatedMessagingRequest, CredentialBrokerError> {
-        if host != LINQ_API_HOST && host != BLOOIO_API_HOST {
+        if host != LINQ_API_HOST && host != BLOOIO_API_HOST && host != SENDBLUE_API_HOST {
             return Err(CredentialBrokerError::RequestDenied);
         }
         if !matches!(
@@ -175,11 +201,19 @@ impl MessagingApiKeyAdapter {
                 BLOOIO_BASE_URL,
                 &self.blooio_route,
             ),
+            SENDBLUE_API_HOST => (
+                SENDBLUE_PROVIDER,
+                SENDBLUE_ROUTE,
+                SENDBLUE_BASE_URL,
+                &self.sendblue_route,
+            ),
             _ => return Err(CredentialBrokerError::RequestDenied),
         };
         validate_lease(&lease, expected_provider, expected_route)?;
         let target = request.inner.target(base_url)?;
-        let mut headers = request.inner.outbound_headers(&[]);
+        let mut headers = request
+            .inner
+            .outbound_headers(&["sb-api-key-id", "sb-api-secret-key"]);
         let is_mutating = matches!(
             request.inner.method,
             Method::POST | Method::PUT | Method::PATCH
@@ -200,10 +234,25 @@ impl MessagingApiKeyAdapter {
                 &request.inner.body,
             )
             .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?;
-            headers.insert(
-                prepared.injection_name().clone(),
-                prepared.injection_value().clone(),
-            );
+            if request.host == SENDBLUE_API_HOST {
+                let secret = parsed
+                    .api_secret
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(CredentialBrokerError::InvalidCredentialMaterial)?;
+                let secret_value = HeaderValue::from_str(secret)
+                    .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?;
+                headers.insert(
+                    HeaderName::from_static("sb-api-key-id"),
+                    prepared.injection_value().clone(),
+                );
+                headers.insert(HeaderName::from_static("sb-api-secret-key"), secret_value);
+            } else {
+                headers.insert(
+                    prepared.injection_name().clone(),
+                    prepared.injection_value().clone(),
+                );
+            }
             // Ensure Content-Type is preserved when forwarding JSON bodies.
             let _ = header::CONTENT_TYPE;
             let (body, redaction) = prepared.into_body_and_redaction();
@@ -351,6 +400,35 @@ fn route(base_url: &str) -> ProxyRouteConfig {
             secret_key: CREDENTIAL_KEY.into(),
             header: "authorization".into(),
             prefix: "Bearer ".into(),
+        }),
+        body_substitutions: BTreeMap::new(),
+        allowed_methods: ["GET", "HEAD", "POST", "PUT", "PATCH"]
+            .map(String::from)
+            .into(),
+        allowed_exact_paths: Vec::new(),
+        allowed_path_prefixes: vec!["/".into()],
+        allowed_request_headers: Vec::new(),
+        allowed_response_headers: Vec::new(),
+        allowed_query_parameters: Vec::new(),
+        allowed_content_types: Vec::new(),
+        max_body_bytes: MAX_REQUEST_BYTES,
+        response_mode: ProxyResponseMode::Streaming,
+        max_response_bytes: MAX_RESPONSE_BYTES,
+        websocket: None,
+    }
+}
+
+fn sendblue_route() -> ProxyRouteConfig {
+    ProxyRouteConfig {
+        profile: "codewire-sendblue-api-key".into(),
+        base_url: SENDBLUE_BASE_URL.into(),
+        secret_key: String::new(),
+        header: String::new(),
+        header_prefix: String::new(),
+        injection: Some(ProxyInjectionConfig::Header {
+            secret_key: CREDENTIAL_KEY.into(),
+            header: "x-sendblue-api-key-id".into(),
+            prefix: String::new(),
         }),
         body_substitutions: BTreeMap::new(),
         allowed_methods: ["GET", "HEAD", "POST", "PUT", "PATCH"]

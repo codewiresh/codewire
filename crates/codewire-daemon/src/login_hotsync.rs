@@ -96,6 +96,16 @@ pub(crate) fn prepare_login_hotsync(
         claude_w.is_some() && bridge.is_some(),
         antigravity_w.is_some() && bridge.is_some(),
     );
+    if let Err(error) = crate::assistant_channels::sync_assistant_channels(
+        &base_config.home_root,
+        owner,
+        base_config.managed_credential_clients,
+    ) {
+        tracing::warn!(
+            error_kind = ?error.kind(),
+            "initial assistant channels CLI/skill sync failed"
+        );
+    }
 
     let bridge = bridge?;
     let track = |agent| readiness.map(|readiness| readiness.track(agent));
@@ -207,8 +217,12 @@ async fn apply_epoch(
             Some(slack) => interception.with_slack(slack.clone()),
             None => interception,
         };
-        match snapshot.projection.placeholders.messaging() {
+        let interception = match snapshot.projection.placeholders.messaging() {
             Some(messaging) => interception.with_messaging(messaging.clone()),
+            None => interception,
+        };
+        match snapshot.projection.placeholders.notion() {
+            Some(notion) => interception.with_notion(notion.clone()),
             None => interception,
         }
     });
@@ -288,6 +302,16 @@ async fn apply_epoch(
                 && !prev_clients.contains(ManagedCredentialClient::Ssh)
             {
                 let _ = SshKnownHosts::new(&sync_home_root).sync(next_clients);
+            }
+            if let Err(error) = crate::assistant_channels::sync_assistant_channels(
+                &sync_home_root,
+                owner,
+                next_clients,
+            ) {
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    "hot-sync assistant channels CLI/skill sync failed"
+                );
             }
         }
         if let Some(gh) = sync_gh {

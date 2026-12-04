@@ -33,6 +33,7 @@ mod lease_tests;
 pub mod messaging;
 mod network;
 mod network_policy;
+pub mod notion;
 mod openai;
 #[cfg(feature = "platform")]
 pub mod platform;

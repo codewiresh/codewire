@@ -428,6 +428,7 @@ impl CredentialMutationService for Service {
                 authority(&ctx)?,
                 request.access_mode,
                 request.calendar_enabled,
+                request.drive_enabled,
             )
             .await
             .map_err(error)?;
@@ -507,6 +508,51 @@ impl CredentialMutationService for Service {
             .await
             .map_err(error)?;
         connectrpc::Response::ok(proto::CompleteSlackSignInResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn start_notion_sign_in(
+        &self,
+        ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::StartNotionSignInRequest>,
+    ) -> ServiceResult<proto::StartNotionSignInResponse> {
+        let mut started = self
+            .owner
+            .start_notion_sign_in(authority(&ctx)?)
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::StartNotionSignInResponse {
+            authorize_url: started.authorize_url,
+            sign_in: std::mem::take(&mut *started.handle),
+            expires_at_unix: started.expires_at_unix,
+            ..Default::default()
+        })
+    }
+
+    async fn complete_notion_sign_in(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CompleteNotionSignInRequest>,
+    ) -> ServiceResult<proto::CompleteNotionSignInResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let handle = zeroize::Zeroizing::new(std::mem::take(&mut request.sign_in));
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut request.authorization_code));
+        let metadata = self
+            .owner
+            .complete_notion_sign_in(
+                authority,
+                request.name,
+                handle,
+                code,
+                request.credential_id,
+                request.expected_revocation_generation,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::CompleteNotionSignInResponse {
             credential: Some(credential(metadata)).into(),
             ..Default::default()
         })
@@ -757,7 +803,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         }
         Error::NameReservesProvider => (
             ConnectCode::InvalidArgument,
-            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/ or blooio/",
+            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
         ),
         Error::GmailOAuthNotConfigured => (
             ConnectCode::FailedPrecondition,
@@ -766,6 +812,10 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         Error::SlackOAuthNotConfigured => (
             ConnectCode::FailedPrecondition,
             "Slack OAuth is not configured on this server; no credential was changed",
+        ),
+        Error::NotionOAuthNotConfigured => (
+            ConnectCode::FailedPrecondition,
+            "Notion OAuth is not configured on this server; no credential was changed",
         ),
     };
     // Closed classifications only: provider stderr, material, SQL and source
@@ -789,6 +839,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         Error::NameReservesProvider => "CREDENTIAL_NAME_RESERVES_PROVIDER",
         Error::GmailOAuthNotConfigured => "CREDENTIAL_GMAIL_OAUTH_NOT_CONFIGURED",
         Error::SlackOAuthNotConfigured => "CREDENTIAL_SLACK_OAUTH_NOT_CONFIGURED",
+        Error::NotionOAuthNotConfigured => "CREDENTIAL_NOTION_OAUTH_NOT_CONFIGURED",
         _ => "",
     };
     let metadata = match (error, install_url) {

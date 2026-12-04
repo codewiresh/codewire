@@ -8,7 +8,8 @@
 use crate::{
     ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST, CHATGPT_HOST,
     CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS,
-    GMAIL_API_HOST, GMAIL_CALENDAR_HOST, HttpProvider, LINQ_API_HOST, OPENAI_API_HOST,
+    GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST,
+    HttpProvider, LINQ_API_HOST, NOTION_API_HOST, OPENAI_API_HOST, SENDBLUE_API_HOST,
     SLACK_API_HOST,
 };
 
@@ -75,7 +76,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 13] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 15] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -222,7 +223,13 @@ pub const CREDENTIAL_TYPES: [CredentialType; 13] = [
         flow: CredentialFlow::SignIn,
         http: Some(HttpProvider::GmailOAuth),
         agent: AgentHolds::Placeholder("CODEWIRE_GMAIL_TOKEN"),
-        hosts: &[GMAIL_API_HOST, GMAIL_CALENDAR_HOST, ANTIGRAVITY_OAUTH_HOST],
+        hosts: &[
+            GMAIL_API_HOST,
+            GMAIL_CALENDAR_HOST,
+            GOOGLE_DOCS_API_HOST,
+            GOOGLE_SHEETS_API_HOST,
+            ANTIGRAVITY_OAUTH_HOST,
+        ],
         detail: "sign in with Google for Gmail and Calendar",
         how: "Gmail: Google OAuth sign-in; defaults to read and draft at the front door",
     },
@@ -240,6 +247,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 13] = [
         hosts: &[SLACK_API_HOST],
         detail: "sign in with Slack (@Codewire bot or user)",
         how: "Slack: Slack OAuth v2 sign-in",
+    },
+    CredentialType {
+        word: "notion",
+        label: "Notion",
+        short: "Notion",
+        provider: "notion",
+        form: CredentialAuthKind::OAuth,
+        slots: &["notion"],
+        verb: CredentialVerb::Connect,
+        flow: CredentialFlow::SignIn,
+        http: Some(HttpProvider::NotionOAuth),
+        agent: AgentHolds::Placeholder("CODEWIRE_NOTION_TOKEN"),
+        hosts: &[NOTION_API_HOST],
+        detail: "sign in with Notion and pick pages or databases",
+        how: "Notion: Notion OAuth 2.0 sign-in",
     },
     CredentialType {
         word: "linq",
@@ -270,6 +292,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 13] = [
         hosts: &[BLOOIO_API_HOST],
         detail: "paste a Blooio API key with E.164 recipient allowlist",
         how: "API key from stdin",
+    },
+    CredentialType {
+        word: "sendblue",
+        label: "iMessage / SMS (Sendblue)",
+        short: "Sendblue",
+        provider: "sendblue",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["messaging"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::SendblueApiKey),
+        agent: AgentHolds::Placeholder("CODEWIRE_MESSAGING_TOKEN"),
+        hosts: &[SENDBLUE_API_HOST],
+        detail: "1-click iMessage via Sendblue (or BYO API key) with E.164 recipient allowlist",
+        how: "API key or 1-click pairing",
     },
 ];
 

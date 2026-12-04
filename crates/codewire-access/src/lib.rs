@@ -52,10 +52,10 @@ pub use front_door::{
     ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST,
     CHATGPT_HOST, CHATGPT_WILDCARD, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, FRONT_DOOR_HOSTS,
     FrontDoorHost, GEMINI_API_HOST, GITHUB_HOSTS, GITHUB_INTERCEPTED, GMAIL_API_HOST,
-    GMAIL_CALENDAR_HOST, GMAIL_HOSTS, INTERCEPT_PORT, LINQ_API_HOST, MESSAGING_HOSTS,
-    OPENAI_API_HOST, ROUTED_SUFFIXES, SLACK_API_HOST, binds_antigravity, binds_gemini,
-    binds_github, binds_gmail, binds_messaging, binds_slack, front_door_hosts, one_label_under,
-    routed_suffix,
+    GMAIL_CALENDAR_HOST, GMAIL_HOSTS, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, INTERCEPT_PORT,
+    LINQ_API_HOST, MESSAGING_HOSTS, NOTION_API_HOST, OPENAI_API_HOST, ROUTED_SUFFIXES,
+    SENDBLUE_API_HOST, SLACK_API_HOST, binds_antigravity, binds_gemini, binds_github, binds_gmail,
+    binds_messaging, binds_notion, binds_slack, front_door_hosts, one_label_under, routed_suffix,
 };
 pub use grant::{
     AvailableGrants, DerivedGrant, GrantContext, GrantPlacement, GrantProfile, UngrantedGitHub,

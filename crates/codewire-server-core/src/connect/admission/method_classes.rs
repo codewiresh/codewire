@@ -63,6 +63,9 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.AutomationService/DeleteAutomation", NeverKey),
     ("/codewire.v1.AutomationService/RunAutomation", NeverKey),
 
+    ("/codewire.v1.AssistantChannelService/GetEnvironmentInboundChannels", NeverKey),
+    ("/codewire.v1.AssistantChannelService/SetEnvironmentInboundChannels", NeverKey),
+
     ("/codewire.v1.CredentialDelegationService/DelegateCredentials", NeverKey),
     ("/codewire.v1.CredentialDelegationService/FrontDoorDelegation", NeverKey),
     ("/codewire.v1.CredentialDelegationService/EnvironmentCredentialPlaceholders", NeverKey),
@@ -85,6 +88,8 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.CredentialMutationService/CompleteGmailSignIn", NeverKey),
     ("/codewire.v1.CredentialMutationService/StartSlackSignIn", NeverKey),
     ("/codewire.v1.CredentialMutationService/CompleteSlackSignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/StartNotionSignIn", NeverKey),
+    ("/codewire.v1.CredentialMutationService/CompleteNotionSignIn", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddMessagingCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/RenameCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/RotateApiKeyCredential", NeverKey),

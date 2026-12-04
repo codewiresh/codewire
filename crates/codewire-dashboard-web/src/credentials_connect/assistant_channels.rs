@@ -3,8 +3,9 @@
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    AddMessagingCredentialRequest, CompleteGmailSignInRequest, CompleteSlackSignInRequest,
-    StartGmailSignInRequest, StartSlackSignInRequest,
+    AddMessagingCredentialRequest, CompleteGmailSignInRequest, CompleteNotionSignInRequest,
+    CompleteSlackSignInRequest, StartGmailSignInRequest, StartNotionSignInRequest,
+    StartSlackSignInRequest,
 };
 use connectrpc::ConnectError;
 
@@ -22,11 +23,13 @@ pub(crate) async fn start_gmail_sign_in(
     cookie: HeaderValue,
     access_mode: String,
     calendar_enabled: bool,
+    drive_enabled: bool,
 ) -> Result<StartedChannelSignIn, ConnectError> {
     let response = mutation_client(state, cookie)
         .start_gmail_sign_in(StartGmailSignInRequest {
             access_mode,
             calendar_enabled,
+            drive_enabled,
             ..Default::default()
         })
         .await?
@@ -84,6 +87,39 @@ pub(crate) async fn complete_slack_sign_in(
 ) -> Result<(), ConnectError> {
     mutation_client(state, cookie)
         .complete_slack_sign_in(CompleteSlackSignInRequest {
+            name,
+            sign_in: handle,
+            authorization_code,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn start_notion_sign_in(
+    state: &AppState,
+    cookie: HeaderValue,
+) -> Result<StartedChannelSignIn, ConnectError> {
+    let response = mutation_client(state, cookie)
+        .start_notion_sign_in(StartNotionSignInRequest::default())
+        .await?
+        .into_owned();
+    Ok(StartedChannelSignIn {
+        authorize_url: response.authorize_url,
+        handle: response.sign_in,
+        expires_at_unix: response.expires_at_unix,
+    })
+}
+
+pub(crate) async fn complete_notion_sign_in(
+    state: &AppState,
+    cookie: HeaderValue,
+    name: String,
+    handle: String,
+    authorization_code: Vec<u8>,
+) -> Result<(), ConnectError> {
+    mutation_client(state, cookie)
+        .complete_notion_sign_in(CompleteNotionSignInRequest {
             name,
             sign_in: handle,
             authorization_code,

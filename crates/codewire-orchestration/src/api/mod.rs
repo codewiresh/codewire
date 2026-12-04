@@ -8,6 +8,7 @@ pub(crate) mod account;
 pub mod admin;
 pub mod api_keys;
 pub mod assignments;
+pub mod assistant_channels;
 pub mod automations;
 #[cfg(test)]
 mod browser_router_tests;
@@ -180,6 +181,12 @@ pub fn router(state: ApiState, _auth: AuthState) -> Router {
         .route(
             "/api/v1/organizations/{org_id}/environments/{env_id}/ssh-proxy/check",
             get(ssh_proxy::ssh_proxy_check),
+        )
+        // Per-Sandbox signature-verified inbound messaging webhook (#6875).
+        .route(
+            "/api/webhooks/channels/messaging/{webhook_id}",
+            axum::routing::post(assistant_channels::webhooks::messaging_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .with_state(state);
     never_shared_cached(routes)

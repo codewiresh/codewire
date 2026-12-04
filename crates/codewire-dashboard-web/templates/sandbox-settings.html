@@ -25,6 +25,13 @@
     <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
   </button>
   {% endif %}
+  {% if organization.assistant_channels %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="inbound-channels">
+    <span class="cw-sandbox-section-name">Inbound channels</span>
+    <span class="cw-sandbox-section-value" data-workspace-inbound-summary>Off</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
+  {% endif %}
 </div>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-detail="network" hidden>
   <header class="cw-create-section-label">
@@ -120,5 +127,16 @@
     </div>
   </form>
   {% endif %}
+</section>
+{% endif %}
+{% if organization.assistant_channels %}
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-inbound-channels" data-workspace-detail="inbound-channels" hidden>
+  <header class="cw-create-section-label">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-inbound-channels" tabindex="-1">Inbound channels</h3>
+  </header>
+  <div class="cw-sandbox-inline" id="sandbox-inbound-channels-content" hx-get="/{{ organization.slug }}/{{ environment_id }}/_fragments/inbound-channels" hx-trigger="load" hx-target="this">
+    <p role="status">Loading inbound channels…</p>
+  </div>
 </section>
 {% endif %}
