@@ -176,6 +176,8 @@ struct SessionHandle {
     reader_moved: tokio::sync::Notify,
     /// Streaming OSC 7501 Program Status Protocol tracker for PTY output (#7039).
     osc7501: Mutex<osc7501::Osc7501Tracker>,
+    /// Verified OSC 7577 Program Resume Protocol tracker for PTY output (#7039).
+    osc7577: Mutex<osc7577::Osc7577Tracker>,
 }
 
 impl SessionHandle {
@@ -199,6 +201,7 @@ impl SessionHandle {
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
             osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
+            osc7577: Mutex::new(osc7577::Osc7577Tracker::default()),
         })
     }
 
@@ -438,6 +441,10 @@ struct PersistedSession {
     // before it existed, proves nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_boot_id: Option<String>,
+    /// Verified, allowlisted OSC 7577 resume command persisted across restarts
+    /// (#7039). Never stores `OSC7577_TOKEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_spec: Option<osc7577::PersistedResumeSpec>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -908,6 +915,7 @@ impl SessionEngine {
             status_message: "session starting".into(),
             end_after_detached_seconds: request.end_after_detached_seconds,
             launch_boot_id: self.inner.boot_id.clone(),
+            resume_spec: None,
         };
         let handle = SessionHandle::new(persisted, Vec::new());
         let _operation = handle.operation.lock().await;
@@ -1587,6 +1595,20 @@ impl SessionEngine {
             metadata.cleanup_unknown = true;
             metadata.cleanup_confirmed = false;
             metadata.launch_boot_id = self.inner.boot_id.clone();
+            if metadata.pty
+                && let Some(spec) = metadata.resume_spec.clone()
+                && osc7577::validate_allowlisted_resume(
+                    &spec.argv,
+                    &spec.cwd,
+                    &[
+                        self.inner.config.workspace_root.clone(),
+                        self.inner.config.home_root.clone(),
+                    ],
+                )
+            {
+                metadata.command = spec.argv;
+                metadata.working_dir = spec.cwd;
+            }
             persist_metadata(&self.inner.root, &metadata).await?;
         }
         drop(admission);
@@ -2090,6 +2112,7 @@ impl SessionEngine {
                 status_message: "session starting".into(),
                 end_after_detached_seconds: 0,
                 launch_boot_id: None,
+                resume_spec: None,
             },
             Vec::new(),
         );
@@ -2947,7 +2970,17 @@ impl SessionEngine {
             Ok(launch) => launch,
             Err(message) => return self.record_unspawned_failure(handle, message).await,
         };
-        let (config, environment) = (launch.config, launch.environment);
+        let (config, mut environment) = (launch.config, launch.environment);
+        // Generate a fresh per-PTY OSC 7577 token injected only into the child
+        // environment (never persisted, logged, or returned over RPC) (#7039).
+        let osc7577_token = osc7577::PtyToken::generate();
+        environment
+            .entries
+            .retain(|entry| !entry.starts_with("OSC7577_TOKEN="));
+        environment
+            .entries
+            .push(format!("OSC7577_TOKEN={}", osc7577_token.as_str()));
+        environment.override_names.insert("OSC7577_TOKEN".into());
         let size = pty_size(snapshot.width, snapshot.height);
         let pair = match native_pty_system().openpty(size) {
             Ok(pair) => pair,
@@ -3000,6 +3033,14 @@ impl SessionEngine {
         drop(pair.slave);
 
         let mut child = crate::execution::PtyLaunchGuard::new(child);
+        lock(&handle.osc7577).arm(
+            osc7577_token,
+            child.process_id(),
+            vec![
+                self.inner.config.workspace_root.clone(),
+                self.inner.config.home_root.clone(),
+            ],
+        );
         #[cfg(unix)]
         let mut host_group = if self.owns_session_processes() {
             match child
@@ -4579,9 +4620,25 @@ async fn capture_pty_output(
                 });
             }
         }
+        let resume_update = lock(&handle.osc7577).feed(&data);
+        if let Some(resume_update) = resume_update {
+            let mut metadata = handle.metadata.lock().await;
+            match resume_update {
+                osc7577::Osc7577Update::Registered(spec) => {
+                    metadata.resume_spec = Some(spec);
+                }
+                osc7577::Osc7577Update::Cleared => {
+                    metadata.resume_spec = None;
+                }
+            }
+            if let Err(error) = persist_metadata(&root, &metadata).await {
+                tracing::debug!(error = %error, "failed to persist verified OSC 7577 resume spec");
+            }
+        }
         append_output(&root, &handle, v1::SessionOutputStream::Pty, &data).await?;
     }
     lock(&handle.osc7501).clear_all();
+    lock(&handle.osc7577).disarm();
     match reader_task.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(SessionError::Internal(error)),
@@ -5677,6 +5734,7 @@ mod tests {
             cleanup_unknown: true,
             end_after_detached_seconds: 0,
             launch_boot_id: None,
+            resume_spec: None,
         };
         persist_metadata(&engine.inner.root, &metadata)
             .await
@@ -6250,6 +6308,7 @@ mod tests {
             status_message: "session running".into(),
             end_after_detached_seconds: 0,
             launch_boot_id: None,
+            resume_spec: None,
         };
         persist_metadata(root, &metadata).await.unwrap();
         SessionHandle {
@@ -6269,6 +6328,7 @@ mod tests {
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
             osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
+            osc7577: Mutex::new(osc7577::Osc7577Tracker::default()),
         }
     }
 
@@ -6922,6 +6982,7 @@ mod tests {
             status_message: "session exited with status 0".into(),
             end_after_detached_seconds: 0,
             launch_boot_id: None,
+            resume_spec: None,
         };
 
         let (changed, index) = reconcile_output_cursor(root, &mut metadata)
@@ -7026,6 +7087,86 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_session_injects_osc7577_token_verifies_signed_resume_and_persists_without_leaking_token()
+     {
+        let (temp, engine) = working_dir_engine(None).await;
+        let workspace = temp.path().join("workspace");
+        let token_file = temp.path().join("seen-token.txt");
+        let script = format!(
+            "printf '%s' \"$OSC7577_TOKEN\" > '{}'; \
+             python3 -c '
+import base64, hashlib, hmac, json, os, sys, time
+tok = os.environ[\"OSC7577_TOKEN\"]
+pid = os.getpid()
+now = int(time.time())
+cwd = os.getcwd()
+def send(key, argv):
+    a = base64.b64encode(json.dumps(argv).encode()).decode()
+    c = base64.b64encode(cwd.encode()).decode()
+    body = f\"v=1:pid={{pid}}:time={{now}}:argv={{a}}:cwd={{c}}\"
+    mac = hmac.new(key.encode(), body.encode(), hashlib.sha256).hexdigest()
+    sys.stdout.write(f\"\\x1b]7577;{{body}}:mac={{mac}}\\x1b\\\\\")
+    sys.stdout.flush()
+# Forged MAC must be ignored; valid allowlisted registration must persist.
+send(\"forged-token\", [\"claude\", \"--resume\", \"bad\"])
+send(tok, [\"/bin/sh\", \"-c\", \"id\"])
+send(tok, [\"claude\", \"--resume\", \"sess-42\"])
+'",
+            token_file.display(),
+        );
+        let launched = engine
+            .launch(v1::LaunchSessionRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), script],
+                working_dir: workspace.to_string_lossy().into_owned(),
+                pty: true,
+                width: 80,
+                height: 24,
+                ..Default::default()
+            })
+            .await
+            .expect("launch PTY session");
+
+        let exited = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let record = engine.get(&launched.session_id).await.unwrap();
+                if !is_live_state(record.state) {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("session exited");
+
+        let token = std::fs::read_to_string(&token_file).expect("child saw OSC7577_TOKEN");
+        assert_eq!(token.len(), 64, "OSC7577_TOKEN must be 64 hex chars");
+
+        // Token must NEVER appear in RPC record or persisted metadata on disk.
+        assert!(!format!("{exited:?}").contains(&token));
+        let raw_metadata = std::fs::read_to_string(
+            engine
+                .inner
+                .root
+                .join(&launched.session_id)
+                .join(METADATA_FILE),
+        )
+        .expect("metadata.json exists");
+        assert!(
+            !raw_metadata.contains(&token),
+            "OSC7577_TOKEN must never be persisted to disk"
+        );
+
+        let persisted: PersistedSession = serde_json::from_str(&raw_metadata).unwrap();
+        let spec = persisted
+            .resume_spec
+            .expect("verified allowlisted resume spec must persist across restart");
+        assert_eq!(spec.argv, vec!["claude", "--resume", "sess-42"]);
+        assert_eq!(spec.cwd, workspace.to_string_lossy());
+        engine.shutdown().await.unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn host_launch_inherits_no_descriptor_beyond_stdio() {
@@ -7111,3 +7252,6 @@ pub(crate) use host_bounds::HostBounds;
 
 #[path = "durable_session/osc7501.rs"]
 mod osc7501;
+
+#[path = "durable_session/osc7577.rs"]
+mod osc7577;

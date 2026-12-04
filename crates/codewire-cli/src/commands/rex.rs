@@ -545,27 +545,48 @@ pub(crate) enum RexState {
 /// Reports the attached session to Rex as the program status record
 /// `codewire/session`, whose title is ENV/SESSION; while attached, its
 /// message is where the environment runs (`local VM`, `cloud` or `host`).
-/// Outside Rex, or when stdout is not a terminal, it writes nothing. Dropping
-/// it withdraws the record, so a pane cw has left shows no session.
+/// When `OSC7577_TOKEN` is set in the local terminal environment, also emits a
+/// signed OSC 7577 resume record targeting `cw attach <env> --session <id>`
+/// and withdraws it on clean detach or exit (#7039). Outside Rex/OSC 7577, or
+/// when stdout is not a terminal, it writes nothing.
 pub(crate) struct RexStatus {
+    environment: String,
+    session: String,
     title: String,
     enabled: bool,
     reported: bool,
+    osc7577_token: Option<zeroize::Zeroizing<String>>,
+    osc7577_reported: bool,
 }
 
 impl RexStatus {
     pub(crate) fn new(environment: &str, session: &str) -> Self {
         use std::io::IsTerminal as _;
+        let is_tty = std::io::stdout().is_terminal();
         let inside = std::env::var_os("REX_SESSION").is_some_and(|session| !session.is_empty());
+        let osc7577_token = is_tty
+            .then(|| {
+                std::env::var("OSC7577_TOKEN")
+                    .ok()
+                    .filter(|token| !token.is_empty())
+                    .map(zeroize::Zeroizing::new)
+            })
+            .flatten();
         Self {
+            environment: environment.to_owned(),
+            session: session.to_owned(),
             title: format!("{environment}/{session}"),
-            enabled: inside && std::io::stdout().is_terminal(),
+            enabled: inside && is_tty,
             reported: false,
+            osc7577_token,
+            osc7577_reported: false,
         }
     }
 
     /// Reports another session, such as after switching to the next one.
     pub(crate) fn retitle(&mut self, environment: &str, session: &str) {
+        self.environment = environment.to_owned();
+        self.session = session.to_owned();
         self.title = format!("{environment}/{session}");
     }
 
@@ -574,12 +595,45 @@ impl RexStatus {
             emit(&status_record(state, &self.title, message));
             self.reported = true;
         }
+        if state == RexState::Attached
+            && let Some(token) = self.osc7577_token.as_ref()
+        {
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or_else(|| "/".into());
+            if let Some(seq) = osc7577_register_record(
+                token,
+                std::process::id(),
+                now_unix_seconds(),
+                &self.environment,
+                &self.session,
+                &cwd,
+            ) {
+                emit(&seq);
+                self.osc7577_reported = true;
+            }
+        }
     }
 
     /// Reports how the session ended and leaves that in the pane.
     pub(crate) fn finish(mut self, state: RexState, message: &str) {
         self.report(state, message);
         self.reported = false;
+        self.clear_osc7577();
+    }
+
+    fn clear_osc7577(&mut self) {
+        if self.osc7577_reported {
+            if let Some(token) = self.osc7577_token.as_ref() {
+                emit(&osc7577_clear_record(
+                    token,
+                    std::process::id(),
+                    now_unix_seconds(),
+                ));
+            }
+            self.osc7577_reported = false;
+        }
     }
 }
 
@@ -588,7 +642,90 @@ impl Drop for RexStatus {
         if self.reported {
             emit(WITHDRAWAL);
         }
+        self.clear_osc7577();
     }
+}
+
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn valid_resume_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Builds a signed OSC 7577 resume sequence targeting `cw attach <env> --session <id>`.
+/// Carries only canonical environment and session identifiers, never credentials.
+fn osc7577_register_record(
+    token: &str,
+    pid: u32,
+    time_secs: i64,
+    environment: &str,
+    session: &str,
+    cwd: &str,
+) -> Option<String> {
+    if token.is_empty()
+        || !valid_resume_identifier(environment)
+        || !valid_resume_identifier(session)
+        || cwd.is_empty()
+        || cwd.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let argv = ["cw", "attach", environment, "--session", session];
+    let argv_json = serde_json::to_vec(&argv).ok()?;
+    let argv_b64 = base64::engine::general_purpose::STANDARD.encode(argv_json);
+    let cwd_b64 = base64::engine::general_purpose::STANDARD.encode(cwd.as_bytes());
+    let canonical = format!("v=1:pid={pid}:time={time_secs}:argv={argv_b64}:cwd={cwd_b64}");
+    let mac = hmac_sha256_hex(token.as_bytes(), canonical.as_bytes());
+    Some(format!("\x1b]7577;{canonical}:mac={mac}\x1b\\"))
+}
+
+fn osc7577_clear_record(token: &str, pid: u32, time_secs: i64) -> String {
+    let canonical = format!("v=1:pid={pid}:time={time_secs}:state=clear");
+    let mac = hmac_sha256_hex(token.as_bytes(), canonical.as_bytes());
+    format!("\x1b]7577;{canonical}:mac={mac}\x1b\\")
 }
 
 const RECORD: &str = "codewire/session";
@@ -760,5 +897,58 @@ mod tests {
             assert!(PLUGIN.contains(&format!("name = \"{action}\"")), "{action}");
         }
         assert!(PLUGIN.contains(&format!("local RECORD = \"{RECORD}\"")));
+    }
+
+    #[test]
+    fn osc7577_register_and_clear_records_are_signed_and_credential_free() {
+        let test_key = "0".repeat(64);
+        let seq = osc7577_register_record(
+            &test_key,
+            4242,
+            1_700_000_000,
+            "codewire-core",
+            "session-123",
+            "/workspace",
+        )
+        .expect("signed OSC 7577 register record");
+        assert!(seq.starts_with("\x1b]7577;v=1:pid=4242:time=1700000000:argv="));
+        assert!(seq.ends_with("\x1b\\"));
+        assert!(
+            !seq.contains(&test_key),
+            "key must never appear in sequence"
+        );
+
+        // Verify payload argv decodes strictly to `cw attach <env> --session <id>`.
+        let inner = &seq[7..seq.len() - 2];
+        let (canonical, mac_part) = inner.rsplit_once(":mac=").expect("mac suffix");
+        assert_eq!(
+            mac_part,
+            hmac_sha256_hex(test_key.as_bytes(), canonical.as_bytes())
+        );
+        let argv_b64 = canonical
+            .split(':')
+            .find_map(|p| p.strip_prefix("argv="))
+            .expect("argv field");
+        let argv_bytes = base64::engine::general_purpose::STANDARD
+            .decode(argv_b64)
+            .expect("valid base64 argv");
+        let argv: Vec<String> = serde_json::from_slice(&argv_bytes).expect("json argv");
+        assert_eq!(
+            argv,
+            vec!["cw", "attach", "codewire-core", "--session", "session-123"]
+        );
+
+        // Clear sequence is signed and withdraws the registration.
+        let clear = osc7577_clear_record(&test_key, 4242, 1_700_000_010);
+        assert!(clear.starts_with("\x1b]7577;v=1:pid=4242:time=1700000010:state=clear:mac="));
+        assert!(clear.ends_with("\x1b\\"));
+        assert!(!clear.contains(&test_key));
+
+        // Empty key or invalid identifiers emit nothing.
+        assert!(osc7577_register_record("", 4242, 1_700_000_000, "env", "sess", "/tmp").is_none());
+        assert!(
+            osc7577_register_record(&test_key, 4242, 1_700_000_000, "-flag", "sess", "/tmp")
+                .is_none()
+        );
     }
 }

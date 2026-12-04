@@ -282,6 +282,7 @@ impl SessionEngine {
                 status_message: "platform managed session starting".into(),
                 end_after_detached_seconds: 0,
                 launch_boot_id: None,
+                resume_spec: None,
             },
             Vec::new(),
         );

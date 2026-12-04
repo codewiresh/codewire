@@ -1946,6 +1946,7 @@ async fn recovered_host_live_records_are_fenced_without_signaling_persisted_pid(
             status_message: String::new(),
             end_after_detached_seconds: 0,
             launch_boot_id: None,
+            resume_spec: None,
         };
         let mut old = serde_json::to_value(&metadata).unwrap();
         old.as_object_mut().unwrap().remove("name");
