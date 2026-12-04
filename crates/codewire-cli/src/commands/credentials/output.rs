@@ -550,14 +550,17 @@ pub(in crate::commands) mod refusal {
 
     /// `add` takes this provider's key from neither placement.
     pub(in crate::commands) fn add_unsupported(provider: &str) -> String {
+        use crate::commands::credential_input::types::is_cli_credential_type;
         let api_keys = join_or(
             codewire_access::credential_types_for(codewire_access::CredentialVerb::Add)
+                .filter(|row| is_cli_credential_type(row))
                 .filter(|row| row.flow == codewire_access::CredentialFlow::Paste)
                 .map(|row| row.word.to_owned())
                 .collect(),
         );
         let connect_types = join_or(
             codewire_access::credential_types_for(codewire_access::CredentialVerb::Connect)
+                .filter(|row| is_cli_credential_type(row))
                 .filter(|row| row.form != codewire_access::CredentialAuthKind::ClaudeSignIn)
                 .map(|row| {
                     if row.word == "claude-token" {

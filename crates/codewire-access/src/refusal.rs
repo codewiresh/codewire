@@ -90,6 +90,9 @@ pub enum RefusalProvider {
     GitHub,
     Gemini,
     Antigravity,
+    Gmail,
+    Slack,
+    Messaging,
 }
 
 impl RefusalProvider {
@@ -101,6 +104,9 @@ impl RefusalProvider {
             "github" => Some(Self::GitHub),
             "gemini" => Some(Self::Gemini),
             "antigravity" => Some(Self::Antigravity),
+            "gmail" => Some(Self::Gmail),
+            "slack" => Some(Self::Slack),
+            "messaging" => Some(Self::Messaging),
             _ => None,
         }
     }
@@ -112,6 +118,9 @@ impl RefusalProvider {
             Self::GitHub => "GitHub",
             Self::Gemini => "Gemini",
             Self::Antigravity => "Antigravity",
+            Self::Gmail => "Gmail",
+            Self::Slack => "Slack",
+            Self::Messaging => "Messaging",
         }
     }
 
@@ -122,6 +131,9 @@ impl RefusalProvider {
             Self::GitHub => "a GitHub",
             Self::Gemini => "a Gemini",
             Self::Antigravity => "an Antigravity",
+            Self::Gmail => "a Gmail",
+            Self::Slack => "a Slack",
+            Self::Messaging => "a messaging",
         }
     }
 }

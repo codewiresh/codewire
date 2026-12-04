@@ -168,6 +168,9 @@ pub enum ManagedCredentialClient {
     GitHub,
     Gemini,
     Antigravity,
+    Gmail,
+    Slack,
+    Messaging,
 }
 
 impl ManagedCredentialClient {
@@ -180,6 +183,9 @@ impl ManagedCredentialClient {
             Self::GitHub => 16,
             Self::Gemini => 128,
             Self::Antigravity => 256,
+            Self::Gmail => 512,
+            Self::Slack => 1024,
+            Self::Messaging => 2048,
         }
     }
 
@@ -216,6 +222,9 @@ impl ManagedCredentialClient {
             Self::GitHub => &["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"],
             Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
             Self::Antigravity => &[],
+            Self::Gmail => &["CODEWIRE_GMAIL_TOKEN"],
+            Self::Slack => &["CODEWIRE_SLACK_TOKEN"],
+            Self::Messaging => &["CODEWIRE_MESSAGING_TOKEN"],
         }
     }
 }
@@ -272,7 +281,7 @@ const ANTHROPIC_SUBSCRIPTION_TOKEN_BIT: u16 = 32;
 /// the subscription-token form.
 const ANTHROPIC_SIGN_IN_BIT: u16 = 64;
 /// Every bit a selection may set.
-const ALL_CLIENT_BITS: u16 = 0x01ff;
+const ALL_CLIENT_BITS: u16 = 0x0fff;
 
 mod binding_clients;
 mod v3_tables;
@@ -337,6 +346,9 @@ impl ManagedCredentialClients {
                 "github" => ManagedCredentialClient::GitHub.bit(),
                 "gemini" => ManagedCredentialClient::Gemini.bit(),
                 "antigravity" => ManagedCredentialClient::Antigravity.bit(),
+                "gmail" => ManagedCredentialClient::Gmail.bit(),
+                "slack" => ManagedCredentialClient::Slack.bit(),
+                "messaging" => ManagedCredentialClient::Messaging.bit(),
                 _ => return Err(ProjectionError::InvalidManagedClientSelection),
             };
             if seen & bit != 0 {
@@ -400,20 +412,24 @@ impl ManagedCredentialClients {
         }
     }
 
-    /// One of 256 canonical tokens for private bootstrap metadata. Empty
-    /// selection is explicit; unversioned or reordered forms are not aliases.
-    pub fn encode(self) -> &'static str {
+    /// Canonical token for private bootstrap metadata. Selections using only
+    /// v1/v2/v3 bits keep their exact historic bytes; selections with assistant
+    /// channel bits (`>= 0x0200`) use the fixed-width `v4:<4-hex>` bitset.
+    pub fn encode(self) -> String {
         debug_assert!(
             self.0 & !ALL_CLIENT_BITS == 0
                 && (!(self.anthropic_subscription_token() || self.anthropic_sign_in())
                     || self.contains(ManagedCredentialClient::Anthropic))
                 && !(self.anthropic_subscription_token() && self.anthropic_sign_in())
         );
+        if self.0 > 0x01ff {
+            return format!("v4:{:04x}", self.0);
+        }
         let gemini = self.contains(ManagedCredentialClient::Gemini);
         let antigravity = self.contains(ManagedCredentialClient::Antigravity);
         let sub = self.anthropic_subscription_token();
         let sign_in = self.anthropic_sign_in();
-        match (antigravity, gemini, sub, sign_in) {
+        let static_str = match (antigravity, gemini, sub, sign_in) {
             (false, false, false, false) => MANAGED_CLIENT_ENCODINGS[usize::from(self.0)],
             (false, false, true, false) => {
                 ANTHROPIC_SUBSCRIPTION_ENCODINGS[anthropic_form_index(self.0)]
@@ -447,11 +463,36 @@ impl ManagedCredentialClients {
             (_, _, true, true) => {
                 unreachable!("subscription token and sign-in are mutually exclusive")
             }
-        }
+        };
+        static_str.to_owned()
     }
 
     /// Accept only the current exact private encoding, without legacy fallback.
     pub fn decode(value: &str) -> Result<Self, ProjectionError> {
+        if let Some(hex) = value.strip_prefix("v4:") {
+            if hex.len() != 4
+                || !hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                return Err(ProjectionError::InvalidManagedClientSelection);
+            }
+            let bits = u16::from_str_radix(hex, 16)
+                .map_err(|_| ProjectionError::InvalidManagedClientSelection)?;
+            if bits <= 0x01ff || bits & !ALL_CLIENT_BITS != 0 {
+                return Err(ProjectionError::InvalidManagedClientSelection);
+            }
+            let selection = Self(bits);
+            if (selection.anthropic_subscription_token() || selection.anthropic_sign_in())
+                && !selection.contains(ManagedCredentialClient::Anthropic)
+            {
+                return Err(ProjectionError::InvalidManagedClientSelection);
+            }
+            if selection.anthropic_subscription_token() && selection.anthropic_sign_in() {
+                return Err(ProjectionError::InvalidManagedClientSelection);
+            }
+            return Ok(selection);
+        }
         let gemini = ManagedCredentialClient::Gemini.bit();
         let antigravity = ManagedCredentialClient::Antigravity.bit();
         for (table, high) in [
@@ -525,6 +566,21 @@ impl ManagedCredentialClients {
         Self(self.0 & !ManagedCredentialClient::Antigravity.bit())
     }
 
+    /// This selection without the Gmail client (#6875).
+    pub fn without_gmail(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Gmail.bit())
+    }
+
+    /// This selection without the Slack client (#6875).
+    pub fn without_slack(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Slack.bit())
+    }
+
+    /// This selection without the Messaging client (#6875).
+    pub fn without_messaging(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Messaging.bit())
+    }
+
     /// Provider names owned only while their client is selected. Generic
     /// runtime and GitHub names remain their adapters' responsibility.
     pub fn reserved_environment_keys(self) -> BTreeSet<&'static str> {
@@ -536,6 +592,9 @@ impl ManagedCredentialClients {
             ManagedCredentialClient::GitHub,
             ManagedCredentialClient::Gemini,
             ManagedCredentialClient::Antigravity,
+            ManagedCredentialClient::Gmail,
+            ManagedCredentialClient::Slack,
+            ManagedCredentialClient::Messaging,
         ]
         .into_iter()
         .filter(|client| self.contains(*client))
@@ -808,6 +867,9 @@ pub struct Interception {
     anthropic: Option<CredentialPlaceholder>,
     github: Option<GitHubInterception>,
     gemini: Option<CredentialPlaceholder>,
+    gmail: Option<CredentialPlaceholder>,
+    slack: Option<CredentialPlaceholder>,
+    messaging: Option<CredentialPlaceholder>,
     hosted_ca_installed: bool,
 }
 
@@ -826,6 +888,9 @@ impl Interception {
             anthropic,
             github: None,
             gemini: None,
+            gmail: None,
+            slack: None,
+            messaging: None,
             hosted_ca_installed: false,
         }
     }
@@ -841,6 +906,9 @@ impl Interception {
             anthropic,
             github: self.github.clone(),
             gemini: self.gemini.clone(),
+            gmail: self.gmail.clone(),
+            slack: self.slack.clone(),
+            messaging: self.messaging.clone(),
             hosted_ca_installed: self.hosted_ca_installed,
         }
     }
@@ -878,6 +946,36 @@ impl Interception {
         self.gemini.as_ref()
     }
 
+    /// The same interception with the `gmail` slot's placeholder (#6875).
+    pub fn with_gmail(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.gmail = Some(placeholder);
+        self
+    }
+
+    pub fn gmail(&self) -> Option<&CredentialPlaceholder> {
+        self.gmail.as_ref()
+    }
+
+    /// The same interception with the `slack` slot's placeholder (#6875).
+    pub fn with_slack(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.slack = Some(placeholder);
+        self
+    }
+
+    pub fn slack(&self) -> Option<&CredentialPlaceholder> {
+        self.slack.as_ref()
+    }
+
+    /// The same interception with the `messaging` slot's placeholder (#6875).
+    pub fn with_messaging(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.messaging = Some(placeholder);
+        self
+    }
+
+    pub fn messaging(&self) -> Option<&CredentialPlaceholder> {
+        self.messaging.as_ref()
+    }
+
     /// A hosted daemon installed its egress CA before serving (#6072), so
     /// its launches name it. A local guest's PID 1 names its own.
     pub fn with_hosted_ca_installed(mut self) -> Self {
@@ -898,6 +996,9 @@ impl PartialEq for Interception {
             && same_placeholder(self.github(), other.github())
             && self.github_trust_bundle() == other.github_trust_bundle()
             && same_placeholder(self.gemini(), other.gemini())
+            && same_placeholder(self.gmail(), other.gmail())
+            && same_placeholder(self.slack(), other.slack())
+            && same_placeholder(self.messaging(), other.messaging())
     }
 }
 
@@ -936,7 +1037,26 @@ impl ManagedCredentialClients {
             }
             None => projection,
         };
-        projection.intercepted_gemini(self, interception.gemini())
+        projection
+            .intercepted_gemini(self, interception.gemini())
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Gmail,
+                "CODEWIRE_GMAIL_TOKEN",
+                interception.gmail(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Slack,
+                "CODEWIRE_SLACK_TOKEN",
+                interception.slack(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Messaging,
+                "CODEWIRE_MESSAGING_TOKEN",
+                interception.messaging(),
+            )
     }
 }
 
@@ -1083,6 +1203,31 @@ impl ManagedCredentialClientProjection {
         }
         self
     }
+
+    /// Project a front-door-only assistant channel placeholder into `env_name`
+    /// when `client` is selected (#6875). Without a placeholder, nothing is
+    /// projected.
+    pub fn intercepted_channel(
+        mut self,
+        clients: ManagedCredentialClients,
+        client: ManagedCredentialClient,
+        env_name: &str,
+        placeholder: Option<&CredentialPlaceholder>,
+    ) -> Self {
+        if !clients.contains(client) {
+            return self;
+        }
+        match placeholder {
+            Some(placeholder) => {
+                self.environment
+                    .insert(env_name.into(), placeholder.as_str().into());
+            }
+            None => {
+                self.environment.remove(env_name);
+            }
+        }
+        self
+    }
 }
 
 /// A Git credential helper, as a shell snippet Git runs itself, that answers
@@ -1177,7 +1322,10 @@ impl CodexProviderProjection {
             | ManagedCredentialClient::Ssh
             | ManagedCredentialClient::GitHub
             | ManagedCredentialClient::Gemini
-            | ManagedCredentialClient::Antigravity => return None,
+            | ManagedCredentialClient::Antigravity
+            | ManagedCredentialClient::Gmail
+            | ManagedCredentialClient::Slack
+            | ManagedCredentialClient::Messaging => return None,
         };
         Some(projection.expect("fixed managed HTTP port is unprivileged"))
     }

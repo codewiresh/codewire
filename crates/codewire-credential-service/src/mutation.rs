@@ -7,6 +7,7 @@
 //! never enters response DTOs.
 
 mod antigravity;
+mod assistant_channels;
 mod claude;
 mod enrollment;
 mod github;
@@ -31,6 +32,8 @@ use codewire_credential_broker::provider_oauth::antigravity::AntigravitySignIn;
 use codewire_credential_broker::provider_oauth::claude::ClaudeSignIn;
 use codewire_credential_broker::provider_oauth::codex::CodexDeviceLogin;
 use codewire_credential_broker::provider_oauth::github::GitHubDeviceLogin;
+use codewire_credential_broker::provider_oauth::gmail::GmailSignIn;
+use codewire_credential_broker::provider_oauth::slack::SlackSignIn;
 use codewire_credential_broker::{
     CodexOAuthImport, GitHubAppAuthorizationImport, GitHubAppAuthorizationOwner,
 };
@@ -88,6 +91,10 @@ pub enum CredentialMutationError {
     AntigravitySignInExpired,
     /// A new or renamed credential's name starts with a provider id and `/`.
     NameReservesProvider,
+    /// Gmail OAuth client credentials are not configured on this server.
+    GmailOAuthNotConfigured,
+    /// Slack OAuth client credentials are not configured on this server.
+    SlackOAuthNotConfigured,
 }
 
 type Error = CredentialMutationError;
@@ -98,6 +105,8 @@ struct Shared {
     codex_login: CodexDeviceLogin,
     claude_sign_in: ClaudeSignIn,
     antigravity_sign_in: AntigravitySignIn,
+    gmail_sign_in: Option<GmailSignIn>,
+    slack_sign_in: Option<SlackSignIn>,
     /// Present exactly when the GitHub App is configured.
     github_login: Option<GitHubDeviceLogin>,
     github_app_authorization: Option<Arc<GitHubAppAuthorizationOwner>>,
@@ -142,6 +151,8 @@ impl CredentialMutationOwner {
                 codex_login,
                 claude_sign_in,
                 antigravity_sign_in,
+                gmail_sign_in: None,
+                slack_sign_in: None,
                 github_login,
                 github_app_authorization,
                 revocation: None,
@@ -161,6 +172,22 @@ impl CredentialMutationOwner {
         Arc::get_mut(&mut self.shared)
             .expect("an owner that has not served is not shared")
             .revocation = Some(transports);
+        self
+    }
+
+    /// Configure Gmail OAuth sign-in when server credentials are present (#6875).
+    pub fn with_gmail_sign_in(mut self, sign_in: Option<GmailSignIn>) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("an owner that has not served is not shared")
+            .gmail_sign_in = sign_in;
+        self
+    }
+
+    /// Configure Slack OAuth sign-in when server credentials are present (#6875).
+    pub fn with_slack_sign_in(mut self, sign_in: Option<SlackSignIn>) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("an owner that has not served is not shared")
+            .slack_sign_in = sign_in;
         self
     }
 

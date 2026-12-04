@@ -377,6 +377,9 @@ pub(crate) fn slot_label(slot: &str) -> &'static str {
         "github" => "github",
         "gemini" => "gemini",
         "antigravity" => "antigravity",
+        "gmail" => "gmail",
+        "slack" => "slack",
+        "messaging" => "messaging",
         _ => "invalid",
     }
 }
@@ -392,6 +395,10 @@ pub(crate) fn route_label(route: &str) -> &'static str {
         "gemini-api" => "gemini-api",
         "antigravity-api" => "antigravity-api",
         "antigravity-oauth-token" => "antigravity-oauth-token",
+        "gmail-api" => "gmail-api",
+        "slack-api" => "slack-api",
+        "linq-api" => "linq-api",
+        "blooio-api" => "blooio-api",
         _ => "invalid",
     }
 }
@@ -983,6 +990,10 @@ pub(crate) mod tests {
             "gemini-api",
             "antigravity-api",
             "antigravity-oauth-token",
+            "gmail-api",
+            "slack-api",
+            "linq-api",
+            "blooio-api",
         ] {
             assert_eq!(route_label(route), route);
         }

@@ -539,7 +539,8 @@ impl Seed {
             flags |= OCI_PULL_FLAG;
         }
         put_u16(&mut bytes, FLAGS_OFFSET, flags);
-        let clients = self.managed_credential_clients.encode().as_bytes();
+        let encoded_clients = self.managed_credential_clients.encode();
+        let clients = encoded_clients.as_bytes();
         bytes[MANAGED_CREDENTIAL_CLIENTS_OFFSET..MANAGED_CREDENTIAL_CLIENTS_OFFSET + clients.len()]
             .copy_from_slice(clients);
         bytes[TOKEN_OFFSET..TOKEN_OFFSET + self.auth_token.len()]

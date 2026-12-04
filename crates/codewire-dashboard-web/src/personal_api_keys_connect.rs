@@ -133,6 +133,7 @@ fn organization_rows(
             automations: organization.automations,
             gvisor_environments: organization.gvisor_environments,
             cloud_activation_pending: organization.cloud_activation_pending,
+            assistant_channels: organization.assistant_channels,
             slug: organization.slug,
             role,
             can_admin: matches!(role, "Owner" | "Admin")

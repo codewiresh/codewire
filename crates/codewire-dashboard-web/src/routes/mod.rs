@@ -505,6 +505,29 @@ fn credentials_routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/settings/credentials/_actions/credentials/messaging/add",
+            post(credentials::assistant_channels::add_messaging_credential_action)
+                .layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/gmail/start",
+            post(credentials::assistant_channels::start_gmail_sign_in_action)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/gmail/callback",
+            get(credentials::assistant_channels::gmail_callback_action),
+        )
+        .route(
+            "/settings/credentials/_actions/slack/start",
+            post(credentials::assistant_channels::start_slack_sign_in_action)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/slack/callback",
+            get(credentials::assistant_channels::slack_callback_action),
+        )
+        .route(
             "/settings/credentials/_actions/credentials/ssh/generate",
             post(credentials::generate_ssh_action).layer(DefaultBodyLimit::max(8 * 1024)),
         )

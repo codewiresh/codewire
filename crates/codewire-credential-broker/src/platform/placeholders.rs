@@ -210,6 +210,9 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             anthropic,
             github,
             gemini,
+            gmail,
+            slack,
+            messaging,
         } = projected_grants(&available, github_bound);
         let mut projected = ProjectedPlaceholders::default();
         if let Some(grant) = anthropic {
@@ -223,6 +226,18 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         if let Some(grant) = gemini {
             projected =
                 projected.with_gemini(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = gmail {
+            projected =
+                projected.with_gmail(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = slack {
+            projected =
+                projected.with_slack(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = messaging {
+            projected =
+                projected.with_messaging(self.projected_placeholder(placeholders, grant).await?);
         }
         Ok(projected)
     }
@@ -259,6 +274,12 @@ struct ProjectedGrants<'a> {
     /// The `gemini` slot's, projected as `GEMINI_API_KEY` behind the front
     /// door (#6555).
     gemini: Option<&'a DerivedGrant>,
+    /// The `gmail` slot's, projected as `CODEWIRE_GMAIL_TOKEN` (#6875).
+    gmail: Option<&'a DerivedGrant>,
+    /// The `slack` slot's, projected as `CODEWIRE_SLACK_TOKEN` (#6875).
+    slack: Option<&'a DerivedGrant>,
+    /// The `messaging` slot's, projected as `CODEWIRE_MESSAGING_TOKEN` (#6875).
+    messaging: Option<&'a DerivedGrant>,
 }
 
 /// The projected slots' grants among `available`; `github_bound` says
@@ -276,6 +297,9 @@ fn projected_grants(available: &AvailableGrants, github_bound: bool) -> Projecte
             .then(|| granted(CapabilitySlot::github()))
             .flatten(),
         gemini: granted(CapabilitySlot::gemini()),
+        gmail: granted(CapabilitySlot::gmail()),
+        slack: granted(CapabilitySlot::slack()),
+        messaging: granted(CapabilitySlot::messaging()),
     }
 }
 

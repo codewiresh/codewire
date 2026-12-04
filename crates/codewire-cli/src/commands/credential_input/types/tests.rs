@@ -22,7 +22,7 @@ fn routed(argv: &[&str]) -> anyhow::Result<CredentialsCommand> {
 fn both_verbs_hand_every_type_to_its_own_flow() {
     for placement in ["--local", "--cloud"] {
         for verb in ["add", "connect"] {
-            for row in &CREDENTIAL_TYPES {
+            for row in cli_credential_types() {
                 let argv = [
                     "cw",
                     "credentials",
@@ -45,6 +45,10 @@ fn both_verbs_hand_every_type_to_its_own_flow() {
                     }
                     (_, command) => panic!("{verb} {} ran {command:?}", row.word),
                 }
+            }
+            for word in DASHBOARD_ONLY_CREDENTIAL_WORDS {
+                let argv = ["cw", "credentials", placement, verb, word, "--name", "w"];
+                assert!(routed(&argv).is_err(), "{placement} {verb} {word}");
             }
         }
     }

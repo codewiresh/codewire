@@ -1126,6 +1126,7 @@ mod tests {
             automations: false,
             gvisor_environments: false,
             cloud_activation_pending: false,
+            assistant_channels: false,
             environments_url: "/environments".into(),
             presets_url: "/presets".into(),
             secrets_url: "/secrets".into(),

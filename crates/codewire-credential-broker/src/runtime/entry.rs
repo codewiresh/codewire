@@ -203,6 +203,13 @@ where
             ("codex", Some(RouteHost::ChatGpt)) => self.execute_codex_swap(request, session).await,
             ("codex", Some(RouteHost::CodexToken)) => self.execute_codex_token(request).await,
             ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request).await,
+            ("gmail", Some(host @ (RouteHost::GmailApi | RouteHost::GmailCalendar))) => {
+                self.execute_gmail_swap(host, request).await
+            }
+            ("slack", Some(RouteHost::SlackApi)) => self.execute_slack_swap(request).await,
+            ("messaging", Some(host @ (RouteHost::LinqApi | RouteHost::BlooioApi))) => {
+                self.execute_messaging_swap(host, request).await
+            }
             (
                 "antigravity",
                 Some(host @ (RouteHost::AntigravityDaily | RouteHost::AntigravityProd)),
@@ -247,7 +254,14 @@ pub(super) fn intercepted(
                 && request.route != crate::gemini::ROUTE
                 && request.capability_slot != "antigravity"
                 && request.route != crate::antigravity::ROUTE
-                && request.route != ANTIGRAVITY_TOKEN_ROUTE =>
+                && request.route != ANTIGRAVITY_TOKEN_ROUTE
+                && request.capability_slot != "gmail"
+                && request.route != crate::gmail::ROUTE
+                && request.capability_slot != "slack"
+                && request.route != crate::slack::ROUTE
+                && request.capability_slot != "messaging"
+                && request.route != crate::messaging::LINQ_ROUTE
+                && request.route != crate::messaging::BLOOIO_ROUTE =>
         {
             Ok((None, None))
         }

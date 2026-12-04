@@ -116,6 +116,10 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::AnthropicClaudeSignIn
         | HttpProvider::GeminiApiKey
         | HttpProvider::AntigravityOAuth
+        | HttpProvider::GmailOAuth
+        | HttpProvider::SlackOAuth
+        | HttpProvider::LinqApiKey
+        | HttpProvider::BlooioApiKey
         | HttpProvider::GitHubOAuth => true,
         HttpProvider::GitHubAppAuthorization
         | HttpProvider::CodexDeviceEnrollment
@@ -123,7 +127,11 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::CodexTokenRevocation
         | HttpProvider::GitHubAppTokenRevocation
         | HttpProvider::AntigravitySignInEnrollment
-        | HttpProvider::AntigravityTokenRevocation => false,
+        | HttpProvider::AntigravityTokenRevocation
+        | HttpProvider::GmailSignInEnrollment
+        | HttpProvider::GmailTokenRevocation
+        | HttpProvider::SlackSignInEnrollment
+        | HttpProvider::SlackTokenRevocation => false,
     };
     for provider in [
         HttpProvider::OpenAiApiKey,
@@ -133,6 +141,10 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::AnthropicClaudeSignIn,
         HttpProvider::GeminiApiKey,
         HttpProvider::AntigravityOAuth,
+        HttpProvider::GmailOAuth,
+        HttpProvider::SlackOAuth,
+        HttpProvider::LinqApiKey,
+        HttpProvider::BlooioApiKey,
         HttpProvider::GitHubOAuth,
         HttpProvider::GitHubAppAuthorization,
         HttpProvider::CodexDeviceEnrollment,
@@ -141,6 +153,10 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::GitHubAppTokenRevocation,
         HttpProvider::AntigravitySignInEnrollment,
         HttpProvider::AntigravityTokenRevocation,
+        HttpProvider::GmailSignInEnrollment,
+        HttpProvider::GmailTokenRevocation,
+        HttpProvider::SlackSignInEnrollment,
+        HttpProvider::SlackTokenRevocation,
     ] {
         assert_eq!(
             CREDENTIAL_TYPES
@@ -172,7 +188,14 @@ fn an_agents_variable_is_one_its_family_reserves() {
 fn projected_placeholder_slots_are_the_rows_with_a_placeholder() {
     assert_eq!(
         PROJECTED_PLACEHOLDER_SLOTS,
-        ["anthropic", "github", "gemini"]
+        [
+            "anthropic",
+            "github",
+            "gemini",
+            "gmail",
+            "slack",
+            "messaging"
+        ]
     );
     let slots: BTreeSet<&str> = CREDENTIAL_TYPES
         .iter()
@@ -202,11 +225,19 @@ fn each_type_runs_one_subcommands_flow() {
     };
     assert_eq!(
         words(CredentialVerb::Connect),
-        ["codex", "github", "claude", "claude-token", "antigravity"]
+        [
+            "codex",
+            "github",
+            "claude",
+            "claude-token",
+            "antigravity",
+            "gmail",
+            "slack"
+        ]
     );
     assert_eq!(
         words(CredentialVerb::Add),
-        ["anthropic", "openai", "gemini", "ssh"]
+        ["anthropic", "openai", "gemini", "ssh", "linq", "blooio"]
     );
 }
 

@@ -195,6 +195,38 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                 ),
             ]),
         },
+        ProviderDefinition {
+            id: ProviderId::parse("gmail").expect("built-in Gmail provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::OAuth]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::gmail(),
+                policy(&[CredentialAuthKind::OAuth], &[("api", "gmail-api")]),
+            )]),
+        },
+        ProviderDefinition {
+            id: ProviderId::parse("slack").expect("built-in Slack provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::OAuth]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::slack(),
+                policy(&[CredentialAuthKind::OAuth], &[("api", "slack-api")]),
+            )]),
+        },
+        ProviderDefinition {
+            id: ProviderId::parse("linq").expect("built-in Linq provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::messaging(),
+                policy(&[CredentialAuthKind::ApiKey], &[("messages", "linq-api")]),
+            )]),
+        },
+        ProviderDefinition {
+            id: ProviderId::parse("blooio").expect("built-in Blooio provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::messaging(),
+                policy(&[CredentialAuthKind::ApiKey], &[("messages", "blooio-api")]),
+            )]),
+        },
     ])
     .expect("built-in provider catalog")
 }

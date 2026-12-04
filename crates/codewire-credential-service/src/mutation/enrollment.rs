@@ -1,6 +1,8 @@
 //! Provider-specific imports share the same publication transaction and fences.
 
 use codewire_access::CredentialAuthKind;
+use codewire_credential_broker::provider_oauth::gmail::GmailOAuthImport;
+use codewire_credential_broker::provider_oauth::slack::SlackOAuthImport;
 use codewire_credential_broker::{
     AntigravityOAuthImport, ClaudeOAuthImport, CodexOAuthImport, GitHubAppAuthorizationImport,
 };
@@ -15,6 +17,8 @@ pub(super) enum Completed {
     GithubApp(GitHubAppAuthorizationImport),
     Claude(Option<ClaudeOAuthImport>),
     Antigravity(Option<AntigravityOAuthImport>),
+    Gmail(Option<GmailOAuthImport>),
+    Slack(Option<SlackOAuthImport>),
 }
 
 #[derive(Clone, Copy)]
@@ -31,13 +35,19 @@ impl Completed {
             Self::GithubApp(_) => "github",
             Self::Claude(_) => "anthropic",
             Self::Antigravity(_) => "google",
+            Self::Gmail(_) => "gmail",
+            Self::Slack(_) => "slack",
         }
     }
 
     /// The kind the login is stored as: a Claude sign-in is its own kind.
     pub(super) fn authentication_kind(&self) -> CredentialAuthKind {
         match self {
-            Self::Codex(_) | Self::GithubApp(_) | Self::Antigravity(_) => CredentialAuthKind::OAuth,
+            Self::Codex(_)
+            | Self::GithubApp(_)
+            | Self::Antigravity(_)
+            | Self::Gmail(_)
+            | Self::Slack(_) => CredentialAuthKind::OAuth,
             Self::Claude(_) => CredentialAuthKind::ClaudeSignIn,
         }
     }
@@ -58,6 +68,18 @@ impl Completed {
             Self::Antigravity(value) => {
                 let (bundle, hint) = value.take().ok_or(Error::EnrollmentFailed)?.into_parts();
                 (bundle.into_bytes(), hint)
+            }
+            Self::Gmail(value) => {
+                let import = value.take().ok_or(Error::EnrollmentFailed)?;
+                let encoded =
+                    serde_json::to_vec(&import.tokens).map_err(|_| Error::EnrollmentFailed)?;
+                (zeroize::Zeroizing::new(encoded), import.account_hint)
+            }
+            Self::Slack(value) => {
+                let import = value.take().ok_or(Error::EnrollmentFailed)?;
+                let encoded =
+                    serde_json::to_vec(&import.tokens).map_err(|_| Error::EnrollmentFailed)?;
+                (zeroize::Zeroizing::new(encoded), import.account_hint)
             }
         };
         let material = ProtectedValue::new(std::mem::take(&mut *bytes))

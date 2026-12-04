@@ -23,6 +23,7 @@ fn organization(can_admin: bool) -> OrganizationContext {
         automations: false,
         gvisor_environments: false,
         cloud_activation_pending: false,
+        assistant_channels: false,
     })
 }
 

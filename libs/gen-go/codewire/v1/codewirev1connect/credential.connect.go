@@ -77,6 +77,21 @@ const (
 	// CredentialMutationServiceCompleteAntigravitySignInProcedure is the fully-qualified name of the
 	// CredentialMutationService's CompleteAntigravitySignIn RPC.
 	CredentialMutationServiceCompleteAntigravitySignInProcedure = "/codewire.v1.CredentialMutationService/CompleteAntigravitySignIn"
+	// CredentialMutationServiceStartGmailSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's StartGmailSignIn RPC.
+	CredentialMutationServiceStartGmailSignInProcedure = "/codewire.v1.CredentialMutationService/StartGmailSignIn"
+	// CredentialMutationServiceCompleteGmailSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's CompleteGmailSignIn RPC.
+	CredentialMutationServiceCompleteGmailSignInProcedure = "/codewire.v1.CredentialMutationService/CompleteGmailSignIn"
+	// CredentialMutationServiceStartSlackSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's StartSlackSignIn RPC.
+	CredentialMutationServiceStartSlackSignInProcedure = "/codewire.v1.CredentialMutationService/StartSlackSignIn"
+	// CredentialMutationServiceCompleteSlackSignInProcedure is the fully-qualified name of the
+	// CredentialMutationService's CompleteSlackSignIn RPC.
+	CredentialMutationServiceCompleteSlackSignInProcedure = "/codewire.v1.CredentialMutationService/CompleteSlackSignIn"
+	// CredentialMutationServiceAddMessagingCredentialProcedure is the fully-qualified name of the
+	// CredentialMutationService's AddMessagingCredential RPC.
+	CredentialMutationServiceAddMessagingCredentialProcedure = "/codewire.v1.CredentialMutationService/AddMessagingCredential"
 	// CredentialMutationServiceRenameCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's RenameCredential RPC.
 	CredentialMutationServiceRenameCredentialProcedure = "/codewire.v1.CredentialMutationService/RenameCredential"
@@ -359,6 +374,15 @@ type CredentialMutationServiceClient interface {
 	// never leave the broker.
 	StartAntigravitySignIn(context.Context, *connect.Request[v1.StartAntigravitySignInRequest]) (*connect.Response[v1.StartAntigravitySignInResponse], error)
 	CompleteAntigravitySignIn(context.Context, *connect.Request[v1.CompleteAntigravitySignInRequest]) (*connect.Response[v1.CompleteAntigravitySignInResponse], error)
+	// Gmail & Calendar OAuth sign-in for assistant channels (#6875).
+	StartGmailSignIn(context.Context, *connect.Request[v1.StartGmailSignInRequest]) (*connect.Response[v1.StartGmailSignInResponse], error)
+	CompleteGmailSignIn(context.Context, *connect.Request[v1.CompleteGmailSignInRequest]) (*connect.Response[v1.CompleteGmailSignInResponse], error)
+	// Slack OAuth v2 sign-in for assistant channels (#6875).
+	StartSlackSignIn(context.Context, *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error)
+	CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error)
+	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
+	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
+	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -432,6 +456,36 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteAntigravitySignIn")),
 			connect.WithClientOptions(opts...),
 		),
+		startGmailSignIn: connect.NewClient[v1.StartGmailSignInRequest, v1.StartGmailSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceStartGmailSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("StartGmailSignIn")),
+			connect.WithClientOptions(opts...),
+		),
+		completeGmailSignIn: connect.NewClient[v1.CompleteGmailSignInRequest, v1.CompleteGmailSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceCompleteGmailSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteGmailSignIn")),
+			connect.WithClientOptions(opts...),
+		),
+		startSlackSignIn: connect.NewClient[v1.StartSlackSignInRequest, v1.StartSlackSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceStartSlackSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("StartSlackSignIn")),
+			connect.WithClientOptions(opts...),
+		),
+		completeSlackSignIn: connect.NewClient[v1.CompleteSlackSignInRequest, v1.CompleteSlackSignInResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceCompleteSlackSignInProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteSlackSignIn")),
+			connect.WithClientOptions(opts...),
+		),
+		addMessagingCredential: connect.NewClient[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceAddMessagingCredentialProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
+			connect.WithClientOptions(opts...),
+		),
 		renameCredential: connect.NewClient[v1.RenameCredentialRequest, v1.RenameCredentialResponse](
 			httpClient,
 			baseURL+CredentialMutationServiceRenameCredentialProcedure,
@@ -482,6 +536,11 @@ type credentialMutationServiceClient struct {
 	completeClaudeSignIn                 *connect.Client[v1.CompleteClaudeSignInRequest, v1.CompleteClaudeSignInResponse]
 	startAntigravitySignIn               *connect.Client[v1.StartAntigravitySignInRequest, v1.StartAntigravitySignInResponse]
 	completeAntigravitySignIn            *connect.Client[v1.CompleteAntigravitySignInRequest, v1.CompleteAntigravitySignInResponse]
+	startGmailSignIn                     *connect.Client[v1.StartGmailSignInRequest, v1.StartGmailSignInResponse]
+	completeGmailSignIn                  *connect.Client[v1.CompleteGmailSignInRequest, v1.CompleteGmailSignInResponse]
+	startSlackSignIn                     *connect.Client[v1.StartSlackSignInRequest, v1.StartSlackSignInResponse]
+	completeSlackSignIn                  *connect.Client[v1.CompleteSlackSignInRequest, v1.CompleteSlackSignInResponse]
+	addMessagingCredential               *connect.Client[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse]
 	renameCredential                     *connect.Client[v1.RenameCredentialRequest, v1.RenameCredentialResponse]
 	rotateApiKeyCredential               *connect.Client[v1.RotateApiKeyCredentialRequest, v1.RotateApiKeyCredentialResponse]
 	generateSshCredential                *connect.Client[v1.GenerateSshCredentialRequest, v1.GenerateSshCredentialResponse]
@@ -535,6 +594,31 @@ func (c *credentialMutationServiceClient) StartAntigravitySignIn(ctx context.Con
 // CompleteAntigravitySignIn calls codewire.v1.CredentialMutationService.CompleteAntigravitySignIn.
 func (c *credentialMutationServiceClient) CompleteAntigravitySignIn(ctx context.Context, req *connect.Request[v1.CompleteAntigravitySignInRequest]) (*connect.Response[v1.CompleteAntigravitySignInResponse], error) {
 	return c.completeAntigravitySignIn.CallUnary(ctx, req)
+}
+
+// StartGmailSignIn calls codewire.v1.CredentialMutationService.StartGmailSignIn.
+func (c *credentialMutationServiceClient) StartGmailSignIn(ctx context.Context, req *connect.Request[v1.StartGmailSignInRequest]) (*connect.Response[v1.StartGmailSignInResponse], error) {
+	return c.startGmailSignIn.CallUnary(ctx, req)
+}
+
+// CompleteGmailSignIn calls codewire.v1.CredentialMutationService.CompleteGmailSignIn.
+func (c *credentialMutationServiceClient) CompleteGmailSignIn(ctx context.Context, req *connect.Request[v1.CompleteGmailSignInRequest]) (*connect.Response[v1.CompleteGmailSignInResponse], error) {
+	return c.completeGmailSignIn.CallUnary(ctx, req)
+}
+
+// StartSlackSignIn calls codewire.v1.CredentialMutationService.StartSlackSignIn.
+func (c *credentialMutationServiceClient) StartSlackSignIn(ctx context.Context, req *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error) {
+	return c.startSlackSignIn.CallUnary(ctx, req)
+}
+
+// CompleteSlackSignIn calls codewire.v1.CredentialMutationService.CompleteSlackSignIn.
+func (c *credentialMutationServiceClient) CompleteSlackSignIn(ctx context.Context, req *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error) {
+	return c.completeSlackSignIn.CallUnary(ctx, req)
+}
+
+// AddMessagingCredential calls codewire.v1.CredentialMutationService.AddMessagingCredential.
+func (c *credentialMutationServiceClient) AddMessagingCredential(ctx context.Context, req *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
+	return c.addMessagingCredential.CallUnary(ctx, req)
 }
 
 // RenameCredential calls codewire.v1.CredentialMutationService.RenameCredential.
@@ -617,6 +701,15 @@ type CredentialMutationServiceHandler interface {
 	// never leave the broker.
 	StartAntigravitySignIn(context.Context, *connect.Request[v1.StartAntigravitySignInRequest]) (*connect.Response[v1.StartAntigravitySignInResponse], error)
 	CompleteAntigravitySignIn(context.Context, *connect.Request[v1.CompleteAntigravitySignInRequest]) (*connect.Response[v1.CompleteAntigravitySignInResponse], error)
+	// Gmail & Calendar OAuth sign-in for assistant channels (#6875).
+	StartGmailSignIn(context.Context, *connect.Request[v1.StartGmailSignInRequest]) (*connect.Response[v1.StartGmailSignInResponse], error)
+	CompleteGmailSignIn(context.Context, *connect.Request[v1.CompleteGmailSignInRequest]) (*connect.Response[v1.CompleteGmailSignInResponse], error)
+	// Slack OAuth v2 sign-in for assistant channels (#6875).
+	StartSlackSignIn(context.Context, *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error)
+	CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error)
+	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
+	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
+	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -686,6 +779,36 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteAntigravitySignIn")),
 		connect.WithHandlerOptions(opts...),
 	)
+	credentialMutationServiceStartGmailSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceStartGmailSignInProcedure,
+		svc.StartGmailSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("StartGmailSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceCompleteGmailSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceCompleteGmailSignInProcedure,
+		svc.CompleteGmailSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteGmailSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceStartSlackSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceStartSlackSignInProcedure,
+		svc.StartSlackSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("StartSlackSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceCompleteSlackSignInHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceCompleteSlackSignInProcedure,
+		svc.CompleteSlackSignIn,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("CompleteSlackSignIn")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceAddMessagingCredentialHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceAddMessagingCredentialProcedure,
+		svc.AddMessagingCredential,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
+		connect.WithHandlerOptions(opts...),
+	)
 	credentialMutationServiceRenameCredentialHandler := connect.NewUnaryHandler(
 		CredentialMutationServiceRenameCredentialProcedure,
 		svc.RenameCredential,
@@ -742,6 +865,16 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceStartAntigravitySignInHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceCompleteAntigravitySignInProcedure:
 			credentialMutationServiceCompleteAntigravitySignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceStartGmailSignInProcedure:
+			credentialMutationServiceStartGmailSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceCompleteGmailSignInProcedure:
+			credentialMutationServiceCompleteGmailSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceStartSlackSignInProcedure:
+			credentialMutationServiceStartSlackSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceCompleteSlackSignInProcedure:
+			credentialMutationServiceCompleteSlackSignInHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceAddMessagingCredentialProcedure:
+			credentialMutationServiceAddMessagingCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRenameCredentialProcedure:
 			credentialMutationServiceRenameCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRotateApiKeyCredentialProcedure:
@@ -797,6 +930,26 @@ func (UnimplementedCredentialMutationServiceHandler) StartAntigravitySignIn(cont
 
 func (UnimplementedCredentialMutationServiceHandler) CompleteAntigravitySignIn(context.Context, *connect.Request[v1.CompleteAntigravitySignInRequest]) (*connect.Response[v1.CompleteAntigravitySignInResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.CompleteAntigravitySignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) StartGmailSignIn(context.Context, *connect.Request[v1.StartGmailSignInRequest]) (*connect.Response[v1.StartGmailSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.StartGmailSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) CompleteGmailSignIn(context.Context, *connect.Request[v1.CompleteGmailSignInRequest]) (*connect.Response[v1.CompleteGmailSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.CompleteGmailSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) StartSlackSignIn(context.Context, *connect.Request[v1.StartSlackSignInRequest]) (*connect.Response[v1.StartSlackSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.StartSlackSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) CompleteSlackSignIn(context.Context, *connect.Request[v1.CompleteSlackSignInRequest]) (*connect.Response[v1.CompleteSlackSignInResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.CompleteSlackSignIn is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddMessagingCredential is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error) {

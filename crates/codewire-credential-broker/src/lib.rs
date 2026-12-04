@@ -23,12 +23,14 @@ pub mod credential_uses;
 pub mod gemini;
 pub mod github;
 pub mod github_app;
+pub mod gmail;
 #[cfg(all(feature = "host-agent-synthetic-smoke", target_os = "linux"))]
 pub mod host_agent_smoke;
 #[cfg(test)]
 mod http_test_support;
 #[cfg(test)]
 mod lease_tests;
+pub mod messaging;
 mod network;
 mod network_policy;
 mod openai;
@@ -43,6 +45,7 @@ mod reconnect;
 mod refresh_failure;
 pub mod registry;
 mod runtime;
+pub mod slack;
 #[cfg(all(feature = "ssh-agent", any(target_os = "linux", target_os = "macos")))]
 pub mod ssh_agent;
 pub mod timing;

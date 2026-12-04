@@ -193,6 +193,7 @@ mod tests {
             automations: false,
             gvisor_environments: false,
             cloud_activation_pending: false,
+            assistant_channels: false,
             environments_url: "/synthetic/".into(),
             presets_url: "/synthetic/presets/".into(),
             secrets_url: "/synthetic/secrets/".into(),

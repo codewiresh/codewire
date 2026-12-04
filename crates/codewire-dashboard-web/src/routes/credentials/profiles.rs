@@ -48,6 +48,9 @@ pub(in crate::routes) async fn create_profile_action(
         form.anthropic,
         form.gemini,
         form.antigravity,
+        form.gmail,
+        form.slack,
+        form.messaging,
         form.ssh,
     ) {
         Ok(entries) => entries,
@@ -91,18 +94,38 @@ pub(in crate::routes) async fn update_profile_action(
         Some(value) => (value, false),
         None => (String::new(), true),
     };
+    let (explicit_gmail, preserve_gmail) = match form.gmail {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
+    let (explicit_slack, preserve_slack) = match form.slack {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
+    let (explicit_messaging, preserve_messaging) = match form.messaging {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
     let mut profile_entries = match entries(
         form.codex,
         form.openai,
         form.anthropic,
         explicit_gemini,
         explicit_antigravity,
+        explicit_gmail,
+        explicit_slack,
+        explicit_messaging,
         form.ssh,
     ) {
         Ok(entries) => entries,
         Err(()) => return page_error_redirect("profile-invalid", &dialog, &query, &headers),
     };
-    if preserve_gemini || preserve_antigravity {
+    if preserve_gemini
+        || preserve_antigravity
+        || preserve_gmail
+        || preserve_slack
+        || preserve_messaging
+    {
         let existing = match credentials_connect::get_profile_revision(
             &state,
             cookie.clone(),
@@ -121,6 +144,21 @@ pub(in crate::routes) async fn update_profile_action(
         }
         if preserve_antigravity
             && append_preserved_slot(&existing, "antigravity", &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_gmail
+            && append_preserved_slot(&existing, "gmail", &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_slack
+            && append_preserved_slot(&existing, "slack", &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_messaging
+            && append_preserved_slot(&existing, "messaging", &mut profile_entries).is_err()
         {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
@@ -227,12 +265,16 @@ fn applied(code: &str) -> Option<EditReach> {
     counts.next().is_none().then_some(reach)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn entries(
     codex: String,
     openai: String,
     anthropic: String,
     gemini: String,
     antigravity: String,
+    gmail: String,
+    slack: String,
+    messaging: String,
     ssh: String,
 ) -> Result<Vec<AccessProfileEntry>, ()> {
     let mut entries = Vec::new();
@@ -242,6 +284,9 @@ pub(super) fn entries(
         ("anthropic", anthropic),
         ("gemini", gemini),
         ("antigravity", antigravity),
+        ("gmail", gmail),
+        ("slack", slack),
+        ("messaging", messaging),
         ("ssh", ssh),
     ] {
         if credential_id.is_empty() {

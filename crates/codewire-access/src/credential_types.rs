@@ -6,8 +6,10 @@
 //! tests, and tests check each against these rows.
 
 use crate::{
-    ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST,
-    CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS, HttpProvider, OPENAI_API_HOST,
+    ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST, CHATGPT_HOST,
+    CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS,
+    GMAIL_API_HOST, GMAIL_CALENDAR_HOST, HttpProvider, LINQ_API_HOST, OPENAI_API_HOST,
+    SLACK_API_HOST,
 };
 
 /// What choosing a type runs.
@@ -73,7 +75,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 9] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 13] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -208,6 +210,66 @@ pub const CREDENTIAL_TYPES: [CredentialType; 9] = [
         hosts: &[],
         detail: "generate one, or import an OpenSSH key file",
         how: "an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file",
+    },
+    CredentialType {
+        word: "gmail",
+        label: "Gmail & Calendar",
+        short: "Gmail",
+        provider: "gmail",
+        form: CredentialAuthKind::OAuth,
+        slots: &["gmail"],
+        verb: CredentialVerb::Connect,
+        flow: CredentialFlow::SignIn,
+        http: Some(HttpProvider::GmailOAuth),
+        agent: AgentHolds::Placeholder("CODEWIRE_GMAIL_TOKEN"),
+        hosts: &[GMAIL_API_HOST, GMAIL_CALENDAR_HOST, ANTIGRAVITY_OAUTH_HOST],
+        detail: "sign in with Google for Gmail and Calendar",
+        how: "Gmail: Google OAuth sign-in; defaults to read and draft at the front door",
+    },
+    CredentialType {
+        word: "slack",
+        label: "Slack",
+        short: "Slack",
+        provider: "slack",
+        form: CredentialAuthKind::OAuth,
+        slots: &["slack"],
+        verb: CredentialVerb::Connect,
+        flow: CredentialFlow::SignIn,
+        http: Some(HttpProvider::SlackOAuth),
+        agent: AgentHolds::Placeholder("CODEWIRE_SLACK_TOKEN"),
+        hosts: &[SLACK_API_HOST],
+        detail: "sign in with Slack (@Codewire bot or user)",
+        how: "Slack: Slack OAuth v2 sign-in",
+    },
+    CredentialType {
+        word: "linq",
+        label: "iMessage / SMS (Linq)",
+        short: "Linq",
+        provider: "linq",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["messaging"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::LinqApiKey),
+        agent: AgentHolds::Placeholder("CODEWIRE_MESSAGING_TOKEN"),
+        hosts: &[LINQ_API_HOST],
+        detail: "paste a Linq API key with E.164 recipient allowlist",
+        how: "API key from stdin",
+    },
+    CredentialType {
+        word: "blooio",
+        label: "iMessage / SMS (Blooio)",
+        short: "Blooio",
+        provider: "blooio",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["messaging"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::BlooioApiKey),
+        agent: AgentHolds::Placeholder("CODEWIRE_MESSAGING_TOKEN"),
+        hosts: &[BLOOIO_API_HOST],
+        detail: "paste a Blooio API key with E.164 recipient allowlist",
+        how: "API key from stdin",
     },
 ];
 

@@ -1381,6 +1381,7 @@ mod tests {
             selected_organization_slug: String::new(),
             selected_organization_url: String::new(),
             selected_organization_automations: false,
+            selected_organization_assistant_channels: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,
@@ -1568,6 +1569,7 @@ mod tests {
             automations: false,
             gvisor_environments: false,
             cloud_activation_pending: false,
+            assistant_channels: false,
         })
     }
 

@@ -168,6 +168,13 @@ pub struct PreparedGeminiResponse {
 }
 
 impl PreparedGeminiResponse {
+    pub(crate) fn new(redaction: RedactionSet, max_body_bytes: usize) -> Self {
+        Self {
+            redaction,
+            max_body_bytes,
+        }
+    }
+
     pub fn begin(
         self,
         upstream: &HeaderMap,

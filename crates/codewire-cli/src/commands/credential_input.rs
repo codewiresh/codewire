@@ -733,6 +733,7 @@ pub(super) enum AddKind {
 /// it into that `connect` before they ask this list.
 pub(super) fn add_providers() -> Vec<(&'static str, AddKind, &'static str)> {
     credential_types_for(CredentialVerb::Add)
+        .filter(|row| types::is_cli_credential_type(row))
         .map(|row| {
             let kind = match row.flow {
                 CredentialFlow::SshKey => AddKind::SshKey,
@@ -1412,23 +1413,31 @@ mod tests {
 
     use super::*;
 
-    /// The profile's slots and providers are the registry's, in the order
-    /// `set`'s picker shows them (#6286).
+    /// The profile's CLI slots and providers are the registry's CLI-enrolled
+    /// types, in the order `set`'s picker shows them (#6286); dashboard-only
+    /// assistant channels stay explicitly pinned (#6875).
     #[test]
     fn profile_slots_and_providers_are_the_registrys() {
         use std::collections::BTreeSet;
-        let slots: BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
+        let dashboard_only: BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
             .iter()
+            .filter(|row| !types::is_cli_credential_type(row))
+            .map(|row| row.word)
+            .collect();
+        assert_eq!(
+            dashboard_only,
+            BTreeSet::from(types::DASHBOARD_ONLY_CREDENTIAL_WORDS)
+        );
+        let slots: BTreeSet<&str> = types::cli_credential_types()
             .flat_map(|row| row.slots.iter().copied())
             .collect();
         assert_eq!(BTreeSet::from(PROFILE_SLOTS), slots);
-        let providers: BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
-            .iter()
+        let providers: BTreeSet<&str> = types::cli_credential_types()
             .map(|row| row.provider)
             .collect();
         assert_eq!(BTreeSet::from(PROFILE_PROVIDERS), providers);
         let probe_words = BTreeSet::from(PROVIDER_WORDS_FOR_TESTS);
-        for row in &codewire_access::CREDENTIAL_TYPES {
+        for row in types::cli_credential_types() {
             assert!(
                 probe_words.contains(row.word),
                 "PROVIDER_WORDS_FOR_TESTS must cover {}",

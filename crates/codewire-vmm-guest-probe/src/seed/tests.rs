@@ -107,7 +107,7 @@ fn managed_clients_are_exact_boot_metadata_not_new_authority_or_identity() {
     assert_eq!(maximum.len(), 29);
     let encoded = base
         .clone()
-        .with_managed_credential_clients(ManagedCredentialClients::decode(maximum).unwrap())
+        .with_managed_credential_clients(ManagedCredentialClients::decode(&maximum).unwrap())
         .encode();
     assert_eq!(encoded[MANAGED_CREDENTIAL_CLIENTS_OFFSET + 29], 0);
     assert!(

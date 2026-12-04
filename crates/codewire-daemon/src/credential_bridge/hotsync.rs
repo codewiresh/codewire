@@ -86,8 +86,20 @@ pub(super) fn apply_epoch_projection(
             ),
             None => interception,
         };
-        match projection.placeholders.gemini() {
+        let interception = match projection.placeholders.gemini() {
             Some(gemini) => interception.with_gemini(gemini.clone()),
+            None => interception,
+        };
+        let interception = match projection.placeholders.gmail() {
+            Some(gmail) => interception.with_gmail(gmail.clone()),
+            None => interception,
+        };
+        let interception = match projection.placeholders.slack() {
+            Some(slack) => interception.with_slack(slack.clone()),
+            None => interception,
+        };
+        match projection.placeholders.messaging() {
+            Some(messaging) => interception.with_messaging(messaging.clone()),
             None => interception,
         }
     });

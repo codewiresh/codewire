@@ -68,7 +68,7 @@ pub(crate) fn scope() -> Scope {
         pod_uid: WORKSPACE_UID.into(),
         binding_claim_uid: CLAIM_UID.into(),
         binding_sandbox_uid: SANDBOX_UID.into(),
-        managed_credential_clients: ManagedCredentialClients::default().encode().into(),
+        managed_credential_clients: ManagedCredentialClients::default().encode(),
         projection_selection_sha256: None,
         credential_scope: "pod".into(),
         member_id: "synthetic-membership".into(),
@@ -1125,7 +1125,7 @@ fn managed_clients_come_from_the_recorded_binding() {
     let none = ManagedCredentialClients::default();
     let with = |clients: ManagedCredentialClients, credential_scope: &str| {
         let mut selected = scope();
-        selected.managed_credential_clients = clients.encode().into();
+        selected.managed_credential_clients = clients.encode();
         selected.credential_scope = credential_scope.into();
         selected
     };
@@ -1136,9 +1136,9 @@ fn managed_clients_come_from_the_recorded_binding() {
         None,
         Some(none.encode()),
         Some(github.encode()),
-        Some("github"),
+        Some("github".to_owned()),
     ] {
-        let pod = workspace_with_clients(rendered);
+        let pod = workspace_with_clients(rendered.as_deref());
         assert_eq!(
             binding_managed_clients(&with(github, "pod"), &pod),
             Ok(github)
@@ -1153,10 +1153,12 @@ fn managed_clients_come_from_the_recorded_binding() {
             &workspace_with_clients(rendered),
         )
     };
-    assert_eq!(environment(Some(github.encode())), Ok(github));
+    let github_encoded = github.encode();
+    let none_encoded = none.encode();
+    assert_eq!(environment(Some(&github_encoded)), Ok(github));
     assert_eq!(environment(None), Err(PlatformRuntimeError::Denied));
     assert_eq!(
-        environment(Some(none.encode())),
+        environment(Some(&none_encoded)),
         Err(PlatformRuntimeError::Denied)
     );
     assert_eq!(
@@ -1170,7 +1172,7 @@ fn managed_clients_come_from_the_recorded_binding() {
     assert_eq!(
         binding_managed_clients(
             &with(none, "environment"),
-            &workspace_with_clients(Some(github.encode()))
+            &workspace_with_clients(Some(&github.encode()))
         ),
         Err(PlatformRuntimeError::Denied)
     );
@@ -1225,7 +1227,6 @@ fn scope_equality_covers_every_binding_field() {
                     ManagedCredentialClients::from_profile_slots(["github"])
                         .unwrap()
                         .encode()
-                        .into()
             }
             _ => changed.credential_scope = "environment".into(),
         }

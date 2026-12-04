@@ -93,7 +93,11 @@ impl Agent {
             ManagedCredentialClient::Anthropic => Some(Route::Anthropic),
             ManagedCredentialClient::Antigravity => Some(Route::Antigravity),
             ManagedCredentialClient::Gemini => Some(Route::Gemini),
-            ManagedCredentialClient::Ssh | ManagedCredentialClient::GitHub => None,
+            ManagedCredentialClient::Ssh
+            | ManagedCredentialClient::GitHub
+            | ManagedCredentialClient::Gmail
+            | ManagedCredentialClient::Slack
+            | ManagedCredentialClient::Messaging => None,
         }
     }
 }

@@ -4584,7 +4584,7 @@ mod tests {
             pod_uid: BOUND_POD.into(),
             operation_generation: 7,
             projection_selection_sha256: Some(digest),
-            managed_credential_clients: codex.encode().into(),
+            managed_credential_clients: codex.encode(),
             credential_scope: WorkspaceCredentialScope::Pod,
         };
         let earlier = bound(hex(selection

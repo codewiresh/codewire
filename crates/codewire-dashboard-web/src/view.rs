@@ -455,6 +455,9 @@ pub(crate) struct CredentialChoicesView {
     pub(crate) anthropic: Vec<CredentialChoiceView>,
     pub(crate) gemini: Vec<CredentialChoiceView>,
     pub(crate) antigravity: Vec<CredentialChoiceView>,
+    pub(crate) gmail: Vec<CredentialChoiceView>,
+    pub(crate) slack: Vec<CredentialChoiceView>,
+    pub(crate) messaging: Vec<CredentialChoiceView>,
     pub(crate) ssh: Vec<CredentialChoiceView>,
 }
 
@@ -512,6 +515,9 @@ impl CredentialRowView {
                 "Anthropic API key" => "icon-claude",
                 "Gemini API key" => "icon-gemini",
                 "Antigravity" => "icon-antigravity",
+                "Gmail & Calendar" => "icon-gmail",
+                "Slack" => "icon-slack",
+                "iMessage / SMS (Linq)" | "iMessage / SMS (Blooio)" => "icon-imessage",
                 "Codex" => "icon-codex",
                 "GitHub" => "icon-github",
                 _ => "icon-key",
@@ -542,6 +548,9 @@ pub(crate) struct CredentialProfileRowView {
     pub(crate) anthropic: String,
     pub(crate) gemini: String,
     pub(crate) antigravity: String,
+    pub(crate) gmail: String,
+    pub(crate) slack: String,
+    pub(crate) messaging: String,
     pub(crate) ssh: String,
 }
 
@@ -747,6 +756,12 @@ pub(crate) struct CredentialProfileCreateSubmission {
     #[serde(default)]
     pub(crate) antigravity: String,
     #[serde(default)]
+    pub(crate) gmail: String,
+    #[serde(default)]
+    pub(crate) slack: String,
+    #[serde(default)]
+    pub(crate) messaging: String,
+    #[serde(default)]
     pub(crate) ssh: String,
 }
 
@@ -766,6 +781,12 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) gemini: Option<String>,
     #[serde(default)]
     pub(crate) antigravity: Option<String>,
+    #[serde(default)]
+    pub(crate) gmail: Option<String>,
+    #[serde(default)]
+    pub(crate) slack: Option<String>,
+    #[serde(default)]
+    pub(crate) messaging: Option<String>,
     #[serde(default)]
     pub(crate) ssh: String,
     /// The environments a confirmation dialog listed, space-separated;
@@ -944,6 +965,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_url: String,
     /// Active organization opted in to Automations (#6750).
     pub(crate) selected_organization_automations: bool,
+    /// Active organization opted in to Assistant channels (#6875).
+    pub(crate) selected_organization_assistant_channels: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -999,6 +1022,7 @@ impl DashboardView {
         self.selected_organization_slug = organization.slug.clone();
         self.selected_organization_url = organization.environments_url.clone();
         self.selected_organization_automations = organization.automations;
+        self.selected_organization_assistant_channels = organization.assistant_channels;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1051,6 +1075,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) gvisor_environments: bool,
     /// Organization is waiting for cloud capacity activation.
     pub(crate) cloud_activation_pending: bool,
+    /// Organization opted in to Assistant channels (#6875).
+    pub(crate) assistant_channels: bool,
 }
 
 impl OrganizationRow {
@@ -1085,6 +1111,7 @@ mod organization_row_tests {
             automations: false,
             gvisor_environments: false,
             cloud_activation_pending: false,
+            assistant_channels: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1102,6 +1129,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) automations: bool,
     pub(crate) gvisor_environments: bool,
     pub(crate) cloud_activation_pending: bool,
+    pub(crate) assistant_channels: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1122,6 +1150,7 @@ impl OrganizationContext {
             automations: row.automations,
             gvisor_environments: row.gvisor_environments,
             cloud_activation_pending: row.cloud_activation_pending,
+            assistant_channels: row.assistant_channels,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),

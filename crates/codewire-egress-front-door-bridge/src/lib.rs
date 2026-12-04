@@ -39,10 +39,10 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use bytes::Bytes;
 use codewire_access::{
-    ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST,
-    GEMINI_API_HOST, GITHUB_HOSTS, MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX,
-    ManagedCredentialClients, OPENAI_API_HOST, Refusal, Unforwarded, UpstreamFailure,
-    one_label_under,
+    ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST,
+    CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, LINQ_API_HOST,
+    MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX, ManagedCredentialClients,
+    OPENAI_API_HOST, Refusal, SLACK_API_HOST, Unforwarded, UpstreamFailure, one_label_under,
 };
 use codewire_credential_bridge::{
     BoundSecretRoute, CredentialBridge, FrontDoorRequestId, MANAGED_GITHUB_GIT_PREFIX,
@@ -240,7 +240,7 @@ impl RouteTable {
     /// environment's table is cut from ([`Self::serving`]): what cw-egress
     /// reports it serves at admission (#6290).
     pub fn built_in() -> Self {
-        Self::with_optional_hosts_full(true, true, true, true)
+        Self::with_optional_hosts_full(true, true, true, true, true)
     }
 
     /// The routes for an environment whose stock clients are `clients`: one
@@ -315,17 +315,18 @@ impl RouteTable {
     /// The defaults, with Claude's token host on every path when
     /// `claude_token_host` and GitHub's two hosts when `github`.
     pub(crate) fn with_optional_hosts(claude_token_host: bool, github: bool) -> Self {
-        Self::with_optional_hosts_full(claude_token_host, github, false, false)
+        Self::with_optional_hosts_full(claude_token_host, github, false, false, false)
     }
 
     /// The defaults, with optional intercepted hosts: Claude's token host,
-    /// GitHub's two hosts, Gemini's API host, and Antigravity's hosts
-    /// (all front-door-only, routed by host with no loopback prefix, #6555).
+    /// GitHub's two hosts, Gemini's API host, Antigravity's hosts, and
+    /// assistant-channel hosts (Gmail, Slack, BYO Linq/Blooio) (#6555, #6875).
     fn with_optional_hosts_full(
         claude_token_host: bool,
         github: bool,
         gemini: bool,
         antigravity: bool,
+        assistant_channels: bool,
     ) -> Self {
         let claude_token = claude_token_host
             .then(|| HostRoute::new(CLAUDE_TOKEN_HOST, "/", MANAGED_ANTHROPIC_OAUTH_PREFIX));
@@ -336,6 +337,18 @@ impl RouteTable {
         let gemini = gemini.then(|| HostRoute::by_host(GEMINI_API_HOST));
         let antigravity = antigravity
             .then(|| ANTIGRAVITY_HOSTS.map(HostRoute::by_host))
+            .into_iter()
+            .flatten();
+        let channels = assistant_channels
+            .then(|| {
+                [
+                    GMAIL_API_HOST,
+                    SLACK_API_HOST,
+                    LINQ_API_HOST,
+                    BLOOIO_API_HOST,
+                ]
+                .map(HostRoute::by_host)
+            })
             .into_iter()
             .flatten();
         Self::new(
@@ -353,7 +366,8 @@ impl RouteTable {
             ])
             .chain(github)
             .chain(gemini)
-            .chain(antigravity),
+            .chain(antigravity)
+            .chain(channels),
         )
         .and_then(|table| {
             // Codex's account routing can name an origin under chatgpt.com;

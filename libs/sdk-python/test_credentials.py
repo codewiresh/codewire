@@ -97,6 +97,11 @@ class CredentialFixture:
     complete_claude_sign_in = unsupported_mutation
     start_antigravity_sign_in = unsupported_mutation
     complete_antigravity_sign_in = unsupported_mutation
+    start_gmail_sign_in = unsupported_mutation
+    complete_gmail_sign_in = unsupported_mutation
+    start_slack_sign_in = unsupported_mutation
+    complete_slack_sign_in = unsupported_mutation
+    add_messaging_credential = unsupported_mutation
     rename_credential = unsupported_mutation
     rotate_api_key_credential = unsupported_mutation
     generate_ssh_credential = unsupported_mutation

@@ -3,7 +3,17 @@
 
 /// The provider ids a credential name is unique within. A reference
 /// `PROVIDER/NAME` names a provider only when its prefix is one of these.
-pub const CREDENTIAL_NAME_PROVIDERS: [&str; 5] = ["anthropic", "openai", "github", "ssh", "google"];
+pub const CREDENTIAL_NAME_PROVIDERS: [&str; 9] = [
+    "anthropic",
+    "openai",
+    "github",
+    "ssh",
+    "google",
+    "gmail",
+    "slack",
+    "linq",
+    "blooio",
+];
 
 /// The prefixes a new name may not start with, as a refusal lists them:
 /// `anthropic/, openai/, github/, ssh/ or google/`. Each refusal writes its
@@ -85,7 +95,7 @@ mod tests {
     fn a_refusal_lists_every_provider_prefix() {
         assert_eq!(
             credential_name_provider_prefixes(),
-            "anthropic/, openai/, github/, ssh/ or google/"
+            "anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/ or blooio/"
         );
     }
 }

@@ -419,7 +419,7 @@ fn github_enrollment_refusal(error: connectrpc::ConnectError) -> ClientError {
 }
 
 /// A new name that `PROVIDER/NAME` would read as another credential.
-const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/ or google/, which reads as a provider; choose another name; no platform credential was changed";
+const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/ or blooio/, which reads as a provider; choose another name; no platform credential was changed";
 
 fn codewire_reason(error: &ClientError) -> Option<&str> {
     error
@@ -1385,7 +1385,9 @@ mod tests {
         let (list, _) = list.split_once(']').expect("the provider list moved");
         let prefixes: Vec<String> = list
             .split(',')
-            .map(|provider| format!("{}/", provider.trim().trim_matches('"')))
+            .map(|provider| provider.trim().trim_matches('"'))
+            .filter(|provider| !provider.is_empty())
+            .map(|provider| format!("{provider}/"))
             .collect();
         let (last, rest) = prefixes.split_last().expect("a provider");
         let listed = format!("{} or {last}", rest.join(", "));
@@ -1514,6 +1516,8 @@ mod tests {
                 UNKNOWN,
             ),
             ("CREDENTIAL_ANTIGRAVITY_SIGN_IN_EXPIRED", UNKNOWN, UNKNOWN),
+            ("CREDENTIAL_GMAIL_OAUTH_NOT_CONFIGURED", UNKNOWN, UNKNOWN),
+            ("CREDENTIAL_SLACK_OAUTH_NOT_CONFIGURED", UNKNOWN, UNKNOWN),
             // After the challenge the service names a new credential after the
             // GitHub login, which has no `/`, so only the requested name can
             // reserve a provider.

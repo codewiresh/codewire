@@ -1,6 +1,8 @@
 *.chatgpt.com
 api.anthropic.com
+api.blooio.com
 api.github.com
+api.linqapp.com
 api.openai.com
 auth.openai.com
 chatgpt.com
@@ -8,6 +10,8 @@ cloudcode-pa.googleapis.com
 daily-cloudcode-pa.googleapis.com
 generativelanguage.googleapis.com
 github.com
+gmail.googleapis.com
 oauth2.googleapis.com
 platform.claude.com
+slack.com
 www.googleapis.com

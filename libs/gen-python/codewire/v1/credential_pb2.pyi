@@ -344,6 +344,100 @@ class CompleteAntigravitySignInResponse(_message.Message):
     credential: Credential
     def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
 
+class StartGmailSignInRequest(_message.Message):
+    __slots__ = ("access_mode", "calendar_enabled")
+    ACCESS_MODE_FIELD_NUMBER: _ClassVar[int]
+    CALENDAR_ENABLED_FIELD_NUMBER: _ClassVar[int]
+    access_mode: str
+    calendar_enabled: bool
+    def __init__(self, access_mode: _Optional[str] = ..., calendar_enabled: _Optional[bool] = ...) -> None: ...
+
+class StartGmailSignInResponse(_message.Message):
+    __slots__ = ("authorize_url", "sign_in", "expires_at_unix")
+    AUTHORIZE_URL_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    authorize_url: str
+    sign_in: str
+    expires_at_unix: int
+    def __init__(self, authorize_url: _Optional[str] = ..., sign_in: _Optional[str] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class CompleteGmailSignInRequest(_message.Message):
+    __slots__ = ("name", "sign_in", "authorization_code", "credential_id", "expected_revocation_generation")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    AUTHORIZATION_CODE_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_REVOCATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    sign_in: str
+    authorization_code: bytes
+    credential_id: str
+    expected_revocation_generation: int
+    def __init__(self, name: _Optional[str] = ..., sign_in: _Optional[str] = ..., authorization_code: _Optional[bytes] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ...) -> None: ...
+
+class CompleteGmailSignInResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class StartSlackSignInRequest(_message.Message):
+    __slots__ = ("identity_mode",)
+    IDENTITY_MODE_FIELD_NUMBER: _ClassVar[int]
+    identity_mode: str
+    def __init__(self, identity_mode: _Optional[str] = ...) -> None: ...
+
+class StartSlackSignInResponse(_message.Message):
+    __slots__ = ("authorize_url", "sign_in", "expires_at_unix")
+    AUTHORIZE_URL_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    authorize_url: str
+    sign_in: str
+    expires_at_unix: int
+    def __init__(self, authorize_url: _Optional[str] = ..., sign_in: _Optional[str] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class CompleteSlackSignInRequest(_message.Message):
+    __slots__ = ("name", "sign_in", "authorization_code", "credential_id", "expected_revocation_generation")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SIGN_IN_FIELD_NUMBER: _ClassVar[int]
+    AUTHORIZATION_CODE_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_REVOCATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    sign_in: str
+    authorization_code: bytes
+    credential_id: str
+    expected_revocation_generation: int
+    def __init__(self, name: _Optional[str] = ..., sign_in: _Optional[str] = ..., authorization_code: _Optional[bytes] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ...) -> None: ...
+
+class CompleteSlackSignInResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class AddMessagingCredentialRequest(_message.Message):
+    __slots__ = ("provider", "name", "api_key", "allowed_recipients", "expires_at_unix")
+    PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    API_KEY_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_RECIPIENTS_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    provider: str
+    name: str
+    api_key: bytes
+    allowed_recipients: _containers.RepeatedScalarFieldContainer[str]
+    expires_at_unix: int
+    def __init__(self, provider: _Optional[str] = ..., name: _Optional[str] = ..., api_key: _Optional[bytes] = ..., allowed_recipients: _Optional[_Iterable[str]] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class AddMessagingCredentialResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
 class RenameCredentialRequest(_message.Message):
     __slots__ = ("credential_id", "expected_revocation_generation", "expected_name", "name")
     CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]

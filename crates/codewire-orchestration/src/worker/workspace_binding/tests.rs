@@ -112,7 +112,7 @@ fn legacy_pod(workspace_env: Vec<EnvVar>) -> Pod {
     }
 }
 
-fn github_clients() -> &'static str {
+fn github_clients() -> String {
     codewire_access::ManagedCredentialClients::from_profile_slots(["github"])
         .unwrap()
         .encode()
@@ -210,14 +210,14 @@ fn a_legacy_pod_records_what_it_was_rendered_with() {
     rendered.extend([
         env(GENERATION_ENV, "6"),
         env(PROJECTION_SHA256_ENV, DIGEST),
-        env(MANAGED_CLIENTS_ENV, github_clients()),
+        env(MANAGED_CLIENTS_ENV, &github_clients()),
     ]);
     assert_eq!(
         environment_scope_capture(&facts(&legacy_pod(rendered))),
         Some(CapturedBootstrap {
             operation_generation: 6,
             projection_selection_sha256: Some(DIGEST.into()),
-            managed_credential_clients: github_clients().into(),
+            managed_credential_clients: github_clients(),
         })
     );
     // Without a projection there is no generation variable: the converged
@@ -424,12 +424,16 @@ fn the_backoff_table_stays_bounded() {
     assert!(backoffs.0.len() <= MAX_BACKOFF_ENTRIES && backoffs.0.contains_key("late"));
 }
 
-fn environment_binding(generation: i64, digest: Option<&str>, clients: &str) -> EnvironmentBinding {
+fn environment_binding(
+    generation: i64,
+    digest: Option<&str>,
+    clients: impl AsRef<str>,
+) -> EnvironmentBinding {
     EnvironmentBinding {
         pod_uid: POD_UID.into(),
         operation_generation: generation,
         projection_selection_sha256: digest.map(str::to_owned),
-        managed_credential_clients: clients.into(),
+        managed_credential_clients: clients.as_ref().into(),
         credential_scope: WorkspaceCredentialScope::Pod,
     }
 }

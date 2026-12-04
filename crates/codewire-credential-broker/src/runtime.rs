@@ -90,7 +90,7 @@ mod lease_provider;
 mod refresh_outcome;
 mod registry;
 mod token_exchange;
-mod token_host;
+pub(crate) mod token_host;
 use forced_refresh::{
     RefreshCredentialGeneration, RetryFailure, after_failed_refresh, forced_refresh_due,
     hold_rejection, refresh_generation,
@@ -866,6 +866,9 @@ pub struct OpenAiBroker<P, U> {
     anthropic_subscription_adapter: AnthropicSubscriptionTokenAdapter,
     anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter,
     gemini_adapter: GeminiApiKeyAdapter,
+    gmail_adapter: crate::gmail::GmailOAuthAdapter,
+    slack_adapter: crate::slack::SlackOAuthAdapter,
+    messaging_adapter: crate::messaging::MessagingApiKeyAdapter,
     antigravity_adapter: AntigravityApiAdapter,
     github_adapter: GitHubOAuthAdapter,
     github_app_authorization: Option<Arc<GitHubAppAuthorizationOwner>>,
@@ -1171,6 +1174,10 @@ where
             anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter::new()
                 .map_err(map_adapter_error)?,
             gemini_adapter: GeminiApiKeyAdapter::new().map_err(map_adapter_error)?,
+            gmail_adapter: crate::gmail::GmailOAuthAdapter::new().map_err(map_adapter_error)?,
+            slack_adapter: crate::slack::SlackOAuthAdapter::new().map_err(map_adapter_error)?,
+            messaging_adapter: crate::messaging::MessagingApiKeyAdapter::new()
+                .map_err(map_adapter_error)?,
             antigravity_adapter: AntigravityApiAdapter::new().map_err(map_adapter_error)?,
             github_adapter: GitHubOAuthAdapter::new().map_err(map_adapter_error)?,
             github_app_authorization: None,

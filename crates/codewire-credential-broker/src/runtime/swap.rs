@@ -26,7 +26,7 @@ use codewire_access::{
     CredentialAuthKind, CredentialPlaceholder, Refusal,
 };
 use futures::{Stream, StreamExt as _, stream};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use tokio::time::Instant;
 
 use super::anthropic_route::anthropic_operation;
@@ -41,6 +41,7 @@ use super::{
 use crate::BrokerCredentialLease as _;
 use crate::anthropic::ValidatedAnthropicRequest;
 use crate::gemini::ValidatedGeminiRequest;
+use crate::network::RouteHost;
 use crate::openai::ValidatedOpenAiRequest;
 use crate::transparent::without_framing;
 
@@ -417,6 +418,255 @@ where
             crate::gemini::MAX_RESPONSE_BYTES,
         )
         .await
+    }
+
+    /// A front-door Gmail & Calendar request under the swap rule (#6875).
+    /// Requires `Authorization: Bearer <cwp1_...>` matching this environment's
+    /// `gmail` slot placeholder; enforces Read/Draft vs Read/Draft/Send and
+    /// Calendar opt-in outside the VM before injecting the OAuth token.
+    pub(super) async fn execute_gmail_swap(
+        &self,
+        host: RouteHost,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => return Err(BrokerRequestError::SelectedCredentialOnly),
+            Presented::Placeholder(placeholder) => placeholder,
+        };
+        if query_has_google_credential_param(request.query.as_deref()) {
+            return Ok(credential_conflict_response());
+        }
+        let validated = self
+            .gmail_adapter
+            .validate_request(
+                host.as_str(),
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let operation = BrokerOperationId::parse(crate::gmail::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let prepared = self
+            .gmail_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        self.send_redacted_channel_request(
+            prepared.method,
+            prepared.target,
+            prepared.headers,
+            prepared.body,
+            prepared.response,
+        )
+        .await
+    }
+
+    /// A front-door Slack Web API request under the swap rule (#6875).
+    pub(super) async fn execute_slack_swap(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => return Err(BrokerRequestError::SelectedCredentialOnly),
+            Presented::Placeholder(placeholder) => placeholder,
+        };
+        let validated = self
+            .slack_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let operation = BrokerOperationId::parse(crate::slack::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let prepared = self
+            .slack_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        self.send_redacted_channel_request(
+            prepared.method,
+            prepared.target,
+            prepared.headers,
+            prepared.body,
+            prepared.response,
+        )
+        .await
+    }
+
+    /// A front-door BYO messaging (Linq / Blooio) request under the swap rule
+    /// (#6875), enforcing the E.164 outbound recipient allowlist outside the VM.
+    pub(super) async fn execute_messaging_swap(
+        &self,
+        host: RouteHost,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => return Err(BrokerRequestError::SelectedCredentialOnly),
+            Presented::Placeholder(placeholder) => placeholder,
+        };
+        let validated = self
+            .messaging_adapter
+            .validate_request(
+                host.as_str(),
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let operation = BrokerOperationId::parse(crate::messaging::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let prepared = self
+            .messaging_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        self.send_redacted_channel_request(
+            prepared.method,
+            prepared.target,
+            prepared.headers,
+            prepared.body,
+            prepared.response,
+        )
+        .await
+    }
+
+    async fn send_redacted_channel_request(
+        &self,
+        method: Method,
+        target: url::Url,
+        headers: HeaderMap,
+        body: Vec<u8>,
+        policy: crate::gemini::PreparedGeminiResponse,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let response = timing::timed(
+            Phase::Provider,
+            self.upstream.execute(BrokerUpstreamRequest {
+                method,
+                target,
+                headers,
+                body,
+                body_stream: None,
+                pinned: None,
+            }),
+        )
+        .await
+        .map_err(map_upstream_error)?;
+        let (status, headers, body) = response.into_parts();
+        if status.is_informational() {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+        let (headers, redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
+        Ok(BrokerHttpResponse::new(
+            status,
+            headers,
+            Box::pin(BrokerRedactedBody {
+                upstream: body,
+                redactor: Some(ProviderStreamingResponse::Gemini(redactor)),
+                finished: false,
+            }),
+        ))
     }
 
     /// A front-door Anthropic request that carries no placeholder of this

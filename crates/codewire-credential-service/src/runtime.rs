@@ -489,6 +489,42 @@ async fn run_connected(
             None
         },
     };
+    let gmail_sign_in = match config.gmail_oauth {
+        Some(gmail_config) => {
+            let transport = Arc::new(
+                ProviderHttpsTransport::resolve(&std::collections::BTreeSet::from([
+                    HttpProvider::GmailSignInEnrollment,
+                ]))
+                .await
+                .map_err(|_| RuntimeError::Provider)?,
+            );
+            Some(
+                codewire_credential_broker::provider_oauth::gmail::GmailSignIn::new(
+                    gmail_config,
+                    transport,
+                ),
+            )
+        }
+        None => None,
+    };
+    let slack_sign_in = match config.slack_oauth {
+        Some(slack_config) => {
+            let transport = Arc::new(
+                ProviderHttpsTransport::resolve(&std::collections::BTreeSet::from([
+                    HttpProvider::SlackSignInEnrollment,
+                ]))
+                .await
+                .map_err(|_| RuntimeError::Provider)?,
+            );
+            Some(
+                codewire_credential_broker::provider_oauth::slack::SlackSignIn::new(
+                    slack_config,
+                    transport,
+                ),
+            )
+        }
+        None => None,
+    };
     let mutation = Arc::new(
         CredentialMutationOwner::new(
             pool.clone(),
@@ -499,7 +535,9 @@ async fn run_connected(
             github_login,
             github_app_authorization,
         )
-        .with_provider_revocation(revocation),
+        .with_provider_revocation(revocation)
+        .with_gmail_sign_in(gmail_sign_in)
+        .with_slack_sign_in(slack_sign_in),
     );
     serve_owned(
         Listeners {

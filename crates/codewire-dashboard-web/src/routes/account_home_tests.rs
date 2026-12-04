@@ -753,6 +753,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
         automations: false,
         gvisor_environments: false,
         cloud_activation_pending: false,
+        assistant_channels: false,
     };
     // 2026-11-10 23:20 UTC: the last 24 hours are that day's.
     let now = 1_794_352_800;

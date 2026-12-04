@@ -76,6 +76,12 @@ pub struct CredentialServiceConfig {
     /// How long a stopping process lets admitted mutations finish
     /// ([`SHUTDOWN_DRAIN_SECONDS`]).
     pub(super) shutdown_drain: Duration,
+    /// Optional Gmail OAuth Web App configuration (#6875).
+    pub(super) gmail_oauth:
+        Option<codewire_credential_broker::provider_oauth::gmail::GmailOAuthAppConfig>,
+    /// Optional Slack OAuth v2 App configuration (#6875).
+    pub(super) slack_oauth:
+        Option<codewire_credential_broker::provider_oauth::slack::SlackOAuthAppConfig>,
 }
 
 /// Where the credential-service's key-encryption keys come from.
@@ -205,6 +211,8 @@ impl CredentialServiceConfig {
                 ));
             }
         };
+        let gmail_oauth = gmail_oauth_config(&lookup, &public_origin)?;
+        let slack_oauth = slack_oauth_config(&lookup, &public_origin)?;
         let config = Self {
             database_url,
             public_listen,
@@ -221,6 +229,8 @@ impl CredentialServiceConfig {
             credential_uses: super::credential_uses::config(&lookup)?,
             database_max_connections: database_max_connections(&lookup)?,
             shutdown_drain: shutdown_drain(&lookup)?,
+            gmail_oauth,
+            slack_oauth,
         };
         // Hosted placeholders serve intercepted Sandboxes, whose admission
         // needs the interception CAs; without them every intercepted
@@ -448,6 +458,78 @@ fn github_app_authorization_config(
             )
             .map(Some)
             .map_err(|_| invalid)
+        }
+        _ => Err(invalid),
+    }
+}
+
+fn gmail_oauth_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    public_origin: &http::HeaderValue,
+) -> Result<
+    Option<codewire_credential_broker::provider_oauth::gmail::GmailOAuthAppConfig>,
+    RuntimeError,
+> {
+    let value = |name: &'static str| {
+        lookup(name)
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty() && v.len() <= 16 * 1024)
+    };
+    let (client_id, client_secret) = (
+        value("CREDENTIAL_GMAIL_OAUTH_CLIENT_ID"),
+        value("CREDENTIAL_GMAIL_OAUTH_CLIENT_SECRET"),
+    );
+    let invalid = RuntimeError::Configuration("Gmail OAuth configuration");
+    match (client_id, client_secret) {
+        (None, None) => Ok(None),
+        (Some(client_id), Some(client_secret)) => {
+            let redirect_uri = format!(
+                "{}/settings/credentials/_actions/gmail/callback",
+                public_origin.to_str().map_err(|_| invalid)?
+            );
+            Ok(Some(
+                codewire_credential_broker::provider_oauth::gmail::GmailOAuthAppConfig {
+                    client_id,
+                    client_secret: Zeroizing::new(client_secret),
+                    redirect_uri,
+                },
+            ))
+        }
+        _ => Err(invalid),
+    }
+}
+
+fn slack_oauth_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    public_origin: &http::HeaderValue,
+) -> Result<
+    Option<codewire_credential_broker::provider_oauth::slack::SlackOAuthAppConfig>,
+    RuntimeError,
+> {
+    let value = |name: &'static str| {
+        lookup(name)
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty() && v.len() <= 16 * 1024)
+    };
+    let (client_id, client_secret) = (
+        value("CREDENTIAL_SLACK_OAUTH_CLIENT_ID"),
+        value("CREDENTIAL_SLACK_OAUTH_CLIENT_SECRET"),
+    );
+    let invalid = RuntimeError::Configuration("Slack OAuth configuration");
+    match (client_id, client_secret) {
+        (None, None) => Ok(None),
+        (Some(client_id), Some(client_secret)) => {
+            let redirect_uri = format!(
+                "{}/settings/credentials/_actions/slack/callback",
+                public_origin.to_str().map_err(|_| invalid)?
+            );
+            Ok(Some(
+                codewire_credential_broker::provider_oauth::slack::SlackOAuthAppConfig {
+                    client_id,
+                    client_secret: Zeroizing::new(client_secret),
+                    redirect_uri,
+                },
+            ))
         }
         _ => Err(invalid),
     }

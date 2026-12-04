@@ -115,6 +115,18 @@ impl CapabilitySlot {
         Self::parse("antigravity").expect("canonical Antigravity capability slot")
     }
 
+    pub fn gmail() -> Self {
+        Self::parse("gmail").expect("canonical Gmail capability slot")
+    }
+
+    pub fn slack() -> Self {
+        Self::parse("slack").expect("canonical Slack capability slot")
+    }
+
+    pub fn messaging() -> Self {
+        Self::parse("messaging").expect("canonical messaging capability slot")
+    }
+
     pub fn git_ssh() -> Self {
         Self::parse("git_ssh").expect("canonical Git SSH capability slot")
     }

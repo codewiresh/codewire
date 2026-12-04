@@ -121,6 +121,9 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `anthropic`, `openai`, `gemini` | API key from stdin |
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
+| `gmail` | Gmail: Google OAuth sign-in; defaults to read and draft at the front door |
+| `slack` | Slack: Slack OAuth v2 sign-in |
+| `linq`, `blooio` | API key from stdin |
 
 <!-- /credential-types -->
 

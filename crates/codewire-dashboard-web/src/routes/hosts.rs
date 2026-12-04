@@ -94,6 +94,7 @@ mod tests {
             automations: false,
             gvisor_environments: false,
             cloud_activation_pending: false,
+            assistant_channels: false,
         })
     }
 

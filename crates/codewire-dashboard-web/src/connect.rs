@@ -70,6 +70,7 @@ pub(crate) async fn organizations(
                 automations: organization.automations,
                 gvisor_environments: organization.gvisor_environments,
                 cloud_activation_pending: organization.cloud_activation_pending,
+                assistant_channels: organization.assistant_channels,
             })
         })
         .collect())

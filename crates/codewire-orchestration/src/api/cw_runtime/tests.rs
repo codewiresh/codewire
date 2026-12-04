@@ -48,9 +48,7 @@ fn row() -> CwRuntimeLiveBinding {
         workspace_pvc_uid: Some(PVC.into()),
         binding_generation: 3,
         projection_selection_sha256: Some("a".repeat(64)),
-        managed_credential_clients: codewire_access::ManagedCredentialClients::default()
-            .encode()
-            .into(),
+        managed_credential_clients: codewire_access::ManagedCredentialClients::default().encode(),
         credential_scope: "pod".into(),
         binding_bound_at: bound,
     }

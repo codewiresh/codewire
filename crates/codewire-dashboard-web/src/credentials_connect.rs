@@ -63,6 +63,11 @@ pub(crate) use antigravity_sign_in::{
     AntigravitySignInRefusal, antigravity_sign_in_refusal, complete_antigravity_sign_in,
     pasted_antigravity_code, start_antigravity_sign_in,
 };
+mod assistant_channels;
+pub(crate) use assistant_channels::{
+    add_messaging_credential, complete_gmail_sign_in, complete_slack_sign_in, start_gmail_sign_in,
+    start_slack_sign_in,
+};
 mod claude_sign_in;
 pub(crate) use claude_sign_in::{
     ClaudeSignInRefusal, claude_sign_in_refusal, complete_claude_sign_in, pasted_claude_code,
@@ -1049,6 +1054,9 @@ fn build_settings_data_at(
             "anthropic" => choices.anthropic.push(choice),
             "gemini" => choices.gemini.push(choice),
             "antigravity" => choices.antigravity.push(choice),
+            "gmail" => choices.gmail.push(choice),
+            "slack" => choices.slack.push(choice),
+            "messaging" => choices.messaging.push(choice),
             "ssh" => choices.ssh.push(choice),
             _ => unreachable!("credential_slot returns a closed slot"),
         }
@@ -1072,21 +1080,23 @@ fn build_settings_data_at(
                 "codex" => "codex",
                 "github" => "github",
                 "openai" | "anthropic" | "gemini" | "antigravity" | "claude-token" | "claude"
-                | "ssh" => "",
+                | "ssh" | "gmail" | "slack" | "linq" | "blooio" => "",
                 _ => unreachable!("credential_form returns a closed form"),
             },
             account_hint: credential.account_hint.unwrap_or_default(),
             status,
             status_tone,
-            api_key: matches!(form, "openai" | "anthropic" | "gemini"),
+            api_key: matches!(form, "openai" | "anthropic" | "gemini" | "linq" | "blooio"),
             oauth: matches!(form, "codex" | "github"),
             subscription_token: form == "claude-token",
             claude_sign_in: form == "claude",
             antigravity_sign_in: form == "antigravity",
             // A subscription token has no refresh and no provider answer
             // marks it: only its recorded expiry asks its owner for a new one.
-            reconnect_needed: (matches!(form, "codex" | "github" | "claude" | "antigravity")
-                && credential.status == CredentialStatus::RefreshFailed)
+            reconnect_needed: (matches!(
+                form,
+                "codex" | "github" | "claude" | "antigravity" | "gmail" | "slack"
+            ) && credential.status == CredentialStatus::RefreshFailed)
                 || (form == "claude-token"
                     && credential.status == CredentialStatus::Active
                     && withheld),
@@ -1176,6 +1186,9 @@ fn build_settings_data_at(
             anthropic: selected.remove("anthropic").unwrap_or_default(),
             gemini: selected.remove("gemini").unwrap_or_default(),
             antigravity: selected.remove("antigravity").unwrap_or_default(),
+            gmail: selected.remove("gmail").unwrap_or_default(),
+            slack: selected.remove("slack").unwrap_or_default(),
+            messaging: selected.remove("messaging").unwrap_or_default(),
             ssh: selected.remove("ssh").unwrap_or_default(),
         });
     }
@@ -1399,6 +1412,7 @@ pub(crate) fn credential_form(credential: &Credential) -> Result<&'static str, C
 fn form_slot(form: &'static str) -> &'static str {
     match form {
         "claude-token" | "claude" => "anthropic",
+        "linq" | "blooio" => "messaging",
         form => form,
     }
 }
@@ -1430,6 +1444,10 @@ fn attention_notice(form: &str) -> &'static str {
         "anthropic" => "Anthropic API key needs replacing",
         "gemini" => "Gemini API key needs replacing",
         "antigravity" => "Antigravity sign-in needs Reconnect",
+        "gmail" => "Gmail sign-in needs Reconnect",
+        "slack" => "Slack sign-in needs Reconnect",
+        "linq" => "Linq API key needs replacing",
+        "blooio" => "Blooio API key needs replacing",
         "claude-token" => "Claude subscription token needs replacing",
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
@@ -1446,9 +1464,9 @@ fn attention_notice(form: &str) -> &'static str {
 fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
     let action = match form {
         "codex" | "github" => "reconnect",
-        "openai" | "anthropic" | "gemini" => "rotate",
+        "openai" | "anthropic" | "gemini" | "linq" | "blooio" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "ssh" => "",
+        "claude" | "antigravity" | "gmail" | "slack" | "ssh" => "",
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -1479,6 +1497,9 @@ fn slot_label(slot: &str) -> Option<&'static str> {
         "anthropic" => Some("Anthropic"),
         "gemini" => Some("Gemini"),
         "antigravity" => Some("Antigravity"),
+        "gmail" => Some("Gmail"),
+        "slack" => Some("Slack"),
+        "messaging" => Some("Messaging"),
         "ssh" => Some("SSH"),
         _ => None,
     }

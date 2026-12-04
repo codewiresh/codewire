@@ -148,8 +148,9 @@ impl fmt::Debug for SeedPlaceholders {
 mod registry_tests {
     use super::*;
 
-    /// The wire codes are fixed, and the slots are exactly the registry's
-    /// types whose placeholder the environment holds (#6286).
+    /// The wire codes are fixed, and the slots plus the explicitly hosted-only
+    /// assistant-channel types are exactly the registry's types whose
+    /// placeholder the environment holds (#6286, #6875).
     #[test]
     fn the_slots_and_codes_are_pinned_to_the_registry() {
         let slots = [
@@ -162,6 +163,10 @@ mod registry_tests {
             (PlaceholderSlot::GitHub, 3, "github"),
             (PlaceholderSlot::GeminiApiKey, 4, "gemini"),
         ];
+        // Org-gated hosted assistant channels ride on the hosted bridge's
+        // `ProjectedPlaceholders` rather than the `seed=13` local VM seed
+        // region (#6875).
+        let hosted_only = ["gmail", "slack", "linq", "blooio"];
         assert_eq!(PlaceholderSlot::ALL, slots.map(|(slot, ..)| slot));
         for (slot, code, _) in slots {
             assert_eq!(slot.code(), code);
@@ -178,6 +183,11 @@ mod registry_tests {
             })
             .map(|row| row.word)
             .collect();
-        assert_eq!(held, slots.map(|(.., word)| word).into());
+        let seed_words: std::collections::BTreeSet<&str> = slots.map(|(.., word)| word).into();
+        let hosted_words: std::collections::BTreeSet<&str> = hosted_only.into();
+        assert!(seed_words.is_disjoint(&hosted_words));
+        let expected: std::collections::BTreeSet<&str> =
+            seed_words.union(&hosted_words).copied().collect();
+        assert_eq!(held, expected);
     }
 }

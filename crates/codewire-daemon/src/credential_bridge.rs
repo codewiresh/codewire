@@ -355,7 +355,7 @@ impl CredentialBridge {
                 biased;
                 _ = self.owner.shutdown.cancelled() => return Err(hosted::unavailable()),
                 result = read_open(&mut input, identity, deadline, self.intercepted, false) => match result? {
-                    Opening::Open(capabilities, projection) => (capabilities, projection),
+                    Opening::Open(capabilities, projection) => (capabilities, *projection),
                     Opening::Refused(_) => {
                         return Err(Status::invalid_argument(
                             "credential bridge must begin with open",
@@ -418,7 +418,7 @@ impl CredentialBridge {
                 result = read_open(&mut input, identity, deadline, intercepted, true) => result,
             };
             let (capabilities, projection) = match admitted {
-                Ok(Opening::Open(capabilities, projection)) => (capabilities, projection),
+                Ok(Opening::Open(capabilities, projection)) => (capabilities, *projection),
                 Ok(Opening::Refused(refusal)) => {
                     prepared.refuse(refusal).await;
                     return;
@@ -619,7 +619,10 @@ fn bind_hosted_loopback(address: std::net::SocketAddr) -> io::Result<TcpListener
 /// A host's first frame: an Open, or the broker's named refusal of the epoch
 /// (#6406), which only a hosted relay sends.
 enum Opening {
-    Open(Vec<String>, codewire_credential_bridge::EpochProjection),
+    Open(
+        Vec<String>,
+        Box<codewire_credential_bridge::EpochProjection>,
+    ),
     Refused(codewire_access::Refusal),
 }
 
@@ -684,7 +687,7 @@ where
         ));
     }
     let projection = hotsync::parse_open_projection(&open, intercepted)?;
-    Ok(Opening::Open(open.capabilities, projection))
+    Ok(Opening::Open(open.capabilities, Box::new(projection)))
 }
 
 impl CredentialIngress {

@@ -1,0 +1,480 @@
+//! Gmail, Slack, and BYO iMessage/SMS (Linq/Blooio) credential mutations (#6875).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use codewire_access::{CredentialAuthKind, CredentialId, CredentialMetadata, Owner, ProviderId};
+use codewire_credential_broker::gmail::GmailAccessMode;
+use codewire_credential_broker::messaging::{MessagingCredentialMaterial, is_valid_e164};
+use codewire_credential_broker::provider_oauth::gmail::{GMAIL_SIGN_IN_LIFETIME, GmailSignInError};
+use codewire_credential_broker::provider_oauth::slack::{SLACK_SIGN_IN_LIFETIME, SlackSignInError};
+use codewire_credential_broker::slack::SlackIdentityMode;
+use codewire_platform_credentials::{CredentialRegistration, MAX_SEALED_TRANSIENT_TEXT_BYTES};
+use codewire_protected_store::ProtectedValue;
+use codewire_server_core::auth::CredentialMutationAuthority;
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use super::claude::StartedSignIn;
+use super::enrollment::Completed;
+use super::*;
+
+const SIGN_IN_START_TIMEOUT: Duration = Duration::from_secs(35);
+const SIGN_IN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_AUTHORIZATION_CODE_BYTES: usize = 4096;
+const MAX_CLOCK_SKEW_SECONDS: u64 = 60;
+const GMAIL_HANDLE_VERSION: &str = "cwgm1";
+const GMAIL_HANDLE_PURPOSE: &str = "gmail-sign-in-handle";
+const SLACK_HANDLE_VERSION: &str = "cwsl1";
+const SLACK_HANDLE_PURPOSE: &str = "slack-sign-in-handle";
+const MAX_HANDLE_BYTES: usize = 5 + 22 + MAX_SEALED_TRANSIENT_TEXT_BYTES;
+const MAX_MESSAGING_KEY_BYTES: usize = 2048;
+const MAX_MESSAGING_RECIPIENTS: usize = 64;
+
+impl CredentialMutationOwner {
+    pub(super) async fn start_gmail_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+        access_mode: String,
+        calendar_enabled: bool,
+    ) -> Result<StartedSignIn, Error> {
+        let access_mode = if access_mode.is_empty() {
+            GmailAccessMode::ReadDraft
+        } else {
+            GmailAccessMode::parse(&access_mode).ok_or(Error::InvalidInput)?
+        };
+        let sign_in = self
+            .shared
+            .gmail_sign_in
+            .as_ref()
+            .ok_or(Error::GmailOAuthNotConfigured)?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_START_TIMEOUT)?;
+        let _permit = {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            self.admit(*accepting)?
+        };
+        let started = sign_in
+            .start(access_mode, calendar_enabled)
+            .map_err(gmail_sign_in_error)?;
+        let issued_at = started
+            .expires_at_unix()
+            .checked_sub(GMAIL_SIGN_IN_LIFETIME.as_secs())
+            .ok_or(Error::Unavailable)?;
+        let binding = issued_at.to_string();
+        let sealed = scope
+            .wait(self.shared.store.seal_transient(
+                &scope.owner,
+                GMAIL_HANDLE_PURPOSE,
+                &binding,
+                started.handle().as_bytes(),
+            ))
+            .await?
+            .map_err(store_error)?;
+        Ok(StartedSignIn {
+            authorize_url: started.authorize_url().to_owned(),
+            handle: Zeroizing::new(format!(
+                "{GMAIL_HANDLE_VERSION}.{binding}.{}",
+                sealed.as_str()
+            )),
+            expires_at_unix: started.expires_at_unix(),
+        })
+    }
+
+    pub(super) async fn complete_gmail_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+        name: String,
+        handle: Zeroizing<String>,
+        authorization_code: Zeroizing<Vec<u8>>,
+        credential_id: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<CredentialMetadata, Error> {
+        if self.shared.gmail_sign_in.is_none() {
+            return Err(Error::GmailOAuthNotConfigured);
+        }
+        validate_name(&name)?;
+        if handle.is_empty()
+            || handle.len() > MAX_HANDLE_BYTES
+            || authorization_code.is_empty()
+            || authorization_code.len() > MAX_AUTHORIZATION_CODE_BYTES
+        {
+            return Err(Error::InvalidInput);
+        }
+        let pasted = Zeroizing::new(
+            String::from_utf8(authorization_code.to_vec()).map_err(|_| Error::InvalidInput)?,
+        );
+        drop(authorization_code);
+        let replacement = replacement_selector(credential_id, expected_revision)?;
+        validate_target_name(&name, replacement.is_some())?;
+        check_handle_issued_at(
+            &handle,
+            GMAIL_HANDLE_VERSION,
+            GMAIL_SIGN_IN_LIFETIME.as_secs(),
+            unix_now()?,
+        )?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_COMPLETE_TIMEOUT)?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result =
+                    run_gmail_complete(shared, &scope, name, handle, pasted, replacement).await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
+    pub(super) async fn start_slack_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+        identity_mode: String,
+    ) -> Result<StartedSignIn, Error> {
+        let identity_mode = if identity_mode.is_empty() {
+            SlackIdentityMode::Bot
+        } else {
+            SlackIdentityMode::parse(&identity_mode).ok_or(Error::InvalidInput)?
+        };
+        let sign_in = self
+            .shared
+            .slack_sign_in
+            .as_ref()
+            .ok_or(Error::SlackOAuthNotConfigured)?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_START_TIMEOUT)?;
+        let _permit = {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            self.admit(*accepting)?
+        };
+        let started = sign_in.start(identity_mode).map_err(slack_sign_in_error)?;
+        let issued_at = started
+            .expires_at_unix()
+            .checked_sub(SLACK_SIGN_IN_LIFETIME.as_secs())
+            .ok_or(Error::Unavailable)?;
+        let binding = issued_at.to_string();
+        let sealed = scope
+            .wait(self.shared.store.seal_transient(
+                &scope.owner,
+                SLACK_HANDLE_PURPOSE,
+                &binding,
+                started.handle().as_bytes(),
+            ))
+            .await?
+            .map_err(store_error)?;
+        Ok(StartedSignIn {
+            authorize_url: started.authorize_url().to_owned(),
+            handle: Zeroizing::new(format!(
+                "{SLACK_HANDLE_VERSION}.{binding}.{}",
+                sealed.as_str()
+            )),
+            expires_at_unix: started.expires_at_unix(),
+        })
+    }
+
+    pub(super) async fn complete_slack_sign_in(
+        &self,
+        authority: CredentialMutationAuthority,
+        name: String,
+        handle: Zeroizing<String>,
+        authorization_code: Zeroizing<Vec<u8>>,
+        credential_id: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<CredentialMetadata, Error> {
+        if self.shared.slack_sign_in.is_none() {
+            return Err(Error::SlackOAuthNotConfigured);
+        }
+        validate_name(&name)?;
+        if handle.is_empty()
+            || handle.len() > MAX_HANDLE_BYTES
+            || authorization_code.is_empty()
+            || authorization_code.len() > MAX_AUTHORIZATION_CODE_BYTES
+        {
+            return Err(Error::InvalidInput);
+        }
+        let pasted = Zeroizing::new(
+            String::from_utf8(authorization_code.to_vec()).map_err(|_| Error::InvalidInput)?,
+        );
+        drop(authorization_code);
+        let replacement = replacement_selector(credential_id, expected_revision)?;
+        validate_target_name(&name, replacement.is_some())?;
+        check_handle_issued_at(
+            &handle,
+            SLACK_HANDLE_VERSION,
+            SLACK_SIGN_IN_LIFETIME.as_secs(),
+            unix_now()?,
+        )?;
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_COMPLETE_TIMEOUT)?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result =
+                    run_slack_complete(shared, &scope, name, handle, pasted, replacement).await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
+    pub(super) async fn add_messaging_credential(
+        &self,
+        authority: CredentialMutationAuthority,
+        provider: String,
+        name: String,
+        api_key: Zeroizing<Vec<u8>>,
+        allowed_recipients: Vec<String>,
+        expires_at_unix: Option<u64>,
+    ) -> Result<CredentialMetadata, Error> {
+        if !matches!(provider.as_str(), "linq" | "blooio") {
+            return Err(Error::InvalidInput);
+        }
+        validate_name(&name)?;
+        validate_new_name(&name)?;
+        if let Some(expiry) = expires_at_unix
+            && expiry <= unix_now()?
+        {
+            return Err(Error::InvalidInput);
+        }
+        if api_key.is_empty()
+            || api_key.len() > MAX_MESSAGING_KEY_BYTES
+            || !api_key.iter().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::InvalidInput);
+        }
+        if allowed_recipients.len() > MAX_MESSAGING_RECIPIENTS {
+            return Err(Error::InvalidInput);
+        }
+        let mut normalized = Vec::with_capacity(allowed_recipients.len());
+        for recipient in allowed_recipients {
+            let trimmed = recipient.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !is_valid_e164(trimmed) {
+                return Err(Error::InvalidInput);
+            }
+            if !normalized.iter().any(|existing| existing == trimmed) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        let key_str = String::from_utf8(api_key.to_vec()).map_err(|_| Error::InvalidInput)?;
+        drop(api_key);
+        let payload = MessagingCredentialMaterial {
+            api_key: key_str,
+            allowed_recipients: normalized,
+        };
+        let encoded =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| Error::InvalidInput)?);
+        drop(payload);
+        let material = ProtectedValue::new(encoded.to_vec()).map_err(|_| Error::InvalidInput)?;
+        drop(encoded);
+
+        let registration = CredentialRegistration {
+            provider: ProviderId::parse(provider).map_err(|_| Error::InvalidInput)?,
+            authentication_kind: CredentialAuthKind::ApiKey,
+            display_name: name,
+            account_hint: None,
+            expires_at_unix,
+        };
+        let scope = Scope::new(
+            authority,
+            self.stop.child_token(),
+            self.shared.mutation_timeout,
+        )?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result =
+                    publication::add_api_key(&shared, &scope, registration, material).await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+}
+
+async fn run_gmail_complete(
+    shared: Arc<Shared>,
+    scope: &Scope,
+    name: String,
+    handle: Zeroizing<String>,
+    pasted: Zeroizing<String>,
+    replacement: Option<(CredentialId, u64)>,
+) -> Result<CredentialMetadata, Error> {
+    let inner = scope
+        .wait(open_handle(
+            &shared,
+            &scope.owner,
+            &handle,
+            GMAIL_HANDLE_VERSION,
+            GMAIL_HANDLE_PURPOSE,
+            GMAIL_SIGN_IN_LIFETIME.as_secs(),
+        ))
+        .await??;
+    drop(handle);
+    let target = enrollment_target(
+        &shared,
+        scope,
+        "gmail",
+        CredentialAuthKind::OAuth,
+        name,
+        replacement,
+    )
+    .await?;
+    let sign_in = shared
+        .gmail_sign_in
+        .as_ref()
+        .ok_or(Error::GmailOAuthNotConfigured)?;
+    let import = scope
+        .wait(sign_in.complete(&inner, &pasted))
+        .await?
+        .map_err(gmail_sign_in_error)?;
+    drop(pasted);
+    drop(inner);
+    let mut completed = Completed::Gmail(Some(import));
+    publication::enroll(&shared, scope, &mut completed, target)
+        .await
+        .result
+}
+
+async fn run_slack_complete(
+    shared: Arc<Shared>,
+    scope: &Scope,
+    name: String,
+    handle: Zeroizing<String>,
+    pasted: Zeroizing<String>,
+    replacement: Option<(CredentialId, u64)>,
+) -> Result<CredentialMetadata, Error> {
+    let inner = scope
+        .wait(open_handle(
+            &shared,
+            &scope.owner,
+            &handle,
+            SLACK_HANDLE_VERSION,
+            SLACK_HANDLE_PURPOSE,
+            SLACK_SIGN_IN_LIFETIME.as_secs(),
+        ))
+        .await??;
+    drop(handle);
+    let target = enrollment_target(
+        &shared,
+        scope,
+        "slack",
+        CredentialAuthKind::OAuth,
+        name,
+        replacement,
+    )
+    .await?;
+    let sign_in = shared
+        .slack_sign_in
+        .as_ref()
+        .ok_or(Error::SlackOAuthNotConfigured)?;
+    let import = scope
+        .wait(sign_in.complete(&inner, &pasted))
+        .await?
+        .map_err(slack_sign_in_error)?;
+    drop(pasted);
+    drop(inner);
+    let mut completed = Completed::Slack(Some(import));
+    publication::enroll(&shared, scope, &mut completed, target)
+        .await
+        .result
+}
+
+fn check_handle_issued_at(
+    handle: &str,
+    version: &str,
+    lifetime_secs: u64,
+    now: u64,
+) -> Result<u64, Error> {
+    let mut parts = handle.splitn(3, '.');
+    let (Some(ver), Some(issued), Some(sealed)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(Error::InvalidInput);
+    };
+    if ver != version || sealed.is_empty() {
+        return Err(Error::InvalidInput);
+    }
+    let issued_at: u64 = issued
+        .parse()
+        .ok()
+        .filter(|v: &u64| v.to_string() == issued && *v > 0)
+        .ok_or(Error::InvalidInput)?;
+    if issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECONDS) {
+        return Err(Error::InvalidInput);
+    }
+    if now >= issued_at.saturating_add(lifetime_secs) {
+        return Err(Error::EnrollmentExpired);
+    }
+    Ok(issued_at)
+}
+
+async fn open_handle(
+    shared: &Shared,
+    owner: &Owner,
+    handle: &str,
+    version: &str,
+    purpose: &str,
+    lifetime_secs: u64,
+) -> Result<Zeroizing<String>, Error> {
+    let issued_at = check_handle_issued_at(handle, version, lifetime_secs, unix_now()?)?;
+    let sealed = handle.splitn(3, '.').nth(2).ok_or(Error::InvalidInput)?;
+    let binding = issued_at.to_string();
+    let plain = shared
+        .store
+        .open_transient(owner, purpose, &binding, sealed)
+        .await
+        .map_err(|_| Error::InvalidInput)?;
+    let text = String::from_utf8(plain.to_vec()).map_err(|_| Error::InvalidInput)?;
+    Ok(Zeroizing::new(text))
+}
+
+fn gmail_sign_in_error(error: GmailSignInError) -> Error {
+    match error {
+        GmailSignInError::InvalidCode => Error::InvalidInput,
+        GmailSignInError::Expired => Error::EnrollmentExpired,
+        GmailSignInError::Unavailable => Error::Unavailable,
+        GmailSignInError::Denied | GmailSignInError::InvalidResponse => Error::EnrollmentFailed,
+    }
+}
+
+fn slack_sign_in_error(error: SlackSignInError) -> Error {
+    match error {
+        SlackSignInError::InvalidCode => Error::InvalidInput,
+        SlackSignInError::Expired => Error::EnrollmentExpired,
+        SlackSignInError::Unavailable => Error::Unavailable,
+        SlackSignInError::Denied | SlackSignInError::InvalidResponse => Error::EnrollmentFailed,
+    }
+}

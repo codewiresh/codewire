@@ -604,7 +604,7 @@ fn anthropic_subscription_form_adds_16_canonical_encodings_and_keeps_the_api_key
                 }
             }
         }
-        assert!(unique.insert(encoding));
+        assert!(unique.insert(encoding.to_owned()));
     }
     for bits in 0..32 {
         let slots = ["codex", "openai", "anthropic", "ssh", "github"];
@@ -742,7 +742,7 @@ fn anthropic_sign_in_form_adds_16_encodings_and_projects_the_base_url_alone() {
                 }
             }
         }
-        assert!(unique.insert(encoding));
+        assert!(unique.insert(encoding.to_owned()));
     }
     // Disjoint from the other 48 encodings.
     for bits in 0..32 {
@@ -1890,10 +1890,10 @@ fn every_shipped_managed_clients_encoding_is_pinned_and_round_trips() {
         for selection in selections {
             let encoded = selection.encode();
             assert_eq!(
-                ManagedCredentialClients::decode(encoded).unwrap(),
+                ManagedCredentialClients::decode(&encoded).unwrap(),
                 selection
             );
-            assert!(seen.insert(encoded), "{encoded} encodes two selections");
+            assert!(seen.insert(encoded), "encodes two selections");
         }
     }
     assert_eq!(seen.len(), 64);
@@ -1912,10 +1912,10 @@ fn every_shipped_managed_clients_encoding_is_pinned_and_round_trips() {
             assert!(encoded.starts_with("v3:"), "{encoded}");
             assert!(encoded.len() < 32, "{encoded}");
             assert_eq!(
-                ManagedCredentialClients::decode(encoded).unwrap(),
+                ManagedCredentialClients::decode(&encoded).unwrap(),
                 selection
             );
-            assert!(seen.insert(encoded), "{encoded} encodes two selections");
+            assert!(seen.insert(encoded), "encodes two selections");
         }
     }
     assert_eq!(seen.len(), 128);
@@ -1947,10 +1947,10 @@ fn antigravity_v3_encodings_round_trip_and_never_collide() {
             let encoded = selection.encode();
             assert!(encoded.len() < 32, "{encoded} exceeds 32-byte seed slot");
             assert_eq!(
-                ManagedCredentialClients::decode(encoded).unwrap(),
+                ManagedCredentialClients::decode(&encoded).unwrap(),
                 selection
             );
-            assert!(seen.insert(encoded), "{encoded} encodes two selections");
+            assert!(seen.insert(encoded), "encodes two selections");
         }
     }
     assert_eq!(seen.len(), 256);

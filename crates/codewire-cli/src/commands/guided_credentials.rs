@@ -614,6 +614,7 @@ mod tests {
             .collect::<Vec<_>>();
         let registry =
             codewire_access::credential_types_for(codewire_access::CredentialVerb::Connect)
+                .filter(|row| types::is_cli_credential_type(row))
                 .map(|row| row.word.to_owned())
                 .collect::<Vec<_>>();
         assert_eq!(taken, registry);
@@ -623,7 +624,9 @@ mod tests {
     /// picker offers, and `add` the hidden alias too (#5446, #6286).
     #[test]
     fn both_verbs_take_exactly_the_types_the_picker_offers() {
-        let offered = codewire_access::CREDENTIAL_TYPES.map(|row| row.word);
+        let offered = types::cli_credential_types()
+            .map(|row| row.word)
+            .collect::<Vec<_>>();
         for placement in ["--local", "--cloud"] {
             for verb in ["add", "connect"] {
                 for provider in PROVIDER_WORDS_FOR_TESTS {
@@ -759,7 +762,7 @@ mod tests {
                 );
             }
         }
-        for row in &codewire_access::CREDENTIAL_TYPES {
+        for row in types::cli_credential_types() {
             let mut command = CredentialsCommand::Add(CredentialAddArgs {
                 provider: Some(row.word.into()),
                 name: Some("w".into()),

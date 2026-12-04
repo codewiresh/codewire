@@ -13,6 +13,8 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod github;
+pub mod gmail;
+pub mod slack;
 
 use std::future::Future;
 use std::sync::Arc;

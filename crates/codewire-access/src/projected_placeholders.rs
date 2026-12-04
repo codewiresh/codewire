@@ -18,7 +18,14 @@ use std::fmt;
 use crate::{AccessError, CapabilitySlot, CredentialPlaceholder};
 
 /// The slots whose placeholders a Sandbox projects, in wire order.
-pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 3] = ["anthropic", "github", "gemini"];
+pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 6] = [
+    "anthropic",
+    "github",
+    "gemini",
+    "gmail",
+    "slack",
+    "messaging",
+];
 
 /// One intercepted epoch's projected placeholders, at most one per slot of
 /// [`PROJECTED_PLACEHOLDER_SLOTS`]. `Debug` names the slots, never a value.
@@ -27,6 +34,9 @@ pub struct ProjectedPlaceholders {
     anthropic: Option<CredentialPlaceholder>,
     github: Option<CredentialPlaceholder>,
     gemini: Option<CredentialPlaceholder>,
+    gmail: Option<CredentialPlaceholder>,
+    slack: Option<CredentialPlaceholder>,
+    messaging: Option<CredentialPlaceholder>,
 }
 
 impl ProjectedPlaceholders {
@@ -47,6 +57,12 @@ impl ProjectedPlaceholders {
                 &mut set.github
             } else if slot == CapabilitySlot::gemini().as_str() {
                 &mut set.gemini
+            } else if slot == CapabilitySlot::gmail().as_str() {
+                &mut set.gmail
+            } else if slot == CapabilitySlot::slack().as_str() {
+                &mut set.slack
+            } else if slot == CapabilitySlot::messaging().as_str() {
+                &mut set.messaging
             } else {
                 return Err(invalid);
             };
@@ -107,13 +123,51 @@ impl ProjectedPlaceholders {
         self.gemini.as_ref()
     }
 
+    /// The `gmail` slot's placeholder, projected as `CODEWIRE_GMAIL_TOKEN`
+    /// behind the front door (#6875).
+    pub fn with_gmail(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.gmail = Some(placeholder);
+        self
+    }
+
+    pub fn gmail(&self) -> Option<&CredentialPlaceholder> {
+        self.gmail.as_ref()
+    }
+
+    /// The `slack` slot's placeholder, projected as `CODEWIRE_SLACK_TOKEN`
+    /// behind the front door (#6875).
+    pub fn with_slack(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.slack = Some(placeholder);
+        self
+    }
+
+    pub fn slack(&self) -> Option<&CredentialPlaceholder> {
+        self.slack.as_ref()
+    }
+
+    /// The `messaging` slot's placeholder, projected as
+    /// `CODEWIRE_MESSAGING_TOKEN` behind the front door (#6875).
+    pub fn with_messaging(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.messaging = Some(placeholder);
+        self
+    }
+
+    pub fn messaging(&self) -> Option<&CredentialPlaceholder> {
+        self.messaging.as_ref()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.anthropic.is_none() && self.github.is_none() && self.gemini.is_none()
+        self.anthropic.is_none()
+            && self.github.is_none()
+            && self.gemini.is_none()
+            && self.gmail.is_none()
+            && self.slack.is_none()
+            && self.messaging.is_none()
     }
 
     /// Each `(slot, placeholder)`, in wire order.
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, &CredentialPlaceholder)> {
-        let [anthropic, github, gemini] = PROJECTED_PLACEHOLDER_SLOTS;
+        let [anthropic, github, gemini, gmail, slack, messaging] = PROJECTED_PLACEHOLDER_SLOTS;
         self.anthropic
             .iter()
             .map(move |placeholder| (anthropic, placeholder))
@@ -126,6 +180,21 @@ impl ProjectedPlaceholders {
                 self.gemini
                     .iter()
                     .map(move |placeholder| (gemini, placeholder)),
+            )
+            .chain(
+                self.gmail
+                    .iter()
+                    .map(move |placeholder| (gmail, placeholder)),
+            )
+            .chain(
+                self.slack
+                    .iter()
+                    .map(move |placeholder| (slack, placeholder)),
+            )
+            .chain(
+                self.messaging
+                    .iter()
+                    .map(move |placeholder| (messaging, placeholder)),
             )
     }
 
@@ -143,6 +212,9 @@ impl ProjectedPlaceholders {
         same(&self.anthropic, &other.anthropic)
             & same(&self.github, &other.github)
             & same(&self.gemini, &other.gemini)
+            & same(&self.gmail, &other.gmail)
+            & same(&self.slack, &other.slack)
+            & same(&self.messaging, &other.messaging)
     }
 }
 

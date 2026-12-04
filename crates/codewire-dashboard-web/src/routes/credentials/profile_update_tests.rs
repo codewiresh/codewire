@@ -199,6 +199,9 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
     )
     .unwrap();
     assert_eq!(profile_entries.len(), 1);
@@ -209,6 +212,9 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         id.into(),
+        String::new(),
+        String::new(),
+        String::new(),
         String::new(),
         String::new(),
     )
@@ -223,6 +229,9 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         id.into(),
         String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
     )
     .unwrap();
     assert_eq!(antigravity_entries.len(), 1);
@@ -231,6 +240,9 @@ fn entries_are_closed_and_use_exact_credential_ids() {
     assert!(
         entries(
             "not-an-id".into(),
+            String::new(),
+            String::new(),
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
@@ -294,6 +306,9 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
             ("anthropic", ""),
             ("gemini", ""),
             ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("messaging", ""),
             ("ssh", ""),
         ],
     )
@@ -365,6 +380,9 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             anthropic: String::new(),
             gemini: String::new(),
             antigravity: String::new(),
+            gmail: String::new(),
+            slack: String::new(),
+            messaging: String::new(),
             ssh: String::new(),
         }],
         choices: CredentialChoicesView::default(),

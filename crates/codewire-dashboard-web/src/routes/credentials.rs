@@ -44,6 +44,7 @@ use crate::{
 };
 
 pub(super) mod antigravity_sign_in;
+pub(super) mod assistant_channels;
 pub(super) mod claude_sign_in;
 pub(crate) mod feedback;
 pub(super) mod github_install;
@@ -1589,6 +1590,9 @@ mod tests {
                 anthropic: String::new(),
                 gemini: String::new(),
                 antigravity: String::new(),
+                gmail: String::new(),
+                slack: String::new(),
+                messaging: String::new(),
                 ssh: String::new(),
             }],
             choices: CredentialChoicesView::default(),
@@ -1704,6 +1708,7 @@ mod tests {
             selected_organization_slug: String::new(),
             selected_organization_url: String::new(),
             selected_organization_automations: false,
+            selected_organization_assistant_channels: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,

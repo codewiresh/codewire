@@ -136,6 +136,9 @@ async fn post_edit(origin: &str, confirmed: Option<&str>) -> reqwest::Response {
         ("anthropic", SIGN_IN),
         ("gemini", ""),
         ("antigravity", ""),
+        ("gmail", ""),
+        ("slack", ""),
+        ("messaging", ""),
     ];
     if let Some(ids) = confirmed {
         form.push(("confirmed_environments", ids));

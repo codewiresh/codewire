@@ -383,12 +383,13 @@ async fn platform_managed_driver_is_prepared_through_the_launch_projection_like_
     // The daemon's own environment as a hosted Pod renders it: its internal
     // configuration beside what a session may see. Nothing of the environment
     // this test runs in is read.
+    let selected_encoded = selected.encode();
     let daemon_environment = || {
         [
             (crate::config::DAEMON_AUTH_TOKEN_ENV, TOKEN),
             (
                 crate::config::MANAGED_CREDENTIAL_CLIENTS_ENV,
-                selected.encode(),
+                selected_encoded.as_str(),
             ),
             ("CODEWIRE_ENVIRONMENT_ID", "synthetic-environment"),
             ("HOME", "/home/codewire"),
@@ -482,13 +483,13 @@ async fn platform_managed_driver_is_prepared_through_the_launch_projection_like_
         assert!(
             !launch_environment
                 .values()
-                .any(|value| value.contains(TOKEN) || value == selected.encode()),
+                .any(|value| value.contains(TOKEN) || value == &selected_encoded),
             "{label} environment"
         );
         assert!(
             !arguments
                 .iter()
-                .any(|argument| argument.contains(TOKEN) || argument == selected.encode()),
+                .any(|argument| argument.contains(TOKEN) || argument == &selected_encoded),
             "{label} arguments"
         );
     }

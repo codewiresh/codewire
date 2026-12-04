@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -546,6 +546,21 @@ class CredentialMutationService(Protocol):
     async def complete_antigravity_sign_in(self, request: CompleteAntigravitySignInRequest, ctx: RequestContext[CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse]) -> CompleteAntigravitySignInResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def start_gmail_sign_in(self, request: StartGmailSignInRequest, ctx: RequestContext[StartGmailSignInRequest, StartGmailSignInResponse]) -> StartGmailSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_gmail_sign_in(self, request: CompleteGmailSignInRequest, ctx: RequestContext[CompleteGmailSignInRequest, CompleteGmailSignInResponse]) -> CompleteGmailSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def start_slack_sign_in(self, request: StartSlackSignInRequest, ctx: RequestContext[StartSlackSignInRequest, StartSlackSignInResponse]) -> StartSlackSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_slack_sign_in(self, request: CompleteSlackSignInRequest, ctx: RequestContext[CompleteSlackSignInRequest, CompleteSlackSignInResponse]) -> CompleteSlackSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -667,6 +682,56 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.complete_antigravity_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartGmailSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="StartGmailSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartGmailSignInRequest,
+                        output=StartGmailSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.start_gmail_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteGmailSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteGmailSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteGmailSignInRequest,
+                        output=CompleteGmailSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_gmail_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartSlackSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="StartSlackSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartSlackSignInRequest,
+                        output=StartSlackSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.start_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteSlackSignIn": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteSlackSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteSlackSignInRequest,
+                        output=CompleteSlackSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/AddMessagingCredential": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AddMessagingCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddMessagingCredentialRequest,
+                        output=AddMessagingCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.add_messaging_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -946,6 +1011,106 @@ class CredentialMutationServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def start_gmail_sign_in(
+        self,
+        request: StartGmailSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartGmailSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartGmailSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartGmailSignInRequest,
+                output=StartGmailSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def complete_gmail_sign_in(
+        self,
+        request: CompleteGmailSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteGmailSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteGmailSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteGmailSignInRequest,
+                output=CompleteGmailSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def start_slack_sign_in(
+        self,
+        request: StartSlackSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartSlackSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartSlackSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartSlackSignInRequest,
+                output=StartSlackSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def complete_slack_sign_in(
+        self,
+        request: CompleteSlackSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteSlackSignInResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteSlackSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteSlackSignInRequest,
+                output=CompleteSlackSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def add_messaging_credential(
+        self,
+        request: AddMessagingCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddMessagingCredentialResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddMessagingCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddMessagingCredentialRequest,
+                output=AddMessagingCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def rename_credential(
         self,
         request: RenameCredentialRequest,
@@ -1094,6 +1259,21 @@ class CredentialMutationServiceSync(Protocol):
     def complete_antigravity_sign_in(self, request: CompleteAntigravitySignInRequest, ctx: RequestContext[CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse]) -> CompleteAntigravitySignInResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def start_gmail_sign_in(self, request: StartGmailSignInRequest, ctx: RequestContext[StartGmailSignInRequest, StartGmailSignInResponse]) -> StartGmailSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_gmail_sign_in(self, request: CompleteGmailSignInRequest, ctx: RequestContext[CompleteGmailSignInRequest, CompleteGmailSignInResponse]) -> CompleteGmailSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def start_slack_sign_in(self, request: StartSlackSignInRequest, ctx: RequestContext[StartSlackSignInRequest, StartSlackSignInResponse]) -> StartSlackSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_slack_sign_in(self, request: CompleteSlackSignInRequest, ctx: RequestContext[CompleteSlackSignInRequest, CompleteSlackSignInResponse]) -> CompleteSlackSignInResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1213,6 +1393,56 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.complete_antigravity_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartGmailSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="StartGmailSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartGmailSignInRequest,
+                        output=StartGmailSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.start_gmail_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteGmailSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteGmailSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteGmailSignInRequest,
+                        output=CompleteGmailSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_gmail_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/StartSlackSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="StartSlackSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=StartSlackSignInRequest,
+                        output=StartSlackSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.start_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/CompleteSlackSignIn": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteSlackSignIn",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=CompleteSlackSignInRequest,
+                        output=CompleteSlackSignInResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_slack_sign_in,
+                ),
+                "/codewire.v1.CredentialMutationService/AddMessagingCredential": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AddMessagingCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddMessagingCredentialRequest,
+                        output=AddMessagingCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.add_messaging_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -1478,6 +1708,101 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=CompleteAntigravitySignInRequest,
                 output=CompleteAntigravitySignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def start_gmail_sign_in(
+        self,
+        request: StartGmailSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartGmailSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartGmailSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartGmailSignInRequest,
+                output=StartGmailSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def complete_gmail_sign_in(
+        self,
+        request: CompleteGmailSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteGmailSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteGmailSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteGmailSignInRequest,
+                output=CompleteGmailSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def start_slack_sign_in(
+        self,
+        request: StartSlackSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartSlackSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartSlackSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=StartSlackSignInRequest,
+                output=StartSlackSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def complete_slack_sign_in(
+        self,
+        request: CompleteSlackSignInRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteSlackSignInResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteSlackSignIn",
+                service_name="codewire.v1.CredentialMutationService",
+                input=CompleteSlackSignInRequest,
+                output=CompleteSlackSignInResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def add_messaging_credential(
+        self,
+        request: AddMessagingCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddMessagingCredentialResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddMessagingCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddMessagingCredentialRequest,
+                output=AddMessagingCredentialResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

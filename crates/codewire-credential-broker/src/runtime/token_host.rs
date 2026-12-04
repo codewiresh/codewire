@@ -93,7 +93,7 @@ where
 
 /// A request body as the token host's rule reads it.
 #[derive(Debug, PartialEq)]
-pub(super) enum Decoded {
+pub(crate) enum Decoded {
     Json(Value),
     /// Not JSON: only its bytes, as sent and form-decoded, are scanned.
     NotJson,
@@ -104,7 +104,7 @@ pub(super) enum Decoded {
     RepeatedKey,
 }
 
-pub(super) fn decode_body(raw: &[u8]) -> Decoded {
+pub(crate) fn decode_body(raw: &[u8]) -> Decoded {
     match serde_json::from_slice::<Unique>(raw) {
         Ok(Unique(value)) => Decoded::Json(value),
         // A visitor's own error is the only data error this parse raises.
@@ -184,7 +184,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 
 /// Whether `headers` name a content-encoding other than identity, in any
 /// `content-encoding` header or any coding listed in one.
-pub(super) fn encoded_body(headers: &HeaderMap) -> bool {
+pub(crate) fn encoded_body(headers: &HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
         .iter()

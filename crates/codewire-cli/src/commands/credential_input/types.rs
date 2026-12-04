@@ -54,22 +54,38 @@ pub(crate) struct CredentialAddArgs {
     pub(crate) guided: bool,
 }
 
+/// Org-gated hosted assistant-channel credential types enrolled through the
+/// dashboard rather than `cw credentials add`/`connect` (#6875).
+pub(in crate::commands) const DASHBOARD_ONLY_CREDENTIAL_WORDS: [&str; 4] =
+    ["gmail", "slack", "linq", "blooio"];
+
+/// Whether `row` is enrolled through `cw credentials` on the CLI.
+pub(in crate::commands) fn is_cli_credential_type(row: &CredentialType) -> bool {
+    !DASHBOARD_ONLY_CREDENTIAL_WORDS.contains(&row.word)
+}
+
+/// The credential types `cw credentials add` and `connect` accept.
+pub(in crate::commands) fn cli_credential_types() -> impl Iterator<Item = &'static CredentialType> {
+    CREDENTIAL_TYPES
+        .iter()
+        .filter(|row| is_cli_credential_type(row))
+}
+
 /// The credential types shown in user-facing pickers and help. Native
 /// `claude` (`ClaudeSignIn`) remains accepted when named explicitly and for
 /// existing stored credentials.
 pub(in crate::commands) fn picker_credential_types() -> Vec<&'static CredentialType> {
-    CREDENTIAL_TYPES
-        .iter()
+    cli_credential_types()
         .filter(|row| row.form != CredentialAuthKind::ClaudeSignIn)
         .collect()
 }
 
-/// The words both verbs take: every type's, with `connect`'s help for a
-/// sign-in or token, and for `add` the hidden one-release alias
+/// The words both verbs take: every CLI-enrolled type's, with `connect`'s help
+/// for a sign-in or token, and for `add` the hidden one-release alias
 /// `claude-subscription` (#4945). Native `claude` stays accepted but hidden
 /// from help output while only `claude-token` and `anthropic` are offered.
 pub(in crate::commands) fn type_parser(alias: bool) -> PossibleValuesParser {
-    let words = CREDENTIAL_TYPES.iter().map(|row| {
+    let words = cli_credential_types().map(|row| {
         let value = CredentialConnectProviderArg::from_str(row.word, false)
             .ok()
             .and_then(|provider| provider.to_possible_value())

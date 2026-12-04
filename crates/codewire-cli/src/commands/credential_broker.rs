@@ -1158,6 +1158,7 @@ mod lookup_tests {
             "ssh",
         ])
         .unwrap();
+        let clients_encoded = clients.encode();
         let line = [
             "broker",
             "--authority-fd=3",
@@ -1168,7 +1169,7 @@ mod lookup_tests {
             "--protected-store=file",
             "--protected-store-directory=/root/protected-v1",
             "--managed-credential-clients",
-            clients.encode(),
+            clients_encoded.as_str(),
             "--start-whatever-resolves",
         ];
         let parsed = <Broker as clap::Parser>::try_parse_from(line).unwrap().args;

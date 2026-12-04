@@ -325,6 +325,19 @@ pub enum HttpProvider {
     /// pinned `/v1internal:` paths and managed refresh on `oauth2.googleapis.com`
     /// (#6555). Never directly delivers real Google tokens.
     AntigravityOAuth,
+    /// Google OAuth sign-in for Gmail & Calendar assistant channels (#6875):
+    /// front-door-only swap on `gmail.googleapis.com` (with Read/Draft path
+    /// enforcement) and optionally `www.googleapis.com/calendar/v3/...`.
+    GmailOAuth,
+    /// Slack OAuth v2 sign-in for assistant channels (#6875): front-door-only
+    /// swap on `slack.com/api/...`.
+    SlackOAuth,
+    /// BYO Linq API key for iMessage/SMS assistant channels (#6875):
+    /// front-door-only swap on `api.linqapp.com` with E.164 recipient allowlist.
+    LinqApiKey,
+    /// BYO Blooio API key for iMessage/SMS assistant channels (#6875):
+    /// front-door-only swap on `api.blooio.com` with E.164 recipient allowlist.
+    BlooioApiKey,
     GitHubOAuth,
     /// Isolated GitHub App user-to-server authorization only. This is never
     /// selected by a Sandbox profile or exposed as a managed client route.
@@ -360,6 +373,22 @@ pub enum HttpProvider {
     /// Never profile-selected and never a Sandbox route.
     #[serde(skip)]
     AntigravityTokenRevocation,
+    /// Gmail OAuth code exchange and profile read during enrollment (#6875).
+    /// Never profile-selected and never a Sandbox route.
+    #[serde(skip)]
+    GmailSignInEnrollment,
+    /// Revoking a Gmail Google OAuth token at `POST https://oauth2.googleapis.com/revoke`
+    /// on revoke/delete (#6875). Never profile-selected and never a Sandbox route.
+    #[serde(skip)]
+    GmailTokenRevocation,
+    /// Slack OAuth v2 code exchange during enrollment (#6875).
+    /// Never profile-selected and never a Sandbox route.
+    #[serde(skip)]
+    SlackSignInEnrollment,
+    /// Revoking a Slack OAuth token at `POST https://slack.com/api/auth.revoke`
+    /// on revoke/delete (#6875). Never profile-selected and never a Sandbox route.
+    #[serde(skip)]
+    SlackTokenRevocation,
 }
 
 impl HttpProvider {
@@ -380,6 +409,9 @@ impl HttpProvider {
             ],
             Self::GeminiApiKey => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
             Self::AntigravityOAuth => &[],
+            Self::GmailOAuth => &["CODEWIRE_GMAIL_TOKEN"],
+            Self::SlackOAuth => &["CODEWIRE_SLACK_TOKEN"],
+            Self::LinqApiKey | Self::BlooioApiKey => &["CODEWIRE_MESSAGING_TOKEN"],
             Self::GitHubOAuth => &[
                 "GH_HOST",
                 "GH_TOKEN",
@@ -393,7 +425,11 @@ impl HttpProvider {
             | Self::CodexTokenRevocation
             | Self::GitHubAppTokenRevocation
             | Self::AntigravitySignInEnrollment
-            | Self::AntigravityTokenRevocation => &[],
+            | Self::AntigravityTokenRevocation
+            | Self::GmailSignInEnrollment
+            | Self::GmailTokenRevocation
+            | Self::SlackSignInEnrollment
+            | Self::SlackTokenRevocation => &[],
         }
     }
 
@@ -407,6 +443,10 @@ impl HttpProvider {
             Self::AnthropicClaudeSignIn => "anthropic-claude-sign-in",
             Self::GeminiApiKey => "gemini-api-key",
             Self::AntigravityOAuth => "antigravity-oauth",
+            Self::GmailOAuth => "gmail-oauth",
+            Self::SlackOAuth => "slack-oauth",
+            Self::LinqApiKey => "linq-api-key",
+            Self::BlooioApiKey => "blooio-api-key",
             Self::GitHubOAuth => "github-oauth",
             Self::GitHubAppAuthorization => "github-app-authorization",
             Self::CodexDeviceEnrollment => "codex-device-enrollment",
@@ -415,6 +455,10 @@ impl HttpProvider {
             Self::GitHubAppTokenRevocation => "github-app-token-revocation",
             Self::AntigravitySignInEnrollment => "antigravity-sign-in-enrollment",
             Self::AntigravityTokenRevocation => "antigravity-token-revocation",
+            Self::GmailSignInEnrollment => "gmail-sign-in-enrollment",
+            Self::GmailTokenRevocation => "gmail-token-revocation",
+            Self::SlackSignInEnrollment => "slack-sign-in-enrollment",
+            Self::SlackTokenRevocation => "slack-token-revocation",
         }
     }
 
@@ -431,6 +475,10 @@ impl HttpProvider {
             "anthropic-claude-sign-in" => Some(Self::AnthropicClaudeSignIn),
             "gemini-api-key" => Some(Self::GeminiApiKey),
             "antigravity-oauth" => Some(Self::AntigravityOAuth),
+            "gmail-oauth" => Some(Self::GmailOAuth),
+            "slack-oauth" => Some(Self::SlackOAuth),
+            "linq-api-key" => Some(Self::LinqApiKey),
+            "blooio-api-key" => Some(Self::BlooioApiKey),
             "github-oauth" => Some(Self::GitHubOAuth),
             _ => None,
         }
@@ -455,6 +503,10 @@ impl HttpProvider {
             }
             ("gemini", "google", CredentialAuthKind::ApiKey) => Some(Self::GeminiApiKey),
             ("antigravity", "google", CredentialAuthKind::OAuth) => Some(Self::AntigravityOAuth),
+            ("gmail", "gmail", CredentialAuthKind::OAuth) => Some(Self::GmailOAuth),
+            ("slack", "slack", CredentialAuthKind::OAuth) => Some(Self::SlackOAuth),
+            ("messaging", "linq", CredentialAuthKind::ApiKey) => Some(Self::LinqApiKey),
+            ("messaging", "blooio", CredentialAuthKind::ApiKey) => Some(Self::BlooioApiKey),
             ("github", "github", CredentialAuthKind::OAuth) => Some(Self::GitHubOAuth),
             _ => None,
         }

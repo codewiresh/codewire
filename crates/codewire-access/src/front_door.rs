@@ -82,6 +82,21 @@ pub const ANTIGRAVITY_HOSTS: [&str; 4] = [
     ANTIGRAVITY_OAUTH_HOST,
     ANTIGRAVITY_USERINFO_HOST,
 ];
+/// Gmail REST API host (`gmail.googleapis.com`), front-door-only (#6875).
+pub const GMAIL_API_HOST: &str = "gmail.googleapis.com";
+/// Google Calendar REST API host (`www.googleapis.com`), used only on
+/// `/calendar/v3/...` when the `gmail` slot has calendar access enabled (#6875).
+pub const GMAIL_CALENDAR_HOST: &str = "www.googleapis.com";
+/// Front-door hosts served for a Gmail assistant channel credential (#6875).
+pub const GMAIL_HOSTS: [&str; 2] = [GMAIL_API_HOST, GMAIL_CALENDAR_HOST];
+/// Slack Web API host (`slack.com`), front-door-only (#6875).
+pub const SLACK_API_HOST: &str = "slack.com";
+/// Linq iMessage/SMS API host (`api.linqapp.com`), front-door-only (#6875).
+pub const LINQ_API_HOST: &str = "api.linqapp.com";
+/// Blooio iMessage/SMS API host (`api.blooio.com`), front-door-only (#6875).
+pub const BLOOIO_API_HOST: &str = "api.blooio.com";
+/// Front-door hosts served when the `messaging` slot is selected (#6875).
+pub const MESSAGING_HOSTS: [&str; 2] = [LINQ_API_HOST, BLOOIO_API_HOST];
 /// Whether GitHub's hosts are served at all. On: a placeholder sent outside
 /// GitHub's route is refused on that route (#5087, #5149), and both
 /// placements deliver the `github` slot's placeholder and trust (#4001). A
@@ -178,6 +193,20 @@ pub fn front_door_hosts(clients: ManagedCredentialClients) -> Vec<FrontDoorHost>
     if clients.contains(ManagedCredentialClient::Antigravity) {
         hosts.extend(ANTIGRAVITY_HOSTS.map(exact));
     }
+    if clients.contains(ManagedCredentialClient::Gmail) {
+        for host in GMAIL_HOSTS {
+            let entry = exact(host);
+            if !hosts.contains(&entry) {
+                hosts.push(entry);
+            }
+        }
+    }
+    if clients.contains(ManagedCredentialClient::Slack) {
+        hosts.push(exact(SLACK_API_HOST));
+    }
+    if clients.contains(ManagedCredentialClient::Messaging) {
+        hosts.extend(MESSAGING_HOSTS.map(exact));
+    }
     hosts
 }
 
@@ -201,7 +230,28 @@ pub fn binds_gemini(clients: ManagedCredentialClients) -> bool {
 pub fn binds_antigravity(clients: ManagedCredentialClients) -> bool {
     front_door_hosts(clients)
         .iter()
-        .any(|host| ANTIGRAVITY_HOSTS.contains(&host.host))
+        .any(|host| ANTIGRAVITY_API_HOSTS.contains(&host.host))
+}
+
+/// Whether the front door serves Gmail's API host for `clients` (#6875).
+pub fn binds_gmail(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| host.host == GMAIL_API_HOST)
+}
+
+/// Whether the front door serves Slack's API host for `clients` (#6875).
+pub fn binds_slack(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| host.host == SLACK_API_HOST)
+}
+
+/// Whether the front door serves BYO messaging hosts for `clients` (#6875).
+pub fn binds_messaging(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| MESSAGING_HOSTS.contains(&host.host))
 }
 
 #[cfg(test)]
@@ -231,6 +281,9 @@ mod tests {
             "github",
             "gemini",
             "antigravity",
+            "gmail",
+            "slack",
+            "messaging",
         ];
         let mut selections = Vec::new();
         for bits in 0..(1_u16 << slots.len()) {
@@ -472,12 +525,24 @@ mod tests {
         for (chosen, selection) in every_selection() {
             let served = names(selection);
             let selected = chosen.contains(&"antigravity");
+            let gmail = chosen.contains(&"gmail");
             assert_eq!(
                 served.contains(&ANTIGRAVITY_USERINFO_HOST),
-                selected,
+                selected || gmail,
                 "{chosen:?}"
             );
             assert_eq!(binds_antigravity(selection), selected, "{chosen:?}");
+            assert_eq!(binds_gmail(selection), gmail, "{chosen:?}");
+            assert_eq!(
+                binds_slack(selection),
+                chosen.contains(&"slack"),
+                "{chosen:?}"
+            );
+            assert_eq!(
+                binds_messaging(selection),
+                chosen.contains(&"messaging"),
+                "{chosen:?}"
+            );
         }
     }
 }

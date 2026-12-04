@@ -416,6 +416,128 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn start_gmail_sign_in(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::StartGmailSignInRequest>,
+    ) -> ServiceResult<proto::StartGmailSignInResponse> {
+        let request = request.to_owned_message();
+        let mut started = self
+            .owner
+            .start_gmail_sign_in(
+                authority(&ctx)?,
+                request.access_mode,
+                request.calendar_enabled,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::StartGmailSignInResponse {
+            authorize_url: started.authorize_url,
+            sign_in: std::mem::take(&mut *started.handle),
+            expires_at_unix: started.expires_at_unix,
+            ..Default::default()
+        })
+    }
+
+    async fn complete_gmail_sign_in(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CompleteGmailSignInRequest>,
+    ) -> ServiceResult<proto::CompleteGmailSignInResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let handle = zeroize::Zeroizing::new(std::mem::take(&mut request.sign_in));
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut request.authorization_code));
+        let metadata = self
+            .owner
+            .complete_gmail_sign_in(
+                authority,
+                request.name,
+                handle,
+                code,
+                request.credential_id,
+                request.expected_revocation_generation,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::CompleteGmailSignInResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn start_slack_sign_in(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::StartSlackSignInRequest>,
+    ) -> ServiceResult<proto::StartSlackSignInResponse> {
+        let request = request.to_owned_message();
+        let mut started = self
+            .owner
+            .start_slack_sign_in(authority(&ctx)?, request.identity_mode)
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::StartSlackSignInResponse {
+            authorize_url: started.authorize_url,
+            sign_in: std::mem::take(&mut *started.handle),
+            expires_at_unix: started.expires_at_unix,
+            ..Default::default()
+        })
+    }
+
+    async fn complete_slack_sign_in(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CompleteSlackSignInRequest>,
+    ) -> ServiceResult<proto::CompleteSlackSignInResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let handle = zeroize::Zeroizing::new(std::mem::take(&mut request.sign_in));
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut request.authorization_code));
+        let metadata = self
+            .owner
+            .complete_slack_sign_in(
+                authority,
+                request.name,
+                handle,
+                code,
+                request.credential_id,
+                request.expected_revocation_generation,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::CompleteSlackSignInResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn add_messaging_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AddMessagingCredentialRequest>,
+    ) -> ServiceResult<proto::AddMessagingCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let api_key = zeroize::Zeroizing::new(std::mem::take(&mut request.api_key));
+        let metadata = self
+            .owner
+            .add_messaging_credential(
+                authority,
+                request.provider,
+                request.name,
+                api_key,
+                request.allowed_recipients,
+                request.expires_at_unix,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::AddMessagingCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn revoke_credential(
         &self,
         ctx: RequestContext,
@@ -635,7 +757,15 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         }
         Error::NameReservesProvider => (
             ConnectCode::InvalidArgument,
-            "a new credential name may not start with anthropic/, openai/, github/, ssh/ or google/",
+            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/ or blooio/",
+        ),
+        Error::GmailOAuthNotConfigured => (
+            ConnectCode::FailedPrecondition,
+            "Gmail OAuth is not configured on this server; no credential was changed",
+        ),
+        Error::SlackOAuthNotConfigured => (
+            ConnectCode::FailedPrecondition,
+            "Slack OAuth is not configured on this server; no credential was changed",
         ),
     };
     // Closed classifications only: provider stderr, material, SQL and source
@@ -657,6 +787,8 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         Error::AntigravitySignInCodeInvalid => "CREDENTIAL_ANTIGRAVITY_SIGN_IN_CODE_INVALID",
         Error::AntigravitySignInExpired => "CREDENTIAL_ANTIGRAVITY_SIGN_IN_EXPIRED",
         Error::NameReservesProvider => "CREDENTIAL_NAME_RESERVES_PROVIDER",
+        Error::GmailOAuthNotConfigured => "CREDENTIAL_GMAIL_OAUTH_NOT_CONFIGURED",
+        Error::SlackOAuthNotConfigured => "CREDENTIAL_SLACK_OAUTH_NOT_CONFIGURED",
         _ => "",
     };
     let metadata = match (error, install_url) {
