@@ -140,6 +140,14 @@ pub fn template_ref_hash(guest: &MemberFacts) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Rendered NetworkPolicies expected to select a bound workspace Pod.
+pub struct LockdownExpected<'a> {
+    pub own: Option<&'a NetworkPolicyFacts>,
+    pub template: Option<&'a NetworkPolicyFacts>,
+    pub warm_bridge: Option<&'a NetworkPolicyFacts>,
+    pub direct_pool: Option<&'a NetworkPolicyFacts>,
+}
+
 /// Whether the lockdown orchestration renders is applied to `guest`, which
 /// the live binding says is bound to `environment_id`. `rendered` is what
 /// orchestration renders for that environment, `rendered_template` what the
@@ -155,13 +163,35 @@ pub fn lockdown_applied(
     rendered_bridge: Option<&NetworkPolicyFacts>,
     live: &[NamedNetworkPolicy],
 ) -> Result<(), LockdownRefusal> {
+    lockdown_applied_with_policies(
+        guest,
+        environment_id,
+        &LockdownExpected {
+            own: rendered,
+            template: rendered_template,
+            warm_bridge: rendered_bridge,
+            direct_pool: None,
+        },
+        live,
+    )
+}
+
+/// Like [`lockdown_applied`], also accepting the cluster-owned
+/// `cw-direct-warm-pool` NetworkPolicy when its live spec matches
+/// `expected.direct_pool` exactly (#7060).
+pub fn lockdown_applied_with_policies(
+    guest: &MemberFacts,
+    environment_id: &str,
+    expected: &LockdownExpected<'_>,
+    live: &[NamedNetworkPolicy],
+) -> Result<(), LockdownRefusal> {
     if guest.labels.get(EGRESS_MODE_LABEL).map(String::as_str) != Some(EGRESS_MODE_BROKER) {
         return Err(LockdownRefusal::NotBrokerMode);
     }
     if guest.labels.get(LABEL_ENV_ID).map(String::as_str) != Some(environment_id) {
         return Err(LockdownRefusal::NotLabelledForItsBinding);
     }
-    let rendered = rendered.ok_or(LockdownRefusal::PolicyUnmanaged)?;
+    let rendered = expected.own.ok_or(LockdownRefusal::PolicyUnmanaged)?;
     let name = policy_name(environment_id);
     let own = live
         .iter()
@@ -176,8 +206,9 @@ pub fn lockdown_applied(
     for policy in live.iter().filter(|policy| policy.name != name) {
         if !may_select(&policy.facts, guest)
             || allows_nothing(&policy.facts)
-            || is_template_policy(policy, rendered_template)
-            || is_warm_member_bridge(policy, environment_id, rendered_bridge)
+            || is_template_policy(policy, expected.template)
+            || is_warm_member_bridge(policy, environment_id, expected.warm_bridge)
+            || is_direct_pool_policy(policy, expected.direct_pool)
         {
             continue;
         }
@@ -186,6 +217,17 @@ pub fn lockdown_applied(
         });
     }
     Ok(())
+}
+
+/// Whether `policy` is the cluster-owned `cw-direct-warm-pool` NetworkPolicy
+/// with the exact rendered broker-mode spec (#7060). Never accepted by name
+/// alone.
+fn is_direct_pool_policy(
+    policy: &NamedNetworkPolicy,
+    rendered: Option<&NetworkPolicyFacts>,
+) -> bool {
+    policy.name == crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY
+        && rendered == Some(&policy.facts)
 }
 
 /// Whether `policy` is the one the sandbox controller makes from the guest's

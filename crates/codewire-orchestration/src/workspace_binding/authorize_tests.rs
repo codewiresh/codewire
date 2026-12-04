@@ -271,3 +271,62 @@ async fn every_fact_reading_check_equals_the_object_reading_one() {
     // The corpus reaches both outcomes of each check.
     assert!(bindable > 1 && bound > 0, "{bindable} {bound}");
 }
+
+#[tokio::test]
+async fn direct_pod_attestation_rejects_controllers_missing_env_label_and_wrong_uids() {
+    let driver = crate::runtime::kubernetes::KubernetesDriver::shared(
+        FakeCluster::valid().client(),
+        Default::default(),
+    );
+    let identity = driver
+        .review_member_credential(&valid_bearer())
+        .await
+        .unwrap();
+
+    let mut pod = workspace_pod();
+    pod.metadata.owner_references = None;
+    pod.metadata.labels.as_mut().unwrap().insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-500m-1024mi-5gi-6b714524".into(),
+    );
+    let member = member_facts(&pod).unwrap();
+
+    let mut binding = binding(WorkspaceCredentialScope::Pod);
+    binding.claim_uid = identity.pod_uid().into();
+    binding.sandbox_uid = identity.pod_uid().into();
+
+    assert!(authorize::direct_bindable_pod(&member, &identity));
+    assert!(authorize::direct_bound_pod(&member, &identity, &binding));
+
+    // Any controller ownerReference disqualifies the direct-pool branch.
+    let mut controlled = member.clone();
+    controlled.controllers.push(crate::runtime::ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".into(),
+        kind: "Sandbox".into(),
+        name: "sandbox-1".into(),
+        uid: identity.pod_uid().into(),
+    });
+    assert!(!authorize::is_direct_warm_pod(&controlled));
+    assert!(!authorize::direct_bindable_pod(&controlled, &identity));
+
+    // Missing environment-id label stays bindable (pre-lease warm Pod) but never bound.
+    let mut unlabeled = member.clone();
+    unlabeled.labels.remove(crate::sandbox::LABEL_ENV_ID);
+    assert!(authorize::direct_bindable_pod(&unlabeled, &identity));
+    assert!(!authorize::direct_bound_pod(
+        &unlabeled, &identity, &binding
+    ));
+
+    // Mismatched claim_uid / sandbox_uid or non-Pod scope fails direct_bound_pod.
+    let mut wrong_claim = binding.clone();
+    wrong_claim.claim_uid = OTHER_POD_UID.into();
+    assert!(!authorize::direct_bound_pod(
+        &member,
+        &identity,
+        &wrong_claim
+    ));
+
+    let mut env_scope = binding;
+    env_scope.credential_scope = WorkspaceCredentialScope::Environment;
+    assert!(!authorize::direct_bound_pod(&member, &identity, &env_scope));
+}

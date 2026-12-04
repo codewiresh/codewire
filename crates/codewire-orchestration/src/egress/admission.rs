@@ -185,6 +185,9 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
         return Err(GuestRefusal::NotImagePullPod);
     }
     if guest.labels.contains_key(MEMBER_POOL_LABEL)
+        || guest
+            .labels
+            .contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL)
         || !guest.controllers.iter().any(|c| c.kind == "Sandbox")
         || guest
             .controllers

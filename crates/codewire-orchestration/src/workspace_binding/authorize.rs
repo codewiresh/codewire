@@ -29,6 +29,43 @@ pub(super) struct SandboxOwner {
     pub uid: String,
 }
 
+/// Whether `member` is a direct warm-pool Pod (#7060): carries a non-empty
+/// `codewire.sh/direct-warm-pool` label and has zero controller owner references.
+pub(super) fn is_direct_warm_pod(member: &MemberFacts) -> bool {
+    member.controllers.is_empty()
+        && label(member, crate::sandbox::DIRECT_WARM_POOL_LABEL).is_some_and(|v| !v.is_empty())
+}
+
+/// Direct warm-pool equivalent of [`bindable_pod`] (#7060): live, running,
+/// non-terminating Pod with the direct warm-pool label, zero controllers,
+/// sandbox service account, and workspace type label.
+pub(super) fn direct_bindable_pod(member: &MemberFacts, identity: &VerifiedPodIdentity) -> bool {
+    is_direct_warm_pod(member)
+        && member.name.as_deref() == Some(identity.pod_name())
+        && member.namespace.as_deref() == Some(identity.namespace())
+        && member.uid.as_deref() == Some(identity.pod_uid())
+        && !member.terminating
+        && member.service_account.as_deref() == Some(SANDBOX_SERVICE_ACCOUNT)
+        && label(member, LABEL_TYPE) == Some("workspace")
+        && member.is_running()
+}
+
+/// Direct warm-pool equivalent of [`bound_pod`] (#7060): after the wait the
+/// Pod is still bindable, carries the bound environment label, and matches the
+/// Pod-scoped direct binding record (`claim_uid == sandbox_uid == pod_uid`).
+pub(super) fn direct_bound_pod(
+    member: &MemberFacts,
+    identity: &VerifiedPodIdentity,
+    binding: &LiveBinding,
+) -> bool {
+    direct_bindable_pod(member, identity)
+        && label(member, LABEL_ENV_ID) == Some(binding.environment_id.as_str())
+        && binding.claim_uid == identity.pod_uid()
+        && binding.sandbox_uid == identity.pod_uid()
+        && binding.credential_scope
+            == crate::worker::environment_auth::WorkspaceCredentialScope::Pod
+}
+
 /// §4.4: the live Pod is the reviewed incarnation of a running,
 /// Sandbox-controlled workspace using the sandbox service account. The Pod
 /// is read by name, so its UID must be the reviewed one: a Pod recreated

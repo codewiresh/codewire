@@ -54,7 +54,8 @@ pub use naming::{
     workspace_daemon_service_name,
 };
 pub use network::{
-    render_direct_udp_service, render_template_network_policy, render_warm_member_bridge,
+    render_direct_udp_service, render_direct_warm_pool_network_policy,
+    render_template_network_policy, render_warm_member_bridge,
     render_workspace_daemon_network_policy,
 };
 pub use runtime_policy::{

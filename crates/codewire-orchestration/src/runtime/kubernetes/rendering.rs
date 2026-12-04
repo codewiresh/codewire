@@ -471,6 +471,21 @@ impl KubernetesRenderConfig {
         ))
     }
 
+    pub fn direct_warm_pool_network_policy(
+        &self,
+        isolation: Isolation,
+    ) -> Option<serde_json::Value> {
+        if !self.network_policy_management.is_empty() && self.network_policy_management != "Managed"
+        {
+            return None;
+        }
+        Some(
+            crate::sandbox::template::render_direct_warm_pool_network_policy(
+                &self.broker_shape(isolation, None),
+            ),
+        )
+    }
+
     /// The shape inputs a broker guest's policies render from, as the egress
     /// lockdown check expects them: broker mode from the broker settings,
     /// whatever the switch says (#6070), since only a guest whose Sandbox is

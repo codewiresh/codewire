@@ -402,7 +402,9 @@ impl WorkspaceBindingState {
             .attested_member(&identity)
             .await?
             .ok_or(BindError::NotFound)?;
-        authorize::bindable_pod(&member, &identity).ok_or(BindError::PermissionDenied)?;
+        if !authorize::direct_bindable_pod(&member, &identity) {
+            authorize::bindable_pod(&member, &identity).ok_or(BindError::PermissionDenied)?;
+        }
         if !authorize::peer_is_pod(&member, peer) {
             return Err(BindError::PermissionDenied);
         }
@@ -435,6 +437,50 @@ impl WorkspaceBindingState {
         prefetched_runtime: Option<(&str, Option<RuntimeFacts>)>,
     ) -> Result<RuntimeFacts, BindError> {
         let identity = &caller.identity;
+        if authorize::is_direct_warm_pod(member) {
+            if !authorize::direct_bound_pod(member, identity, binding)
+                || !authorize::peer_is_pod(member, caller.peer)
+            {
+                return Err(BindError::PermissionDenied);
+            }
+            if self.hosted_egress
+                && (!member.has_spec
+                    || crate::egress::pre_switch::pod_made_before(
+                        true,
+                        &member.labels,
+                        &member.annotations,
+                        &member.spec_json,
+                    ))
+            {
+                return Err(BindError::FailedPrecondition);
+            }
+            let current = self
+                .store
+                .live_binding(
+                    identity.pod_uid(),
+                    identity.namespace(),
+                    identity.pod_name(),
+                )
+                .await
+                .map_err(|_| BindError::Unavailable)?
+                .ok_or(BindError::NotFound)?;
+            if current != *binding {
+                return Err(BindError::PermissionDenied);
+            }
+            return Ok(RuntimeFacts {
+                api_version: None,
+                kind: None,
+                name: None,
+                namespace: Some(binding.namespace.clone()),
+                uid: Some(binding.sandbox_uid.clone()),
+                terminating: false,
+                controllers: Vec::new(),
+                labels: std::collections::BTreeMap::new(),
+                template_containers: None,
+                template_init_containers: None,
+                json: serde_json::Value::Null,
+            });
+        }
         let owner =
             authorize::bound_pod(member, identity, binding).ok_or(BindError::PermissionDenied)?;
         if !authorize::peer_is_pod(member, caller.peer) {
@@ -587,7 +633,11 @@ impl WorkspaceBindingState {
         let proposed = intercepted(self.interception, &member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
         let first_bind = binding.interception.is_none();
+        let is_direct = authorize::is_direct_warm_pod(&member);
         let mark_fut = async {
+            if is_direct {
+                return Ok(());
+            }
             runtime
                 .mark_vm_state_existing(&placement, &sandbox)
                 .await

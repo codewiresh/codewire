@@ -536,3 +536,87 @@ fn a_bridge_for_another_sandbox_does_not_select_the_member() {
         Ok(())
     );
 }
+
+#[test]
+fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
+    let mut direct_guest = bound();
+    direct_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-500m-1024mi-5gi-6b714524".into(),
+    );
+    let direct_policy = NetworkPolicyFacts {
+        spec: json!({
+            "podSelector": {
+                "matchExpressions": [{
+                    "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+                    "operator": "Exists"
+                }]
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [{
+                "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "codewire"}}}]
+            }]
+        }),
+    };
+    let tampered_direct_policy = NetworkPolicyFacts {
+        spec: json!({
+            "podSelector": {
+                "matchExpressions": [{
+                    "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+                    "operator": "Exists"
+                }]
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [{}]
+        }),
+    };
+    let name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+
+    // Exact rendered spec passes lockdown.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &LockdownExpected {
+                own: Some(&rendered()),
+                template: None,
+                warm_bridge: None,
+                direct_pool: Some(&direct_policy),
+            },
+            &[own(rendered()), named(name, direct_policy.clone())],
+        ),
+        Ok(())
+    );
+
+    // Widened/tampered cw-direct-warm-pool fails closed with PolicyDiffers.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &LockdownExpected {
+                own: Some(&rendered()),
+                template: None,
+                warm_bridge: None,
+                direct_pool: Some(&direct_policy),
+            },
+            &[own(rendered()), named(name, tampered_direct_policy)],
+        ),
+        differs(name)
+    );
+
+    // When direct_pool is not expected (e.g. non-direct Pod), cw-direct-warm-pool fails closed.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &LockdownExpected {
+                own: Some(&rendered()),
+                template: None,
+                warm_bridge: None,
+                direct_pool: None,
+            },
+            &[own(rendered()), named(name, direct_policy)],
+        ),
+        differs(name)
+    );
+}

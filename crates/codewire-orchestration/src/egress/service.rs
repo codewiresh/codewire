@@ -400,17 +400,31 @@ impl EgressServiceState {
                 .map_err(|error| unavailable("render the guest's template NetworkPolicy", error))?,
             None => None,
         };
+        let rendered_direct_pool = if facts.controllers.is_empty()
+            && facts
+                .labels
+                .contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+        {
+            self.attestation
+                .rendered_direct_warm_pool_network_policy(isolation)
+                .map_err(|error| unavailable("render the direct warm-pool NetworkPolicy", error))?
+        } else {
+            None
+        };
         let live = self
             .attestation
             .workspace_network_policies(&guest.namespace)
             .await
             .map_err(|error| unavailable("read the guest's NetworkPolicies", error))?;
-        let refusal = lockdown::lockdown_applied(
+        let refusal = lockdown::lockdown_applied_with_policies(
             facts,
             &binding.environment_id,
-            rendered.as_ref(),
-            rendered_template.as_ref(),
-            rendered_bridge.as_ref(),
+            &lockdown::LockdownExpected {
+                own: rendered.as_ref(),
+                template: rendered_template.as_ref(),
+                warm_bridge: rendered_bridge.as_ref(),
+                direct_pool: rendered_direct_pool.as_ref(),
+            },
             &live,
         )
         .err();
@@ -434,6 +448,19 @@ impl EgressServiceState {
         facts: &crate::runtime::MemberFacts,
         binding: &LiveBinding,
     ) -> Result<bool, ConnectError> {
+        // Direct warm-pool Pods (#7060) have no controlling Sandbox CR; their
+        // binding records claim_uid == sandbox_uid == pod_uid and the live Pod
+        // carries `codewire.sh/direct-warm-pool` with zero controllers.
+        if facts.controllers.is_empty()
+            && facts
+                .labels
+                .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+                .is_some_and(|v| !v.is_empty())
+            && binding.claim_uid == binding.pod_uid
+            && binding.sandbox_uid == binding.pod_uid
+        {
+            return Ok(super::pre_switch::pod_whole_broker(facts));
+        }
         let Some(controller) = facts.controllers.iter().find(|controller| {
             controller.kind == "Sandbox" && controller.uid == binding.sandbox_uid
         }) else {

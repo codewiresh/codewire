@@ -133,6 +133,20 @@ pub fn template_whole_broker(template: Option<&Value>) -> bool {
     )
 }
 
+/// [`whole_broker`] over a live workspace Pod's observed [`MemberFacts`] (#7060).
+/// Requires the Pod spec to have been read (`has_spec`).
+pub fn pod_whole_broker(facts: &crate::runtime::MemberFacts) -> bool {
+    if !facts.has_spec {
+        return false;
+    }
+    let labelled =
+        facts.labels.get(EGRESS_MODE_LABEL).map(String::as_str) == Some(EGRESS_MODE_BROKER);
+    let fenced = facts
+        .annotations
+        .contains_key(HOSTED_EGRESS_FENCE_REVISION_ANNOTATION);
+    whole_broker(labelled, fenced, Some(&facts.spec_json))
+}
+
 fn made_before(enabled: bool, pod_spec: Option<&Value>, broker: bool) -> bool {
     let class = pod_spec
         .and_then(|spec| spec.get("runtimeClassName"))

@@ -346,6 +346,29 @@ pub fn render_template_network_policy(opts: &TemplateOpts, template_ref_hash: &s
     })
 }
 
+/// The static cluster-owned `cw-direct-warm-pool` NetworkPolicy that selects
+/// direct warm-pool Pods (`codewire.sh/direct-warm-pool` Exists), using the
+/// exact same identity-free ingress and egress rules as a warm-pool template
+/// (#7060). Egress lockdown compares the live policy against this rendering.
+pub fn render_direct_warm_pool_network_policy(opts: &TemplateOpts) -> Value {
+    let rules = template_network_policy(opts);
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [{
+                    "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+                    "operator": "Exists",
+                }],
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": rules.get("ingress").cloned().unwrap_or_else(|| json!([])),
+            "egress": rules["egress"],
+        },
+    })
+}
+
 pub fn render_workspace_daemon_network_policy(namespace: &str, opts: &TemplateOpts) -> Value {
     json!({
         "apiVersion": "networking.k8s.io/v1",

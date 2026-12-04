@@ -21,6 +21,8 @@ const ENVIRONMENT: &str = "codewire.sh/environment-id";
 const ORGANIZATION: &str = "codewire.sh/org-id";
 const ROLE: &str = "codewire.sh/type";
 const OPERATION_GENERATION: &str = "codewire.sh/environment-operation-generation";
+const DIRECT_WARM_POOL: &str = "codewire.sh/direct-warm-pool";
+const DIRECT_CLAIM_PREFIX: &str = "direct-";
 const SANDBOX_API: &str = "agents.x-k8s.io/v1beta1";
 const CLAIM_API: &str = "extensions.agents.x-k8s.io/v1beta1";
 
@@ -337,6 +339,52 @@ pub(crate) fn workspace_chain(
     Ok((claim_uid.into(), sandbox_uid.into()))
 }
 
+fn is_direct_claim(scope: &Scope) -> bool {
+    scope
+        .claim_name
+        .strip_prefix(DIRECT_CLAIM_PREFIX)
+        .is_some_and(|env_id| env_id == scope.environment_id)
+}
+
+/// Validates a direct warm-pool workspace Pod (#7060) that has no SandboxClaim
+/// or Sandbox CR: requires exact `direct-<environment_id>` claim name, matching
+/// pod/claim/sandbox UIDs across backend and live binding, the direct warm-pool
+/// label, zero controller owner references, and full 4-label association.
+pub(crate) fn direct_workspace_pod(scope: &Scope, pod: &Pod) -> Result<(String, String), Error> {
+    if !is_direct_claim(scope)
+        || scope.claim_uid != scope.pod_uid
+        || scope.binding_claim_uid != scope.pod_uid
+        || scope.binding_sandbox_uid != scope.pod_uid
+    {
+        return Err(Error::Denied);
+    }
+    let pod_uid = live_metadata(&pod.metadata, &scope.namespace, &scope.pod_name)?;
+    if pod_uid != scope.pod_uid {
+        return Err(Error::Denied);
+    }
+    let has_controller = pod
+        .metadata
+        .owner_references
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|owner| owner.controller == Some(true));
+    if has_controller {
+        return Err(Error::Denied);
+    }
+    let has_direct_label = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(DIRECT_WARM_POOL))
+        .is_some_and(|value| !value.is_empty());
+    if !has_direct_label {
+        return Err(Error::Denied);
+    }
+    association(&pod.metadata, scope, "workspace")?;
+    Ok((scope.pod_uid.clone(), scope.pod_uid.clone()))
+}
+
 fn dynamic(
     client: Client,
     namespace: &str,
@@ -430,6 +478,23 @@ pub(crate) async fn validate_lineage(
         return Err(Error::Denied);
     }
     let namespace = scope.namespace.as_str();
+    if is_direct_claim(scope) {
+        let workspace = read::<Pod>(client, namespace, &scope.pod_name).await?;
+        live_pod(&workspace, workspace_identity)?;
+        let (claim_uid, sandbox_uid) = direct_workspace_pod(scope, &workspace)?;
+        let managed_github =
+            binding_managed_clients(scope, &workspace)?.contains(ManagedCredentialClient::GitHub);
+        return Ok((
+            Lineage {
+                sandbox_uid,
+                claim_uid,
+                managed_github,
+            },
+            LineageNames {
+                sandbox: String::new(),
+            },
+        ));
+    }
     let workspace = read::<Pod>(client, namespace, &scope.pod_name);
     let claim = async {
         dynamic(
@@ -546,5 +611,110 @@ mod tests {
                 Ok(ManagedCredentialClients::default())
             );
         }
+    }
+
+    #[test]
+    fn direct_workspace_pod_enforces_pool_label_no_controller_and_full_association() {
+        let uid = "10000000-0000-0000-0000-000000000001";
+        let base_scope = || Scope {
+            environment_id: "env-1".into(),
+            creator: "user-1".into(),
+            organization: "org-1".into(),
+            generation: 2,
+            namespace: "dev-sandboxes".into(),
+            claim_name: "direct-env-1".into(),
+            claim_uid: uid.into(),
+            pod_name: "cw-dpool-500m-1024mi-5gi-6b714524-deadbeef".into(),
+            pod_uid: uid.into(),
+            binding_claim_uid: uid.into(),
+            binding_sandbox_uid: uid.into(),
+            managed_credential_clients: String::new(),
+            projection_selection_sha256: None,
+            credential_scope: "pod".into(),
+            member_id: "mem-1".into(),
+            member_role: "owner".into(),
+            creator_enabled: true,
+            profile_id: None,
+            profile_revision: None,
+            confirmed_by: None,
+            confirmed_by_user_token: None,
+            profile_user: None,
+            profile_organization: None,
+        };
+        let valid_pod = || -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {
+                    "name": "cw-dpool-500m-1024mi-5gi-6b714524-deadbeef",
+                    "namespace": "dev-sandboxes",
+                    "uid": uid,
+                    "labels": {
+                        DIRECT_WARM_POOL: "cw-pool-500m-1024mi-5gi-6b714524",
+                        ENVIRONMENT: "env-1",
+                        ORGANIZATION: "org-1",
+                        ROLE: "workspace",
+                        OPERATION_GENERATION: "2",
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(
+            direct_workspace_pod(&base_scope(), &valid_pod()),
+            Ok((uid.into(), uid.into()))
+        );
+
+        // Missing direct warm-pool label is denied.
+        let mut pod = valid_pod();
+        pod.metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .remove(DIRECT_WARM_POOL);
+        assert_eq!(
+            direct_workspace_pod(&base_scope(), &pod),
+            Err(Error::Denied)
+        );
+
+        // Any controller ownerReference (e.g. forged Sandbox) is denied.
+        let mut pod = valid_pod();
+        pod.metadata.owner_references = Some(vec![OwnerReference {
+            api_version: SANDBOX_API.into(),
+            kind: "Sandbox".into(),
+            name: "sandbox-1".into(),
+            uid: uid.into(),
+            controller: Some(true),
+            block_owner_deletion: None,
+        }]);
+        assert_eq!(
+            direct_workspace_pod(&base_scope(), &pod),
+            Err(Error::Denied)
+        );
+
+        // Missing any of the four association labels is denied.
+        for key in [ENVIRONMENT, ORGANIZATION, ROLE, OPERATION_GENERATION] {
+            let mut pod = valid_pod();
+            pod.metadata.labels.as_mut().unwrap().remove(key);
+            assert_eq!(
+                direct_workspace_pod(&base_scope(), &pod),
+                Err(Error::Denied),
+                "missing {key} must be denied"
+            );
+        }
+
+        // Mismatched claim name or UIDs are denied.
+        let mut scope = base_scope();
+        scope.claim_name = "direct-other".into();
+        assert_eq!(
+            direct_workspace_pod(&scope, &valid_pod()),
+            Err(Error::Denied)
+        );
+
+        let mut scope = base_scope();
+        scope.binding_sandbox_uid = "20000000-0000-0000-0000-000000000002".into();
+        assert_eq!(
+            direct_workspace_pod(&scope, &valid_pod()),
+            Err(Error::Denied)
+        );
     }
 }

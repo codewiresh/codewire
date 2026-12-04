@@ -566,6 +566,16 @@ impl RuntimeAttestation for KubernetesDriver {
             .transpose()
     }
 
+    fn rendered_direct_warm_pool_network_policy(
+        &self,
+        isolation: Isolation,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
+        self.rendering
+            .direct_warm_pool_network_policy(isolation)
+            .map(attestation::rendered_network_policy)
+            .transpose()
+    }
+
     fn rendered_workspace_network_policy(
         &self,
         namespace: &str,

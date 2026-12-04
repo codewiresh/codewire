@@ -178,8 +178,16 @@ async fn resolve_running_target_inner(
     }
 
     let backend = sqlx::query(
-        "SELECT namespace, COALESCE(pod_name, '') AS pod_name, COALESCE(pod_ip, '') AS pod_ip \
-         FROM sandbox_environment_backend WHERE environment_id = $1",
+        "SELECT b.namespace, \
+                COALESCE(b.sandbox_claim_name, '') AS claim_name, \
+                COALESCE(b.pod_name, '') AS pod_name, \
+                COALESCE(b.pod_ip, '') AS pod_ip, \
+                COALESCE(b.pod_uid, '') AS pod_uid, \
+                COALESCE(sb.pod_uid, '') AS binding_pod_uid \
+         FROM sandbox_environment_backend b \
+         LEFT JOIN sandbox_workspace_bindings sb \
+           ON sb.environment_id = b.environment_id AND sb.released_at IS NULL \
+         WHERE b.environment_id = $1",
     )
     .bind(&id)
     .fetch_optional(&state.pool)
@@ -193,18 +201,66 @@ async fn resolve_running_target_inner(
     if namespace.is_empty() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "sandbox backend not found"));
     }
+    let claim_name: String = backend
+        .as_ref()
+        .map(|row| row.get::<String, _>("claim_name"))
+        .unwrap_or_default();
     let pod_name: String = backend
         .as_ref()
         .map(|row| row.get::<String, _>("pod_name"))
         .unwrap_or_default();
     let pod_ip: String = backend
+        .as_ref()
         .map(|row| row.get::<String, _>("pod_ip"))
+        .unwrap_or_default();
+    let pod_uid: String = backend
+        .as_ref()
+        .map(|row| row.get::<String, _>("pod_uid"))
+        .unwrap_or_default();
+    let binding_pod_uid: String = backend
+        .map(|row| row.get::<String, _>("binding_pod_uid"))
         .unwrap_or_default();
 
     let runtime = state.runtime.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "sandbox backend not configured",
     ))?;
+    if claim_name
+        .strip_prefix(crate::sandbox::DIRECT_CLAIM_PREFIX)
+        .is_some_and(|env_id| env_id == id)
+    {
+        if pod_name.is_empty() || pod_uid.is_empty() || pod_uid != binding_pod_uid {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is not current",
+            ));
+        }
+        let member = runtime
+            .observe_member(&Placement::new(&namespace), &pod_name)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "environment runtime is unavailable",
+                )
+            })?
+            .ok_or((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is not current",
+            ))?;
+        if !direct_member_is_current(&id, &pod_uid, &pod_ip, &member) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is not current",
+            ));
+        }
+        return Ok(RunningTarget::Sandbox(SandboxTarget {
+            environment_id: id,
+            namespace,
+            pod_name,
+            pod_ip: member.ip,
+        }));
+    }
     let probe = runtime
         .probe(&Placement::new(&namespace), &id)
         .await
@@ -320,6 +376,34 @@ fn session_state_refusal(state: &str, desired_state: &str) -> Option<(StatusCode
     }
 }
 
+/// Whether an observed direct warm-pool Pod matches the live bound backend row
+/// by UID, IP, readiness, service account, controller absence, pool label, and
+/// environment-id label (#7060).
+fn direct_member_is_current(
+    env_id: &str,
+    pod_uid: &str,
+    pod_ip: &str,
+    member: &crate::runtime::MemberFacts,
+) -> bool {
+    !pod_uid.is_empty()
+        && !pod_ip.is_empty()
+        && member.uid.as_deref() == Some(pod_uid)
+        && member.ip == pod_ip
+        && member.is_running()
+        && !member.terminating
+        && member.service_account.as_deref() == Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
+        && member.controllers.is_empty()
+        && member
+            .labels
+            .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+            .is_some_and(|v| !v.is_empty())
+        && member
+            .labels
+            .get(crate::sandbox::LABEL_ENV_ID)
+            .map(String::as_str)
+            == Some(env_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +456,122 @@ mod tests {
             "pod-previous",
             "10.0.0.8",
             &replacement
+        ));
+    }
+
+    #[test]
+    fn direct_member_is_current_enforces_uid_ip_sa_controllers_and_labels() {
+        use std::collections::BTreeMap;
+
+        let valid = || {
+            let mut labels = BTreeMap::new();
+            labels.insert(
+                crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+                "cw-pool-500m-1024mi-5gi-6b714524".into(),
+            );
+            labels.insert(crate::sandbox::LABEL_ENV_ID.into(), "env-1".into());
+            crate::runtime::MemberFacts {
+                name: Some("cw-dpool-500m-1024mi-5gi-6b714524-deadbeef".into()),
+                namespace: Some("dev-sandboxes".into()),
+                uid: Some("10000000-0000-0000-0000-000000000001".into()),
+                terminating: false,
+                service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.into()),
+                controllers: Vec::new(),
+                labels,
+                annotations: BTreeMap::new(),
+                has_spec: false,
+                volumes: Vec::new(),
+                containers: Vec::new(),
+                init_containers: Vec::new(),
+                image_ids: Vec::new(),
+                ip: "10.244.0.12".into(),
+                ips: vec!["10.244.0.12".into()],
+                phase: Some("Running".into()),
+                node_name: None,
+                spec_json: serde_json::Value::Null,
+            }
+        };
+        let uid = "10000000-0000-0000-0000-000000000001";
+        assert!(direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &valid()
+        ));
+
+        // Recycled pod UID or IP is refused.
+        let mut wrong_uid = valid();
+        wrong_uid.uid = Some("20000000-0000-0000-0000-000000000002".into());
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &wrong_uid
+        ));
+
+        let mut wrong_ip = valid();
+        wrong_ip.ip = "10.244.0.99".into();
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &wrong_ip
+        ));
+
+        // Wrong environment label or missing direct warm-pool label is refused.
+        let mut wrong_env = valid();
+        wrong_env
+            .labels
+            .insert(crate::sandbox::LABEL_ENV_ID.into(), "env-2".into());
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &wrong_env
+        ));
+
+        let mut no_pool = valid();
+        no_pool
+            .labels
+            .remove(crate::sandbox::DIRECT_WARM_POOL_LABEL);
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &no_pool
+        ));
+
+        // Any controller ownerRef or terminating or wrong SA is refused.
+        let mut with_ctrl = valid();
+        with_ctrl.controllers.push(crate::runtime::ControllerFact {
+            api_version: "agents.x-k8s.io/v1beta1".into(),
+            kind: "Sandbox".into(),
+            name: "sb-1".into(),
+            uid: uid.into(),
+        });
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &with_ctrl
+        ));
+
+        let mut terminating = valid();
+        terminating.terminating = true;
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &terminating
+        ));
+
+        let mut wrong_sa = valid();
+        wrong_sa.service_account = Some("default".into());
+        assert!(!direct_member_is_current(
+            "env-1",
+            uid,
+            "10.244.0.12",
+            &wrong_sa
         ));
     }
 }
