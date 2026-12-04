@@ -3592,6 +3592,10 @@ test("Agent tab composer opens stable one-level-at-a-time cascading menus with r
   const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
   await expect(agentPanel.locator(".cw-agent-empty-title")).toHaveText("Start an agent session");
   await expect(agentPanel.locator("[data-agent-input]")).toHaveAttribute("placeholder", "What would you like to work on?");
+  // Dead lock icon and /workspace pill are removed; only the real Attach image button remains on the left.
+  await expect(agentPanel.locator("[data-agent-attach]")).toHaveAttribute("aria-label", "Attach image");
+  await expect(agentPanel.locator('button[aria-label="Sandbox credentials"]')).toHaveCount(0);
+  await expect(agentPanel.locator("[data-agent-project]")).toHaveCount(0);
   // Equal left, right and bottom padding on the composer around the pill bar.
   const pad = await agentPanel.locator(".cw-agent-composer").evaluate((el) => {
     const s = getComputedStyle(el);
@@ -5032,4 +5036,196 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
   await forkBtn.click();
   await expect.poll(() => controls.some((c) => c.action === "fork")).toBe(true);
   await expect(page.locator('[role="tab"]')).toHaveCount(tabsBeforeFork + 1);
+});
+
+test("Agent tab composer attaches images, supports image-only turns, and renders reattached thumbnails @mobile", async ({ page }) => {
+  await transport(page);
+  const driverId = "66666666-6666-4666-8666-666666666666";
+  const agentSessionId = `session-${driverId}`;
+  const msg1 = "77777777-7777-4777-8777-777777777777";
+  const att1Id = "88888888-8888-4888-8888-888888888888";
+  const att2Id = "99999999-9999-4999-8999-999999999999";
+  const attDir = "/home/codewire/.cache/codewire/agent-attachments";
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const uploads: Array<Record<string, unknown>> = [];
+  const launched: Array<Record<string, unknown>> = [];
+  const controls: Array<Record<string, unknown>> = [];
+  let uploadSeq = 0;
+
+  await page.route("**/_fragments/agents", async (route) => {
+    const sessions = launched.length > 0
+      ? [
+          {
+            sessionId: agentSessionId,
+            driverId,
+            launchGeneration: 1,
+            name: "Claude Code",
+            state: "running",
+            workingDir: "/workspace/my-repo",
+          },
+        ]
+      : [];
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions } });
+  });
+  await page.route("**/_actions/agents/attachments", async (route) => {
+    const body = route.request().postDataJSON();
+    uploads.push(body);
+    uploadSeq += 1;
+    const id = uploadSeq === 1 ? att1Id : att2Id;
+    const filename = `${id}.png`;
+    await route.fulfill({
+      json: {
+        path: `${attDir}/${filename}`,
+        filename,
+        mediaType: "image/png",
+        name: body.name || filename,
+        size: tinyPng.length,
+        previewUrl: `/acme/00000000-0000-4000-8000-000000000001/_fragments/agents/attachments/${filename}`,
+      },
+    });
+  });
+  await page.route("**/_fragments/agents/attachments/*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "image/png", "Cache-Control": "no-store" },
+      body: tinyPng,
+    });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    launched.push(route.request().postDataJSON());
+    await route.fulfill({
+      json: {
+        requestId: msg1,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg1,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    controls.push(route.request().postDataJSON());
+    await route.fulfill({
+      json: {
+        requestId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    const sse = [
+      `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1 })}\n\n`,
+      `id: 2\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1, text: "I can see the red pixel." })}\n\n`,
+      `id: 3\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "completed" })}\n\n`,
+    ].join("");
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: sse,
+    });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+
+  // Dead lock and /workspace controls must not exist.
+  await expect(agentPanel.locator('button[aria-label="Sandbox credentials"]')).toHaveCount(0);
+  await expect(agentPanel.locator("[data-agent-project]")).toHaveCount(0);
+
+  // Reject a non-image file with an inline error.
+  const fileInput = agentPanel.locator("[data-agent-file-input]");
+  await fileInput.setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("not an image"),
+  });
+  await expect(agentPanel.locator("[data-agent-note]")).toContainText("PNG, JPEG, WebP, and GIF");
+  await expect(agentPanel.locator("[data-agent-attachments]")).toBeHidden();
+
+  // Attach two PNGs, verify thumbnails appear, then remove the second one.
+  await fileInput.setInputFiles([
+    { name: "screen.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "extra.png", mimeType: "image/png", buffer: tinyPng },
+  ]);
+  await expect.poll(() => uploads.length).toBe(2);
+  await expect(agentPanel.locator(".cw-agent-attachment")).toHaveCount(2);
+  await agentPanel.locator('.cw-agent-attachment-remove[aria-label="Remove extra.png"]').click();
+  await expect(agentPanel.locator(".cw-agent-attachment")).toHaveCount(1);
+
+  // Send an image-only turn (empty text) and verify empty working_dir + attachments payload.
+  await expect(agentPanel.locator("[data-agent-send]")).toBeEnabled();
+  await agentPanel.locator("[data-agent-send]").click();
+  await expect.poll(() => launched.length).toBe(1);
+  expect(launched[0].working_dir).toBe("");
+  expect(launched[0].prompt).toBe("");
+  expect(launched[0].attachments).toEqual([
+    { path: `${attDir}/${att1Id}.png`, media_type: "image/png", name: "screen.png" },
+  ]);
+  await expect(agentPanel.locator(".cw-agent-turn-user .cw-agent-turn-user-image")).toHaveCount(1);
+  await expect(agentPanel.locator(".cw-agent-prose")).toContainText("I can see the red pixel.");
+  await expect(agentPanel.locator("[data-agent-attachments]")).toBeHidden();
+
+  // Follow-up turn with both image and text sends attachments on /_actions/agents/control.
+  await fileInput.setInputFiles({ name: "followup.png", mimeType: "image/png", buffer: tinyPng });
+  await expect.poll(() => uploads.length).toBe(3);
+  await agentPanel.locator("[data-agent-input]").fill("Compare with this screenshot");
+  await agentPanel.locator("[data-agent-send]").click();
+  await expect.poll(() => controls.length).toBe(1);
+  expect(controls[0].action).toBe("message");
+  expect(controls[0].text).toBe("Compare with this screenshot");
+  expect(controls[0].attachments).toEqual([
+    { path: `${attDir}/${att2Id}.png`, media_type: "image/png", name: "followup.png" },
+  ]);
+  await expect(agentPanel.locator(".cw-agent-turn-user .cw-agent-turn-user-image")).toHaveCount(2);
+
+  // Reattaching a session with persisted attachments renders images via /_fragments/agents/attachments/<filename>.
+  await page.route(`**/_fragments/agents/${agentSessionId}*`, async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messages: [
+          {
+            id: msg1,
+            text: "",
+            attachments: [
+              { path: `${attDir}/${att1Id}.png`, media_type: "image/png", name: "screen.png" },
+            ],
+            state: "completed",
+            result: "Reattached image description.",
+            error: "",
+          },
+        ],
+      },
+    });
+  });
+  // Close the active tab, open a Tab Home Page, and reattach from Running in this Sandbox.
+  await page.locator('[data-agent-remove-tab]').click();
+  await page.getByRole("button", { name: "New tab", exact: true }).click();
+  const reattachBtn = page.locator("[data-home-reattach-list] button").first();
+  await expect(reattachBtn).toBeVisible();
+  await reattachBtn.click();
+  const reattachedPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const reattachedImg = reattachedPanel.locator(".cw-agent-turn-user .cw-agent-turn-user-image").first();
+  await expect(reattachedImg).toBeVisible();
+  await expect(reattachedImg).toHaveAttribute(
+    "src",
+    new RegExp(`/_fragments/agents/attachments/${att1Id}\\.png$`),
+  );
+  await expect(reattachedPanel.locator(".cw-agent-prose")).toContainText("Reattached image description.");
 });

@@ -1176,6 +1176,7 @@ fn platform_control_queues_a_steer_and_an_interrupt_naming_the_active_turn() {
                 message_id: id.clone(),
                 action,
                 text: text.into(),
+                attachments: Vec::new(),
                 reply_to: None,
                 expected_turn_id: Some(turn.into()),
                 expected_active_message_id: Some(f.message.clone()),

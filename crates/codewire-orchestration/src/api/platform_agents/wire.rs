@@ -173,6 +173,23 @@ fn action(value: proto::EnvironmentAgentAction) -> AppResult<private::PlatformMa
     }
 }
 
+fn attachments(
+    items: &[proto::EnvironmentAgentAttachment],
+) -> AppResult<Vec<private::PlatformManagedAttachment>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.__buffa_unknown_fields.is_empty() {
+            return Err(invalid());
+        }
+        out.push(private::PlatformManagedAttachment {
+            path: item.path.clone(),
+            media_type: item.media_type.clone(),
+            name: item.name.clone(),
+        });
+    }
+    Ok(out)
+}
+
 pub(super) fn mutation(
     request: &proto::MutateEnvironmentAgentRequest,
 ) -> AppResult<(
@@ -206,6 +223,7 @@ pub(super) fn mutation(
                 expected_provider_sha256: value.expected_provider_sha256.clone(),
                 expected_provider_size: value.expected_provider_size,
                 expected_provider_version: value.expected_provider_version.clone(),
+                attachments: attachments(&value.attachments)?,
             })
         }
         P::Control(value) => {
@@ -222,6 +240,7 @@ pub(super) fn mutation(
                 expected_turn_id: value.expected_turn_id.clone(),
                 expected_active_message_id: value.expected_active_message_id.clone(),
                 cleanup_of_request_id: value.cleanup_of_request_id.clone(),
+                attachments: attachments(&value.attachments)?,
                 // A Resume's predecessor, agent and provider are never the
                 // client's: the control plane fills them before validation.
                 ..Default::default()

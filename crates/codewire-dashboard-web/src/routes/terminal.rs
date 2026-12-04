@@ -414,6 +414,17 @@ mod tests {
     }
 
     #[test]
+    fn agent_composer_exposes_image_attachments_and_omits_dead_controls() {
+        let template = include_str!("../../templates/terminal.html");
+        assert!(template.contains("data-agent-attach"));
+        assert!(template.contains("data-agent-file-input"));
+        assert!(template.contains("data-agent-attachments"));
+        assert!(!template.contains("data-agent-project"));
+        assert!(!template.contains("Sandbox credentials"));
+        assert!(!template.contains("#icon-lock"));
+    }
+
+    #[test]
     fn browser_websocket_origin_is_same_host_and_protocol_bounded() {
         assert_eq!(
             browser_websocket_origin("http://127.0.0.1:5173", "http://127.0.0.1:8080").as_deref(),

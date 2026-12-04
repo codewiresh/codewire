@@ -19,6 +19,7 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
 | `sandbox-tabs-home` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-desktop` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-composer` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-agent-attachments` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-streaming` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
@@ -80,15 +81,42 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
   - light and dark themes, desktop and mobile widths.
 - **Driving it:**
   1. From the Tab Home Page, click **Agent**.
-  2. Verify the centred `Start an agent session` heading sits above the rounded composer bar with equal left, right, and bottom padding around the bottom pill bar and normal placeholder text (`What would you like to work on?`).
+  2. Verify the centred `Start an agent session` heading sits above the rounded composer bar with equal left, right, and bottom padding around the bottom pill bar, normal placeholder text (`What would you like to work on?`), a single `+` (`Attach image`) button on the left (no decorative lock icon and no `/workspace` working-directory pill), and the Agent/Model/Effort pill + Send button on the right.
   3. Click the agent/model pill to open Level 1 (`Agent` and `Effort`). Verify Level 1 stays anchored above the pill and does not shift when hovering `Agent` or `Effort`.
   4. Verify hovering `Agent` opens only Level 2 (agent list with real brand icons for Antigravity, Claude Code, Codex, and Pi) and hovering an agent opens Level 3 (models for that agent).
   5. Select a model and verify the trigger pill updates with the agent's icon and chosen model name.
 - **Proof:**
   - Level 1's viewport bounding box stays fixed while Level 2 and Level 3 open and close;
   - Level 3 does not open until an agent row in Level 2 is hovered or focused;
-  - every provider mark uses its real vector icon from `icons.svg` (never generic keys or letter badges).
+  - every provider mark uses its real vector icon from `icons.svg` (never generic keys or letter badges);
+  - no dead lock button or `/workspace` pill appears in the composer bar, and launching without an explicit `working_dir` defaults to the Sandbox's declared working directory (falling back to `/workspace`), matching Terminal tabs.
 - **Gotchas:** Slice 1 delivers the Agent tab shell, composer, and cascading picker; Slice 2 adds live managed execution and SSE token streaming for Claude Code and Codex; Slice 3 packages `agy` 1.5.18 in the workspace image (`#4341`) and adds managed `agy` streaming (`sandbox-tabs-agent-streaming`), while `pi` follows in Slice 4.
+- **Observed:** not yet observed.
+
+## `sandbox-tabs-agent-attachments`: Agent composer image attachments (picker, paste, drag-drop, native multimodal)
+
+- **Entry points:** Agent tab composer `+` (`Attach image`) button, clipboard image paste (`Ctrl+V`/`Cmd+V`) in the prompt textarea, and drag-and-drop onto the composer.
+- **States to exercise:**
+  - attaching PNG, JPEG, WebP, or GIF images via `+`, paste, and drag-and-drop (up to 4 images per message, ≤ 5 MiB each);
+  - removing a pending attachment thumbnail (`×`) before sending;
+  - uploading feedback while staging and inline error recovery on unsupported file type, > 5 MiB file, > 4 images, or upload network failure;
+  - sending a prompt with text + image(s) and an image-only prompt (empty text) on both launch and follow-up turns across Antigravity (`agy`), Claude Code, Codex, and Pi Durable;
+  - reattaching or reloading a session and observing attached image thumbnails rendered in user turns from `/_fragments/agents/attachments/{filename}`;
+  - calling `/_actions/agents/attachments` or `/_fragments/agents/attachments/{filename}` when `organization.agent_chat` is `false` (returns `403 agent-chat-disabled`) or with a non-image payload / non-canonical filename (returns `400`).
+- **Driving it:**
+  1. Open an Agent tab on a running Sandbox with `agent_chat` enabled.
+  2. Click `+` (`Attach image`) and select a PNG image (or paste/drop an image onto the composer). Verify the thumbnail chip appears above the prompt input and uploads via `POST /_actions/agents/attachments`.
+  3. Remove an unwanted thumbnail with `×` and verify it disappears without leaving orphaned UI state.
+  4. Attach a PNG screenshot, leave or fill the prompt text, and send. Verify the user message bubble renders the attached image thumbnail and the agent describes the image accurately on the first turn without calling an extra file-read tool.
+  5. Send a follow-up turn with an image attached, then close and reattach the Agent tab from `Running in this Sandbox`; verify both user turns display their image thumbnails via `GET /_fragments/agents/attachments/{filename}`.
+  6. Try attaching a non-image file (or an SVG/text file renamed `.png`) and a > 5 MiB file; verify an inline danger alert explains why it was refused without breaking the composer.
+- **Proof:**
+  - `POST /_actions/agents/attachments` enforces same-origin, CSRF, 2FA, `organization.agent_chat`, magic-byte sniffing (PNG/JPEG/WebP/GIF only), and a 5 MiB cap before staging to `/home/codewire/.cache/codewire/agent-attachments/<uuid>.<ext>` via `FileService::WriteFiles` (never polluting `/workspace`);
+  - `EnvironmentAgentLaunch` and `EnvironmentAgentControl` validate attachment paths strictly against `/home/codewire/.cache/codewire/agent-attachments/<uuid>.<ext>` matching `media_type`, max 4 per turn, at every boundary (BFF, orchestration, daemon-proto, guest driver);
+  - guest drivers pass native multimodal image inputs to Codex (`localImage`), Claude Code (`stream-json` base64 `image` block), Antigravity (`agy acp` `image` content block), and Pi Durable (`ImageContent` in `conversation.submit`/`steer`);
+  - `GET /_fragments/agents/attachments/{filename}` accepts only canonical `<uuid>.<ext>` names, re-verifies magic bytes, and responds with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`;
+  - zero CSP violations under `img-src 'self' data:` and zero horizontal scroll at 390 px.
+- **Gotchas:** older Sandboxes whose guest `cw` or `codewire-pi-durable` binary predates the attachment contract require a workspace image rollout before native multimodal delivery works live.
 - **Observed:** not yet observed.
 
 ## `sandbox-tabs-agent-streaming`: Live managed agent SSE streaming, tool steps, Stop, and reattach

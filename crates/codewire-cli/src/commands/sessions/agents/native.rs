@@ -49,6 +49,8 @@ pub(super) enum ControlRequest {
         message_id: String,
         action: MessageAction,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<attachments::MessageAttachment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +248,7 @@ pub(super) fn handle_platform(
             message_id,
             action,
             text,
+            attachments,
             reply_to,
             turn_id,
         } => queue(
@@ -256,6 +259,7 @@ pub(super) fn handle_platform(
                 message_id,
                 action,
                 text,
+                attachments,
                 reply_to,
                 turn_id,
             },
@@ -557,6 +561,7 @@ fn ensure_same_request(
         || saved.target_session_id != requested.target_session_id
         || saved.action != requested.action
         || saved.text != requested.text
+        || saved.attachments != requested.attachments
         || saved.reply_to != requested.reply_to
         || explicit_turn.is_some_and(|turn| saved.expected_turn_id.as_deref() != Some(turn))
     {
@@ -759,6 +764,7 @@ struct QueueInput {
     message_id: String,
     action: MessageAction,
     text: String,
+    attachments: Vec<attachments::MessageAttachment>,
     reply_to: Option<String>,
     turn_id: Option<String>,
 }
@@ -774,17 +780,25 @@ fn queue(
         message_id,
         action,
         text,
+        attachments,
         reply_to,
         turn_id,
     } = input;
     let message_id = canonical_uuid(&message_id)?;
     match action {
-        MessageAction::Message | MessageAction::Steer => validate_text(&text)?,
-        MessageAction::Interrupt if text.is_empty() => {}
+        MessageAction::Message | MessageAction::Steer => {
+            attachments::validate_message_input(&text, &attachments)?;
+        }
+        MessageAction::Interrupt if text.is_empty() && attachments.is_empty() => {}
         MessageAction::Interrupt => anyhow::bail!("an interrupt carries no message text"),
-        MessageAction::Continue if text.is_empty() => {}
+        MessageAction::Continue if text.is_empty() && attachments.is_empty() => {}
         MessageAction::Continue => anyhow::bail!("a continue carries no message text"),
-        MessageAction::CancelQueued | MessageAction::Fork => validate_token("target ID", &text)?,
+        MessageAction::CancelQueued | MessageAction::Fork if attachments.is_empty() => {
+            validate_token("target ID", &text)?;
+        }
+        MessageAction::CancelQueued | MessageAction::Fork => {
+            anyhow::bail!("this action carries no attachments");
+        }
         MessageAction::Prompt | MessageAction::Notification => anyhow::bail!(
             "the {} records are created by launch and workers; queue a message, steer or interrupt",
             action.name()
@@ -810,6 +824,7 @@ fn queue(
     }
     let mut record = MessageRecord::new(&driver.id, session_id, action, text);
     record.id = message_id;
+    record.attachments = attachments;
     record.reply_to = reply_to;
     record.expected_turn_id = turn_id.clone();
     if let Some(saved) = saved_message(&driver.dir, &record.id)? {
@@ -1362,6 +1377,7 @@ mod tests {
             message_id: new_id(),
             action: MessageAction::Message,
             text: text.into(),
+            attachments: Vec::new(),
             reply_to: None,
             turn_id: None,
         };
@@ -1454,6 +1470,7 @@ mod tests {
             message_id: new_id(),
             action: MessageAction::Steer,
             text: "focus".into(),
+            attachments: Vec::new(),
             reply_to: None,
             turn_id: Some("turn-1".into()),
         };

@@ -66,6 +66,8 @@ enum Request {
         working_dir: String,
         name: String,
         prompt: Option<String>,
+        #[serde(default)]
+        attachments: Vec<attachments::MessageAttachment>,
         parent_session_id: String,
         initial_message_id: Option<String>,
         route: Route,
@@ -79,6 +81,8 @@ enum Request {
         message_id: String,
         action: MessageAction,
         text: String,
+        #[serde(default)]
+        attachments: Vec<attachments::MessageAttachment>,
         reply_to: Option<String>,
         expected_turn_id: Option<String>,
         expected_active_message_id: Option<String>,
@@ -390,6 +394,7 @@ fn prepare(environment: &DriverEnvironment, request: Envelope) -> anyhow::Result
         working_dir,
         name,
         prompt,
+        attachments,
         parent_session_id,
         initial_message_id,
         route,
@@ -452,7 +457,12 @@ fn prepare(environment: &DriverEnvironment, request: Envelope) -> anyhow::Result
         "platform initial prompt identity differs"
     );
     if let Some(text) = &prompt {
-        validate_text(text)?;
+        attachments::validate_message_input(text, &attachments)?;
+    } else {
+        ensure!(
+            attachments.is_empty(),
+            "platform launch attachments require an initial prompt"
+        );
     }
     config.program = provider.path().to_owned();
     let _root = make_directory(&environment.root())?;
@@ -488,6 +498,7 @@ fn prepare(environment: &DriverEnvironment, request: Envelope) -> anyhow::Result
             text,
         );
         record.id = message.clone();
+        record.attachments = attachments;
         record.platform_launch_generation = Some(1);
         write_private_json(&message_path(&stage, message), &record)?;
     }
@@ -754,6 +765,7 @@ fn handle_fixed(environment: &DriverEnvironment, request: Envelope) -> anyhow::R
             message_id,
             action,
             text,
+            attachments,
             reply_to,
             expected_turn_id,
             expected_active_message_id,
@@ -781,6 +793,7 @@ fn handle_fixed(environment: &DriverEnvironment, request: Envelope) -> anyhow::R
                 message_id: message_id.clone(),
                 action: *action,
                 text: text.clone(),
+                attachments: attachments.clone(),
                 reply_to: reply_to.clone(),
                 turn_id: matches!(action, MessageAction::Steer)
                     .then(|| expected_turn_id.clone())

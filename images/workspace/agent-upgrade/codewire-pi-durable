@@ -68,6 +68,37 @@ function parseArgs(argv) {
   return args;
 }
 
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function buildPiContent(text, attachments) {
+  const validAttachments = Array.isArray(attachments)
+    ? attachments.filter(
+        (item) =>
+          item &&
+          typeof item.data === "string" &&
+          item.data.length > 0 &&
+          ALLOWED_IMAGE_MIMES.has(String(item.media_type || "")),
+      )
+    : [];
+  if (validAttachments.length === 0) {
+    return text || null;
+  }
+  const blocks = validAttachments.map((item) => ({
+    type: "image",
+    data: item.data,
+    mimeType: String(item.media_type),
+  }));
+  if (text) {
+    blocks.push({ type: "text", text });
+  }
+  return blocks;
+}
+
 function emit(frame) {
   process.stdout.write(`${JSON.stringify(frame)}\n`);
 }
@@ -297,15 +328,17 @@ async function main() {
       switch (cmd.op) {
         case "message": {
           const text = String(cmd.text || "");
-          if (!text) break;
-          await conversation.submit(text, ctx);
+          const content = buildPiContent(text, cmd.attachments);
+          if (!content) break;
+          await conversation.submit(content, ctx);
           await publishInbox();
           break;
         }
         case "steer": {
           const text = String(cmd.text || "");
-          if (text && typeof conversation.steer === "function") {
-            await conversation.steer(text, ctx);
+          const content = buildPiContent(text, cmd.attachments);
+          if (content && typeof conversation.steer === "function") {
+            await conversation.steer(content, ctx);
           }
           break;
         }

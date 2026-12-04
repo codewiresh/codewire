@@ -463,6 +463,10 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-thread-inner { display: grid; width: min(100%, var(--measure)); margin-inline: auto; align-content: start; gap: var(--space-5); }
 .cw-agent-turn-user { justify-self: end; max-width: 85%; margin: 0; padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); background: var(--bg-surface); color: var(--fg-primary); font-size: var(--text-body); line-height: var(--leading-body); white-space: pre-wrap; overflow-wrap: anywhere; animation: cw-agent-turn-in 140ms ease-out; }
 .cw-agent-turn-user[data-state="failed"] { border: var(--border-width) solid var(--destructive); }
+.cw-agent-turn-user-images { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-2); white-space: normal; }
+.cw-agent-turn-user-images:last-child { margin-bottom: 0; }
+.cw-agent-turn-user-image { display: block; max-width: var(--chart-height); max-height: var(--chart-height); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); object-fit: cover; }
+.cw-agent-turn-user-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cw-agent-turn-failed-actions { display: flex; justify-self: end; align-items: center; gap: var(--space-2); color: var(--destructive); font-size: var(--text-small); line-height: var(--leading-tight); }
 .cw-agent-turn-assistant { display: grid; min-width: 0; gap: var(--space-3); animation: cw-agent-turn-in 140ms ease-out; }
 .cw-agent-activity { border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-secondary); }
@@ -527,19 +531,24 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-empty { display: grid; width: min(100%, var(--measure)); gap: var(--space-4); }
 .cw-agent-empty-title { margin: 0; padding-inline: var(--space-1); color: var(--fg-heading); font-size: var(--text-title); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
 .cw-agent-composer { display: grid; gap: var(--space-5); padding: var(--space-4) var(--space-3) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-xl); background: var(--bg-composer); transition: border-color 140ms ease; }
-.cw-agent-composer:focus-within { border-color: var(--focus-ring); box-shadow: var(--focus-ring-shadow); }
+.cw-agent-composer:focus-within,
+.cw-agent-composer[data-drag-over="true"] { border-color: var(--focus-ring); box-shadow: var(--focus-ring-shadow); }
+.cw-agent-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0 var(--space-1); list-style: none; }
+.cw-agent-attachments[hidden] { display: none; }
+.cw-agent-attachment { position: relative; display: grid; width: var(--space-16); height: var(--space-16); overflow: hidden; border: var(--border-width) solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); }
+.cw-agent-attachment[data-uploading="true"] { opacity: 0.6; }
+.cw-agent-attachment-thumb { display: block; width: 100%; height: 100%; object-fit: cover; }
+.cw-agent-attachment-remove { position: absolute; top: var(--space-1); right: var(--space-1); display: inline-grid; width: var(--space-5); height: var(--space-5); place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: var(--bg-inverse); color: var(--fg-inverse); cursor: pointer; }
+.cw-agent-attachment-remove:hover { background: var(--bg-inverse-hover); }
 .cw-agent-input { width: 100%; min-height: var(--space-6); max-height: var(--chart-height); padding: 0 var(--space-2); border: 0; border-radius: 0; background: transparent; color: var(--fg-primary); font: inherit; font-size: var(--text-body); line-height: var(--leading-body); resize: none; }
 .cw-agent-input:hover { border-color: transparent; }
 .cw-agent-input::placeholder { color: var(--fg-tertiary); }
 .cw-agent-input:focus { border-color: transparent; box-shadow: none; outline: var(--focus-ring-width) solid transparent; }
 .cw-agent-composer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .cw-agent-composer-left, .cw-agent-composer-right { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.cw-agent-pill-group { display: inline-flex; height: var(--control-height); align-items: center; gap: var(--space-0-5); padding: 0 var(--space-1); border-radius: var(--radius-pill); background: var(--bg-composer-pill); }
-.cw-agent-pill-icon { display: inline-grid; width: var(--control-height-sm); height: var(--control-height-sm); place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; }
-.cw-agent-pill-icon:hover { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
-.cw-agent-pill-btn { display: inline-flex; height: var(--control-height); align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 0; border-radius: var(--radius-pill); background: var(--bg-composer-pill); color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-none); white-space: nowrap; cursor: pointer; }
-.cw-agent-pill-btn:hover { background: var(--bg-composer-pill-hover); }
-.cw-agent-pill-btn > span { color: var(--fg-primary); }
+.cw-agent-pill-icon { display: inline-grid; width: var(--control-height); height: var(--control-height); place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: var(--bg-composer-pill); color: var(--fg-tertiary); cursor: pointer; }
+.cw-agent-pill-icon:hover:not(:disabled) { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
+.cw-agent-pill-icon:disabled { opacity: 0.4; cursor: not-allowed; }
 .cw-agent-pill-wrap { display: inline-flex; height: var(--control-height); align-items: center; gap: var(--space-1-5); padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-3); border-radius: var(--radius-pill); background: var(--bg-composer-pill); }
 .cw-agent-trigger { display: inline-flex; height: var(--control-height-sm); align-items: center; gap: var(--space-2); padding: 0 var(--space-1) 0 0; border: 0; background: transparent; color: var(--fg-primary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-none); white-space: nowrap; cursor: pointer; }
 .cw-agent-trigger-muted { color: var(--fg-tertiary); }

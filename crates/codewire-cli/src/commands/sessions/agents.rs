@@ -18,6 +18,7 @@ use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 
 mod activity_lines;
+mod attachments;
 mod dispatch;
 mod guest_custody;
 #[cfg(target_os = "linux")]
@@ -498,6 +499,8 @@ struct MessageRecord {
     target_session_id: String,
     action: MessageAction,
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<attachments::MessageAttachment>,
     reply_to: Option<String>,
     expected_turn_id: Option<String>,
     expected_active_message_id: Option<String>,
@@ -569,6 +572,7 @@ impl MessageRecord {
             target_session_id: target_session_id.into(),
             action,
             text,
+            attachments: Vec::new(),
             reply_to: None,
             expected_turn_id: None,
             expected_active_message_id: None,
@@ -674,6 +678,7 @@ impl MessageRecord {
         {
             anyhow::bail!("message record {id} does not belong to this conversation");
         }
+        attachments::validate_attachments(&self.attachments)?;
         Ok(())
     }
 }
@@ -749,16 +754,7 @@ fn canonical_uuid(value: &str) -> anyhow::Result<String> {
 }
 
 fn validate_text(text: &str) -> anyhow::Result<()> {
-    if text.trim().is_empty() {
-        anyhow::bail!("message text is empty");
-    }
-    if text.len() > MAX_TEXT_BYTES {
-        anyhow::bail!("message text exceeds {MAX_TEXT_BYTES} bytes");
-    }
-    if text.contains('\0') {
-        anyhow::bail!("message text contains a NUL byte");
-    }
-    Ok(())
+    attachments::validate_message_input(text, &[])
 }
 
 fn validate_token(kind: &str, value: &str) -> anyhow::Result<()> {
@@ -3149,10 +3145,6 @@ fn codex_request_response(method: &str, id: Value) -> Value {
     }
 }
 
-fn text_input(text: &str) -> Value {
-    json!([{"type": "text", "text": text}])
-}
-
 fn turn_text(record: &MessageRecord) -> String {
     match &record.reply_to {
         Some(reply) => format!("[Codewire: in reply to message {reply}]\n{}", record.text),
@@ -4063,6 +4055,30 @@ impl Driver {
                 continue;
             }
             let text = turn_text(&record);
+            let encoded_input = match self.config.agent {
+                AgentKind::Codex => attachments::codex_user_input(&text, &record.attachments),
+                AgentKind::Claude => attachments::claude_user_content(&text, &record.attachments),
+                AgentKind::Agy => attachments::agy_prompt_blocks(&text, &record.attachments),
+                AgentKind::Pi => attachments::pi_message_payload(
+                    "message",
+                    &record.id,
+                    &text,
+                    &record.attachments,
+                ),
+                AgentKind::Noel => Ok(Value::Null),
+            };
+            let encoded_input = match encoded_input {
+                Ok(value) => value,
+                Err(error) => {
+                    let msg = format!("could not load image attachment: {error}");
+                    update_message(&self.dir, &record.id, |r| {
+                        r.fail(MessageState::Error, msg.clone());
+                    })?;
+                    stream_events::emit_turn_end(&record.id, "failed", Some(&msg), None);
+                    log(format!("message {} failed: {msg}", record.id));
+                    continue;
+                }
+            };
             stream_events::emit_turn_start(&record.id);
             self.active = Some(ActiveTurn {
                 message_id: record.id.clone(),
@@ -4086,7 +4102,7 @@ impl Driver {
                     let request = peer
                         .request(
                             "turn/start",
-                            json!({"threadId": thread, "input": text_input(&text), "effort": self.config.effort}),
+                            json!({"threadId": thread, "input": encoded_input, "effort": self.config.effort}),
                         )
                         .await?;
                     self.pending
@@ -4097,7 +4113,7 @@ impl Driver {
                         "type": "user",
                         "session_id": self.state.native_thread_id,
                         "parent_tool_use_id": null,
-                        "message": {"role": "user", "content": text},
+                        "message": {"role": "user", "content": encoded_input},
                     }))
                     .await?;
                 }
@@ -4108,7 +4124,7 @@ impl Driver {
                             "session/prompt",
                             json!({
                                 "sessionId": session_id,
-                                "prompt": [{"type": "text", "text": text}],
+                                "prompt": encoded_input,
                             }),
                         )
                         .await?;
@@ -4122,12 +4138,7 @@ impl Driver {
                     self.record_turn(&record.id, &turn)?;
                 }
                 AgentKind::Pi => {
-                    peer.send(&json!({
-                        "op": "message",
-                        "message_id": record.id,
-                        "text": text,
-                    }))
-                    .await?;
+                    peer.send(&encoded_input).await?;
                 }
                 AgentKind::Noel => self.start_noel_turn(peer, &record.id, &text).await?,
             }
@@ -4316,24 +4327,51 @@ impl Driver {
             }
             Decision::Steer(expected) => match agent {
                 AgentKind::Codex | AgentKind::Claude | AgentKind::Agy => {
+                    let steer_input = match attachments::codex_user_input(
+                        &turn_text(&record),
+                        &record.attachments,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            update_message(&self.dir, &record.id, |r| {
+                                r.fail(
+                                    MessageState::Error,
+                                    format!("could not load image attachment: {error}"),
+                                );
+                            })?;
+                            return Ok(());
+                        }
+                    };
                     let thread = self.thread_id()?;
                     self.pending
                         .insert(peer.next_id, Pending::Steer(record.id.clone()));
                     let request = peer
                         .request(
                             "turn/steer",
-                            json!({"threadId": thread, "input": text_input(&turn_text(&record)), "expectedTurnId": expected}),
+                            json!({"threadId": thread, "input": steer_input, "expectedTurnId": expected}),
                         )
                         .await?;
                     debug_assert!(self.pending.contains_key(&request));
                 }
                 AgentKind::Pi => {
-                    peer.send(&json!({
-                        "op": "steer",
-                        "message_id": record.id,
-                        "text": turn_text(&record),
-                    }))
-                    .await?;
+                    let payload = match attachments::pi_message_payload(
+                        "steer",
+                        &record.id,
+                        &turn_text(&record),
+                        &record.attachments,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            update_message(&self.dir, &record.id, |r| {
+                                r.fail(
+                                    MessageState::Error,
+                                    format!("could not load image attachment: {error}"),
+                                );
+                            })?;
+                            return Ok(());
+                        }
+                    };
+                    peer.send(&payload).await?;
                     update_message(&self.dir, &record.id, |r| {
                         r.native_acknowledged = true;
                         r.transition(MessageState::Completed);

@@ -101,6 +101,16 @@ message GetEnvironmentAgentInfoResponse {
   repeated EnvironmentAgentSupport agents = 3;
 }
 
+message EnvironmentAgentAttachment {
+  // Staged regular image file under
+  // /home/codewire/.cache/codewire/agent-attachments/<uuid>.<ext>.
+  string path = 1;
+  // Verified image MIME type (image/png, image/jpeg, image/webp, image/gif).
+  string media_type = 2;
+  // Display filename (basename only, <= 128 bytes, no control characters).
+  string name = 3;
+}
+
 message EnvironmentAgentLaunch {
   EnvironmentAgentKind agent = 1;
   string model = 2;
@@ -113,6 +123,7 @@ message EnvironmentAgentLaunch {
   bytes expected_provider_sha256 = 9;
   uint64 expected_provider_size = 10;
   string expected_provider_version = 11;
+  repeated EnvironmentAgentAttachment attachments = 12;
 }
 
 message EnvironmentAgentControl {
@@ -128,6 +139,7 @@ message EnvironmentAgentControl {
   // up. A Restart cleanup may select its original or exactly next generation;
   // the target must prove that Restart's original clean peer lineage.
   optional string cleanup_of_request_id = 9;
+  repeated EnvironmentAgentAttachment attachments = 10;
 }
 
 message MutateEnvironmentAgentRequest {

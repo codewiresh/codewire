@@ -7,6 +7,7 @@
 
 mod admin;
 mod admin_credit;
+mod agent_attachments;
 mod agent_sessions;
 mod authentication;
 pub(crate) mod automations;
@@ -983,6 +984,16 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_actions/agents/control",
             post(agent_sessions::control).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/agents/attachments",
+            post(agent_attachments::upload).layer(DefaultBodyLimit::max(
+                agent_attachments::MAX_UPLOAD_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/agents/attachments/{name}",
+            get(agent_attachments::preview),
         )
         .route(
             "/{slug}/{environment_id}/_fragments/agents/{session_id}",

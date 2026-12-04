@@ -12,6 +12,91 @@ pub const FRAME_BYTES: usize = 256 * 1024;
 pub const TEXT_BYTES: usize = 64 * 1024;
 pub const SUPPORT_BYTES: u64 = 256 * 1024 * 1024;
 pub const PROVIDER_BYTES: u64 = 512 * 1024 * 1024;
+pub const ATTACHMENT_DIR: &str = "/home/codewire/.cache/codewire/agent-attachments";
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 4;
+pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
+
+pub fn attachment_extension(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+pub fn attachment_media_type_for_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+pub fn valid_attachment_filename(filename: &str, media_type: &str) -> bool {
+    let Some(expected_ext) = attachment_extension(media_type) else {
+        return false;
+    };
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    ext == expected_ext && valid_uuid(stem)
+}
+
+pub fn valid_attachment_name(name: &str) -> bool {
+    name.len() <= MAX_ATTACHMENT_NAME_BYTES
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.chars().any(char::is_control)
+}
+
+pub fn valid_attachment_path(path: &str, media_type: &str) -> bool {
+    let Some(filename) = path
+        .strip_prefix(ATTACHMENT_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    valid_attachment_filename(filename, media_type)
+}
+
+pub fn valid_attachment(attachment: &v1::PlatformManagedAttachment) -> bool {
+    valid_attachment_path(&attachment.path, &attachment.media_type)
+        && valid_attachment_name(&attachment.name)
+}
+
+fn valid_attachments(items: &[v1::PlatformManagedAttachment]) -> bool {
+    items.len() <= MAX_ATTACHMENTS_PER_MESSAGE && items.iter().all(valid_attachment)
+}
+
+fn message_text(s: &str, attachments: &[v1::PlatformManagedAttachment]) -> bool {
+    if attachments.is_empty() {
+        text(s)
+    } else {
+        s.len() <= TEXT_BYTES && !s.contains('\0')
+    }
+}
 
 pub fn valid_uuid(s: &str) -> bool {
     s.len() == 36
@@ -167,6 +252,13 @@ pub fn validate_mutation(r: &v1::PlatformManagedMutationRequest) -> Result<(), &
             } else {
                 valid_session(&l.parent_session_id) && l.expected_parent_launch_generation > 0
             };
+            let prompt_ok = if l.attachments.is_empty() {
+                l.prompt.as_ref().is_none_or(|p| text(p))
+            } else {
+                l.prompt
+                    .as_ref()
+                    .is_some_and(|p| message_text(p, &l.attachments))
+            };
             if agent_name(a).is_none()
                 || !valid_provider_version(&l.expected_provider_version)
                 || !hash(&l.expected_provider_sha256)
@@ -175,7 +267,8 @@ pub fn validate_mutation(r: &v1::PlatformManagedMutationRequest) -> Result<(), &
                 || l.effort.as_ref().is_some_and(|e| !token(e, 128))
                 || !crate::valid_session_name(&l.name)
                 || !parent
-                || l.prompt.as_ref().is_some_and(|p| !text(p))
+                || !valid_attachments(&l.attachments)
+                || !prompt_ok
                 || l.working_dir.len() > 4096
                 || l.working_dir.contains('\0')
                 || l.working_dir.chars().any(char::is_control)
@@ -224,28 +317,33 @@ pub fn validate_mutation(r: &v1::PlatformManagedMutationRequest) -> Result<(), &
             }
             let valid = match A::try_from(c.action) {
                 Ok(A::Message) => {
-                    text(&c.text)
+                    valid_attachments(&c.attachments)
+                        && message_text(&c.text, &c.attachments)
                         && c.expected_turn_id.is_none()
                         && c.expected_active_message_id.is_none()
                 }
                 Ok(A::Steer) => {
-                    text(&c.text)
+                    valid_attachments(&c.attachments)
+                        && message_text(&c.text, &c.attachments)
                         && c.expected_turn_id.is_some()
                         && c.expected_active_message_id.is_some()
                 }
                 Ok(A::Interrupt) => {
                     c.text.is_empty()
+                        && c.attachments.is_empty()
                         && c.reply_to.is_none()
                         && c.expected_active_message_id.is_some()
                 }
                 Ok(A::Stop | A::Restart | A::Resume | A::Continue) => {
                     c.text.is_empty()
+                        && c.attachments.is_empty()
                         && c.reply_to.is_none()
                         && c.expected_turn_id.is_none()
                         && c.expected_active_message_id.is_none()
                 }
                 Ok(A::CancelQueued | A::Fork) => {
                     token(&c.text, 128)
+                        && c.attachments.is_empty()
                         && c.reply_to.is_none()
                         && c.expected_turn_id.is_none()
                         && c.expected_active_message_id.is_none()
@@ -684,5 +782,94 @@ mod tests {
             linked,
             platform_managed_request_fingerprint(&request).unwrap()
         );
+    }
+
+    #[test]
+    fn platform_wire_attachments_enforce_confinement_count_and_image_only_messages() {
+        let valid_item = v1::PlatformManagedAttachment {
+            path: format!("{ATTACHMENT_DIR}/00000000-0000-4000-8000-0000000000aa.png"),
+            media_type: "image/png".into(),
+            name: "screen.png".into(),
+        };
+        assert!(valid_attachment(&valid_item));
+        assert_eq!(
+            sniff_image_media_type(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_media_type(b"\xff\xd8\xff\xe0"),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_media_type(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(sniff_image_media_type(b"RIFF1234WEBP"), Some("image/webp"));
+        assert_eq!(sniff_image_media_type(b"<svg></svg>"), None);
+
+        for bad in [
+            v1::PlatformManagedAttachment {
+                path: "/home/codewire/.ssh/id_rsa".into(),
+                media_type: "image/png".into(),
+                name: "x.png".into(),
+            },
+            v1::PlatformManagedAttachment {
+                path: format!("{ATTACHMENT_DIR}/../00000000-0000-4000-8000-0000000000aa.png"),
+                media_type: "image/png".into(),
+                name: "x.png".into(),
+            },
+            v1::PlatformManagedAttachment {
+                path: format!("{ATTACHMENT_DIR}/00000000-0000-4000-8000-0000000000aa.jpg"),
+                media_type: "image/png".into(),
+                name: "x.png".into(),
+            },
+            v1::PlatformManagedAttachment {
+                path: format!("{ATTACHMENT_DIR}/00000000-0000-4000-8000-0000000000aa.png"),
+                media_type: "image/svg+xml".into(),
+                name: "x.svg".into(),
+            },
+            v1::PlatformManagedAttachment {
+                path: format!("{ATTACHMENT_DIR}/00000000-0000-4000-8000-0000000000aa.png"),
+                media_type: "image/png".into(),
+                name: "../escape.png".into(),
+            },
+        ] {
+            assert!(!valid_attachment(&bad), "{bad:?}");
+        }
+
+        // Image-only message is allowed with empty text, and changes fingerprint.
+        let mut req = request();
+        let fp_text = platform_managed_request_fingerprint(&req).unwrap();
+        let Some(v1::platform_managed_mutation_request::Operation::Control(control)) =
+            &mut req.operation
+        else {
+            panic!()
+        };
+        control.text.clear();
+        assert!(validate_mutation(&req).is_err());
+        let Some(v1::platform_managed_mutation_request::Operation::Control(control)) =
+            &mut req.operation
+        else {
+            panic!()
+        };
+        control.attachments = vec![valid_item.clone()];
+        assert!(validate_mutation(&req).is_ok());
+        assert_ne!(fp_text, platform_managed_request_fingerprint(&req).unwrap());
+
+        // More than MAX_ATTACHMENTS_PER_MESSAGE is refused.
+        let Some(v1::platform_managed_mutation_request::Operation::Control(control)) =
+            &mut req.operation
+        else {
+            panic!()
+        };
+        control.attachments = vec![valid_item.clone(); MAX_ATTACHMENTS_PER_MESSAGE + 1];
+        assert!(validate_mutation(&req).is_err());
+
+        // Stop with attachments is refused.
+        let Some(v1::platform_managed_mutation_request::Operation::Control(control)) =
+            &mut req.operation
+        else {
+            panic!()
+        };
+        control.action = v1::PlatformManagedAction::Stop as i32;
+        control.attachments = vec![valid_item];
+        assert!(validate_mutation(&req).is_err());
     }
 }

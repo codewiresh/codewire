@@ -1485,8 +1485,9 @@
       const triggerEffort = panel.querySelector("[data-agent-trigger-effort]");
       const tabIcon = item.querySelector("[data-agent-tab-icon]");
       const tabLabelEl = item.querySelector("[data-agent-tab-label]");
-      const projectBtn = panel.querySelector("[data-agent-project]");
-      const projectLabel = panel.querySelector("[data-agent-project-label]");
+      const attachBtn = panel.querySelector("[data-agent-attach]");
+      const fileInput = panel.querySelector("[data-agent-file-input]");
+      const attachmentsList = panel.querySelector("[data-agent-attachments]");
       const menuRoot = panel.querySelector("[data-agent-menu-root]");
       const l1 = panel.querySelector("[data-agent-menu-l1]");
       const l1Model = panel.querySelector("[data-agent-l1-model]");
@@ -1494,10 +1495,12 @@
       const l2 = panel.querySelector("[data-agent-menu-l2]");
       const anchor = panel.querySelector("[data-agent-popover-anchor]");
       const basePrefix = `/${encodeURIComponent(slug || "")}/${encodeURIComponent(environment || "")}`;
+      const MAX_ATTACHMENTS = 4;
+      const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+      const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
       let selectedAgentId = agentCatalog[0].id;
       let selectedModelId = agentCatalog[0].models[0].id;
       let selectedEffort = agentEfforts[0];
-      let workingDir = projectLabel?.textContent?.trim() || "/workspace";
       let menuOpen = false;
       let activeL1 = null;
       let hoveredAgentId = null;
@@ -1508,6 +1511,8 @@
       let stickToBottom = true;
       let lastScrollTop = 0;
       let queuedItems = [];
+      let pendingAttachments = [];
+      let dragDepth = 0;
       const turnsByMessage = new Map();
       const userBubblesByKey = new Map();
 
@@ -1645,9 +1650,182 @@
         scrollToBottom(false);
       }
 
+      function attachmentPreviewUrl(attachment) {
+        if (!attachment) return "";
+        if (typeof attachment.previewUrl === "string" && attachment.previewUrl) return attachment.previewUrl;
+        if (typeof attachment.serverPreviewUrl === "string" && attachment.serverPreviewUrl) return attachment.serverPreviewUrl;
+        const rawPath = String(attachment.path || "");
+        const filename = rawPath.split("/").pop() || "";
+        if (!/^[0-9a-f-]{36}\.(png|jpg|webp|gif)$/.test(filename)) return "";
+        return `${basePrefix}/_fragments/agents/attachments/${encodeURIComponent(filename)}`;
+      }
+
+      function renderAttachments() {
+        if (!attachmentsList) return;
+        attachmentsList.replaceChildren();
+        if (!pendingAttachments.length) {
+          attachmentsList.hidden = true;
+          if (attachBtn) attachBtn.disabled = false;
+          return;
+        }
+        for (const item of pendingAttachments) {
+          const li = document.createElement("li");
+          li.className = "cw-agent-attachment";
+          li.dataset.attachmentId = item.id;
+          if (item.uploading) li.dataset.uploading = "true";
+          const img = document.createElement("img");
+          img.className = "cw-agent-attachment-thumb";
+          img.src = item.previewUrl || item.serverPreviewUrl || "";
+          img.alt = item.name || "Attached image";
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "cw-agent-attachment-remove";
+          removeBtn.setAttribute("aria-label", `Remove ${item.name || "image"}`);
+          removeBtn.title = `Remove ${item.name || "image"}`;
+          removeBtn.append(spriteIcon(iconsBase, "icon-close"));
+          removeBtn.addEventListener("click", () => {
+            pendingAttachments = pendingAttachments.filter((entry) => entry.id !== item.id);
+            renderAttachments();
+            syncBusyControls();
+          });
+          li.append(img, removeBtn);
+          attachmentsList.append(li);
+        }
+        attachmentsList.hidden = false;
+        if (attachBtn) attachBtn.disabled = pendingAttachments.length >= MAX_ATTACHMENTS;
+      }
+
+      function readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("read-failed"));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function stageAttachmentFile(file) {
+        const type = String(file?.type || "").toLowerCase();
+        if (!ALLOWED_IMAGE_TYPES.has(type)) {
+          showNote("Only PNG, JPEG, WebP, and GIF images are supported.", "danger");
+          return;
+        }
+        if (file.size <= 0) {
+          showNote("That image file is empty.", "danger");
+          return;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          showNote("Images must be 5 MB or smaller.", "danger");
+          return;
+        }
+        if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+          showNote(`You can attach up to ${MAX_ATTACHMENTS} images per message.`, "danger");
+          return;
+        }
+        clearNote();
+        let dataUrl;
+        try {
+          dataUrl = await readFileAsDataUrl(file);
+        } catch {
+          showNote("Could not read that image file. Try again.", "danger");
+          return;
+        }
+        const comma = dataUrl.indexOf(",");
+        if (comma < 0 || !dataUrl.startsWith("data:")) {
+          showNote("Could not read that image file. Try again.", "danger");
+          return;
+        }
+        const base64Data = dataUrl.slice(comma + 1);
+        const entry = {
+          id: clientUuid(),
+          name: file.name || "image.png",
+          mediaType: type,
+          previewUrl: dataUrl,
+          serverPreviewUrl: "",
+          path: "",
+          uploading: true,
+        };
+        pendingAttachments = [...pendingAttachments, entry];
+        renderAttachments();
+        syncBusyControls();
+
+        try {
+          const accountId = await ensureAgentAccount();
+          if (tab.disposed || !pendingAttachments.some((item) => item.id === entry.id)) return;
+          if (!accountId) {
+            pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
+            renderAttachments();
+            showNote("Session identity is still loading. Refresh the page and try again.", "danger");
+            return;
+          }
+          const response = await fetch(`${basePrefix}/_actions/agents/attachments`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              _csrf: csrf || "",
+              account_id: accountId,
+              name: entry.name,
+              data: base64Data,
+            }),
+          });
+          if (tab.disposed || !pendingAttachments.some((item) => item.id === entry.id)) return;
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok || !payload?.path || !payload?.mediaType) {
+            pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
+            renderAttachments();
+            const reason = payload?.error || payload?.reason;
+            const errorText = reason === "unsupported-image-type"
+              ? "Only PNG, JPEG, WebP, and GIF images are supported."
+              : reason === "attachment-too-large"
+                ? "Images must be 5 MB or smaller."
+                : reason === "agent-chat-disabled"
+                  ? "Agent chat is not enabled for this organization."
+                  : "Could not upload that image right now. Try again.";
+            showNote(errorText, "danger");
+            return;
+          }
+          pendingAttachments = pendingAttachments.map((item) =>
+            item.id === entry.id
+              ? {
+                  ...item,
+                  path: payload.path,
+                  mediaType: payload.mediaType,
+                  name: payload.name || item.name,
+                  serverPreviewUrl: payload.previewUrl || "",
+                  uploading: false,
+                }
+              : item,
+          );
+          renderAttachments();
+        } catch {
+          if (!tab.disposed) {
+            pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
+            renderAttachments();
+            showNote("Could not upload that image right now. Try again.", "danger");
+          }
+        } finally {
+          syncBusyControls();
+        }
+      }
+
+      function addAttachmentFiles(fileList) {
+        const files = Array.from(fileList || []).filter(Boolean);
+        if (!files.length) return;
+        for (const file of files) {
+          if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+            showNote(`You can attach up to ${MAX_ATTACHMENTS} images per message.`, "danger");
+            break;
+          }
+          void stageAttachmentFile(file);
+        }
+      }
+
       function canSubmit() {
         const hasText = input.value.trim().length > 0;
-        if (!hasText || submitting) return false;
+        const hasUploading = pendingAttachments.some((item) => item.uploading);
+        const hasReadyAttachments = pendingAttachments.some((item) => !item.uploading && item.path);
+        if ((!hasText && !hasReadyAttachments) || hasUploading || submitting) return false;
         if (tab.busy && !tab.agentSession?.steer && !tab.agentSession?.queueFollowUps) return false;
         return true;
       }
@@ -1662,13 +1840,11 @@
 
       function lockSessionContext() {
         if (trigger) trigger.disabled = true;
-        if (projectBtn) projectBtn.disabled = true;
         closeMenu(false);
       }
 
       function unlockSessionContext() {
         if (trigger) trigger.disabled = false;
-        if (projectBtn) projectBtn.disabled = false;
       }
 
       function activateThreadView() {
@@ -1677,14 +1853,39 @@
       }
 
       function appendUserMessage(text, opts = {}) {
-        const { key = null, pending = false, smooth = false } = opts;
+        const { key = null, pending = false, smooth = false, attachments = [] } = opts;
         activateThreadView();
-        const bubble = document.createElement("p");
-        bubble.className = "cw-agent-turn-user";
-        bubble.textContent = text;
+        const validAttachments = Array.isArray(attachments)
+          ? attachments.filter((item) => attachmentPreviewUrl(item))
+          : [];
+        let bubble;
+        if (validAttachments.length > 0) {
+          bubble = document.createElement("div");
+          bubble.className = "cw-agent-turn-user";
+          const gallery = document.createElement("div");
+          gallery.className = "cw-agent-turn-user-images";
+          for (const item of validAttachments) {
+            const img = document.createElement("img");
+            img.className = "cw-agent-turn-user-image";
+            img.src = attachmentPreviewUrl(item);
+            img.alt = item.name || "Attached image";
+            gallery.append(img);
+          }
+          bubble.append(gallery);
+          if (text) {
+            const p = document.createElement("p");
+            p.className = "cw-agent-turn-user-text";
+            p.textContent = text;
+            bubble.append(p);
+          }
+        } else {
+          bubble = document.createElement("p");
+          bubble.className = "cw-agent-turn-user";
+          bubble.textContent = text;
+        }
         if (pending) bubble.dataset.pending = "true";
         threadInner?.append(bubble);
-        const entry = { el: bubble, text, pending, actionsEl: null };
+        const entry = { el: bubble, text, attachments: validAttachments, pending, actionsEl: null };
         if (key) userBubblesByKey.set(String(key), entry);
         stickToBottom = true;
         scrollToBottom(smooth);
@@ -2162,7 +2363,7 @@
           launchGeneration: session.launchGeneration || 1,
           agentId: inferredAgentId,
           agentName: session.name || "Agent",
-          workingDir: session.workingDir || workingDir,
+          workingDir: session.workingDir || "",
           steer: inferredAgentId === "codex",
           interrupt: true,
           durable: inferredAgentId === "pi",
@@ -2170,13 +2371,15 @@
         };
         selectedAgentId = inferredAgentId;
         syncTrigger();
-        if (projectLabel) projectLabel.textContent = tab.agentSession.workingDir;
         lockSessionContext();
         activateThreadView();
         const data = await fetchAgentThread();
         if (data && !tab.disposed) {
           for (const msg of data.messages || []) {
-            if (msg.text) appendUserMessage(msg.text, { key: msg.id || null });
+            const msgAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+            if (msg.text || msgAttachments.length > 0) {
+              appendUserMessage(msg.text || "", { key: msg.id || null, attachments: msgAttachments });
+            }
             const terminal = TERMINAL_AGENT_STATES.has(msg.state);
             if (msg.result || msg.error || terminal) {
               const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
@@ -2404,9 +2607,61 @@
         syncBusyControls();
         clearNote();
       });
+      attachBtn?.addEventListener("click", () => {
+        if (!fileInput || attachBtn.disabled) return;
+        fileInput.value = "";
+        fileInput.click();
+      });
+      fileInput?.addEventListener("change", () => {
+        if (fileInput.files?.length) addAttachmentFiles(fileInput.files);
+        fileInput.value = "";
+      });
+      input.addEventListener("paste", (event) => {
+        const dt = event.clipboardData;
+        if (!dt) return;
+        const images = [];
+        for (const item of Array.from(dt.items || [])) {
+          if (item.kind === "file" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) images.push(file);
+          }
+        }
+        if (!images.length) return;
+        const plainText = dt.getData("text/plain");
+        if (!plainText) event.preventDefault();
+        addAttachmentFiles(images);
+      });
+      form.addEventListener("dragenter", (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault();
+        dragDepth += 1;
+        form.dataset.dragOver = "true";
+      });
+      form.addEventListener("dragover", (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+        form.dataset.dragOver = "true";
+      });
+      form.addEventListener("dragleave", () => {
+        if (dragDepth > 0) dragDepth -= 1;
+        if (dragDepth === 0) delete form.dataset.dragOver;
+      });
+      form.addEventListener("drop", (event) => {
+        const files = event.dataTransfer?.files;
+        dragDepth = 0;
+        delete form.dataset.dragOver;
+        if (!files?.length) return;
+        event.preventDefault();
+        addAttachmentFiles(files);
+      });
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
           event.preventDefault();
+          if (pendingAttachments.some((item) => item.uploading)) {
+            showNote("Finishing image upload…", "status");
+            return;
+          }
           if (canSubmit()) form.requestSubmit();
         }
       });
@@ -2447,7 +2702,7 @@
           syncBusyControls();
         }
       });
-      function markUserBubbleFailed(userEntry, failedText) {
+      function markUserBubbleFailed(userEntry, failedText, failedAttachments = []) {
         userEntry.pending = false;
         delete userEntry.el.dataset.pending;
         userEntry.el.dataset.state = "failed";
@@ -2462,17 +2717,30 @@
         retryBtn.addEventListener("click", () => {
           userEntry.el.remove();
           actions.remove();
-          void submitPrompt(failedText);
+          void submitPrompt(failedText, failedAttachments);
         });
         actions.append(statusLabel, retryBtn);
         userEntry.el.insertAdjacentElement("afterend", actions);
         userEntry.actionsEl = actions;
         scrollThreadIfNearBottom();
       }
-      async function submitPrompt(rawPrompt) {
+      async function submitPrompt(rawPrompt, explicitAttachments = null) {
         const promptText = String(rawPrompt || "").trim();
-        if (!promptText || submitting) return;
+        const readyAttachments = Array.isArray(explicitAttachments)
+          ? explicitAttachments.slice()
+          : pendingAttachments.filter((item) => !item.uploading && item.path);
+        const hasUploading = !Array.isArray(explicitAttachments) && pendingAttachments.some((item) => item.uploading);
+        if (hasUploading) {
+          showNote("Finishing image upload…", "status");
+          return;
+        }
+        if ((!promptText && readyAttachments.length === 0) || submitting) return;
         if (tab.busy && !tab.agentSession?.steer && !tab.agentSession?.queueFollowUps) return;
+        const wireAttachments = readyAttachments.map((item) => ({
+          path: item.path,
+          media_type: item.mediaType || item.media_type,
+          name: item.name || "",
+        }));
         const agent = currentAgent();
         const model = currentModel();
         const isLaunch = !tab.agentSession;
@@ -2494,48 +2762,60 @@
           input.value = "";
           resetComposerHeight();
         }
+        if (!Array.isArray(explicitAttachments) && readyAttachments.length > 0) {
+          const usedIds = new Set(readyAttachments.map((item) => item.id));
+          pendingAttachments = pendingAttachments.filter((item) => !usedIds.has(item.id));
+          renderAttachments();
+        }
         input.focus({ preventScroll: true });
         if (isQueueFollowUp) {
-          queuedItems = [...queuedItems, { id: requestId, requestId, text: promptText, pending: true }];
+          const queueLabel = promptText || `${readyAttachments.length} ${readyAttachments.length === 1 ? "image" : "images"}`;
+          queuedItems = [...queuedItems, { id: requestId, requestId, text: queueLabel, pending: true }];
           renderQueue();
           syncBusyControls();
+          const restoreQueuedComposer = () => {
+            if (input.value.trim().length === 0 && promptText) {
+              input.value = promptText;
+              resizeComposer();
+            }
+            if (readyAttachments.length > 0 && pendingAttachments.length + readyAttachments.length <= MAX_ATTACHMENTS) {
+              pendingAttachments = [...readyAttachments, ...pendingAttachments];
+              renderAttachments();
+            }
+          };
           try {
             const accountId = await ensureAgentAccount();
             if (tab.disposed) return;
             if (!accountId) {
               queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
               renderQueue();
-              if (input.value.trim().length === 0) {
-                input.value = promptText;
-                resizeComposer();
-              }
+              restoreQueuedComposer();
               showNote("Session identity is still loading. Refresh the page and try again.", "danger");
               return;
             }
+            const controlBody = {
+              _csrf: csrf || "",
+              account_id: accountId,
+              request_id: requestId,
+              action: "message",
+              session_id: tab.agentSession.sessionId,
+              driver_id: tab.agentSession.driverId,
+              launch_generation: tab.agentSession.launchGeneration,
+              text: promptText,
+            };
+            if (wireAttachments.length > 0) controlBody.attachments = wireAttachments;
             const response = await fetch(`${basePrefix}/_actions/agents/control`, {
               method: "POST",
               credentials: "same-origin",
               headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({
-                _csrf: csrf || "",
-                account_id: accountId,
-                request_id: requestId,
-                action: "message",
-                session_id: tab.agentSession.sessionId,
-                driver_id: tab.agentSession.driverId,
-                launch_generation: tab.agentSession.launchGeneration,
-                text: promptText,
-              }),
+              body: JSON.stringify(controlBody),
             });
             if (tab.disposed) return;
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || payload.phase === "rejected") {
               queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
               renderQueue();
-              if (input.value.trim().length === 0) {
-                input.value = promptText;
-                resizeComposer();
-              }
+              restoreQueuedComposer();
               showNote("Could not queue that follow-up message. Try again.", "danger");
               return;
             }
@@ -2549,10 +2829,7 @@
             if (!tab.disposed) {
               queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
               renderQueue();
-              if (input.value.trim().length === 0) {
-                input.value = promptText;
-                resizeComposer();
-              }
+              restoreQueuedComposer();
               showNote("Could not reach the Sandbox agent endpoint. Try again.", "danger");
             }
           } finally {
@@ -2562,10 +2839,15 @@
         }
         submitting = true;
         if (isLaunch) {
-          setTabTitle(promptText);
+          setTabTitle(promptText || readyAttachments[0]?.name || "Image prompt");
           lockSessionContext();
         }
-        const userEntry = appendUserMessage(promptText, { key: requestId, pending: true, smooth: true });
+        const userEntry = appendUserMessage(promptText, {
+          key: requestId,
+          pending: true,
+          smooth: true,
+          attachments: readyAttachments,
+        });
         let optimisticTurn = null;
         if (action !== "steer") {
           tab.busy = true;
@@ -2595,7 +2877,7 @@
             unlockSessionContext();
             restoreTabTitle(prevTabLabel);
           }
-          if (input.value.trim().length === 0) {
+          if (input.value.trim().length === 0 && pendingAttachments.length === 0) {
             userEntry.el.remove();
             userBubblesByKey.delete(requestId);
             if (isLaunch && (!threadInner || threadInner.childElementCount === 0)) {
@@ -2603,11 +2885,17 @@
               else delete panel.dataset.agentActive;
               if (thread) thread.hidden = prevThreadHidden;
             }
-            input.value = promptText;
-            resizeComposer();
+            if (promptText) {
+              input.value = promptText;
+              resizeComposer();
+            }
+            if (readyAttachments.length > 0) {
+              pendingAttachments = readyAttachments.slice();
+              renderAttachments();
+            }
             input.focus({ preventScroll: true });
           } else {
-            markUserBubbleFailed(userEntry, promptText);
+            markUserBubbleFailed(userEntry, promptText, readyAttachments);
           }
           showNote(errorMessage, "danger");
         }
@@ -2620,20 +2908,22 @@
             return;
           }
           if (isLaunch) {
+            const launchBody = {
+              _csrf: csrf || "",
+              account_id: accountId,
+              request_id: requestId,
+              agent: agent.id,
+              model: model?.id || agent.id,
+              effort: selectedEffort === "Default" ? null : selectedEffort.toLowerCase(),
+              working_dir: "",
+              prompt: promptText,
+            };
+            if (wireAttachments.length > 0) launchBody.attachments = wireAttachments;
             const response = await fetch(`${basePrefix}/_actions/agents/launch`, {
               method: "POST",
               credentials: "same-origin",
               headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({
-                _csrf: csrf || "",
-                account_id: accountId,
-                request_id: requestId,
-                agent: agent.id,
-                model: model?.id || agent.id,
-                effort: selectedEffort === "Default" ? null : selectedEffort.toLowerCase(),
-                working_dir: workingDir,
-                prompt: promptText,
-              }),
+              body: JSON.stringify(launchBody),
             });
             if (tab.disposed) return;
             const payload = await response.json().catch(() => ({}));
@@ -2653,7 +2943,7 @@
               launchGeneration: payload.launchGeneration || 1,
               agentId: agent.id,
               agentName: agent.name,
-              workingDir,
+              workingDir: payload.workingDir || "",
               steer: agent.id === "codex",
               interrupt: true,
               durable: agent.id === "pi",
@@ -2669,20 +2959,22 @@
             attachAgentStream(payload.sessionId);
             void fetchAgentInventory();
           } else {
+            const controlBody = {
+              _csrf: csrf || "",
+              account_id: accountId,
+              request_id: requestId,
+              action,
+              session_id: tab.agentSession.sessionId,
+              driver_id: tab.agentSession.driverId,
+              launch_generation: tab.agentSession.launchGeneration,
+              text: promptText,
+            };
+            if (wireAttachments.length > 0) controlBody.attachments = wireAttachments;
             const response = await fetch(`${basePrefix}/_actions/agents/control`, {
               method: "POST",
               credentials: "same-origin",
               headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({
-                _csrf: csrf || "",
-                account_id: accountId,
-                request_id: requestId,
-                action,
-                session_id: tab.agentSession.sessionId,
-                driver_id: tab.agentSession.driverId,
-                launch_generation: tab.agentSession.launchGeneration,
-                text: promptText,
-              }),
+              body: JSON.stringify(controlBody),
             });
             if (tab.disposed) return;
             const payload = await response.json().catch(() => ({}));

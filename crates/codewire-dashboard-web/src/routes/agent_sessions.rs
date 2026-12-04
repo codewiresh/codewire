@@ -38,8 +38,11 @@ use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use crate::{
     auth::{authenticated_identity, enforce_two_factor},
     error::{WebError, codewire_reason},
-    routes::terminal::canonical_environment_id,
-    routes::terminal_sessions::{failure, json as json_response, valid_action},
+    routes::{
+        agent_attachments::{AttachmentInput, validate_and_convert_attachments},
+        terminal::canonical_environment_id,
+        terminal_sessions::{failure, json as json_response, valid_action},
+    },
     security::canonical_cookie,
     state::AppState,
     transport::BrowserTransport,
@@ -57,10 +60,10 @@ const MAX_WORKING_DIR_BYTES: usize = 512;
 const MAX_MODEL_BYTES: usize = 128;
 const MAX_READ_MESSAGES: usize = 20;
 
-struct AgentContext {
-    account_id: String,
-    org_id: String,
-    cookie: HeaderValue,
+pub(super) struct AgentContext {
+    pub(super) account_id: String,
+    pub(super) org_id: String,
+    pub(super) cookie: HeaderValue,
 }
 
 #[derive(Serialize)]
@@ -126,8 +129,12 @@ pub(super) struct LaunchAgentBody {
     model: String,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
     working_dir: String,
+    #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
     #[serde(default)]
     name: Option<String>,
 }
@@ -145,6 +152,8 @@ pub(super) struct ControlAgentBody {
     launch_generation: u64,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
 }
 
 #[derive(Deserialize)]
@@ -169,7 +178,7 @@ fn web_failure(error: WebError) -> Response {
     }
 }
 
-fn connect_failure(error: ConnectError, mutation: bool) -> Response {
+pub(super) fn connect_failure(error: ConnectError, mutation: bool) -> Response {
     match error.code {
         ErrorCode::Unauthenticated => failure(StatusCode::UNAUTHORIZED, "sign-in-required"),
         ErrorCode::PermissionDenied => failure(StatusCode::FORBIDDEN, "not-authorized"),
@@ -203,10 +212,10 @@ fn valid_session_id(value: &str) -> bool {
 }
 
 fn valid_working_dir(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_WORKING_DIR_BYTES
-        && value.starts_with('/')
-        && !value.chars().any(char::is_control)
+    value.is_empty()
+        || (value.len() <= MAX_WORKING_DIR_BYTES
+            && value.starts_with('/')
+            && !value.chars().any(char::is_control))
 }
 
 fn valid_model_token(value: &str) -> bool {
@@ -288,7 +297,7 @@ fn session_state_name(state: i32) -> &'static str {
 }
 
 #[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
-async fn context(
+pub(super) async fn context(
     state: &AppState,
     headers: &HeaderMap,
     slug: &str,
@@ -455,10 +464,13 @@ pub(super) async fn launch(
     let Some(agent) = parse_agent_kind(&body.agent) else {
         return failure(StatusCode::BAD_REQUEST, "unsupported-agent");
     };
+    let Ok(attachments) = validate_and_convert_attachments(&body.attachments) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid-request");
+    };
     if !canonical_environment_id(&body.request_id)
         || !valid_model_token(&body.model)
         || !valid_working_dir(&body.working_dir)
-        || body.prompt.trim().is_empty()
+        || (attachments.is_empty() && body.prompt.trim().is_empty())
         || body.prompt.len() > MAX_PROMPT_BYTES
         || body.prompt.contains('\0')
     {
@@ -516,6 +528,7 @@ pub(super) async fn launch(
                 working_dir: body.working_dir,
                 name,
                 prompt: Some(body.prompt),
+                attachments,
                 expected_provider_sha256: support.provider_sha256.clone(),
                 expected_provider_size: support.provider_size,
                 expected_provider_version: support.provider_version.clone(),
@@ -559,6 +572,13 @@ pub(super) async fn control(
     let Some(action) = parse_agent_action(&body.action) else {
         return failure(StatusCode::BAD_REQUEST, "invalid-request");
     };
+    let Ok(attachments) = validate_and_convert_attachments(&body.attachments) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid-request");
+    };
+    let allows_attachments = matches!(
+        action,
+        EnvironmentAgentAction::Message | EnvironmentAgentAction::Steer
+    );
     let needs_text = matches!(
         action,
         EnvironmentAgentAction::Message
@@ -572,7 +592,10 @@ pub(super) async fn control(
         || body.launch_generation == 0
         || body.text.len() > MAX_PROMPT_BYTES
         || body.text.contains('\0')
-        || (needs_text && body.text.trim().is_empty())
+        || (!allows_attachments && !attachments.is_empty())
+        || (needs_text
+            && body.text.trim().is_empty()
+            && (!allows_attachments || attachments.is_empty()))
     {
         return failure(StatusCode::BAD_REQUEST, "invalid-request");
     }
@@ -610,6 +633,7 @@ pub(super) async fn control(
                 driver_id: body.driver_id,
                 expected_launch_generation: body.launch_generation,
                 text: body.text,
+                attachments,
                 ..Default::default()
             }),
         )),
@@ -1196,6 +1220,7 @@ mod tests {
         assert_eq!(normalize_effort(Some("High")), Ok(Some("high".into())));
         assert_eq!(normalize_effort(Some("xhigh")), Ok(Some("xhigh".into())));
         assert!(normalize_effort(Some("turbo")).is_err());
+        assert!(valid_working_dir(""));
         assert!(valid_working_dir("/workspace"));
         assert!(!valid_working_dir("relative/path"));
         assert!(!valid_working_dir("/workspace\nrm -rf /"));

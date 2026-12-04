@@ -905,6 +905,11 @@ message PlatformManagedInfoResponse {
   string support_image_version = 7;
   repeated PlatformManagedAgentSupport agents = 8;
 }
+message PlatformManagedAttachment {
+  string path = 1;
+  string media_type = 2;
+  string name = 3;
+}
 message PlatformManagedLaunch {
   PlatformManagedAgent agent = 1;
   string model = 2;
@@ -918,6 +923,7 @@ message PlatformManagedLaunch {
   bytes expected_provider_sha256 = 9;
   uint64 expected_provider_size = 10;
   string expected_provider_version = 11;
+  repeated PlatformManagedAttachment attachments = 12;
 }
 message PlatformManagedControl {
   PlatformManagedAction action = 1;
@@ -939,6 +945,7 @@ message PlatformManagedControl {
   bytes expected_provider_sha256 = 12;
   uint64 expected_provider_size = 13;
   string expected_provider_version = 14;
+  repeated PlatformManagedAttachment attachments = 15;
 }
 message PlatformManagedMutationRequest {
   string request_id = 1; //canonical nonnil UUID; unique target owner

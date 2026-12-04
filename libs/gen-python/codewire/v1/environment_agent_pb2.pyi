@@ -117,8 +117,18 @@ class GetEnvironmentAgentInfoResponse(_message.Message):
     agents: _containers.RepeatedCompositeFieldContainer[EnvironmentAgentSupport]
     def __init__(self, scope: _Optional[_Union[EnvironmentAgentScope, _Mapping]] = ..., support_image_version: _Optional[str] = ..., agents: _Optional[_Iterable[_Union[EnvironmentAgentSupport, _Mapping]]] = ...) -> None: ...
 
+class EnvironmentAgentAttachment(_message.Message):
+    __slots__ = ("path", "media_type", "name")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    MEDIA_TYPE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    media_type: str
+    name: str
+    def __init__(self, path: _Optional[str] = ..., media_type: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
+
 class EnvironmentAgentLaunch(_message.Message):
-    __slots__ = ("agent", "model", "effort", "working_dir", "name", "prompt", "parent_session_id", "expected_parent_launch_generation", "expected_provider_sha256", "expected_provider_size", "expected_provider_version")
+    __slots__ = ("agent", "model", "effort", "working_dir", "name", "prompt", "parent_session_id", "expected_parent_launch_generation", "expected_provider_sha256", "expected_provider_size", "expected_provider_version", "attachments")
     AGENT_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     EFFORT_FIELD_NUMBER: _ClassVar[int]
@@ -130,6 +140,7 @@ class EnvironmentAgentLaunch(_message.Message):
     EXPECTED_PROVIDER_SHA256_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_PROVIDER_SIZE_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_PROVIDER_VERSION_FIELD_NUMBER: _ClassVar[int]
+    ATTACHMENTS_FIELD_NUMBER: _ClassVar[int]
     agent: EnvironmentAgentKind
     model: str
     effort: str
@@ -141,10 +152,11 @@ class EnvironmentAgentLaunch(_message.Message):
     expected_provider_sha256: bytes
     expected_provider_size: int
     expected_provider_version: str
-    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., model: _Optional[str] = ..., effort: _Optional[str] = ..., working_dir: _Optional[str] = ..., name: _Optional[str] = ..., prompt: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., expected_parent_launch_generation: _Optional[int] = ..., expected_provider_sha256: _Optional[bytes] = ..., expected_provider_size: _Optional[int] = ..., expected_provider_version: _Optional[str] = ...) -> None: ...
+    attachments: _containers.RepeatedCompositeFieldContainer[EnvironmentAgentAttachment]
+    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., model: _Optional[str] = ..., effort: _Optional[str] = ..., working_dir: _Optional[str] = ..., name: _Optional[str] = ..., prompt: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., expected_parent_launch_generation: _Optional[int] = ..., expected_provider_sha256: _Optional[bytes] = ..., expected_provider_size: _Optional[int] = ..., expected_provider_version: _Optional[str] = ..., attachments: _Optional[_Iterable[_Union[EnvironmentAgentAttachment, _Mapping]]] = ...) -> None: ...
 
 class EnvironmentAgentControl(_message.Message):
-    __slots__ = ("action", "session_id", "driver_id", "expected_launch_generation", "text", "reply_to", "expected_turn_id", "expected_active_message_id", "cleanup_of_request_id")
+    __slots__ = ("action", "session_id", "driver_id", "expected_launch_generation", "text", "reply_to", "expected_turn_id", "expected_active_message_id", "cleanup_of_request_id", "attachments")
     ACTION_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     DRIVER_ID_FIELD_NUMBER: _ClassVar[int]
@@ -154,6 +166,7 @@ class EnvironmentAgentControl(_message.Message):
     EXPECTED_TURN_ID_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_ACTIVE_MESSAGE_ID_FIELD_NUMBER: _ClassVar[int]
     CLEANUP_OF_REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    ATTACHMENTS_FIELD_NUMBER: _ClassVar[int]
     action: EnvironmentAgentAction
     session_id: str
     driver_id: str
@@ -163,7 +176,8 @@ class EnvironmentAgentControl(_message.Message):
     expected_turn_id: str
     expected_active_message_id: str
     cleanup_of_request_id: str
-    def __init__(self, action: _Optional[_Union[EnvironmentAgentAction, str]] = ..., session_id: _Optional[str] = ..., driver_id: _Optional[str] = ..., expected_launch_generation: _Optional[int] = ..., text: _Optional[str] = ..., reply_to: _Optional[str] = ..., expected_turn_id: _Optional[str] = ..., expected_active_message_id: _Optional[str] = ..., cleanup_of_request_id: _Optional[str] = ...) -> None: ...
+    attachments: _containers.RepeatedCompositeFieldContainer[EnvironmentAgentAttachment]
+    def __init__(self, action: _Optional[_Union[EnvironmentAgentAction, str]] = ..., session_id: _Optional[str] = ..., driver_id: _Optional[str] = ..., expected_launch_generation: _Optional[int] = ..., text: _Optional[str] = ..., reply_to: _Optional[str] = ..., expected_turn_id: _Optional[str] = ..., expected_active_message_id: _Optional[str] = ..., cleanup_of_request_id: _Optional[str] = ..., attachments: _Optional[_Iterable[_Union[EnvironmentAgentAttachment, _Mapping]]] = ...) -> None: ...
 
 class MutateEnvironmentAgentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "request_id", "expected_scope", "launch", "control")
