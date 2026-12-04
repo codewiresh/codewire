@@ -102,6 +102,7 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
   - uploading feedback while staging and inline error recovery on unsupported file type, > 5 MiB file, > 4 images, or upload network failure;
   - sending a prompt with text + image(s) and an image-only prompt (empty text) on both launch and follow-up turns across Antigravity (`agy`), Claude Code, Codex, and Pi Durable;
   - reattaching or reloading a session and observing attached image thumbnails rendered in user turns from `/_fragments/agents/attachments/{filename}`;
+  - attempting to attach or send an image on a Sandbox whose daemon/runtime (or Pi `codewire-pi-durable`) predates image attachment support (`attachments: false` in `GetEnvironmentAgentInfoResponse`): composer refuses inline with a recreate/switch-agent hint, and BFF/orchestration fail closed (`409 agent-attachments-unsupported` / `PLATFORM_AGENT_ATTACHMENTS_UNSUPPORTED`) instead of silently dropping unknown protobuf fields;
   - calling `/_actions/agents/attachments` or `/_fragments/agents/attachments/{filename}` when `organization.agent_chat` is `false` (returns `403 agent-chat-disabled`) or with a non-image payload / non-canonical filename (returns `400`).
 - **Driving it:**
   1. Open an Agent tab on a running Sandbox with `agent_chat` enabled.
@@ -110,13 +111,15 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
   4. Attach a PNG screenshot, leave or fill the prompt text, and send. Verify the user message bubble renders the attached image thumbnail and the agent describes the image accurately on the first turn without calling an extra file-read tool.
   5. Send a follow-up turn with an image attached, then close and reattach the Agent tab from `Running in this Sandbox`; verify both user turns display their image thumbnails via `GET /_fragments/agents/attachments/{filename}`.
   6. Try attaching a non-image file (or an SVG/text file renamed `.png`) and a > 5 MiB file; verify an inline danger alert explains why it was refused without breaking the composer.
+  7. On a Sandbox whose agent inventory reports `attachments: false` (older `pod-runtime` / daemon, or older `workspace-disk` for Pi), try attaching an image via `+`, paste, or drag-and-drop; verify an inline alert tells the user to recreate the Sandbox or switch agents and no silent text-only turn is sent.
 - **Proof:**
+  - `PlatformManagedAgentSupport.attachments` and `EnvironmentAgentSupport.attachments` advertise per-agent multimodal support (defaulting to `false` on older daemons and `false` for Pi until `codewire-pi-durable` supports `attachments`); orchestration refuses `Launch` and `Control` requests carrying attachments with `FAILED_PRECONDITION` (`PLATFORM_AGENT_ATTACHMENTS_UNSUPPORTED`) and the BFF returns `409 agent-attachments-unsupported` whenever the target runtime does not advertise support;
   - `POST /_actions/agents/attachments` enforces same-origin, CSRF, 2FA, `organization.agent_chat`, magic-byte sniffing (PNG/JPEG/WebP/GIF only), and a 5 MiB cap before staging to `/home/codewire/.cache/codewire/agent-attachments/<uuid>.<ext>` via `FileService::WriteFiles` (never polluting `/workspace`);
   - `EnvironmentAgentLaunch` and `EnvironmentAgentControl` validate attachment paths strictly against `/home/codewire/.cache/codewire/agent-attachments/<uuid>.<ext>` matching `media_type`, max 4 per turn, at every boundary (BFF, orchestration, daemon-proto, guest driver);
   - guest drivers pass native multimodal image inputs to Codex (`localImage`), Claude Code (`stream-json` base64 `image` block), Antigravity (`agy acp` `image` content block), and Pi Durable (`ImageContent` in `conversation.submit`/`steer`);
   - `GET /_fragments/agents/attachments/{filename}` accepts only canonical `<uuid>.<ext>` names, re-verifies magic bytes, and responds with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`;
   - zero CSP violations under `img-src 'self' data:` and zero horizontal scroll at 390 px.
-- **Gotchas:** older Sandboxes whose guest `cw` or `codewire-pi-durable` binary predates the attachment contract require a workspace image rollout before native multimodal delivery works live.
+- **Gotchas:** older Sandboxes whose `pod-runtime` / `daemon` (or `workspace-disk` `codewire-pi-durable` for Pi) predates the attachment contract report `attachments: false` and refuse attachments fail-closed until the Sandbox is recreated on an updated runtime pin.
 - **Observed:** not yet observed.
 
 ## `sandbox-tabs-agent-streaming`: Live managed agent SSE streaming, tool steps, Stop, and reattach

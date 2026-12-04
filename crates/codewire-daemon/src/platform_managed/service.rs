@@ -840,6 +840,7 @@ impl PlatformManagedService for Service {
                         agent,
                         Agent::Codex | Agent::Claude | Agent::Agy | Agent::Pi
                     ),
+                    attachments: pin.supports_attachments(agent),
                 });
             }
         }

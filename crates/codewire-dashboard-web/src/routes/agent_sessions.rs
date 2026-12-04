@@ -73,6 +73,7 @@ struct SupportedAgentView {
     version: String,
     steer: bool,
     interrupt: bool,
+    attachments: bool,
 }
 
 #[derive(Serialize)]
@@ -189,6 +190,12 @@ pub(super) fn connect_failure(error: ConnectError, mutation: bool) -> Response {
                 == Some("ORGANIZATION_DELETING") =>
         {
             failure(StatusCode::CONFLICT, "organization-deleting")
+        }
+        ErrorCode::FailedPrecondition
+            if codewire_reason(&error).ok().flatten().as_deref()
+                == Some("PLATFORM_AGENT_ATTACHMENTS_UNSUPPORTED") =>
+        {
+            failure(StatusCode::CONFLICT, "agent-attachments-unsupported")
         }
         ErrorCode::FailedPrecondition => failure(StatusCode::CONFLICT, "agent-unavailable"),
         ErrorCode::ResourceExhausted if mutation => failure(StatusCode::CONFLICT, "session-limit"),
@@ -397,6 +404,7 @@ fn supported_view(support: &EnvironmentAgentSupport) -> Option<SupportedAgentVie
         version: support.provider_version.clone(),
         steer: support.steer,
         interrupt: support.interrupt,
+        attachments: support.attachments,
     })
 }
 
@@ -508,6 +516,9 @@ pub(super) async fn launch(
     else {
         return failure(StatusCode::CONFLICT, "agent-not-configured");
     };
+    if !attachments.is_empty() && !support.attachments {
+        return failure(StatusCode::CONFLICT, "agent-attachments-unsupported");
+    }
     let name = body
         .name
         .as_deref()
@@ -621,6 +632,14 @@ pub(super) async fn control(
     let Some(scope) = info.scope.into_option() else {
         return failure(StatusCode::BAD_GATEWAY, "agents-unavailable");
     };
+    if !attachments.is_empty()
+        && !info
+            .agents
+            .iter()
+            .any(|item| item.proxy_only_qualified && item.attachments)
+    {
+        return failure(StatusCode::CONFLICT, "agent-attachments-unsupported");
+    }
     let request = MutateEnvironmentAgentRequest {
         org_id: ctx.org_id,
         environment_id,
@@ -1244,5 +1263,28 @@ mod tests {
             resume_offset(&HeaderMap::new(), &EventsQuery { offset: None }),
             0
         );
+    }
+
+    #[test]
+    fn supported_view_propagates_attachments_capability() {
+        let legacy = EnvironmentAgentSupport {
+            agent: EnvironmentAgentKind::Claude.into(),
+            provider_version: "2.1.332".into(),
+            proxy_only_qualified: true,
+            steer: false,
+            interrupt: true,
+            attachments: false,
+            ..Default::default()
+        };
+        let legacy_view = supported_view(&legacy).expect("qualified agent view");
+        assert_eq!(legacy_view.agent, "claude");
+        assert!(!legacy_view.attachments);
+
+        let modern = EnvironmentAgentSupport {
+            attachments: true,
+            ..legacy
+        };
+        let modern_view = supported_view(&modern).expect("qualified agent view");
+        assert!(modern_view.attachments);
     }
 }

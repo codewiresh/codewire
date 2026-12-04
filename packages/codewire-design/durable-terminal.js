@@ -561,6 +561,7 @@
     let desktopCloseReturn = null;
     let inventory = [];
     let agentInventory = [];
+    let agentSupportById = new Map();
     const terminalTabs = () => [...tabs.values()].filter((tab) => tab.kind === "terminal");
     let closeTarget = null;
     // Where focus returns when the Close dialog closes: the tab's close
@@ -1414,6 +1415,7 @@
           if (current === epoch && !suspended) {
             account = null;
             agentInventory = [];
+            agentSupportById = new Map();
             refreshHomes();
           }
           return;
@@ -1429,6 +1431,19 @@
             clearPresentations();
           }
           account = data.accountId;
+        }
+        if (Array.isArray(data?.supportedAgents)) {
+          const nextSupport = new Map();
+          for (const item of data.supportedAgents) {
+            if (typeof item?.agent === "string" && item.agent) {
+              nextSupport.set(item.agent, {
+                steer: Boolean(item.steer),
+                interrupt: Boolean(item.interrupt),
+                attachments: item.attachments === true,
+              });
+            }
+          }
+          agentSupportById = nextSupport;
         }
         if (Array.isArray(data?.sessions)) {
           agentInventory = data.sessions;
@@ -1704,7 +1719,39 @@
         });
       }
 
+      function activeAttachmentAgent() {
+        if (tab.agentSession?.agentId) {
+          return {
+            id: tab.agentSession.agentId,
+            name: tab.agentSession.agentName || currentAgent().name,
+          };
+        }
+        const selected = currentAgent();
+        return { id: selected.id, name: selected.name };
+      }
+
+      function agentSupportsAttachments(agentId) {
+        const support = agentSupportById.get(agentId);
+        if (support) return support.attachments === true;
+        if (
+          agentSupportById.size > 0 &&
+          Array.from(agentSupportById.values()).every((entry) => entry.attachments === false)
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      function attachmentsUnsupportedMessage(agentName) {
+        return `Image attachments require a newer Sandbox runtime for ${agentName}. Recreate this Sandbox or switch agents to attach images.`;
+      }
+
       async function stageAttachmentFile(file) {
+        const targetAgent = activeAttachmentAgent();
+        if (!agentSupportsAttachments(targetAgent.id)) {
+          showNote(attachmentsUnsupportedMessage(targetAgent.name), "danger");
+          return;
+        }
         const type = String(file?.type || "").toLowerCase();
         if (!ALLOWED_IMAGE_TYPES.has(type)) {
           showNote("Only PNG, JPEG, WebP, and GIF images are supported.", "danger");
@@ -1756,6 +1803,13 @@
             pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
             renderAttachments();
             showNote("Session identity is still loading. Refresh the page and try again.", "danger");
+            return;
+          }
+          const postAgent = activeAttachmentAgent();
+          if (!agentSupportsAttachments(postAgent.id)) {
+            pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
+            renderAttachments();
+            showNote(attachmentsUnsupportedMessage(postAgent.name), "danger");
             return;
           }
           const response = await fetch(`${basePrefix}/_actions/agents/attachments`, {
@@ -2816,7 +2870,13 @@
               queuedItems = queuedItems.filter((item) => item.requestId !== requestId);
               renderQueue();
               restoreQueuedComposer();
-              showNote("Could not queue that follow-up message. Try again.", "danger");
+              const reason = payload?.error || payload?.reason;
+              showNote(
+                reason === "agent-attachments-unsupported"
+                  ? attachmentsUnsupportedMessage(tab.agentSession.agentName || currentAgent().name)
+                  : "Could not queue that follow-up message. Try again.",
+                "danger",
+              );
               return;
             }
             queuedItems = queuedItems.map((item) =>
@@ -2931,6 +2991,8 @@
               const reason = payload?.error || payload?.reason;
               const errorText = reason === "unsupported-agent" || reason === "agent-not-configured"
                 ? `${agent.name} is not enabled in this Sandbox yet. Check that its credential is attached, switch to another agent, or open a Terminal tab.`
+                : reason === "agent-attachments-unsupported"
+                  ? attachmentsUnsupportedMessage(agent.name)
                 : reason === "agent-chat-disabled"
                   ? "Agent chat is not enabled for this organization."
                   : "Could not start the agent session right now. Check Sandbox readiness and try again.";
@@ -2982,6 +3044,8 @@
               const reason = payload?.error || payload?.reason;
               const errorText = reason === "session-limit"
                 ? "This Sandbox has reached its session limit. Close a session and try again."
+                : reason === "agent-attachments-unsupported"
+                  ? attachmentsUnsupportedMessage(tab.agentSession.agentName || currentAgent().name)
                 : reason === "agent-unavailable"
                   ? "The agent driver in this Sandbox is unavailable. Check Sandbox status and try again."
                   : reason === "not-authorized" || reason === "sign-in-required"

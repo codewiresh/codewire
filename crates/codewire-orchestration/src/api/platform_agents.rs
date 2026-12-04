@@ -128,6 +128,7 @@ pub async fn info(
                 proxy_only_qualified: a.proxy_only_qualified,
                 steer: a.steer,
                 interrupt: a.interrupt,
+                attachments: a.attachments,
                 ..Default::default()
             })
         })
@@ -180,6 +181,57 @@ fn require_support(
         })
     {
         return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Fail closed before dispatching attachments to a Sandbox whose running daemon
+/// or agent runner does not advertise `attachments = true` (older daemons drop
+/// unknown protobuf fields silently).
+fn require_attachment_support(
+    request: &private::PlatformManagedMutationRequest,
+    info: &private::PlatformManagedInfoResponse,
+    control_agent: Option<ManagedAgent>,
+) -> AppResult<()> {
+    const DETAIL: &str = "this Sandbox's runtime predates image attachments for this agent; \
+                          recreate the Sandbox to attach images";
+    match request.operation.as_ref() {
+        Some(private::platform_managed_mutation_request::Operation::Launch(launch))
+            if !launch.attachments.is_empty() =>
+        {
+            let supported = info
+                .agents
+                .iter()
+                .any(|a| a.agent == launch.agent && a.proxy_only_qualified && a.attachments);
+            if !supported {
+                return Err(self::model::attachments_unsupported(DETAIL));
+            }
+        }
+        Some(private::platform_managed_mutation_request::Operation::Control(control))
+            if !control.attachments.is_empty() =>
+        {
+            let supported = match control_agent {
+                Some(agent) => {
+                    let wire_agent = match agent {
+                        ManagedAgent::Codex => private::PlatformManagedAgent::Codex,
+                        ManagedAgent::Claude => private::PlatformManagedAgent::Claude,
+                        ManagedAgent::Agy => private::PlatformManagedAgent::Agy,
+                        ManagedAgent::Pi => private::PlatformManagedAgent::Pi,
+                    } as i32;
+                    info.agents
+                        .iter()
+                        .any(|a| a.agent == wire_agent && a.proxy_only_qualified && a.attachments)
+                }
+                None => info
+                    .agents
+                    .iter()
+                    .any(|a| a.proxy_only_qualified && a.attachments),
+            };
+            if !supported {
+                return Err(self::model::attachments_unsupported(DETAIL));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -347,6 +399,17 @@ pub async fn mutate(
         }
     }
     require_support(&private_request, &info)?;
+    let control_agent = match private_request.operation.as_ref() {
+        Some(private::platform_managed_mutation_request::Operation::Control(c))
+            if !c.attachments.is_empty() =>
+        {
+            journal(&state)
+                .conversation_agent(&captured.binding_facts(), &user, &c.session_id)
+                .await?
+        }
+        _ => None,
+    };
+    require_attachment_support(&private_request, &info, control_agent)?;
     captured.recheck(&state, &user).await?;
     let metadata = ManagedMutation::from_private(&private_request)?;
     let journal = journal(&state);
@@ -588,5 +651,111 @@ mod stale_image_tests {
         ] {
             assert!(stale_image_clients(&error).is_none(), "{error}");
         }
+    }
+
+    #[test]
+    fn attachments_fail_closed_when_daemon_or_agent_lacks_attachment_capability() {
+        let attachment = private::PlatformManagedAttachment {
+            path: format!(
+                "{}/11111111-1111-4111-8111-111111111111.png",
+                native::ATTACHMENT_DIR
+            ),
+            media_type: "image/png".into(),
+            name: "screen.png".into(),
+        };
+        let support = |agent: private::PlatformManagedAgent, attachments: bool| {
+            private::PlatformManagedAgentSupport {
+                agent: agent as i32,
+                provider_sha256: vec![0xaa; 32],
+                provider_size: 16,
+                provider_version: "1.0.0".into(),
+                proxy_only_qualified: true,
+                steer: false,
+                interrupt: true,
+                attachments,
+            }
+        };
+        let legacy_info = private::PlatformManagedInfoResponse {
+            agents: vec![
+                support(private::PlatformManagedAgent::Claude, false),
+                support(private::PlatformManagedAgent::Pi, false),
+            ],
+            ..Default::default()
+        };
+        let mixed_info = private::PlatformManagedInfoResponse {
+            agents: vec![
+                support(private::PlatformManagedAgent::Claude, true),
+                support(private::PlatformManagedAgent::Pi, false),
+            ],
+            ..Default::default()
+        };
+        let launch_with_image = private::PlatformManagedMutationRequest {
+            operation: Some(
+                private::platform_managed_mutation_request::Operation::Launch(
+                    private::PlatformManagedLaunch {
+                        agent: private::PlatformManagedAgent::Claude as i32,
+                        attachments: vec![attachment.clone()],
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let launch_text_only = private::PlatformManagedMutationRequest {
+            operation: Some(
+                private::platform_managed_mutation_request::Operation::Launch(
+                    private::PlatformManagedLaunch {
+                        agent: private::PlatformManagedAgent::Claude as i32,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let control_with_image = private::PlatformManagedMutationRequest {
+            operation: Some(
+                private::platform_managed_mutation_request::Operation::Control(
+                    private::PlatformManagedControl {
+                        action: private::PlatformManagedAction::Message as i32,
+                        attachments: vec![attachment],
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+
+        assert!(require_attachment_support(&launch_text_only, &legacy_info, None).is_ok());
+        assert!(matches!(
+            require_attachment_support(&launch_with_image, &legacy_info, None),
+            Err(AppError::Coded {
+                code: "platform_agent_attachments_unsupported",
+                ..
+            })
+        ));
+        assert!(require_attachment_support(&launch_with_image, &mixed_info, None).is_ok());
+
+        assert!(matches!(
+            require_attachment_support(&control_with_image, &legacy_info, None),
+            Err(AppError::Coded {
+                code: "platform_agent_attachments_unsupported",
+                ..
+            })
+        ));
+        assert!(matches!(
+            require_attachment_support(&control_with_image, &mixed_info, Some(ManagedAgent::Pi)),
+            Err(AppError::Coded {
+                code: "platform_agent_attachments_unsupported",
+                ..
+            })
+        ));
+        assert!(
+            require_attachment_support(
+                &control_with_image,
+                &mixed_info,
+                Some(ManagedAgent::Claude)
+            )
+            .is_ok()
+        );
     }
 }

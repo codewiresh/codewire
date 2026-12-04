@@ -25,6 +25,12 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most a client's `--version` may print.
 const VERSION_BYTES: usize = 4096;
 
+/// Marker present in `codewire-pi-durable` once it accepts multimodal image
+/// attachments in its JSON stdin control frames.
+const PI_ATTACHMENTS_MARKER: &[u8] = b"cmd.attachments";
+/// Scripts larger than this are native binaries, not `codewire-pi-durable`.
+const PI_SCRIPT_SCAN_LIMIT: u64 = 256 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderIdentity {
@@ -36,6 +42,7 @@ pub struct ProviderPin {
     path: PathBuf,
     file: File,
     stamp: Stamp,
+    supports_pi_attachments: bool,
     pub identity: ProviderIdentity,
 }
 /// Why no client was admitted. A hosted launch refuses on any of them.
@@ -102,11 +109,19 @@ fn open(path: &Path) -> Result<(File, std::fs::Metadata), PinRefusal> {
     }
     Ok((file, m))
 }
-/// The SHA-256 of the whole file, which must be exactly its stated size.
-fn digest(mut file: &File, m: &std::fs::Metadata) -> Result<[u8; 32], PinRefusal> {
+/// The SHA-256 of the whole file, which must be exactly its stated size, plus
+/// whether a small runner script contains [`PI_ATTACHMENTS_MARKER`].
+fn digest_and_probe(
+    mut file: &File,
+    m: &std::fs::Metadata,
+) -> Result<([u8; 32], bool), PinRefusal> {
     let mut h = Sha256::new();
     let mut total = 0_u64;
     let mut buf = [0; 64 * 1024];
+    let scan_pi = m.len() <= PI_SCRIPT_SCAN_LIMIT;
+    let overlap = PI_ATTACHMENTS_MARKER.len() - 1;
+    let mut tail = Vec::with_capacity(overlap);
+    let mut pi_attachments = false;
     loop {
         let n = file.read(&mut buf).map_err(|_| PinRefusal::Invalid)?;
         if n == 0 {
@@ -116,12 +131,37 @@ fn digest(mut file: &File, m: &std::fs::Metadata) -> Result<[u8; 32], PinRefusal
         if total > PROVIDER_BYTES {
             return Err(PinRefusal::Invalid);
         }
-        h.update(&buf[..n]);
+        let chunk = &buf[..n];
+        h.update(chunk);
+        if scan_pi && !pi_attachments {
+            if chunk
+                .windows(PI_ATTACHMENTS_MARKER.len())
+                .any(|window| window == PI_ATTACHMENTS_MARKER)
+            {
+                pi_attachments = true;
+            } else if !tail.is_empty() {
+                let prefix = chunk.len().min(overlap);
+                let mut boundary = Vec::with_capacity(tail.len() + prefix);
+                boundary.extend_from_slice(&tail);
+                boundary.extend_from_slice(&chunk[..prefix]);
+                if boundary
+                    .windows(PI_ATTACHMENTS_MARKER.len())
+                    .any(|window| window == PI_ATTACHMENTS_MARKER)
+                {
+                    pi_attachments = true;
+                }
+            }
+            if !pi_attachments {
+                tail.clear();
+                let keep = chunk.len().min(overlap);
+                tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+            }
+        }
     }
     if total != m.len() {
         return Err(PinRefusal::Invalid);
     }
-    Ok(h.finalize().into())
+    Ok((h.finalize().into(), pi_attachments))
 }
 /// The version `client --version` names: the first word of its output that
 /// is a version, as in `2.1.292 (Claude Code)` or `codex-cli 0.160.0`. The
@@ -243,12 +283,13 @@ impl ProviderPin {
     }
     fn admit_client(path: &Path, timeout: Duration) -> Result<Self, PinRefusal> {
         let (file, m) = open(path)?;
-        let sha256 = digest(&file, &m)?;
+        let (sha256, supports_pi_attachments) = digest_and_probe(&file, &m)?;
         let version = client_version(path, timeout).ok_or(PinRefusal::Invalid)?;
         let pin = Self {
             path: path.into(),
             file,
             stamp: stamp(&m),
+            supports_pi_attachments,
             identity: ProviderIdentity {
                 sha256,
                 size: m.len(),
@@ -279,19 +320,28 @@ impl ProviderPin {
             return Err(Error::Refused);
         }
         let (file, m) = open(path).map_err(PinRefusal::hosted)?;
-        if m.len() != expected.size
-            || digest(&file, &m).map_err(PinRefusal::hosted)? != expected.sha256
-        {
+        let (sha256, supports_pi_attachments) =
+            digest_and_probe(&file, &m).map_err(PinRefusal::hosted)?;
+        if m.len() != expected.size || sha256 != expected.sha256 {
             return Err(Error::Refused);
         }
         let pin = Self {
             path: path.into(),
             file,
             stamp: stamp(&m),
+            supports_pi_attachments,
             identity: expected.clone(),
         };
         pin.check()?;
         Ok(pin)
+    }
+    /// Whether this daemon/cw runtime and the admitted client accept native
+    /// multimodal image attachments.
+    pub fn supports_attachments(&self, agent: Agent) -> bool {
+        match agent {
+            Agent::Codex | Agent::Claude | Agent::Agy => true,
+            Agent::Pi => self.supports_pi_attachments,
+        }
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -561,5 +611,28 @@ mod tests {
             assert!(matches!(refusal.hosted(), Error::Refused));
         }
         assert!(matches!(PinRefusal::Changed.hosted(), Error::Unknown));
+    }
+
+    #[test]
+    fn pi_attachment_support_probes_the_admitted_runner_script_across_chunk_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+
+        let legacy = root.join("pi-legacy");
+        write(&legacy, "#!/bin/sh\necho '1.7.0 (Pi Durable)'\n", 0o755);
+        let legacy_pin = ProviderPin::admit_client(&legacy, VERSION_TIMEOUT).unwrap();
+        assert!(!legacy_pin.supports_attachments(Agent::Pi));
+        assert!(legacy_pin.supports_attachments(Agent::Claude));
+        assert!(legacy_pin.supports_attachments(Agent::Codex));
+        assert!(legacy_pin.supports_attachments(Agent::Agy));
+
+        // Place `cmd.attachments` straddling the 64 KiB read buffer boundary.
+        let modern = root.join("pi-modern");
+        let header = "#!/bin/sh\necho '1.7.0 (Pi Durable)'\nexit 0\n# ";
+        let pad_len = (64 * 1024) - header.len() - 4;
+        let body = format!("{header}{}cmd.attachments\n", "a".repeat(pad_len));
+        write(&modern, &body, 0o755);
+        let modern_pin = ProviderPin::admit_client(&modern, VERSION_TIMEOUT).unwrap();
+        assert!(modern_pin.supports_attachments(Agent::Pi));
     }
 }

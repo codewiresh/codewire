@@ -189,6 +189,9 @@ impl SessionEngine {
         let origin = owner.launch_origin()?;
         let image = ImagePin::admit(&self.inner.config, &origin)?;
         let provider = ProviderPin::admit(&self.inner.config, origin.agent, &origin.provider)?;
+        if !launch.attachments.is_empty() && !provider.supports_attachments(origin.agent) {
+            return Err(Error::Refused);
+        }
         // The binding's selection is fixed for its generation, so the route
         // the private home records now stays the selected one.
         let route = origin
@@ -606,6 +609,13 @@ impl SessionEngine {
                 return Ok((record,false,false));
             }
             let id=&owner.request().request_id;
+            if !control.attachments.is_empty()
+                && origin.agent == crate::platform_managed::Agent::Pi
+                && !ProviderPin::admit(&engine.inner.config, origin.agent, &origin.provider)?
+                    .supports_attachments(origin.agent)
+            {
+                return Err(Error::Refused);
+            }
             let mut queue_payload = json!({"op":"queue","driver_id":control.driver_id,"session_id":control.session_id,
                 "message_id":id,"action":match action{A::Message=>"message",A::Steer=>"steer",A::Interrupt=>"interrupt",A::Continue=>"continue",A::CancelQueued=>"cancel_queued",A::Fork=>"fork",_=>return Err(Error::Refused)},
                 "text":control.text,"reply_to":control.reply_to,"expected_turn_id":control.expected_turn_id,"expected_active_message_id":control.expected_active_message_id});

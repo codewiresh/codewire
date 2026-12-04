@@ -5068,7 +5068,18 @@ test("Agent tab composer attaches images, supports image-only turns, and renders
           },
         ]
       : [];
-    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions } });
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [
+          { agent: "claude", version: "2.1.332", steer: false, interrupt: true, attachments: true },
+          { agent: "codex", version: "0.172.0", steer: true, interrupt: true, attachments: true },
+          { agent: "agy", version: "1.5.24", steer: false, interrupt: true, attachments: true },
+          { agent: "pi", version: "1.7.0", steer: true, interrupt: true, attachments: true },
+        ],
+        sessions,
+      },
+    });
   });
   await page.route("**/_actions/agents/attachments", async (route) => {
     const body = route.request().postDataJSON();
@@ -5228,4 +5239,54 @@ test("Agent tab composer attaches images, supports image-only turns, and renders
     new RegExp(`/_fragments/agents/attachments/${att1Id}\\.png$`),
   );
   await expect(reattachedPanel.locator(".cw-agent-prose")).toContainText("Reattached image description.");
+});
+
+test("Agent tab composer refuses image attachments fail-closed on older Sandbox runtimes", async ({ page }) => {
+  await transport(page);
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  let uploadCalls = 0;
+  let launchCalls = 0;
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [
+          { agent: "claude", version: "2.1.332", steer: false, interrupt: true, attachments: false },
+          { agent: "codex", version: "0.172.0", steer: true, interrupt: true, attachments: false },
+        ],
+        sessions: [],
+      },
+    });
+  });
+  await page.route("**/_actions/agents/attachments", async (route) => {
+    uploadCalls += 1;
+    await route.fulfill({ status: 500, json: { error: "should-not-upload" } });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    launchCalls += 1;
+    await route.fulfill({ status: 409, json: { error: "agent-attachments-unsupported" } });
+  });
+
+  await openFixture(page);
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+
+  await agentPanel.locator("[data-agent-file-input]").setInputFiles({
+    name: "screenshot.png",
+    mimeType: "image/png",
+    buffer: tinyPng,
+  });
+
+  const note = agentPanel.locator("[data-agent-note]");
+  await expect(note).toBeVisible();
+  await expect(note).toHaveAttribute("data-tone", "danger");
+  await expect(note).toContainText("Image attachments require a newer Sandbox runtime");
+  await expect(note).toContainText("Recreate this Sandbox");
+  await expect(agentPanel.locator("[data-agent-attachments]")).toBeHidden();
+  expect(uploadCalls).toBe(0);
+  expect(launchCalls).toBe(0);
 });

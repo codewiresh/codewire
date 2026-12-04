@@ -368,6 +368,53 @@ impl ManagedJournal {
         })
         .await
     }
+    /// The managed agent recorded for `session_id` in this Pod, when present.
+    pub async fn conversation_agent(
+        &self,
+        binding: &CapturedBindingFacts,
+        user: &AuthUser,
+        session_id: &str,
+    ) -> AppResult<Option<ManagedAgent>> {
+        let (j, b, u, session) = (
+            self.clone(),
+            binding.clone(),
+            user.clone(),
+            session_id.to_owned(),
+        );
+        owned(async move {
+            let mut tx = j.pool.begin().await.map_err(|_| unavailable())?;
+            lock_cw_runtime_operator_in(
+                &mut tx,
+                &u,
+                &b.organization_id,
+                &b.environment_id,
+                j.flags,
+            )
+            .await?;
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT agent FROM environment_platform_agent_conversations \
+                  WHERE environment_id=$1 AND pod_uid=$2 AND session_id=$3",
+            )
+            .bind(&b.environment_id)
+            .bind(uuid(&b.pod_uid)?)
+            .bind(&session)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+            tx.commit().await.map_err(|_| unavailable())?;
+            let Some((agent,)) = row else {
+                return Ok(None);
+            };
+            match agent.as_str() {
+                "codex" => Ok(Some(ManagedAgent::Codex)),
+                "claude" => Ok(Some(ManagedAgent::Claude)),
+                "agy" => Ok(Some(ManagedAgent::Agy)),
+                "pi" => Ok(Some(ManagedAgent::Pi)),
+                _ => Err(unavailable()),
+            }
+        })
+        .await
+    }
     /// The saved request with this ID in this environment, if any; a
     /// request of another environment conflicts.
     pub async fn saved_mutation(

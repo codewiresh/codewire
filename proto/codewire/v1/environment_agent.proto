@@ -88,6 +88,9 @@ message EnvironmentAgentSupport {
   bool proxy_only_qualified = 5;
   bool steer = 6;
   bool interrupt = 7;
+  // True when the Sandbox's running daemon and agent runner support native
+  // image attachments on launch and control messages.
+  bool attachments = 8;
 }
 
 message GetEnvironmentAgentInfoRequest {

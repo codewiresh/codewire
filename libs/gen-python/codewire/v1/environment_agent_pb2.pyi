@@ -82,7 +82,7 @@ class EnvironmentAgentScope(_message.Message):
     def __init__(self, incarnation: _Optional[_Union[_environment_cw_runtime_pb2.EnvironmentCwRuntimeIncarnation, _Mapping]] = ..., support_image_sha256: _Optional[bytes] = ..., support_image_size: _Optional[int] = ...) -> None: ...
 
 class EnvironmentAgentSupport(_message.Message):
-    __slots__ = ("agent", "provider_sha256", "provider_size", "provider_version", "proxy_only_qualified", "steer", "interrupt")
+    __slots__ = ("agent", "provider_sha256", "provider_size", "provider_version", "proxy_only_qualified", "steer", "interrupt", "attachments")
     AGENT_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_SHA256_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_SIZE_FIELD_NUMBER: _ClassVar[int]
@@ -90,6 +90,7 @@ class EnvironmentAgentSupport(_message.Message):
     PROXY_ONLY_QUALIFIED_FIELD_NUMBER: _ClassVar[int]
     STEER_FIELD_NUMBER: _ClassVar[int]
     INTERRUPT_FIELD_NUMBER: _ClassVar[int]
+    ATTACHMENTS_FIELD_NUMBER: _ClassVar[int]
     agent: EnvironmentAgentKind
     provider_sha256: bytes
     provider_size: int
@@ -97,7 +98,8 @@ class EnvironmentAgentSupport(_message.Message):
     proxy_only_qualified: bool
     steer: bool
     interrupt: bool
-    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., provider_sha256: _Optional[bytes] = ..., provider_size: _Optional[int] = ..., provider_version: _Optional[str] = ..., proxy_only_qualified: _Optional[bool] = ..., steer: _Optional[bool] = ..., interrupt: _Optional[bool] = ...) -> None: ...
+    attachments: bool
+    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., provider_sha256: _Optional[bytes] = ..., provider_size: _Optional[int] = ..., provider_version: _Optional[str] = ..., proxy_only_qualified: _Optional[bool] = ..., steer: _Optional[bool] = ..., interrupt: _Optional[bool] = ..., attachments: _Optional[bool] = ...) -> None: ...
 
 class GetEnvironmentAgentInfoRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")

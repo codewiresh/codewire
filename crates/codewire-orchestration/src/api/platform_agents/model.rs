@@ -626,6 +626,15 @@ pub(super) fn resume_refused(detail: &'static str) -> AppError {
         detail: std::borrow::Cow::Borrowed(detail),
     }
 }
+/// An attachment mutation refused before admission because the Sandbox's
+/// running daemon or agent runner predates native image attachments.
+pub(super) fn attachments_unsupported(detail: &'static str) -> AppError {
+    AppError::Coded {
+        status: axum::http::StatusCode::CONFLICT,
+        code: "platform_agent_attachments_unsupported",
+        detail: std::borrow::Cow::Borrowed(detail),
+    }
+}
 /// The earlier Pod a conversation continues from, as the control plane
 /// derived it from its own journal (#2705). It is checked against Kubernetes
 /// before admission and read again, unchanged, inside the admission.
