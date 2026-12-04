@@ -4524,13 +4524,16 @@ defer_slow_check admin_guard_without_cargo
 # The guard is unchanged, and even its failure cases must never invoke Cargo.
 admin_fixture="$primitive_probe/admin-static"
 mkdir -p "$admin_fixture/scripts/ci/tests" \
-  "$admin_fixture/crates/codewire-proto/src" "$admin_fixture/crates/codewire-admin-proto/src"
+  "$admin_fixture/crates/codewire-proto/src" \
+  "$admin_fixture/crates/codewire-proto/tests" \
+  "$admin_fixture/crates/codewire-admin-proto/src"
 cp "$admin_guard" "$admin_fixture/scripts/ci/tests/test-admin-proto-boundary.sh"
 run_admin_static_negative() {
   local name="$1" path="$2" before="$3" after="$4" error="$5" status=0
   local input
   for input in crates/codewire-proto/build.rs crates/codewire-admin-proto/build.rs \
-      crates/codewire-proto/src/lib.rs crates/codewire-admin-proto/src/lib.rs; do
+      crates/codewire-proto/src/lib.rs crates/codewire-proto/tests/contract.rs \
+      crates/codewire-admin-proto/src/lib.rs; do
     cp "$ROOT/$input" "$admin_fixture/$input"
   done
   python3 - "$admin_fixture/$path" "$before" "$after" <<'PY'
@@ -4575,7 +4578,7 @@ run_admin_static_negative admin_build_descriptor crates/codewire-admin-proto/bui
 run_admin_static_negative customer_build_guard crates/codewire-proto/build.rs \
   'starts_with("codewire/admin/")' 'starts_with("codewire/removed/")' \
   'customer descriptor build no longer refuses an imported administrator proto'
-run_admin_static_negative customer_set_test crates/codewire-proto/src/lib.rs \
+run_admin_static_negative customer_set_test crates/codewire-proto/tests/contract.rs \
   'the_customer_descriptor_set_holds_no_administrator_contract' 'removed_test' \
   'customer contract crate no longer tests its built descriptor set'
 run_admin_static_negative admin_set_test crates/codewire-admin-proto/src/lib.rs \

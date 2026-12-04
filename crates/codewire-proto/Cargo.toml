@@ -31,6 +31,9 @@ include = [
 # around a rustdoc 1.96 merged-doctest bug where an ignore-only doctest set
 # exits non-zero without diagnostics.)
 doctest = false
+# Contract tests live under tests/ so --all-targets compiles the generated
+# library once instead of rebuilding it a second time as a lib (test) unit.
+test = false
 
 [features]
 default = ["client"]

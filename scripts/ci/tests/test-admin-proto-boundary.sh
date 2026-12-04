@@ -55,7 +55,7 @@ rg -qF 'codewire_admin_descriptor.bin' "$ADMIN_BUILD" ||
 rg -qF 'starts_with("codewire/admin/")' "$CUSTOMER_BUILD" ||
   fail 'customer descriptor build no longer refuses an imported administrator proto'
 rg -qF 'the_customer_descriptor_set_holds_no_administrator_contract' \
-  crates/codewire-proto/src/lib.rs ||
+  crates/codewire-proto/tests/contract.rs ||
   fail 'customer contract crate no longer tests its built descriptor set'
 rg -qF 'the_administrator_descriptor_set_holds_both_administrator_services' \
   crates/codewire-admin-proto/src/lib.rs ||
