@@ -118,6 +118,12 @@
             <span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
+          {% if form.tailscale_available %}
+          <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="tailscale">
+            <span class="cw-sandbox-section-name">Tailscale</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.tailscale_summary() }}</span>
+            <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+          </button>
+          {% endif %}
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports">
             <span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
@@ -144,6 +150,11 @@
         {% let network_form_id = "" %}
         {% include "sandbox-network-policy-options.html" %}
       </section>
+      {% if form.tailscale_available %}
+      <section class="cw-sandbox-inline" data-sandbox-detail="tailscale" aria-label="Tailscale">
+        {% include "sandbox-tailscale-options.html" %}
+      </section>
+      {% endif %}
       <section class="cw-sandbox-inline" data-sandbox-detail="ports" aria-labelledby="ports-title">
         <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title" data-sandbox-detail-heading>Ports</h3>{% if !form.preview_base_domain.is_empty() %}<button class="cw-field-help-trigger" type="button" popovertarget="create-ports-help" popovertargetaction="show" aria-label="About preview access" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="create-ports-help" popover="auto" role="tooltip" data-field-help-popover>A preview URL is assigned after the Sandbox is created; the example is not an assigned URL. Preview access limits this HTTP route and does not block every other form of network access to the Sandbox.</p>{% endif %}<button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add</span></button></header>
         <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows>{% if form.app_ports.is_empty() %}<li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li>{% endif %}{% for port in form.app_ports %}<li class="cw-field-row cw-app-port-row" data-app-port-row>

@@ -18,6 +18,13 @@
     <span class="cw-sandbox-section-value" data-workspace-ports-summary>Loading preview ports…</span>
     <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
   </button>
+  {% if self.show_tailscale() %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="tailscale">
+    <span class="cw-sandbox-section-name">Tailscale</span>
+    <span class="cw-sandbox-section-value">{{ self.tailscale_summary_label() }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
+  {% endif %}
 </div>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-detail="network" hidden>
   <header class="cw-create-section-label">
@@ -37,3 +44,81 @@
     <p role="status">Loading preview ports…</p>
   </div>
 </section>
+{% if self.show_tailscale() %}
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-tailscale" data-workspace-detail="tailscale" hidden>
+  <header class="cw-create-section-label">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-tailscale" tabindex="-1">Tailscale</h3>
+  </header>
+  {% if let Some(ts) = tailscale %}
+  {% if ts.is_active() %}
+  <div class="cw-edit-ts-status">
+    <div class="cw-workspace-ts-card-head">
+      <div class="cw-workspace-ts-card-title">
+        <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+        <span>{{ ts.display_name() }}</span>
+      </div>
+      <span class="cw-status cw-status--pill" data-tone="{{ ts.status_tone() }}">{{ ts.status_label() }}</span>
+    </div>
+    {% if !ts.tailscale_ip.is_empty() %}<p class="cw-field-help">IP <code>{{ ts.tailscale_ip }}</code>{% if !ts.magic_dns.is_empty() %} · <code>{{ ts.magic_dns }}</code>{% endif %}</p>{% endif %}
+    {% if !ts.auth_url.is_empty() && ts.status == "needs_login" %}
+    <p><a class="cw-button cw-button--small" href="{{ ts.auth_url }}" target="_blank" rel="noopener noreferrer"><span>Complete browser sign-in</span><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-external"/></svg></a></p>
+    {% endif %}
+    {% if !ts.error_message.is_empty() && ts.status == "error" %}<p class="cw-field-error" role="alert">{{ ts.error_message }}</p>{% endif %}
+    <div class="cw-edit-ts-actions">
+      {% if organization.tailscale %}
+      <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="reauthenticate">
+        <button class="cw-button cw-button--outline cw-button--small" type="submit">Re-authenticate</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="disconnect">
+        <button class="cw-button cw-button--outline cw-button--small" type="submit">Disconnect</button>
+      </form>
+    </div>
+  </div>
+  {% endif %}
+  {% endif %}
+  {% if organization.tailscale %}
+  {% if let Some(ts_list) = tailscale_connections %}
+  {% if !ts_list.connections.is_empty() %}
+  <ul class="cw-ts-option-list" aria-label="Organization Tailscale connections">
+    {% for conn in ts_list.connections %}
+    <li>
+      <form class="cw-ts-option" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="connect">
+        <input type="hidden" name="connection_id" value="{{ conn.id }}">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-tile cw-ts-tile--sm{% if conn.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+          <span class="cw-ts-option-copy">
+            <span>{{ conn.name }}</span>
+            <small>{{ conn.provider_label() }} · {{ conn.auth_mode_label() }}{% if !conn.tag.is_empty() %} · {{ conn.tag }}{% endif %}</small>
+          </span>
+        </span>
+        <button class="cw-button cw-button--outline cw-button--small" type="submit">Connect</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% endif %}
+  <form class="cw-form" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <input type="hidden" name="action" value="interactive">
+    <div class="cw-field">
+      <label class="cw-label" for="edit-tailscale-control-url">Interactive sign-in (optional Headscale URL)</label>
+      <input class="cw-input cw-input--mono" id="edit-tailscale-control-url" name="control_url" type="url" placeholder="Leave blank for tailscale.com">
+    </div>
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="accept_routes" value="1" checked><span>Accept subnet routes</span></label>
+    <div class="cw-edit-ts-actions">
+      <button class="cw-button cw-button--outline cw-button--small" type="submit">Start interactive sign-in</button>
+      <a class="cw-text-action" href="/{{ organization.slug }}/tailscale/">Manage org connections</a>
+    </div>
+  </form>
+  {% endif %}
+</section>
+{% endif %}

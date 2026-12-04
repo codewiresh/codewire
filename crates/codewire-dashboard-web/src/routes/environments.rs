@@ -166,6 +166,9 @@ struct EnvironmentSubmission {
     draft_id: String,
     input: CreateInput,
     network_policy: String,
+    tailscale_selection: String,
+    tailscale_control_url: String,
+    tailscale_accept_routes: bool,
     preset_name: String,
     save_preset: bool,
     agent_secret_supplied: bool,
@@ -239,6 +242,9 @@ impl EnvironmentSubmission {
             csrf: take(&mut values, "_csrf"),
             draft_id: take(&mut values, "creation_draft"),
             network_policy: take(&mut values, "network_policy"),
+            tailscale_selection: take(&mut values, "tailscale_selection"),
+            tailscale_control_url: take(&mut values, "tailscale_control_url"),
+            tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
             input: CreateInput {
@@ -289,6 +295,10 @@ impl EnvironmentSubmission {
             preset_saved: false,
             network_policy: self.network_policy.trim().to_owned(),
             network_policies: None,
+            tailscale_selection: self.tailscale_selection.trim().to_owned(),
+            tailscale_control_url: self.tailscale_control_url.trim().to_owned(),
+            tailscale_accept_routes: self.tailscale_accept_routes,
+            tailscale_connections: None,
             image: input.image.trim().to_owned(),
             repositories: repository_rows(&input.repositories),
             install_command: input.install_command.clone(),
@@ -306,6 +316,7 @@ impl EnvironmentSubmission {
             confidential_available: false,
             show_confidential_controls: false,
             gvisor_available: false,
+            tailscale_available: false,
             preview_base_domain: String::new(),
             github_install_url: String::new(),
             app_ports: app_port_rows(&input.app_ports),
@@ -424,9 +435,46 @@ impl EnvironmentSubmission {
         } else {
             &default_selection
         };
-        Some(codewire_project_proto::create_request(
-            org_id, draft?, selection,
-        ))
+        let mut request = codewire_project_proto::create_request(org_id, draft?, selection);
+        request.tailscale = if form.tailscale_available {
+            self.tailscale_selection_proto()
+        } else {
+            None
+        }
+        .into();
+        Some(request)
+    }
+
+    fn tailscale_selection_proto(
+        &self,
+    ) -> Option<codewire_proto::codewire::v1::CreateEnvironmentTailscaleSelection> {
+        let selected = self.tailscale_selection.trim();
+        if selected.is_empty() {
+            return None;
+        }
+        if let Some(connection_id) = selected.strip_prefix("conn:") {
+            let connection_id = connection_id.trim();
+            if connection_id.is_empty() {
+                return None;
+            }
+            return Some(
+                codewire_proto::codewire::v1::CreateEnvironmentTailscaleSelection {
+                    connection_id: connection_id.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        if selected == "interactive" {
+            return Some(
+                codewire_proto::codewire::v1::CreateEnvironmentTailscaleSelection {
+                    interactive: true,
+                    control_url: self.tailscale_control_url.trim().to_owned(),
+                    accept_routes: self.tailscale_accept_routes,
+                    ..Default::default()
+                },
+            );
+        }
+        None
     }
 }
 
@@ -670,6 +718,7 @@ async fn render_page(
         form.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
         form.gvisor_available = organization.gvisor_environments;
+        form.tailscale_available = organization.tailscale;
         EnvironmentsPageView {
             environments: Vec::new(),
             environments_loading: true,
@@ -884,12 +933,19 @@ pub(super) async fn create_options_fragment(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
+    form.tailscale_available = organization.tailscale;
     if !form.account_locked {
-        let options =
-            match environment_connect::create_options(&state, cookie, &organization.id).await {
-                Ok(options) => options,
-                Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
-            };
+        let options = match environment_connect::create_options(
+            &state,
+            cookie,
+            &organization.id,
+            organization.tailscale,
+        )
+        .await
+        {
+            Ok(options) => options,
+            Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
+        };
         hydrate_options(&mut form, options);
     }
     form.confidential_available &= form.show_confidential_controls;
@@ -940,15 +996,22 @@ pub(super) async fn create(
             StatusCode::UNPROCESSABLE_ENTITY,
         );
     }
-    let options =
-        match environment_connect::create_options(&state, cookie.clone(), &organization.id).await {
-            Ok(options) => options,
-            Err(error) => return connect_page_error(error, &environments_path(&slug), &headers),
-        };
+    let options = match environment_connect::create_options(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        organization.tailscale,
+    )
+    .await
+    {
+        Ok(options) => options,
+        Err(error) => return connect_page_error(error, &environments_path(&slug), &headers),
+    };
     submission.apply_selected_preset_defaults(&options);
     let mut form = submission.form_view(submission.csrf.clone());
     hydrate_options(&mut form, options);
     form.gvisor_available = organization.gvisor_environments;
+    form.tailscale_available = organization.tailscale;
     if submission.save_preset {
         let Some(draft) = submission.validate_and_draft_preset(&organization.id, &mut form) else {
             return render_create_action_page(
@@ -1063,7 +1126,14 @@ async fn save_create_preset(
         Ok(preset_id) => {
             form.preset_name.clear();
             form.preset_saved = true;
-            match environment_connect::create_options(state, cookie, &organization.id).await {
+            match environment_connect::create_options(
+                state,
+                cookie,
+                &organization.id,
+                organization.tailscale,
+            )
+            .await
+            {
                 Ok(options) => {
                     form.preset_id = preset_id;
                     hydrate_options(form, options);
@@ -1810,7 +1880,12 @@ async fn build_page(
         apply_confidential_visibility(state, environment);
     }
     let (options, ()) = tokio::join!(
-        environment_connect::create_options(state, cookie.clone(), &organization.id),
+        environment_connect::create_options(
+            state,
+            cookie.clone(),
+            &organization.id,
+            organization.tailscale,
+        ),
         environment_connect::mark_credential_attention(state, cookie.clone(), &mut environments),
     );
     hydrate_options(&mut form, options?);
@@ -1831,6 +1906,7 @@ async fn build_page(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
+    form.tailscale_available = organization.tailscale;
     let port_panel = if valid_identifier(&query.ports) {
         environments
             .iter()
@@ -2002,6 +2078,7 @@ fn render_create_action_page(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
+    form.tailscale_available = organization.tailscale;
     let page = EnvironmentsPageView {
         environments: Vec::new(),
         environments_loading: true,
@@ -2099,6 +2176,10 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         preset_saved: false,
         network_policy: String::new(),
         network_policies: None,
+        tailscale_selection: String::new(),
+        tailscale_control_url: String::new(),
+        tailscale_accept_routes: true,
+        tailscale_connections: None,
         image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
         repositories: vec![EnvironmentRepositoryFormRow {
             index: 100,
@@ -2119,6 +2200,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         confidential_available: false,
         show_confidential_controls: false,
         gvisor_available: false,
+        tailscale_available: false,
         preview_base_domain: String::new(),
         github_install_url: String::new(),
         app_ports: Vec::new(),
@@ -2144,6 +2226,7 @@ pub(super) fn hydrate_options(
     form.preview_base_domain = options.preview_base_domain;
     form.presets = options.presets;
     form.network_policies = options.network_policies;
+    form.tailscale_connections = options.tailscale_connections;
     form.confidential_available = options.confidential_available;
     form.credit_refusal = options.credit_refusal;
     form.account_locked |= options.cloud_activation_pending;
@@ -2331,6 +2414,7 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "port-created" => "Port created.",
         "port-deleted" => "Port deleted.",
         "network-policy-updated" => "Network policy saved.",
+        "tailscale-updated" => "Tailscale settings updated.",
         _ => "",
     }
 }
@@ -2430,6 +2514,9 @@ pub(super) fn page_error(value: &str) -> &'static str {
         "network-policy-change-failed" => {
             "The network policy could not be saved. Open Edit again to review the current policy."
         }
+        "tailscale-change-failed" => {
+            "Tailscale settings could not be updated. Open Edit again to check the current status."
+        }
         "suspend-unsupported" => "Only standard Sandboxes can be suspended or resumed.",
         "suspend-refused" => "The Sandbox could not suspend right now. Try again in a moment.",
         "hibernate-unsupported" => "Only standard Sandboxes can be hibernated.",
@@ -2528,6 +2615,7 @@ mod tests {
                 &mut form,
                 EnvironmentCreateOptions {
                     network_policies: None,
+                    tailscale_connections: None,
                     presets: vec![],
                     sources: Default::default(),
                     preview_base_domain: String::new(),
@@ -3151,6 +3239,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/test/".into(),
@@ -3307,6 +3396,7 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                tailscale: None,
                 credential_attention: Vec::new(),
             }],
             environments_loading: false,
@@ -3406,6 +3496,7 @@ mod tests {
             ports: Vec::new(),
             sources: None,
             network_policy: String::new(),
+            tailscale: None,
             credential_attention: Vec::new(),
         }
     }
@@ -3439,6 +3530,7 @@ mod tests {
             selected_organization_url: String::new(),
             selected_organization_automations: false,
             selected_organization_assistant_channels: false,
+            selected_organization_tailscale: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,
@@ -4481,6 +4573,7 @@ mod tests {
         let mut form = submission.form_view("token".into());
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            tailscale_connections: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4532,6 +4625,7 @@ mod tests {
         let id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            tailscale_connections: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4611,6 +4705,7 @@ mod tests {
         let other_id = "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76";
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            tailscale_connections: None,
             presets: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -4879,6 +4974,7 @@ mod tests {
             }],
             sources: Default::default(),
             network_policies: None,
+            tailscale_connections: None,
         };
 
         submission.apply_selected_preset_defaults(&options);
@@ -5028,6 +5124,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/organization/".to_owned(),
@@ -5090,6 +5187,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/organization/".to_owned(),
@@ -5173,6 +5271,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: String::new(),
@@ -5233,6 +5332,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/organization/".to_owned(),
@@ -5328,6 +5428,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/organization/".to_owned(),

@@ -33,6 +33,7 @@ const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct EnvironmentCreateOptions {
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) preview_base_domain: String,
     pub(crate) confidential_available: bool,
     pub(crate) sources: crate::view::EnvironmentSourceFieldsView,
@@ -333,6 +334,7 @@ pub(crate) async fn create_options(
     state: &AppState,
     cookie: HeaderValue,
     org_id: &str,
+    tailscale_enabled: bool,
 ) -> Result<EnvironmentCreateOptions, ConnectError> {
     let setup_client = EnvironmentSetupServiceClient::new(
         transport(state, cookie.clone()),
@@ -341,14 +343,23 @@ pub(crate) async fn create_options(
     // Presets, sources and credit are independent reads; waiting on each in
     // turn only adds round trips before the choices appear. Credit has its
     // own short budget and never fails the choices.
-    let (setup, sources, credit, network_policies) = tokio::join!(
+    let (setup, sources, credit, network_policies, tailscale_connections) = tokio::join!(
         setup_client.get_environment_create_options(GetEnvironmentCreateOptionsRequest {
             org_id: org_id.to_owned(),
             ..Default::default()
         }),
         crate::environment_sources::options(state, cookie.clone(), org_id),
         crate::billing_connect::credit_facts(state, cookie.clone(), org_id),
-        crate::network_policies_connect::list(state, cookie, org_id),
+        crate::network_policies_connect::list(state, cookie.clone(), org_id),
+        async {
+            if tailscale_enabled {
+                crate::tailscale_connect::list(state, cookie, org_id)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        },
     );
     let setup = setup?.into_owned();
     // The organization's opt-in decides it (#2497); no plan is involved
@@ -405,6 +416,7 @@ pub(crate) async fn create_options(
     Ok(EnvironmentCreateOptions {
         presets,
         network_policies: network_policies.ok(),
+        tailscale_connections,
         preview_base_domain: validated_preview_domain(&setup.preview_base_domain),
         confidential_available,
         sources,
@@ -1121,6 +1133,10 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
                 }
             })
             .unwrap_or_default(),
+        tailscale: environment
+            .tailscale
+            .as_option()
+            .map(crate::tailscale_connect::EnvironmentTailscaleView::from_proto),
         credential_attention: Vec::new(),
     }
 }

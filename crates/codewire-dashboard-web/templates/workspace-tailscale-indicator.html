@@ -1,0 +1,36 @@
+{% if let Some(ts) = tailscale %}{% if ts.is_active() %}
+<div class="cw-workspace-tailscale" data-workspace-tailscale>
+  <button class="cw-workspace-tailscale-trigger" type="button" data-ts-hover-trigger aria-expanded="false" aria-label="Tailscale: {{ ts.display_name() }} ({{ ts.status_label() }})">
+    <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+    <span class="cw-workspace-ts-dot" data-tone="{{ ts.status_tone() }}" aria-hidden="true"></span>
+  </button>
+  <div class="cw-workspace-ts-card" data-ts-hover-card hidden>
+    <div class="cw-workspace-ts-card-head">
+      <div class="cw-workspace-ts-card-title">
+        <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+        <span>{{ ts.display_name() }}</span>
+      </div>
+      <span class="cw-status cw-status--pill" data-tone="{{ ts.status_tone() }}">{{ ts.status_label() }}</span>
+    </div>
+    <dl>
+      {% if !ts.tailnet_name.is_empty() %}<div><dt>Tailnet</dt><dd>{{ ts.tailnet_name }}</dd></div>{% endif %}
+      {% if !ts.tailscale_ip.is_empty() %}<div><dt>IP</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="{{ ts.tailscale_ip }}" title="Copy Tailscale IP"><span>{{ ts.tailscale_ip }}</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button></dd></div>{% endif %}
+      {% if !ts.magic_dns.is_empty() %}<div><dt>MagicDNS</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="{{ ts.magic_dns }}" title="Copy MagicDNS name"><span>{{ ts.magic_dns }}</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button></dd></div>{% endif %}
+      {% if ts.is_connected() %}
+      <div><dt>SOCKS5</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="socks5://127.0.0.1:1055" title="Copy SOCKS5 proxy address"><span>127.0.0.1:1055</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button></dd></div>
+      <div><dt>HTTP</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="http://127.0.0.1:1056" title="Copy HTTP proxy address"><span>127.0.0.1:1056</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button></dd></div>
+      {% endif %}
+      {% if !ts.transport.is_empty() %}<div><dt>Path</dt><dd>{{ ts.transport }}</dd></div>{% endif %}
+    </dl>
+    {% if !ts.auth_url.is_empty() && ts.status == "needs_login" %}
+    <p><a class="cw-button cw-button--small" href="{{ ts.auth_url }}" target="_blank" rel="noopener noreferrer"><span>Complete sign-in</span><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-external"/></svg></a></p>
+    {% endif %}
+    {% if !ts.error_message.is_empty() && ts.status == "error" %}
+    <p class="cw-field-error" role="alert">{{ ts.error_message }}</p>
+    {% endif %}
+    <div class="cw-workspace-ts-card-foot">
+      <button class="cw-text-action" type="button" data-open-edit-tailscale>Manage in Edit Sandbox →</button>
+    </div>
+  </div>
+</div>
+{% endif %}{% endif %}

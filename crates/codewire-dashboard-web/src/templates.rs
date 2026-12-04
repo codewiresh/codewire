@@ -416,6 +416,21 @@ pub(crate) struct NetworkPolicyTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "organization-tailscale.html")]
+pub(crate) struct OrganizationTailscaleTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::tailscale::TailscalePageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "workspace-tailscale-indicator.html")]
+pub(crate) struct WorkspaceTailscaleIndicatorTemplate<'a> {
+    pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,
+}
+
+#[derive(Template)]
 #[template(path = "sandbox-audit.html")]
 pub(crate) struct SandboxAuditTemplate<'a> {
     pub(crate) view: &'a DashboardView,
@@ -593,10 +608,23 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) editor: Option<crate::view::EnvironmentSourcesEditView>,
     pub(crate) network_selection: &'a str,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,
+    pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) csrf_token: &'a str,
 }
 
 impl SandboxSettingsTemplate<'_> {
+    pub(crate) fn show_tailscale(&self) -> bool {
+        self.organization.tailscale || self.tailscale.is_some_and(|ts| ts.is_active())
+    }
+
+    pub(crate) fn tailscale_summary_label(&self) -> String {
+        match self.tailscale {
+            Some(ts) => ts.summary_label(),
+            None => "Off".to_owned(),
+        }
+    }
+
     pub(crate) fn network_selection_label(&self) -> &str {
         match self.network_selection {
             "" | "hosted-default" => "Hosted default",

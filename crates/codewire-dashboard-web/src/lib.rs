@@ -48,6 +48,7 @@ mod server_timing;
 mod snapshot_connect;
 mod sse_heartbeat;
 mod state;
+mod tailscale_connect;
 mod templates;
 #[cfg(test)]
 mod test_support;

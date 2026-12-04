@@ -308,6 +308,12 @@
   --choice-size: 1rem;
   --icon-size: 1rem;
   --icon-size-sm: 0.75rem;
+  --tailscale-tile-bg: #242424;
+  --tailscale-dot-on: #ffffff;
+  --tailscale-dot-off: #737373;
+  --tailscale-headscale-border: #38bdf8;
+  --tailscale-tile-size: 2rem;
+  --tailscale-tile-size-sm: 1.5rem;
   /* The plus and arrow glyphs draw from 4 of their 24 units in, stroke
      included: how far an icon's visible left edge sits inside its box. */
   --icon-glyph-inset: calc(var(--icon-size) / 6);

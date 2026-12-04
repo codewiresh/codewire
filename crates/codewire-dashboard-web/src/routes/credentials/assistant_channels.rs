@@ -379,6 +379,7 @@ mod tests {
             gvisor_environments: false,
             cloud_activation_pending: false,
             assistant_channels: assistant_channels_enabled,
+            tailscale: false,
         };
         let org = OrganizationContext::from_row(&row);
         let mut view = DashboardView::default();

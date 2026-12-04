@@ -752,6 +752,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
         agent_chat: false,
         automations: false,
         gvisor_environments: false,
+        tailscale: false,
         cloud_activation_pending: false,
         assistant_channels: false,
     };

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tailscale connections empty fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/tailscale.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="../../tailscale.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>tailscale</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-org-management-page"><div class="cw-org-management-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+<h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+<ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="tailscale-connections.html" aria-current="page">Tailscale</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="/example-org/members/">Members</a></li><li><a class="cw-nav-link" href="/example-org/billing/">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main cw-tailscale-page">
+    <header class="cw-page-header cw-page-header--stacked">
+      <div class="cw-page-header-row">
+        <div class="cw-tailscale-title-group">
+          <span class="cw-ts-tile" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+          <h1 class="cw-page-title">Tailscale</h1>
+        </div>
+        <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+      </div>
+      <p class="cw-page-description">Connect Sandboxes in Example organization to your Tailscale or Headscale tailnet via short-lived Sandbox OIDC tokens, with no stored secrets.</p>
+    </header>
+    <section class="cw-section" aria-labelledby="tailscale-connections-title">
+      <div class="cw-section-header"><div><h2 id="tailscale-connections-title" class="cw-section-title">Connections</h2></div></div>
+      <section class="cw-empty" aria-labelledby="tailscale-empty-title">
+        <h3 id="tailscale-empty-title" class="cw-empty-title">No connections yet</h3>
+        <p class="cw-empty-copy">Add a Tailscale or Headscale connection so members can attach Sandboxes to your private network on boot.</p>
+        <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+      </section>
+    </section>
+    <section class="cw-section cw-ts-how" aria-labelledby="tailscale-how-title">
+      <div class="cw-section-header"><div><h2 id="tailscale-how-title" class="cw-section-title">How it works</h2></div></div>
+      <div class="cw-ts-how-grid">
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">01</span>
+          <h3>Trust this organization's OIDC issuer</h3>
+          <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
+        </article>
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">02</span>
+          <h3>Store only public federation metadata</h3>
+          <p>Add the federated client ID and ACL tag here. Codewire automatically registers the canonical audience and stores zero secrets.</p>
+        </article>
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">03</span>
+          <h3>Join in userspace on Sandbox boot</h3>
+          <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
+        </article>
+      </div>
+    </section>
+  </div></div></div></main>
+</body>
+</html>

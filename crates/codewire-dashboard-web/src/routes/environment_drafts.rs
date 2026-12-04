@@ -153,6 +153,7 @@ pub(super) async fn restore(
             &state,
             cookie,
             &organization.id,
+            organization.tailscale,
         )
         .await
         {
@@ -166,6 +167,7 @@ pub(super) async fn restore(
         fields.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
         fields.gvisor_available = organization.gvisor_environments;
+        fields.tailscale_available = organization.tailscale;
         if !fields.account_locked && draft.hydrate(&mut fields).is_err() {
             return unavailable(StatusCode::CONFLICT);
         }
@@ -494,6 +496,7 @@ mod tests {
                         "/ListAccessProfiles",
                         "/ListCredentials",
                         "/ListNetworkPolicies",
+                        "/ListTailscaleConnections",
                         // Credit, read with the choices for Create's refusal.
                         "/GetBillingOverview"
                     ]

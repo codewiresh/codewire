@@ -22,6 +22,7 @@ fn organization(can_admin: bool) -> OrganizationContext {
         agent_chat: false,
         automations: false,
         gvisor_environments: false,
+        tailscale: false,
         cloud_activation_pending: false,
         assistant_channels: false,
     })

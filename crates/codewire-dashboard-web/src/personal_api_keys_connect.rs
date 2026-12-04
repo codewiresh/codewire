@@ -132,6 +132,7 @@ fn organization_rows(
             agent_chat: organization.agent_chat,
             automations: organization.automations,
             gvisor_environments: organization.gvisor_environments,
+            tailscale: organization.tailscale,
             cloud_activation_pending: organization.cloud_activation_pending,
             assistant_channels: organization.assistant_channels,
             slug: organization.slug,

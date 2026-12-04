@@ -1,0 +1,55 @@
+<div class="cw-stack" data-sandbox-tailscale-options>
+  <p class="cw-alert cw-alert--warning" role="status" data-ts-locked-warning hidden>The <code>locked</code> network policy blocks outbound traffic, so Tailscale will not be able to reach its control server until you choose another policy.</p>
+  <ul class="cw-ts-option-list" aria-label="Tailscale connection choices">
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-option-copy">
+            <span data-tailscale-option-name>Off</span>
+            <small>Do not start Tailscale inside this Sandbox.</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="tailscale_selection" value=""{% if form.tailscale_selection.is_empty() %} checked{% endif %}>
+      </label>
+    </li>
+    {% if let Some(ts_list) = form.tailscale_connections %}
+    {% for conn in ts_list.connections %}
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-tile cw-ts-tile--sm{% if conn.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+          <span class="cw-ts-option-copy">
+            <span data-tailscale-option-name>{{ conn.name }}</span>
+            <small>{{ conn.provider_label() }} · {{ conn.auth_mode_label() }}{% if !conn.tag.is_empty() %} · {{ conn.tag }}{% endif %}</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="tailscale_selection" value="conn:{{ conn.id }}"{% if form.tailscale_selection == format!("conn:{}", conn.id) %} checked{% endif %}>
+      </label>
+    </li>
+    {% endfor %}
+    {% endif %}
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-tile cw-ts-tile--sm" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+          <span class="cw-ts-option-copy">
+            <span data-tailscale-option-name>Interactive sign-in</span>
+            <small>Sign in with your browser once the Sandbox starts.</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="tailscale_selection" value="interactive"{% if form.tailscale_selection == "interactive" %} checked{% endif %}>
+      </label>
+      <div class="cw-ts-interactive-fields" data-ts-interactive-fields{% if form.tailscale_selection != "interactive" %} hidden{% endif %}>
+        <div class="cw-field">
+          <label class="cw-label" for="create-tailscale-control-url">Headscale control URL (optional)</label>
+          <input class="cw-input cw-input--mono" id="create-tailscale-control-url" name="tailscale_control_url" value="{{ form.tailscale_control_url }}" type="url" placeholder="Leave blank for tailscale.com">
+        </div>
+        <label class="cw-choice">
+          <input class="cw-checkbox" type="checkbox" name="tailscale_accept_routes" value="1"{% if form.tailscale_accept_routes %} checked{% endif %}>
+          <span>Accept subnet routes</span>
+        </label>
+      </div>
+    </li>
+  </ul>
+  <p class="cw-field-help">Runs in unprivileged userspace mode with <code>--shields-up</code>. Manage organization connections in <a href="/{{ organization.slug }}/tailscale/">Settings → Tailscale</a>.</p>
+</div>

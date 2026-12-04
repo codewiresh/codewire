@@ -47,6 +47,7 @@ mod setup_progress;
 mod setup_retry;
 mod sign_in_methods;
 mod snapshots;
+pub(crate) mod tailscale;
 mod terminal;
 mod terminal_readiness;
 mod terminal_sessions;
@@ -770,6 +771,16 @@ fn organization_resource_routes() -> Router<AppState> {
             "/{slug}/network-policies/{name}/_actions/delete",
             post(network_policies::delete),
         )
+        .route("/{slug}/tailscale", get(slash_redirect))
+        .route("/{slug}/tailscale/", get(tailscale::list_page))
+        .route(
+            "/{slug}/tailscale/_actions/create",
+            post(tailscale::create).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/{slug}/tailscale/_actions/delete",
+            post(tailscale::delete).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/{slug}/hosts", get(slash_redirect))
         .route("/{slug}/hosts/", get(hosts::page))
         .route("/{slug}/snapshots", get(slash_redirect))
@@ -1004,6 +1015,14 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_actions/network-policy",
             post(sandbox_settings::update_network_policy).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/tailscale-indicator",
+            get(tailscale::workspace_indicator_fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/tailscale",
+            post(tailscale::update_sandbox).layer(DefaultBodyLimit::max(4096)),
         )
 }
 

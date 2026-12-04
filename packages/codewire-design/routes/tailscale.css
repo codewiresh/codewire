@@ -1,0 +1,150 @@
+/* Organization Tailscale connections, Create Sandbox Tailscale options, and
+   Workspace header Tailscale hover indicator (#5741). Uses only design tokens
+   from styles.css. */
+
+.cw-tailscale-page { display: grid; align-content: start; gap: var(--space-5); min-width: 0; }
+.cw-tailscale-title-group { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+
+/* Official 3x3 Tailscale mark in a dark tile; Headscale uses the blue border. */
+.cw-ts-tile {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--tailscale-tile-size);
+  height: var(--tailscale-tile-size);
+  border-radius: var(--radius-md);
+  background: var(--tailscale-tile-bg);
+  border: var(--border-width) solid var(--border);
+}
+.cw-ts-tile--headscale {
+  border: var(--focus-ring-width) solid var(--tailscale-headscale-border);
+}
+.cw-ts-tile--sm {
+  width: var(--tailscale-tile-size-sm);
+  height: var(--tailscale-tile-size-sm);
+  border-radius: var(--radius-sm);
+}
+.cw-ts-tile .cw-icon { width: var(--icon-size); height: var(--icon-size); }
+.cw-ts-tile--sm .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
+
+/* Connections list on Organization -> Tailscale. */
+.cw-ts-list { display: grid; min-width: 0; margin: 0; padding: 0; list-style: none; border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-secondary); }
+.cw-ts-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-width: 0; padding: var(--space-3) var(--space-4); border-bottom: var(--border-width) solid var(--border-subtle); }
+.cw-ts-row:last-child { border-bottom: 0; }
+.cw-ts-row-main { display: flex; align-items: center; gap: var(--space-3); min-width: 0; max-width: 100%; }
+.cw-ts-row-copy { display: grid; gap: var(--space-1); min-width: 0; }
+.cw-ts-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.cw-ts-row-name { margin: 0; color: var(--fg-heading); font-family: var(--font-mono); font-size: var(--text-body); font-weight: var(--weight-semibold); }
+.cw-ts-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-ts-row-meta code { font-family: var(--font-mono); color: var(--fg-secondary); overflow-wrap: anywhere; }
+.cw-ts-row-actions { display: flex; flex: none; align-items: center; gap: var(--space-2); }
+
+/* How it works 3-card section below Connections. */
+.cw-ts-how { display: grid; gap: var(--space-3); min-width: 0; }
+.cw-ts-how-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); min-width: 0; }
+.cw-ts-how-card { display: grid; align-content: start; gap: var(--space-2); min-width: 0; padding: var(--space-4); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-secondary); }
+.cw-ts-how-step { color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); font-weight: var(--weight-semibold); }
+.cw-ts-how-card h3 { margin: 0; color: var(--fg-heading); font-size: var(--text-body); font-weight: var(--weight-semibold); }
+.cw-ts-how-card p { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
+
+/* Clickable value with small inline copy icon (used in How it works + Workspace card). */
+.cw-ts-copy-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-0-5) var(--space-1-5);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  text-align: left;
+  cursor: pointer;
+}
+.cw-ts-copy-value:hover { background: var(--bg-surface-hover); }
+.cw-ts-copy-value > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-ts-copy-glyph { display: inline-flex; flex: none; color: var(--fg-tertiary); }
+.cw-ts-copy-value:hover .cw-ts-copy-glyph { color: var(--fg-primary); }
+.cw-ts-copy-value[data-copied="true"] .cw-ts-copy-glyph { color: var(--success); }
+.cw-ts-copy-glyph .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
+
+/* Add connection dialog provider toggle & fields. */
+.cw-ts-provider-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.cw-ts-provider-choice { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-md); background: var(--bg-field); cursor: pointer; }
+.cw-ts-provider-choice:has(input:checked) { border-color: var(--accent); background: var(--bg-selected); }
+.cw-ts-provider-choice input { margin: 0; }
+.cw-ts-provider-choice-copy { display: grid; gap: var(--space-0-5); min-width: 0; }
+.cw-ts-provider-choice-copy span { color: var(--fg-primary); font-size: var(--text-secondary); font-weight: var(--weight-medium); }
+.cw-ts-provider-choice-copy small { color: var(--fg-tertiary); font-size: var(--text-small); }
+
+/* Create Sandbox & Edit Sandbox Tailscale option list. */
+.cw-ts-option-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.cw-ts-option { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-field); cursor: pointer; }
+.cw-ts-option:has(input:checked) { border-color: var(--accent); background: var(--bg-selected); }
+.cw-ts-option-lead { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.cw-ts-option-copy { display: grid; gap: var(--space-0-5); min-width: 0; }
+.cw-ts-option-copy > span { color: var(--fg-primary); font-size: var(--text-secondary); font-weight: var(--weight-medium); }
+.cw-ts-option-copy > small { color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-ts-interactive-fields { display: grid; gap: var(--space-2); margin-top: var(--space-2); padding-left: var(--space-4); }
+
+/* Workspace header compact icon-only Tailscale indicator + safe-triangle hover card. */
+.cw-workspace-tailscale { position: relative; display: inline-flex; align-items: center; flex: none; }
+.cw-workspace-tailscale-trigger {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.cw-workspace-ts-dot {
+  position: absolute;
+  right: calc(-1 * var(--space-0-5));
+  bottom: calc(-1 * var(--space-0-5));
+  width: var(--status-dot);
+  height: var(--status-dot);
+  border-radius: var(--radius-pill);
+  border: var(--focus-ring-width) solid var(--bg-base);
+  background: var(--success);
+}
+.cw-workspace-ts-dot[data-tone="warning"] { background: var(--warning); }
+.cw-workspace-ts-dot[data-tone="danger"] { background: var(--destructive); }
+.cw-workspace-ts-dot[data-tone="info"] { background: var(--info); }
+
+.cw-workspace-ts-card {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  left: 0;
+  z-index: 30;
+  width: min(21rem, calc(100vw - var(--space-8)));
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-popover);
+  display: grid;
+  gap: var(--space-2);
+}
+.cw-workspace-ts-card[hidden] { display: none; }
+.cw-workspace-ts-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.cw-workspace-ts-card-title { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--fg-heading); font-size: var(--text-secondary); font-weight: var(--weight-semibold); }
+.cw-workspace-ts-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-1) var(--space-3); margin: 0; }
+.cw-workspace-ts-card dl div { display: contents; }
+.cw-workspace-ts-card dt { color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-workspace-ts-card dd { margin: 0; min-width: 0; justify-self: start; color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-small); }
+.cw-workspace-ts-card-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-2); border-top: var(--border-width) solid var(--border-subtle); }
+
+/* Edit Sandbox Tailscale panel. */
+.cw-edit-ts-status { display: grid; gap: var(--space-2); padding: var(--space-3); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
+.cw-edit-ts-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+@media (max-width: 48rem) {
+  .cw-ts-how-grid { grid-template-columns: minmax(0, 1fr); }
+  .cw-ts-provider-group { grid-template-columns: minmax(0, 1fr); }
+  .cw-ts-row { flex-direction: column; align-items: flex-start; }
+}

@@ -52,6 +52,10 @@
           const choice = form.querySelector('[name="network_policy"]:checked');
           summary.textContent = choice?.closest("label")?.querySelector(".cw-sandbox-policy-copy span")?.textContent || "Hosted default";
         }
+        if (opener.dataset.sandboxOpen === "tailscale") {
+          const choice = form.querySelector('[name="tailscale_selection"]:checked');
+          summary.textContent = choice?.closest("label")?.querySelector("[data-tailscale-option-name]")?.textContent || "Off";
+        }
       }
       for (const choice of imageChoices.querySelectorAll("button")) {
         choice.setAttribute("aria-pressed", String(choice.dataset.image === image.value));
@@ -228,6 +232,11 @@
       overview.hidden = Boolean(key);
       for (const detail of details) detail.hidden = detail.dataset.workspaceDetail !== key;
     };
+    const pendingDetail = content.dataset.workspaceInitialDetail || "";
+    if (pendingDetail && details.some((detail) => detail.dataset.workspaceDetail === pendingDetail)) {
+      content.dataset.workspaceInitialDetail = "";
+      show(pendingDetail);
+    }
     overview.addEventListener("click", (event) => {
       const open = event.target.closest("[data-workspace-detail-open]");
       if (!open) return;

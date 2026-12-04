@@ -534,6 +534,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/example-org/environments/".into(),

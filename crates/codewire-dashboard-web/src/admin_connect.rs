@@ -15,8 +15,9 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationAutomationsRequest, SetOrganizationConfidentialEnvironmentsRequest,
     SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationGvisorEnvironmentsRequest, SetOrganizationRateCardRequest,
-    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
-    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationTailscaleRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
+    SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
+    UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -313,6 +314,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) automations: bool,
     pub(crate) gvisor_environments: bool,
     pub(crate) assistant_channels: bool,
+    pub(crate) tailscale: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -906,6 +908,7 @@ pub(crate) async fn organization(
         automations: organization.automations,
         gvisor_environments: organization.gvisor_environments,
         assistant_channels: organization.assistant_channels,
+        tailscale: organization.tailscale,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1101,6 +1104,22 @@ pub(crate) async fn set_organization_assistant_channels(
         .set_organization_assistant_channels(SetOrganizationAssistantChannelsRequest {
             organization_id: organization_id.to_owned(),
             assistant_channels,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_tailscale(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    tailscale: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_tailscale(SetOrganizationTailscaleRequest {
+            organization_id: organization_id.to_owned(),
+            tailscale,
             ..Default::default()
         })
         .await?;

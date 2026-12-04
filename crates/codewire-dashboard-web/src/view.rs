@@ -967,6 +967,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_automations: bool,
     /// Active organization opted in to Assistant channels (#6875).
     pub(crate) selected_organization_assistant_channels: bool,
+    /// Active organization opted in to managed Tailscale (#5741).
+    pub(crate) selected_organization_tailscale: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -1023,6 +1025,7 @@ impl DashboardView {
         self.selected_organization_url = organization.environments_url.clone();
         self.selected_organization_automations = organization.automations;
         self.selected_organization_assistant_channels = organization.assistant_channels;
+        self.selected_organization_tailscale = organization.tailscale;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1073,6 +1076,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) automations: bool,
     /// Organization opted in to gVisor environments (#6935).
     pub(crate) gvisor_environments: bool,
+    /// Organization opted in to managed Tailscale (#5741).
+    pub(crate) tailscale: bool,
     /// Organization is waiting for cloud capacity activation.
     pub(crate) cloud_activation_pending: bool,
     /// Organization opted in to Assistant channels (#6875).
@@ -1110,6 +1115,7 @@ mod organization_row_tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
         };
@@ -1128,6 +1134,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) agent_chat: bool,
     pub(crate) automations: bool,
     pub(crate) gvisor_environments: bool,
+    pub(crate) tailscale: bool,
     pub(crate) cloud_activation_pending: bool,
     pub(crate) assistant_channels: bool,
     pub(crate) environments_url: String,
@@ -1149,6 +1156,7 @@ impl OrganizationContext {
             agent_chat: row.agent_chat,
             automations: row.automations,
             gvisor_environments: row.gvisor_environments,
+            tailscale: row.tailscale,
             cloud_activation_pending: row.cloud_activation_pending,
             assistant_channels: row.assistant_channels,
             environments_url: format!("{local_base}/"),
@@ -1251,6 +1259,8 @@ pub(crate) struct EnvironmentRow {
     /// Selected network policy name (`open`, `web`, `locked`, or custom policy
     /// name), or empty when platform network policies are off.
     pub(crate) network_policy: String,
+    /// Managed userspace Tailscale state (#5741), if configured.
+    pub(crate) tailscale: Option<crate::tailscale_connect::EnvironmentTailscaleView>,
     /// Capabilities of the bound profile revision whose credential needs the
     /// viewer now, in the broker's words. Empty unless the viewer owns that
     /// profile and its credential metadata could be read for this render.
@@ -1326,6 +1336,21 @@ impl EnvironmentRow {
             "None"
         } else {
             &self.network_policy
+        }
+    }
+
+    pub(crate) fn has_active_tailscale(&self) -> bool {
+        self.tailscale.as_ref().is_some_and(|ts| ts.is_active())
+    }
+
+    pub(crate) fn is_tailscale_connected(&self) -> bool {
+        self.tailscale.as_ref().is_some_and(|ts| ts.is_connected())
+    }
+
+    pub(crate) fn tailscale_details_label(&self) -> String {
+        match &self.tailscale {
+            Some(ts) => ts.details_label(),
+            None => "Off".to_owned(),
         }
     }
 
@@ -2037,6 +2062,10 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) preset_saved: bool,
     pub(crate) network_policy: String,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) tailscale_selection: String,
+    pub(crate) tailscale_control_url: String,
+    pub(crate) tailscale_accept_routes: bool,
+    pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     // Retained while custom workspace image selection is disabled in the UI.
     #[allow(dead_code)]
     pub(crate) image: String,
@@ -2051,6 +2080,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) confidential_available: bool,
     pub(crate) show_confidential_controls: bool,
     pub(crate) gvisor_available: bool,
+    pub(crate) tailscale_available: bool,
     pub(crate) preview_base_domain: String,
     pub(crate) github_install_url: String,
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,
@@ -2088,6 +2118,22 @@ impl EnvironmentCreateFormView {
 
     pub(crate) fn repository_limit(&self) -> usize {
         MAX_CREATE_REPOSITORIES
+    }
+
+    pub(crate) fn tailscale_summary(&self) -> String {
+        if self.tailscale_selection.is_empty() {
+            return "Off".to_owned();
+        }
+        if self.tailscale_selection == "interactive" {
+            return "Interactive sign-in".to_owned();
+        }
+        if let Some(id) = self.tailscale_selection.strip_prefix("conn:")
+            && let Some(list) = &self.tailscale_connections
+            && let Some(conn) = list.connections.iter().find(|c| c.id == id)
+        {
+            return conn.name.clone();
+        }
+        "Configured".to_owned()
     }
 }
 

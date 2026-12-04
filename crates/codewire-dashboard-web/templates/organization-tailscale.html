@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>Tailscale · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/tailscale-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+    <script src="/assets/codewire/tailscale-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "tailscale" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
+        <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main cw-tailscale-page">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <div class="cw-tailscale-title-group">
+                <span class="cw-ts-tile" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+                <h1 class="cw-page-title">Tailscale</h1>
+              </div>
+              {% if organization.can_admin && !page.unavailable %}
+              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+              {% endif %}
+            </div>
+            <p class="cw-page-description">Connect Sandboxes in {{ organization.name }} to your Tailscale or Headscale tailnet via short-lived Sandbox OIDC tokens, with no stored secrets.</p>
+          </header>
+
+          {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
+          {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+
+          {% if page.unavailable %}
+          <p class="cw-alert cw-alert--error" role="alert">Tailscale connections could not be loaded right now.</p>
+          <p><a class="cw-text-action" href="/{{ organization.slug }}/tailscale/">Retry</a></p>
+          {% else %}
+          {% if !organization.can_admin %}
+          <p class="cw-alert cw-alert--info" role="status">You can choose any of these connections when creating a Sandbox. Organization owners and admins add or remove connections.</p>
+          {% endif %}
+
+          <section class="cw-section" aria-labelledby="tailscale-connections-title">
+            <div class="cw-section-header"><div><h2 id="tailscale-connections-title" class="cw-section-title">Connections</h2></div></div>
+            {% if page.list.connections.is_empty() %}
+            <section class="cw-empty" aria-labelledby="tailscale-empty-title">
+              <h3 id="tailscale-empty-title" class="cw-empty-title">No connections yet</h3>
+              <p class="cw-empty-copy">Add a Tailscale or Headscale connection so members can attach Sandboxes to your private network on boot.</p>
+              {% if organization.can_admin %}
+              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+              {% endif %}
+            </section>
+            {% else %}
+            <ul class="cw-ts-list">
+              {% for conn in page.list.connections %}
+              <li class="cw-ts-row">
+                <div class="cw-ts-row-main">
+                  <span class="cw-ts-tile{% if conn.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+                  <div class="cw-ts-row-copy">
+                    <div class="cw-ts-row-head">
+                      <p class="cw-ts-row-name">{{ conn.name }}</p>
+                      <span class="cw-badge">{{ conn.provider_label() }}</span>
+                      <span class="cw-badge">{{ conn.auth_mode_label() }}</span>
+                      {% if !conn.tag.is_empty() %}<span class="cw-badge">{{ conn.tag }}</span>{% endif %}
+                    </div>
+                    <div class="cw-ts-row-meta">
+                      <span>{{ conn.usage_label() }}</span>
+                      {% if !conn.control_url.is_empty() %}<span>·</span><code>{{ conn.control_url }}</code>{% endif %}
+                      {% if !conn.required_group.is_empty() %}<span>·</span><span>group <code>{{ conn.required_group }}</code></span>{% endif %}
+                      {% if !conn.audience.is_empty() %}
+                      <span>·</span>
+                      <button class="cw-ts-copy-value" type="button" data-ts-copy="{{ conn.audience }}" title="Copy OIDC audience"><span>{{ conn.audience }}</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button>
+                      {% endif %}
+                    </div>
+                  </div>
+                </div>
+                {% if organization.can_admin %}
+                <div class="cw-ts-row-actions">
+                  <form method="post" action="/{{ organization.slug }}/tailscale/_actions/delete">
+                    <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                    <input type="hidden" name="connection_id" value="{{ conn.id }}">
+                    <button class="cw-button cw-button--outline cw-button--small" type="submit">Remove</button>
+                  </form>
+                </div>
+                {% endif %}
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+          </section>
+
+          <section class="cw-section cw-ts-how" aria-labelledby="tailscale-how-title">
+            <div class="cw-section-header"><div><h2 id="tailscale-how-title" class="cw-section-title">How it works</h2></div></div>
+            <div class="cw-ts-how-grid">
+              <article class="cw-ts-how-card">
+                <span class="cw-ts-how-step">01</span>
+                <h3>Trust this organization's OIDC issuer</h3>
+                <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
+                {% if !page.list.oidc_issuer_url.is_empty() %}
+                <button class="cw-ts-copy-value" type="button" data-ts-copy="{{ page.list.oidc_issuer_url }}" title="Copy issuer URL"><span>{{ page.list.oidc_issuer_url }}</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button>
+                {% endif %}
+                {% if !page.list.oidc_subject_pattern.is_empty() %}
+                <button class="cw-ts-copy-value" type="button" data-ts-copy="{{ page.list.oidc_subject_pattern }}" title="Copy subject pattern"><span>{{ page.list.oidc_subject_pattern }}</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></span></button>
+                {% endif %}
+              </article>
+              <article class="cw-ts-how-card">
+                <span class="cw-ts-how-step">02</span>
+                <h3>Store only public federation metadata</h3>
+                <p>Add the federated client ID and ACL tag here. Codewire automatically registers the canonical audience and stores zero secrets.</p>
+              </article>
+              <article class="cw-ts-how-card">
+                <span class="cw-ts-how-step">03</span>
+                <h3>Join in userspace on Sandbox boot</h3>
+                <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
+              </article>
+            </div>
+          </section>
+
+          {% if organization.can_admin %}
+          <dialog class="cw-dialog" data-dialog id="add-tailscale-connection" aria-labelledby="add-tailscale-connection-title"{% if page.create.open %} data-dialog-auto-open{% endif %}>
+            <header class="cw-dialog-header"><h2 id="add-tailscale-connection-title">Add Tailscale connection</h2></header>
+            <form class="cw-dialog-body cw-form" id="add-tailscale-connection-form" method="post" action="/{{ organization.slug }}/tailscale/_actions/create" data-ts-create-form>
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              {% if !page.create.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.create.error }}</p>{% endif %}
+
+              <div class="cw-field">
+                <span class="cw-label">Provider</span>
+                <div class="cw-ts-provider-group">
+                  <label class="cw-ts-provider-choice">
+                    <input class="cw-radio" type="radio" name="provider" value="tailscale"{% if page.create.provider != "headscale" %} checked{% endif %}>
+                    <span class="cw-ts-tile cw-ts-tile--sm" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+                    <span class="cw-ts-provider-choice-copy"><span>Tailscale</span><small>tailscale.com</small></span>
+                  </label>
+                  <label class="cw-ts-provider-choice">
+                    <input class="cw-radio" type="radio" name="provider" value="headscale"{% if page.create.provider == "headscale" %} checked{% endif %}>
+                    <span class="cw-ts-tile cw-ts-tile--sm cw-ts-tile--headscale" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+                    <span class="cw-ts-provider-choice-copy"><span>Headscale</span><small>Self-hosted control server</small></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="cw-field">
+                <label class="cw-label" for="ts-conn-name">Name</label>
+                <input class="cw-input cw-input--mono" id="ts-conn-name" name="name" value="{{ page.create.name }}" maxlength="64" pattern="[a-z0-9]([a-z0-9._\-]{0,62}[a-z0-9])?" placeholder="corp-tailnet" autocomplete="off" required>
+                <p class="cw-field-help">Lowercase letters, digits, dots, underscores, or dashes.</p>
+              </div>
+
+              <div class="cw-field" data-ts-control-url-field{% if page.create.provider != "headscale" %} hidden{% endif %}>
+                <label class="cw-label" for="ts-conn-control-url">Control server URL</label>
+                <input class="cw-input cw-input--mono" id="ts-conn-control-url" name="control_url" value="{{ page.create.control_url }}" type="url" placeholder="https://headscale.example.com" autocomplete="off">
+              </div>
+
+              <div class="cw-field">
+                <span class="cw-label">Authentication</span>
+                <div class="cw-ts-provider-group">
+                  <label class="cw-ts-provider-choice">
+                    <input class="cw-radio" type="radio" name="auth_mode" value="oidc_wif"{% if page.create.auth_mode != "interactive" %} checked{% endif %}>
+                    <span class="cw-ts-provider-choice-copy"><span>OIDC Workload Identity</span><small>Zero secrets · auto-join</small></span>
+                  </label>
+                  <label class="cw-ts-provider-choice">
+                    <input class="cw-radio" type="radio" name="auth_mode" value="interactive"{% if page.create.auth_mode == "interactive" %} checked{% endif %}>
+                    <span class="cw-ts-provider-choice-copy"><span>Interactive sign-in</span><small>Browser approval per Sandbox</small></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="cw-stack" data-ts-oidc-fields{% if page.create.auth_mode == "interactive" %} hidden{% endif %}>
+                <div class="cw-field-row">
+                  <div class="cw-field">
+                    <label class="cw-label" for="ts-conn-client-id">Federated client ID</label>
+                    <input class="cw-input cw-input--mono" id="ts-conn-client-id" name="client_id" value="{{ page.create.client_id }}" placeholder="k12345CNTRL" autocomplete="off">
+                  </div>
+                  <div class="cw-field">
+                    <label class="cw-label" for="ts-conn-tag">ACL tag</label>
+                    <input class="cw-input cw-input--mono" id="ts-conn-tag" name="tag" value="{{ page.create.tag }}" placeholder="tag:cw-vm" autocomplete="off">
+                  </div>
+                </div>
+                <div class="cw-field-row">
+                  <div class="cw-field">
+                    <label class="cw-label" for="ts-conn-audience">Custom OIDC audience (optional)</label>
+                    <input class="cw-input cw-input--mono" id="ts-conn-audience" name="audience" value="{{ page.create.audience }}" placeholder="https://api.tailscale.com/<client_id>" autocomplete="off">
+                  </div>
+                  <div class="cw-field">
+                    <label class="cw-label" for="ts-conn-group">Required identity group (optional)</label>
+                    <input class="cw-input cw-input--mono" id="ts-conn-group" name="required_group" value="{{ page.create.required_group }}" placeholder="infra" autocomplete="off">
+                  </div>
+                </div>
+              </div>
+
+              <label class="cw-choice">
+                <input class="cw-checkbox" type="checkbox" name="accept_routes" value="1"{% if page.create.accept_routes %} checked{% endif %}>
+                <span>Accept subnet routes advertised by the tailnet</span>
+              </label>
+            </form>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button" type="submit" form="add-tailscale-connection-form">Add connection</button>
+            </footer>
+          </dialog>
+          {% endif %}
+          {% endif %}
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>

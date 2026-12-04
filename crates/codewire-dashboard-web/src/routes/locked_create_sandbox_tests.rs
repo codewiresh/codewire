@@ -84,6 +84,7 @@ fn organization(cloud_activation_pending: bool) -> OrganizationContext {
         agent_chat: false,
         automations: false,
         gvisor_environments: false,
+        tailscale: false,
         cloud_activation_pending,
         assistant_channels: false,
     })

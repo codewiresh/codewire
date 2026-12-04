@@ -28,6 +28,8 @@ fn submission(
         gvisor_environments: None,
         assistant_channels_was: None,
         assistant_channels: None,
+        tailscale_was: None,
+        tailscale: None,
     }
 }
 
@@ -65,6 +67,18 @@ fn assistant_channels_has_its_own_switch() {
     form.assistant_channels_was = Some(true);
     form.assistant_channels = None;
     assert_eq!(changes(&form), [(Feature::AssistantChannels, false)]);
+}
+
+#[test]
+fn tailscale_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.tailscale_was = Some(false);
+    form.tailscale = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::Tailscale, true)]);
+
+    form.tailscale_was = Some(true);
+    form.tailscale = None;
+    assert_eq!(changes(&form), [(Feature::Tailscale, false)]);
 }
 
 #[test]

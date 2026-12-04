@@ -303,6 +303,7 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                tailscale: None,
                 credential_attention: Vec::new(),
             }
         };

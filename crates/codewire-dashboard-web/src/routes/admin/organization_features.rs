@@ -39,6 +39,8 @@ pub(in crate::routes) struct FeaturesSubmission {
     gvisor_environments: Option<String>,
     assistant_channels_was: Option<bool>,
     assistant_channels: Option<String>,
+    tailscale_was: Option<bool>,
+    tailscale: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub(super) enum Feature {
     Automations,
     GvisorEnvironments,
     AssistantChannels,
+    Tailscale,
 }
 
 /// The switches the administrator changed, with their new values: each one
@@ -84,6 +87,11 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             Feature::AssistantChannels,
             form.assistant_channels_was,
             form.assistant_channels.is_some(),
+        ),
+        (
+            Feature::Tailscale,
+            form.tailscale_was,
+            form.tailscale.is_some(),
         ),
     ]
     .into_iter()
@@ -166,6 +174,10 @@ pub(in crate::routes) async fn set_organization_features(
                     enabled,
                 )
                 .await
+            }
+            Feature::Tailscale => {
+                admin_connect::set_organization_tailscale(&state, cookie, organization_id, enabled)
+                    .await
             }
         };
         match result {

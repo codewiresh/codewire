@@ -53,8 +53,17 @@ pub(super) async fn fragment(
     if !environment.confidential_actions_allowed {
         return error_page(WebError::Forbidden);
     }
-    let (policy_list, editor) = tokio::join!(
+    let (policy_list, tailscale_list, editor) = tokio::join!(
         network_policies_connect::list(&state, cookie.clone(), &organization.id),
+        async {
+            if organization.tailscale {
+                crate::tailscale_connect::list(&state, cookie.clone(), &organization.id)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        },
         async {
             if !environment.can_destroy {
                 return None;
@@ -79,6 +88,8 @@ pub(super) async fn fragment(
             editor,
             network_selection: &environment.network_policy,
             network_policies: policy_list.ok(),
+            tailscale: environment.tailscale.as_ref(),
+            tailscale_connections: tailscale_list,
             csrf_token: csrf_cookie_value(&headers).unwrap_or_default(),
         },
     )
@@ -192,6 +203,7 @@ mod tests {
             agent_chat: false,
             automations: false,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
             environments_url: "/synthetic/".into(),
@@ -215,6 +227,8 @@ mod tests {
                 editor: None,
                 network_selection: wire,
                 network_policies: None,
+                tailscale: None,
+                tailscale_connections: None,
                 csrf_token: CSRF,
             }
             .render()
@@ -223,8 +237,8 @@ mod tests {
                 html.contains(&format!("data-workspace-network-summary>{expected}</span>")),
                 "wire value `{wire}` should render `{expected}`, got:\n{html}"
             );
-            // Network policy and then Ports follow the sources, and each
-            // opens its own hidden screen with only Back.
+            // Network policy and Ports follow the sources; Tailscale stays hidden
+            // while the organization has not opted in.
             let at = |marker: &str| {
                 html.find(marker)
                     .unwrap_or_else(|| panic!("missing {marker}"))
@@ -237,6 +251,8 @@ mod tests {
                 at("id=\"sandbox-ports-content\""),
             ];
             assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+            assert!(!html.contains("data-workspace-detail-open=\"tailscale\""));
+            assert!(!html.contains("data-workspace-detail=\"tailscale\""));
             assert_eq!(
                 html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                     .count(),
@@ -244,6 +260,28 @@ mod tests {
             );
             assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
+
+        let mut opted_in = organization;
+        opted_in.tailscale = true;
+        let html = SandboxSettingsTemplate {
+            organization: &opted_in,
+            environment_id: ENV_ID,
+            editor: None,
+            network_selection: "hosted-default",
+            network_policies: None,
+            tailscale: None,
+            tailscale_connections: None,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("opted-in sandbox settings template");
+        assert!(html.contains("data-workspace-detail-open=\"tailscale\""));
+        assert!(html.contains("data-workspace-detail=\"tailscale\" hidden"));
+        assert_eq!(
+            html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
+                .count(),
+            3
+        );
     }
 
     #[tokio::test]

@@ -242,6 +242,7 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             agent_chat: false,
             automations: enabled,
             gvisor_environments: false,
+            tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
         };

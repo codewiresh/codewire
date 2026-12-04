@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tailscale connections fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/tailscale.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="../../tailscale.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>tailscale</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-org-management-page"><div class="cw-org-management-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+<h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+<ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="tailscale-connections.html" aria-current="page">Tailscale</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="/example-org/members/">Members</a></li><li><a class="cw-nav-link" href="/example-org/billing/">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main cw-tailscale-page">
+    <header class="cw-page-header cw-page-header--stacked">
+      <div class="cw-page-header-row">
+        <div class="cw-tailscale-title-group">
+          <span class="cw-ts-tile" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+          <h1 class="cw-page-title">Tailscale</h1>
+        </div>
+        <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+      </div>
+      <p class="cw-page-description">Connect Sandboxes in Example organization to your Tailscale or Headscale tailnet via short-lived Sandbox OIDC tokens, with no stored secrets.</p>
+    </header>
+    <section class="cw-section" aria-labelledby="tailscale-connections-title">
+      <div class="cw-section-header"><div><h2 id="tailscale-connections-title" class="cw-section-title">Connections</h2></div></div>
+      <ul class="cw-ts-list">
+        <li class="cw-ts-row">
+          <div class="cw-ts-row-main">
+            <span class="cw-ts-tile" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+            <div class="cw-ts-row-copy">
+              <div class="cw-ts-row-head">
+                <p class="cw-ts-row-name">corp-tailnet</p>
+                <span class="cw-badge">Tailscale</span>
+                <span class="cw-badge">OIDC WIF</span>
+                <span class="cw-badge">tag:cw-vm</span>
+              </div>
+              <div class="cw-ts-row-meta">
+                <span>4 Sandboxes</span>
+                <span>·</span>
+                <button class="cw-ts-copy-value" type="button" data-ts-copy="https://api.tailscale.com/k9a8b7c6d5CNTRL" title="Copy OIDC audience"><span>https://api.tailscale.com/k9a8b7c6d5CNTRL</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button>
+              </div>
+            </div>
+          </div>
+          <div class="cw-ts-row-actions">
+            <button class="cw-button cw-button--outline cw-button--small" type="button">Remove</button>
+          </div>
+        </li>
+        <li class="cw-ts-row">
+          <div class="cw-ts-row-main">
+            <span class="cw-ts-tile cw-ts-tile--headscale" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+            <div class="cw-ts-row-copy">
+              <div class="cw-ts-row-head">
+                <p class="cw-ts-row-name">staging-headscale</p>
+                <span class="cw-badge">Headscale</span>
+                <span class="cw-badge">OIDC WIF</span>
+                <span class="cw-badge">tag:cw-staging</span>
+              </div>
+              <div class="cw-ts-row-meta">
+                <span>2 Sandboxes</span>
+                <span>·</span><code>https://headscale.example.com</code>
+                <span>·</span><span>group <code>infra</code></span>
+                <span>·</span>
+                <button class="cw-ts-copy-value" type="button" data-ts-copy="https://headscale.example.com/oidc/k12345CNTRL" title="Copy OIDC audience"><span>https://headscale.example.com/oidc/k12345CNTRL</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button>
+              </div>
+            </div>
+          </div>
+          <div class="cw-ts-row-actions">
+            <button class="cw-button cw-button--outline cw-button--small" type="button">Remove</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+    <section class="cw-section cw-ts-how" aria-labelledby="tailscale-how-title">
+      <div class="cw-section-header"><div><h2 id="tailscale-how-title" class="cw-section-title">How it works</h2></div></div>
+      <div class="cw-ts-how-grid">
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">01</span>
+          <h3>Trust this organization's OIDC issuer</h3>
+          <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
+          <button class="cw-ts-copy-value" type="button" data-ts-copy="https://oidc.codewire.sh/org/00000000-0000-0000-0000-000000000001" title="Copy issuer URL"><span>https://oidc.codewire.sh/org/00000000-0000-0000-0000-000000000001</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button>
+          <button class="cw-ts-copy-value" type="button" data-ts-copy="org:00000000-0000-0000-0000-000000000001:sandbox:*" title="Copy subject pattern"><span>org:00000000-0000-0000-0000-000000000001:sandbox:*</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button>
+        </article>
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">02</span>
+          <h3>Store only public federation metadata</h3>
+          <p>Add the federated client ID and ACL tag here. Codewire automatically registers the canonical audience and stores zero secrets.</p>
+        </article>
+        <article class="cw-ts-how-card">
+          <span class="cw-ts-how-step">03</span>
+          <h3>Join in userspace on Sandbox boot</h3>
+          <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
+        </article>
+      </div>
+    </section>
+    <dialog class="cw-dialog" data-dialog id="add-tailscale-connection" aria-labelledby="add-tailscale-connection-title">
+      <header class="cw-dialog-header"><h2 id="add-tailscale-connection-title">Add Tailscale connection</h2></header>
+      <form class="cw-dialog-body cw-form" id="add-tailscale-connection-form" method="post" action="#" data-ts-create-form>
+        <input type="hidden" name="_csrf" value="design-fixture-only">
+        <div class="cw-field">
+          <span class="cw-label">Provider</span>
+          <div class="cw-ts-provider-group">
+            <label class="cw-ts-provider-choice">
+              <input class="cw-radio" type="radio" name="provider" value="tailscale" checked>
+              <span class="cw-ts-tile cw-ts-tile--sm" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+              <span class="cw-ts-provider-choice-copy"><span>Tailscale</span><small>tailscale.com</small></span>
+            </label>
+            <label class="cw-ts-provider-choice">
+              <input class="cw-radio" type="radio" name="provider" value="headscale">
+              <span class="cw-ts-tile cw-ts-tile--sm cw-ts-tile--headscale" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-tailscale"/></svg></span>
+              <span class="cw-ts-provider-choice-copy"><span>Headscale</span><small>Self-hosted control server</small></span>
+            </label>
+          </div>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="ts-conn-name">Name</label>
+          <input class="cw-input cw-input--mono" id="ts-conn-name" name="name" value="" maxlength="64" pattern="[a-z0-9]([a-z0-9._\-]{0,62}[a-z0-9])?" placeholder="corp-tailnet" autocomplete="off" required>
+          <p class="cw-field-help">Lowercase letters, digits, dots, underscores, or dashes.</p>
+        </div>
+        <div class="cw-field" data-ts-control-url-field hidden>
+          <label class="cw-label" for="ts-conn-control-url">Control server URL</label>
+          <input class="cw-input cw-input--mono" id="ts-conn-control-url" name="control_url" value="" type="url" placeholder="https://headscale.example.com" autocomplete="off">
+        </div>
+        <div class="cw-field">
+          <span class="cw-label">Authentication</span>
+          <div class="cw-ts-provider-group">
+            <label class="cw-ts-provider-choice">
+              <input class="cw-radio" type="radio" name="auth_mode" value="oidc_wif" checked>
+              <span class="cw-ts-provider-choice-copy"><span>OIDC Workload Identity</span><small>Zero secrets · auto-join</small></span>
+            </label>
+            <label class="cw-ts-provider-choice">
+              <input class="cw-radio" type="radio" name="auth_mode" value="interactive">
+              <span class="cw-ts-provider-choice-copy"><span>Interactive sign-in</span><small>Browser approval per Sandbox</small></span>
+            </label>
+          </div>
+        </div>
+        <div class="cw-stack" data-ts-oidc-fields>
+          <div class="cw-field-row">
+            <div class="cw-field">
+              <label class="cw-label" for="ts-conn-client-id">Federated client ID</label>
+              <input class="cw-input cw-input--mono" id="ts-conn-client-id" name="client_id" value="" placeholder="k12345CNTRL" autocomplete="off">
+            </div>
+            <div class="cw-field">
+              <label class="cw-label" for="ts-conn-tag">ACL tag</label>
+              <input class="cw-input cw-input--mono" id="ts-conn-tag" name="tag" value="" placeholder="tag:cw-vm" autocomplete="off">
+            </div>
+          </div>
+          <div class="cw-field-row">
+            <div class="cw-field">
+              <label class="cw-label" for="ts-conn-audience">Custom OIDC audience (optional)</label>
+              <input class="cw-input cw-input--mono" id="ts-conn-audience" name="audience" value="" placeholder="https://api.tailscale.com/<client_id>" autocomplete="off">
+            </div>
+            <div class="cw-field">
+              <label class="cw-label" for="ts-conn-group">Required identity group (optional)</label>
+              <input class="cw-input cw-input--mono" id="ts-conn-group" name="required_group" value="" placeholder="infra" autocomplete="off">
+            </div>
+          </div>
+        </div>
+        <label class="cw-choice">
+          <input class="cw-checkbox" type="checkbox" name="accept_routes" value="1">
+          <span>Accept subnet routes advertised by the tailnet</span>
+        </label>
+      </form>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+        <button class="cw-button" type="submit" form="add-tailscale-connection-form">Add connection</button>
+      </footer>
+    </dialog>
+  </div></div></div></main>
+</body>
+</html>
