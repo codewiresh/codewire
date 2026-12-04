@@ -33,6 +33,7 @@ tailscale.com, and Production.
 | `own-tailnet-bad-key` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-leave` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-sandbox-unchanged` | observed 2026-11-23 and 2026-12-03, but `cw network connect` | not yet observed |
+| `own-tailnet-org-opt-in` | not yet observed | not yet observed |
 | `own-tailnet-org-connection` | not yet observed | not yet observed |
 | `own-tailnet-wif-create` | not yet observed | not yet observed |
 | `own-tailnet-workspace-status` | not yet observed | not yet observed |
@@ -299,6 +300,29 @@ tailscale.com, and Production.
 - **Not yet observed:**
   - `cw network connect`: Dev's Mesh refused the smoke identity
     ("forbidden"), so the sandbox had no Mesh member.
+
+## `own-tailnet-org-opt-in`: gate managed Tailscale per organization (default off)
+
+- **Driving it:**
+  1. For a newly created or un-enabled organization, open Settings and Create
+     Sandbox in the dashboard, and call `ListTailscaleConnections` /
+     `CreateTailscaleConnection` / `CreateEnvironment` with `tailscale`.
+  2. As a global administrator, open `/admin/organizations/<id>/`, check
+     `Tailscale`, and save.
+  3. Repeat step 1, then disable `Tailscale` again while a Sandbox is already
+     connected and test disconnecting it.
+- **Proof:**
+  - While `tailscale_enabled` is `false`, `Organization → Tailscale` is hidden
+    from navigation (direct `/{slug}/tailscale/` returns 404), the `Tailscale`
+    secondary screen is hidden in Create Sandbox, and orchestration refuses
+    Tailscale connection CRUD and new Sandbox attachments with
+    `failed_precondition` (`tailscale_not_enabled`).
+  - Enabling `Tailscale` via `AdminService.SetOrganizationTailscale` records an
+    `admin.organization.tailscale_set` audit entry and reveals the dashboard
+    surfaces and RPCs for that organization.
+  - Disabling `Tailscale` leaves existing connected Sandboxes untouched and
+    still allows disconnecting them cleanly, while refusing new attachments.
+- **Observed:** not yet observed.
 
 ## `own-tailnet-org-connection`: add an organization Tailscale or Headscale WIF connection
 

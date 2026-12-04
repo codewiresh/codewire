@@ -1811,7 +1811,20 @@ Observed on Dev against a Headscale tailnet, including the hosted refusal log;
 observed (`docs/journeys/own-tailnet.md`).
 
 Target, not yet shipped (#5741): **managed Tailscale client setup via OIDC
-Workload Identity Federation.** An organization admin may configure named
+Workload Identity Federation.** Managed Tailscale is gated per organization by
+`organizations.tailscale_enabled` (default `false`), toggled by a global
+administrator on `/admin/organizations/<id>/` via
+`AdminService.SetOrganizationTailscale` (audited as
+`admin.organization.tailscale_set`). While off for an organization, the
+dashboard hides `Organization → Tailscale` (returning 404 on direct visits) and
+the `Tailscale` secondary screen in Create Sandbox (and in Edit Sandbox unless
+the Sandbox already has an active Tailscale attachment), and orchestration
+refuses `ListTailscaleConnections`, `CreateTailscaleConnection`,
+`DeleteTailscaleConnection`, `CreateEnvironment` with `tailscale`, and
+`UpdateEnvironmentTailscale` (connect, interactive, or re-authenticate) with
+`failed_precondition` (`tailscale_not_enabled`). Disabling the opt-in leaves
+existing connected Sandboxes running and still permits disconnecting them. Once
+enabled for an organization, an organization admin may configure named
 Tailscale or Headscale connections under `Organization → Tailscale` without
 storing any long-lived Tailscale OAuth secret or static auth key in Codewire:
 - **Zero-secret OIDC Workload Identity Federation (primary).** Each federated
@@ -1842,9 +1855,9 @@ storing any long-lived Tailscale OAuth secret or static auth key in Codewire:
   Tailscale and proxy state, and `Edit Sandbox → Tailscale` reflects live state
   over SSE (`codewire:live:sandbox`, no polling).
 
-Not yet observed (`own-tailnet-org-connection`, `own-tailnet-wif-create`,
-`own-tailnet-workspace-status`, `own-tailnet-disconnect` in
-`docs/journeys/own-tailnet.md`).
+Not yet observed (`own-tailnet-org-opt-in`, `own-tailnet-org-connection`,
+`own-tailnet-wif-create`, `own-tailnet-workspace-status`,
+`own-tailnet-disconnect` in `docs/journeys/own-tailnet.md`).
 
 Hosted network policy today
 (`crates/codewire-orchestration/src/sandbox/template/network.rs`):
