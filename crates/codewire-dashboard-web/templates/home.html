@@ -159,8 +159,8 @@
     </div>
   </section>
 
-  <section class="tile tile--dark speed-card" id="speed" data-st="1" data-speed-trio aria-labelledby="speed-title">
-    <div class="speed-head">
+  <section class="speed-group" id="speed" data-st="1" data-speed-trio aria-labelledby="speed-title">
+    <div class="tile tile--dark speed-head-tile">
       <h2 class="statement statement--lg" id="speed-title">
         <strong>Give your agent a personal computer.</strong>
         <span>Full Linux machines built for real engineering, with systemd and Docker inside. Live forks, suspend and resume, hibernate, and instant wake with memory and processes intact.</span>
@@ -168,7 +168,7 @@
     </div>
 
     <div class="cw-speed-trio">
-      <article class="cw-speed-sub" aria-labelledby="speed-start-title">
+      <article class="tile tile--dark cw-speed-sub" aria-labelledby="speed-start-title">
         <header class="cw-speed-sub-head">
           <p class="tag">Wake &amp; create timing</p>
           <h3 id="speed-start-title">Awake in 1.4 ms. New sandbox in &lt;0.5s.</h3>
@@ -209,7 +209,7 @@
         </figure>
       </article>
 
-      <article class="cw-speed-sub" aria-labelledby="speed-sleep-title">
+      <article class="tile tile--dark cw-speed-sub" aria-labelledby="speed-sleep-title">
         <header class="cw-speed-sub-head">
           <p class="tag">Suspend and resume</p>
           <h3 id="speed-sleep-title">Pause with memory, pick up where it was.</h3>
@@ -243,7 +243,7 @@
         </figure>
       </article>
 
-      <article class="cw-speed-sub" aria-labelledby="speed-fork-title">
+      <article class="tile tile--dark cw-speed-sub" aria-labelledby="speed-fork-title">
         <header class="cw-speed-sub-head">
           <p class="tag">Live forks</p>
           <h3 id="speed-fork-title">Copy a running VM, memory and all.</h3>
@@ -608,28 +608,16 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
     </article>
   </section>
 
-  <section class="tile tile--dark eco-card" id="tools" data-st="6" aria-labelledby="tools-title">
-    <h2 class="statement statement--lg" id="tools-title">
-      <strong>Compatible with the tools you already use.</strong>
-      <span>Connect a GitHub repository, attach application secrets safely, and drive sandboxes from your favorite agent, workspace manager, CLI, or SDK.</span>
-    </h2>
+  <section class="eco-row" id="tools" data-st="6" aria-labelledby="tools-title">
+    <div class="tile tile--dark eco-lead">
+      <h2 class="statement statement--lg" id="tools-title">
+        <strong>Compatible with the tools you already use.</strong>
+        <span>Connect a GitHub repository, attach application secrets safely, and drive sandboxes from your favorite agent, workspace manager, CLI, or SDK.</span>
+      </h2>
+    </div>
 
     <div class="eco-grid">
-      <article class="eco-item">
-        <img class="eco-icon-img" src="/assets/codewire/tools/rex-v1.png" width="44" height="44" alt="">
-        <h3>Rex</h3>
-        <p>Run a Rex server inside a Codewire VM. Create, run, and attach to Codewire sessions directly from Rex’s command palette.</p>
-        <a class="eco-link" href="/docs/integrations/rex">Install Rex on your Codewire VM ↗</a>
-      </article>
-
-      <article class="eco-item">
-        <div class="eco-icon-box" aria-hidden="true"><svg class="eco-mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 318.60232 202.66667" fill="currentColor"><g transform="translate(-6.6666669,-70.666669)"><path d="m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z"/></g></svg></div>
-        <h3>Orca</h3>
-        <p>Give every Orca workspace its own dedicated local VM or cloud sandbox with one-click setup.</p>
-        <a class="eco-link" href="/docs/integrations/orca">Get the Orca plugin ↗</a>
-      </article>
-
-      <article class="eco-item">
+      <article class="tile tile--dark eco-item">
         <ul class="eco-agent-stack" aria-label="Claude, Codex, Cursor, Kimi, Pi, Gemini CLI and Amp">
           <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Claude</title><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z" /></svg></li>
             <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>OpenAI</title><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z" /></svg></li>
@@ -644,13 +632,27 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
         <a class="eco-link" href="/docs/agents/supported">Supported agents ↗</a>
       </article>
 
-      <article class="eco-item">
+      <article class="tile tile--dark eco-item">
+        <div class="eco-icon-box" aria-hidden="true"><svg class="eco-mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 318.60232 202.66667" fill="currentColor"><g transform="translate(-6.6666669,-70.666669)"><path d="m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z"/></g></svg></div>
+        <h3>Orca</h3>
+        <p>Give every Orca workspace its own dedicated local VM or cloud sandbox with one-click setup.</p>
+        <a class="eco-link" href="/docs/integrations/orca">Get the Orca plugin ↗</a>
+      </article>
+
+      <article class="tile tile--dark eco-item">
         <div class="eco-icon-box" aria-hidden="true">
           <svg class="eco-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4" shape-rendering="crispEdges"><rect x="0" y="0" width="3" height="1" fill="currentColor"/><rect x="2" y="1" width="1" height="1" fill="currentColor"/><rect x="0" y="1" width="1" height="3" fill="currentColor"/><rect x="1" y="2" width="1" height="1" fill="currentColor"/><rect x="3" y="2" width="1" height="2" fill="currentColor"/></svg>
         </div>
         <h3>pi-durable</h3>
         <p>Give your pi-durable application a persistent sandbox for its long-running code and state.</p>
         <a class="eco-link" href="https://github.com/earendil-works/pi/tree/main/packages/durable">Use pi-durable ↗</a>
+      </article>
+
+      <article class="tile tile--dark eco-item">
+        <img class="eco-icon-img" src="/assets/codewire/tools/rex-v1.png" width="44" height="44" alt="">
+        <h3>Rex</h3>
+        <p>Run a Rex server inside a Codewire VM. Create, run, and attach to Codewire sessions directly from Rex’s command palette.</p>
+        <a class="eco-link" href="/docs/integrations/rex">Install Rex on your Codewire VM ↗</a>
       </article>
     </div>
   </section>
