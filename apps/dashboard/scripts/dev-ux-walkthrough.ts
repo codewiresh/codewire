@@ -919,7 +919,9 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
   }
   owned.beforeCreate();
   await button(page, "Create Sandbox").click();
-  await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/\?message=environment-created$/);
+  // Create redirects to ?message=environment-created, which terminal-readiness
+  // strips with history.replaceState on mount (#7010).
+  await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/(?:\?message=environment-created)?$/);
   return `/${slug}/${await owned.createdId(deadline)}/`;
 }
 
@@ -1180,9 +1182,9 @@ export async function runDevUxWalkthrough(page: Page, options: {
     owned.beforeCreate();
     submitted = Date.now();
     await button(page, "Create Sandbox").click();
-    // Create lands on the new Sandbox's page; the landing URL is the
-    // acceptance.
-    await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/\?message=environment-created$/);
+    // Create lands on the new Sandbox's page; terminal-readiness strips the
+    // one-shot ?message=environment-created query parameter on mount (#7010).
+    await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/(?:\?message=environment-created)?$/);
     accepted = Date.now();
   });
   // This shape has no warm pool on Dev, so its start outlasts the landing
@@ -1535,12 +1537,28 @@ export async function runDevUxWalkthrough(page: Page, options: {
       "Stopping does not cancel automatic deletion."]) await expect(stop).toContainText(effect);
     await button(stop, "Cancel").click();
     await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+    // Stop and Start run in-place without a page reload, duplicate banners, or
+    // ?message= redirects (#7010).
+    await page.evaluate(() => { document.documentElement.dataset.uxLifecycleInPlace = "1"; });
     await button(page, "Stop").click();
     await button(stop, "Stop Sandbox").click();
+    await expect(stop).toBeHidden();
     await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
     await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped", { timeout: 120_000 });
-    await button(page, "Start").click();
+    expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
     await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+    await expect(notice(page)).toBeVisible();
+    await expect(notice(page)).toHaveAttribute("data-graphic", "stopped");
+    await expect(noticeText(page)).toContainText("Files saved");
+    await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeHidden();
+    await button(page, "Start Sandbox").click();
+    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
     // This Sandbox's setup finished on its first run, so a restart shows the
     // start row alone, from the first paint until it runs.
     const restarted = Date.now();
@@ -1549,6 +1567,11 @@ export async function runDevUxWalkthrough(page: Page, options: {
       ["one-row", () => expect(startListRows(page)).toHaveText([START_ROW])],
     ]);
     await expect(page.locator("[data-sandbox-state]")).toHaveText("running", { timeout: 240_000 });
+    expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
+    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+    await expect(notice(page)).toBeHidden();
     await expect(button(page, "New tab")).toBeEnabled({ timeout: 60_000 });
     if (shownAlone && await holds("lifecycle-live-state-start-list", [
       ["one-row-kept", async () => expect(await startListRows(page).allTextContents()).toEqual([START_ROW])],
