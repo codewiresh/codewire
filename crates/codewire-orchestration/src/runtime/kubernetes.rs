@@ -167,7 +167,11 @@ impl KubernetesDriver {
     }
 
     fn sandbox_client(&self, placement: &Placement) -> SandboxClient {
-        SandboxClient::new(self.client.clone(), &placement.namespace)
+        let client = SandboxClient::new(self.client.clone(), &placement.namespace);
+        match self.rendering.standard_runtime.as_ref() {
+            Some(runtime) => client.with_standard_runtime_image(runtime.runtime_image()),
+            None => client,
+        }
     }
 
     /// The options `intent` renders from here.

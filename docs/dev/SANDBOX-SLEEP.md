@@ -188,19 +188,26 @@ the hibernate timeout is reached.
   start-on-access (`cw shell`, `cw exec`, `cw attach`, `cw run`, `ssh`, and
   signed-in preview visits that wake a hibernated Sandbox).
 - **Rendering the restoring Pod:**
-  - Orchestration checks whether the hibernate record's runtime image digest
-    and workspace image-disk digest are still within the 30-day admission
-    allow window
-    ([`CODEWIRE-GUARD-RUNTIME-PROFILES.md`](CODEWIRE-GUARD-RUNTIME-PROFILES.md)).
-  - If they are allowed, orchestration renders the new Pod with the hibernate
-    record's runtime image digest and workspace image-disk reference/ids and
-    sets `CODEWIRE_VM_RESTORE_GENERATION=<G>` on the `workspace` container.
-    The Pod mounts the Sandbox's existing node-local volume (scheduling onto
-    the same node).
-  - If the 30-day window has elapsed or the digests are no longer admitted,
-    orchestration clears the hibernate record, records the fallback reason
-    (`runtime_image_expired`), and renders a normal cold-boot Pod on the
-    current release digests (without `CODEWIRE_VM_RESTORE_GENERATION`).
+  - Orchestration checks whether the hibernate record is still within the
+    30-day admission allow window
+    ([`CODEWIRE-GUARD-RUNTIME-PROFILES.md`](CODEWIRE-GUARD-RUNTIME-PROFILES.md))
+    **and** whether its recorded `runtime_image_digest` matches the cluster's
+    current `standard` `pod-runtime` pin (`#7066`).
+  - If the record is within the window and its `runtime_image_digest` matches
+    the current pin, orchestration keeps the hibernate generation and sets
+    `CODEWIRE_VM_RESTORE_GENERATION=<G>` on the `workspace` container. The Pod
+    mounts the Sandbox's existing node-local volume (scheduling onto the same
+    node).
+  - If the 30-day window has elapsed (`runtime-image-expired`), the metadata
+    is damaged (`damaged-memory-file`), or the recorded `runtime_image_digest`
+    is behind the cluster's current `pod-runtime` pin
+    (`runtime-image-digest-mismatch`), orchestration discards any parked
+    hibernate interception CA, clears `CODEWIRE_VM_RESTORE_GENERATION`,
+    re-pins the Sandbox's `workspace` container image and
+    `CODEWIRE_STANDARD_RUNTIME_IMAGE_DIGEST` to the current `pod-runtime` pin,
+    and cold-boots the Pod (preserving `/workspace` and durable session
+    metadata, including OSC 7577 resume records). Any ordinary Stop -> Start on
+    `standard` re-pins the `pod-runtime` image the same way.
 - **In `cw __pod-runtime` at boot:**
   - When `CODEWIRE_VM_RESTORE_GENERATION` is unset (ordinary cold start, or
     start after `cw stop` of a hibernated Sandbox), the runtime deletes any

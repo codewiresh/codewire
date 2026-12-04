@@ -95,6 +95,7 @@
   }
   const NONE = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
   const STOPPING_NOTICE = { kind: "message", text: "Stopping…", tone: "neutral", action: "", label: "", dismissible: false, graphic: "stopping" };
+  const RESTARTING_NOTICE = { kind: "message", text: "Restarting Sandbox to upgrade runtime…", tone: "neutral", action: "", label: "", dismissible: false, graphic: "stopping" };
   const STARTING_NOTICE = { kind: "setup", text: "This Sandbox is starting. Terminals open when it is ready.", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
   const ACTION_MESSAGE_DISMISS_MS = 3_500;
   const SETTLED_ACTION_STATES = ["stopped", "destroyed", "destroying", "archived", "error", "build failed"];
@@ -168,8 +169,10 @@
     const suspendMeta = root.querySelector("[data-suspend-meta]");
     const suspendError = root.querySelector("[data-suspend-error]");
     const suspendScreen = globalThis.CodewireSuspendScreen?.mount(root) || null;
-    // Unified in-place lifecycle transition state (#7010).
-    let lifecycleFlow = "idle"; // "idle" | "suspending" | "resuming" | "hibernating" | "stopping" | "starting" | "waking"
+    // Unified in-place lifecycle transition state (#7010, #7066).
+    let lifecycleFlow = "idle"; // "idle" | "suspending" | "resuming" | "hibernating" | "stopping" | "restarting-stop" | "starting" | "waking"
+    let restartPendingStart = false;
+    let restartCsrf = "";
     let suspendedLiveAt = "";
     let wasRunningUnpaused = false;
     const RESUME_WAIT_TIMEOUT_MS = 65_000;
@@ -207,7 +210,7 @@
       if (lifecycleFlow === "suspending" || lifecycleFlow === "resuming") return "suspended";
       if (lifecycleFlow === "hibernating") return "hibernating";
       if (lifecycleFlow === "waking") return "hibernated";
-      if (lifecycleFlow === "stopping" || lifecycleFlow === "starting") return "";
+      if (lifecycleFlow === "stopping" || lifecycleFlow === "restarting-stop" || lifecycleFlow === "starting" || restartPendingStart) return "";
       const life = value?.lifecycle;
       if (!life) return "";
       if (typeof life.sleepMode === "string") return life.sleepMode;
@@ -287,6 +290,22 @@
         // the actions that recover it.
         const ending = deletionStates.includes(detail.state);
         deleted = detail.state === "destroyed";
+        if (ending || ["error", "build failed"].includes(detail.state)) {
+          restartPendingStart = false;
+        }
+        if (restartPendingStart && !ending && detail.state === "stopped" && !detail.pending
+          && detail.startEligible && lifecycleFlow === "idle") {
+          restartPendingStart = false;
+          const startBody = new URLSearchParams({
+            _csrf: restartCsrf || root.querySelector('[name="_csrf"]')?.value || "",
+            environment_id: environmentId,
+            return_to: "detail",
+          });
+          queueMicrotask(() => {
+            if (!root.isConnected || deleted) return;
+            void submitLifecycle(`/${encodeURIComponent(slug)}/_actions/sandboxes/start`, startBody, "start");
+          });
+        }
         const life = value.lifecycle;
         const isSuspended = !ending && life?.suspended === true;
         if (lifecycleFlow === "suspending" && isSuspended) {
@@ -296,13 +315,15 @@
           lifecycleFlow = "idle";
         }
         const state = heading.querySelector("[data-sandbox-state]");
+        const restartingInPlace = lifecycleFlow === "restarting-stop" || restartPendingStart;
         const pillText = lifecycleFlow === "suspending" ? "suspending…"
           : lifecycleFlow === "resuming" ? "resuming…"
             : lifecycleFlow === "hibernating" ? "hibernating"
-              : lifecycleFlow === "stopping" ? "stopping"
-                : lifecycleFlow === "starting" || lifecycleFlow === "waking" ? "starting"
-                  : life?.stateLabel || stateLabels[detail.state] || detail.state;
-        const pillTone = lifecycleFlow !== "idle" || life?.hibernating === true || life?.stopping === true
+              : restartingInPlace ? "restarting…"
+                : lifecycleFlow === "stopping" ? "stopping"
+                  : lifecycleFlow === "starting" || lifecycleFlow === "waking" ? "starting"
+                    : life?.stateLabel || stateLabels[detail.state] || detail.state;
+        const pillTone = lifecycleFlow !== "idle" || restartPendingStart || life?.hibernating === true || life?.stopping === true
           ? "warning" : detail.tone;
         state.textContent = pillText;
         state.dataset.tone = pillTone;
@@ -312,6 +333,8 @@
         // rendered and the status line below says the rest.
         if (ending || sleepMode !== "") {
           showNotice(NONE);
+        } else if (restartingInPlace) {
+          showNotice(RESTARTING_NOTICE);
         } else if (lifecycleFlow === "stopping") {
           showNotice(STOPPING_NOTICE);
         } else if (lifecycleFlow === "starting") {
@@ -407,7 +430,7 @@
       for (const control of document.querySelectorAll("[data-sandbox-action]")) {
         const action = control.dataset.sandboxAction;
         const life = value?.lifecycle;
-        const busyInPlace = lifecycleFlow !== "idle";
+        const busyInPlace = lifecycleFlow !== "idle" || restartPendingStart;
         const sleepMode = available ? deriveSleepMode(deletionStates.includes(detail.state), value) : "";
         const eligible = available && !submissionPending && !busyInPlace && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate"].includes(action))
           && ({ start: detail.startEligible, stop: detail.stopEligible,
@@ -495,7 +518,7 @@
       const isSuspended = lifecycleFlow === "suspending" || life?.suspended === true;
       const isHibernating = lifecycleFlow === "hibernating" || life?.hibernating === true;
       const isHibernated = life?.hibernated === true;
-      const isStopping = lifecycleFlow === "stopping" || life?.stopping === true;
+      const isStopping = lifecycleFlow === "stopping" || lifecycleFlow === "restarting-stop" || restartPendingStart || life?.stopping === true;
       const isWaking = lifecycleFlow === "waking" || life?.waking === true;
       const isStarting = lifecycleFlow === "starting" || isWaking
         || (value?.running !== true && value?.detail?.desiredState === "started"
@@ -664,7 +687,7 @@
       return { ok: true, payload };
     }
 
-    async function submitLifecycle(actionUrl, body, action) {
+    async function submitLifecycle(actionUrl, body, action, onResult = null) {
       const menu = heading?.querySelector("[data-sandbox-menu]");
       if (menu instanceof HTMLDetailsElement) menu.open = false;
       for (const id of ["sandbox-stop", "sandbox-hibernate"]) {
@@ -774,6 +797,38 @@
         return;
       }
 
+      if (action === "restart") {
+        clearResumeGuard();
+        lifecycleFlow = "restarting-stop";
+        restartPendingStart = true;
+        restartCsrf = body.get("_csrf") || "";
+        suspendScreen?.clear();
+        if (lastObservation) report(lastObservation.available, lastObservation.value);
+        try {
+          const result = await postLifecycle(actionUrl, body);
+          if (!result.ok) throw new Error(result.message || "Could not restart this Sandbox. Try again.");
+          if (result.payload?.status === "starting") {
+            restartPendingStart = false;
+            lifecycleFlow = "idle";
+            document.dispatchEvent(new CustomEvent("codewire:setup-start", { detail: { environmentId, waking: false } }));
+          } else {
+            lifecycleFlow = "idle";
+          }
+          onResult?.(true, "");
+          await refreshNow();
+        } catch (error) {
+          restartPendingStart = false;
+          lifecycleFlow = "idle";
+          const msg = error instanceof Error && error.message
+            ? error.message : "Could not restart this Sandbox. Try again.";
+          inlineError = msg;
+          onResult?.(false, msg);
+          if (lastObservation) report(lastObservation.available, lastObservation.value);
+          void refreshNow();
+        }
+        return;
+      }
+
       if (action === "stop") {
         clearResumeGuard();
         lifecycleFlow = "stopping";
@@ -825,6 +880,25 @@
         if (lastObservation) report(lastObservation.available, lastObservation.value);
       }
     }
+
+    // 1-click Restart to upgrade from the Agent tab or other workspace controls (#7066).
+    document.addEventListener("codewire:sandbox-restart", (event) => {
+      if (!observesDetail || event.detail?.environmentId !== environmentId) return;
+      event.preventDefault();
+      const onResult = typeof event.detail?.onResult === "function" ? event.detail.onResult : null;
+      if (lifecycleFlow !== "idle" || restartPendingStart || submissionPending
+        || heading.dataset.observationAvailable !== "true") {
+        onResult?.(false, "Another Sandbox action is already in progress.");
+        return;
+      }
+      clearActionBanner();
+      const body = new URLSearchParams({
+        _csrf: event.detail?.csrf || root.querySelector('[name="_csrf"]')?.value || "",
+        environment_id: environmentId,
+        return_to: "detail",
+      });
+      void submitLifecycle(`/${encodeURIComponent(slug)}/_actions/sandboxes/restart`, body, "restart", onResult);
+    });
 
     // Intercept sidebar rail actions for the currently open Sandbox so they run
     // in-place instead of triggering a full-page reload (#7010).

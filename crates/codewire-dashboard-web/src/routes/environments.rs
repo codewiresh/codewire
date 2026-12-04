@@ -1862,6 +1862,7 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
         message,
         "environment-started"
             | "environment-stopping"
+            | "environment-restarting"
             | "environment-destroying"
             | "environment-suspended"
             | "environment-resumed"
@@ -2462,6 +2463,7 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "environment-created" => "Sandbox creation started.",
         "environment-started" => "Sandbox start requested.",
         "environment-stopping" => "Sandbox stop requested.",
+        "environment-restarting" => "Sandbox restart requested. Workspace files are kept.",
         "environment-suspended" => {
             "Sandbox suspended. Processes are paused in memory; resume or open it to wake."
         }

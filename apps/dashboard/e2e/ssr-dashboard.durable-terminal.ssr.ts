@@ -5292,11 +5292,197 @@ test("Agent tab composer refuses image attachments fail-closed on older Sandbox 
   const note = agentPanel.locator("[data-agent-note]");
   await expect(note).toBeVisible();
   await expect(note).toHaveAttribute("data-tone", "danger");
-  await expect(note).toContainText("Image attachments require a newer Sandbox runtime");
-  await expect(note).toContainText("Recreate this Sandbox");
+  await expect(note.locator(".cw-agent-note-text")).toHaveText(
+    "This Sandbox is running an older runtime and doesn’t support all features yet.",
+  );
+  await expect(note).not.toContainText("Recreate this Sandbox");
   await expect(agentPanel.locator("[data-agent-attachments]")).toBeHidden();
   expect(uploadCalls).toBe(0);
   expect(launchCalls).toBe(0);
+
+  const restartBtn = note.locator("[data-agent-restart-upgrade]");
+  await expect(restartBtn).toBeVisible();
+  await expect(restartBtn).toHaveText("Restart to upgrade");
+});
+
+test("agent attachments unsupported offers 1-click Restart to upgrade that runs Stop then Start while preserving focus", async ({ page }) => {
+  await transport(page);
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  let phase: "running-old" | "stopping" | "stopped" | "starting" | "running-new" = "running-old";
+  let restartBody = "";
+  let startBody = "";
+  let releaseRestart: (() => void) | null = null;
+  const restartHeld = new Promise<void>((resolve) => { releaseRestart = resolve; });
+
+  const readinessFor = (state: typeof phase) => {
+    const running = state === "running-old" || state === "running-new";
+    const stopped = state === "stopped";
+    const stopping = state === "stopping";
+    const starting = state === "starting";
+    return {
+      environmentId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      running,
+      setupComplete: running,
+      setupRunning: false,
+      setupFailed: false,
+      notice: { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" },
+      lifecycle: {
+        stateLabel: stopping ? "stopping" : starting ? "starting" : stopped ? "stopped" : "running",
+        suspended: false,
+        hibernated: false,
+        hibernating: false,
+        stopping,
+        waking: false,
+        sleepMode: "",
+        hibernatedMeta: "",
+        suspendEligible: running,
+        resumeEligible: false,
+        hibernateEligible: running,
+        snapshotEligible: stopped,
+        forkEligible: true,
+      },
+      detail: {
+        state: stopping ? "stopping" : starting ? "starting" : stopped ? "stopped" : "running",
+        desiredState: stopping || stopped ? "stopped" : "started",
+        tone: running ? "success" : "neutral",
+        lastEvent: "just now",
+        resources: "1 vCPU · 2 GiB · 10 GiB",
+        deletionState: "unscheduled",
+        shutdownAt: null,
+        cpuMillicores: 1000,
+        memoryMib: 2048,
+        diskGib: 10,
+        startEligible: stopped,
+        stopEligible: running,
+        deleteEligible: true,
+        actionsAllowed: true,
+        pending: stopping || starting,
+      },
+    };
+  };
+
+  await page.route("**/_fragments/terminal-readiness*", async (route) => {
+    await route.fulfill({ json: readinessFor(phase) });
+  });
+  await page.route("**/_fragments/agents", async (route) => {
+    const upgraded = phase === "running-new";
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [
+          { agent: "claude", version: "2.1.332", steer: false, interrupt: true, attachments: upgraded },
+          { agent: "codex", version: "0.172.0", steer: true, interrupt: true, attachments: upgraded },
+        ],
+        sessions: [],
+      },
+    });
+  });
+  await page.route("**/fixture-org/_actions/sandboxes/restart", async (route) => {
+    restartBody = route.request().postData() || "";
+    await restartHeld;
+    phase = "stopping";
+    await route.fulfill({ status: 200, json: { status: "restarting", phase: "stopping" } });
+  });
+  await page.route("**/fixture-org/_actions/sandboxes/start", async (route) => {
+    startBody = route.request().postData() || "";
+    phase = "starting";
+    await route.fulfill({ status: 200, json: { status: "starting" } });
+  });
+
+  await openFixture(page);
+  await expect(page.locator("[data-sandbox-observation]")).toHaveAttribute("data-observation-available", "true");
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+
+  await agentPanel.locator("[data-agent-file-input]").setInputFiles({
+    name: "screenshot.png",
+    mimeType: "image/png",
+    buffer: tinyPng,
+  });
+
+  const note = agentPanel.locator("[data-agent-note]");
+  const restartBtn = note.locator("[data-agent-restart-upgrade]");
+  await expect(restartBtn).toBeVisible();
+  await restartBtn.focus();
+  await page.keyboard.press("Enter");
+
+  // While the restart request is held, keyboard focus stays on the button.
+  await expect(restartBtn).toHaveAttribute("aria-disabled", "true");
+  await expect(restartBtn).toHaveAttribute("aria-busy", "true");
+  await expect(restartBtn).toHaveText("Restarting…");
+  await expect(restartBtn).toBeFocused();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("restarting…");
+
+  // Release restart -> Sandbox transitions stopping -> stopped via live SSE -> Start fires automatically.
+  releaseRestart!();
+  await expect.poll(() => restartBody).toContain("_csrf=synthetic-fixture-csrf");
+  expect(restartBody).toContain("environment_id=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+
+  phase = "stopped";
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", {
+      detail: { environment: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" },
+    }));
+  });
+  await expect.poll(() => startBody).toContain("_csrf=synthetic-fixture-csrf");
+  expect(startBody).toContain("environment_id=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+
+  // Once the upgraded Sandbox is running again, agent inventory refreshes and clears the stale note.
+  phase = "running-new";
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", {
+      detail: { environment: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" },
+    }));
+  });
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+  await expect(note).toBeHidden();
+});
+
+test("agent attachments Restart to upgrade recovers cleanly and keeps focus when restart fails", async ({ page }) => {
+  await transport(page);
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [
+          { agent: "claude", version: "2.1.332", steer: false, interrupt: true, attachments: false },
+          { agent: "codex", version: "0.172.0", steer: true, interrupt: true, attachments: false },
+        ],
+        sessions: [],
+      },
+    });
+  });
+  await page.route("**/fixture-org/_actions/sandboxes/restart", async (route) => {
+    await route.fulfill({ status: 502, json: { error: "unavailable", message: "The Sandbox service is temporarily unavailable." } });
+  });
+
+  await openFixture(page);
+  await expect(page.locator("[data-sandbox-observation]")).toHaveAttribute("data-observation-available", "true");
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+
+  await agentPanel.locator("[data-agent-file-input]").setInputFiles({
+    name: "screenshot.png",
+    mimeType: "image/png",
+    buffer: tinyPng,
+  });
+
+  const note = agentPanel.locator("[data-agent-note]");
+  const restartBtn = note.locator("[data-agent-restart-upgrade]");
+  await restartBtn.focus();
+  await page.keyboard.press("Enter");
+
+  await expect(restartBtn).toHaveAttribute("aria-disabled", "false");
+  await expect(restartBtn).toHaveText("Restart to upgrade");
+  await expect(restartBtn).toBeFocused();
+  await expect(note).toContainText("The Sandbox service is temporarily unavailable.");
 });
 
 test("navigating to Sandbox root hydrates all live agent and terminal tabs and never drops them to New tab (#7073)", async ({ page }) => {

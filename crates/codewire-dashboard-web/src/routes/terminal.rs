@@ -172,6 +172,7 @@ fn detail_action_message(message: &str) -> (&'static str, &'static str) {
         | "environment-forked"
         | "environment-sources-restarting"
         | "environment-stopping"
+        | "environment-restarting"
         | "environment-hibernating"
         | "environment-suspended"
         | "environment-resumed" => ("", ""),
@@ -232,6 +233,7 @@ mod tests {
             "environment-forked",
             "environment-sources-restarting",
             "environment-stopping",
+            "environment-restarting",
             "environment-hibernating",
             "environment-suspended",
             "environment-resumed",

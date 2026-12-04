@@ -370,6 +370,8 @@ use resize::{
 };
 #[path = "client/snapshots.rs"]
 mod snapshots;
+#[path = "client/standard_runtime_repin.rs"]
+mod standard_runtime_repin;
 #[path = "client/start_failure.rs"]
 mod start_failure;
 pub use start_failure::{ContainerStartFailed, NoCapacity, SchedulingRefusalKind};
@@ -1454,6 +1456,7 @@ pub struct SandboxClient {
     pub(crate) client: Client,
     pub(crate) namespace: String,
     claims: Api<DynamicObject>,
+    standard_runtime_image: Option<String>,
 }
 
 /// The labels a shared Sandbox namespace must carry: the Sandbox admission
@@ -1503,7 +1506,15 @@ impl SandboxClient {
             client: client.clone(),
             namespace: namespace.to_string(),
             claims: Api::namespaced_with(client, namespace, &resource),
+            standard_runtime_image: None,
         }
+    }
+
+    /// Configures the current digest-pinned `standard` `pod-runtime` image so
+    /// start, wake, and Pod replacement re-pin stale `standard` Sandboxes.
+    pub fn with_standard_runtime_image(mut self, image: impl Into<String>) -> Self {
+        self.standard_runtime_image = Some(image.into());
+        self
     }
 
     /// Checks that the shared Sandbox namespace exists and carries the labels
@@ -1888,6 +1899,8 @@ impl SandboxClient {
                 .filter(|version| !version.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Sandbox {name} has no resource version"))?;
             let repin = daemon_image_repin(&sandbox, support_image)?;
+            let standard_repin =
+                standard_runtime_repin::plan(&sandbox, self.standard_runtime_image.as_deref())?;
             let dind = dind_bootstrap_refresh(&sandbox, support_image)?;
             // Once the Pod being replaced has mounted its workspace, the next
             // one's volume is never new (#3718).
@@ -1898,7 +1911,7 @@ impl SandboxClient {
                 }
                 None => Vec::new(),
             };
-            if repin.is_none() && dind.is_none() && block.is_empty() {
+            if repin.is_none() && standard_repin.is_none() && dind.is_none() && block.is_empty() {
                 return Ok(DaemonImageRepinOutcome::Unchanged);
             }
             if let Some((pod_name, pod_uid)) = pod
@@ -1912,6 +1925,11 @@ impl SandboxClient {
             ];
             operations.extend(
                 repin
+                    .iter()
+                    .flat_map(|repin| repin.operations.iter().cloned()),
+            );
+            operations.extend(
+                standard_repin
                     .iter()
                     .flat_map(|repin| repin.operations.iter().cloned()),
             );
@@ -1929,6 +1947,11 @@ impl SandboxClient {
                     );
                     if let Some(repin) = &repin {
                         log_daemon_image_repin(&updated, &name, repin, support_image);
+                    }
+                    if let (Some(repin), Some(target)) =
+                        (&standard_repin, self.standard_runtime_image.as_deref())
+                    {
+                        standard_runtime_repin::log(&updated, &name, repin, target);
                     }
                     if dind.is_some() {
                         log_dind_bootstrap_refresh(&name);
@@ -2730,12 +2753,14 @@ impl SandboxClient {
         } else {
             "Running"
         };
-        let (repin, dind, block) = if replicas > 0 {
+        let (repin, standard_repin, dind, block) = if replicas > 0 {
             // A start refuses a Filesystem commodity workspace (#3718).
             block_workspace(&sandbox)
                 .map_err(|e| anyhow::anyhow!("set operatingMode: Sandbox {name}: {e}"))?;
             (
                 daemon_image_repin(&sandbox, support_image)
+                    .map_err(|e| anyhow::anyhow!("set operatingMode: Sandbox {name}: {e}"))?,
+                standard_runtime_repin::plan(&sandbox, self.standard_runtime_image.as_deref())
                     .map_err(|e| anyhow::anyhow!("set operatingMode: Sandbox {name}: {e}"))?,
                 dind_bootstrap_refresh(&sandbox, support_image)
                     .map_err(|e| anyhow::anyhow!("set operatingMode: Sandbox {name}: {e}"))?,
@@ -2751,7 +2776,7 @@ impl SandboxClient {
                 }
                 None => Vec::new(),
             };
-            (None, None, block)
+            (None, None, None, block)
         };
         // Fence the exact incarnation without conditioning the mode change on
         // unrelated controller-owned status/annotation updates. A re-pin
@@ -2760,6 +2785,11 @@ impl SandboxClient {
             {"op": "test", "path": "/metadata/uid", "value": uid}
         )];
         operations.extend(repin.iter().flat_map(|repin| repin.operations.clone()));
+        operations.extend(
+            standard_repin
+                .iter()
+                .flat_map(|repin| repin.operations.iter().cloned()),
+        );
         operations.extend(dind.iter().flatten().cloned());
         operations.extend(block);
         operations.push(serde_json::json!(
@@ -2786,6 +2816,11 @@ impl SandboxClient {
         );
         if let Some(repin) = &repin {
             log_daemon_image_repin(&updated, &name, repin, support_image);
+        }
+        if let (Some(repin), Some(target)) =
+            (&standard_repin, self.standard_runtime_image.as_deref())
+        {
+            standard_runtime_repin::log(&updated, &name, repin, target);
         }
         if dind.is_some() {
             log_dind_bootstrap_refresh(&name);
@@ -2976,6 +3011,11 @@ impl SandboxClient {
             Some(image) => daemon_image_repin(sandbox, image)?.map(|repin| (image, repin)),
             None => None,
         };
+        let standard_repin = if replicas > 0 {
+            standard_runtime_repin::plan(sandbox, self.standard_runtime_image.as_deref())?
+        } else {
+            None
+        };
         let dind = match support_image.filter(|_| replicas > 0) {
             Some(image) => dind_bootstrap_refresh(sandbox, image)?,
             None => None,
@@ -2996,6 +3036,11 @@ impl SandboxClient {
             }
         };
         operations.extend(repin.iter().flat_map(|(_, repin)| repin.operations.clone()));
+        operations.extend(
+            standard_repin
+                .iter()
+                .flat_map(|repin| repin.operations.iter().cloned()),
+        );
         operations.extend(dind.iter().flatten().cloned());
         operations.extend(block);
         operations.push(serde_json::json!({"op":"add","path":"/spec/operatingMode","value":mode}));
@@ -3017,6 +3062,11 @@ impl SandboxClient {
         );
         if let Some((image, repin)) = &repin {
             log_daemon_image_repin(&updated, name, repin, image);
+        }
+        if let (Some(repin), Some(target)) =
+            (&standard_repin, self.standard_runtime_image.as_deref())
+        {
+            standard_runtime_repin::log(&updated, name, repin, target);
         }
         if dind.is_some() {
             log_dind_bootstrap_refresh(name);

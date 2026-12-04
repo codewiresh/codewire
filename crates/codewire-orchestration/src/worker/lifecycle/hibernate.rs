@@ -324,14 +324,16 @@ pub(super) enum StartRestorePlan {
     ColdStart,
     /// Restore from the recorded hibernate generation.
     Restore { restore_generation: u64 },
-    /// Hibernated state cannot be restored (expired or invalid metadata);
-    /// cold-boot and surface `reason` as `hibernate_fallback_reason`.
+    /// Hibernated state cannot be restored (expired, stale runtime digest, or
+    /// invalid metadata); cold-boot on the current runtime and surface `reason`
+    /// as `hibernate_fallback_reason`.
     ExpiredFallback { reason: &'static str },
 }
 
 pub(super) fn plan_start_restore(
     runtime_profile: &str,
     state: &StoredHibernateState,
+    current_runtime_image_digest: Option<&str>,
     now: DateTime<Utc>,
 ) -> StartRestorePlan {
     if runtime_profile != RUNTIME_PROFILE_STANDARD {
@@ -351,9 +353,18 @@ pub(super) fn plan_start_restore(
         .as_ref()
         .and_then(HibernatedRecord::from_metadata_json)
     {
-        Some(record) => StartRestorePlan::Restore {
-            restore_generation: record.restore_generation,
-        },
+        Some(record) => {
+            if current_runtime_image_digest
+                .is_some_and(|current| record.runtime_image_digest != current)
+            {
+                return StartRestorePlan::ExpiredFallback {
+                    reason: "runtime-image-digest-mismatch",
+                };
+            }
+            StartRestorePlan::Restore {
+                restore_generation: record.restore_generation,
+            }
+        }
         None => StartRestorePlan::ExpiredFallback {
             reason: "damaged-memory-file",
         },
@@ -452,21 +463,38 @@ mod tests {
     }
 
     #[test]
-    fn plan_start_restore_honors_30_day_window_and_validates_record() {
+    fn plan_start_restore_honors_30_day_window_current_digest_and_validates_record() {
         let now = Utc::now();
+        let current_digest = format!("sha256:{}", "b".repeat(64));
+        let newer_digest = format!("sha256:{}", "e".repeat(64));
         let fresh = StoredHibernateState {
             stop_reason: Some("hibernate_user".into()),
             hibernated_at: Some(now - chrono::Duration::days(5)),
             hibernate_record: Some(sample_record(7)),
         };
         assert_eq!(
-            plan_start_restore("standard", &fresh, now),
+            plan_start_restore("standard", &fresh, Some(&current_digest), now),
             StartRestorePlan::Restore {
                 restore_generation: 7
             }
         );
         assert_eq!(
-            plan_start_restore("commodity", &fresh, now),
+            plan_start_restore("standard", &fresh, None, now),
+            StartRestorePlan::Restore {
+                restore_generation: 7
+            }
+        );
+        // When the cluster's current pod-runtime digest advances past the
+        // hibernate record's digest, fall back to a cold boot on the current
+        // runtime instead of restoring the stale snapshot (#7066).
+        assert_eq!(
+            plan_start_restore("standard", &fresh, Some(&newer_digest), now),
+            StartRestorePlan::ExpiredFallback {
+                reason: "runtime-image-digest-mismatch"
+            }
+        );
+        assert_eq!(
+            plan_start_restore("commodity", &fresh, Some(&current_digest), now),
             StartRestorePlan::ColdStart
         );
 
@@ -475,7 +503,7 @@ mod tests {
             ..fresh.clone()
         };
         assert_eq!(
-            plan_start_restore("standard", &expired, now),
+            plan_start_restore("standard", &expired, Some(&current_digest), now),
             StartRestorePlan::ExpiredFallback {
                 reason: "runtime-image-expired"
             }
@@ -486,7 +514,7 @@ mod tests {
             ..fresh
         };
         assert_eq!(
-            plan_start_restore("standard", &corrupt, now),
+            plan_start_restore("standard", &corrupt, Some(&current_digest), now),
             StartRestorePlan::ExpiredFallback {
                 reason: "damaged-memory-file"
             }

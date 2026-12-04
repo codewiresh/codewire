@@ -729,8 +729,12 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
     SIGTERM and deletes the Pod. The next start restores the VM with its
     processes, sessions, files, name, preview URL and tailnet identity intact
     under the hibernate record's digests (kept in the admission allowlist for
-    30 days), or falls back cleanly to a cold disk boot saying processes were
-    lost. A restored daemon binds again as the new Pod's daemon before serving
+    30 days) when the recorded `runtime_image_digest` matches the cluster's
+    current `standard` pod-runtime pin, or falls back cleanly to a cold disk
+    boot on the current pod-runtime image (`runtime-image-digest-mismatch`,
+    preserving `/workspace` and durable session metadata including OSC 7577
+    resume records) when the pin has moved on or the snapshot cannot be
+    restored. A restored daemon binds again as the new Pod's daemon before serving
     (`7777`, `2222` and tailnet stay closed until re-bind answers; RNG is
     reseeded, new Pod tokens are delivered and the old credential is deleted
     before thaw; the coordinator drops the old tailnet node key in the same

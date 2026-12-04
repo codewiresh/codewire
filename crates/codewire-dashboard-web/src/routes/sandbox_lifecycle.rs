@@ -276,6 +276,162 @@ where
     }
 }
 
+/// Restarts a Sandbox to upgrade its runtime (Stop -> Start, preserving
+/// `/workspace`, #7066). When the Sandbox is running (or hibernated), initiates
+/// Stop and returns `status: "restarting"` so the live workspace controller
+/// starts it once `stopped` is observed. When the Sandbox is already stopped,
+/// initiates Start directly and returns `status: "starting"`.
+pub(super) async fn restart(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Form(submission): Form<EnvironmentIdSubmission>,
+) -> Response {
+    #[derive(Serialize)]
+    struct RestartBody {
+        status: &'static str,
+        phase: &'static str,
+    }
+    let as_json = wants_json(&headers);
+    let list_context = submission.list_context.normalized();
+    let continuation = lifecycle_return_path(
+        &slug,
+        &submission.environment_id,
+        &submission.return_to,
+        &list_context,
+    );
+    let (_, organization, cookie) = match action_context(
+        &state,
+        &headers,
+        &slug,
+        &submission.csrf,
+        continuation.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => {
+            return if as_json {
+                json_action_context_error(response)
+            } else {
+                response
+            };
+        }
+    };
+    if !valid_identifier(&submission.environment_id) {
+        if as_json {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                super::environments::page_error("invalid"),
+            );
+        }
+        return mutation_redirect(
+            lifecycle_feedback_path(&list_context.list_url(&slug), "", "invalid"),
+            "",
+            "",
+            &headers,
+        );
+    }
+    match environment_connect::stop_environment(
+        &state,
+        cookie.clone(),
+        organization.id.clone(),
+        submission.environment_id.clone(),
+    )
+    .await
+    {
+        Ok(()) if as_json => json_response(
+            StatusCode::OK,
+            RestartBody {
+                status: "restarting",
+                phase: "stopping",
+            },
+        ),
+        Ok(()) => mutation_redirect(
+            lifecycle_feedback_path(&continuation, "environment-restarting", ""),
+            "",
+            "",
+            &headers,
+        ),
+        // Already stopped: start it directly onto the current runtime pin.
+        Err(error) if error.code == ErrorCode::InvalidArgument => {
+            match environment_connect::start_environment(
+                &state,
+                cookie,
+                organization.id,
+                submission.environment_id,
+            )
+            .await
+            {
+                Ok(()) if as_json => json_response(
+                    StatusCode::OK,
+                    RestartBody {
+                        status: "starting",
+                        phase: "starting",
+                    },
+                ),
+                Ok(()) => mutation_redirect(
+                    lifecycle_feedback_path(&continuation, "environment-started", ""),
+                    "",
+                    "",
+                    &headers,
+                ),
+                Err(start_err) if start_err.code == ErrorCode::Unauthenticated => {
+                    if as_json {
+                        json_error(
+                            StatusCode::UNAUTHORIZED,
+                            "unauthenticated",
+                            "Sign in again to manage this Sandbox.",
+                        )
+                    } else {
+                        login_redirect(&continuation, &headers)
+                    }
+                }
+                Err(start_err) if as_json => {
+                    let code = mutation_error(&start_err);
+                    json_error(
+                        connect_http_status(&start_err),
+                        code,
+                        super::environments::page_error(code),
+                    )
+                }
+                Err(start_err) => mutation_redirect(
+                    lifecycle_feedback_path(&continuation, "", mutation_error(&start_err)),
+                    "",
+                    "",
+                    &headers,
+                ),
+            }
+        }
+        Err(error) if error.code == ErrorCode::Unauthenticated => {
+            if as_json {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Sign in again to manage this Sandbox.",
+                )
+            } else {
+                login_redirect(&continuation, &headers)
+            }
+        }
+        Err(error) if as_json => {
+            let code = mutation_error(&error);
+            json_error(
+                connect_http_status(&error),
+                code,
+                super::environments::page_error(code),
+            )
+        }
+        Err(error) => mutation_redirect(
+            lifecycle_feedback_path(&continuation, "", mutation_error(&error)),
+            "",
+            "",
+            &headers,
+        ),
+    }
+}
+
 pub(super) async fn suspend(
     State(state): State<AppState>,
     Path(slug): Path<String>,

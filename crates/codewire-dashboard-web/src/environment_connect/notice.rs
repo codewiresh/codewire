@@ -203,10 +203,14 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
         ("running", _) if !row.hibernate_fallback_reason.is_empty() => SandboxNotice {
             dismissible: true,
             ..SandboxNotice::banner(
-                format!(
-                    "Could not restore from hibernate ({}); booted cleanly from disks — running processes were lost while files were kept.",
-                    row.hibernate_fallback_reason
-                ),
+                if row.hibernate_fallback_reason == "runtime-image-digest-mismatch" {
+                    "Sandbox runtime upgraded on wake (runtime-image-digest-mismatch); booted cleanly on the latest runtime — running processes were lost while files were kept.".to_owned()
+                } else {
+                    format!(
+                        "Could not restore from hibernate ({}); booted cleanly from disks — running processes were lost while files were kept.",
+                        row.hibernate_fallback_reason
+                    )
+                },
                 "warning",
             )
         },
@@ -453,6 +457,33 @@ mod tests {
                 .contains("running processes were lost while files were kept"),
             "{}",
             banner.text
+        );
+
+        let upgraded = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000005".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            hibernate_fallback_reason: "runtime-image-digest-mismatch".into(),
+            ..Default::default()
+        });
+        let upgrade_banner = sandbox_notice(&upgraded);
+        assert_eq!(upgrade_banner.kind, "banner");
+        assert_eq!(upgrade_banner.tone, "warning");
+        assert!(upgrade_banner.dismissible);
+        assert!(
+            upgrade_banner
+                .text
+                .contains("Sandbox runtime upgraded on wake (runtime-image-digest-mismatch)"),
+            "{}",
+            upgrade_banner.text
+        );
+        assert!(
+            upgrade_banner
+                .text
+                .contains("running processes were lost while files were kept"),
+            "{}",
+            upgrade_banner.text
         );
     }
 

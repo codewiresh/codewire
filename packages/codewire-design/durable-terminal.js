@@ -1502,6 +1502,9 @@
             }
           }
           agentSupportById = nextSupport;
+          for (const tab of tabs.values()) {
+            if (tab.kind === "agent") tab.onInventoryRefreshed?.();
+          }
         }
         if (Array.isArray(data?.sessions)) {
           agentInventory = data.sessions;
@@ -1740,12 +1743,84 @@
         if (!note) return;
         note.hidden = true;
         delete note.dataset.tone;
+        delete note.dataset.hasAction;
+        note.replaceChildren();
         note.setAttribute("role", "status");
       }
 
-      function showNote(text, tone = "danger") {
+      function showNote(text, tone = "danger", options = null) {
         if (!note) return;
-        note.textContent = text;
+        note.replaceChildren();
+        delete note.dataset.hasAction;
+        if (options?.action === "restart-upgrade") {
+          note.dataset.hasAction = "true";
+          const textEl = document.createElement("span");
+          textEl.className = "cw-agent-note-text";
+          textEl.textContent = text;
+          const restartBtn = document.createElement("button");
+          restartBtn.type = "button";
+          restartBtn.className = "cw-button cw-button--outline cw-button--small";
+          restartBtn.dataset.agentRestartUpgrade = "";
+          restartBtn.textContent = "Restart to upgrade";
+          restartBtn.addEventListener("click", async () => {
+            if (restartBtn.getAttribute("aria-disabled") === "true") return;
+            // Keep keyboard focus on the button while the request runs (#4533, #7066).
+            restartBtn.setAttribute("aria-disabled", "true");
+            restartBtn.setAttribute("aria-busy", "true");
+            restartBtn.textContent = "Restarting…";
+            const onResult = (ok, errorMessage) => {
+              if (tab.disposed || !restartBtn.isConnected) return;
+              if (ok) {
+                textEl.textContent = "Restarting Sandbox to upgrade runtime. Your /workspace files are kept.";
+              } else {
+                restartBtn.setAttribute("aria-disabled", "false");
+                restartBtn.removeAttribute("aria-busy");
+                restartBtn.textContent = "Restart to upgrade";
+                textEl.textContent = errorMessage || "Could not restart this Sandbox right now. Try again.";
+              }
+            };
+            const restartEvent = new CustomEvent("codewire:sandbox-restart", {
+              cancelable: true,
+              detail: {
+                environmentId: environment,
+                csrf: csrf || "",
+                source: "agent-upgrade",
+                onResult,
+              },
+            });
+            document.dispatchEvent(restartEvent);
+            if (restartEvent.defaultPrevented) return;
+            try {
+              const body = new URLSearchParams({
+                _csrf: csrf || "",
+                environment_id: environment || "",
+                return_to: "detail",
+              });
+              const response = await fetch(`/${encodeURIComponent(slug || "")}/_actions/sandboxes/restart`, {
+                method: "POST",
+                credentials: "same-origin",
+                cache: "no-store",
+                redirect: "error",
+                headers: {
+                  Accept: "application/json",
+                  "Content-Type": "application/x-www-form-urlencoded",
+                },
+                body: body.toString(),
+              });
+              const payload = await response.json().catch(() => ({}));
+              if (!response.ok) {
+                onResult(false, typeof payload?.message === "string" ? payload.message : "");
+                return;
+              }
+              onResult(true, "");
+            } catch {
+              onResult(false, "Could not restart this Sandbox right now. Try again.");
+            }
+          });
+          note.append(textEl, restartBtn);
+        } else {
+          note.textContent = text;
+        }
         if (tone === "danger") {
           note.dataset.tone = "danger";
           note.setAttribute("role", "alert");
@@ -1755,6 +1830,13 @@
         }
         note.hidden = false;
       }
+
+      tab.onInventoryRefreshed = () => {
+        if (!note || note.hidden || note.dataset.hasAction !== "true") return;
+        if (agentSupportsAttachments(activeAttachmentAgent().id)) {
+          clearNote();
+        }
+      };
 
       // Track user scroll intent directly so large streaming chunks never drop
       // auto-follow and manual upward scrolls are never yanked back down.
@@ -1861,14 +1943,14 @@
         return true;
       }
 
-      function attachmentsUnsupportedMessage(agentName) {
-        return `Image attachments require a newer Sandbox runtime for ${agentName}. Recreate this Sandbox or switch agents to attach images.`;
+      function runtimeUpgradeMessage() {
+        return "This Sandbox is running an older runtime and doesn’t support all features yet.";
       }
 
       async function stageAttachmentFile(file) {
         const targetAgent = activeAttachmentAgent();
         if (!agentSupportsAttachments(targetAgent.id)) {
-          showNote(attachmentsUnsupportedMessage(targetAgent.name), "danger");
+          showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
           return;
         }
         const type = String(file?.type || "").toLowerCase();
@@ -1928,7 +2010,7 @@
           if (!agentSupportsAttachments(postAgent.id)) {
             pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
             renderAttachments();
-            showNote(attachmentsUnsupportedMessage(postAgent.name), "danger");
+            showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
             return;
           }
           const response = await fetch(`${basePrefix}/_actions/agents/attachments`, {
@@ -1948,6 +2030,10 @@
             pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
             renderAttachments();
             const reason = payload?.error || payload?.reason;
+            if (reason === "agent-attachments-unsupported") {
+              showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
+              return;
+            }
             const errorText = reason === "unsupported-image-type"
               ? "Only PNG, JPEG, WebP, and GIF images are supported."
               : reason === "attachment-too-large"
@@ -2990,12 +3076,15 @@
               renderQueue();
               restoreQueuedComposer();
               const reason = payload?.error || payload?.reason;
-              showNote(
-                reason === "agent-attachments-unsupported"
-                  ? attachmentsUnsupportedMessage(tab.agentSession.agentName || currentAgent().name)
-                  : "Could not queue that follow-up message. Try again.",
-                "danger",
-              );
+              if (reason === "agent-attachments-unsupported") {
+                showNote(
+                  runtimeUpgradeMessage(),
+                  "danger",
+                  { action: "restart-upgrade" },
+                );
+              } else {
+                showNote("Could not queue that follow-up message. Try again.", "danger");
+              }
               return;
             }
             queuedItems = queuedItems.map((item) =>
@@ -3039,7 +3128,7 @@
         }
         syncBusyControls();
 
-        function rollbackOptimistic(errorMessage) {
+        function rollbackOptimistic(errorMessage, noteOptions = null) {
           if (optimisticTurn && !optimisticTurn.confirmed && !optimisticTurn.text && optimisticTurn.steps.size === 0) {
             if (tab.renderRaf) {
               cancelAnimationFrame(tab.renderRaf);
@@ -3076,7 +3165,7 @@
           } else {
             markUserBubbleFailed(userEntry, promptText, readyAttachments);
           }
-          showNote(errorMessage, "danger");
+          showNote(errorMessage, "danger", noteOptions);
         }
 
         try {
@@ -3111,11 +3200,14 @@
               const errorText = reason === "unsupported-agent" || reason === "agent-not-configured"
                 ? `${agent.name} is not enabled in this Sandbox yet. Check that its credential is attached, switch to another agent, or open a Terminal tab.`
                 : reason === "agent-attachments-unsupported"
-                  ? attachmentsUnsupportedMessage(agent.name)
+                  ? runtimeUpgradeMessage()
                 : reason === "agent-chat-disabled"
                   ? "Agent chat is not enabled for this organization."
                   : "Could not start the agent session right now. Check Sandbox readiness and try again.";
-              rollbackOptimistic(errorText);
+              const noteOptions = reason === "agent-attachments-unsupported"
+                ? { action: "restart-upgrade" }
+                : null;
+              rollbackOptimistic(errorText, noteOptions);
               return;
             }
             tab.agentSession = {
@@ -3164,13 +3256,16 @@
               const errorText = reason === "session-limit"
                 ? "This Sandbox has reached its session limit. Close a session and try again."
                 : reason === "agent-attachments-unsupported"
-                  ? attachmentsUnsupportedMessage(tab.agentSession.agentName || currentAgent().name)
+                  ? runtimeUpgradeMessage()
                 : reason === "agent-unavailable"
                   ? "The agent driver in this Sandbox is unavailable. Check Sandbox status and try again."
                   : reason === "not-authorized" || reason === "sign-in-required"
                     ? "Your session is not authorized for this Sandbox. Refresh the page and sign in again."
                     : "Could not send that message right now. Your prompt was kept — press Enter to retry.";
-              rollbackOptimistic(errorText);
+              const noteOptions = reason === "agent-attachments-unsupported"
+                ? { action: "restart-upgrade" }
+                : null;
+              rollbackOptimistic(errorText, noteOptions);
               return;
             }
             const serverMsgId = payload.messageId || requestId;
@@ -3907,6 +4002,7 @@
         // replacement. Explicit Refresh/Stop remain available during setup.
         void refresh();
       } else if (ready && !wasReady && initialStatusReceived) {
+        if (agentChatEnabled) void fetchAgentInventory();
         // The Sandbox may have restarted: re-list before re-attaching so ended
         // sessions become unavailable. Readiness itself never launches a
         // shell; a page still waiting to open its first tab re-lists,

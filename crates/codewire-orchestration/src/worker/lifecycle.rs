@@ -716,9 +716,15 @@ pub async fn handle_environment_start(
 
     let mut env = load_environment(&ctx.pool, env_id).await?;
     let restore_plan = match hibernate::load_hibernate_state(&ctx.pool, env_id).await {
-        Ok(stored) => {
-            hibernate::plan_start_restore(&env.runtime_profile, &stored, chrono::Utc::now())
-        }
+        Ok(stored) => hibernate::plan_start_restore(
+            &env.runtime_profile,
+            &stored,
+            ctx.sandbox_cfg
+                .standard_runtime
+                .as_ref()
+                .and_then(|rt| rt.runtime_image_digest()),
+            chrono::Utc::now(),
+        ),
         Err(_) => hibernate::StartRestorePlan::ColdStart,
     };
 

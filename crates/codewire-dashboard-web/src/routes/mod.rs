@@ -869,6 +869,10 @@ fn sandbox_list_routes() -> Router<AppState> {
         )
         .route("/{slug}/_actions/sandboxes/stop", post(environments::stop))
         .route(
+            "/{slug}/_actions/sandboxes/restart",
+            post(sandbox_lifecycle::restart),
+        )
+        .route(
             "/{slug}/_actions/sandboxes/suspend",
             post(sandbox_lifecycle::suspend),
         )

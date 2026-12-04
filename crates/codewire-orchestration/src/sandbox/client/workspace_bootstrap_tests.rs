@@ -3327,3 +3327,67 @@ async fn a_broker_sandbox_is_never_refreshed_with_a_direct_rendering() {
         state.sandbox.pointer("/spec/podTemplate")
     ));
 }
+
+/// #7066: resuming a suspended `standard` Sandbox whose `pod-runtime` image
+/// is behind the cluster's current pin atomically re-pins both the `workspace`
+/// container image and `CODEWIRE_STANDARD_RUNTIME_IMAGE_DIGEST` while keeping
+/// `CODEWIRE_VM_STATE=existing` and the workspace image disk intact.
+#[tokio::test]
+async fn standard_resume_re_pins_stale_pod_runtime_image_and_preserves_vm_state() {
+    const OLD_DIGEST: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW_DIGEST: &str =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const OLD_RUNTIME: &str = "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW_RUNTIME: &str = "registry.example.invalid/codewire/pod-runtime@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const IMAGE_DISK: &str = "registry.example.invalid/codewire/workspace-disk@sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+    let mut before = fixture();
+    before.sandbox["spec"]["podTemplate"]["spec"] = json!({
+        "runtimeClassName": super::super::template::RUNTIME_CLASS_STANDARD,
+        "containers": [{
+            "name": "workspace",
+            "image": OLD_RUNTIME,
+            "env": [
+                { "name": codewire_daemon_proto::POD_RUNTIME_VM_STATE_ENV, "value": codewire_daemon_proto::POD_RUNTIME_VM_STATE_EXISTING },
+                { "name": codewire_daemon_proto::POD_RUNTIME_IMAGE_DIGEST_ENV, "value": OLD_DIGEST }
+            ]
+        }],
+        "volumes": [{
+            "name": "image-disk",
+            "image": { "reference": IMAGE_DISK }
+        }]
+    });
+    let (sandboxes, state) = client(before);
+    let sandboxes = sandboxes.with_standard_runtime_image(NEW_RUNTIME);
+    pinned_resume(&sandboxes, &state, DAEMON_IMAGE)
+        .await
+        .unwrap();
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.sandbox["spec"]["operatingMode"], json!("Running"));
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/containers/0/image"),
+        Some(&json!(NEW_RUNTIME))
+    );
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/containers/0/env/0/value"),
+        Some(&json!(codewire_daemon_proto::POD_RUNTIME_VM_STATE_EXISTING))
+    );
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/containers/0/env/1/value"),
+        Some(&json!(NEW_DIGEST))
+    );
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/volumes/0/image/reference"),
+        Some(&json!(IMAGE_DISK))
+    );
+}

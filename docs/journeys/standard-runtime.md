@@ -568,8 +568,12 @@ restore cannot happen (fallback)" (`#6647`).
 - **States to exercise:**
   - memory file missing, incomplete, or damaged on the volume;
   - workspace image disk rebuilt (`image_disk_id` or `build_id` mismatch);
-  - VMM `sha256` or runtime image digest mismatch, or runtime image past its
-    30-day admission allow window;
+  - VMM `sha256` or runtime image digest mismatch (including waking a
+    hibernated Sandbox whose recorded `runtime_image_digest` is behind the
+    cluster's current `pod-runtime` pin: orchestration cold-boots on the
+    current `pod-runtime` image with `runtime-image-digest-mismatch`,
+    preserving `/workspace` and durable session metadata — not yet observed on
+    Dev, `#7066`), or runtime image past its 30-day admission allow window;
   - restore generation already consumed (restore-once guard).
 - **Driving it:**
   1. Hibernate a scratch `standard` sandbox that has a file written in

@@ -17,8 +17,9 @@ use codewire_proto::codewire::v1::{
     HibernateEnvironmentRequest, HibernateEnvironmentResponse, IsolationTier,
     ListEnvironmentsRequest, ListEnvironmentsResponse, ListOrganizationsResponse,
     ListSnapshotsResponse, Organization, OrganizationMembership, ResumeEnvironmentRequest,
-    ResumeEnvironmentResponse, Snapshot, SnapshotState, SuspendEnvironmentRequest,
-    SuspendEnvironmentResponse,
+    ResumeEnvironmentResponse, Snapshot, SnapshotState, StartEnvironmentRequest,
+    StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse,
+    SuspendEnvironmentRequest, SuspendEnvironmentResponse,
 };
 
 use super::*;
@@ -157,6 +158,32 @@ async fn mock_upstream(mode: &'static str) -> (TestServer, RecordedCalls) {
             } else if path.ends_with("/GetEnvironment") {
                 GetEnvironmentResponse {
                     environment: Some(sandbox_for_mode(mode)).into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/StopEnvironment") {
+                let req = StopEnvironmentRequest::decode(&mut body.as_ref()).unwrap();
+                assert_eq!(req.org_id, ORG);
+                assert_eq!(req.environment_id, SANDBOX);
+                if mode == "stopped" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"code":"invalid_argument","message":"environment must be running to stop"}"#,
+                    )
+                        .into_response();
+                }
+                StopEnvironmentResponse {
+                    status: "stop requested".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/StartEnvironment") {
+                let req = StartEnvironmentRequest::decode(&mut body.as_ref()).unwrap();
+                assert_eq!(req.org_id, ORG);
+                assert_eq!(req.environment_id, SANDBOX);
+                StartEnvironmentResponse {
+                    status: "start requested".into(),
                     ..Default::default()
                 }
                 .encode_to_vec()
@@ -782,5 +809,125 @@ async fn resume_json_reports_resuming_when_wake_confirmation_is_still_pending() 
             .unwrap()
             .iter()
             .any(|p| p.ends_with("/ResumeEnvironment"))
+    );
+}
+
+#[tokio::test]
+async fn restart_action_stops_running_sandbox_starts_stopped_sandbox_and_enforces_csrf() {
+    let (upstream, calls) = mock_upstream("running").await;
+    let dashboard = serve(crate::app(test_config(&upstream.origin))).await;
+    let client = http_client();
+    let csrf = crate::security::new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}");
+
+    // Bad CSRF fails closed with 403 JSON and no upstream RPC.
+    let bad_csrf = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/restart",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "application/json")
+        .form(&[("_csrf", "wrong"), ("environment_id", SANDBOX)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        bad_csrf.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    // Running Sandbox: calls StopEnvironment and returns restarting/stopping JSON.
+    let running_json = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/restart",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "application/json")
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", SANDBOX),
+            ("return_to", "detail"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(running_json.status(), StatusCode::OK);
+    assert_eq!(
+        running_json.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body: serde_json::Value = running_json.json().await.unwrap();
+    assert_eq!(body["status"], "restarting");
+    assert_eq!(body["phase"], "stopping");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("/StopEnvironment"))
+    );
+
+    // Non-JS form submission redirects with environment-restarting feedback.
+    let html_redirect = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/restart",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", SANDBOX),
+            ("return_to", "detail"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_redirect.status(), StatusCode::SEE_OTHER);
+    let location = html_redirect
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        location.contains("message=environment-restarting"),
+        "{location}"
+    );
+
+    // Already stopped Sandbox: StopEnvironment refuses -> falls through to StartEnvironment.
+    let (stopped_upstream, stopped_calls) = mock_upstream("stopped").await;
+    let stopped_dashboard = serve(crate::app(test_config(&stopped_upstream.origin))).await;
+    let stopped_json = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/restart",
+            stopped_dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "application/json")
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", SANDBOX),
+            ("return_to", "detail"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped_json.status(), StatusCode::OK);
+    let stopped_body: serde_json::Value = stopped_json.json().await.unwrap();
+    assert_eq!(stopped_body["status"], "starting");
+    assert_eq!(stopped_body["phase"], "starting");
+    let seen_stopped = stopped_calls.lock().unwrap().clone();
+    assert!(seen_stopped.iter().any(|p| p.ends_with("/StopEnvironment")));
+    assert!(
+        seen_stopped
+            .iter()
+            .any(|p| p.ends_with("/StartEnvironment"))
     );
 }
