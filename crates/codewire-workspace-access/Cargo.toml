@@ -7,6 +7,10 @@ authors.workspace = true
 license = "AGPL-3.0-only"
 description = "Workspace access for Codewire environments: the SSH, SFTP and SCP server and its daemon client."
 
+[[example]]
+name = "initial_private_checkout_fixture"
+test = true
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }

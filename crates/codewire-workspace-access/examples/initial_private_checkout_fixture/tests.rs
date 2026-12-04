@@ -365,10 +365,7 @@ async fn process_cleanup_kills_a_term_resistant_child_and_descendant() {
             // An init-owned zombie is already dead; neither it nor PID reuse authorizes
             // another signal. The owned pipe EOF also proves no live inheritor remains.
             tokio::time::timeout(TEST_TIMEOUT, async {
-                loop {
-                    let Ok(stat) = fs::read_to_string(&process) else {
-                        break;
-                    };
+                while let Ok(stat) = fs::read_to_string(&process) {
                     let fields: Vec<_> = stat
                         .rsplit_once(") ")
                         .unwrap()

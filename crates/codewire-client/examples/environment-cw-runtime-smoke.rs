@@ -2418,8 +2418,8 @@ mod linux {
     mod tests {
         use super::*;
         use codewire_proto::codewire::v1::{
-            EnvironmentCwRuntimeAcknowledgement, EnvironmentCwRuntimeCleaned,
-            EnvironmentCwRuntimeSelected, EnvironmentCwRuntimeStaged,
+            EnvironmentCwRuntimeAcknowledgement, EnvironmentCwRuntimeSelected,
+            EnvironmentCwRuntimeStaged,
         };
         use std::fs;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -2515,9 +2515,9 @@ mod linux {
                                 ..Default::default()
                             }),
                         ),
-                        "cleanup" => environment_cw_runtime_acknowledgement::Receipt::Cleaned(
-                            Box::new(EnvironmentCwRuntimeCleaned::default()),
-                        ),
+                        "cleanup" => {
+                            environment_cw_runtime_acknowledgement::Receipt::Cleaned(Box::default())
+                        }
                         _ => {
                             let sha = if effect == "bootstrap" {
                                 before.bootstrap_identity.sha256.clone()

@@ -20,6 +20,10 @@ tailnet-session = ["dep:russh"]
 name = "coordinator-ingress-smoke"
 required-features = ["kind-e2e"]
 
+[[example]]
+name = "environment-cw-runtime-smoke"
+test = true
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }

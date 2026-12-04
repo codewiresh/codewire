@@ -820,8 +820,13 @@ leg_archive() {
   local out="$1"
   resolve_archive_scope
   echo "[build-once] test archive scope: $ARCHIVE_SCOPE_LABEL"
+  # Default target selection (without --all-targets) compiles every target with
+  # test = true (lib, bins, integration tests, and the test-bearing examples
+  # marked test = true) plus non-test binaries, while honoring [lib] test = false
+  # on codewire-proto and skipping non-test examples (compile-all-targets still
+  # checks every target with --all-targets; infra#1534).
   phase 'test archive' env CARGO_TARGET_DIR="$work/targets/archive" \
-    cargo nextest archive --locked "${ARCHIVE_PACKAGE_ARGS[@]}" --all-targets --timings \
+    cargo nextest archive --locked "${ARCHIVE_PACKAGE_ARGS[@]}" --timings \
       --archive-file "$out/archive.tar.zst"
   python3 -I "$ROOT/scripts/ci/setup/cargo-timings-summary.py" \
     "$work/targets/archive/cargo-timings/cargo-timing.html" '[build-once] timings:' || true
