@@ -547,3 +547,118 @@ async fn db_a_create_refused_for_its_bound_secrets_ends_with_the_code() -> Resul
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_node_maintenance_refusal_and_stale_transient_cleanup() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed_parents(&db).await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        let starting = "6c3e8a10-4f25-4b1a-9d64-7a8e1b2c3d01";
+        seed(
+            pool,
+            starting,
+            &Seed {
+                state: "starting",
+                started: true,
+                ..FIRST_ATTEMPT
+            },
+        )
+        .await?;
+        ensure!(
+            svc.refuse_for_no_capacity(
+                starting,
+                NoCapacityRefusal::MAINTENANCE_START,
+                CREATE_MUTATION_STATES,
+            )
+            .await?
+        );
+        let (state, desired, code, reason) = outcome(pool, starting).await?;
+        ensure!(
+            (state.as_str(), desired.as_str(), code.as_str(), reason.as_str())
+                == (
+                    "stopping",
+                    "stopped",
+                    crate::lifecycle::NODE_MAINTENANCE_ERROR_CODE,
+                    NoCapacityRefusal::MAINTENANCE_START.message,
+                ),
+            "{state} {desired} {code} {reason}"
+        );
+        let maint_logs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_logs \
+             WHERE environment_id = $1 AND phase = 'lifecycle_node_maintenance'",
+        )
+        .bind(starting)
+        .fetch_one(pool)
+        .await?;
+        ensure!(maint_logs == 1, "expected 1 maintenance log, got {maint_logs}");
+
+        // Aged-out stopped sandboxes (both no_capacity and node_maintenance) clear,
+        // while fresh ones and non-transient errors remain intact.
+        let stopped = Seed {
+            state: "stopped",
+            desired_state: "stopped",
+            stopped: true,
+            ..FIRST_ATTEMPT
+        };
+        let stale_full = "6c3e8a10-4f25-4b1a-9d64-7a8e1b2c3d02";
+        let fresh_maint = "6c3e8a10-4f25-4b1a-9d64-7a8e1b2c3d03";
+        let stale_other = "6c3e8a10-4f25-4b1a-9d64-7a8e1b2c3d04";
+        for id in [stale_full, fresh_maint, stale_other] {
+            seed(pool, id, &stopped).await?;
+        }
+        sqlx::query(
+            "UPDATE environments SET error_code = $2, error_reason = 'stale full', \
+             stopped_at = NOW() - INTERVAL '30 minutes', state_changed_at = NOW() - INTERVAL '30 minutes' \
+             WHERE id = $1",
+        )
+        .bind(stale_full)
+        .bind(crate::lifecycle::NO_CAPACITY_ERROR_CODE)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE environments SET error_code = $2, error_reason = 'maint', \
+             stopped_at = NOW() - INTERVAL '2 minutes', state_changed_at = NOW() - INTERVAL '2 minutes' \
+             WHERE id = $1",
+        )
+        .bind(fresh_maint)
+        .bind(crate::lifecycle::NODE_MAINTENANCE_ERROR_CODE)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE environments SET error_code = 'custom_error', error_reason = 'keep me', \
+             stopped_at = NOW() - INTERVAL '30 minutes', state_changed_at = NOW() - INTERVAL '30 minutes' \
+             WHERE id = $1",
+        )
+        .bind(stale_other)
+        .execute(pool)
+        .await?;
+
+        let aged_cleared = crate::worker::loops::transient_errors::clear_aged_out_transient_scheduling_errors(
+            pool,
+            crate::lifecycle::TRANSIENT_SCHEDULING_ERROR_TTL,
+        )
+        .await?;
+        ensure!(aged_cleared == 1, "expected 1 aged row cleared, got {aged_cleared}");
+        let (_, _, code, reason) = outcome(pool, stale_full).await?;
+        ensure!(code.is_empty() && reason.is_empty(), "stale_full not cleared: {code} {reason}");
+        let (_, _, code, reason) = outcome(pool, fresh_maint).await?;
+        ensure!(code == crate::lifecycle::NODE_MAINTENANCE_ERROR_CODE && reason == "maint");
+        let (_, _, code, reason) = outcome(pool, stale_other).await?;
+        ensure!(code == "custom_error" && reason == "keep me");
+
+        // Node recovery clears remaining node_maintenance notices on stopped sandboxes.
+        let recovered =
+            crate::worker::loops::transient_errors::clear_recovered_node_maintenance_errors(pool)
+                .await?;
+        ensure!(recovered == 1, "expected 1 recovered row cleared, got {recovered}");
+        let (_, _, code, reason) = outcome(pool, fresh_maint).await?;
+        ensure!(code.is_empty() && reason.is_empty(), "fresh_maint not cleared: {code} {reason}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

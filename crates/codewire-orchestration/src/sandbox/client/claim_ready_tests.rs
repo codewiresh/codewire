@@ -210,7 +210,9 @@ async fn a_full_cluster_ends_the_wait_soon_after_the_grace() {
     let client = scheduling_client(None, |_| Some(FULL));
     let started = tokio::time::Instant::now();
     let error = client.wait_for_ready(ENV, LONG_WAIT).await.unwrap_err();
-    assert_eq!(error.downcast_ref::<NoCapacity>().unwrap().0, FULL);
+    let refusal = error.downcast_ref::<NoCapacity>().unwrap();
+    assert_eq!(refusal.kind, SchedulingRefusalKind::NoCapacity);
+    assert_eq!(refusal.message, FULL);
     let waited = started.elapsed();
     assert!(
         (NO_CAPACITY_GRACE..NO_CAPACITY_GRACE + Duration::from_secs(15)).contains(&waited),
@@ -237,7 +239,9 @@ async fn a_full_cluster_ends_the_access_wait_too() {
         .prove_workspace_access(ENV, LONG_WAIT, &NoHostKey)
         .await
         .unwrap_err();
-    assert_eq!(error.downcast_ref::<NoCapacity>().unwrap().0, FULL);
+    let refusal = error.downcast_ref::<NoCapacity>().unwrap();
+    assert_eq!(refusal.kind, SchedulingRefusalKind::NoCapacity);
+    assert_eq!(refusal.message, FULL);
     assert!(started.elapsed() < NO_CAPACITY_GRACE + Duration::from_secs(15));
 }
 
@@ -272,6 +276,96 @@ async fn a_refusal_that_is_not_for_a_resource_waits_for_the_deadline() {
     assert!(error.downcast_ref::<NoCapacity>().is_none(), "{error:#}");
     assert!(error.to_string().contains("timeout waiting"), "{error:#}");
     assert!(started.elapsed() >= timeout);
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_maintenance_unschedulable_ends_wait_with_maintenance_kind() {
+    const CORDONING: &str = "0/2 nodes are available: 1 node(s) were unschedulable, 1 node(s) had volume node affinity conflict.";
+    let client = scheduling_client(None, |_| Some(CORDONING));
+    let started = tokio::time::Instant::now();
+    let error = client.wait_for_ready(ENV, LONG_WAIT).await.unwrap_err();
+    let refusal = error.downcast_ref::<NoCapacity>().unwrap();
+    assert_eq!(refusal.kind, SchedulingRefusalKind::NodeMaintenance);
+    assert_eq!(refusal.message, CORDONING);
+    let waited = started.elapsed();
+    assert!(
+        (NO_CAPACITY_GRACE..NO_CAPACITY_GRACE + Duration::from_secs(15)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_from_maintenance_to_capacity_restarts_the_grace_window() {
+    const REBOOTING: &str = "0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }.";
+    let client = scheduling_client(None, |now| {
+        if now < Duration::from_secs(40) {
+            Some(REBOOTING)
+        } else {
+            Some(FULL)
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let error = client.wait_for_ready(ENV, LONG_WAIT).await.unwrap_err();
+    let refusal = error.downcast_ref::<NoCapacity>().unwrap();
+    assert_eq!(refusal.kind, SchedulingRefusalKind::NoCapacity);
+    assert!(
+        started.elapsed() >= Duration::from_secs(40) + NO_CAPACITY_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn scheduling_refusal_distinguishes_node_maintenance_from_capacity_exhaustion() {
+    let pending = |message: &str| -> Pod {
+        serde_json::from_value(json!({
+            "metadata": {"name": "workspace"},
+            "status": {"conditions": [{
+                "type": "PodScheduled",
+                "status": "False",
+                "reason": "Unschedulable",
+                "message": message
+            }]}
+        }))
+        .unwrap()
+    };
+
+    for maintenance in [
+        "0/1 nodes are available: 1 node(s) were unschedulable.",
+        "0/3 nodes are available: 1 node(s) were unschedulable, 2 node(s) had volume node affinity conflict.",
+        "0/2 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/unschedulable: }, 1 node(s) didn't match Pod's node affinity/selector.",
+        "0/2 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }, 1 node(s) had volume node affinity conflict.",
+        "0/2 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/unreachable: }.",
+        "0/1 nodes are available: 1 node(s) had untolerated taint {node.codewire.sh/maintenance: true}.",
+        "0/2 nodes are available: 1 node(s) were NotReady, 1 node(s) had volume node affinity conflict.",
+        // Rebooting/cordoned node + another busy or unadvertised node must not report "full".
+        "0/2 nodes are available: 1 node(s) were unschedulable, 1 Insufficient devices.kubevirt.io/kvm.",
+        "0/2 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }, 1 Insufficient cpu.",
+    ] {
+        assert_eq!(
+            start_failure::capacity_refusal(&pending(maintenance)),
+            Some((
+                SchedulingRefusalKind::NodeMaintenance,
+                maintenance.to_owned()
+            )),
+            "expected NodeMaintenance for: {maintenance}"
+        );
+    }
+
+    for capacity in [
+        "0/1 nodes are available: 1 Insufficient cpu.",
+        "0/1 nodes are available: 1 Insufficient memory.",
+        "0/1 nodes are available: 1 Insufficient devices.kubevirt.io/kvm.",
+        "0/1 nodes are available: 1 Insufficient ephemeral-storage.",
+        "0/1 nodes are available: 1 Too many pods.",
+        "0/3 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 1 node(s) didn't match Pod's node affinity/selector.",
+    ] {
+        assert_eq!(
+            start_failure::capacity_refusal(&pending(capacity)),
+            Some((SchedulingRefusalKind::NoCapacity, capacity.to_owned())),
+            "expected NoCapacity for: {capacity}"
+        );
+    }
 }
 
 /// A Kubernetes API on the paused clock, like [`scheduling_client`], whose

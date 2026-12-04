@@ -1,9 +1,59 @@
 //! What ends a workspace Pod's readiness wait early: a container that cannot
 //! start (#4431), what the wait reports and how it is read from the statuses
 //! the kubelet writes, and a scheduler that refuses the Pod for lack of
-//! capacity (#3635).
+//! capacity or node maintenance (#3635, #6994).
 
 use super::*;
+
+/// Why the scheduler persistently refused a workspace Pod (#3635, #6994).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulingRefusalKind {
+    /// Genuine resource exhaustion (CPU, memory, KVM, storage, or pod slots).
+    NoCapacity,
+    /// Node maintenance, cordoning, reboot, or NotReady/unreachable taint.
+    NodeMaintenance,
+}
+
+/// The scheduler refused the workspace Pod for [`NO_CAPACITY_GRACE`], either
+/// for lack of resources or because the target node is unavailable for
+/// maintenance (#3635, #6994). There is no autoscaler to wait for, so more
+/// waiting only delays the answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoCapacity {
+    pub kind: SchedulingRefusalKind,
+    pub message: String,
+}
+
+impl NoCapacity {
+    pub fn capacity(message: impl Into<String>) -> Self {
+        Self {
+            kind: SchedulingRefusalKind::NoCapacity,
+            message: message.into(),
+        }
+    }
+
+    pub fn node_maintenance(message: impl Into<String>) -> Self {
+        Self {
+            kind: SchedulingRefusalKind::NodeMaintenance,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for NoCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            SchedulingRefusalKind::NoCapacity => {
+                write!(f, "no capacity for the workspace Pod: {}", self.message)
+            }
+            SchedulingRefusalKind::NodeMaintenance => {
+                write!(f, "node unavailable for maintenance: {}", self.message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for NoCapacity {}
 
 /// A container of the workspace Pod could not start, and stayed that way for
 /// its grace. More waiting cannot make the claim Ready. `reason` and `message`
@@ -87,19 +137,24 @@ impl SandboxClient {
     }
 
     /// Ends once the scheduler has refused the environment's workspace Pod for
-    /// lack of resources for [`NO_CAPACITY_GRACE`] without a break, and never
-    /// otherwise, so each wait for a new Pod races it (#3635). An unreadable Pod
+    /// lack of resources or node maintenance for [`NO_CAPACITY_GRACE`] without
+    /// a break, and never otherwise, so each wait for a new Pod races it
+    /// (#3635, #6994). An unreadable Pod, or a switch between refusal kinds,
     /// breaks the run, so only an unbroken refusal counts.
     pub(in crate::sandbox) async fn refused_for_no_capacity(&self, env_id: &str) -> NoCapacity {
         let name = claim_name(env_id);
-        let mut refused_since = None;
+        let mut refused_since: Option<(SchedulingRefusalKind, tokio::time::Instant)> = None;
         loop {
             let pod = self.claim_workspace_pod(&name).await;
             match pod.as_ref().and_then(capacity_refusal) {
-                Some(refusal) => {
-                    let since = *refused_since.get_or_insert_with(tokio::time::Instant::now);
+                Some((kind, message)) => {
+                    let since = match refused_since {
+                        Some((seen, since)) if seen == kind => since,
+                        _ => tokio::time::Instant::now(),
+                    };
+                    refused_since = Some((kind, since));
                     if since.elapsed() >= NO_CAPACITY_GRACE {
-                        return NoCapacity(refusal);
+                        return NoCapacity { kind, message };
                     }
                 }
                 None => refused_since = None,
@@ -107,6 +162,57 @@ impl SandboxClient {
             tokio::time::sleep(NO_CAPACITY_POLL).await;
         }
     }
+}
+
+/// Classifies a scheduler refusal on `pod`'s `PodScheduled` condition:
+///
+/// - [`SchedulingRefusalKind::NodeMaintenance`] when a node is cordoned,
+///   undergoing maintenance, NotReady, or unreachable (checked before resource
+///   fit so a rebooting/cordoned node whose device plugins are absent or that
+///   coexists with a busy node is not misreported as "full").
+/// - [`SchedulingRefusalKind::NoCapacity`] for genuine resource exhaustion
+///   (`Insufficient <resource>` or `Too many pods`).
+/// - `None` for any other refusal (generic taints, selectors, volume affinity
+///   alone), which waits out the normal deadline.
+pub(super) fn capacity_refusal(pod: &Pod) -> Option<(SchedulingRefusalKind, String)> {
+    let condition = pod
+        .status
+        .as_ref()?
+        .conditions
+        .as_deref()?
+        .iter()
+        .find(|condition| condition.type_ == "PodScheduled")?;
+    if condition.status != "False" || condition.reason.as_deref() != Some("Unschedulable") {
+        return None;
+    }
+    let message = condition.message.as_deref().unwrap_or_default();
+    let kind = classify_unschedulable_message(message)?;
+    Some((kind, message.to_owned()))
+}
+
+fn classify_unschedulable_message(message: &str) -> Option<SchedulingRefusalKind> {
+    if is_node_maintenance_unschedulable(message) {
+        Some(SchedulingRefusalKind::NodeMaintenance)
+    } else if message.contains("Insufficient ") || message.contains("Too many pods") {
+        Some(SchedulingRefusalKind::NoCapacity)
+    } else {
+        None
+    }
+}
+
+fn is_node_maintenance_unschedulable(message: &str) -> bool {
+    const MAINTENANCE_MARKERS: [&str; 7] = [
+        "node(s) were unschedulable",
+        "node.kubernetes.io/unschedulable",
+        "node.kubernetes.io/not-ready",
+        "node.kubernetes.io/unreachable",
+        "node.kubernetes.io/out-of-service",
+        "node.codewire.sh/maintenance",
+        "NotReady",
+    ];
+    MAINTENANCE_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 /// The image the spec of `pod` gives its container `name`, or nothing.

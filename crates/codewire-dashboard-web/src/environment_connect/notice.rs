@@ -77,6 +77,58 @@ pub(super) const STARTING: &str = "This Sandbox is starting. Terminals open when
 pub(super) const PENDING: &str =
     "A Sandbox operation is pending. Waiting for the observed state to match its requested state.";
 pub(super) const NO_ROOM: &str = "No room to start this sandbox right now.";
+pub(super) const NODE_MAINTENANCE: &str = "The node holding this sandbox is temporarily unavailable for maintenance. Its files are safe. Try again shortly.";
+/// Mirrors orchestration's transient scheduling refusal TTL (15 minutes) so
+/// stopped sandboxes never show a stale "node is full" or maintenance notice
+/// after the transient condition has aged out (#6994).
+pub(super) const TRANSIENT_SCHEDULING_NOTICE_TTL_SECS: i64 = 15 * 60;
+
+/// Resolves the `(status_code, status_message, status_tone)` for a sandbox
+/// row, suppressing aged-out transient scheduling notices on stopped sandboxes.
+pub(super) fn resolve_status_notice(
+    state: &str,
+    desired_state: &str,
+    environment: &Environment,
+    now_unix: i64,
+) -> (String, String, &'static str) {
+    if transient_scheduling_notice_stale(
+        state,
+        desired_state,
+        &environment.error_code,
+        environment.stopped_at.as_option().map(|ts| ts.seconds),
+        environment
+            .state_changed_at
+            .as_option()
+            .map(|ts| ts.seconds),
+        now_unix,
+    ) {
+        return (String::new(), String::new(), "info");
+    }
+    let (message, tone) = status_notice(state, &environment.error_code, &environment.error_reason);
+    (environment.error_code.clone(), message, tone)
+}
+
+fn transient_scheduling_notice_stale(
+    state: &str,
+    desired: &str,
+    code: &str,
+    stopped_at: Option<i64>,
+    state_changed_at: Option<i64>,
+    now_unix: i64,
+) -> bool {
+    if state != "stopped"
+        || desired != "stopped"
+        || !matches!(code, "no_capacity" | "node_maintenance")
+    {
+        return false;
+    }
+    let recorded_at = match (stopped_at, state_changed_at) {
+        (Some(stopped), Some(changed)) => stopped.max(changed),
+        (Some(ts), None) | (None, Some(ts)) => ts,
+        (None, None) => return false,
+    };
+    now_unix.saturating_sub(recorded_at) >= TRANSIENT_SCHEDULING_NOTICE_TTL_SECS
+}
 
 /// The prefix the setup worker (`worker/setup.rs`) puts before a failed
 /// step's error, and that step in the words of the page's step list. The
@@ -173,6 +225,12 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
         ("error" | "stopped", "no_capacity") => SandboxNotice::message(
             "no-capacity",
             NO_ROOM.to_owned(),
+            "warning",
+        )
+        .offering(actions.start, "retry", "Try again"),
+        ("error" | "stopped", "node_maintenance") => SandboxNotice::message(
+            "no-capacity",
+            said(NODE_MAINTENANCE),
             "warning",
         )
         .offering(actions.start, "retry", "Try again"),
@@ -450,5 +508,89 @@ mod tests {
         assert!(!confidential.can_hibernate());
         assert!(!confidential.can_snapshot());
         assert!(!confidential.can_fork());
+    }
+
+    #[test]
+    fn node_maintenance_notice_uses_accurate_message_and_stale_transient_notices_expire() {
+        let now = chrono::Utc::now().timestamp();
+        let ts = |seconds: i64| {
+            let mut t = Environment::default()
+                .state_changed_at
+                .into_option()
+                .unwrap_or_default();
+            t.seconds = seconds;
+            Some(t).into()
+        };
+
+        // Recent node_maintenance shows warning with maintenance wording, never "No room".
+        let maintenance = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000010".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: DesiredState::Stopped.into(),
+            error_code: "node_maintenance".into(),
+            error_reason: NODE_MAINTENANCE.into(),
+            state_changed_at: ts(now - 60),
+            stopped_at: ts(now - 60),
+            ..Default::default()
+        });
+        assert_eq!(maintenance.status_code, "node_maintenance");
+        assert_eq!(maintenance.status_tone, "warning");
+        assert_eq!(maintenance.status_message, NODE_MAINTENANCE);
+        let notice = sandbox_notice(&maintenance);
+        assert_eq!(notice.kind, "message");
+        assert_eq!(notice.tone, "warning");
+        assert_eq!(notice.action, "retry");
+        assert_eq!(notice.label, "Try again");
+        assert_eq!(notice.text, NODE_MAINTENANCE);
+        assert!(!notice.text.contains("full") && !notice.text.contains("No room"));
+
+        // Recent no_capacity still shows the capacity notice.
+        let fresh_full = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000011".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: DesiredState::Stopped.into(),
+            error_code: "no_capacity".into(),
+            error_reason:
+                "The node holding this sandbox is full. Its files are safe. Try again shortly."
+                    .into(),
+            state_changed_at: ts(now - 120),
+            stopped_at: ts(now - 120),
+            ..Default::default()
+        });
+        assert_eq!(fresh_full.status_code, "no_capacity");
+        assert_eq!(sandbox_notice(&fresh_full).text, NO_ROOM);
+
+        // Aged-out no_capacity and node_maintenance on stopped sandboxes are suppressed.
+        for code in ["no_capacity", "node_maintenance"] {
+            let stale = environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000012".into(),
+                state: EnvironmentState::Stopped.into(),
+                desired_state: DesiredState::Stopped.into(),
+                error_code: code.into(),
+                error_reason: "Stale transient message".into(),
+                state_changed_at: ts(now - TRANSIENT_SCHEDULING_NOTICE_TTL_SECS - 60),
+                stopped_at: ts(now - TRANSIENT_SCHEDULING_NOTICE_TTL_SECS - 60),
+                ..Default::default()
+            });
+            assert_eq!(stale.status_code, "", "{code}");
+            assert_eq!(stale.status_message, "", "{code}");
+            let notice = sandbox_notice(&stale);
+            assert_eq!(notice.tone, "neutral", "{code}");
+            assert_eq!(notice.action, "start", "{code}");
+            assert_eq!(notice.text, "This Sandbox is stopped. Its files are kept.");
+        }
+
+        // A non-transient error on an error sandbox is never suppressed by age.
+        let real_error = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000013".into(),
+            state: EnvironmentState::Error.into(),
+            desired_state: DesiredState::Started.into(),
+            error_code: "container_start_failed".into(),
+            error_reason: "Image pull failed".into(),
+            state_changed_at: ts(now - TRANSIENT_SCHEDULING_NOTICE_TTL_SECS - 3600),
+            ..Default::default()
+        });
+        assert_eq!(real_error.status_code, "container_start_failed");
+        assert_eq!(real_error.status_message, "Image pull failed");
     }
 }

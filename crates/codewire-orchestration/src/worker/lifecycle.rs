@@ -896,7 +896,7 @@ pub async fn handle_environment_start(
             authority,
             "wait_for_ready",
             "failed",
-            &super::create::wait_failure_log(&e, crate::lifecycle::NoCapacityRefusal::START),
+            &super::create::wait_failure_log(&e, false),
             Some(stage_meta(ready_elapsed)),
         )
         .await?;
@@ -906,7 +906,7 @@ pub async fn handle_environment_start(
                 &svc,
                 authority,
                 env_id,
-                crate::lifecycle::NoCapacityRefusal::START,
+                crate::lifecycle::NoCapacityRefusal::for_start_kind(refusal.kind),
                 START_MUTATION_STATES,
                 refusal,
             )

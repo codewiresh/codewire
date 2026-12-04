@@ -288,7 +288,7 @@ impl Service<PgLifecycleStore> {
         .await?;
         let entry = if isolation_tier == "confidential" {
             let changed = sqlx::query(
-                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2 AND state = 'stopped'",
+                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2 AND state = 'stopped'",
             )
             .bind(env_id)
             .bind(org_id)
@@ -305,7 +305,7 @@ impl Service<PgLifecycleStore> {
             }
         } else {
             let changed = sqlx::query(
-                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2",
+                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2",
             )
             .bind(env_id)
             .bind(org_id)
@@ -788,9 +788,11 @@ mod outcomes;
 pub use outcomes::{
     BOUND_HOST_CONFLICT_ERROR_CODE, BOUND_HOST_RESERVED_ERROR_CODE,
     CONTAINER_START_FAILED_ERROR_CODE, FRONT_DOOR_HOSTS_UNSERVED_ERROR_CODE, FailedCreate,
-    NO_CAPACITY_ERROR_CODE, NoCapacityRefusal, SANDBOX_REPLACING_ERROR_CODE,
-    SANDBOX_REPLACING_MESSAGE, SANDBOX_RESTARTED_ERROR_CODE, SANDBOX_STOPPED_ERROR_CODE,
-    SANDBOX_STOPPED_MESSAGE, TOO_MANY_BOUND_HOSTS_ERROR_CODE,
+    NO_CAPACITY_ERROR_CODE, NODE_MAINTENANCE_ERROR_CODE, NoCapacityRefusal,
+    SANDBOX_REPLACING_ERROR_CODE, SANDBOX_REPLACING_MESSAGE, SANDBOX_RESTARTED_ERROR_CODE,
+    SANDBOX_STOPPED_ERROR_CODE, SANDBOX_STOPPED_MESSAGE, TOO_MANY_BOUND_HOSTS_ERROR_CODE,
+    TRANSIENT_SCHEDULING_ERROR_TTL, is_transient_scheduling_error_code,
+    transient_scheduling_error_expired,
 };
 
 #[derive(Clone)]
@@ -1215,6 +1217,11 @@ impl LifecycleStore for PgLifecycleStore {
         states: &[&str],
     ) -> anyhow::Result<bool> {
         let states_vec: Vec<String> = states.iter().map(|s| s.to_string()).collect();
+        let phase = if refusal.code == NODE_MAINTENANCE_ERROR_CODE {
+            "lifecycle_node_maintenance"
+        } else {
+            "lifecycle_no_capacity"
+        };
         let rows = self
             .exec_logged(
                 env_id,
@@ -1226,16 +1233,16 @@ impl LifecycleStore for PgLifecycleStore {
                 )
                 .bind(refusal.state)
                 .bind(refusal.desired_state)
-                .bind(NO_CAPACITY_ERROR_CODE)
+                .bind(refusal.code)
                 .bind(refusal.message)
                 .bind(env_id)
                 .bind(states_vec.clone()),
                 LogEntry {
-                    phase: "lifecycle_no_capacity",
+                    phase,
                     status: "failed",
                     message: refusal.message.to_string(),
                     metadata: serde_json::json!({
-                        "kind": "no_capacity",
+                        "kind": refusal.code,
                         "from": states_vec,
                         "state": refusal.state,
                         "desired_state": refusal.desired_state,

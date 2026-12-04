@@ -279,6 +279,14 @@ fn setup_stops_in_a_state_it_cannot_finish_from_or_on_a_recorded_error() {
         refused.setup_stop(),
         Some(SetupStop::PlatformEnded(PlatformEnd::NoCapacity))
     );
+    let maintenance = EnvironmentFacts {
+        error_code: Some("node_maintenance".into()),
+        ..facts("running", "started")
+    };
+    assert_eq!(
+        maintenance.setup_stop(),
+        Some(SetupStop::PlatformEnded(PlatformEnd::NodeMaintenance))
+    );
 }
 
 #[test]

@@ -202,6 +202,7 @@ impl Environment {
                 self.error_code.as_deref(),
                 Some(
                     "no_capacity"
+                        | "node_maintenance"
                         | "container_start_failed"
                         | "front_door_hosts_unserved"
                         | "bound_host_reserved"

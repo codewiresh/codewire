@@ -920,7 +920,7 @@ pub(crate) fn status_notice(state: &str, code: &str, reason: &str) -> (String, &
     let message = display_line(reason);
     let tone = match code {
         "sandbox_replacing" | "sandbox_restarted" => "info",
-        "no_capacity" => "warning",
+        "no_capacity" | "node_maintenance" => "warning",
         _ if state == "error" => "danger",
         _ => "info",
     };
@@ -1002,8 +1002,13 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
     } else {
         String::new()
     };
-    let (status_message, status_tone) =
-        status_notice(state, &environment.error_code, &environment.error_reason);
+    let desired_state = desired_state_name(environment.desired_state.to_i32());
+    let (status_code, status_message, status_tone) = notice::resolve_status_notice(
+        state,
+        desired_state,
+        &environment,
+        chrono::Utc::now().timestamp(),
+    );
     let display_name = if environment.name.trim().is_empty() {
         environment.id.chars().take(8).collect()
     } else {
@@ -1093,8 +1098,8 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         setup_failure,
         status_message,
         status_tone,
-        status_code: environment.error_code.clone(),
-        desired_state: desired_state_name(environment.desired_state.to_i32()),
+        status_code,
+        desired_state,
         confidential_actions_allowed: true,
         vscode_url: format!(
             "vscode://vscode-remote/ssh-remote+cw-cloud-{}/workspace",

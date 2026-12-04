@@ -100,15 +100,23 @@ pub(in crate::worker) async fn end_failed_create(
     Ok(true)
 }
 
+/// Selects the lifecycle outcome for a scheduling refusal (`no_capacity` or
+/// `node_maintenance`).
+pub(in crate::worker) fn scheduling_refusal_outcome(
+    never_ran: bool,
+    refusal: &NoCapacity,
+) -> crate::lifecycle::NoCapacityRefusal {
+    crate::lifecycle::NoCapacityRefusal::for_create_kind(never_ran, refusal.kind)
+}
+
 /// A failed wait's line in the environment's log, which its user reads. The
 /// scheduler's words describe the cluster's nodes, so a refusal says what the
 /// user can do; [`refuse_for_no_capacity`] keeps them in the worker's log.
-pub(in crate::worker) fn wait_failure_log(
-    error: &anyhow::Error,
-    outcome: crate::lifecycle::NoCapacityRefusal,
-) -> String {
-    if no_capacity_refusal(error).is_some() {
-        return outcome.message.to_owned();
+pub(in crate::worker) fn wait_failure_log(error: &anyhow::Error, never_ran: bool) -> String {
+    if let Some(refusal) = no_capacity_refusal(error) {
+        return scheduling_refusal_outcome(never_ran, refusal)
+            .message
+            .to_owned();
     }
     match container_start_failure(error) {
         Some(failure) => start_failure_text::summary(failure),

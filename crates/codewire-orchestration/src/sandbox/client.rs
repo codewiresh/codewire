@@ -279,20 +279,6 @@ pub const NO_CAPACITY_GRACE: Duration = Duration::from_secs(60);
 /// How often [`SandboxClient::refused_for_no_capacity`] reads the Pod.
 const NO_CAPACITY_POLL: Duration = Duration::from_secs(5);
 
-/// The scheduler refused the workspace Pod for lack of resources for
-/// [`NO_CAPACITY_GRACE`]. There is no autoscaler to wait for, so more waiting
-/// only delays the answer.
-#[derive(Debug)]
-pub struct NoCapacity(pub String);
-
-impl std::fmt::Display for NoCapacity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "no capacity for the workspace Pod: {}", self.0)
-    }
-}
-
-impl std::error::Error for NoCapacity {}
-
 /// How long a container may stay unable to pull its image before the wait
 /// calls its start failed (#4431). The kubelet retries a pull, and a registry
 /// can be briefly unreachable, so this is as long as [`NO_CAPACITY_GRACE`].
@@ -386,7 +372,7 @@ use resize::{
 mod snapshots;
 #[path = "client/start_failure.rs"]
 mod start_failure;
-pub use start_failure::ContainerStartFailed;
+pub use start_failure::{ContainerStartFailed, NoCapacity, SchedulingRefusalKind};
 #[path = "client/workspace_binding.rs"]
 mod workspace_binding;
 pub(crate) use workspace_binding::sandbox_name_hash;
@@ -3781,23 +3767,6 @@ impl SandboxClient {
     }
 }
 
-/// The scheduler's message when it refused `pod` for lack of a resource, not for
-/// a taint, a selector or a volume alone: those are not "full".
-fn capacity_refusal(pod: &Pod) -> Option<String> {
-    let condition = pod
-        .status
-        .as_ref()?
-        .conditions
-        .as_deref()?
-        .iter()
-        .find(|condition| condition.type_ == "PodScheduled")?;
-    let message = condition.message.as_deref().unwrap_or_default();
-    (condition.status == "False"
-        && condition.reason.as_deref() == Some("Unschedulable")
-        && (message.contains("Insufficient ") || message.contains("Too many pods")))
-    .then(|| message.to_owned())
-}
-
 fn delete_params_for_observed_uid(uid: &str) -> DeleteParams {
     DeleteParams {
         preconditions: Some(Preconditions {
@@ -4898,7 +4867,7 @@ impl MeasuredPodTemplate {
 
 #[cfg(test)]
 mod tests {
-    use super::start_failure::{StartFailureKind, container_start_failure};
+    use super::start_failure::{StartFailureKind, capacity_refusal, container_start_failure};
     use super::*;
 
     #[test]
@@ -6130,16 +6099,16 @@ mod tests {
         };
         let full = "0/4 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector.";
         assert_eq!(
-            capacity_refusal(&pending("False", "Unschedulable", full)).as_deref(),
-            Some(full)
+            capacity_refusal(&pending("False", "Unschedulable", full)),
+            Some((SchedulingRefusalKind::NoCapacity, full.to_owned()))
         );
         for message in [
             "0/1 nodes are available: 1 Insufficient memory.",
             "0/1 nodes are available: 1 Too many pods.",
         ] {
             assert_eq!(
-                capacity_refusal(&pending("False", "Unschedulable", message)).as_deref(),
-                Some(message)
+                capacity_refusal(&pending("False", "Unschedulable", message)),
+                Some((SchedulingRefusalKind::NoCapacity, message.to_owned()))
             );
         }
         // A volume on another node or a taint alone is not "full".

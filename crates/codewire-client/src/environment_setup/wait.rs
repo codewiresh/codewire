@@ -66,6 +66,7 @@ impl EnvironmentFacts {
     pub fn platform_end(&self) -> Option<PlatformEnd> {
         match self.error_code.as_deref() {
             Some("no_capacity") => Some(PlatformEnd::NoCapacity),
+            Some("node_maintenance") => Some(PlatformEnd::NodeMaintenance),
             Some("container_start_failed") => Some(PlatformEnd::ContainerStartFailed),
             _ => None,
         }
@@ -103,6 +104,7 @@ impl EnvironmentFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformEnd {
     NoCapacity,
+    NodeMaintenance,
     ContainerStartFailed,
 }
 

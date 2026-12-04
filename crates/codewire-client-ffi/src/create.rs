@@ -335,6 +335,9 @@ fn platform_end_message(reason: Option<String>, end: PlatformEnd) -> String {
     reason.unwrap_or_else(|| {
         match end {
             PlatformEnd::NoCapacity => "No capacity right now. Try again shortly.",
+            PlatformEnd::NodeMaintenance => {
+                "The node is temporarily unavailable for maintenance. Try again shortly."
+            }
             PlatformEnd::ContainerStartFailed => "The sandbox could not start.",
         }
         .to_owned()

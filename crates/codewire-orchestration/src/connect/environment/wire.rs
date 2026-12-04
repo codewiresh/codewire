@@ -8,6 +8,7 @@ pub(super) fn proto_environment(
     network_policies: NetworkPolicyFlags,
     idle_stop: crate::worker::idle_stop::IdleStop,
 ) -> AppResult<proto::Environment> {
+    let (error_code, error_reason) = visible_environment_error(&environment, chrono::Utc::now());
     // Unset while the deployment's platform network policies are off (#4000),
     // and on a host, whose own network applies (#6397).
     let on_host = environment.host.is_some();
@@ -29,8 +30,8 @@ pub(super) fn proto_environment(
         name: environment.name.unwrap_or_default(),
         state: proto_environment_state(&environment.state)?.into(),
         desired_state: proto_desired_state(&environment.desired_state)?.into(),
-        error_reason: environment.error_reason.unwrap_or_default(),
-        error_code: environment.error_code.unwrap_or_default(),
+        error_reason,
+        error_code,
         stop_reason: environment.stop_reason.unwrap_or_default(),
         idle_stop_seconds: environment.idle_stop_seconds,
         idle_stop_enforced: Some(idle_stop.is_on()),
@@ -100,6 +101,39 @@ pub(super) fn proto_environment(
     })
 }
 
+/// Suppresses aged-out transient scheduling notices (`no_capacity`,
+/// `node_maintenance`) on stopped sandboxes on the read path, matching the
+/// reconciler sweep (#6994).
+pub(super) fn visible_environment_error(
+    environment: &Environment,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (String, String) {
+    let state_changed_at = chrono::DateTime::parse_from_rfc3339(&environment.state_changed_at)
+        .ok()
+        .map(|ts| ts.with_timezone(&chrono::Utc));
+    let stopped_at = environment
+        .stopped_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|ts| ts.with_timezone(&chrono::Utc));
+    if let Some(changed) = state_changed_at
+        && crate::lifecycle::transient_scheduling_error_expired(
+            &environment.state,
+            &environment.desired_state,
+            environment.error_code.as_deref(),
+            stopped_at,
+            changed,
+            now,
+        )
+    {
+        return (String::new(), String::new());
+    }
+    (
+        environment.error_code.clone().unwrap_or_default(),
+        environment.error_reason.clone().unwrap_or_default(),
+    )
+}
+
 /// A wire map of labels, the last of any repeated key winning.
 pub(super) fn labels_from_view(
     labels: &buffa::view::MapView<'_, &str, &str>,
@@ -108,4 +142,103 @@ pub(super) fn labels_from_view(
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    fn stopped_env(
+        code: Option<&str>,
+        reason: Option<&str>,
+        changed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Environment {
+        Environment {
+            id: "env-1".into(),
+            org_id: "org-1".into(),
+            created_by: "user-1".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            name: Some("demo".into()),
+            state: "stopped".into(),
+            desired_state: "stopped".into(),
+            error_reason: reason.map(str::to_owned),
+            error_code: code.map(str::to_owned),
+            stop_reason: None,
+            idle_stop_seconds: 0,
+            idle_suspend_seconds: 0,
+            suspended_at: None,
+            idle_hibernate_seconds: 0,
+            hibernated_at: None,
+            hibernate_reason: None,
+            hibernate_fallback_reason: None,
+            restarted_at: None,
+            restart_cause: None,
+            host: None,
+            recoverable: true,
+            state_changed_at: changed_at.to_rfc3339(),
+            retry_count: 0,
+            setup_phase: 0,
+            setup_complete: true,
+            operation_generation: 1,
+            source_selection: None,
+            setup_error: None,
+            ttl_seconds: None,
+            shutdown_at: None,
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            disk_gb: 20,
+            total_running_seconds: 0,
+            created_at: changed_at.to_rfc3339(),
+            started_at: None,
+            stopped_at: Some(changed_at.to_rfc3339()),
+            destroyed_at: None,
+            protected: false,
+            deletion_requested_at: None,
+            deletion_grace_until: None,
+            preset_name: None,
+            network_state: None,
+            network_failure: None,
+            network: None,
+            network_policy: None,
+            tailscale: None,
+            labels: Default::default(),
+            ports: Vec::new(),
+            isolation_tier: "standard".into(),
+        }
+    }
+
+    #[test]
+    fn wire_suppresses_aged_out_transient_scheduling_errors_on_stopped_sandboxes() {
+        let now = chrono::Utc::now();
+        let ttl = ChronoDuration::from_std(crate::lifecycle::TRANSIENT_SCHEDULING_ERROR_TTL)
+            .expect("valid ttl");
+        let fresh = now - ChronoDuration::minutes(2);
+        let stale = now - ttl - ChronoDuration::minutes(1);
+
+        for code in [
+            crate::lifecycle::NO_CAPACITY_ERROR_CODE,
+            crate::lifecycle::NODE_MAINTENANCE_ERROR_CODE,
+        ] {
+            let recent = stopped_env(Some(code), Some("Try again shortly."), fresh);
+            assert_eq!(
+                visible_environment_error(&recent, now),
+                (code.to_owned(), "Try again shortly.".to_owned())
+            );
+
+            let expired = stopped_env(Some(code), Some("Try again shortly."), stale);
+            assert_eq!(
+                visible_environment_error(&expired, now),
+                (String::new(), String::new())
+            );
+        }
+
+        let permanent = stopped_env(Some("container_start_failed"), Some("boom"), stale);
+        assert_eq!(
+            visible_environment_error(&permanent, now),
+            ("container_start_failed".to_owned(), "boom".to_owned())
+        );
+    }
 }

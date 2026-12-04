@@ -54,7 +54,8 @@ mod readiness;
 pub(crate) use readiness::ReadinessWaitFailed;
 use readiness::readiness_wait;
 pub(super) use readiness::{
-    container_start_failure, end_failed_create, no_capacity_refusal, wait_failure_log,
+    container_start_failure, end_failed_create, no_capacity_refusal, scheduling_refusal_outcome,
+    wait_failure_log,
 };
 mod render_config;
 mod rendering_intent;
@@ -1559,10 +1560,7 @@ async fn run_environment_create(
                         CREATE_MUTATION_STATES,
                         "wait_for_ready",
                         "failed",
-                        &wait_failure_log(
-                            &e,
-                            crate::lifecycle::NoCapacityRefusal::for_create(env.never_ran),
-                        ),
+                        &wait_failure_log(&e, env.never_ran),
                         start_failure_text::log_meta(&e, duration_meta(started)),
                     )
                     .await?;
@@ -1572,7 +1570,7 @@ async fn run_environment_create(
                             &svc,
                             authority,
                             env_id,
-                            crate::lifecycle::NoCapacityRefusal::for_create(env.never_ran),
+                            scheduling_refusal_outcome(env.never_ran, refusal),
                             CREATE_MUTATION_STATES,
                             refusal,
                         )
@@ -2102,10 +2100,7 @@ async fn run_environment_create(
                             authority,
                             "access_ready",
                             "failed",
-                            &wait_failure_log(
-                                &e,
-                                crate::lifecycle::NoCapacityRefusal::for_create(env.never_ran),
-                            ),
+                            &wait_failure_log(&e, env.never_ran),
                             start_failure_text::log_meta(&e, gateway_meta),
                         )
                         .await?;
@@ -2115,7 +2110,7 @@ async fn run_environment_create(
                                 &svc,
                                 authority,
                                 env_id,
-                                crate::lifecycle::NoCapacityRefusal::for_create(env.never_ran),
+                                scheduling_refusal_outcome(env.never_ran, refusal),
                                 CREATE_MUTATION_STATES,
                                 refusal,
                             )
@@ -3387,12 +3382,15 @@ pub(super) async fn refuse_for_no_capacity(
     if !svc.refuse_for_no_capacity(env_id, outcome, states).await? {
         return Ok(());
     }
-    crate::start_metrics::record_no_capacity(outcome.desired_state);
+    if refusal.kind == crate::sandbox::client::SchedulingRefusalKind::NoCapacity {
+        crate::start_metrics::record_no_capacity(outcome.desired_state);
+    }
     tracing::warn!(
         environment_id = env_id,
+        code = outcome.code,
         outcome = outcome.desired_state,
-        refusal = %refusal.0,
-        "no capacity for the workspace Pod"
+        refusal = %refusal.message,
+        "workspace Pod scheduling refused"
     );
     ctx.temporal_trigger
         .trigger_environment(env_id, "reconcile")
@@ -3566,17 +3564,34 @@ mod tests {
 
     #[test]
     fn a_refusal_logs_the_users_message_not_the_schedulers() {
-        let outcome = crate::lifecycle::NoCapacityRefusal::CREATE;
         let scheduler = "0/2 nodes are available: 2 Insufficient cpu.";
         for error in [
-            anyhow::Error::from(NoCapacity(scheduler.to_owned())),
-            ReadinessWaitFailed(NoCapacity(scheduler.to_owned()).into()).into(),
+            anyhow::Error::from(NoCapacity::capacity(scheduler)),
+            ReadinessWaitFailed(NoCapacity::capacity(scheduler).into()).into(),
         ] {
-            assert_eq!(wait_failure_log(&error, outcome), outcome.message);
+            assert_eq!(
+                wait_failure_log(&error, true),
+                crate::lifecycle::NoCapacityRefusal::CREATE.message
+            );
+            assert_eq!(
+                wait_failure_log(&error, false),
+                crate::lifecycle::NoCapacityRefusal::START.message
+            );
         }
+        let maint = anyhow::Error::from(NoCapacity::node_maintenance(
+            "0/1 nodes are available: 1 node(s) were unschedulable.",
+        ));
+        assert_eq!(
+            wait_failure_log(&maint, true),
+            crate::lifecycle::NoCapacityRefusal::MAINTENANCE_CREATE.message
+        );
+        assert_eq!(
+            wait_failure_log(&maint, false),
+            crate::lifecycle::NoCapacityRefusal::MAINTENANCE_START.message
+        );
         let other = anyhow::anyhow!("pod sandbox: ImagePullBackOff");
         assert_eq!(
-            wait_failure_log(&other, outcome),
+            wait_failure_log(&other, true),
             "pod sandbox: ImagePullBackOff"
         );
     }
@@ -3599,10 +3614,7 @@ mod tests {
             assert_eq!(container_start_failure(&error), Some(&failed()));
             // The environment's log line is the user's message, as its
             // `error_reason` is, and its metadata names what failed.
-            assert_eq!(
-                wait_failure_log(&error, crate::lifecycle::NoCapacityRefusal::CREATE),
-                told
-            );
+            assert_eq!(wait_failure_log(&error, true), told);
             assert_eq!(
                 start_failure_text::log_meta(&error, timed.clone()),
                 Some(serde_json::json!({"duration_ms": 7, "kind": "container_start_failed"}))
@@ -3616,7 +3628,7 @@ mod tests {
         assert!(container_start_failure(&timeout).is_none());
         assert_eq!(start_failure_text::log_meta(&timeout, timed.clone()), timed);
         // A refusal for lack of room is not a container failure.
-        assert!(container_start_failure(&NoCapacity("full".into()).into()).is_none());
+        assert!(container_start_failure(&NoCapacity::capacity("full").into()).is_none());
     }
 
     fn identity_mode_env() -> EnvironmentRow {

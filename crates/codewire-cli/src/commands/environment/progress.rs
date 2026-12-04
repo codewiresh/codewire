@@ -947,6 +947,9 @@ fn start_stop_error(facts: &EnvironmentFacts) -> Option<anyhow::Error> {
 pub(crate) fn platform_end_error(facts: &EnvironmentFacts, end: PlatformEnd) -> anyhow::Error {
     let fallback = match end {
         PlatformEnd::NoCapacity => "No capacity right now. Try again shortly.",
+        PlatformEnd::NodeMaintenance => {
+            "The node is temporarily unavailable for maintenance. Try again shortly."
+        }
         PlatformEnd::ContainerStartFailed => "The sandbox could not start.",
     };
     let message = facts

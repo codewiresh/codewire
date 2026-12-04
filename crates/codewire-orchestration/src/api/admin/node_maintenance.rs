@@ -942,6 +942,8 @@ where
         let updated = sqlx::query(
             r#"UPDATE environments
                   SET desired_state = 'started',
+                      error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance') THEN NULL ELSE error_reason END,
+                      error_code = CASE WHEN error_code IN ('no_capacity', 'node_maintenance') THEN NULL ELSE error_code END,
                       state_changed_at = NOW()
                 WHERE id = $1
                   AND state = 'stopped'
