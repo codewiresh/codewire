@@ -23,6 +23,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="/assets/codewire/routes/public-v2.css">
 <script src="/assets/codewire/pricing-v1.js" defer></script>
+<script src="/assets/codewire/demo-modal-v1.js" defer></script>
 </head>
 <body data-route="updates">
 <a class="skip" href="#main-content">Skip to content</a>
@@ -35,6 +36,7 @@
         <ul>
           <li><a href="/docs">Docs</a></li>
           <li><a href="/pricing">Pricing</a></li>
+          <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="updates-header">Book a demo</a></li>
         </ul>
       </nav>
       <div class="acct">
@@ -76,10 +78,12 @@
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing">Pricing</a></li>
+    <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="updates-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
     <li><a class="signup" href="/signup">Sign up</a></li>
   </ul>
 </nav>
+{% include "demo-dialog.html" %}
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

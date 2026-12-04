@@ -17,6 +17,7 @@ use crate::{
 pub(crate) const HTMX_REQUEST: &str = "hx-request";
 const HTMX_REDIRECT: &str = "hx-redirect";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
+const PUBLIC_DEMO_FRAME_ORIGINS: &str = "https://app.cal.com https://cal.com";
 
 /// Only server-generated nonces can extend the terminal's style policy. This
 /// capability never permits inline script or style attributes.
@@ -55,6 +56,38 @@ pub(crate) fn render_terminal_page(
 
 pub(crate) fn render_page(template: impl Template) -> Response {
     render_template(StatusCode::OK, template)
+}
+
+/// Public marketing pages share the booking dialog, which hosts Cal.com's
+/// embed iframe inside a native `<dialog>`. Scripts and styles stay strictly
+/// `'self'`; only `frame-src` adds Cal.com on these pages.
+pub(crate) fn render_public_page(template: impl Template) -> Response {
+    with_demo_frame_policy(render_page(template), StatusCode::OK)
+}
+
+pub(crate) fn render_public_updates_page(
+    status: StatusCode,
+    template: impl Template,
+    media_origin: Option<&str>,
+) -> Response {
+    with_demo_frame_policy(render_updates_page(status, template, media_origin), status)
+}
+
+fn with_demo_frame_policy(mut response: Response, status: StatusCode) -> Response {
+    if response.status() != status {
+        return response;
+    }
+    let policy = response
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .map(|policy| format!("{policy}; frame-src {PUBLIC_DEMO_FRAME_ORIGINS}"));
+    if let Some(policy) = policy.and_then(|policy| HeaderValue::from_str(&policy).ok()) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    response
 }
 
 pub(crate) fn render_credential_settings_page(template: impl Template) -> Response {
@@ -578,6 +611,68 @@ mod tests {
         assert!(policy.contains("connect-src 'self' ws://127.0.0.1:8080"));
         assert!(!policy.contains("unsafe-inline"));
         assert!(!policy.contains("unsafe-eval"));
+    }
+
+    #[test]
+    fn only_public_pages_allow_the_demo_booking_frame() {
+        #[derive(Template)]
+        #[template(source = "<main>Public</main>", ext = "html")]
+        struct PublicPage;
+
+        let response = render_public_page(PublicPage);
+        assert_eq!(response.status(), StatusCode::OK);
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        let directives: Vec<&str> = policy.split(';').map(str::trim).collect();
+        let frame_count = directives
+            .iter()
+            .filter(|directive| directive.split_whitespace().next() == Some("frame-src"))
+            .count();
+        assert_eq!(frame_count, 1, "{policy}");
+        assert!(
+            directives.contains(&"frame-src https://app.cal.com https://cal.com"),
+            "{policy}"
+        );
+        assert!(directives.contains(&"script-src 'self'"), "{policy}");
+        assert!(directives.contains(&"style-src 'self'"), "{policy}");
+        assert_eq!(
+            policy.strip_suffix("; frame-src https://app.cal.com https://cal.com"),
+            Some(CONTENT_SECURITY_POLICY),
+        );
+
+        let updates = render_public_updates_page(
+            StatusCode::OK,
+            PublicPage,
+            Some("https://media.example.test"),
+        );
+        let updates_policy = updates.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            updates_policy.contains("img-src 'self' data: https://media.example.test;"),
+            "{updates_policy}"
+        );
+        assert!(
+            updates_policy.ends_with("; frame-src https://app.cal.com https://cal.com"),
+            "{updates_policy}"
+        );
+
+        for other in [
+            render_page(PublicPage),
+            render_updates_page(
+                StatusCode::OK,
+                PublicPage,
+                Some("https://media.example.test"),
+            ),
+            render_credential_settings_page(PublicPage),
+            render_billing_page(PublicPage),
+        ] {
+            let policy = other.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert!(!policy.contains("cal.com"), "{policy}");
+        }
     }
 
     #[test]

@@ -6,7 +6,10 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    response::{render_page, render_template, render_updates_page},
+    response::{
+        render_page, render_public_page, render_public_updates_page, render_template,
+        render_updates_page,
+    },
     security::HOME_CACHE_CONTROL,
     state::AppState,
     templates::{
@@ -31,7 +34,7 @@ struct VerifyEmailResponse {
 
 /// The homepage, which a shared cache keeps one copy of (#5054).
 pub(super) async fn home(State(state): State<AppState>) -> Response {
-    let mut response = render_page(HomeTemplate {
+    let mut response = render_public_page(HomeTemplate {
         public_origin: state.public_origin.clone(),
     });
     if response.status() == StatusCode::OK {
@@ -45,7 +48,7 @@ pub(super) async fn home(State(state): State<AppState>) -> Response {
 
 pub(super) async fn pricing(State(state): State<AppState>) -> Response {
     let credit = crate::billing_connect::signup_credit_nano_eur(&state).await;
-    render_page(PricingTemplate {
+    render_public_page(PricingTemplate {
         public_origin: state.public_origin.clone(),
         signup_credit: crate::billing_connect::signup_credit_text(credit),
         rates: crate::public_rates::public_rates(&state).await,
@@ -54,14 +57,14 @@ pub(super) async fn pricing(State(state): State<AppState>) -> Response {
 
 /// The privacy policy: public, the same signed in or out.
 pub(super) async fn privacy(State(state): State<AppState>) -> Response {
-    render_page(PrivacyTemplate {
+    render_public_page(PrivacyTemplate {
         public_origin: state.public_origin.clone(),
     })
 }
 
 /// The terms of service: public, the same signed in or out.
 pub(super) async fn terms(State(state): State<AppState>) -> Response {
-    render_page(TermsTemplate {
+    render_public_page(TermsTemplate {
         public_origin: state.public_origin.clone(),
     })
 }
@@ -96,7 +99,7 @@ pub(super) async fn updates(
             updates.site().media_origin(),
         );
     }
-    render_updates_page(
+    render_public_updates_page(
         status,
         UpdatesTemplate {
             public_origin: state.public_origin.clone(),

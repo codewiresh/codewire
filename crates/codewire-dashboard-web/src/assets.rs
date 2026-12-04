@@ -47,6 +47,7 @@ pub(crate) const XTERM_STYLE_PATH: &str = "/assets/codewire/xterm-6.0.0.css";
 pub(crate) const SCRIPT_PATH: &str = "/assets/codewire/dashboard-v1.js";
 pub(crate) const PUBLIC_SCRIPT_PATH: &str = "/assets/codewire/public-v2.js";
 pub(crate) const PRICING_SCRIPT_PATH: &str = "/assets/codewire/pricing-v1.js";
+pub(crate) const DEMO_MODAL_SCRIPT_PATH: &str = "/assets/codewire/demo-modal-v1.js";
 /// The public pages' analytics tag: Codewire's own before-send hook, then
 /// Umami's tracker, copied from the Umami image Production runs (infra#2677).
 pub(crate) const ANALYTICS_SCRIPT_PATH: &str = "/assets/codewire/analytics-v1.js";
@@ -142,6 +143,7 @@ const DASHBOARD_SCRIPT: &str = concat!(
 );
 const PUBLIC_SCRIPT: &str = include_str!("../../../packages/codewire-design/public.js");
 const PRICING_SCRIPT: &str = include_str!("../../../packages/codewire-design/pricing.js");
+const DEMO_MODAL_SCRIPT: &str = include_str!("../../../packages/codewire-design/demo-modal.js");
 const ANALYTICS_SCRIPT: &str = include_str!("../../../packages/codewire-design/analytics.js");
 const THEME_SCRIPT: &str = include_str!("../../../packages/codewire-design/theme.js");
 const ORGANIZATIONS_SCRIPT: &str =
@@ -275,6 +277,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (SCRIPT_PATH, JS, DASHBOARD_SCRIPT.as_bytes()),
     (PUBLIC_SCRIPT_PATH, JS, PUBLIC_SCRIPT.as_bytes()),
     (PRICING_SCRIPT_PATH, JS, PRICING_SCRIPT.as_bytes()),
+    (DEMO_MODAL_SCRIPT_PATH, JS, DEMO_MODAL_SCRIPT.as_bytes()),
     (ANALYTICS_SCRIPT_PATH, JS, ANALYTICS_SCRIPT.as_bytes()),
     (UMAMI_TRACKER_SCRIPT_PATH, JS, UMAMI_TRACKER.as_bytes()),
     (THEME_SCRIPT_PATH, JS, THEME_SCRIPT.as_bytes()),
@@ -586,6 +589,7 @@ mod tests {
                 ("routes/public.css", PUBLIC_STYLE_PATH),
                 ("public.js", PUBLIC_SCRIPT_PATH),
                 ("pricing.js", PRICING_SCRIPT_PATH),
+                ("demo-modal.js", DEMO_MODAL_SCRIPT_PATH),
                 ("theme.js", THEME_SCRIPT_PATH),
                 ("assets/brand-icon.svg", BRAND_ICON_PATH),
                 ("assets/brand-wordmark.svg", BRAND_WORDMARK_PATH),

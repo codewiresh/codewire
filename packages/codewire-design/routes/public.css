@@ -18,6 +18,7 @@
   --light-colline: #0C0D0D0D;     --dark-colline: #DBD1AD0D;      /* the column lines */
   --light-btn-hover: #333333;     --dark-btn-hover: #F4ECCB;
   --light-btn-hover-fg: #FFFFFF;  --dark-btn-hover-fg: #121212;
+  --light-backdrop: rgba(0, 0, 0, .48); --dark-backdrop: rgba(0, 0, 0, .72);
   /* terminals and code: near-black in both themes, edged in dark so they still separate from the page */
   --light-term-bg: #000000;       --dark-term-bg: #080808;
   --light-term-fg: #FFFFFF;       --dark-term-fg: #DBD1AD;
@@ -39,7 +40,7 @@
 
   /* the theme in use: light by default */
   --paper: var(--light-paper); --paper2: var(--light-paper2); --ink: var(--light-ink); --grey: var(--light-grey); --signal: var(--light-signal);
-  --box: var(--light-box); --colline: var(--light-colline); --btn-hover: var(--light-btn-hover); --btn-hover-fg: var(--light-btn-hover-fg);
+  --box: var(--light-box); --colline: var(--light-colline); --btn-hover: var(--light-btn-hover); --btn-hover-fg: var(--light-btn-hover-fg); --backdrop: var(--light-backdrop);
   --term-bg: var(--light-term-bg); --term-fg: var(--light-term-fg); --term-dim: var(--light-term-dim); --term-accent: var(--light-term-accent); --term-edge: var(--light-term-edge);
   --wire-steel: var(--light-wire-steel); --wire-rim: var(--light-wire-rim); --wire-rain: var(--light-wire-rain);
   --syn-kw: var(--light-syn-kw); --syn-str: var(--light-syn-str); --syn-num: var(--light-syn-num); --syn-fn: var(--light-syn-fn); --syn-type: var(--light-syn-type); --syn-arg: var(--light-syn-arg); --syn-com: var(--light-syn-com);
@@ -86,6 +87,7 @@
   --hero-t: var(--hero-t-fluid); --hero-b: var(--hero-b-fluid); --meta-b: var(--meta-b-fluid); --sec-t: var(--sec-t-fluid);
   --sec-b: var(--sec-b-fluid); --body-t: var(--body-t-fluid); --end-t: var(--end-t-fluid); --end-logo: var(--end-logo-fluid);
   --line-top: inset 0 1px var(--ink); --line-under: inset 0 -1px var(--rule); --line-under-ink: inset 0 -1px var(--ink);
+  --btn-outline: inset 0 0 0 1px var(--ink);
   --term-outline: inset 0 0 0 1px var(--term-edge);
   --term-rows: 7;
 
@@ -131,6 +133,12 @@
   --start-fill: 100%;   /* how much of a stage's segment is filled; the script sets it per stage */
   --sleep-row: 40px; --sleep-events: 72px; --sleep-events-drop: 36px; --sleep-suspend: 22; --sleep-resume: 42; --sleep-hibernate: 60; --sleep-start: 80;   /* the events' ticks, percent along the plot */
   --browser-dot: 8px; --browser-line: 6px; --browser-tab-radius: 6px;
+  --demo-dialog-w: min(1100px, calc(100vw - 2 * var(--gap)));
+  --demo-dialog-max-h: calc(100dvh - 2 * var(--gap));
+  --demo-frame-max-h: calc(100dvh - 2 * var(--gap) - 44px);
+  --demo-frame-h: min(560px, var(--demo-frame-max-h));
+  --demo-close-size: 36px;
+  --demo-backdrop-blur: 4px;
 }
 @supports (width: round(1px, 1px)) { :root {
   --gap-snap: max(var(--base), round(var(--gap-fluid), var(--base)));
@@ -143,8 +151,8 @@
   --sec-b: var(--sec-b-snap); --body-t: var(--body-t-snap); --end-t: var(--end-t-snap); --end-logo: var(--end-logo-snap);
 } }
 /* dark: the system setting, unless the visitor chose light; or the visitor chose dark */
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --paper: var(--dark-paper); --paper2: var(--dark-paper2); --ink: var(--dark-ink); --grey: var(--dark-grey); --signal: var(--dark-signal); --box: var(--dark-box); --colline: var(--dark-colline); --btn-hover: var(--dark-btn-hover); --btn-hover-fg: var(--dark-btn-hover-fg); --term-bg: var(--dark-term-bg); --term-fg: var(--dark-term-fg); --term-dim: var(--dark-term-dim); --term-accent: var(--dark-term-accent); --term-edge: var(--dark-term-edge); --wire-steel: var(--dark-wire-steel); --wire-rim: var(--dark-wire-rim); --wire-rain: var(--dark-wire-rain); --syn-kw: var(--dark-syn-kw); --syn-str: var(--dark-syn-str); --syn-num: var(--dark-syn-num); --syn-fn: var(--dark-syn-fn); --syn-type: var(--dark-syn-type); --syn-arg: var(--dark-syn-arg); --syn-com: var(--dark-syn-com); color-scheme: dark; } }
-:root[data-theme="dark"] { --paper: var(--dark-paper); --paper2: var(--dark-paper2); --ink: var(--dark-ink); --grey: var(--dark-grey); --signal: var(--dark-signal); --box: var(--dark-box); --colline: var(--dark-colline); --btn-hover: var(--dark-btn-hover); --btn-hover-fg: var(--dark-btn-hover-fg); --term-bg: var(--dark-term-bg); --term-fg: var(--dark-term-fg); --term-dim: var(--dark-term-dim); --term-accent: var(--dark-term-accent); --term-edge: var(--dark-term-edge); --wire-steel: var(--dark-wire-steel); --wire-rim: var(--dark-wire-rim); --wire-rain: var(--dark-wire-rain); --syn-kw: var(--dark-syn-kw); --syn-str: var(--dark-syn-str); --syn-num: var(--dark-syn-num); --syn-fn: var(--dark-syn-fn); --syn-type: var(--dark-syn-type); --syn-arg: var(--dark-syn-arg); --syn-com: var(--dark-syn-com); color-scheme: dark; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --paper: var(--dark-paper); --paper2: var(--dark-paper2); --ink: var(--dark-ink); --grey: var(--dark-grey); --signal: var(--dark-signal); --box: var(--dark-box); --colline: var(--dark-colline); --btn-hover: var(--dark-btn-hover); --btn-hover-fg: var(--dark-btn-hover-fg); --backdrop: var(--dark-backdrop); --term-bg: var(--dark-term-bg); --term-fg: var(--dark-term-fg); --term-dim: var(--dark-term-dim); --term-accent: var(--dark-term-accent); --term-edge: var(--dark-term-edge); --wire-steel: var(--dark-wire-steel); --wire-rim: var(--dark-wire-rim); --wire-rain: var(--dark-wire-rain); --syn-kw: var(--dark-syn-kw); --syn-str: var(--dark-syn-str); --syn-num: var(--dark-syn-num); --syn-fn: var(--dark-syn-fn); --syn-type: var(--dark-syn-type); --syn-arg: var(--dark-syn-arg); --syn-com: var(--dark-syn-com); color-scheme: dark; } }
+:root[data-theme="dark"] { --paper: var(--dark-paper); --paper2: var(--dark-paper2); --ink: var(--dark-ink); --grey: var(--dark-grey); --signal: var(--dark-signal); --box: var(--dark-box); --colline: var(--dark-colline); --btn-hover: var(--dark-btn-hover); --btn-hover-fg: var(--dark-btn-hover-fg); --backdrop: var(--dark-backdrop); --term-bg: var(--dark-term-bg); --term-fg: var(--dark-term-fg); --term-dim: var(--dark-term-dim); --term-accent: var(--dark-term-accent); --term-edge: var(--dark-term-edge); --wire-steel: var(--dark-wire-steel); --wire-rim: var(--dark-wire-rim); --wire-rain: var(--dark-wire-rain); --syn-kw: var(--dark-syn-kw); --syn-str: var(--dark-syn-str); --syn-num: var(--dark-syn-num); --syn-fn: var(--dark-syn-fn); --syn-type: var(--dark-syn-type); --syn-arg: var(--dark-syn-arg); --syn-com: var(--dark-syn-com); color-scheme: dark; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 img { max-width: 100%; }
@@ -390,8 +398,11 @@ td.r, th.r { text-align: right; padding-right: 0; }
 .install.big code { font-size: var(--fs-body); padding: 0 var(--space-l); }
 .end .go { grid-column: 9 / 13; display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(var(--base) * 2); }
 .end .go .copy { margin: 0; }
+.end-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-m); }
 .btn { display: inline-flex; justify-content: space-between; align-items: center; height: calc(var(--base) * 5); padding: 0 var(--space-l); border-radius: var(--radius-pill); background: var(--ink); color: var(--paper); text-decoration: none; font: 500 var(--fs-label)/var(--lh-none) var(--f-mono); letter-spacing: var(--track-label); text-transform: uppercase; }
 .btn:hover, .btn:focus-visible { background: var(--btn-hover); color: var(--btn-hover-fg); }
+.btn--outline { background: var(--paper); color: var(--ink); box-shadow: var(--btn-outline); }
+.btn--outline:hover, .btn--outline:focus-visible { background: var(--ink); color: var(--paper); box-shadow: none; }
 .end .logo { margin-top: var(--end-logo); opacity: .1; }
 .end .legal { margin-top: calc(var(--base) * 2); }
 .legal { display: flex; flex-wrap: wrap; gap: var(--space-s) var(--space-xl); justify-content: space-between; }
@@ -461,6 +472,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
 .plan p { margin: 0; }
 .plan .copy { font-size: var(--fs-lead); }
 .plan .btn, .calc-sum .btn { justify-self: start; gap: var(--space-l); }
+.plan-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-m); }
 .plan .agent { color: var(--grey); }
 .cw-site-link { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: var(--space-s) var(--space-m); border: 1px solid var(--ink); border-radius: var(--radius-pill); color: var(--ink); line-height: var(--lh-none); }
 .cw-site-link:hover { background: var(--ink); color: var(--paper); }
@@ -2119,4 +2131,23 @@ body[data-route="home"] .toast {
   body[data-route="home"] .cw-sleep-events li { transition: none; }
   html.js body[data-route="home"] .footer-wordmark:not(.in) svg,
   body[data-route="home"] .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
+}
+
+/* Booking dialog: chromeless native <dialog> hosting Cal.com's embed iframe, sized to Cal's rendered height. */
+body:has(.cw-demo-dialog[open]) { overflow: hidden; }
+.cw-demo-dialog { padding: 0; border: 0; background: transparent; color: var(--ink); overflow: visible; }
+.cw-demo-dialog[data-demo-preload="true"]:not([open]) { display: flex; flex-direction: column; position: fixed; inset: 0; width: var(--demo-dialog-w); max-width: none; max-height: var(--demo-dialog-max-h); margin: auto; visibility: hidden; pointer-events: none; z-index: -1; }
+.cw-demo-dialog[open] { display: flex; flex-direction: column; width: var(--demo-dialog-w); max-width: none; max-height: var(--demo-dialog-max-h); margin: auto; }
+.cw-demo-dialog::backdrop { background: var(--backdrop); -webkit-backdrop-filter: blur(var(--demo-backdrop-blur)); backdrop-filter: blur(var(--demo-backdrop-blur)); }
+.cw-demo-shell { display: flex; flex-direction: column; width: 100%; max-height: var(--demo-dialog-max-h); }
+.cw-demo-bar { display: flex; justify-content: flex-end; margin-bottom: var(--space-s); }
+.cw-demo-dialog .cw-demo-close { all: unset; box-sizing: border-box; cursor: pointer; width: var(--demo-close-size); height: var(--demo-close-size); display: grid; place-items: center; border-radius: var(--radius-pill); border: var(--space-hair) solid var(--rule); background: var(--paper); color: var(--ink); }
+.cw-demo-dialog .cw-demo-close:hover, .cw-demo-dialog .cw-demo-close:focus-visible { border-color: var(--ink); background: var(--ink); color: var(--paper); }
+.cw-demo-dialog .cw-demo-close:focus-visible { outline: var(--focus-offset) solid var(--signal); outline-offset: var(--focus-offset); }
+.cw-demo-dialog .cw-demo-close svg { width: var(--space-l); height: var(--space-l); display: block; }
+.cw-demo-body { position: relative; width: 100%; max-height: var(--demo-frame-max-h); min-height: 0; background: transparent; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.cw-demo-frame { display: block; width: 100%; height: var(--demo-frame-h); border: 0; background: transparent; opacity: 0; pointer-events: none; transition: opacity .15s ease-out; }
+.cw-demo-frame[data-demo-ready="true"] { opacity: 1; pointer-events: auto; }
+@media (prefers-reduced-motion: reduce) {
+  .cw-demo-frame { transition: none; }
 }

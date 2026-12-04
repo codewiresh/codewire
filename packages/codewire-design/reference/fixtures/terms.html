@@ -23,6 +23,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="../../routes/public.css">
 <script src="../../pricing.js" defer></script>
+<script src="../../demo-modal.js" defer></script>
 </head>
 <body data-route="terms">
 <a class="skip" href="#main-content">Skip to content</a>
@@ -35,6 +36,7 @@
         <ul>
           <li><a href="/docs">Docs</a></li>
           <li><a href="/pricing">Pricing</a></li>
+          <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="terms-header">Book a demo</a></li>
         </ul>
       </nav>
       <div class="acct">
@@ -145,10 +147,22 @@
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing">Pricing</a></li>
+    <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="terms-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
     <li><a class="signup" href="/signup">Sign up</a></li>
   </ul>
 </nav>
+<dialog class="cw-demo-dialog" id="demo-dialog" aria-labelledby="demo-dialog-title">
+  <div class="cw-demo-shell">
+    <div class="cw-demo-bar">
+      <h2 class="vh" id="demo-dialog-title">Book a demo</h2>
+      <button type="button" class="cw-demo-close" data-demo-close aria-label="Close booking dialog"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+    </div>
+    <div class="cw-demo-body">
+      <iframe class="cw-demo-frame" title="Book a Codewire demo" scrolling="no" data-demo-frame data-demo-src="https://app.cal.com/noel-jackson-m0boi4/codewire-demo/embed?embed=codewire-demo&amp;embedType=inline&amp;layout=month_view&amp;useSlotsViewOnSmallScreen=true"></iframe>
+    </div>
+  </div>
+</dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

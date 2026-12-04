@@ -23,6 +23,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="/assets/codewire/routes/public-v2.css">
 <script src="/assets/codewire/public-v2.js" defer></script>
+<script src="/assets/codewire/demo-modal-v1.js" defer></script>
 </head>
 <body data-route="home">
 <a class="skip" href="#main-content">Skip to content</a>
@@ -35,6 +36,7 @@
   <nav class="nav-links" aria-label="Main">
     <a href="/docs">Docs</a>
     <a href="/pricing">Pricing</a>
+    <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-header">Book a demo</a>
     <a href="/login">Log in</a>
   </nav>
   <a class="nav-cta" href="/signup" data-umami-event="cta-signup" data-umami-event-location="home-header">Get started</a>
@@ -57,6 +59,7 @@
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing">Pricing</a></li>
+    <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-mobile-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
     <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="home-mobile-menu">Get started</a></li>
   </ul>
@@ -712,6 +715,7 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
           </button>
         </div>
         <a class="pill pill--secondary" href="/docs">Docs</a>
+        <a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-footer">Book a demo</a>
         <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="home-footer">Get started →</a>
       </div>
     </section>
@@ -745,6 +749,7 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
 
 </main>
 
+{% include "demo-dialog.html" %}
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

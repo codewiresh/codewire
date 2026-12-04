@@ -13,6 +13,7 @@ runs the same commands and holds the result to the same standard.
 | [tool-compatibility.md](tool-compatibility.md) | Homepage compatibility cards and the Rex/Orca plugin setup guides: branding, links, agent rotation, themes and mobile layout |
 | [agent-quickstart.md](agent-quickstart.md) | Copy a setup prompt or follow the human walkthrough with the public TanStack Router and Vite example |
 | [public-controls.md](public-controls.md) | Public-site pill buttons and rounded segmented controls on the homepage and pricing page |
+| [book-demo.md](book-demo.md) | Public-site Cal.com "Book a demo" placements, idle-preloaded native booking dialog, CSP frame boundary and privacy processor entry. Observed locally; Dev and Production not yet observed |
 | [homepage-safety.md](homepage-safety.md) | The homepage Safety section: the credential proxy and network egress control panels, their animation, reduced motion, no JavaScript, themes and widths |
 | [homepage-speed-previews.md](homepage-speed-previews.md) | The homepage Speed and Live previews sections: the startup stopwatch, the suspend and fork drawings, the preview URL picture beside the commands that publish the port, reduced motion, no JavaScript, themes and widths. Written first, not yet observed |
 | [rex-server.md](rex-server.md) | A Rex server inside a cloud environment or a local VM: Rex's own install over the `cw setup ssh` host, the computer's Rex reaching the server over a Unix-socket forward, and what happens after a stop |

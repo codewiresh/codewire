@@ -47,8 +47,9 @@ test.describe("homepage", () => {
     await page.getByRole("link", { name: "Log in", exact: true }).click();
     await expect(page).toHaveURL(`${ssrUrl}/login`);
     await expect(page.getByRole("heading", { name: "Log in to Codewire", exact: true })).toBeVisible();
-    // The fonts are self-hosted: the page asks nothing of another origin.
-    expect(requests.every((url) => url.startsWith(`${ssrUrl}/`))).toBe(true);
+    // Fonts and scripts are self-hosted; only the preloaded Cal.com demo booking
+    // embed may leave the Rust origin on public pages.
+    expect(requests.every((url) => url.startsWith(`${ssrUrl}/`) || url.startsWith("https://app.cal.com/"))).toBe(true);
   });
 
   test("network and isolation modes support keyboard interaction", async ({ page }) => {

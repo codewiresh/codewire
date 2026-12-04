@@ -101,10 +101,32 @@ sandboxes, free forever, spans the row: its title, copy, install command and
 agent prompt on the left, its feature list on the right, six columns each; the
 list's top rule is the card's own top line, not a second line below it. The
 three cloud plans sit side by side below it, four columns each and the same
-height. Custom spans the row with its feature list in two columns. At 900
+height. Custom spans the row with its feature list in two columns and offers
+both “Book a demo” (primary) and “Email us” (outlined secondary) actions. At 900
 pixels and below every plan spans the row and the Local plan's two halves
 stack, text first, and the list's top rule sits under the text. The page lede
 runs from the fourth column to the grid's right edge.
+
+## Demo booking
+
+Public pages (`/`, `/pricing`, `/privacy`, `/terms` and signed-out `/updates`)
+expose “Book a demo” in the header navigation and mobile drawer; `/pricing`
+also pairs it with “Email us” in the Custom card, and `/` and `/pricing` pair
+it as an outlined secondary action beside “Get started” in the closing CTA.
+Every trigger is a normal link to `https://cal.com/noel-jackson-m0boi4/codewire-demo`
+so modified clicks and no-JavaScript browsers still reach the booking page.
+
+`demo-modal.js` intercepts plain clicks to open the shared native `<dialog>`
+(`crates/codewire-dashboard-web/templates/demo-dialog.html`) hosting Cal.com's
+embed iframe (`scrolling="no"`, with `.cw-demo-body` owning vertical overflow).
+Public pages keep `script-src 'self'` and `style-src 'self'`, extending only
+`frame-src` to `https://app.cal.com https://cal.com` in
+`crates/codewire-dashboard-web/src/response.rs`. After `window.load`, the
+script preloads the embed during browser idle time (skipping `saveData`) inside
+the closed, `inert`, hidden dialog at its final width so `showModal()` opens it
+without reloading the iframe, forwards `ui.color-scheme` and theme changes, and
+tracks `__dimensionChanged` for height. `privacy.html` lists Cal.com in the
+processor table. The acceptance journey is `docs/journeys/book-demo.md`.
 
 ## Compatible tools
 
