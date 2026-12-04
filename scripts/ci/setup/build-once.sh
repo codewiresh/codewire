@@ -737,6 +737,74 @@ resolve_archive_scope() {
   ARCHIVE_SCOPE_LABEL="${packages[*]}"
 }
 
+# emit_slim_default_archives OUT: package slim default-feature archives for
+# Database and Service verification directly from the already-built
+# targets/archive directory (zero extra compilation), so those jobs fetch and
+# extract only their own default-feature crates instead of the 1.34 GB whole
+# workspace archive (infra#1534). Emitted only when strictly narrower than
+# archive.tar.zst and only when VERIFICATION_SELECTION selects those families.
+emit_slim_default_archives() {
+  local out="$1" selection="${VERIFICATION_SELECTION:-}" pkg
+  [ -n "$selection" ] || return 0
+  local full_count=0
+  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+    full_count=999
+  else
+    full_count=$(( ${#ARCHIVE_PACKAGE_ARGS[@]} / 2 ))
+  fi
+
+  local -a db_pkgs=(
+    codewire-billing codewire-credential-service codewire-mesh
+    codewire-orchestration codewire-platform-credentials codewire-server-core
+  )
+  if [[ "$selection" == *'|database|'* ]] && (( ${#db_pkgs[@]} < full_count )); then
+    local -a db_args=()
+    for pkg in "${db_pkgs[@]}"; do db_args+=(-p "$pkg"); done
+    phase 'database default archive' env CARGO_TARGET_DIR="$work/targets/archive" \
+      cargo nextest archive --locked "${db_args[@]}" --all-targets \
+        --archive-file "$out/archive_database.tar.zst"
+  fi
+
+  local -A svc_seen=()
+  local -a svc_pkgs=() svc_args=()
+  add_svc_pkg() {
+    [ -z "${svc_seen[$1]:-}" ] || return 0
+    svc_seen[$1]=1
+    svc_pkgs+=("$1")
+  }
+  if [[ "$selection" == *'|service_idp|'* ]]; then
+    add_svc_pkg codewire-idp
+    add_svc_pkg codewire-server-core
+  fi
+  if [[ "$selection" == *'|service_coordinator|'* ]]; then
+    add_svc_pkg codewire-coordinator
+    add_svc_pkg codewire-server-core
+  fi
+  if [[ "$selection" == *'|service_billing|'* || "$selection" == *'|service_temporal|'* ]]; then
+    add_svc_pkg codewire-billing
+    add_svc_pkg codewire-server-core
+  fi
+  if [[ "$selection" == *'|service_connectcore|'* ]]; then
+    add_svc_pkg codewire-server-core
+  fi
+  if [[ "$selection" == *'|service_nats|'* ]]; then
+    add_svc_pkg codewire-coordinator
+    add_svc_pkg codewire-mesh
+    add_svc_pkg codewire-server-core
+  fi
+  if [[ "$selection" == *'|service_orchestration|'* ]]; then
+    add_svc_pkg codewire-cli-bin
+    add_svc_pkg codewire-server-core
+  fi
+  if (( ${#svc_pkgs[@]} > 0 && ${#svc_pkgs[@]} < full_count )); then
+    mapfile -t svc_pkgs < <(printf '%s\n' "${svc_pkgs[@]}" | LC_ALL=C sort)
+    for pkg in "${svc_pkgs[@]}"; do svc_args+=(-p "$pkg"); done
+    phase 'services default archive' env CARGO_TARGET_DIR="$work/targets/archive" \
+      cargo nextest archive --locked "${svc_args[@]}" --all-targets \
+        --archive-file "$out/archive_services.tar.zst"
+  fi
+}
+
 leg_archive() {
   # The workspace (or PR-scoped) test archive: default features, published as
   # cargo-nextest writes it (no debug information: the header). Cargo's timings
@@ -749,6 +817,7 @@ leg_archive() {
       --archive-file "$out/archive.tar.zst"
   python3 -I "$ROOT/scripts/ci/setup/cargo-timings-summary.py" \
     "$work/targets/archive/cargo-timings/cargo-timing.html" '[build-once] timings:' || true
+  emit_slim_default_archives "$out"
 }
 
 # The feature-graph and local-vmm shards (run-product-verification.sh's
@@ -952,7 +1021,7 @@ run_one_leg() {
   # whatever this missed.
   if [ -n "${ARCHIVE_STORE_URL:-}" ]; then
     local file
-    for file in "$out/$name".*; do
+    for file in "$out/$name".* "$out/${name}"_*.*; do
       [ -f "$file" ] || continue
       upload_output "$file" ||
         echo "::warning::build-once: ${file##*/} was not uploaded as its leg finished; the publish step uploads it"

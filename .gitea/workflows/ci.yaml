@@ -901,6 +901,8 @@ jobs:
     if: ${{ needs.verification-selection.outputs.rust_compile_expected == 'true' }}
     outputs:
       archive_sha256: ${{ steps.publish.outputs.archive_sha256 }}
+      archive_database_sha256: ${{ steps.publish.outputs.archive_database_sha256 }}
+      archive_services_sha256: ${{ steps.publish.outputs.archive_services_sha256 }}
       database_sha256: ${{ steps.publish.outputs.database_sha256 }}
       services_runtime_sha256: ${{ steps.publish.outputs.services_runtime_sha256 }}
       features_sha256: ${{ steps.publish.outputs.features_sha256 }}
@@ -1585,6 +1587,7 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') }}
         env:
           ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.database_sha256 }}
+          WORKSPACE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_database_sha256 || needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: |
@@ -1594,7 +1597,7 @@ jobs:
           trap 'rm -f "$out_a" "$out_b"' EXIT
           GITHUB_OUTPUT="$out_a" scripts/ci/setup/fetch-test-archive.sh --or-build "$ARCHIVE_SHA256" "$tmp_root/database.tar"
           if grep -qx 'ready=true' "$out_a"; then
-            GITHUB_OUTPUT="$out_b" scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$COMPILE_ARCHIVE_SHA256" "$tmp_root/database-workspace"
+            GITHUB_OUTPUT="$out_b" scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$WORKSPACE_ARCHIVE_SHA256" "$tmp_root/database-workspace"
             cat "$out_b" >> "$GITHUB_OUTPUT"
           else
             cat "$out_a" >> "$GITHUB_OUTPUT"
@@ -1764,7 +1767,7 @@ jobs:
         id: services-archives
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
         env:
-          ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_services_sha256 || needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$ARCHIVE_SHA256" "$RUNNER_TEMP/service-workspace"
@@ -1973,6 +1976,7 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
         env:
           ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.services_runtime_sha256 }}
+          WORKSPACE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_services_sha256 || needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
           ORCHESTRATION_SELECTED: ${{ contains(needs.verification-selection.outputs.selection, '|service_orchestration|') }}
@@ -1981,7 +1985,7 @@ jobs:
           tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
           out_a="$(mktemp)"; out_b="$(mktemp)"
           trap 'rm -f "$out_a" "$out_b"' EXIT
-          GITHUB_OUTPUT="$out_a" scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$COMPILE_ARCHIVE_SHA256" "$tmp_root/service-workspace"
+          GITHUB_OUTPUT="$out_a" scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$WORKSPACE_ARCHIVE_SHA256" "$tmp_root/service-workspace"
           if grep -qx 'ready=true' "$out_a" && [ "$ORCHESTRATION_SELECTED" = true ]; then
             GITHUB_OUTPUT="$out_b" scripts/ci/setup/fetch-test-archive.sh --or-build "$ARCHIVE_SHA256" "$tmp_root/services.tar"
             cat "$out_b" >> "$GITHUB_OUTPUT"

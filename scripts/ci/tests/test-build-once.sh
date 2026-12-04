@@ -958,6 +958,22 @@ cmp -s "$work/legs-out/archive.tar.zst" "$work/store3/v1/archives/$early_digest"
   fail 'the archive leg did not upload its output as it finished'
 grep -q "^build-once: published archive $early_digest " "$work/legs.log" || fail 'the early upload was not reported'
 
+# When database and service families are selected on a workspace build,
+# leg_archive emits slim default-feature archives from the same target folder
+# and uploads them as soon as the leg finishes (infra#1534).
+rm -rf "$work/store4"; mkdir -p "$work/store4/v1/archives"
+ARCHIVE_STORE_URL="file://$work/store4" LEGS_SELECTION='|valid:v3|rust|database|service_idp|complete|' \
+  LEGS_BESIDE=features legs_build ok ||
+  fail "a build with slim default archives failed: $(cat "$work/legs.log")"
+for slim in archive_database archive_services; do
+  [ -f "$work/legs-out/$slim.tar.zst" ] || fail "leg_archive did not write $slim.tar.zst"
+  slim_digest="$(sha256sum "$work/legs-out/$slim.tar.zst" | cut -d' ' -f1)"
+  grep -q "^$slim.tar.zst $slim_digest " "$work/legs-out/.published" ||
+    fail "leg_archive did not record early upload of $slim.tar.zst"
+  cmp -s "$work/legs-out/$slim.tar.zst" "$work/store4/v1/archives/$slim_digest" ||
+    fail "leg_archive did not upload $slim.tar.zst to the archive store"
+done
+
 # publish uploads every leg output and names its job output after the leg.
 mkdir -p "$work/out" "$work/store/v1/archives"
 printf 'one' > "$work/out/archive.tar.zst"
