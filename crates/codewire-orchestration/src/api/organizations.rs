@@ -145,6 +145,7 @@ pub struct OrgWithMembers {
     pub cloud_activation_pending: bool,
     pub gvisor_environments: bool,
     pub assistant_channels: bool,
+    pub tailscale: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -160,7 +161,7 @@ pub(crate) async fn get_organization_core(
         r#"SELECT id, name, slug, created_by, created_at, updated_at,
                   deletion_state, deletion_operation_id, deletion_failure_code,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled,
+                  assistant_channels_enabled, tailscale_enabled,
                   cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
@@ -241,6 +242,9 @@ pub(crate) async fn get_organization_core(
             .map_err(AppError::from)?,
         assistant_channels: org_row
             .try_get("assistant_channels_enabled")
+            .map_err(AppError::from)?,
+        tailscale: org_row
+            .try_get("tailscale_enabled")
             .map_err(AppError::from)?,
     })
 }
@@ -1237,6 +1241,7 @@ pub struct OrgWithRole {
     pub cloud_activation_pending: bool,
     pub gvisor_environments: bool,
     pub assistant_channels: bool,
+    pub tailscale: bool,
 }
 
 #[derive(Debug)]
@@ -1320,7 +1325,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                          o.billing_status, o.trial_ends_at, o.agent_chat, o.automations_enabled,
                          o.gvisor_environments_enabled,
                          o.cloud_activated_at IS NULL AS cloud_activation_pending,
-                         o.assistant_channels_enabled,
+                         o.assistant_channels_enabled, o.tailscale_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1373,6 +1378,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             assistant_channels: r
                 .try_get("assistant_channels_enabled")
                 .map_err(AppError::from)?,
+            tailscale: r.try_get("tailscale_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1458,6 +1464,7 @@ mod tests {
             cloud_activation_pending: false,
             gvisor_environments: false,
             assistant_channels: false,
+            tailscale: false,
         }
     }
 

@@ -42,7 +42,7 @@ class GetStatsResponse(_message.Message):
     def __init__(self, total_environments: _Optional[int] = ..., active_environments: _Optional[int] = ..., monthly_cpu_hours: _Optional[float] = ..., monthly_memory_gb_hours: _Optional[float] = ..., monthly_cost_cents: _Optional[int] = ..., monthly_usage_nano_eur: _Optional[int] = ...) -> None: ...
 
 class Organization(_message.Message):
-    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels")
+    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
@@ -54,6 +54,7 @@ class Organization(_message.Message):
     AUTOMATIONS_FIELD_NUMBER: _ClassVar[int]
     GVISOR_ENVIRONMENTS_FIELD_NUMBER: _ClassVar[int]
     ASSISTANT_CHANNELS_FIELD_NUMBER: _ClassVar[int]
+    TAILSCALE_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     slug: str
@@ -65,7 +66,8 @@ class Organization(_message.Message):
     automations: bool
     gvisor_environments: bool
     assistant_channels: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: _Optional[bool] = ..., agent_chat: _Optional[bool] = ..., automations: _Optional[bool] = ..., gvisor_environments: _Optional[bool] = ..., assistant_channels: _Optional[bool] = ...) -> None: ...
+    tailscale: bool
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: _Optional[bool] = ..., agent_chat: _Optional[bool] = ..., automations: _Optional[bool] = ..., gvisor_environments: _Optional[bool] = ..., assistant_channels: _Optional[bool] = ..., tailscale: _Optional[bool] = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -678,6 +680,24 @@ class SetOrganizationAssistantChannelsResponse(_message.Message):
     assistant_channels: bool
     previous_assistant_channels: bool
     def __init__(self, organization_id: _Optional[str] = ..., assistant_channels: _Optional[bool] = ..., previous_assistant_channels: _Optional[bool] = ...) -> None: ...
+
+class SetOrganizationTailscaleRequest(_message.Message):
+    __slots__ = ("organization_id", "tailscale")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    TAILSCALE_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    tailscale: bool
+    def __init__(self, organization_id: _Optional[str] = ..., tailscale: _Optional[bool] = ...) -> None: ...
+
+class SetOrganizationTailscaleResponse(_message.Message):
+    __slots__ = ("organization_id", "tailscale", "previous_tailscale")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    TAILSCALE_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_TAILSCALE_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    tailscale: bool
+    previous_tailscale: bool
+    def __init__(self, organization_id: _Optional[str] = ..., tailscale: _Optional[bool] = ..., previous_tailscale: _Optional[bool] = ...) -> None: ...
 
 class ListStandardRuntimeOrganizationsRequest(_message.Message):
     __slots__ = ()

@@ -43,7 +43,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse,
     SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse,
     SetOrganizationRateCardRequest, SetOrganizationRateCardResponse,
-    SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, ShapeFit,
+    SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
+    SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, ShapeFit,
     StandardRuntimeOrganization as ProtoStandardRuntimeOrganization, StartupPhaseSummary,
     SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest,
     UnsuspendAccountResponse,
@@ -529,6 +530,31 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn set_organization_tailscale(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationTailscaleRequest>,
+    ) -> ServiceResult<SetOrganizationTailscaleResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_tailscale_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.tailscale,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationTailscaleResponse {
+            organization_id: organization_id.to_owned(),
+            tailscale: request.tailscale,
+            previous_tailscale: previous,
+            ..Default::default()
+        })
+    }
+
     async fn list_standard_runtime_organizations(
         &self,
         ctx: RequestContext,
@@ -802,6 +828,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         automations: value.automations,
         gvisor_environments: value.gvisor_environments,
         assistant_channels: value.assistant_channels,
+        tailscale: value.tailscale,
         ..Default::default()
     })
 }

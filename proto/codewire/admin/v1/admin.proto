@@ -146,6 +146,13 @@ service AdminService {
   rpc SetOrganizationAssistantChannels(SetOrganizationAssistantChannelsRequest)
       returns (SetOrganizationAssistantChannelsResponse);
 
+  // SetOrganizationTailscale enables or disables managed Tailscale connections
+  // and Sandbox attachments for one organization, and writes an audit entry
+  // when that value changes (#5741). Existing connected Sandboxes keep running
+  // and can still disconnect if disabled.
+  rpc SetOrganizationTailscale(SetOrganizationTailscaleRequest)
+      returns (SetOrganizationTailscaleResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -243,6 +250,7 @@ message Organization {
   bool automations = 9;
   bool gvisor_environments = 10;
   bool assistant_channels = 11;
+  bool tailscale = 12;
 }
 
 message ListOrganizationsRequest {}
@@ -685,6 +693,17 @@ message SetOrganizationAssistantChannelsResponse {
   string organization_id = 1;
   bool assistant_channels = 2;
   bool previous_assistant_channels = 3;
+}
+
+message SetOrganizationTailscaleRequest {
+  string organization_id = 1;
+  bool tailscale = 2;
+}
+
+message SetOrganizationTailscaleResponse {
+  string organization_id = 1;
+  bool tailscale = 2;
+  bool previous_tailscale = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

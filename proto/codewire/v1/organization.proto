@@ -116,6 +116,9 @@ message Organization {
   // Whether this organization has access to Assistant channels (Gmail, Slack,
   // Notion, and iMessage/SMS integrations).
   bool assistant_channels = 14;
+  // Whether this organization has access to managed Tailscale connections and
+  // Sandbox attachments (#5741).
+  bool tailscale = 15;
 }
 
 message OrganizationMembership {

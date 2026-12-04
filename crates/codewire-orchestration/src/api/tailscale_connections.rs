@@ -470,6 +470,25 @@ async fn require_org_admin(pool: &PgPool, user: &AuthUser, org_id: &str) -> AppR
     ))
 }
 
+async fn require_org_tailscale_enabled<'e, E>(executor: E, org_id: &str) -> AppResult<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT tailscale_enabled FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(executor)
+            .await?;
+    match enabled {
+        Some(true) => Ok(()),
+        _ => Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "tailscale_not_enabled",
+            "managed Tailscale is not enabled for this organization",
+        )),
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct ConnectionRow {
     id: String,
@@ -525,6 +544,7 @@ pub async fn create_connection(
     input: CreateTailscaleConnectionInput,
 ) -> AppResult<TailscaleConnectionView> {
     require_org_admin(pool, user, org_id).await?;
+    require_org_tailscale_enabled(pool, org_id).await?;
     let name = validate_name(&input.name)?;
     let control_url = match input.provider {
         TailscaleProvider::Tailscale => {
@@ -677,6 +697,7 @@ pub async fn list_connections(
     org_id: &str,
 ) -> AppResult<Vec<TailscaleConnectionView>> {
     member_role(pool, user, org_id).await?;
+    require_org_tailscale_enabled(pool, org_id).await?;
     let rows: Vec<ConnectionRow> = sqlx::query_as(
         r#"SELECT c.id, c.org_id, c.name, c.provider, c.control_url, c.auth_mode,
                   c.client_id, c.audience, c.tag, c.required_group, c.accept_routes,
@@ -709,6 +730,7 @@ pub async fn delete_connection(
     connection_id: &str,
 ) -> AppResult<()> {
     require_org_admin(pool, user, org_id).await?;
+    require_org_tailscale_enabled(pool, org_id).await?;
     if connection_id.trim().is_empty() {
         return Err(validation("/connection_id", "is required"));
     }
@@ -763,6 +785,7 @@ pub(crate) async fn attach_on_create(
     environment_id: &str,
     selection: &CreateEnvironmentTailscaleInput,
 ) -> AppResult<()> {
+    require_org_tailscale_enabled(&mut *tx, org_id).await?;
     match selection {
         CreateEnvironmentTailscaleInput::Connection { connection_id } => {
             let conn = load_connection_in(tx, org_id, connection_id).await?;
@@ -887,6 +910,10 @@ pub async fn update_environment_tailscale(
             "tailscale_unsupported_on_host",
             "managed Tailscale is available only on hosted Sandboxes",
         ));
+    }
+
+    if !matches!(input, UpdateEnvironmentTailscaleInput::Disconnect) {
+        require_org_tailscale_enabled(&mut *tx, org_id).await?;
     }
 
     match input {
@@ -1241,6 +1268,53 @@ mod tests {
                 Some("https://id.codewire.example"),
             );
 
+            // Managed Tailscale defaults off per organization until enabled by global admin.
+            let list_off = list_connections(&db.pool, &owner, "ts-org")
+                .await
+                .expect_err("list_connections must refuse when org tailscale_enabled is false");
+            assert!(matches!(
+                list_off,
+                AppError::Coded {
+                    code: "tailscale_not_enabled",
+                    ..
+                }
+            ));
+            let create_off = create_connection(
+                &db.pool,
+                &denylist,
+                &owner,
+                "ts-org",
+                CreateTailscaleConnectionInput {
+                    name: "corp-tailnet".into(),
+                    provider: TailscaleProvider::Tailscale,
+                    control_url: None,
+                    auth_mode: TailscaleAuthMode::OidcWif,
+                    client_id: Some("k12345CNTRL".into()),
+                    audience: None,
+                    tag: Some("tag:cw-vm".into()),
+                    required_group: None,
+                    accept_routes: true,
+                },
+            )
+            .await
+            .expect_err("create_connection must refuse when org tailscale_enabled is false");
+            assert!(matches!(
+                create_off,
+                AppError::Coded {
+                    code: "tailscale_not_enabled",
+                    ..
+                }
+            ));
+
+            // Global admin enables managed Tailscale for ts-org.
+            crate::api::admin::set_organization_tailscale_core(
+                &db.pool,
+                "ts-org-owner",
+                "ts-org",
+                true,
+            )
+            .await?;
+
             // Plain member cannot create an org Tailscale connection.
             let refused = create_connection(
                 &db.pool,
@@ -1356,7 +1430,35 @@ mod tests {
             .await?;
             assert!(recorded);
 
-            // Disconnect bumps generation to 2 and clears runtime fields.
+            // Disabling org opt-in refuses new connections while still allowing Disconnect.
+            crate::api::admin::set_organization_tailscale_core(
+                &db.pool,
+                "ts-org-owner",
+                "ts-org",
+                false,
+            )
+            .await?;
+            let connect_off = update_environment_tailscale(
+                &db.pool,
+                &alice,
+                "ts-org",
+                "ts-env-1",
+                UpdateEnvironmentTailscaleInput::StartInteractive {
+                    control_url: None,
+                    accept_routes: false,
+                },
+            )
+            .await
+            .expect_err("connect must refuse when org tailscale_enabled is false");
+            assert!(matches!(
+                connect_off,
+                AppError::Coded {
+                    code: "tailscale_not_enabled",
+                    ..
+                }
+            ));
+
+            // Disconnect bumps generation to 2 and clears runtime fields even while disabled.
             let disconnected = update_environment_tailscale(
                 &db.pool,
                 &alice,
@@ -1369,6 +1471,14 @@ mod tests {
             assert_eq!(disconnected.status, TailscaleRuntimeStatus::Disconnected);
             assert!(disconnected.tailscale_ip.is_none());
 
+            // Re-enable so org admin can delete the connection and verify audience cleanup.
+            crate::api::admin::set_organization_tailscale_core(
+                &db.pool,
+                "ts-org-owner",
+                "ts-org",
+                true,
+            )
+            .await?;
             // Deleting the connection cleans up the unused non-file identity_audiences row.
             delete_connection(&db.pool, &owner, "ts-org", &created.id).await?;
             let aud_count: i64 = sqlx::query_scalar(
