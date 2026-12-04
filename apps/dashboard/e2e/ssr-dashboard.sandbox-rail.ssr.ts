@@ -380,3 +380,254 @@ test("mobile drawer shows grouped session cards, touch targets, floating dock, a
   expect(mobileMetrics.rowHeight).toBeGreaterThanOrEqual(44);
   expect(mobileMetrics.overflowX).toBeLessThanOrEqual(0);
 });
+
+test("sidebar '+' new session menu and '...' more menu anchor directly to their trigger buttons without viewport centering (#7072)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const coreItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  const plusBtn = coreItem.locator("[data-rail-new-session]");
+  const moreBtn = coreItem.locator("[data-rail-more]");
+  const plusPopover = page.locator("#rail-new-session-popover");
+  const morePopover = page.locator("#rail-menu-popover");
+
+  // Open '+' menu on desktop and verify it anchors adjacent to the '+' trigger,
+  // not centered in the viewport.
+  await coreItem.locator(".cw-rail-sandbox-head").hover();
+  await plusBtn.click();
+  await expect(plusPopover).toBeVisible();
+  await expect(plusBtn).toHaveAttribute("aria-expanded", "true");
+  expect(await plusPopover.locator("[role='menuitem']").allTextContents()).toEqual([
+    "New Agent",
+    "New Terminal",
+    "Open Desktop",
+  ]);
+
+  const plusMetrics = await page.evaluate(async () => {
+    const btn = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] [data-rail-new-session]")!;
+    const pop = document.querySelector("#rail-new-session-popover")!;
+    await Promise.all(pop.getAnimations().map((animation) => animation.finished));
+    const style = getComputedStyle(pop);
+    return {
+      btn: btn.getBoundingClientRect().toJSON(),
+      pop: pop.getBoundingClientRect().toJSON(),
+      position: style.position,
+      marginTop: style.marginTop,
+      marginLeft: style.marginLeft,
+    };
+  });
+  expect(plusMetrics.position).toBe("fixed");
+  expect(plusMetrics.marginTop).toBe("0px");
+  expect(plusMetrics.marginLeft).toBe("0px");
+  expect(Math.abs(plusMetrics.pop.left - plusMetrics.btn.left)).toBeLessThanOrEqual(2);
+  expect(Math.abs(plusMetrics.pop.top - (plusMetrics.btn.bottom + 4))).toBeLessThanOrEqual(2);
+  expect(plusMetrics.pop.left).toBeGreaterThanOrEqual(8);
+  expect(plusMetrics.pop.right).toBeLessThanOrEqual(1440 - 8);
+  expect(plusMetrics.pop.bottom).toBeLessThanOrEqual(900 - 8);
+
+  // Clicking '+' again toggles the menu closed cleanly.
+  await plusBtn.click();
+  await expect(plusPopover).toBeHidden();
+  await expect(plusBtn).toHaveAttribute("aria-expanded", "false");
+
+  // Arrow-key navigation and Escape returning focus to '+'.
+  await plusBtn.click();
+  await expect(plusPopover).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(plusPopover.getByRole("menuitem", { name: "New Agent" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(plusPopover).toBeHidden();
+  await expect(plusBtn).toBeFocused();
+
+  // Verify '...' menu on the same row also anchors directly to its trigger.
+  await coreItem.locator(".cw-rail-sandbox-head").hover();
+  await moreBtn.click();
+  await expect(morePopover).toBeVisible();
+  const moreMetrics = await page.evaluate(async () => {
+    const btn = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] [data-rail-more]")!;
+    const pop = document.querySelector("#rail-menu-popover")!;
+    await Promise.all(pop.getAnimations().map((animation) => animation.finished));
+    return {
+      btn: btn.getBoundingClientRect().toJSON(),
+      pop: pop.getBoundingClientRect().toJSON(),
+    };
+  });
+  expect(Math.abs(moreMetrics.pop.top - (moreMetrics.btn.bottom + 4))).toBeLessThanOrEqual(2);
+  expect(moreMetrics.pop.left).toBeLessThanOrEqual(moreMetrics.btn.right);
+  expect(moreMetrics.pop.right).toBeGreaterThanOrEqual(moreMetrics.btn.left);
+  expect(moreMetrics.pop.left).toBeGreaterThanOrEqual(8);
+  expect(moreMetrics.pop.right).toBeLessThanOrEqual(1440 - 8);
+  await page.keyboard.press("Escape");
+  await expect(morePopover).toBeHidden();
+
+  // Near bottom of viewport: '+' menu flips upward above the trigger and stays inside viewport.
+  const mesaItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="quiet-mesa"]');
+  const mesaPlusBtn = mesaItem.locator("[data-rail-new-session]");
+  await page.evaluate(() => {
+    const links = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-console-get-started");
+    if (links) links.hidden = true;
+  });
+  const mesaRect = await mesaItem.locator(".cw-rail-sandbox-head").boundingBox();
+  expect(mesaRect).not.toBeNull();
+  const shortHeight = Math.ceil(mesaRect!.y + mesaRect!.height + 80);
+  await page.setViewportSize({ width: 1440, height: shortHeight });
+  await mesaItem.locator(".cw-rail-sandbox-head").hover();
+  await mesaPlusBtn.click();
+  await expect(plusPopover).toBeVisible();
+  await expect(plusPopover).toHaveAttribute("data-placement", "top");
+  const flipMetrics = await page.evaluate(async () => {
+    const btn = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='quiet-mesa'] [data-rail-new-session]")!;
+    const pop = document.querySelector("#rail-new-session-popover")!;
+    await Promise.all(pop.getAnimations().map((animation) => animation.finished));
+    return {
+      btn: btn.getBoundingClientRect().toJSON(),
+      pop: pop.getBoundingClientRect().toJSON(),
+    };
+  });
+  expect(Math.abs(flipMetrics.btn.top - (flipMetrics.pop.bottom + 4))).toBeLessThanOrEqual(2);
+  expect(flipMetrics.pop.top).toBeGreaterThanOrEqual(8);
+  expect(flipMetrics.pop.bottom).toBeLessThanOrEqual(shortHeight - 8);
+  await page.keyboard.press("Escape");
+  await expect(plusPopover).toBeHidden();
+
+  // Mobile drawer (390x844): '+' menu stays anchored to '+' and clamped inside viewport,
+  // and Escape closes only the popover without dismissing the drawer.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Toggle sidebar" }).click();
+  const drawer = page.locator(".cw-mobile-drawer");
+  const mobileRow = drawer.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-sandbox-head');
+  await mobileRow.hover();
+  const mobilePlus = mobileRow.locator("[data-rail-new-session]");
+  await mobilePlus.click();
+  await expect(plusPopover).toBeVisible();
+  const mobileMetrics = await page.evaluate(async () => {
+    const btn = document.querySelector(".cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name='codewire-core'] [data-rail-new-session]")!;
+    const pop = document.querySelector("#rail-new-session-popover")!;
+    await Promise.all(pop.getAnimations().map((animation) => animation.finished));
+    return {
+      btn: btn.getBoundingClientRect().toJSON(),
+      pop: pop.getBoundingClientRect().toJSON(),
+    };
+  });
+  expect(Math.abs(mobileMetrics.pop.top - (mobileMetrics.btn.bottom + 4))).toBeLessThanOrEqual(2);
+  expect(mobileMetrics.pop.left).toBeLessThanOrEqual(mobileMetrics.btn.right);
+  expect(mobileMetrics.pop.right).toBeGreaterThanOrEqual(mobileMetrics.btn.left);
+  expect(mobileMetrics.pop.left).toBeGreaterThanOrEqual(8);
+  expect(mobileMetrics.pop.right).toBeLessThanOrEqual(390 - 8);
+  await page.keyboard.press("Escape");
+  await expect(plusPopover).toBeHidden();
+  await expect(page.locator("[data-dashboard-app]")).toHaveAttribute("data-mobile-open", "true");
+});
+
+test("sidebar Sandbox and session pills keep tight concentric padding and transparent resting background (#7072)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const coreItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  const coreHead = coreItem.locator(".cw-rail-sandbox-head");
+  const firstSession = coreItem.locator(".cw-rail-session").first();
+
+  // Move mouse away from sidebar so every pill is truly at rest.
+  await page.mouse.move(900, 450);
+
+  // Mark the first session active ([aria-current="page"]) and verify resting
+  // background stays transparent on both Sandbox headers and active sessions,
+  // with tight 9px left / 4px right concentric pill padding.
+  const restMetrics = await page.evaluate(() => {
+    const sbRow = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] > .cw-rail-sandbox-head > .cw-rail-row")!;
+    const sbName = sbRow.querySelector(".cw-rail-name")!;
+    const sbActions = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] > .cw-rail-sandbox-head > .cw-rail-actions")!;
+    const sessRow = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] .cw-rail-session-row")!;
+    sessRow.setAttribute("aria-current", "page");
+    const sessIcon = sessRow.querySelector(".cw-rail-session-icon")!;
+    const sessClose = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] .cw-rail-session-close")!;
+    const sbStyle = getComputedStyle(sbRow);
+    const sessStyle = getComputedStyle(sessRow);
+    const sbRect = sbRow.getBoundingClientRect();
+    const sessRect = sessRow.getBoundingClientRect();
+    const closeRect = sessClose.getBoundingClientRect();
+    const actionsRect = sbActions.getBoundingClientRect();
+    return {
+      sbBg: sbStyle.backgroundColor,
+      sbPadLeft: sbStyle.paddingLeft,
+      sbPadRight: sbStyle.paddingRight,
+      sessBg: sessStyle.backgroundColor,
+      sessPadLeft: sessStyle.paddingLeft,
+      sessPadRight: sessStyle.paddingRight,
+      flushLeftDelta: Math.abs(sbName.getBoundingClientRect().left - sessIcon.getBoundingClientRect().left),
+      closeRightInset: sessRect.right - closeRect.right,
+      closeTopInset: closeRect.top - sessRect.top,
+      actionsRightInset: sbRect.right - actionsRect.right,
+    };
+  });
+  expect(restMetrics.sbBg).toBe("rgba(0, 0, 0, 0)");
+  expect(restMetrics.sessBg).toBe("rgba(0, 0, 0, 0)");
+  expect(restMetrics.sbPadLeft).toBe("9px");
+  expect(restMetrics.sbPadRight).toBe("4px");
+  expect(restMetrics.sessPadLeft).toBe("9px");
+  expect(restMetrics.sessPadRight).toBe("4px");
+  expect(restMetrics.flushLeftDelta).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.closeRightInset - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.closeTopInset - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.actionsRightInset - 4)).toBeLessThanOrEqual(1);
+
+  // Hovering a Sandbox row shows its pill fill; clicking the chevron and moving
+  // the mouse away returns the pill to a transparent resting background (never
+  // stuck via :focus-within).
+  await coreHead.hover();
+  await expect.poll(() =>
+    coreHead.locator(".cw-rail-row").evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).not.toBe("rgba(0, 0, 0, 0)");
+  await coreHead.locator("[data-rail-toggle]").click();
+  await page.mouse.move(900, 450);
+  await expect.poll(() =>
+    coreHead.locator(".cw-rail-row").evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).toBe("rgba(0, 0, 0, 0)");
+
+  // Expand back, hover a session row to verify hover fill, then move away and
+  // confirm it returns to transparent.
+  await coreHead.hover();
+  await coreHead.locator("[data-rail-toggle]").click();
+  await firstSession.hover();
+  await expect.poll(() =>
+    firstSession.locator(".cw-rail-session-row").evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).not.toBe("rgba(0, 0, 0, 0)");
+  await page.mouse.move(900, 450);
+  await expect.poll(() =>
+    firstSession.locator(".cw-rail-session-row").evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).toBe("rgba(0, 0, 0, 0)");
+
+  // Trimmed single-line labels in sidebar pills, workspace tab pills, and the
+  // agent session header clip only sideways (`overflow-x: clip; overflow-y: visible`)
+  // so lowercase descenders (g, j, p, q, y) are never sliced at the baseline.
+  const descenderOverflow = await page.evaluate(() => {
+    const selectors = [
+      ".cw-sidebar-slot .cw-rail-name",
+      ".cw-sidebar-slot .cw-rail-session-label",
+      ".cw-terminal-tab-label",
+      ".cw-agent-session-header-title",
+    ];
+    return selectors.map((selector) => {
+      const node = document.querySelector(selector);
+      if (!node) return { selector, missing: true };
+      const style = getComputedStyle(node);
+      return {
+        selector,
+        missing: false,
+        overflowX: style.overflowX,
+        overflowY: style.overflowY,
+      };
+    });
+  });
+  for (const entry of descenderOverflow) {
+    expect(entry.missing, `${entry.selector} should exist`).toBe(false);
+    expect(entry.overflowX, `${entry.selector} overflow-x`).toBe("clip");
+    expect(entry.overflowY, `${entry.selector} overflow-y`).toBe("visible");
+  }
+});

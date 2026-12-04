@@ -869,7 +869,7 @@ if (app) {
     // Native modal dialogs own Escape, focus and keyboard interaction above a
     // drawer. Do not close the underlying Create Sandbox draft as well.
     if (document.querySelector("dialog:modal")) return;
-    if (event.key === "Escape" && document.querySelector(":is([data-field-help-popover], [data-sandbox-repository-picker], [data-rail-menu-popover]):popover-open, [data-rail-menu-popover][data-popover-open='true']")) return;
+    if (event.key === "Escape" && document.querySelector(":is([data-field-help-popover], [data-sandbox-repository-picker], [data-rail-menu-popover], [data-rail-new-session-popover]):popover-open, :is([data-rail-menu-popover], [data-rail-new-session-popover])[data-popover-open='true']")) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     const isEditing = target?.matches("input, textarea, select, [contenteditable='true']");
     if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditing) {
@@ -1611,6 +1611,10 @@ if (app) {
 
   const releaseRail = () => {
     if (!heldRail) return;
+    if (document.querySelector("[data-rail-new-session-popover]:popover-open, [data-rail-new-session-popover][data-popover-open='true']")) {
+      heldRail = null;
+      return;
+    }
     delete heldRail.dataset.railHold;
     heldRail = null;
     document.body.dispatchEvent(new CustomEvent("codewire:rail-menu-closed"));
@@ -1736,7 +1740,9 @@ if (app) {
       activeTrigger.setAttribute("aria-expanded", "false");
       activeTrigger.removeAttribute("aria-controls");
     }
-    if (activeItem) activeItem.removeAttribute("data-menu-open");
+    if (activeItem && !activeItem.querySelector("[aria-expanded='true']")) {
+      activeItem.removeAttribute("data-menu-open");
+    }
     activeTrigger = null;
     activeItem = null;
     if (!keepHold && !(confirmDialog instanceof HTMLDialogElement && confirmDialog.open)) {
@@ -1880,7 +1886,7 @@ if (app) {
     const flipUp = spaceBelow < height && spaceAbove > spaceBelow;
     const top = flipUp
       ? Math.max(MARGIN, triggerRect.top - height - GAP)
-      : Math.min(window.innerHeight - height - MARGIN, triggerRect.bottom + GAP);
+      : Math.max(MARGIN, Math.min(window.innerHeight - height - MARGIN, triggerRect.bottom + GAP));
     popover.dataset.placement = flipUp ? "top" : "bottom";
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
@@ -2200,9 +2206,15 @@ if (app) {
   const inFlight = new Set();
   const seenSessions = new Set();
   const activeSession = { environmentId: null, kind: null, sessionId: null };
+  const NEW_SESSION_POPOVER_ID = "rail-new-session-popover";
+  const NEW_SESSION_MARGIN = 8;
+  const NEW_SESSION_GAP = 4;
   let accountIdCache = "";
   let newSessionPopover = null;
   let newSessionAnchor = null;
+  let newSessionItem = null;
+  let newSessionHeldRail = null;
+  let suppressNewSessionToggleClick = null;
 
   const readCollapsed = () => {
     try {
@@ -2546,15 +2558,141 @@ if (app) {
     if (seeded) renderAllRails();
   };
 
+  const supportsPopover = () =>
+    typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.showPopover === "function";
+
+  const isNewSessionPopoverOpen = () => {
+    if (!newSessionPopover) return false;
+    return supportsPopover()
+      ? newSessionPopover.matches(":popover-open")
+      : newSessionPopover.dataset.popoverOpen === "true";
+  };
+
+  const holdNewSessionRail = (rail) => {
+    if (newSessionHeldRail && newSessionHeldRail !== rail) delete newSessionHeldRail.dataset.railHold;
+    newSessionHeldRail = rail instanceof HTMLElement ? rail : null;
+    if (newSessionHeldRail) newSessionHeldRail.dataset.railHold = "true";
+  };
+
+  const releaseNewSessionRail = () => {
+    if (!newSessionHeldRail) return;
+    if (document.querySelector("[data-rail-menu-popover]:popover-open, [data-rail-menu-popover][data-popover-open='true']")) {
+      newSessionHeldRail = null;
+      return;
+    }
+    delete newSessionHeldRail.dataset.railHold;
+    newSessionHeldRail = null;
+    document.body.dispatchEvent(new CustomEvent("codewire:rail-menu-closed"));
+  };
+
+  const cleanupNewSessionPopover = () => {
+    if (newSessionAnchor) {
+      newSessionAnchor.setAttribute("aria-expanded", "false");
+      newSessionAnchor.removeAttribute("aria-controls");
+    }
+    if (newSessionItem && !newSessionItem.querySelector("[aria-expanded='true']")) {
+      newSessionItem.removeAttribute("data-menu-open");
+    }
+    newSessionAnchor = null;
+    newSessionItem = null;
+    releaseNewSessionRail();
+  };
+
+  const closeNewSessionPopover = ({ restoreFocus = false } = {}) => {
+    const opener = newSessionAnchor;
+    if (newSessionPopover && isNewSessionPopoverOpen()) {
+      if (supportsPopover()) newSessionPopover.hidePopover();
+      else newSessionPopover.removeAttribute("data-popover-open");
+    }
+    cleanupNewSessionPopover();
+    if (restoreFocus && opener instanceof HTMLElement && opener.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
+  };
+
+  const newSessionMenuItems = () => {
+    if (!newSessionPopover) return [];
+    return Array.from(newSessionPopover.querySelectorAll("[role='menuitem']")).filter(
+      (node) => node instanceof HTMLButtonElement && !node.disabled && node.getAttribute("aria-disabled") !== "true",
+    );
+  };
+
+  const placeNewSessionPopover = () => {
+    if (!newSessionPopover || !newSessionAnchor || !isNewSessionPopoverOpen()) return;
+    const rail = newSessionAnchor.closest("[data-sandbox-rail]");
+    const triggerRect = newSessionAnchor.getBoundingClientRect();
+    if (triggerRect.width === 0 && triggerRect.height === 0) {
+      closeNewSessionPopover();
+      return;
+    }
+    if (rail) {
+      const railRect = rail.getBoundingClientRect();
+      if (triggerRect.bottom < railRect.top || triggerRect.top > railRect.bottom) {
+        closeNewSessionPopover();
+        return;
+      }
+    }
+    const menuRect = newSessionPopover.getBoundingClientRect();
+    const width = menuRect.width || 192;
+    const height = menuRect.height || 120;
+    const maxLeft = Math.max(NEW_SESSION_MARGIN, window.innerWidth - width - NEW_SESSION_MARGIN);
+    const left = Math.min(Math.max(NEW_SESSION_MARGIN, triggerRect.left), maxLeft);
+    const spaceBelow = window.innerHeight - triggerRect.bottom - NEW_SESSION_GAP - NEW_SESSION_MARGIN;
+    const spaceAbove = triggerRect.top - NEW_SESSION_GAP - NEW_SESSION_MARGIN;
+    const flipUp = spaceBelow < height && spaceAbove > spaceBelow;
+    const top = flipUp
+      ? Math.max(NEW_SESSION_MARGIN, triggerRect.top - height - NEW_SESSION_GAP)
+      : Math.max(NEW_SESSION_MARGIN, Math.min(window.innerHeight - height - NEW_SESSION_MARGIN, triggerRect.bottom + NEW_SESSION_GAP));
+    newSessionPopover.dataset.placement = flipUp ? "top" : "bottom";
+    newSessionPopover.style.left = `${Math.round(left)}px`;
+    newSessionPopover.style.top = `${Math.round(top)}px`;
+  };
+
+  const onNewSessionKeydown = (event) => {
+    if (!isNewSessionPopoverOpen()) return;
+    const items = newSessionMenuItems();
+    const currentIndex = items.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (items.length) items[(currentIndex + 1 + items.length) % items.length].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (items.length) items[(currentIndex - 1 + items.length) % items.length].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      if (items.length) items[0].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      if (items.length) items[items.length - 1].focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeNewSessionPopover({ restoreFocus: true });
+      return;
+    }
+    if (event.key === "Tab") {
+      closeNewSessionPopover();
+    }
+  };
+
   const ensureNewSessionPopover = () => {
-    if (newSessionPopover) return newSessionPopover;
+    if (newSessionPopover && newSessionPopover.isConnected) return newSessionPopover;
     const pop = document.createElement("div");
-    pop.id = "rail-new-session-popover";
-    pop.className = "cw-menu-panel cw-rail-popover";
+    pop.id = NEW_SESSION_POPOVER_ID;
+    pop.className = "cw-menu-panel cw-menu-panel--popover cw-rail-popover";
     pop.setAttribute("role", "menu");
+    pop.setAttribute("tabindex", "-1");
     pop.setAttribute("aria-label", "New session");
-    if (typeof pop.showPopover === "function") pop.setAttribute("popover", "auto");
-    else pop.hidden = true;
+    pop.dataset.railNewSessionPopover = "";
+    if (supportsPopover()) pop.setAttribute("popover", "auto");
     const choices = [
       { kind: "agent", label: "New Agent", icon: "chat" },
       { kind: "terminal", label: "New Terminal", icon: "prompt" },
@@ -2565,6 +2703,7 @@ if (app) {
       btn.className = "cw-menu-item";
       btn.type = "button";
       btn.setAttribute("role", "menuitem");
+      btn.tabIndex = -1;
       btn.dataset.railLaunchKind = choice.kind;
       const span = document.createElement("span");
       span.textContent = choice.label;
@@ -2572,47 +2711,44 @@ if (app) {
       pop.append(btn);
     }
     pop.addEventListener("toggle", (event) => {
-      if (event.newState === "closed" && newSessionAnchor) {
-        newSessionAnchor.setAttribute("aria-expanded", "false");
-        newSessionAnchor = null;
-      }
+      if (event.newState === "closed") cleanupNewSessionPopover();
     });
+    pop.addEventListener("keydown", onNewSessionKeydown);
     document.body.append(pop);
     newSessionPopover = pop;
     return pop;
   };
 
-  const closeNewSessionPopover = () => {
-    if (!newSessionPopover) return;
-    if (typeof newSessionPopover.hidePopover === "function") {
-      if (newSessionPopover.matches(":popover-open")) newSessionPopover.hidePopover();
-    } else {
-      newSessionPopover.hidden = true;
-    }
-    if (newSessionAnchor) {
-      newSessionAnchor.setAttribute("aria-expanded", "false");
-      newSessionAnchor = null;
-    }
-  };
-
-  const openNewSessionPopover = (trigger) => {
+  const openNewSessionPopover = (trigger, { focus = "none" } = {}) => {
     const item = trigger.closest(".cw-rail-item");
     const slug = trigger.closest("[data-rail-slug]")?.dataset.railSlug || "";
     const envId = item?.dataset.railSandboxId || "";
-    if (!envId) return;
+    if (!envId || !(item instanceof HTMLElement)) return;
+    const wasSame = newSessionAnchor === trigger && isNewSessionPopoverOpen();
+    if (wasSame) {
+      closeNewSessionPopover({ restoreFocus: focus !== "none" });
+      return;
+    }
+    if (isNewSessionPopoverOpen()) closeNewSessionPopover();
+
     const pop = ensureNewSessionPopover();
     pop.dataset.slug = slug;
     pop.dataset.envId = envId;
-    const rect = trigger.getBoundingClientRect();
-    pop.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 208))}px`;
-    pop.style.top = `${Math.min(rect.bottom + 4, window.innerHeight - 140)}px`;
     newSessionAnchor = trigger;
+    newSessionItem = item;
+    holdNewSessionRail(item.closest("[data-sandbox-rail]"));
+    item.setAttribute("data-menu-open", "true");
     trigger.setAttribute("aria-expanded", "true");
-    if (typeof pop.showPopover === "function") {
-      if (!pop.matches(":popover-open")) pop.showPopover();
-    } else {
-      pop.hidden = false;
-    }
+    trigger.setAttribute("aria-controls", NEW_SESSION_POPOVER_ID);
+
+    if (supportsPopover()) pop.showPopover();
+    else pop.dataset.popoverOpen = "true";
+    placeNewSessionPopover();
+
+    const items = newSessionMenuItems();
+    if (focus === "first" && items.length) items[0].focus({ preventScroll: true });
+    else if (focus === "last" && items.length) items[items.length - 1].focus({ preventScroll: true });
+    else pop.focus({ preventScroll: true });
   };
 
   const stopSidebarSession = async (btn) => {
@@ -2672,6 +2808,16 @@ if (app) {
     }
   };
 
+  document.addEventListener("pointerdown", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const trigger = target?.closest("[data-rail-new-session]");
+    suppressNewSessionToggleClick = trigger instanceof HTMLButtonElement
+      && newSessionAnchor === trigger
+      && isNewSessionPopoverOpen()
+      ? trigger
+      : null;
+  }, true);
+
   document.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
@@ -2702,9 +2848,17 @@ if (app) {
     if (newBtn instanceof HTMLButtonElement) {
       event.preventDefault();
       event.stopPropagation();
-      if (newSessionAnchor === newBtn) closeNewSessionPopover();
-      else openNewSessionPopover(newBtn);
+      if (suppressNewSessionToggleClick === newBtn) {
+        suppressNewSessionToggleClick = null;
+        return;
+      }
+      suppressNewSessionToggleClick = null;
+      openNewSessionPopover(newBtn, { focus: event.detail === 0 ? "first" : "none" });
       return;
+    }
+    suppressNewSessionToggleClick = null;
+    if (!supportsPopover() && isNewSessionPopoverOpen() && !newSessionPopover.contains(target)) {
+      closeNewSessionPopover();
     }
 
     const launchChoice = target.closest("[data-rail-launch-kind]");
@@ -2775,8 +2929,29 @@ if (app) {
   document.body.addEventListener("codewire:live:resync", () => {
     syncVisibleRails();
   });
+  document.addEventListener("keydown", (event) => {
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const trigger = target?.closest("[data-rail-new-session]");
+    if (trigger instanceof HTMLButtonElement) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        openNewSessionPopover(trigger, { focus: "first" });
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        openNewSessionPopover(trigger, { focus: "last" });
+      }
+    } else if (!supportsPopover() && event.key === "Escape" && isNewSessionPopoverOpen()) {
+      event.preventDefault();
+      closeNewSessionPopover({ restoreFocus: true });
+    }
+  });
+
+  window.addEventListener("resize", placeNewSessionPopover);
+  document.addEventListener("scroll", placeNewSessionPopover, true);
+
   document.addEventListener("htmx:afterSwap", (event) => {
     if (event.target instanceof Element && event.target.matches("[data-sandbox-rail]")) {
+      if (isNewSessionPopoverOpen()) closeNewSessionPopover();
       seedStaticFixtures();
       syncVisibleRails();
     }
