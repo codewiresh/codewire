@@ -39,9 +39,28 @@ struct PlatformSessionBackend {
     state: ApiState,
 }
 
+#[derive(PartialEq, Eq)]
+struct ObservedProgramStatus {
+    state: i32,
+    app: String,
+    kind: String,
+    title: String,
+    message: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct ObservedSessionStatus {
+    state: i32,
+    program_status: Option<ObservedProgramStatus>,
+}
+
 struct PlatformSessionAttachment {
     inner: EnvironmentDaemonSessionAttachment,
     request_id: Option<String>,
+    pool: sqlx::PgPool,
+    org_id: String,
+    environment_id: String,
+    last_notified: Option<ObservedSessionStatus>,
     /// The terminal session in the audit log, closed when the attachment
     /// ends.
     _audit: super::audit::AccessGuard,
@@ -107,9 +126,17 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         request: v1::LaunchSessionRequest,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
         let user = auth_user(ctx)?.clone();
-        launch_environment_daemon_session_core(&self.state, &user, org_id, environment_id, request)
-            .await
-            .map_err(|error| workspace_rpc_error(&error, ctx))
+        let record = launch_environment_daemon_session_core(
+            &self.state,
+            &user,
+            org_id,
+            environment_id,
+            request,
+        )
+        .await
+        .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
+        Ok(record)
     }
 
     async fn list(
@@ -145,9 +172,17 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         session_id: &str,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
         let user = auth_user(ctx)?.clone();
-        stop_environment_daemon_session_core(&self.state, &user, org_id, environment_id, session_id)
-            .await
-            .map_err(|error| workspace_rpc_error(&error, ctx))
+        let record = stop_environment_daemon_session_core(
+            &self.state,
+            &user,
+            org_id,
+            environment_id,
+            session_id,
+        )
+        .await
+        .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
+        Ok(record)
     }
 
     async fn restart(
@@ -159,7 +194,7 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         expected_launch_generation: Option<u64>,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
         let user = auth_user(ctx)?.clone();
-        restart_environment_daemon_session_core(
+        let record = restart_environment_daemon_session_core(
             &self.state,
             &user,
             org_id,
@@ -168,7 +203,9 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
             expected_launch_generation,
         )
         .await
-        .map_err(|error| workspace_rpc_error(&error, ctx))
+        .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
+        Ok(record)
     }
 
     async fn send_input(
@@ -238,6 +275,10 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         Ok(PlatformSessionAttachment {
             inner,
             request_id: request_id(ctx).map(str::to_owned),
+            pool: self.state.pool.clone(),
+            org_id: org_id.to_owned(),
+            environment_id: environment_id.to_owned(),
+            last_notified: None,
             _audit: audit,
         })
     }
@@ -258,10 +299,42 @@ impl BridgeAttachment for PlatformSessionAttachment {
     async fn next_output(
         &mut self,
     ) -> Result<Option<v1::SessionAttachMessage>, connectrpc::ConnectError> {
-        self.inner
+        let next = self
+            .inner
             .next_output()
             .await
-            .map_err(|error| render_session_error(&error, self.request_id.as_deref()))
+            .map_err(|error| render_session_error(&error, self.request_id.as_deref()))?;
+        if let Some(v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Status(status)),
+        }) = &next
+        {
+            let fingerprint = ObservedSessionStatus {
+                state: status.state,
+                program_status: status
+                    .program_status
+                    .as_ref()
+                    .map(|ps| ObservedProgramStatus {
+                        state: ps.state,
+                        app: ps.app.clone(),
+                        kind: ps.kind.clone(),
+                        title: ps.title.clone(),
+                        message: ps.message.clone(),
+                    }),
+            };
+            if self.last_notified.as_ref() != Some(&fingerprint) {
+                let had_prior = self.last_notified.is_some();
+                self.last_notified = Some(fingerprint);
+                if had_prior {
+                    crate::api::live::notify_session_changed(
+                        &self.pool,
+                        &self.org_id,
+                        &self.environment_id,
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(next)
     }
 
     async fn session(

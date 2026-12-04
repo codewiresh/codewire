@@ -1418,6 +1418,7 @@ fn session_status(record: &v1::SessionRecord, message: Option<&str>) -> v1::Sess
         message: message.unwrap_or(&record.status_message).into(),
         // Each attachment stamps its own stream's offset as it sends.
         input_end_offset: None,
+        program_status: record.program_status.clone(),
     }
 }
 

@@ -48,6 +48,25 @@ enum EnvironmentSessionOutputStream {
   ENVIRONMENT_SESSION_OUTPUT_STREAM_PTY = 3;
 }
 
+enum EnvironmentSessionProgramStatusState {
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_UNSPECIFIED = 0;
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_IDLE = 1;
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_WORKING = 2;
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_BLOCKED = 3;
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_DONE = 4;
+  ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_ERROR = 5;
+}
+
+// Sanitized OSC 7501 Program Status Protocol report from a live PTY (#7039).
+message EnvironmentSessionProgramStatus {
+  EnvironmentSessionProgramStatusState state = 1;
+  string app = 2;
+  string kind = 3;
+  string title = 4;
+  string message = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
 // EnvironmentSession is the published durable-session record. session_id is
 // a stable opaque identifier assigned by the environment daemon at launch.
 message EnvironmentSession {
@@ -79,6 +98,8 @@ message EnvironmentSession {
   // Present only when the open named a stream and the server keeps offsets;
   // its presence is what lets the client send AttachSessionInput (#3993).
   optional uint64 input_end_offset = 18;
+  // Latest sanitized OSC 7501 program status reported by the live PTY, if any.
+  optional EnvironmentSessionProgramStatus program_status = 19;
 }
 
 // Output offsets are absolute byte positions over the ordered output sequence.

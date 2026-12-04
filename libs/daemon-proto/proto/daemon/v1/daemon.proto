@@ -500,6 +500,25 @@ message GetHealthResponse {
   repeated HealthDiagnostic diagnostics = 3;
 }
 
+enum ProgramStatusState {
+  PROGRAM_STATUS_STATE_UNSPECIFIED = 0;
+  PROGRAM_STATUS_STATE_IDLE = 1;
+  PROGRAM_STATUS_STATE_WORKING = 2;
+  PROGRAM_STATUS_STATE_BLOCKED = 3;
+  PROGRAM_STATUS_STATE_DONE = 4;
+  PROGRAM_STATUS_STATE_ERROR = 5;
+}
+
+// Sanitized OSC 7501 Program Status Protocol report from a live PTY (#7039).
+message SessionProgramStatus {
+  ProgramStatusState state = 1;
+  string app = 2;
+  string kind = 3;
+  string title = 4;
+  string message = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
 message SessionRecord {
   // Stable opaque identity assigned once at launch.
   string session_id = 1;
@@ -523,6 +542,8 @@ message SessionRecord {
   // The launch setting below: the session ends once no client has been
   // attached for this many seconds. Zero means it never does.
   uint32 end_after_detached_seconds = 17;
+  // Latest sanitized OSC 7501 program status reported by the live PTY, if any.
+  optional SessionProgramStatus program_status = 18;
 }
 
 message LaunchSessionRequest {
@@ -639,6 +660,8 @@ message SessionStatus {
   // How much of the attachment's input stream the session has written; only
   // on an attachment that named one (#3993).
   optional uint64 input_end_offset = 7;
+  // Latest sanitized OSC 7501 program status reported by the live PTY, if any.
+  optional SessionProgramStatus program_status = 8;
 }
 
 message SessionOutputGap {

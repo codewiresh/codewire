@@ -28,6 +28,15 @@ class EnvironmentSessionOutputStream(int, metaclass=_enum_type_wrapper.EnumTypeW
     ENVIRONMENT_SESSION_OUTPUT_STREAM_STDOUT: _ClassVar[EnvironmentSessionOutputStream]
     ENVIRONMENT_SESSION_OUTPUT_STREAM_STDERR: _ClassVar[EnvironmentSessionOutputStream]
     ENVIRONMENT_SESSION_OUTPUT_STREAM_PTY: _ClassVar[EnvironmentSessionOutputStream]
+
+class EnvironmentSessionProgramStatusState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_UNSPECIFIED: _ClassVar[EnvironmentSessionProgramStatusState]
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_IDLE: _ClassVar[EnvironmentSessionProgramStatusState]
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_WORKING: _ClassVar[EnvironmentSessionProgramStatusState]
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_BLOCKED: _ClassVar[EnvironmentSessionProgramStatusState]
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_DONE: _ClassVar[EnvironmentSessionProgramStatusState]
+    ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_ERROR: _ClassVar[EnvironmentSessionProgramStatusState]
 ENVIRONMENT_SESSION_STATE_UNSPECIFIED: EnvironmentSessionState
 ENVIRONMENT_SESSION_STATE_STARTING: EnvironmentSessionState
 ENVIRONMENT_SESSION_STATE_RUNNING: EnvironmentSessionState
@@ -40,9 +49,31 @@ ENVIRONMENT_SESSION_OUTPUT_STREAM_UNSPECIFIED: EnvironmentSessionOutputStream
 ENVIRONMENT_SESSION_OUTPUT_STREAM_STDOUT: EnvironmentSessionOutputStream
 ENVIRONMENT_SESSION_OUTPUT_STREAM_STDERR: EnvironmentSessionOutputStream
 ENVIRONMENT_SESSION_OUTPUT_STREAM_PTY: EnvironmentSessionOutputStream
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_UNSPECIFIED: EnvironmentSessionProgramStatusState
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_IDLE: EnvironmentSessionProgramStatusState
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_WORKING: EnvironmentSessionProgramStatusState
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_BLOCKED: EnvironmentSessionProgramStatusState
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_DONE: EnvironmentSessionProgramStatusState
+ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_ERROR: EnvironmentSessionProgramStatusState
+
+class EnvironmentSessionProgramStatus(_message.Message):
+    __slots__ = ("state", "app", "kind", "title", "message", "updated_at")
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    APP_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    TITLE_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    state: EnvironmentSessionProgramStatusState
+    app: str
+    kind: str
+    title: str
+    message: str
+    updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, state: _Optional[_Union[EnvironmentSessionProgramStatusState, str]] = ..., app: _Optional[str] = ..., kind: _Optional[str] = ..., title: _Optional[str] = ..., message: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentSession(_message.Message):
-    __slots__ = ("session_id", "state", "command", "working_dir", "pty", "created_at", "started_at", "finished_at", "exit_code", "output_end_offset", "status_message", "output_start_offset", "name", "parent_session_id", "cleanup_unknown", "launch_generation", "end_after_detached_seconds", "input_end_offset")
+    __slots__ = ("session_id", "state", "command", "working_dir", "pty", "created_at", "started_at", "finished_at", "exit_code", "output_end_offset", "status_message", "output_start_offset", "name", "parent_session_id", "cleanup_unknown", "launch_generation", "end_after_detached_seconds", "input_end_offset", "program_status")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     COMMAND_FIELD_NUMBER: _ClassVar[int]
@@ -61,6 +92,7 @@ class EnvironmentSession(_message.Message):
     LAUNCH_GENERATION_FIELD_NUMBER: _ClassVar[int]
     END_AFTER_DETACHED_SECONDS_FIELD_NUMBER: _ClassVar[int]
     INPUT_END_OFFSET_FIELD_NUMBER: _ClassVar[int]
+    PROGRAM_STATUS_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     state: EnvironmentSessionState
     command: _containers.RepeatedScalarFieldContainer[str]
@@ -79,7 +111,8 @@ class EnvironmentSession(_message.Message):
     launch_generation: int
     end_after_detached_seconds: int
     input_end_offset: int
-    def __init__(self, session_id: _Optional[str] = ..., state: _Optional[_Union[EnvironmentSessionState, str]] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: _Optional[bool] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., exit_code: _Optional[int] = ..., output_end_offset: _Optional[int] = ..., status_message: _Optional[str] = ..., output_start_offset: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., cleanup_unknown: _Optional[bool] = ..., launch_generation: _Optional[int] = ..., end_after_detached_seconds: _Optional[int] = ..., input_end_offset: _Optional[int] = ...) -> None: ...
+    program_status: EnvironmentSessionProgramStatus
+    def __init__(self, session_id: _Optional[str] = ..., state: _Optional[_Union[EnvironmentSessionState, str]] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: _Optional[bool] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., exit_code: _Optional[int] = ..., output_end_offset: _Optional[int] = ..., status_message: _Optional[str] = ..., output_start_offset: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., cleanup_unknown: _Optional[bool] = ..., launch_generation: _Optional[int] = ..., end_after_detached_seconds: _Optional[int] = ..., input_end_offset: _Optional[int] = ..., program_status: _Optional[_Union[EnvironmentSessionProgramStatus, _Mapping]] = ...) -> None: ...
 
 class EnvironmentSessionOutputChunk(_message.Message):
     __slots__ = ("offset", "next_offset", "stream", "data")

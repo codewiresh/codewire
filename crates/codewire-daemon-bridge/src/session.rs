@@ -693,6 +693,7 @@ where
             record.output_end_offset = status.output_end_offset;
             record.output_start_offset = status.output_start_offset;
             record.status_message = status.message;
+            record.program_status = status.program_status;
             if state == v1::SessionLifecycleState::Starting {
                 record.started_at = None;
             }
@@ -839,7 +840,37 @@ pub fn public_session(record: v1::SessionRecord) -> proto::EnvironmentSession {
         output_end_offset: record.output_end_offset,
         output_start_offset: record.output_start_offset,
         status_message: record.status_message,
+        program_status: record.program_status.map(public_program_status).into(),
         ..Default::default()
+    }
+}
+
+fn public_program_status(
+    status: v1::SessionProgramStatus,
+) -> proto::EnvironmentSessionProgramStatus {
+    proto::EnvironmentSessionProgramStatus {
+        state: public_program_status_state(status.state).into(),
+        app: status.app,
+        kind: status.kind,
+        title: status.title,
+        message: status.message,
+        updated_at: status
+            .updated_at
+            .map(|timestamp| Timestamp::from_unix(timestamp.seconds, timestamp.nanos))
+            .into(),
+        ..Default::default()
+    }
+}
+
+fn public_program_status_state(state: i32) -> proto::EnvironmentSessionProgramStatusState {
+    use v1::ProgramStatusState as Internal;
+    match Internal::try_from(state).unwrap_or(Internal::Unspecified) {
+        Internal::Unspecified => proto::EnvironmentSessionProgramStatusState::Unspecified,
+        Internal::Idle => proto::EnvironmentSessionProgramStatusState::Idle,
+        Internal::Working => proto::EnvironmentSessionProgramStatusState::Working,
+        Internal::Blocked => proto::EnvironmentSessionProgramStatusState::Blocked,
+        Internal::Done => proto::EnvironmentSessionProgramStatusState::Done,
+        Internal::Error => proto::EnvironmentSessionProgramStatusState::Error,
     }
 }
 
@@ -910,6 +941,18 @@ mod tests {
                 (16, "launch_generation"),
                 (17, "end_after_detached_seconds"),
                 (18, "input_end_offset"),
+                (19, "program_status"),
+            ],
+        ),
+        (
+            "codewire.v1.EnvironmentSessionProgramStatus",
+            &[
+                (1, "state"),
+                (2, "app"),
+                (3, "kind"),
+                (4, "title"),
+                (5, "message"),
+                (6, "updated_at"),
             ],
         ),
         (
@@ -1469,6 +1512,7 @@ mod tests {
                             output_start_offset: 0,
                             message: "session exited with status 0".into(),
                             input_end_offset: None,
+                            program_status: None,
                         },
                     )),
                 },
@@ -1634,6 +1678,7 @@ mod tests {
                     output_start_offset: 0,
                     message: "session running".into(),
                     input_end_offset: None,
+                    program_status: None,
                 },
             )),
         };
@@ -1653,6 +1698,68 @@ mod tests {
         assert_eq!(session.output_end_offset, 0);
         assert_eq!(session.status_message, "session running");
         assert!(session.finished_at.as_option().is_none());
+    }
+
+    #[tokio::test]
+    async fn program_status_crosses_the_bridge_on_status_frames_and_records() {
+        let mut attachment = RecordingAttachment {
+            inputs: Arc::new(Mutex::new(Vec::new())),
+            half_closed: Arc::new(AtomicBool::new(true)),
+            half_close_notify: Arc::new(Notify::new()),
+            outputs: VecDeque::new(),
+            session_result: Ok(v1::SessionRecord {
+                session_id: "session-1".into(),
+                state: v1::SessionLifecycleState::Running as i32,
+                output_end_offset: 42,
+                ..Default::default()
+            }),
+            input_error: None,
+        };
+        let status = v1::SessionProgramStatus {
+            state: v1::ProgramStatusState::Blocked as i32,
+            app: "claude".into(),
+            kind: "permission".into(),
+            title: "Fix sidebar".into(),
+            message: "Approve migration?".into(),
+            updated_at: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+        };
+        let output = v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Status(
+                v1::SessionStatus {
+                    session_id: "session-1".into(),
+                    state: v1::SessionLifecycleState::Running as i32,
+                    exit_code: None,
+                    output_end_offset: 42,
+                    output_start_offset: 0,
+                    message: "session running".into(),
+                    input_end_offset: None,
+                    program_status: Some(status),
+                },
+            )),
+        };
+
+        let response = public_attach_output(output, &mut attachment, "session-1")
+            .await
+            .expect("status frame with program_status must bridge");
+        let Some(proto::attach_session_response::Event::Status(frame)) = response.event else {
+            panic!("bridge response must contain status");
+        };
+        let session = frame.session.into_option().unwrap();
+        let ps = session
+            .program_status
+            .into_option()
+            .expect("program_status must be mapped");
+        assert_eq!(
+            ps.state.as_known(),
+            Some(proto::EnvironmentSessionProgramStatusState::Blocked)
+        );
+        assert_eq!(ps.app, "claude");
+        assert_eq!(ps.kind, "permission");
+        assert_eq!(ps.title, "Fix sidebar");
+        assert_eq!(ps.message, "Approve migration?");
     }
 
     /// #3993: the client's input stream crosses the bridge both ways, and a
@@ -1996,6 +2103,7 @@ mod tests {
                             output_start_offset: 0,
                             message: "session exited with status 3".into(),
                             input_end_offset: None,
+                            program_status: None,
                         },
                     )),
                 },

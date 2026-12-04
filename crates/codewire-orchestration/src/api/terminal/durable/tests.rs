@@ -61,6 +61,7 @@ fn status(state: v1::SessionLifecycleState, offset: u64) -> v1::SessionAttachMes
                 output_start_offset: 0,
                 message: "private daemon diagnostic must not reach browser".into(),
                 input_end_offset: None,
+                program_status: None,
             },
         )),
     }

@@ -285,3 +285,51 @@ fn an_audit_notice_is_parsed_and_passes_only_its_audience() {
     assert!(!granted.passes(&other_sandbox));
     assert!(plain.passes(&LiveSignal::Credit { org: ORG.into() }));
 }
+
+#[test]
+fn a_session_notice_is_parsed_and_passes_only_its_audience() {
+    let notice = LiveSignal::from_notice("session_changes", &format!("{ORG}:{ENV}"))
+        .expect("a session notice parses");
+    assert_eq!(
+        notice,
+        LiveSignal::Session {
+            org: ORG.into(),
+            environment: ENV.into(),
+        }
+    );
+    assert_eq!(LiveSignal::from_notice("session_changes", ORG), None);
+
+    let set = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| (*id).to_owned())
+            .collect::<HashSet<_>>()
+    };
+    let admin = Audience {
+        organizations: set(&[ORG]),
+        audit_organizations: set(&[ORG]),
+        audit_environments: HashSet::new(),
+    };
+    let granted = Audience {
+        organizations: set(&[ORG]),
+        audit_organizations: HashSet::new(),
+        audit_environments: set(&[ENV]),
+    };
+    let plain = Audience::from(set(&[ORG]));
+    let elsewhere = Audience {
+        organizations: set(&[OTHER_ORG]),
+        audit_organizations: set(&[OTHER_ORG]),
+        audit_environments: set(&[ENV]),
+    };
+    assert!(admin.passes(&notice));
+    assert!(granted.passes(&notice));
+    assert!(
+        !plain.passes(&notice),
+        "a member without Sandbox operator access must not observe session activity"
+    );
+    assert!(!elsewhere.passes(&notice), "another organization's caller");
+    let other_sandbox = LiveSignal::Session {
+        org: ORG.into(),
+        environment: "another-env".into(),
+    };
+    assert!(!granted.passes(&other_sandbox));
+}

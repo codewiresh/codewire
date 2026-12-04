@@ -50,6 +50,10 @@ pub(super) fn frame(response: &WatchResponse) -> Option<Bytes> {
             "audit",
             json!({"organization": change.org_id, "environment": change.environment_id}),
         ),
+        Event::Session(change) => (
+            "session",
+            json!({"organization": change.org_id, "environment": change.environment_id}),
+        ),
     };
     Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }

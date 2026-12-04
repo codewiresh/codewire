@@ -174,6 +174,8 @@ struct SessionHandle {
     readers: Mutex<readers::Readers>,
     /// Woken when a reader moves or leaves.
     reader_moved: tokio::sync::Notify,
+    /// Streaming OSC 7501 Program Status Protocol tracker for PTY output (#7039).
+    osc7501: Mutex<osc7501::Osc7501Tracker>,
 }
 
 impl SessionHandle {
@@ -196,7 +198,16 @@ impl SessionHandle {
             input_streams: input_streams::InputStreams::default(),
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
+            osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
         })
+    }
+
+    fn record(&self, metadata: &PersistedSession) -> v1::SessionRecord {
+        let mut record = metadata.to_record();
+        if lifecycle_state(record.state) == v1::SessionLifecycleState::Running {
+            record.program_status = lock(&self.osc7501).active_status();
+        }
+        record
     }
 }
 
@@ -930,7 +941,8 @@ impl SessionEngine {
             .collect::<Vec<_>>();
         let mut sessions = Vec::with_capacity(handles.len());
         for handle in handles {
-            sessions.push(handle.metadata.lock().await.to_record());
+            let metadata = handle.metadata.lock().await;
+            sessions.push(handle.record(&metadata));
         }
         sessions.sort_by(|left, right| {
             timestamp_key(left.created_at.as_ref())
@@ -942,7 +954,9 @@ impl SessionEngine {
 
     pub async fn get(&self, session_id: &str) -> Result<v1::SessionRecord, SessionError> {
         self.ensure_initialized().await?;
-        Ok(self.handle(session_id)?.metadata.lock().await.to_record())
+        let handle = self.handle(session_id)?;
+        let metadata = handle.metadata.lock().await;
+        Ok(handle.record(&metadata))
     }
 
     /// An explicit stop: a client asked for it. A host owner's managed
@@ -1781,7 +1795,7 @@ impl SessionEngine {
         metadata.status_message = format!("session resized to {width}x{height}");
         persist_metadata(&self.inner.root, &metadata).await?;
         timing.phase("persist");
-        Ok(metadata.to_record())
+        Ok(handle.record(&metadata))
     }
 
     /// A refused store is not cached: each request repeats every check, so a
@@ -2591,7 +2605,7 @@ impl SessionEngine {
         {
             return Err(Error::Denied);
         }
-        Ok(metadata.to_record())
+        Ok(handle.record(&metadata))
     }
 
     #[cfg(target_os = "linux")]
@@ -2614,7 +2628,7 @@ impl SessionEngine {
                 .as_ref()
                 .is_some_and(|origin| origin.scope.same_principal(scope))
             {
-                records.push(metadata.to_record());
+                records.push(handle.record(&metadata));
             }
         }
         records.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -3113,13 +3127,14 @@ impl SessionEngine {
             let reader_thread = tokio::task::spawn_blocking(move || {
                 copy_host_pty_output(reader, output_tx, reader_cancel)
             });
+            let (pty_control_tx, pty_control_rx) = std_mpsc::channel();
             let output_task = tokio::spawn(capture_pty_output(
                 self.inner.root.clone(),
                 handle.clone(),
                 output_rx,
                 reader_thread,
+                pty_control_tx.clone(),
             ));
-            let (pty_control_tx, pty_control_rx) = std_mpsc::channel();
             let control_cancel = io_cancel.clone();
             let control_thread = std::thread::spawn(move || {
                 host_pty_control_loop(pair.master, writer, pty_control_rx, control_cancel)
@@ -3158,11 +3173,13 @@ impl SessionEngine {
 
         let (output_tx, output_rx) = mpsc::channel(32);
         let reader_thread = tokio::task::spawn_blocking(move || copy_pty_output(reader, output_tx));
+        let (pty_control_tx, pty_control_rx) = std_mpsc::channel();
         let output_task = tokio::spawn(capture_pty_output(
             self.inner.root.clone(),
             handle.clone(),
             output_rx,
             reader_thread,
+            pty_control_tx.clone(),
         ));
         let child = child.release();
         let killer = child.clone_killer();
@@ -3173,7 +3190,6 @@ impl SessionEngine {
                 .map(|status| status.exit_code() as i32)
                 .map_err(|error| format!("wait for session PTY process: {error}"))
         });
-        let (pty_control_tx, pty_control_rx) = std_mpsc::channel();
         let master = pair.master;
         let control_thread =
             std::thread::spawn(move || pty_control_loop(master, writer, pty_control_rx));
@@ -4543,10 +4559,29 @@ async fn capture_pty_output(
     handle: Arc<SessionHandle>,
     mut output: mpsc::Receiver<Vec<u8>>,
     reader_task: JoinHandle<Result<(), String>>,
+    pty_control: std_mpsc::Sender<PtyRuntimeControl>,
 ) -> Result<(), SessionError> {
     while let Some(data) = output.recv().await {
+        let osc = lock(&handle.osc7501).feed(&data);
+        for reply_bytes in osc.probe_replies {
+            let (reply, rx) = oneshot::channel();
+            if pty_control
+                .send(PtyRuntimeControl::Input {
+                    data: reply_bytes,
+                    reply,
+                })
+                .is_ok()
+            {
+                // Keep the receiver open until the PTY control loop completes the
+                // write; `host_pty_control_loop` skips inputs whose reply closed.
+                tokio::spawn(async move {
+                    let _ = rx.await;
+                });
+            }
+        }
         append_output(&root, &handle, v1::SessionOutputStream::Pty, &data).await?;
     }
+    lock(&handle.osc7501).clear_all();
     match reader_task.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(SessionError::Internal(error)),
@@ -5249,6 +5284,7 @@ impl PersistedSession {
             output_start_offset: self.output_start_offset,
             status_message: self.status_message.clone(),
             end_after_detached_seconds: self.end_after_detached_seconds,
+            program_status: None,
         }
     }
 }
@@ -6232,6 +6268,7 @@ mod tests {
             input_streams: input_streams::InputStreams::default(),
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
+            osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
         }
     }
 
@@ -6905,6 +6942,90 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_session_answers_osc7501_probe_tracks_status_and_clears_on_exit() {
+        let (temp, engine) = working_dir_engine(None).await;
+        let reply_path = temp.path().join("probe-reply.txt");
+        let release_path = temp.path().join("release");
+        let script = format!(
+            "stty -echo raw 2>/dev/null || true; \
+             printf '\\033]7501;?\\007'; \
+             dd bs=1 count=79 2>/dev/null > '{}'; \
+             printf '\\033]7501;id=agent:state=blocked:kind=permission:app=claude:title=dGVzdA==:msg=dGVzdA==\\033\\\\'; \
+             while [ ! -f '{}' ]; do sleep 0.05; done",
+            reply_path.display(),
+            release_path.display(),
+        );
+        let launched = engine
+            .launch(v1::LaunchSessionRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), script],
+                working_dir: temp.path().join("workspace").to_string_lossy().into_owned(),
+                pty: true,
+                width: 80,
+                height: 24,
+                ..Default::default()
+            })
+            .await
+            .expect("launch PTY session");
+
+        // Wait until OSC 7501 blocked status surfaces on session record.
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = engine.get(&launched.session_id).await.unwrap();
+                if let Some(ps) = record.program_status {
+                    return ps;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let reply = std::fs::read(&reply_path);
+            let out = std::fs::read(
+                engine
+                    .inner
+                    .root
+                    .join(&launched.session_id)
+                    .join(OUTPUT_FILE),
+            );
+            panic!("OSC 7501 status did not surface; reply={reply:?}, output={out:?}");
+        });
+        assert_eq!(status.state, v1::ProgramStatusState::Blocked as i32);
+        assert_eq!(status.app, "claude");
+        assert_eq!(status.kind, "permission");
+        assert_eq!(status.title, "test");
+        assert_eq!(status.message, "test");
+
+        // Verify capability probe reply reached the PTY child.
+        let reply = std::fs::read(&reply_path).expect("probe reply written");
+        assert!(
+            reply.starts_with(b"\x1b]7501;?:states="),
+            "unexpected probe reply: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert!(reply.ends_with(b"\x07"));
+
+        // Release child so it exits cleanly; program_status must clear.
+        std::fs::write(&release_path, b"go").unwrap();
+        let exited = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let record = engine.get(&launched.session_id).await.unwrap();
+                if !is_live_state(record.state) {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("session exited");
+        assert!(
+            exited.program_status.is_none(),
+            "program_status must clear when PTY exits"
+        );
+        engine.shutdown().await.unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn host_launch_inherits_no_descriptor_beyond_stdio() {
@@ -6987,3 +7108,6 @@ mod desktop_session;
 #[path = "durable_session/host_bounds.rs"]
 mod host_bounds;
 pub(crate) use host_bounds::HostBounds;
+
+#[path = "durable_session/osc7501.rs"]
+mod osc7501;

@@ -45,6 +45,8 @@ message WatchResponse {
     // A Sandbox's audit log has new events. Sent only to a watcher who may
     // read that log, at most once per Sandbox per write.
     AuditChanged audit = 6;
+    // A Sandbox's sessions or OSC 7501 program status changed (#7039).
+    SessionChanged session = 7;
   }
 }
 
@@ -65,6 +67,11 @@ message ResizeChanged {
 }
 
 message AuditChanged {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message SessionChanged {
   string org_id = 1;
   string environment_id = 2;
 }

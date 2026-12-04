@@ -12,7 +12,51 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/environment_session.proto.
  */
 export const file_codewire_v1_environment_session: GenFile = /*@__PURE__*/
-  fileDesc("CiVjb2Rld2lyZS92MS9lbnZpcm9ubWVudF9zZXNzaW9uLnByb3RvEgtjb2Rld2lyZS52MSLnBAoSRW52aXJvbm1lbnRTZXNzaW9uEhIKCnNlc3Npb25faWQYASABKAkSMwoFc3RhdGUYAiABKA4yJC5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb25TdGF0ZRIPCgdjb21tYW5kGAMgAygJEhMKC3dvcmtpbmdfZGlyGAQgASgJEgsKA3B0eRgFIAEoCBIuCgpjcmVhdGVkX2F0GAYgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgpzdGFydGVkX2F0GAcgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIvCgtmaW5pc2hlZF9hdBgIIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFgoJZXhpdF9jb2RlGAkgASgFSACIAQESGQoRb3V0cHV0X2VuZF9vZmZzZXQYCiABKAQSFgoOc3RhdHVzX21lc3NhZ2UYCyABKAkSGwoTb3V0cHV0X3N0YXJ0X29mZnNldBgMIAEoBBIMCgRuYW1lGA0gASgJEh4KEXBhcmVudF9zZXNzaW9uX2lkGA4gASgJSAGIAQESFwoPY2xlYW51cF91bmtub3duGA8gASgIEhkKEWxhdW5jaF9nZW5lcmF0aW9uGBAgASgEEiIKGmVuZF9hZnRlcl9kZXRhY2hlZF9zZWNvbmRzGBEgASgNEh0KEGlucHV0X2VuZF9vZmZzZXQYEiABKARIAogBAUIMCgpfZXhpdF9jb2RlQhQKEl9wYXJlbnRfc2Vzc2lvbl9pZEITChFfaW5wdXRfZW5kX29mZnNldCKPAQodRW52aXJvbm1lbnRTZXNzaW9uT3V0cHV0Q2h1bmsSDgoGb2Zmc2V0GAEgASgEEhMKC25leHRfb2Zmc2V0GAIgASgEEjsKBnN0cmVhbRgDIAEoDjIrLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbk91dHB1dFN0cmVhbRIMCgRkYXRhGAQgASgMIvACChRMYXVuY2hTZXNzaW9uUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDwoHY29tbWFuZBgDIAMoCRITCgt3b3JraW5nX2RpchgEIAEoCRI8CgNlbnYYBSADKAsyKi5jb2Rld2lyZS52MS5MYXVuY2hTZXNzaW9uUmVxdWVzdC5FbnZFbnRyeUIDgAEBEgsKA3B0eRgGIAEoCBIMCgR0ZXJtGAcgASgJEg8KB2NvbHVtbnMYCCABKA0SDAoEcm93cxgJIAEoDRIMCgRuYW1lGAogASgJEh4KEXBhcmVudF9zZXNzaW9uX2lkGAsgASgJSACIAQESIgoaZW5kX2FmdGVyX2RldGFjaGVkX3NlY29uZHMYDCABKA0aKgoIRW52RW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUIUChJfcGFyZW50X3Nlc3Npb25faWQiSQoVTGF1bmNoU2Vzc2lvblJlc3BvbnNlEjAKB3Nlc3Npb24YASABKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iPQoTTGlzdFNlc3Npb25zUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkiSQoUTGlzdFNlc3Npb25zUmVzcG9uc2USMQoIc2Vzc2lvbnMYASADKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iTwoRR2V0U2Vzc2lvblJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhIKCnNlc3Npb25faWQYAyABKAkiRgoSR2V0U2Vzc2lvblJlc3BvbnNlEjAKB3Nlc3Npb24YASABKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iUAoSU3RvcFNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJIkcKE1N0b3BTZXNzaW9uUmVzcG9uc2USMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiKbAQoVUmVzdGFydFNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEicKGmV4cGVjdGVkX2xhdW5jaF9nZW5lcmF0aW9uGAQgASgESACIAQFCHQobX2V4cGVjdGVkX2xhdW5jaF9nZW5lcmF0aW9uIkoKFlJlc3RhcnRTZXNzaW9uUmVzcG9uc2USMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiJjChdTZW5kU2Vzc2lvbklucHV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKc2Vzc2lvbl9pZBgDIAEoCRIMCgRkYXRhGAQgASgMIhoKGFNlbmRTZXNzaW9uSW5wdXRSZXNwb25zZSKQAQoYUmVhZFNlc3Npb25PdXRwdXRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEg4KBm9mZnNldBgEIAEoBBINCgVsaW1pdBgFIAEoBBIZChFhbGxvd19oaXN0b3J5X2dhcBgGIAEoCCKtAQoZUmVhZFNlc3Npb25PdXRwdXRSZXNwb25zZRI6CgZjaHVua3MYASADKAsyKi5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRDaHVuaxITCgtuZXh0X29mZnNldBgCIAEoBBILCgNlb2YYAyABKAgSHQoVcmV0YWluZWRfc3RhcnRfb2Zmc2V0GAQgASgEEhMKC2hpc3RvcnlfZ2FwGAUgASgIIpIBChFBdHRhY2hTZXNzaW9uT3BlbhIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKc2Vzc2lvbl9pZBgDIAEoCRIVCg1vdXRwdXRfb2Zmc2V0GAQgASgEEhQKDGlucHV0X3N0cmVhbRgFIAEoCRIUCgxpbnB1dF9vZmZzZXQYBiABKAQiNAoTQXR0YWNoU2Vzc2lvblJlc2l6ZRIPCgdjb2x1bW5zGAEgASgNEgwKBHJvd3MYAiABKA0iMgoSQXR0YWNoU2Vzc2lvbklucHV0EgwKBGRhdGEYASABKAwSDgoGb2Zmc2V0GAIgASgEIvMBChRBdHRhY2hTZXNzaW9uUmVxdWVzdBIuCgRvcGVuGAEgASgLMh4uY29kZXdpcmUudjEuQXR0YWNoU2Vzc2lvbk9wZW5IABIPCgVzdGRpbhgCIAEoDEgAEjIKBnJlc2l6ZRgDIAEoCzIgLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25SZXNpemVIABIoCgZkZXRhY2gYBCABKAsyFi5nb29nbGUucHJvdG9idWYuRW1wdHlIABIzCghzdGRpbl9hdBgFIAEoCzIfLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25JbnB1dEgAQgcKBWlucHV0IkcKE0F0dGFjaFNlc3Npb25TdGF0dXMSMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiJWChtFbnZpcm9ubWVudFNlc3Npb25PdXRwdXRHYXASGAoQcmVxdWVzdGVkX29mZnNldBgBIAEoBBIdChVyZXRhaW5lZF9zdGFydF9vZmZzZXQYAiABKAQi0wEKFUF0dGFjaFNlc3Npb25SZXNwb25zZRI8CgZvdXRwdXQYASABKAsyKi5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRDaHVua0gAEjIKBnN0YXR1cxgCIAEoCzIgLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25TdGF0dXNIABI/CgtoaXN0b3J5X2dhcBgDIAEoCzIoLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbk91dHB1dEdhcEgAQgcKBWV2ZW50KtkCChdFbnZpcm9ubWVudFNlc3Npb25TdGF0ZRIpCiVFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX1VOU1BFQ0lGSUVEEAASJgoiRU5WSVJPTk1FTlRfU0VTU0lPTl9TVEFURV9TVEFSVElORxABEiUKIUVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfUlVOTklORxACEiYKIkVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfU1RPUFBJTkcQAxIlCiFFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX1NUT1BQRUQQBBIkCiBFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX0VYSVRFRBAFEiQKIEVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfRkFJTEVEEAYSKQolRU5WSVJPTk1FTlRfU0VTU0lPTl9TVEFURV9JTlRFUlJVUFRFRBAHKtoBCh5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRTdHJlYW0SMQotRU5WSVJPTk1FTlRfU0VTU0lPTl9PVVRQVVRfU1RSRUFNX1VOU1BFQ0lGSUVEEAASLAooRU5WSVJPTk1FTlRfU0VTU0lPTl9PVVRQVVRfU1RSRUFNX1NURE9VVBABEiwKKEVOVklST05NRU5UX1NFU1NJT05fT1VUUFVUX1NUUkVBTV9TVERFUlIQAhIpCiVFTlZJUk9OTUVOVF9TRVNTSU9OX09VVFBVVF9TVFJFQU1fUFRZEAMy9AUKGUVudmlyb25tZW50U2Vzc2lvblNlcnZpY2USVgoNTGF1bmNoU2Vzc2lvbhIhLmNvZGV3aXJlLnYxLkxhdW5jaFNlc3Npb25SZXF1ZXN0GiIuY29kZXdpcmUudjEuTGF1bmNoU2Vzc2lvblJlc3BvbnNlElgKDExpc3RTZXNzaW9ucxIgLmNvZGV3aXJlLnYxLkxpc3RTZXNzaW9uc1JlcXVlc3QaIS5jb2Rld2lyZS52MS5MaXN0U2Vzc2lvbnNSZXNwb25zZSIDkAIBElIKCkdldFNlc3Npb24SHi5jb2Rld2lyZS52MS5HZXRTZXNzaW9uUmVxdWVzdBofLmNvZGV3aXJlLnYxLkdldFNlc3Npb25SZXNwb25zZSIDkAIBElAKC1N0b3BTZXNzaW9uEh8uY29kZXdpcmUudjEuU3RvcFNlc3Npb25SZXF1ZXN0GiAuY29kZXdpcmUudjEuU3RvcFNlc3Npb25SZXNwb25zZRJZCg5SZXN0YXJ0U2Vzc2lvbhIiLmNvZGV3aXJlLnYxLlJlc3RhcnRTZXNzaW9uUmVxdWVzdBojLmNvZGV3aXJlLnYxLlJlc3RhcnRTZXNzaW9uUmVzcG9uc2USXwoQU2VuZFNlc3Npb25JbnB1dBIkLmNvZGV3aXJlLnYxLlNlbmRTZXNzaW9uSW5wdXRSZXF1ZXN0GiUuY29kZXdpcmUudjEuU2VuZFNlc3Npb25JbnB1dFJlc3BvbnNlEmcKEVJlYWRTZXNzaW9uT3V0cHV0EiUuY29kZXdpcmUudjEuUmVhZFNlc3Npb25PdXRwdXRSZXF1ZXN0GiYuY29kZXdpcmUudjEuUmVhZFNlc3Npb25PdXRwdXRSZXNwb25zZSIDkAIBEloKDUF0dGFjaFNlc3Npb24SIS5jb2Rld2lyZS52MS5BdHRhY2hTZXNzaW9uUmVxdWVzdBoiLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25SZXNwb25zZSgBMAFCugEKD2NvbS5jb2Rld2lyZS52MUIXRW52aXJvbm1lbnRTZXNzaW9uUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_empty, file_google_protobuf_timestamp]);
+  fileDesc("CiVjb2Rld2lyZS92MS9lbnZpcm9ubWVudF9zZXNzaW9uLnByb3RvEgtjb2Rld2lyZS52MSLOAQofRW52aXJvbm1lbnRTZXNzaW9uUHJvZ3JhbVN0YXR1cxJACgVzdGF0ZRgBIAEoDjIxLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvblByb2dyYW1TdGF0dXNTdGF0ZRILCgNhcHAYAiABKAkSDAoEa2luZBgDIAEoCRINCgV0aXRsZRgEIAEoCRIPCgdtZXNzYWdlGAUgASgJEi4KCnVwZGF0ZWRfYXQYBiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIsUFChJFbnZpcm9ubWVudFNlc3Npb24SEgoKc2Vzc2lvbl9pZBgBIAEoCRIzCgVzdGF0ZRgCIAEoDjIkLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvblN0YXRlEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSCwoDcHR5GAUgASgIEi4KCmNyZWF0ZWRfYXQYBiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEi4KCnN0YXJ0ZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEi8KC2ZpbmlzaGVkX2F0GAggASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIWCglleGl0X2NvZGUYCSABKAVIAIgBARIZChFvdXRwdXRfZW5kX29mZnNldBgKIAEoBBIWCg5zdGF0dXNfbWVzc2FnZRgLIAEoCRIbChNvdXRwdXRfc3RhcnRfb2Zmc2V0GAwgASgEEgwKBG5hbWUYDSABKAkSHgoRcGFyZW50X3Nlc3Npb25faWQYDiABKAlIAYgBARIXCg9jbGVhbnVwX3Vua25vd24YDyABKAgSGQoRbGF1bmNoX2dlbmVyYXRpb24YECABKAQSIgoaZW5kX2FmdGVyX2RldGFjaGVkX3NlY29uZHMYESABKA0SHQoQaW5wdXRfZW5kX29mZnNldBgSIAEoBEgCiAEBEkkKDnByb2dyYW1fc3RhdHVzGBMgASgLMiwuY29kZXdpcmUudjEuRW52aXJvbm1lbnRTZXNzaW9uUHJvZ3JhbVN0YXR1c0gDiAEBQgwKCl9leGl0X2NvZGVCFAoSX3BhcmVudF9zZXNzaW9uX2lkQhMKEV9pbnB1dF9lbmRfb2Zmc2V0QhEKD19wcm9ncmFtX3N0YXR1cyKPAQodRW52aXJvbm1lbnRTZXNzaW9uT3V0cHV0Q2h1bmsSDgoGb2Zmc2V0GAEgASgEEhMKC25leHRfb2Zmc2V0GAIgASgEEjsKBnN0cmVhbRgDIAEoDjIrLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbk91dHB1dFN0cmVhbRIMCgRkYXRhGAQgASgMIvACChRMYXVuY2hTZXNzaW9uUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDwoHY29tbWFuZBgDIAMoCRITCgt3b3JraW5nX2RpchgEIAEoCRI8CgNlbnYYBSADKAsyKi5jb2Rld2lyZS52MS5MYXVuY2hTZXNzaW9uUmVxdWVzdC5FbnZFbnRyeUIDgAEBEgsKA3B0eRgGIAEoCBIMCgR0ZXJtGAcgASgJEg8KB2NvbHVtbnMYCCABKA0SDAoEcm93cxgJIAEoDRIMCgRuYW1lGAogASgJEh4KEXBhcmVudF9zZXNzaW9uX2lkGAsgASgJSACIAQESIgoaZW5kX2FmdGVyX2RldGFjaGVkX3NlY29uZHMYDCABKA0aKgoIRW52RW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUIUChJfcGFyZW50X3Nlc3Npb25faWQiSQoVTGF1bmNoU2Vzc2lvblJlc3BvbnNlEjAKB3Nlc3Npb24YASABKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iPQoTTGlzdFNlc3Npb25zUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkiSQoUTGlzdFNlc3Npb25zUmVzcG9uc2USMQoIc2Vzc2lvbnMYASADKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iTwoRR2V0U2Vzc2lvblJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhIKCnNlc3Npb25faWQYAyABKAkiRgoSR2V0U2Vzc2lvblJlc3BvbnNlEjAKB3Nlc3Npb24YASABKAsyHy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb24iUAoSU3RvcFNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJIkcKE1N0b3BTZXNzaW9uUmVzcG9uc2USMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiKbAQoVUmVzdGFydFNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEicKGmV4cGVjdGVkX2xhdW5jaF9nZW5lcmF0aW9uGAQgASgESACIAQFCHQobX2V4cGVjdGVkX2xhdW5jaF9nZW5lcmF0aW9uIkoKFlJlc3RhcnRTZXNzaW9uUmVzcG9uc2USMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiJjChdTZW5kU2Vzc2lvbklucHV0UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKc2Vzc2lvbl9pZBgDIAEoCRIMCgRkYXRhGAQgASgMIhoKGFNlbmRTZXNzaW9uSW5wdXRSZXNwb25zZSKQAQoYUmVhZFNlc3Npb25PdXRwdXRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEg4KBm9mZnNldBgEIAEoBBINCgVsaW1pdBgFIAEoBBIZChFhbGxvd19oaXN0b3J5X2dhcBgGIAEoCCKtAQoZUmVhZFNlc3Npb25PdXRwdXRSZXNwb25zZRI6CgZjaHVua3MYASADKAsyKi5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRDaHVuaxITCgtuZXh0X29mZnNldBgCIAEoBBILCgNlb2YYAyABKAgSHQoVcmV0YWluZWRfc3RhcnRfb2Zmc2V0GAQgASgEEhMKC2hpc3RvcnlfZ2FwGAUgASgIIpIBChFBdHRhY2hTZXNzaW9uT3BlbhIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKc2Vzc2lvbl9pZBgDIAEoCRIVCg1vdXRwdXRfb2Zmc2V0GAQgASgEEhQKDGlucHV0X3N0cmVhbRgFIAEoCRIUCgxpbnB1dF9vZmZzZXQYBiABKAQiNAoTQXR0YWNoU2Vzc2lvblJlc2l6ZRIPCgdjb2x1bW5zGAEgASgNEgwKBHJvd3MYAiABKA0iMgoSQXR0YWNoU2Vzc2lvbklucHV0EgwKBGRhdGEYASABKAwSDgoGb2Zmc2V0GAIgASgEIvMBChRBdHRhY2hTZXNzaW9uUmVxdWVzdBIuCgRvcGVuGAEgASgLMh4uY29kZXdpcmUudjEuQXR0YWNoU2Vzc2lvbk9wZW5IABIPCgVzdGRpbhgCIAEoDEgAEjIKBnJlc2l6ZRgDIAEoCzIgLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25SZXNpemVIABIoCgZkZXRhY2gYBCABKAsyFi5nb29nbGUucHJvdG9idWYuRW1wdHlIABIzCghzdGRpbl9hdBgFIAEoCzIfLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25JbnB1dEgAQgcKBWlucHV0IkcKE0F0dGFjaFNlc3Npb25TdGF0dXMSMAoHc2Vzc2lvbhgBIAEoCzIfLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbiJWChtFbnZpcm9ubWVudFNlc3Npb25PdXRwdXRHYXASGAoQcmVxdWVzdGVkX29mZnNldBgBIAEoBBIdChVyZXRhaW5lZF9zdGFydF9vZmZzZXQYAiABKAQi0wEKFUF0dGFjaFNlc3Npb25SZXNwb25zZRI8CgZvdXRwdXQYASABKAsyKi5jb2Rld2lyZS52MS5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRDaHVua0gAEjIKBnN0YXR1cxgCIAEoCzIgLmNvZGV3aXJlLnYxLkF0dGFjaFNlc3Npb25TdGF0dXNIABI/CgtoaXN0b3J5X2dhcBgDIAEoCzIoLmNvZGV3aXJlLnYxLkVudmlyb25tZW50U2Vzc2lvbk91dHB1dEdhcEgAQgcKBWV2ZW50KtkCChdFbnZpcm9ubWVudFNlc3Npb25TdGF0ZRIpCiVFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX1VOU1BFQ0lGSUVEEAASJgoiRU5WSVJPTk1FTlRfU0VTU0lPTl9TVEFURV9TVEFSVElORxABEiUKIUVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfUlVOTklORxACEiYKIkVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfU1RPUFBJTkcQAxIlCiFFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX1NUT1BQRUQQBBIkCiBFTlZJUk9OTUVOVF9TRVNTSU9OX1NUQVRFX0VYSVRFRBAFEiQKIEVOVklST05NRU5UX1NFU1NJT05fU1RBVEVfRkFJTEVEEAYSKQolRU5WSVJPTk1FTlRfU0VTU0lPTl9TVEFURV9JTlRFUlJVUFRFRBAHKtoBCh5FbnZpcm9ubWVudFNlc3Npb25PdXRwdXRTdHJlYW0SMQotRU5WSVJPTk1FTlRfU0VTU0lPTl9PVVRQVVRfU1RSRUFNX1VOU1BFQ0lGSUVEEAASLAooRU5WSVJPTk1FTlRfU0VTU0lPTl9PVVRQVVRfU1RSRUFNX1NURE9VVBABEiwKKEVOVklST05NRU5UX1NFU1NJT05fT1VUUFVUX1NUUkVBTV9TVERFUlIQAhIpCiVFTlZJUk9OTUVOVF9TRVNTSU9OX09VVFBVVF9TVFJFQU1fUFRZEAMq5gIKJEVudmlyb25tZW50U2Vzc2lvblByb2dyYW1TdGF0dXNTdGF0ZRI4CjRFTlZJUk9OTUVOVF9TRVNTSU9OX1BST0dSQU1fU1RBVFVTX1NUQVRFX1VOU1BFQ0lGSUVEEAASMQotRU5WSVJPTk1FTlRfU0VTU0lPTl9QUk9HUkFNX1NUQVRVU19TVEFURV9JRExFEAESNAowRU5WSVJPTk1FTlRfU0VTU0lPTl9QUk9HUkFNX1NUQVRVU19TVEFURV9XT1JLSU5HEAISNAowRU5WSVJPTk1FTlRfU0VTU0lPTl9QUk9HUkFNX1NUQVRVU19TVEFURV9CTE9DS0VEEAMSMQotRU5WSVJPTk1FTlRfU0VTU0lPTl9QUk9HUkFNX1NUQVRVU19TVEFURV9ET05FEAQSMgouRU5WSVJPTk1FTlRfU0VTU0lPTl9QUk9HUkFNX1NUQVRVU19TVEFURV9FUlJPUhAFMvQFChlFbnZpcm9ubWVudFNlc3Npb25TZXJ2aWNlElYKDUxhdW5jaFNlc3Npb24SIS5jb2Rld2lyZS52MS5MYXVuY2hTZXNzaW9uUmVxdWVzdBoiLmNvZGV3aXJlLnYxLkxhdW5jaFNlc3Npb25SZXNwb25zZRJYCgxMaXN0U2Vzc2lvbnMSIC5jb2Rld2lyZS52MS5MaXN0U2Vzc2lvbnNSZXF1ZXN0GiEuY29kZXdpcmUudjEuTGlzdFNlc3Npb25zUmVzcG9uc2UiA5ACARJSCgpHZXRTZXNzaW9uEh4uY29kZXdpcmUudjEuR2V0U2Vzc2lvblJlcXVlc3QaHy5jb2Rld2lyZS52MS5HZXRTZXNzaW9uUmVzcG9uc2UiA5ACARJQCgtTdG9wU2Vzc2lvbhIfLmNvZGV3aXJlLnYxLlN0b3BTZXNzaW9uUmVxdWVzdBogLmNvZGV3aXJlLnYxLlN0b3BTZXNzaW9uUmVzcG9uc2USWQoOUmVzdGFydFNlc3Npb24SIi5jb2Rld2lyZS52MS5SZXN0YXJ0U2Vzc2lvblJlcXVlc3QaIy5jb2Rld2lyZS52MS5SZXN0YXJ0U2Vzc2lvblJlc3BvbnNlEl8KEFNlbmRTZXNzaW9uSW5wdXQSJC5jb2Rld2lyZS52MS5TZW5kU2Vzc2lvbklucHV0UmVxdWVzdBolLmNvZGV3aXJlLnYxLlNlbmRTZXNzaW9uSW5wdXRSZXNwb25zZRJnChFSZWFkU2Vzc2lvbk91dHB1dBIlLmNvZGV3aXJlLnYxLlJlYWRTZXNzaW9uT3V0cHV0UmVxdWVzdBomLmNvZGV3aXJlLnYxLlJlYWRTZXNzaW9uT3V0cHV0UmVzcG9uc2UiA5ACARJaCg1BdHRhY2hTZXNzaW9uEiEuY29kZXdpcmUudjEuQXR0YWNoU2Vzc2lvblJlcXVlc3QaIi5jb2Rld2lyZS52MS5BdHRhY2hTZXNzaW9uUmVzcG9uc2UoATABQroBCg9jb20uY29kZXdpcmUudjFCF0Vudmlyb25tZW50U2Vzc2lvblByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_empty, file_google_protobuf_timestamp]);
+
+/**
+ * Sanitized OSC 7501 Program Status Protocol report from a live PTY (#7039).
+ *
+ * @generated from message codewire.v1.EnvironmentSessionProgramStatus
+ */
+export type EnvironmentSessionProgramStatus = Message<"codewire.v1.EnvironmentSessionProgramStatus"> & {
+  /**
+   * @generated from field: codewire.v1.EnvironmentSessionProgramStatusState state = 1;
+   */
+  state: EnvironmentSessionProgramStatusState;
+
+  /**
+   * @generated from field: string app = 2;
+   */
+  app: string;
+
+  /**
+   * @generated from field: string kind = 3;
+   */
+  kind: string;
+
+  /**
+   * @generated from field: string title = 4;
+   */
+  title: string;
+
+  /**
+   * @generated from field: string message = 5;
+   */
+  message: string;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp updated_at = 6;
+   */
+  updatedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.EnvironmentSessionProgramStatus.
+ * Use `create(EnvironmentSessionProgramStatusSchema)` to create a new message.
+ */
+export const EnvironmentSessionProgramStatusSchema: GenMessage<EnvironmentSessionProgramStatus> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_environment_session, 0);
 
 /**
  * EnvironmentSession is the published durable-session record. session_id is
@@ -126,6 +170,13 @@ export type EnvironmentSession = Message<"codewire.v1.EnvironmentSession"> & {
    * @generated from field: optional uint64 input_end_offset = 18;
    */
   inputEndOffset?: bigint | undefined;
+
+  /**
+   * Latest sanitized OSC 7501 program status reported by the live PTY, if any.
+   *
+   * @generated from field: optional codewire.v1.EnvironmentSessionProgramStatus program_status = 19;
+   */
+  programStatus?: EnvironmentSessionProgramStatus | undefined;
 };
 
 /**
@@ -133,7 +184,7 @@ export type EnvironmentSession = Message<"codewire.v1.EnvironmentSession"> & {
  * Use `create(EnvironmentSessionSchema)` to create a new message.
  */
 export const EnvironmentSessionSchema: GenMessage<EnvironmentSession> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 0);
+  messageDesc(file_codewire_v1_environment_session, 1);
 
 /**
  * Output offsets are absolute byte positions over the ordered output sequence.
@@ -168,7 +219,7 @@ export type EnvironmentSessionOutputChunk = Message<"codewire.v1.EnvironmentSess
  * Use `create(EnvironmentSessionOutputChunkSchema)` to create a new message.
  */
 export const EnvironmentSessionOutputChunkSchema: GenMessage<EnvironmentSessionOutputChunk> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 1);
+  messageDesc(file_codewire_v1_environment_session, 2);
 
 /**
  * @generated from message codewire.v1.LaunchSessionRequest
@@ -250,7 +301,7 @@ export type LaunchSessionRequest = Message<"codewire.v1.LaunchSessionRequest"> &
  * Use `create(LaunchSessionRequestSchema)` to create a new message.
  */
 export const LaunchSessionRequestSchema: GenMessage<LaunchSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 2);
+  messageDesc(file_codewire_v1_environment_session, 3);
 
 /**
  * @generated from message codewire.v1.LaunchSessionResponse
@@ -267,7 +318,7 @@ export type LaunchSessionResponse = Message<"codewire.v1.LaunchSessionResponse">
  * Use `create(LaunchSessionResponseSchema)` to create a new message.
  */
 export const LaunchSessionResponseSchema: GenMessage<LaunchSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 3);
+  messageDesc(file_codewire_v1_environment_session, 4);
 
 /**
  * @generated from message codewire.v1.ListSessionsRequest
@@ -289,7 +340,7 @@ export type ListSessionsRequest = Message<"codewire.v1.ListSessionsRequest"> & {
  * Use `create(ListSessionsRequestSchema)` to create a new message.
  */
 export const ListSessionsRequestSchema: GenMessage<ListSessionsRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 4);
+  messageDesc(file_codewire_v1_environment_session, 5);
 
 /**
  * @generated from message codewire.v1.ListSessionsResponse
@@ -306,7 +357,7 @@ export type ListSessionsResponse = Message<"codewire.v1.ListSessionsResponse"> &
  * Use `create(ListSessionsResponseSchema)` to create a new message.
  */
 export const ListSessionsResponseSchema: GenMessage<ListSessionsResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 5);
+  messageDesc(file_codewire_v1_environment_session, 6);
 
 /**
  * @generated from message codewire.v1.GetSessionRequest
@@ -333,7 +384,7 @@ export type GetSessionRequest = Message<"codewire.v1.GetSessionRequest"> & {
  * Use `create(GetSessionRequestSchema)` to create a new message.
  */
 export const GetSessionRequestSchema: GenMessage<GetSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 6);
+  messageDesc(file_codewire_v1_environment_session, 7);
 
 /**
  * @generated from message codewire.v1.GetSessionResponse
@@ -350,7 +401,7 @@ export type GetSessionResponse = Message<"codewire.v1.GetSessionResponse"> & {
  * Use `create(GetSessionResponseSchema)` to create a new message.
  */
 export const GetSessionResponseSchema: GenMessage<GetSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 7);
+  messageDesc(file_codewire_v1_environment_session, 8);
 
 /**
  * @generated from message codewire.v1.StopSessionRequest
@@ -377,7 +428,7 @@ export type StopSessionRequest = Message<"codewire.v1.StopSessionRequest"> & {
  * Use `create(StopSessionRequestSchema)` to create a new message.
  */
 export const StopSessionRequestSchema: GenMessage<StopSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 8);
+  messageDesc(file_codewire_v1_environment_session, 9);
 
 /**
  * @generated from message codewire.v1.StopSessionResponse
@@ -394,7 +445,7 @@ export type StopSessionResponse = Message<"codewire.v1.StopSessionResponse"> & {
  * Use `create(StopSessionResponseSchema)` to create a new message.
  */
 export const StopSessionResponseSchema: GenMessage<StopSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 9);
+  messageDesc(file_codewire_v1_environment_session, 10);
 
 /**
  * @generated from message codewire.v1.RestartSessionRequest
@@ -428,7 +479,7 @@ export type RestartSessionRequest = Message<"codewire.v1.RestartSessionRequest">
  * Use `create(RestartSessionRequestSchema)` to create a new message.
  */
 export const RestartSessionRequestSchema: GenMessage<RestartSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 10);
+  messageDesc(file_codewire_v1_environment_session, 11);
 
 /**
  * @generated from message codewire.v1.RestartSessionResponse
@@ -445,7 +496,7 @@ export type RestartSessionResponse = Message<"codewire.v1.RestartSessionResponse
  * Use `create(RestartSessionResponseSchema)` to create a new message.
  */
 export const RestartSessionResponseSchema: GenMessage<RestartSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 11);
+  messageDesc(file_codewire_v1_environment_session, 12);
 
 /**
  * @generated from message codewire.v1.SendSessionInputRequest
@@ -479,7 +530,7 @@ export type SendSessionInputRequest = Message<"codewire.v1.SendSessionInputReque
  * Use `create(SendSessionInputRequestSchema)` to create a new message.
  */
 export const SendSessionInputRequestSchema: GenMessage<SendSessionInputRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 12);
+  messageDesc(file_codewire_v1_environment_session, 13);
 
 /**
  * @generated from message codewire.v1.SendSessionInputResponse
@@ -492,7 +543,7 @@ export type SendSessionInputResponse = Message<"codewire.v1.SendSessionInputResp
  * Use `create(SendSessionInputResponseSchema)` to create a new message.
  */
 export const SendSessionInputResponseSchema: GenMessage<SendSessionInputResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 13);
+  messageDesc(file_codewire_v1_environment_session, 14);
 
 /**
  * @generated from message codewire.v1.ReadSessionOutputRequest
@@ -536,7 +587,7 @@ export type ReadSessionOutputRequest = Message<"codewire.v1.ReadSessionOutputReq
  * Use `create(ReadSessionOutputRequestSchema)` to create a new message.
  */
 export const ReadSessionOutputRequestSchema: GenMessage<ReadSessionOutputRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 14);
+  messageDesc(file_codewire_v1_environment_session, 15);
 
 /**
  * @generated from message codewire.v1.ReadSessionOutputResponse
@@ -575,7 +626,7 @@ export type ReadSessionOutputResponse = Message<"codewire.v1.ReadSessionOutputRe
  * Use `create(ReadSessionOutputResponseSchema)` to create a new message.
  */
 export const ReadSessionOutputResponseSchema: GenMessage<ReadSessionOutputResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 15);
+  messageDesc(file_codewire_v1_environment_session, 16);
 
 /**
  * AttachSessionOpen must be the first frame in an attach stream.
@@ -628,7 +679,7 @@ export type AttachSessionOpen = Message<"codewire.v1.AttachSessionOpen"> & {
  * Use `create(AttachSessionOpenSchema)` to create a new message.
  */
 export const AttachSessionOpenSchema: GenMessage<AttachSessionOpen> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 16);
+  messageDesc(file_codewire_v1_environment_session, 17);
 
 /**
  * @generated from message codewire.v1.AttachSessionResize
@@ -650,7 +701,7 @@ export type AttachSessionResize = Message<"codewire.v1.AttachSessionResize"> & {
  * Use `create(AttachSessionResizeSchema)` to create a new message.
  */
 export const AttachSessionResizeSchema: GenMessage<AttachSessionResize> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 17);
+  messageDesc(file_codewire_v1_environment_session, 18);
 
 /**
  * Input at a position in the client's input stream. The server writes only
@@ -675,7 +726,7 @@ export type AttachSessionInput = Message<"codewire.v1.AttachSessionInput"> & {
  * Use `create(AttachSessionInputSchema)` to create a new message.
  */
 export const AttachSessionInputSchema: GenMessage<AttachSessionInput> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 18);
+  messageDesc(file_codewire_v1_environment_session, 19);
 
 /**
  * @generated from message codewire.v1.AttachSessionRequest
@@ -724,7 +775,7 @@ export type AttachSessionRequest = Message<"codewire.v1.AttachSessionRequest"> &
  * Use `create(AttachSessionRequestSchema)` to create a new message.
  */
 export const AttachSessionRequestSchema: GenMessage<AttachSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 19);
+  messageDesc(file_codewire_v1_environment_session, 20);
 
 /**
  * @generated from message codewire.v1.AttachSessionStatus
@@ -741,7 +792,7 @@ export type AttachSessionStatus = Message<"codewire.v1.AttachSessionStatus"> & {
  * Use `create(AttachSessionStatusSchema)` to create a new message.
  */
 export const AttachSessionStatusSchema: GenMessage<AttachSessionStatus> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 20);
+  messageDesc(file_codewire_v1_environment_session, 21);
 
 /**
  * Sent before replay when a requested cursor is older than retained history.
@@ -765,7 +816,7 @@ export type EnvironmentSessionOutputGap = Message<"codewire.v1.EnvironmentSessio
  * Use `create(EnvironmentSessionOutputGapSchema)` to create a new message.
  */
 export const EnvironmentSessionOutputGapSchema: GenMessage<EnvironmentSessionOutputGap> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 21);
+  messageDesc(file_codewire_v1_environment_session, 22);
 
 /**
  * @generated from message codewire.v1.AttachSessionResponse
@@ -800,7 +851,7 @@ export type AttachSessionResponse = Message<"codewire.v1.AttachSessionResponse">
  * Use `create(AttachSessionResponseSchema)` to create a new message.
  */
 export const AttachSessionResponseSchema: GenMessage<AttachSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_environment_session, 22);
+  messageDesc(file_codewire_v1_environment_session, 23);
 
 /**
  * @generated from enum codewire.v1.EnvironmentSessionState
@@ -883,6 +934,47 @@ export enum EnvironmentSessionOutputStream {
  */
 export const EnvironmentSessionOutputStreamSchema: GenEnum<EnvironmentSessionOutputStream> = /*@__PURE__*/
   enumDesc(file_codewire_v1_environment_session, 1);
+
+/**
+ * @generated from enum codewire.v1.EnvironmentSessionProgramStatusState
+ */
+export enum EnvironmentSessionProgramStatusState {
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_IDLE = 1;
+   */
+  IDLE = 1,
+
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_WORKING = 2;
+   */
+  WORKING = 2,
+
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_BLOCKED = 3;
+   */
+  BLOCKED = 3,
+
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_DONE = 4;
+   */
+  DONE = 4,
+
+  /**
+   * @generated from enum value: ENVIRONMENT_SESSION_PROGRAM_STATUS_STATE_ERROR = 5;
+   */
+  ERROR = 5,
+}
+
+/**
+ * Describes the enum codewire.v1.EnvironmentSessionProgramStatusState.
+ */
+export const EnvironmentSessionProgramStatusStateSchema: GenEnum<EnvironmentSessionProgramStatusState> = /*@__PURE__*/
+  enumDesc(file_codewire_v1_environment_session, 2);
 
 /**
  * EnvironmentSessionService owns durable command and PTY sessions within a

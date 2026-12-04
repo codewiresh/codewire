@@ -36,6 +36,9 @@ pub(crate) const CREDIT_CHANGES_CHANNEL: &str = "credit_changes";
 /// A Sandbox's audit log changed (#6189); `org:environment`, sent by the
 /// audit log's writer.
 pub(crate) const AUDIT_CHANGES_CHANNEL: &str = "audit_changes";
+/// A Sandbox's sessions or OSC 7501 program status changed (#7039);
+/// `org:environment`, sent by session mutations and status transitions.
+pub(crate) const SESSION_CHANGES_CHANNEL: &str = "session_changes";
 /// Watches one account may hold at once in this process: about one per open
 /// signed-in tab.
 pub const MAX_WATCHES_PER_ACCOUNT: usize = 16;
@@ -73,6 +76,10 @@ pub(crate) enum LiveSignal {
         org: Arc<str>,
         environment: Arc<str>,
     },
+    Session {
+        org: Arc<str>,
+        environment: Arc<str>,
+    },
     /// Notices may have been missed while the listener was not listening.
     Resync,
 }
@@ -83,6 +90,7 @@ impl LiveSignal {
             Self::Sandbox { org, .. }
             | Self::Resize { org, .. }
             | Self::Audit { org, .. }
+            | Self::Session { org, .. }
             | Self::Credit { org } => Some(org),
             Self::Resync => None,
         }
@@ -95,7 +103,10 @@ impl LiveSignal {
             CREDIT_CHANGES_CHANNEL => valid_id(payload).then(|| Self::Credit {
                 org: payload.into(),
             }),
-            ENVIRONMENT_CHANGES_CHANNEL | RESIZE_CHANGES_CHANNEL | AUDIT_CHANGES_CHANNEL => {
+            ENVIRONMENT_CHANGES_CHANNEL
+            | RESIZE_CHANGES_CHANNEL
+            | AUDIT_CHANGES_CHANNEL
+            | SESSION_CHANGES_CHANNEL => {
                 let (org, environment) = payload.split_once(':')?;
                 if !valid_id(org) || !valid_id(environment) {
                     return None;
@@ -104,6 +115,7 @@ impl LiveSignal {
                 Some(match channel {
                     RESIZE_CHANGES_CHANNEL => Self::Resize { org, environment },
                     AUDIT_CHANGES_CHANNEL => Self::Audit { org, environment },
+                    SESSION_CHANGES_CHANNEL => Self::Session { org, environment },
                     _ => Self::Sandbox { org, environment },
                 })
             }
@@ -139,6 +151,10 @@ pub(crate) enum LiveEvent {
         org: Arc<str>,
         environment: Arc<str>,
     },
+    Session {
+        org: Arc<str>,
+        environment: Arc<str>,
+    },
 }
 
 /// Whose notices a watch passes on: its caller's organizations, and whose
@@ -166,7 +182,7 @@ impl Audience {
     fn passes(&self, signal: &LiveSignal) -> bool {
         match signal {
             LiveSignal::Resync => true,
-            LiveSignal::Audit { org, environment } => {
+            LiveSignal::Audit { org, environment } | LiveSignal::Session { org, environment } => {
                 self.organizations.contains(&**org)
                     && (self.audit_organizations.contains(&**org)
                         || self.audit_environments.contains(&**environment))
@@ -314,6 +330,7 @@ async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Res
             RESIZE_CHANGES_CHANNEL,
             CREDIT_CHANGES_CHANNEL,
             AUDIT_CHANGES_CHANNEL,
+            SESSION_CHANGES_CHANNEL,
         ])
         .await?;
     notifications.resync();
@@ -442,6 +459,7 @@ pub(crate) fn start_live_watch(
                             LiveSignal::Resize { org, environment } => LiveEvent::Resize { org, environment },
                             LiveSignal::Credit { org } => LiveEvent::Credit { org },
                             LiveSignal::Audit { org, environment } => LiveEvent::Audit { org, environment },
+                            LiveSignal::Session { org, environment } => LiveEvent::Session { org, environment },
                             LiveSignal::Resync => LiveEvent::Resync,
                         }
                     }
@@ -467,6 +485,23 @@ pub(crate) fn start_live_watch(
         }
     });
     rx
+}
+
+/// Publishes an identifier-only `session_changes` notice across orchestration
+/// replicas (best effort; a watch always resyncs on reconnect).
+pub(crate) async fn notify_session_changed(pool: &PgPool, org_id: &str, environment_id: &str) {
+    if !valid_id(org_id) || !valid_id(environment_id) {
+        return;
+    }
+    let payload = format!("{org_id}:{environment_id}");
+    if let Err(error) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(SESSION_CHANGES_CHANNEL)
+        .bind(&payload)
+        .execute(pool)
+        .await
+    {
+        tracing::debug!(error = %error, "failed to publish session_changes live notice");
+    }
 }
 
 #[cfg(test)]
