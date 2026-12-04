@@ -653,11 +653,11 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   });
   await stage(`create-github-${width}`, async () => {
     const picker = await openRepositoryPicker(page);
-    await expect(github.getByRole("heading", { name: "From GitHub", exact: true })).toBeVisible();
-    await expect(github.locator("[data-github-connection-status]")).toBeVisible();
-    await expect(github.getByRole("searchbox", { name: "Search GitHub" })).toBeVisible();
+    await expect(github.locator("[data-github-connection-status]")).toBeAttached();
+    await expect(github.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true })).toBeVisible();
+    await expect(picker.locator("input")).toHaveCount(1);
     await expect(github.locator("[data-github-setup-link]")).toHaveText(/^(Connect GitHub|Reconnect GitHub|Manage GitHub connection|Connected as @.+)$/);
-    await expect(picker.getByLabel("Repository URL", { exact: true })).toBeVisible();
+    expect(await picker.evaluate((node) => getComputedStyle(node).overflowY)).toBe("hidden");
     await fits(page, github);
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-sandbox-repository-picker]")).toBeHidden();

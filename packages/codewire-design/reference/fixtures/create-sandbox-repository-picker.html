@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Create Sandbox fixture, Add repository popover</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/environments.css">
+    <script src="../../dashboard.js" defer></script>
+    <script src="../../bash-editor.js" defer></script>
+    <script src="../../environments.js" defer></script>
+    <script src="../../sandbox-settings.js" defer></script>
+  </head>
+  <body class="cw-body" data-dashboard-app data-drawer-open>
+    <main>
+      <a href="index.html" class="cw-muted">← Fixtures</a>
+      <h1>Inventory beneath the sheet</h1>
+      <a href="create-sandbox-repository-picker.html" class="cw-button" data-drawer-trigger>Create Sandbox</a>
+    </main>
+    <div class="cw-drawer-layer" data-drawer data-create-url="/reference/fixtures/create-sandbox-repository-picker.html" data-close-url="/reference/fixtures/index.html" data-open="true">
+      <div class="cw-drawer-backdrop" data-drawer-close></div>
+      <section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel>
+        <header class="cw-drawer-header">
+          <div class="cw-create-title-row">
+            <button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+            <h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>
+            <a class="cw-icon-button" href="index.html" data-drawer-close aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+          </div>
+        </header>
+        <form class="cw-environment-form" autocomplete="off" data-environment-form data-dirty-guard data-create-draft-actor="11111111111140008000000000000001" data-create-draft-organization="6bf8d155e84c4fc5b479b17022fe41dd" data-create-draft-id="00000000-0000-4000-8000-000000000003" data-create-draft-exact="false" data-create-draft-return="" data-create-draft-fresh="true" data-create-draft-restored="false" data-create-draft-url="/fixture/_fragments/create-draft" data-create-options-loading="false" data-create-options-url="/fixture/_fragments/create-options">
+          <input type="hidden" name="_csrf" value="synthetic-csrf">
+          <input type="hidden" name="creation_draft" value="00000000-0000-4000-8000-000000000003">
+          <div class="cw-drawer-body">
+            <div data-create-credit hidden></div>
+            <div class="cw-field" data-sandbox-primary>
+              <label class="cw-label" for="environment-name">Name</label>
+              <div class="cw-input-group"><input class="cw-input" id="environment-name" name="name" value="amber-cedar" maxlength="128" placeholder="Sandbox name" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-refresh"/></svg></button></div>
+            </div>
+            <div class="cw-field" data-create-preset data-sandbox-primary>
+              <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="index.html">Manage presets</a></div>
+              <select class="cw-select" id="environment-preset" name="preset_id"><option value="">No preset</option></select>
+            </div>
+            <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom resources and repositories">
+              <div class="cw-sandbox-overview" data-sandbox-overview>
+                <div class="cw-sandbox-preset-divider" aria-hidden="true">or</div>
+                <section class="cw-sandbox-inline" data-create-resources aria-labelledby="create-resources-title">
+                  <div class="cw-create-panel-heading"><h3 id="create-resources-title">Resources and lifetime</h3></div>
+                  <div class="cw-create-resources">
+                    <div class="cw-field"><label class="cw-label" for="environment-cpu">CPU</label><select class="cw-select cw-select--small" id="environment-cpu" name="cpu"><option value="2000" selected>2 vCPU</option></select></div>
+                    <div class="cw-field"><label class="cw-label" for="environment-memory">Memory</label><select class="cw-select cw-select--small" id="environment-memory" name="memory"><option value="8192" selected>8 GiB</option></select></div>
+                    <div class="cw-field"><label class="cw-label" for="environment-disk">Disk</label><select class="cw-select cw-select--small" id="environment-disk" name="disk"><option value="120" selected>120 GiB</option></select></div>
+                    <div class="cw-field"><label class="cw-label" for="environment-ttl">Delete after</label><input class="cw-input cw-input--small" id="environment-ttl" name="ttl" value="" placeholder="Not scheduled" data-ttl-input></div>
+                  </div>
+                </section>
+                <section class="cw-sandbox-inline" aria-labelledby="create-repositories-title">
+                  <div class="cw-create-section-label cw-sandbox-repository-heading"><h3 id="create-repositories-title">Repositories</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hidden data-sandbox-repository-open popovertarget="sandbox-repository-picker"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add repository</span></button><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>Add repository by URL</button></div>
+                  <div class="cw-sandbox-repository-picker" id="sandbox-repository-picker" data-sandbox-repository-picker>
+                    <section class="cw-github-browser" aria-labelledby="github-browser-title" data-github-browser data-github-state="connected" data-github-account="synthetic-user" data-repositories-url="/fixture/_fragments/github-repositories">
+                      <h4 id="github-browser-title" class="cw-sr-only">From GitHub</h4>
+                      <p class="cw-sr-only" data-github-connection-status role="status"></p>
+                      <div class="cw-field"><label class="cw-sr-only" for="github-repository-filter">Search GitHub or paste a Git URL</label><input id="github-repository-filter" class="cw-input" type="search" placeholder="Search GitHub or paste a Git URL" autocomplete="off" spellcheck="false" data-github-filter data-sandbox-pasted-repository></div>
+                      <div class="cw-github-results-scroll" data-github-scroll><section id="github-repository-results" aria-label="Repositories available through this connection" data-github-results><section aria-label="GitHub repository results" data-github-results-page><ul class="cw-github-repository-list"><li><button class="cw-row-button" type="button" data-select-github-repository data-repository-url="https://github.com/codewiresh/codewire.git" data-repository-branch="main" data-repository-name="codewiresh/codewire" data-repository-private="true"><span class="cw-github-repository-copy"><span class="cw-sr-only" data-github-repository-verb>Add</span> <strong>codewiresh/codewire</strong> <span class="cw-github-repository-badges"><span class="cw-badge" data-tone="purple">Private</span></span></span><span class="cw-github-repository-action" aria-hidden="true" data-github-repository-action>+ Add</span></button></li><li><button class="cw-row-button" type="button" data-select-github-repository data-repository-url="https://github.com/codewiresh/docs.git" data-repository-branch="main" data-repository-name="codewiresh/docs" data-repository-private="false"><span class="cw-github-repository-copy"><span class="cw-sr-only" data-github-repository-verb>Add</span> <strong>codewiresh/docs</strong> <span class="cw-github-repository-badges"><span class="cw-badge" data-visibility="public">Public</span></span></span><span class="cw-github-repository-action" aria-hidden="true" data-github-repository-action>+ Add</span></button></li><li><button class="cw-row-button" type="button" data-select-github-repository data-repository-url="https://github.com/codewiresh/examples.git" data-repository-branch="main" data-repository-name="codewiresh/examples" data-repository-private="false"><span class="cw-github-repository-copy"><span class="cw-sr-only" data-github-repository-verb>Add</span> <strong>codewiresh/examples</strong> <span class="cw-github-repository-badges"><span class="cw-badge" data-visibility="public">Public</span></span></span><span class="cw-github-repository-action" aria-hidden="true" data-github-repository-action>+ Add</span></button></li><li><button class="cw-row-button" type="button" data-select-github-repository data-repository-url="https://github.com/codewiresh/website-2019.git" data-repository-branch="main" data-repository-name="codewiresh/website-2019" data-repository-private="false"><span class="cw-github-repository-copy"><span class="cw-sr-only" data-github-repository-verb>Add</span> <strong>codewiresh/website-2019</strong> <span class="cw-github-repository-badges"><span class="cw-badge" data-visibility="public">Public</span> <span class="cw-badge" data-tone="warning">Archived</span></span></span><span class="cw-github-repository-action" aria-hidden="true" data-github-repository-action>+ Add</span></button></li></ul></section></section><ul class="cw-github-repository-list" aria-hidden="true" data-github-placeholder hidden><li class="cw-row-skeleton"><span class="cw-skeleton"></span><span class="cw-skeleton"></span></li><li class="cw-row-skeleton"><span class="cw-skeleton"></span><span class="cw-skeleton"></span></li><li class="cw-row-skeleton"><span class="cw-skeleton"></span><span class="cw-skeleton"></span></li><li class="cw-row-skeleton"><span class="cw-skeleton"></span><span class="cw-skeleton"></span></li></ul></div>
+                      <button class="cw-button cw-button--outline cw-button--small" type="button" data-add-repository data-sandbox-add-url hidden>Add URL</button>
+                      <div class="cw-github-status"><span class="cw-spinner" aria-hidden="true" data-github-spinner hidden></span><p class="cw-field-help" role="status" data-github-status></p></div>
+                      <p class="cw-field-help" hidden data-github-filter-empty>No matching GitHub repositories. Missing an organization? Use Configure GitHub access, or paste a Git URL.</p>
+                      <p class="cw-field-help" hidden data-github-repository-limit>This Sandbox has the most repositories it can take (108). Remove one to add another.</p>
+                      <div class="cw-github-browser-actions"><button class="cw-button cw-button--outline cw-button--small" type="button" data-github-retry hidden>Retry</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-github-next hidden>Load more</button></div>
+                      <div class="cw-github-browser-footer" data-github-footer><a href="settings-credentials.html?creation_draft=00000000-0000-4000-8000-000000000003" data-github-setup-link data-create-draft-setup>Manage GitHub connection</a><div class="cw-github-browser-footer-actions" data-github-connected-actions><a class="cw-text-action cw-github-access-link" href="https://github.com/apps/codewire-fixture/installations/new" target="_blank" rel="noopener noreferrer" data-github-access-link><span>Configure GitHub access</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a><button class="cw-icon-button" type="button" data-github-refresh aria-label="Refresh GitHub repositories" title="Refresh GitHub repositories"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-refresh"/></svg></button></div></div>
+                    </section>
+                  </div>
+                  <div class="cw-manual-repositories cw-sandbox-list-box" data-manual-repositories>
+                    <div class="cw-stack" data-repository-rows data-repository-limit="108"></div>
+                    <p class="cw-empty-inline" data-sandbox-repositories-empty>No repositories selected.</p>
+                    <div class="cw-manual-actions" hidden><button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add another URL</span></button></div>
+                  </div>
+                </section>
+              </div>
+            </fieldset>
+            <div class="cw-create-stack" data-create-optional-options data-sandbox-primary><input type="hidden" name="isolation_tier" value="standard"></div>
+            <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image, runtime, network and ports">
+              <div class="cw-sandbox-overview" data-sandbox-overview>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image"><span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime"><span class="cw-sandbox-section-name">Runtime commands</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="network"><span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports"><span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>No preview ports</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+              </div>
+              <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
+                <div class="cw-field-label-row"><label class="cw-label" for="environment-image">Workspace image</label><span class="cw-badge" data-tone="info">Coming soon</span></div>
+                <input type="hidden" name="image" value="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000">
+                <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><input id="environment-image" value="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" placeholder="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" disabled data-advanced-image></div></div>
+                <datalist id="workspace-image-options" data-create-image-options></datalist>
+                <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
+              </section>
+              <details class="cw-create-panel cw-runtime-options cw-create-disclosure cw-disclosure" data-create-runtime data-sandbox-detail="runtime">
+                <summary>Runtime commands</summary>
+                <div class="cw-runtime-fields"><div class="cw-field"><label class="cw-label" for="install-command">Install command</label><input class="cw-input cw-mono" id="install-command" name="install_command"></div><div class="cw-field"><label class="cw-label" for="startup-script">Startup script</label><textarea class="cw-textarea cw-mono" id="startup-script" name="startup_script" rows="4" data-sandbox-bash></textarea></div></div>
+              </details>
+              <section class="cw-sandbox-inline" data-sandbox-detail="network" aria-label="Network policy">
+                <div class="cw-field"><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Hosted default</span></span><input class="cw-radio" type="radio" name="network_policy" value="" checked></label></div>
+              </section>
+              <section class="cw-sandbox-inline" data-sandbox-detail="ports" aria-labelledby="ports-title">
+                <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title" data-sandbox-detail-heading>Ports</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add</span></button></header>
+                <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows><li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li></ul>
+              </section>
+            </fieldset>
+            <div class="cw-create-draft-tools" data-sandbox-primary><button class="cw-button cw-button--outline" type="button" data-restore-create-draft hidden>Restore saved draft</button><p class="cw-field-help" data-create-draft-status></p></div>
+          </div>
+          <footer class="cw-drawer-footer" data-create-footer><button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create Sandbox</span><span class="cw-submit-busy">Creating…</span></button></footer>
+        </form>
+      </section>
+    </div>
+    <template data-repository-template><div class="cw-field-row cw-repository-row" data-repository-row><div class="cw-field"><label class="cw-label">Repository URL</label><input class="cw-input" data-name-prefix="repo_url_" type="url" placeholder="https://github.com/owner/repo"></div><div class="cw-field"><label class="cw-label">Branch</label><input class="cw-input cw-mono" data-name-prefix="repo_branch_" placeholder="main"></div><div class="cw-field"><label class="cw-label">Mount path</label><label class="cw-workspace-mount cw-input-group cw-mono"><span aria-hidden="true">/workspace/</span><input class="cw-input cw-mono" data-name-prefix="repo_mount_" placeholder="repo"></label></div><button class="cw-icon-button" type="button" data-remove-repository aria-label="Remove repository"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></div></template>
+    <template id="bash-editor-template"><div class="cw-bash-editor"><div class="cw-bash-toolbar"><span class="cw-badge">Bash</span><div class="cw-bash-actions"><input type="file" accept=".bash,.sh,text/plain" data-bash-editor-file aria-label="Choose Bash script" hidden><button type="button" class="cw-button cw-button--ghost cw-button--small" data-choose-bash-file>Choose file</button><button type="button" class="cw-icon-button" data-copy-bash disabled><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></button></div></div><div class="cw-bash-rows"><div class="cw-bash-gutter" aria-hidden="true"><pre class="cw-bash-numbers"></pre></div></div><div class="cw-bash-footer"><span>Files up to 64 KB</span><span data-bash-editor-feedback role="status"></span></div></div></template>
+  </body>
+</html>

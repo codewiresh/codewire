@@ -842,17 +842,7 @@ requires confirmation.
 The [Sandbox settings journey](docs/journeys/sandbox-settings.md) walks both
 flows with a real Sandbox.
 
-In Create Sandbox's **Add repository** popover, a connected GitHub account shows
-`Connected as @<handle>` beside **Configure GitHub access** (opening the
-Codewire GitHub App installation page in a new tab so the user can install
-Codewire on another organization or add repositories) and a **Refresh** control
-that reloads the repository list (and refreshes once when the tab regains focus
-after clicking **Configure GitHub access**). In Settings → Credentials, the
-**Add credential** dialog keeps the GitHub action button and labels it
-`Connected as @<handle>` when GitHub is already connected; clicking it opens
-the **GitHub connection** dialog with **Configure GitHub access**,
-**Reconnect**, and **Disconnect**. The connected GitHub row's actions menu also
-offers **Configure GitHub access** directly (#6950).
+In Create Sandbox's **Add repository** popover, one unified input (`Search GitHub or paste a Git URL`) searches accessible GitHub repositories or accepts a pasted Git URL (revealing **Add URL** only when a URL is entered). The popover uses one borderless scrollable list with no outer scrollbar, omits redundant `Public` badges, `+ Add` labels, and `Load more` buttons (loading additional pages on scroll), and pins the GitHub footer at the bottom. A connected GitHub account shows `Connected as @<handle>` beside **Configure GitHub access** (opening the Codewire GitHub App installation page in a new tab so the user can install Codewire on another organization or add repositories) and a **Refresh** control that reloads the repository list (and refreshes once when the tab regains focus after clicking **Configure GitHub access**). In Settings → Credentials, the **Add credential** dialog keeps the GitHub action button and labels it `Connected as @<handle>` when GitHub is already connected; clicking it opens the **GitHub connection** dialog with **Configure GitHub access**, **Reconnect**, and **Disconnect**. The connected GitHub row's actions menu also offers **Configure GitHub access** directly (#6950).
 
 ### Sandbox usage metrics
 

@@ -472,3 +472,66 @@ test("Configure GitHub access and Refresh reload repositories including newly au
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   expect(attempts()).toBe(3);
 });
+
+test("live Create Sandbox Add repository popover keeps one unified input, one scrollbar, and clean footer", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+  await expect(page.locator("#install-command")).toBeHidden();
+  await page.getByRole("button", { name: "Add repository", exact: true }).click();
+  const picker = page.locator("[data-sandbox-repository-picker]");
+  await expect(picker).toBeVisible();
+  // Single unified input, no visible From GitHub header, no second paste box.
+  const search = picker.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true });
+  await expect(search).toBeVisible();
+  await expect(picker.locator("input")).toHaveCount(1);
+  await expect(picker.locator("#github-browser-title")).toHaveClass(/cw-sr-only/);
+  await expect(picker.getByRole("button", { name: "Add URL", exact: true })).toBeHidden();
+  await expect(picker.getByRole("button", { name: "Load more", exact: true })).toBeHidden();
+  // Footer is pinned at the bottom with Connected as @handle, Configure GitHub access, and Refresh.
+  await expect(picker.getByRole("link", { name: "Connected as @synthetic-user", exact: true })).toBeVisible();
+  await expect(picker.getByRole("link", { name: "Configure GitHub access", exact: true }))
+    .toHaveAttribute("href", "https://github.com/apps/codewire-fixture/installations/new");
+  await expect(picker.getByRole("button", { name: "Refresh GitHub repositories", exact: true })).toBeVisible();
+  // No double scrollbar, no horizontal overflow, no Public pill or + Add text.
+  const layout = await picker.evaluate((node) => {
+    const browser = node.querySelector("[data-github-browser]") as HTMLElement;
+    const footer = node.querySelector("[data-github-footer]") as HTMLElement;
+    const pr = node.getBoundingClientRect();
+    const fr = footer.getBoundingClientRect();
+    return {
+      pickerOverflowY: getComputedStyle(node).overflowY,
+      browserOverflowsY: browser.scrollHeight > browser.clientHeight + 1,
+      pickerOverflowsX: node.scrollWidth > node.clientWidth + 1,
+      footerInsidePicker: fr.bottom <= pr.bottom + 1,
+      visiblePublicBadges: [...node.querySelectorAll('[data-visibility="public"]')].filter((el) => getComputedStyle(el).display !== "none").length,
+      visibleAddActions: [...node.querySelectorAll("[data-github-repository-action]")].filter((el) => getComputedStyle(el).display !== "none").length,
+    };
+  });
+  expect(layout).toEqual({
+    pickerOverflowY: "hidden",
+    browserOverflowsY: false,
+    pickerOverflowsX: false,
+    footerInsidePicker: true,
+    visiblePublicBadges: 0,
+    visibleAddActions: 0,
+  });
+  // Clicking a GitHub repository adds it, closes the popover, and disables it on reopen.
+  await picker.getByRole("button", { name: /codewiresh\/docs/ }).click();
+  await expect(picker).toBeHidden();
+  await expect(page.locator("[data-repository-row]").first().getByRole("textbox", { name: "Repository URL" }))
+    .toHaveValue("https://github.com/codewiresh/docs.git");
+  await page.getByRole("button", { name: "Add repository", exact: true }).click();
+  await expect(picker.getByRole("button", { name: /codewiresh\/docs/ })).toBeDisabled();
+  // Pasting a Git URL hides the GitHub list and footer and reveals Add URL.
+  await search.fill("https://git.example.test/team/project.git");
+  await expect(picker.locator("[data-github-footer]")).toBeHidden();
+  await expect(picker.locator("[data-github-scroll]")).toBeHidden();
+  const addUrl = picker.getByRole("button", { name: "Add URL", exact: true });
+  await expect(addUrl).toBeVisible();
+  await addUrl.click();
+  await expect(picker).toBeHidden();
+  await expect(page.locator("[data-repository-row]")).toHaveCount(2);
+  await expect(page.locator("[data-repository-row]").last().getByRole("textbox", { name: "Repository URL" }))
+    .toHaveValue("https://git.example.test/team/project.git");
+});

@@ -173,11 +173,13 @@
     repositoryPicker.setAttribute("popover", "auto");
     repositoryOpen.hidden = false;
     form.querySelector("[data-sandbox-repository-manual]").hidden = true;
-    const pastedRepository = repositoryPicker.querySelector("[data-sandbox-pasted-repository]");
-    pastedRepository.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        repositoryPicker.querySelector("[data-sandbox-add-url]").click();
+    repositoryPicker.addEventListener("beforetoggle", ({ newState }) => {
+      const input = repositoryPicker.querySelector("[data-github-filter]");
+      if (newState === "open") {
+        window.requestAnimationFrame(() => input?.focus({ preventScroll: true }));
+      } else if (input && input.value) {
+        input.value = "";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
     for (const row of form.querySelectorAll("[data-repository-row]")) {

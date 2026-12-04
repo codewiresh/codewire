@@ -2711,6 +2711,14 @@ mod tests {
             assert_eq!(html.matches(&link).count(), 1, "{state}: {link}");
             assert!(html.contains("https://github.com/apps/codewire-synthetic/installations/new"));
             assert!(html.contains("data-github-refresh"));
+            assert!(html.contains("placeholder=\"Search GitHub or paste a Git URL\""));
+            assert!(
+                html.contains(
+                    "<h4 id=\"github-browser-title\" class=\"cw-sr-only\">From GitHub</h4>"
+                )
+            );
+            assert!(!html.contains("id=\"sandbox-pasted-repository\""));
+            assert!(html.contains("data-sandbox-add-url hidden"));
             assert_eq!(
                 html.contains("data-github-connected-actions hidden"),
                 state != "connected",

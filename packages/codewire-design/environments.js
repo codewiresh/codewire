@@ -920,6 +920,47 @@
     return !Array.from(rows.querySelectorAll("[data-repository-row]")).some(emptyRepositoryRow)
       && nextIndex(rows, "[data-repository-row]") >= limit;
   };
+  const isPopoverPicker = (browser) => Boolean(browser?.closest("[data-sandbox-repository-picker]"));
+  const isRepositoryUrlQuery = (value) => /^(?:[a-z][a-z0-9+.-]*:|[^/\s]+@[^/\s]+:)/i.test(value);
+  const validPastedRepositoryUrl = (source) => {
+    if (!source || /[\\?#\s]/.test(source)) return "";
+    if (/^[a-z0-9_.-]+@(?:[a-z0-9.-]+|\[[a-f0-9:]+\]):[a-z0-9_.~/-]+$/i.test(source)) return source;
+    const parts = /^(https?|ssh|git):\/\/([^/]+)\/(.+)$/.exec(source);
+    if (!parts || parts[2].includes("%") || parts[3].endsWith("/")) return "";
+    try {
+      const url = new URL(source);
+      if (!url.hostname || url.password || (url.username && url.protocol !== "ssh:")) return "";
+      return source;
+    } catch {
+      return "";
+    }
+  };
+  const syncPopoverInputMode = (browser) => {
+    if (!isPopoverPicker(browser)) return false;
+    const filter = browser.querySelector("[data-github-filter]");
+    const addUrl = browser.querySelector("[data-sandbox-add-url]");
+    const form = browserForm(browser);
+    const raw = filter?.value.trim() || "";
+    const isUrl = isRepositoryUrlQuery(raw);
+    const validUrl = isUrl ? validPastedRepositoryUrl(raw) : "";
+    const full = Boolean(form) && repositoryLimitReached(form);
+    const alreadyAdded = Boolean(validUrl && form) && Array.from(
+      form.querySelectorAll('[data-repository-row] [name^="repo_url_"]'),
+      (field) => repositoryKey(field.value),
+    ).includes(repositoryKey(validUrl));
+    browser.dataset.urlMode = String(isUrl);
+    if (addUrl) {
+      addUrl.hidden = !validUrl;
+      addUrl.disabled = Boolean(validUrl) && (alreadyAdded || full);
+    }
+    if (isUrl) {
+      if (full) setStatus(browser, "This Sandbox has reached its repository limit.");
+      else if (validUrl && alreadyAdded) setStatus(browser, "This repository is already added.");
+      else if (!validUrl) setStatus(browser, "Enter an HTTP(S), SSH, or git:// repository URL.");
+      else setStatus(browser, "");
+    }
+    return isUrl;
+  };
   // Each result says what a click does, derived from the form's repository
   // rows every time they change, so the label never disagrees with the list.
   const syncRepositoryActions = (form) => {
@@ -928,6 +969,7 @@
     selected.delete("");
     const full = repositoryLimitReached(form);
     form.querySelectorAll("[data-github-browser]").forEach((browser) => {
+      const popover = isPopoverPicker(browser);
       browser.querySelectorAll("[data-select-github-repository]").forEach((button) => {
         const chosen = selected.has(repositoryKey(button.dataset.repositoryUrl));
         const verb = button.querySelector("[data-github-repository-verb]");
@@ -935,10 +977,13 @@
         const action = button.querySelector("[data-github-repository-action]");
         if (action) action.textContent = chosen ? "− Remove" : "+ Add";
         button.dataset.repositorySelected = String(chosen);
-        button.disabled = !chosen && (button.hasAttribute("data-repository-unavailable") || full);
+        button.disabled = popover
+          ? chosen || button.hasAttribute("data-repository-unavailable") || full
+          : !chosen && (button.hasAttribute("data-repository-unavailable") || full);
       });
       const limit = browser.querySelector("[data-github-repository-limit]");
       if (limit) limit.hidden = !full;
+      if (popover && browser.dataset.urlMode === "true") syncPopoverInputMode(browser);
     });
   };
   const browserCurrent = (browser, state, sequence) => browser.isConnected
@@ -959,6 +1004,10 @@
     // A cancelled load stays pending; opening Create again starts it over.
     if (busy) setGithubBusy(browser, false);
   };
+  const popoverStateMessage = (browser) => ({
+    inactive: "Reconnect GitHub to browse repositories, or paste a Git URL.",
+    unavailable: "GitHub repositories are unavailable right now. Retry loading choices, or paste a Git URL.",
+  })[connectionState(browser)] || "Connect GitHub to browse repositories, or paste a Git URL.";
   const resetBrowser = (browser, state) => {
     cancelBrowser(browser, state);
     state.query = browser.querySelector("[data-github-filter]")?.value.trim().toLowerCase().slice(0, 128) || "";
@@ -977,11 +1026,16 @@
     browser.querySelector("[data-github-next]")?.setAttribute("hidden", "");
     updateConnectionStatus(browser);
     const filter = browser.querySelector("[data-github-filter]");
-    if (filter) filter.disabled = connectionState(browser) !== "connected";
+    const popover = isPopoverPicker(browser);
+    if (filter) filter.disabled = !popover && connectionState(browser) !== "connected";
     const accountLoading = browserForm(browser)?.dataset.createOptionsLoading === "true";
     setGithubBusy(browser, accountLoading);
+    if (popover && syncPopoverInputMode(browser)) {
+      state.pending = false;
+      return;
+    }
     if (accountLoading) setStatus(browser, "Loading GitHub account…");
-    else if (connectionState(browser) !== "connected") setStatus(browser, githubStateMessage(browser, ""));
+    else if (connectionState(browser) !== "connected") setStatus(browser, popover ? popoverStateMessage(browser) : githubStateMessage(browser, ""));
   };
   const loadingMessage = (state) => state.attempt
     ? `Repositories did not load. Retrying (${state.attempt} of ${transientRetryDelays.length})…`
@@ -1069,12 +1123,21 @@
       state.attempt = 0;
       // A search keeps paging by itself; an unfiltered list waits for scroll or Load more.
       state.pending = !!state.query && !state.complete;
+      const popover = isPopoverPicker(browser);
       browser.querySelector("[data-github-filter-empty]").hidden = !state.complete || state.matches !== 0 || !state.query;
-      browser.querySelector("[data-github-next]").hidden = state.complete || !!state.query;
-      setStatus(browser, state.query
-        ? state.complete ? `${state.matches} matching repositories found across ${state.pages} pages.${state.matches > 200 ? " Showing the first 200; refine your search." : ""}` : `Searching all accessible repositories… ${state.pages} pages checked, ${state.matches} matches.`
-        : state.complete && state.matches === 0 ? "No repositories are available through this GitHub connection. Use Configure GitHub access to add an organization or repositories, or add a repository by URL."
-        : state.complete ? `${state.matches} repositories loaded. Choose one to add.${state.pruned ? " Earlier rows can be found with search." : ""}` : `${state.matches} repositories loaded. Scroll or load more.${state.pruned ? " Earlier rows can be found with search." : ""}`);
+      browser.querySelector("[data-github-next]").hidden = popover || state.complete || !!state.query;
+      if (popover) {
+        setStatus(browser, state.query && !state.complete
+          ? `Searching GitHub repositories…`
+          : !state.query && state.complete && state.matches === 0
+            ? "No repositories are available through this GitHub connection. Use Configure GitHub access to add an organization or repositories, or paste a Git URL."
+            : "");
+      } else {
+        setStatus(browser, state.query
+          ? state.complete ? `${state.matches} matching repositories found across ${state.pages} pages.${state.matches > 200 ? " Showing the first 200; refine your search." : ""}` : `Searching all accessible repositories… ${state.pages} pages checked, ${state.matches} matches.`
+          : state.complete && state.matches === 0 ? "No repositories are available through this GitHub connection. Use Configure GitHub access to add an organization or repositories, or add a repository by URL."
+          : state.complete ? `${state.matches} repositories loaded. Choose one to add.${state.pruned ? " Earlier rows can be found with search." : ""}` : `${state.matches} repositories loaded. Scroll or load more.${state.pruned ? " Earlier rows can be found with search." : ""}`);
+      }
     } catch (error) {
       if (!browserCurrent(browser, state, sequence)) return;
       if ((timedOut || error?.transient === true) && state.attempt < transientRetryDelays.length) {
@@ -1143,6 +1206,11 @@
     const browser = event.target.closest("[data-github-browser]");
     const state = browsers.get(browser);
     if (!state) return;
+    if (syncPopoverInputMode(browser)) {
+      cancelBrowser(browser, state);
+      state.pending = false;
+      return;
+    }
     resetBrowser(browser, state);
     if (connectionState(browser) === "connected") {
       state.queryTimer = window.setTimeout(() => {
@@ -1158,7 +1226,13 @@
     if (event.submitter?.closest?.("[data-github-browser]")) event.preventDefault();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && event.target instanceof Element && event.target.matches("[data-github-filter]")) event.preventDefault();
+    if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement) || !event.target.matches("[data-github-filter]")) return;
+    event.preventDefault();
+    const browser = event.target.closest("[data-github-browser]");
+    if (!isPopoverPicker(browser)) return;
+    const addUrl = browser.querySelector("[data-sandbox-add-url]");
+    if (addUrl && !addUrl.hidden && !addUrl.disabled) addUrl.click();
+    else browser.querySelector("[data-select-github-repository]:not(:disabled)")?.click();
   });
   document.addEventListener("scroll", (event) => {
     const scroll = event.target;
@@ -1214,6 +1288,12 @@
     if (mount && !mount.value) mount.value = repository.dataset.repositoryName?.split("/").at(-1) || "";
     form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
     editDraft(form);
+    const picker = browser.closest("[data-sandbox-repository-picker]");
+    if (picker) {
+      picker.hidePopover();
+      form.querySelector("[data-sandbox-repository-open]")?.focus({ preventScroll: true });
+      return;
+    }
     // Every profile includes the account's GitHub connection for checkout.
     if (!selectedProfile(browser)?.value && repository.dataset.repositoryPrivate === "true") setStatus(browser, "Repository added. Select a credential profile for private checkout.");
     row.querySelector('[name^="repo_branch_"]')?.focus();
@@ -1252,14 +1332,25 @@
     if (addRepository) {
       const picker = addRepository.closest("[data-sandbox-repository-picker]");
       const pasted = picker?.querySelector("[data-sandbox-pasted-repository]");
-      const status = picker?.querySelector("[data-sandbox-repository-status]");
+      const browser = picker?.querySelector("[data-github-browser]");
       const value = pasted?.value.trim() || "";
       if (pasted) {
-        let url = null;
-        try { url = new URL(value); } catch {}
-        if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
-          status.textContent = "Enter an HTTP or HTTPS repository URL without a username or token.";
+        const validUrl = validPastedRepositoryUrl(value);
+        if (!validUrl) {
+          if (browser) setStatus(browser, "Enter an HTTP(S), SSH, or git:// repository URL.");
           pasted.focus();
+          return;
+        }
+        if (repositoryLimitReached(form)) {
+          if (browser) setStatus(browser, "This Sandbox has reached its repository limit.");
+          return;
+        }
+        const duplicate = Array.from(
+          form.querySelectorAll('[data-repository-row] [name^="repo_url_"]'),
+          (field) => repositoryKey(field.value),
+        ).includes(repositoryKey(validUrl));
+        if (duplicate) {
+          if (browser) setStatus(browser, "This repository is already added.");
           return;
         }
       }
@@ -1268,10 +1359,11 @@
       if (pasted && urlField) {
         urlField.value = value;
         pasted.value = "";
-        status.textContent = "";
+        if (browser) syncPopoverInputMode(browser);
         picker.hidePopover();
       }
       form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
+      editDraft(form);
       urlField?.focus();
     } else if (event.target.closest("[data-remove-repository]")) {
       event.target.closest("[data-repository-row]")?.remove();

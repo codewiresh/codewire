@@ -55,13 +55,18 @@ gives the user a way to recover.
 ## `sandbox-settings-github-access`
 
 With GitHub connected to the account, open Create Sandbox at desktop and phone
-widths and open **Add repository** (#6950). Verify the footer shows
-`Connected as @<handle>`, **Configure GitHub access** pointing to the
-configured GitHub App installation page
+widths and open **Add repository** (#6950). Verify the popover opens with a
+single unified `Search GitHub or paste a Git URL` input, no visible `From
+GitHub` header or duplicate URL box, one borderless scrollable repository list
+with no double scrollbars (no `Public` badges, `+ Add` column, or `Load more`
+pill), and a bottom footer showing `Connected as @<handle>`, **Configure GitHub
+access** pointing to the configured GitHub App installation page
 (`https://github.com/apps/<slug>/installations/new`, opening in a new tab), and
-the **Refresh** button. Click **Configure GitHub access**, grant Codewire
-access to another GitHub organization or repository, return to the tab (or
-click **Refresh**), and verify the repository list reloads and shows the newly
-accessible repositories without leaving Create Sandbox or losing the draft.
+the **Refresh** button. Paste a Git URL into the same input and verify the list
+and footer collapse while **Add URL** appears. Click **Configure GitHub
+access**, grant Codewire access to another GitHub organization or repository,
+return to the tab (or click **Refresh**), and verify the repository list
+reloads and shows the newly accessible repositories without leaving Create
+Sandbox or losing the draft.
 
 **Observed** · not yet observed.

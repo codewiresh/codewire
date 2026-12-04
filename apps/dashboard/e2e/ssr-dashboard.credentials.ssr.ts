@@ -470,14 +470,15 @@ test.describe("managed provider credential browser journey", () => {
       const afterPicker = await githubGitCounters();
       expect(afterPicker.appRefresh).toBe(beforePicker.appRefresh + 1);
       await expect(browser.getByRole("button", { name: /synthetic-user\/repository-50/ })).toBeDisabled();
-      await browser.getByRole("searchbox", { name: "Search GitHub" }).fill("repository-51");
+      await browser.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true }).fill("repository-51");
       await expect(choices).toHaveCount(1);
       await expect(choices.first()).toContainText("synthetic-user/repository-51");
-      await browser.getByRole("searchbox", { name: "Search GitHub" }).clear();
+      await browser.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true }).clear();
       await expect(choices).toHaveCount(50);
-      await browser.getByRole("button", { name: "Load more", exact: true }).click();
+      await browser.locator("[data-github-scroll]").evaluate((el) => { el.scrollTop = el.scrollHeight; });
       await expect(choices).toHaveCount(51);
       await browser.getByRole("button", { name: /synthetic-user\/repository-01/ }).click();
+      await expect(page.locator("[data-sandbox-repository-picker]")).toBeHidden();
       const source = page.locator("[data-repository-row]").first();
       await expect(source.getByRole("textbox", { name: "Repository URL", exact: true }))
         .toHaveValue("https://github.com/synthetic-user/repository-01.git");
@@ -487,8 +488,10 @@ test.describe("managed provider credential browser journey", () => {
       // through the account's GitHub connection with no profile selected.
       await expect(page.getByRole("combobox", { name: "Credential profile", exact: true })).toHaveValue("");
       await source.getByRole("textbox", { name: "Branch", exact: true }).fill("my-working-branch");
-      // Added once: the result now offers Remove, and nothing is duplicated.
-      await expect(browser.getByRole("button", { name: /^Remove synthetic-user\/repository-01 / })).toContainText("− Remove");
+      // Added once: reopening the picker shows it disabled, and nothing is duplicated.
+      await page.getByRole("button", { name: "Add repository", exact: true }).click();
+      await expect(browser.getByRole("button", { name: /synthetic-user\/repository-01/ })).toBeDisabled();
+      await page.keyboard.press("Escape");
       await expect(page.locator("[data-repository-row]")).toHaveCount(1);
       await expect(source.getByRole("textbox", { name: "Branch", exact: true })).toHaveValue("my-working-branch");
       await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue(githubCheckoutName);

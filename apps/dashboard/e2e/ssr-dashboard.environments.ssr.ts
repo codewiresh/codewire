@@ -275,12 +275,13 @@ test.describe.serial("server-rendered environments", () => {
     await expect(page.locator("[data-github-browser]")).toBeVisible();
     // One account-level connection: there is no account selector to choose.
     await expect(page.locator("[data-github-browser]")).toHaveAttribute("data-github-state", "not-configured");
-    await expect(page.getByRole("searchbox", { name: "Search GitHub" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add URL" })).toBeVisible();
+    await expect(page.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add URL" })).toBeHidden();
     const draft = await page.locator("[data-environment-form]").getAttribute("data-create-draft-id");
     await expect(page.getByRole("link", { name: "Connect GitHub", exact: true })).toHaveAttribute("href", `/settings/credentials/?creation_draft=${draft}&dialog=connect-github#connect-github`);
     await expect(page.locator('a[href*="/api/v1/github/"]')).toHaveCount(0);
     await page.locator("[data-sandbox-pasted-repository]").fill(repositoryUrl);
+    await expect(page.getByRole("button", { name: "Add URL", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Add URL", exact: true }).click();
     await expect(page.getByLabel("Branch", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Mount path", { exact: true })).toBeVisible();

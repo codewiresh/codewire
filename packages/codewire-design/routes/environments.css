@@ -412,7 +412,8 @@
 
 .cw-sandbox-repository-heading { anchor-name: --sandbox-repository-heading; }
 .cw-sandbox-repository-picker:popover-open {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   position: fixed;
   position-anchor: --sandbox-repository-heading;
   inset: auto;
@@ -421,23 +422,68 @@
   position-try-fallbacks: flip-block;
   width: anchor-size(width);
   max-width: calc(100vw - var(--space-6));
-  max-height: calc(100dvh - var(--space-12));
-  overflow: auto;
-  justify-items: start;
+  max-height: min(calc(100dvh - var(--space-12)), 24rem);
+  overflow: hidden;
   gap: var(--space-2);
   margin: 0;
-  padding: var(--space-3);
+  padding: var(--space-2);
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-overlay);
   color: var(--fg-primary);
   box-shadow: var(--shadow-popover);
 }
-.cw-sandbox-repository-picker > :is(.cw-field, .cw-github-browser) { width: 100%; }
-.cw-sandbox-repository-picker .cw-github-browser { padding: 0; border: 0; background: transparent; }
-.cw-sandbox-repository-picker .cw-github-browser-heading { justify-content: start; flex-wrap: wrap; }
-.cw-sandbox-repository-picker .cw-github-repository-name { font-weight: var(--weight-regular); }
-.cw-sandbox-repository-picker [data-sandbox-repository-status]:empty { display: none; }
+.cw-sandbox-repository-picker > .cw-github-browser {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.cw-sandbox-repository-picker .cw-github-browser > :is(.cw-field, .cw-github-results-scroll, .cw-github-status, .cw-github-browser-footer) {
+  width: 100%;
+}
+.cw-sandbox-repository-picker .cw-github-browser > :not(.cw-github-results-scroll) {
+  flex: 0 0 auto;
+}
+.cw-sandbox-repository-picker .cw-github-results-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: var(--popover-max-height);
+  overflow-y: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.cw-sandbox-repository-picker .cw-github-results-scroll:not(:has([data-select-github-repository], [data-github-placeholder]:not([hidden]), .cw-field-error)) {
+  display: none;
+}
+.cw-sandbox-repository-picker .cw-github-repository-copy strong {
+  font-weight: var(--weight-regular);
+}
+.cw-sandbox-repository-picker .cw-github-repository-action,
+.cw-sandbox-repository-picker [data-visibility="public"] {
+  display: none;
+}
+.cw-sandbox-repository-picker .cw-github-status:not(:has([data-github-spinner]:not([hidden]), [data-github-status]:not(:empty))) {
+  display: none;
+}
+.cw-sandbox-repository-picker .cw-github-status,
+.cw-sandbox-repository-picker [data-github-filter-empty],
+.cw-sandbox-repository-picker [data-github-repository-limit] {
+  margin: 0;
+  padding-inline: var(--control-padding-x);
+}
+.cw-sandbox-repository-picker .cw-github-browser-footer {
+  padding-inline: var(--control-padding-x);
+}
+.cw-sandbox-repository-picker [data-url-mode="true"] :is(.cw-github-results-scroll, [data-github-footer], [data-github-filter-empty], .cw-github-browser-actions) {
+  display: none;
+}
 .cw-sandbox-settings [data-manual-repositories]:not(:has([data-repository-row])) { border-style: dashed; place-items: center; }
 .cw-sandbox-settings [data-manual-repositories]:not(:has([data-repository-row])) > [data-repository-rows] { display: none; }
 .cw-sandbox-settings [data-manual-repositories]:has([data-repository-row]) [data-sandbox-repositories-empty] { display: none; }

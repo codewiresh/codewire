@@ -325,7 +325,7 @@ mod tests {
             "<span class=\"cw-github-repository-action\" aria-hidden=\"true\" data-github-repository-action>+ Add</span>"
         ));
         assert!(html.contains(
-            "<strong>owner/archived</strong> <span class=\"cw-github-repository-badges\"><span class=\"cw-badge\">Public</span> <span class=\"cw-badge\" data-tone=\"warning\">Archived</span> <span class=\"cw-badge\">Unavailable</span></span>"
+            "<strong>owner/archived</strong> <span class=\"cw-github-repository-badges\"><span class=\"cw-badge\" data-visibility=\"public\">Public</span> <span class=\"cw-badge\" data-tone=\"warning\">Archived</span> <span class=\"cw-badge\">Unavailable</span></span>"
         ));
         assert_eq!(
             html.matches(" data-repository-unavailable disabled>")
