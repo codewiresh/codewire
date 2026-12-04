@@ -94,6 +94,13 @@ CI are necessary evidence; they are never proof of behaviour.
 - A bug fix records the symptom observed at the base commit and its absence
   on the delivered source, on the same surface, or says which half is missing
   (#3013).
+- Keep UI implementations identical to approved design fixtures: prototype
+  directly in the real `packages/codewire-design/` stylesheets against SSR
+  markup rather than porting from standalone HTML/CSS, add real-SSR Playwright
+  assertions for geometry and computed states (resting vs hover backgrounds,
+  padding, popover anchoring, tab persistence across navigation), and verify
+  live-SSR desktop and mobile screenshots (resting, hovered, and open-menu
+  states) against the approved fixture before requesting merge approval.
 
 ## Plans and worktrees
 
