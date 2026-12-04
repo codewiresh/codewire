@@ -25,7 +25,7 @@ pub const PEER_BURST: f64 = 5.0;
 /// Peer buckets tracked at once. Past this, full (idle) buckets are dropped,
 /// and a new peer is refused if every tracked peer is still limited.
 pub const MAX_TRACKED_PEERS: usize = 4096;
-pub const MAX_REVIEWS_IN_FLIGHT: usize = 16;
+pub const MAX_REVIEWS_IN_FLIGHT: usize = 128;
 pub const REVIEW_SLOT_WAIT: Duration = Duration::from_secs(1);
 /// Distinct disco-key pairs one environment may hold relay slots for.
 pub const MAX_RELAY_PAIRS: usize = 32;

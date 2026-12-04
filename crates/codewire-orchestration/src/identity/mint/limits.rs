@@ -33,7 +33,7 @@ pub const ORG_BURST: f64 = 1_000.0;
 /// 500 a second, with a second's worth at once.
 pub const REPLICA_PER_SECOND: f64 = 500.0;
 pub const REPLICA_BURST: f64 = 500.0;
-pub const MAX_REVIEWS_IN_FLIGHT: usize = 16;
+pub const MAX_REVIEWS_IN_FLIGHT: usize = 128;
 pub const REVIEW_SLOT_WAIT: Duration = Duration::from_secs(1);
 /// Buckets tracked at once. A Sandbox's bucket is full again 20 seconds
 /// after its last mint and is then dropped first.
@@ -193,6 +193,6 @@ mod tests {
         assert!(started.elapsed() >= REVIEW_SLOT_WAIT);
         drop(held);
         assert!(limits.review_slot().await.is_some());
-        assert_eq!(MintLimits::default().reviews.available_permits(), 16);
+        assert_eq!(MintLimits::default().reviews.available_permits(), 128);
     }
 }

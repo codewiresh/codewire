@@ -223,13 +223,15 @@ spec:
                   name: codewire-standard-runtime
                   key: SANDBOX_STANDARD_IMAGE_DISK
                   optional: true
+            - name: DATABASE_MAX_CONNECTIONS
+              value: "50"
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: "1"
+              cpu: 500m
               memory: 512Mi
+            limits:
+              cpu: "4"
+              memory: 2Gi
           livenessProbe:
             httpGet:
               path: /healthz
