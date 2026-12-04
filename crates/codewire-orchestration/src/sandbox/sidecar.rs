@@ -219,16 +219,6 @@ enum ProbeFailure {
     Transport(anyhow::Error),
 }
 
-/// What one access attempt proves after the pinned key exchange.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccessProof {
-    /// The key exchange alone: the bound daemon serves its recorded key.
-    KeyExchange,
-    /// Also the none-auth login, a session, the SFTP subsystem and
-    /// `realpath`: everything setup's health check proves (#3684).
-    LoginAndSftp,
-}
-
 /// Attempts in the first [`ACCESS_DIRECT_ONLY_WINDOW`] of the wait use the
 /// Pod network only: a slow port-forward there would hide a SYN the
 /// member's not-yet-regenerated policy dropped. Later attempts may forward.
@@ -282,7 +272,6 @@ struct AccessProbe<'a> {
     port: u16,
     connect_timeout: Duration,
     host_keys: &'a dyn HostKeyStore,
-    proof: AccessProof,
 }
 
 fn sidecar_ssh_config() -> Arc<russh::client::Config> {
@@ -397,17 +386,18 @@ impl SandboxClient {
             timeout,
             ACCESS_DIRECT_CONNECT_TIMEOUT,
             host_keys,
-            AccessProof::KeyExchange,
         )
         .await
         .map(|_| ())
     }
 
-    /// Create's `access_ready` stage with setup's health check in the same
-    /// connection (#3684): the pinned key exchange, then the none-auth login,
-    /// a session, the SFTP subsystem and `realpath`, retried as
+    /// Create's `access_ready` stage: the pinned SSH key exchange proving the
+    /// exact bound Pod serves its recorded host key, retried as
     /// [`Self::wait_for_workspace_access_ready`] retries. Returns the UID of
-    /// the Pod it proved, so setup can tell that its own check would repeat it.
+    /// the Pod it proved so inline setup can skip a redundant readiness check
+    /// on the same Pod (#3684, without paying 5 extra cross-node SFTP RTTs on
+    /// every create; full SFTP health checks remain in
+    /// [`Self::check_sidecar_ready`]).
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
     pub async fn prove_workspace_access(
         &self,
@@ -442,7 +432,6 @@ impl SandboxClient {
             port: WORKSPACE_SSH_PORT,
             connect_timeout: ACCESS_DIRECT_CONNECT_TIMEOUT,
             host_keys,
-            proof: AccessProof::LoginAndSftp,
         };
         tokio::select! {
             proven = self.wait_for_workspace_access_ready_with(probe, timeout, wakeups) => proven,
@@ -461,14 +450,12 @@ impl SandboxClient {
         timeout: Duration,
         connect_timeout: Duration,
         host_keys: &dyn HostKeyStore,
-        proof: AccessProof,
     ) -> anyhow::Result<String> {
         let probe = AccessProbe {
             env_id,
             port,
             connect_timeout,
             host_keys,
-            proof,
         };
         self.wait_for_workspace_access_ready_with(probe, timeout, AccessWakeups::default())
             .await
@@ -545,7 +532,7 @@ impl SandboxClient {
             let stream = direct_stream_to(&bound.pod_ip, probe.port, probe.connect_timeout)
                 .await
                 .map_err(ProbeFailure::Transport)?;
-            return finish_key_exchange(Box::new(stream), pinned, probe.proof)
+            return finish_key_exchange(Box::new(stream), pinned)
                 .await
                 .map(|()| bound.pod_uid.clone());
         }
@@ -577,7 +564,7 @@ impl SandboxClient {
                 }
             }
         };
-        finish_key_exchange(stream, pinned, probe.proof).await?;
+        finish_key_exchange(stream, pinned).await?;
         Ok(pod_uid)
     }
 
@@ -629,21 +616,15 @@ fn classify_handshake_error(error: russh::Error) -> ProbeFailure {
     }
 }
 
-/// The pinned key exchange on `stream`, then the login and SFTP exchange
-/// when `proof` asks for them.
+/// The pinned SSH key exchange on `stream`, proving the bound daemon owns the
+/// recorded host key without paying extra SFTP subsystem round trips.
 async fn finish_key_exchange(
     stream: Box<dyn AsyncReadWrite>,
     pinned: PinnedHostKey,
-    proof: AccessProof,
 ) -> Result<(), ProbeFailure> {
-    let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
+    let handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
         .await
         .map_err(classify_handshake_error)?;
-    if proof == AccessProof::LoginAndSftp {
-        login_and_sftp(&mut handle, "workspace access")
-            .await
-            .map_err(ProbeFailure::Transport)?;
-    }
     // Best effort: the proof is complete whether or not the goodbye lands.
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -946,27 +927,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         ssh_server(listener, host_key(1));
         let (client, _) = workspace_chain("127.0.0.1", SANDBOX_UID);
-        client
-            .wait_for_workspace_access_ready_on(
-                ENVIRONMENT,
-                port,
-                Duration::from_secs(10),
-                TEST_CONNECT_TIMEOUT,
-                &Recorded(Some(openssh(&host_key(1)))),
-                AccessProof::KeyExchange,
-            )
-            .await
-            .unwrap();
-    }
-
-    /// #3684: create's full proof logs in and opens SFTP on the one
-    /// connection, and returns the UID of the Pod it reached.
-    #[tokio::test]
-    async fn the_full_access_proof_logs_in_opens_sftp_and_names_the_pod() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        serving_ssh_server(listener, host_key(1));
-        let (client, _) = workspace_chain("127.0.0.1", SANDBOX_UID);
         let pod_uid = client
             .wait_for_workspace_access_ready_on(
                 ENVIRONMENT,
@@ -974,50 +934,57 @@ mod tests {
                 Duration::from_secs(10),
                 TEST_CONNECT_TIMEOUT,
                 &Recorded(Some(openssh(&host_key(1)))),
-                AccessProof::LoginAndSftp,
             )
             .await
             .unwrap();
         assert!(!pod_uid.is_empty(), "the proved Pod's UID");
     }
 
-    /// A daemon that completes the key exchange but refuses the login is not
-    /// proven, while the key-exchange-only wait still accepts it.
+    /// `check_sidecar_ready` still proves the full none-auth login, SFTP
+    /// subsystem open and `realpath` exchange for explicit health checks.
     #[tokio::test]
-    async fn the_full_access_proof_needs_the_login_the_key_exchange_does_not() {
+    async fn check_sidecar_ready_logs_in_and_opens_sftp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serving_ssh_server(listener, host_key(1));
+        let (client, _) = workspace_chain("127.0.0.1", SANDBOX_UID);
+        client
+            .check_sidecar_ready(ENVIRONMENT, port, &Recorded(Some(openssh(&host_key(1)))))
+            .await
+            .unwrap();
+    }
+
+    /// A daemon that completes the key exchange but refuses the login fails
+    /// `check_sidecar_ready`, while create's key-exchange access probe accepts
+    /// it without paying SFTP round trips.
+    #[tokio::test]
+    async fn check_sidecar_ready_needs_the_login_the_key_exchange_does_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         ssh_server(listener, host_key(1));
         let (client, _) = workspace_chain("127.0.0.1", SANDBOX_UID);
         let keys = Recorded(Some(openssh(&host_key(1))));
         let error = client
-            .wait_for_workspace_access_ready_on(
-                ENVIRONMENT,
-                port,
-                Duration::from_millis(1_500),
-                TEST_CONNECT_TIMEOUT,
-                &keys,
-                AccessProof::LoginAndSftp,
-            )
+            .check_sidecar_ready(ENVIRONMENT, port, &keys)
             .await
             .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("workspace access ssh handshake: none-auth rejected"),
+                .contains("sidecar readiness ssh handshake: none-auth rejected"),
             "{error}"
         );
-        client
+        let pod_uid = client
             .wait_for_workspace_access_ready_on(
                 ENVIRONMENT,
                 port,
                 Duration::from_secs(10),
                 TEST_CONNECT_TIMEOUT,
                 &keys,
-                AccessProof::KeyExchange,
             )
             .await
             .unwrap();
+        assert!(!pod_uid.is_empty(), "the proved Pod's UID");
     }
 
     #[tokio::test]
@@ -1038,7 +1005,6 @@ mod tests {
                     Duration::from_millis(1_500),
                     TEST_CONNECT_TIMEOUT,
                     &store,
-                    AccessProof::KeyExchange,
                 )
                 .await
                 .unwrap_err();
@@ -1055,7 +1021,6 @@ mod tests {
                 Duration::from_millis(600),
                 TEST_CONNECT_TIMEOUT,
                 &Recorded(Some(openssh(&host_key(1)))),
-                AccessProof::KeyExchange,
             )
             .await
             .unwrap_err();

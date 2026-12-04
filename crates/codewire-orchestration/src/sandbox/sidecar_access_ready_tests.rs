@@ -37,61 +37,18 @@ impl HostKeyStore for RecordedWithPod {
 }
 
 #[derive(Default)]
-struct Serving {
-    channels: std::collections::HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+struct KeyExchangeOnly {
+    auth_calls: Arc<AtomicUsize>,
 }
 
-impl russh::server::Handler for Serving {
+impl russh::server::Handler for KeyExchangeOnly {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
-        Ok(russh::server::Auth::Accept)
-    }
-
-    async fn channel_open_session(
-        &mut self,
-        channel: russh::Channel<russh::server::Msg>,
-        reply: russh::server::ChannelOpenHandle,
-        _session: &mut russh::server::Session,
-    ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
-        reply.accept().await;
-        Ok(())
-    }
-
-    async fn subsystem_request(
-        &mut self,
-        channel: russh::ChannelId,
-        name: &str,
-        session: &mut russh::server::Session,
-    ) -> Result<(), Self::Error> {
-        let Some(open) = self.channels.remove(&channel).filter(|_| name == "sftp") else {
-            session.channel_failure(channel)?;
-            return Ok(());
-        };
-        session.channel_success(channel)?;
-        tokio::spawn(russh_sftp::server::run(open.into_stream(), Realpath));
-        Ok(())
-    }
-}
-
-struct Realpath;
-
-impl russh_sftp::server::Handler for Realpath {
-    type Error = russh_sftp::protocol::StatusCode;
-
-    fn unimplemented(&self) -> Self::Error {
-        russh_sftp::protocol::StatusCode::OpUnsupported
-    }
-
-    async fn realpath(
-        &mut self,
-        id: u32,
-        _path: String,
-    ) -> Result<russh_sftp::protocol::Name, Self::Error> {
-        Ok(russh_sftp::protocol::Name {
-            id,
-            files: vec![russh_sftp::protocol::File::dummy("/workspace")],
+        self.auth_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(russh::server::Auth::Reject {
+            proceed_with_methods: None,
+            partial_success: false,
         })
     }
 }
@@ -121,9 +78,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
 
     // First 3 accepted connections close immediately (0 bytes, simulating
     // `pod-runtime` -> `hosted_ingress` ECONNREFUSED before guest SSH binds);
-    // the 4th connection serves the pinned SSH + SFTP handshake.
+    // the 4th connection serves the pinned SSH key exchange without SFTP.
     let attempts = Arc::new(AtomicUsize::new(0));
+    let auth_calls = Arc::new(AtomicUsize::new(0));
     let server_attempts = Arc::clone(&attempts);
+    let server_auth_calls = Arc::clone(&auth_calls);
     let config = Arc::new(russh::server::Config {
         keys: vec![key],
         auth_rejection_time: Duration::ZERO,
@@ -138,10 +97,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
                 continue;
             }
             let config = Arc::clone(&config);
+            let handler = KeyExchangeOnly {
+                auth_calls: Arc::clone(&server_auth_calls),
+            };
             tokio::spawn(async move {
-                if let Ok(session) =
-                    russh::server::run_stream(config, stream, Serving::default()).await
-                {
+                if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
                     let _ = session.await;
                 }
             });
@@ -169,7 +129,6 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
         port,
         connect_timeout: TEST_CONNECT_TIMEOUT,
         host_keys: &host_keys,
-        proof: AccessProof::LoginAndSftp,
     };
 
     let started = Instant::now();
@@ -182,6 +141,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
     server.abort();
     assert_eq!(proven_uid, POD_UID);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        auth_calls.load(Ordering::SeqCst),
+        0,
+        "create's access probe must complete on key exchange without extra login/SFTP RTTs"
+    );
     // Under the old `ProbeFailure::Key` classification, 3 early EOFs slept
     // 3 * ACCESS_READY_POLL (300 ms). Adaptive fast retries finish in ~10 ms.
     assert!(
@@ -231,7 +195,7 @@ async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
             let config = Arc::clone(&config);
             tokio::spawn(async move {
                 if let Ok(session) =
-                    russh::server::run_stream(config, stream, Serving::default()).await
+                    russh::server::run_stream(config, stream, KeyExchangeOnly::default()).await
                 {
                     let _ = session.await;
                 }
@@ -259,7 +223,6 @@ async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
         port,
         connect_timeout: TEST_CONNECT_TIMEOUT,
         host_keys: &host_keys,
-        proof: AccessProof::LoginAndSftp,
     };
 
     let error = client

@@ -1291,8 +1291,8 @@ async fn run_environment_create(
     // #3627: the warm member this attempt's `create_claim` pass just bound
     // and reached, until the first ready action observes it.
     let mut fresh_warm_bind: Option<FreshWarmBind> = None;
-    // #3684: the Pod this attempt's `access_ready` fully proved (login and
-    // SFTP too), and the daemon status read beside create's tail since.
+    // #3684: the Pod whose recorded SSH host key this attempt's `access_ready`
+    // proved, and the daemon status read beside create's tail since.
     let mut proven_pod_uid: Option<String> = None;
     let mut daemon_read: Option<DaemonRead> = None;
     // #3684: a warm member's start marks, written after "ready".

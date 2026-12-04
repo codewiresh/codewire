@@ -924,8 +924,9 @@ pub struct WorkerSetupOps<'a> {
     pub recovery_lock: std::sync::Arc<tokio::sync::Mutex<bool>>,
     pub launch_group_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub launch_group_reaping: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Create's full access proof reached the Pod this setup runs on, inside
-    /// the same activity (#3684), so the health check would repeat it.
+    /// Create's pinned SSH key-exchange access proof reached the Pod this setup
+    /// runs on, inside the same activity (#3684), so setup skips repeating a
+    /// separate SSH/SFTP health check.
     pub health_proven: bool,
     /// That Pod's daemon reports having written the saved project defaults
     /// and Git author for its live binding (#3684), so setup's exec would
@@ -1702,8 +1703,8 @@ impl SetupOps for WorkerSetupOps<'_> {
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %input.environment_id))]
     async fn health_check(&mut self, input: &Inputs) -> anyhow::Result<Option<DaemonReadiness>> {
         if self.health_proven {
-            // Create's full access proof covered this exact Pod moments ago,
-            // and wrote the daemon's status (#3684).
+            // Create's pinned SSH key-exchange access proof covered this exact
+            // Pod moments ago, and wrote the daemon's status (#3684).
             tracing::info!(
                 environment_id = input.environment_id,
                 "setup: health check proven by create's access proof"
