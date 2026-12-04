@@ -1537,10 +1537,10 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
     await button(page, "Stop").click();
     await button(stop, "Stop Sandbox").click();
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}?message=environment-stopping`);
+    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
     await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped", { timeout: 120_000 });
     await button(page, "Start").click();
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}?message=environment-started`);
+    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
     // This Sandbox's setup finished on its first run, so a restart shows the
     // start row alone, from the first paint until it runs.
     const restarted = Date.now();

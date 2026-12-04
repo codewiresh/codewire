@@ -15,8 +15,82 @@
 // stay done and the failed one runs again.
 (() => {
   "use strict";
-  const section = document.querySelector("[data-setup-progress]");
-  if (!(section instanceof HTMLElement) || typeof EventSource !== "function") return;
+  function ensureSetupSection() {
+    const existing = document.querySelector("[data-setup-progress]");
+    if (existing instanceof HTMLElement) return existing;
+    const root = document.querySelector("[data-terminal-readiness]");
+    const notice = root?.querySelector("[data-sandbox-notice]");
+    if (!(root instanceof HTMLElement) || !(notice instanceof HTMLElement)) return null;
+    const envId = root.dataset.terminalEnvironmentId || "";
+    const orgSlug = root.dataset.terminalOrgSlug || "";
+    if (!envId || !orgSlug) return null;
+    const sec = document.createElement("section");
+    sec.className = "cw-setup-progress";
+    sec.setAttribute("aria-labelledby", "setup-progress-title");
+    sec.hidden = true;
+    sec.dataset.setupProgress = "";
+    sec.dataset.setupStarting = "";
+    sec.dataset.setupEnvironmentId = envId;
+    sec.dataset.setupOrgSlug = orgSlug;
+    const h2 = document.createElement("h2");
+    h2.id = "setup-progress-title";
+    h2.textContent = "Starting your Sandbox";
+    const sr = document.createElement("p");
+    sr.className = "cw-sr-only";
+    sr.setAttribute("role", "status");
+    sr.dataset.setupAnnounce = "";
+    sr.textContent = "Waiting for setup progress…";
+    const statusP = document.createElement("p");
+    statusP.className = "cw-setup-progress-status";
+    statusP.setAttribute("role", "status");
+    statusP.dataset.setupStatus = "";
+    const failP = document.createElement("p");
+    failP.className = "cw-alert cw-alert--error";
+    failP.setAttribute("role", "alert");
+    failP.dataset.setupFailure = "";
+    failP.hidden = true;
+    const win = document.createElement("div");
+    win.className = "cw-setup-window";
+    win.dataset.setupWindow = "";
+    win.hidden = true;
+    const ol = document.createElement("ol");
+    ol.className = "cw-setup-stages";
+    ol.dataset.setupStages = "";
+    win.append(ol);
+    const prog = document.createElement("div");
+    prog.className = "cw-setup-bar";
+    prog.setAttribute("role", "progressbar");
+    prog.setAttribute("aria-labelledby", "setup-progress-title");
+    prog.setAttribute("aria-valuemin", "0");
+    prog.setAttribute("aria-valuemax", "100");
+    prog.setAttribute("aria-valuenow", "0");
+    prog.dataset.setupBar = "";
+    prog.hidden = true;
+    prog.append(document.createElement("span"));
+    sec.append(h2, sr, statusP, failP, win, prog);
+    const actions = notice.querySelector(".cw-sandbox-notice-actions");
+    if (actions) notice.insertBefore(sec, actions);
+    else notice.append(sec);
+    return sec;
+  }
+
+  let section = document.querySelector("[data-setup-progress]");
+  if (!(section instanceof HTMLElement)) {
+    // Pages loaded while running omit setup markup at SSR; mount lazily on
+    // in-place Start/Wake (#7010).
+    document.addEventListener("codewire:setup-start", (event) => {
+      if (section instanceof HTMLElement) return;
+      section = ensureSetupSection();
+      if (section instanceof HTMLElement) {
+        boot(section, { activate: true, waking: event.detail?.waking === true });
+      }
+    });
+    return;
+  }
+  boot(section, { activate: false, waking: false });
+
+  function boot(section, initial) {
+  if (typeof EventSource !== "function") return;
   const environmentId = section.dataset.setupEnvironmentId || "";
   const slug = section.dataset.setupOrgSlug || "";
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(environmentId)
@@ -45,6 +119,7 @@
     ["register_ports", "Registering ports"],
   ]);
   const STARTING = "Starting the Sandbox";
+  const WAKING = "Restoring memory and processes";
   const SETUP_GROUP = "Setting up your project";
   // The running step sits on the third of the window's five rows.
   const RUNNING_ROW = 2;
@@ -64,8 +139,10 @@
   let firstSeen = null;
   let done = false;
   let startRow = null;
-  const starting = section.hasAttribute("data-setup-starting");
+  let starting = section.hasAttribute("data-setup-starting");
+  let waking = section.hasAttribute("data-setup-waking");
   const retrying = section.hasAttribute("data-setup-retry");
+  const heading = section.querySelector("[data-setup-heading]") || section.querySelector("h2");
   // The time a Retry returned with is for this page alone: a reload shows the
   // Sandbox as it is then.
   const address = new URL(window.location.href);
@@ -396,20 +473,65 @@
     followStream();
   }
 
-  firstSeen = Date.now();
-  startClock();
-  if (starting) {
-    startRow = item(STARTING);
+  function activateStart(isWaking) {
+    ended = false;
+    done = false;
+    starting = true;
+    waking = isWaking === true;
+    source?.close();
+    source = null;
+    stages.clear();
+    list.replaceChildren();
+    if (failure instanceof HTMLElement) { failure.hidden = true; failure.textContent = ""; }
+    status.textContent = "";
+    if (heading) heading.textContent = waking ? "Waking your Sandbox" : "Starting your Sandbox";
+    section.dataset.setupSince = new Date().toISOString();
+    firstSeen = Date.now();
+    startClock();
+    const label = waking ? WAKING : STARTING;
+    startRow = item(label);
     startRow.item.dataset.state = "running";
-    say(`${STARTING}…`);
+    say(`${label}…`);
     follow();
-  } else {
-    followStream();
   }
+
+  if (initial.activate) {
+    activateStart(initial.waking);
+  } else if (!section.hidden || retrying) {
+    firstSeen = Date.now();
+    startClock();
+    if (starting) {
+      const label = waking ? WAKING : STARTING;
+      if (heading) heading.textContent = waking ? "Waking your Sandbox" : "Starting your Sandbox";
+      startRow = item(label);
+      startRow.item.dataset.state = "running";
+      say(`${label}…`);
+      follow();
+    } else {
+      followStream();
+    }
+  }
+
+  document.addEventListener("codewire:setup-start", (event) => {
+    if (event.detail?.environmentId !== environmentId) return;
+    activateStart(event.detail?.waking === true);
+  });
 
   document.addEventListener("codewire:sandbox-status", (message) => {
     const detail = message.detail;
-    if (detail?.environmentId !== environmentId || ended) return;
+    if (detail?.environmentId !== environmentId) return;
+    if (detail.waking === true && !waking && !section.hidden) {
+      waking = true;
+      if (heading) heading.textContent = "Waking your Sandbox";
+      if (startRow && startRow.item.dataset.state === "running") {
+        startRow.label.textContent = WAKING;
+      }
+    }
+    if ((detail.starting === true || detail.waking === true) && (ended || !startRow) && !section.hidden && !retrying) {
+      activateStart(detail.waking === true);
+      return;
+    }
+    if (ended) return;
     // A Retry's setup owns the Sandbox, or already completed: follow its run
     // under a new heading.
     if (retrying && !resumed && (detail.setupRunning === true || detail.setupComplete === true)) {
@@ -441,4 +563,5 @@
   });
   // Readiness may have reported before this script arrived.
   document.dispatchEvent(new CustomEvent("codewire:sandbox-status-request", { detail: { environmentId } }));
+  }
 })();

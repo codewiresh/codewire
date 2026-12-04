@@ -426,6 +426,10 @@ pub async fn handle_environment_stop(
         );
     }
 
+    // Record hibernate metadata (or discard a parked hibernate CA on fallback)
+    // before transitioning state to `stopped`, so live SSE observers never
+    // flash plain `stopped` ahead of `hibernated` (#7009, #7010).
+    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
     if let Err(e) = svc.complete_stop(env_id).await {
         record_environment_error(&svc, authority, env_id, &format!("{e:#}")).await?;
         return Err(e);
@@ -435,7 +439,6 @@ pub async fn handle_environment_stop(
         authority.ensure().await?;
         tracing::warn!(environment_id = env_id, error = %e, "environment.stop: mark stopped failed");
     }
-    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
     let _ = authority
         .execute_for_states(
             &["stopped"],

@@ -1020,25 +1020,27 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         .into_option()
         .map(|timestamp| past_time(timestamp.seconds))
         .unwrap_or_default();
+    let desired_state = desired_state_name(environment.desired_state.to_i32());
+    let stopping_like = lifecycle::is_stopping_like(state, desired_state);
     EnvironmentRow {
         id: environment.id.clone(),
         name: display_name,
         state,
-        state_tone: if suspended {
+        state_tone: if stopping_like {
+            "warning"
+        } else if suspended {
             "neutral"
         } else {
             state_tone(state)
         },
-        state_symbol: if suspended {
+        state_symbol: if stopping_like {
+            "◌"
+        } else if suspended {
             "○"
         } else {
             state_symbol(state)
         },
-        stop_reason: if environment.stop_reason == "idle" {
-            "idle"
-        } else {
-            ""
-        },
+        stop_reason: lifecycle::stop_reason_name(&environment.stop_reason),
         idle_stop_seconds: environment.idle_stop_seconds,
         suspended,
         suspended_at,
@@ -1472,7 +1474,7 @@ fn past_time(seconds: i64) -> String {
     }
 }
 
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod notice;
 pub(crate) use lifecycle::{hibernate_environment, resume_environment, suspend_environment};
 
@@ -1606,9 +1608,9 @@ mod tests {
                 row(S::Stopped, DesiredState::Stopped, "", ""),
                 "message",
                 "neutral",
-                ("start", "Start"),
+                ("start", "Start Sandbox"),
                 "stopped",
-                "This Sandbox is stopped. Its files are kept.",
+                "Stopped · Files saved",
             ),
             (
                 // It stopped itself: how long it was idle, briefly (#3384).
@@ -1623,9 +1625,9 @@ mod tests {
                 }),
                 "message",
                 "neutral",
-                ("start", "Start"),
+                ("start", "Start Sandbox"),
                 "stopped",
-                "Stopped after 6 hours idle. Files are kept.",
+                "Stopped after 6 hours idle · Files saved",
             ),
             (
                 row(S::Stopped, DesiredState::Started, "", ""),

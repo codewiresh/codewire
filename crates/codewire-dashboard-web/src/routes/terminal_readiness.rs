@@ -50,6 +50,18 @@ struct LifecycleState {
     hibernate_eligible: bool,
     snapshot_eligible: bool,
     fork_eligible: bool,
+    /// Present only for `fields=workspace` (#7010) so pre-deploy tabs keep
+    /// their exact 8-field closed schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hibernating: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopping: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hibernated_meta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waking: Option<bool>,
 }
 
 /// The fixed, enumerated fields a page can opt into. Anything else, including
@@ -71,6 +83,8 @@ enum ReadinessFields {
     Terminals,
     /// `fields=lifecycle` adds those and `lifecycle` (#6818).
     Lifecycle,
+    /// `fields=workspace` adds unified sleep/stopping transition fields (#7010).
+    Workspace,
 }
 
 /// Lifecycle eligibility is presentation, never mutation authorization. Each
@@ -107,23 +121,54 @@ impl Readiness {
         let allowed = row.confidential_actions_allowed;
         let status = matches!(
             fields,
-            Some(ReadinessFields::Status | ReadinessFields::Terminals | ReadinessFields::Lifecycle)
+            Some(
+                ReadinessFields::Status
+                    | ReadinessFields::Terminals
+                    | ReadinessFields::Lifecycle
+                    | ReadinessFields::Workspace
+            )
         );
         let terminals = matches!(
             fields,
-            Some(ReadinessFields::Terminals | ReadinessFields::Lifecycle)
+            Some(
+                ReadinessFields::Terminals
+                    | ReadinessFields::Lifecycle
+                    | ReadinessFields::Workspace
+            )
         );
-        let lifecycle = fields == Some(ReadinessFields::Lifecycle);
+        let lifecycle = matches!(
+            fields,
+            Some(ReadinessFields::Lifecycle | ReadinessFields::Workspace)
+        );
+        let workspace = fields == Some(ReadinessFields::Workspace);
         let notice = status.then(|| {
             let mut notice = row.notice();
             if !lifecycle && notice.action == "resume" {
                 notice.action = "";
                 notice.label = "";
             }
+            // Pre-deploy tabs reject `graphic: "stopping"` and `label: "Start Sandbox"` in `validNotice`.
+            if !workspace && notice.graphic == "stopping" {
+                notice.kind = "banner";
+                notice.text = "This Sandbox is stopping.".to_owned();
+                notice.tone = "info";
+                notice.graphic = "";
+            }
+            if !workspace && notice.action == "start" && notice.label == "Start Sandbox" {
+                notice.label = "Start";
+            }
             notice
         });
+        let hibernating = environment_connect::lifecycle::is_hibernating(&row);
+        let stopping = environment_connect::lifecycle::is_stopping_transition(&row);
+        let raw_label = row.state_label();
+        let state_label = if !workspace && raw_label == "hibernating" {
+            "stopping"
+        } else {
+            raw_label
+        };
         let lifecycle_state = lifecycle.then(|| LifecycleState {
-            state_label: row.state_label(),
+            state_label,
             suspended: row.suspended,
             hibernated: row.hibernated,
             suspend_eligible: actions.suspend,
@@ -131,6 +176,17 @@ impl Readiness {
             hibernate_eligible: actions.hibernate,
             snapshot_eligible: actions.snapshot,
             fork_eligible: actions.fork,
+            hibernating: workspace.then_some(hibernating),
+            stopping: workspace.then_some(stopping),
+            sleep_mode: workspace.then_some(row.sleep_overlay_mode()),
+            hibernated_meta: workspace.then(|| {
+                if row.hibernated {
+                    row.hibernated_meta()
+                } else {
+                    String::new()
+                }
+            }),
+            waking: workspace.then_some(row.waking()),
         });
         Self {
             environment_id: row.id.clone(),
@@ -641,5 +697,73 @@ mod tests {
                 assert_eq!(notice["label"], "");
             }
         }
+    }
+
+    #[test]
+    fn workspace_fields_expose_hibernating_and_stopping_while_keeping_lifecycle_schema_compatible()
+    {
+        let hibernating_env = || {
+            environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Stopping.into(),
+                desired_state: DesiredState::Stopped.into(),
+                stop_reason: "hibernate_user".into(),
+                ..Default::default()
+            })
+        };
+        let workspace = serde_json::to_value(Readiness::new(
+            hibernating_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Workspace),
+        ))
+        .unwrap();
+        assert_eq!(workspace["lifecycle"]["stateLabel"], "hibernating");
+        assert_eq!(workspace["lifecycle"]["hibernating"], true);
+        assert_eq!(workspace["lifecycle"]["stopping"], false);
+        assert_eq!(workspace["lifecycle"]["sleepMode"], "hibernating");
+        assert_eq!(workspace["notice"]["kind"], "none");
+
+        // Pre-deploy tabs asking for `fields=lifecycle` keep their exact 8-field
+        // closed schema and valid `stateLabel` set.
+        let legacy = serde_json::to_value(Readiness::new(
+            hibernating_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Lifecycle),
+        ))
+        .unwrap();
+        assert_eq!(legacy["lifecycle"]["stateLabel"], "stopping");
+        assert!(legacy["lifecycle"].get("hibernating").is_none());
+        assert_eq!(legacy["lifecycle"].as_object().unwrap().len(), 8);
+
+        let stopping_env = || {
+            environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Stopping.into(),
+                desired_state: DesiredState::Stopped.into(),
+                ..Default::default()
+            })
+        };
+        let ws_stop = serde_json::to_value(Readiness::new(
+            stopping_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Workspace),
+        ))
+        .unwrap();
+        assert_eq!(ws_stop["notice"]["kind"], "message");
+        assert_eq!(ws_stop["notice"]["graphic"], "stopping");
+        assert_eq!(ws_stop["notice"]["text"], "Stopping…");
+
+        let legacy_stop = serde_json::to_value(Readiness::new(
+            stopping_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Lifecycle),
+        ))
+        .unwrap();
+        assert_eq!(legacy_stop["notice"]["kind"], "banner");
+        assert_eq!(legacy_stop["notice"]["graphic"], "");
     }
 }

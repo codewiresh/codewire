@@ -161,33 +161,20 @@ pub(crate) fn browser_websocket_origin(public_origin: &str, api_origin: &str) ->
     Some(api.as_str().trim_end_matches('/').to_owned())
 }
 
-/// The detail page's feedback. Create, Start and a managed restart lead into
-/// the step list, which says what is happening, so they add no alert (the
-/// owner, 2026-11-14: "I do not want another banner also that says sandbox
-/// start request received"). Alerts stay for what the list cannot show, and
-/// transitional lifecycle notices are omitted once the Sandbox has settled.
+/// The detail page's feedback. Transitional lifecycle actions narrate
+/// themselves directly through the header pill and viewport (#3772, #7010), so
+/// they never add a duplicate alert banner. Alerts stay for non-lifecycle
+/// outcomes the viewport cannot show (such as saved sources or disk snapshots).
 fn detail_action_message(message: &str) -> (&'static str, &'static str) {
     match message {
         "environment-created"
         | "environment-started"
         | "environment-forked"
-        | "environment-sources-restarting" => ("", ""),
-        "environment-stopping" => (
-            "environment-stopping",
-            super::environments::page_message("environment-stopping"),
-        ),
-        "environment-hibernating" => (
-            "environment-hibernating",
-            super::environments::page_message("environment-hibernating"),
-        ),
-        "environment-suspended" => (
-            "environment-suspended",
-            super::environments::page_message("environment-suspended"),
-        ),
-        "environment-resumed" => (
-            "environment-resumed",
-            super::environments::page_message("environment-resumed"),
-        ),
+        | "environment-sources-restarting"
+        | "environment-stopping"
+        | "environment-hibernating"
+        | "environment-suspended"
+        | "environment-resumed" => ("", ""),
         other => ("", super::environments::page_message(other)),
     }
 }
@@ -197,27 +184,10 @@ fn detail_action_message_for_environment(
     environment: &crate::view::EnvironmentRow,
 ) -> (&'static str, String) {
     let (code, text) = detail_action_message(message);
-    if text.is_empty() {
+    if text.is_empty() || environment.deletion_started() {
         return ("", String::new());
     }
-    let settled = match code {
-        "environment-stopping" | "environment-hibernating" => {
-            environment.hibernated
-                || matches!(
-                    environment.state,
-                    "stopped" | "destroyed" | "destroying" | "archived" | "error" | "build failed"
-                )
-                || (environment.state != "stopping" && environment.desired_state != "stopped")
-        }
-        "environment-suspended" => environment.state != "running" || !environment.suspended,
-        "environment-resumed" => environment.state != "running" || environment.suspended,
-        _ => environment.deletion_started(),
-    };
-    if settled {
-        ("", String::new())
-    } else {
-        (code, text.to_owned())
-    }
+    (code, text.to_owned())
 }
 
 #[cfg(test)]
@@ -259,18 +229,23 @@ mod tests {
         for message in [
             "environment-created",
             "environment-started",
+            "environment-forked",
             "environment-sources-restarting",
+            "environment-stopping",
+            "environment-hibernating",
+            "environment-suspended",
+            "environment-resumed",
         ] {
             assert_eq!(detail_message(message), "", "{message}");
         }
-        // What the list cannot show keeps its alert.
-        assert_eq!(
-            detail_message("environment-stopping"),
-            "Sandbox stop requested."
-        );
+        // Non-lifecycle outcomes the viewport cannot show keep their alert.
         assert_eq!(
             detail_message("environment-sources-stored"),
             "Sandbox sources saved. The Sandbox remains stopped."
+        );
+        assert_eq!(
+            detail_message("snapshot-capturing"),
+            "Disk snapshot capture started. Open Fork again once it is ready."
         );
         let template = include_str!("../../templates/terminal.html");
         assert!(!template.contains("data-sandbox-creation-notice"));
@@ -278,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn transitional_lifecycle_banner_is_omitted_once_sandbox_settled() {
+    fn transitional_lifecycle_banner_is_never_rendered_on_detail_page() {
         let row = |state: &'static str,
                    desired_state: &'static str,
                    suspended: bool,
@@ -332,78 +307,50 @@ mod tests {
             }
         };
 
-        assert_eq!(
-            detail_action_message_for_environment(
+        for (code, env) in [
+            (
                 "environment-stopping",
-                &row("stopping", "stopped", false, false)
+                row("stopping", "stopped", false, false),
             ),
-            ("environment-stopping", "Sandbox stop requested.".into())
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
+            (
                 "environment-stopping",
-                &row("running", "stopped", false, false)
+                row("running", "stopped", false, false),
             ),
-            ("environment-stopping", "Sandbox stop requested.".into())
-        );
-        for settled in [
-            row("stopped", "stopped", false, false),
-            row("destroyed", "destroyed", false, false),
-            row("destroying", "destroyed", false, false),
-            row("error", "stopped", false, false),
-            row("running", "started", false, false),
+            (
+                "environment-hibernating",
+                row("stopping", "stopped", false, false),
+            ),
+            (
+                "environment-hibernating",
+                row("stopped", "stopped", false, true),
+            ),
+            (
+                "environment-suspended",
+                row("running", "started", true, false),
+            ),
+            (
+                "environment-resumed",
+                row("running", "started", false, false),
+            ),
         ] {
             assert_eq!(
-                detail_action_message_for_environment("environment-stopping", &settled),
+                detail_action_message_for_environment(code, &env),
                 ("", String::new()),
-                "expected settled state {}/{} to suppress stop banner",
-                settled.state,
-                settled.desired_state
+                "detail page must not duplicate {code} as a top banner"
             );
         }
-
         assert_eq!(
             detail_action_message_for_environment(
-                "environment-hibernating",
-                &row("stopping", "stopped", false, false)
-            )
-            .0,
-            "environment-hibernating"
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
-                "environment-hibernating",
-                &row("stopped", "stopped", false, true)
-            ),
-            ("", String::new())
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
-                "environment-suspended",
-                &row("running", "started", true, false)
-            )
-            .0,
-            "environment-suspended"
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
-                "environment-suspended",
-                &row("running", "started", false, false)
-            ),
-            ("", String::new())
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
-                "environment-resumed",
-                &row("running", "started", false, false)
-            )
-            .0,
-            "environment-resumed"
-        );
-        assert_eq!(
-            detail_action_message_for_environment(
-                "environment-resumed",
+                "environment-sources-stored",
                 &row("stopped", "stopped", false, false)
+            )
+            .1,
+            "Sandbox sources saved. The Sandbox remains stopped."
+        );
+        assert_eq!(
+            detail_action_message_for_environment(
+                "environment-sources-stored",
+                &row("destroying", "destroyed", false, false)
             ),
             ("", String::new())
         );

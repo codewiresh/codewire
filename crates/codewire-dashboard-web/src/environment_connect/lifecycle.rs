@@ -57,3 +57,111 @@ pub(crate) async fn hibernate_environment(
         .await?;
     Ok(())
 }
+
+pub(crate) fn stop_reason_name(raw: &str) -> &'static str {
+    match raw {
+        "idle" => "idle",
+        "hibernate_user" => "hibernate_user",
+        "hibernate_idle" => "hibernate_idle",
+        "hibernate_maintenance" => "hibernate_maintenance",
+        _ => "",
+    }
+}
+
+pub(crate) fn is_hibernate_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "hibernate_user" | "hibernate_idle" | "hibernate_maintenance"
+    )
+}
+
+pub(crate) fn is_stopping_like(state: &str, desired_state: &str) -> bool {
+    state == "stopping" || (state == "running" && desired_state == "stopped")
+}
+
+pub(crate) fn is_hibernating(row: &crate::view::EnvironmentRow) -> bool {
+    is_stopping_like(row.state, row.desired_state) && is_hibernate_stop_reason(row.stop_reason)
+}
+
+pub(crate) fn is_stopping_transition(row: &crate::view::EnvironmentRow) -> bool {
+    is_stopping_like(row.state, row.desired_state) && !is_hibernate_stop_reason(row.stop_reason)
+}
+
+pub(crate) fn is_waking(row: &crate::view::EnvironmentRow) -> bool {
+    !row.hibernated_at.is_empty()
+        && (row.state == "starting" || (row.state == "stopped" && row.desired_state == "started"))
+}
+
+pub(crate) fn state_label(row: &crate::view::EnvironmentRow) -> &'static str {
+    if is_hibernating(row) {
+        return "hibernating";
+    }
+    if row.hibernated {
+        return "hibernated";
+    }
+    if is_stopping_transition(row) {
+        return "stopping";
+    }
+    if row.suspended {
+        return "suspended";
+    }
+    match row.state {
+        "destroying" => "deleting…",
+        "destroyed" => "deleted",
+        state => state,
+    }
+}
+
+pub(crate) fn sleep_overlay_mode(row: &crate::view::EnvironmentRow) -> &'static str {
+    if row.deletion_started() {
+        return "";
+    }
+    if is_hibernating(row) {
+        return "hibernating";
+    }
+    if row.hibernated {
+        return "hibernated";
+    }
+    if row.suspended {
+        return "suspended";
+    }
+    ""
+}
+
+pub(crate) fn hibernated_meta(row: &crate::view::EnvironmentRow) -> String {
+    let when = if row.hibernated_at.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", row.hibernated_at)
+    };
+    if row.hibernate_reason == "idle" && row.idle_hibernate_seconds > 0 {
+        format!(
+            "Hibernated after {} idle · Processes and files saved",
+            codewire_project::idle_stop_words(row.idle_hibernate_seconds)
+        )
+    } else if row.hibernate_reason == "idle" {
+        format!("Hibernated{when} after idle · Processes and files saved")
+    } else if row.hibernate_reason == "maintenance" {
+        format!("Hibernated{when} for node maintenance · Restores automatically")
+    } else {
+        format!("Hibernated{when} · Processes and files saved")
+    }
+}
+
+pub(crate) fn stopped_meta(row: &crate::view::EnvironmentRow) -> String {
+    let when = if row.last_event.is_empty() || row.last_event == "—" {
+        String::new()
+    } else {
+        format!(" {}", row.last_event)
+    };
+    if row.stop_reason == "idle" && row.idle_stop_seconds > 0 {
+        format!(
+            "Stopped after {} idle · Files saved",
+            codewire_project::idle_stop_words(row.idle_stop_seconds)
+        )
+    } else if row.stop_reason == "idle" {
+        format!("Stopped{when} after idle · Files saved")
+    } else {
+        format!("Stopped{when} · Files saved")
+    }
+}

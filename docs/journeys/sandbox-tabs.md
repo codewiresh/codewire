@@ -12,7 +12,7 @@ running surface.
 
 ## Where the journey stands
 
-Updated 2026-11-27. Written first; every step is **not yet observed**.
+Updated 2026-12-03. Written first; every step is **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
@@ -23,6 +23,7 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
 | `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-usage-metrics` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-lifecycle-transitions` | not yet observed | not yet observed | not yet observed |
 
 ## `sandbox-tabs-home`: Tab Home Page on empty Sandbox and `+`
 
@@ -184,4 +185,31 @@ Updated 2026-11-27. Written first; every step is **not yet observed**.
   - SVG charts use semantic CSS tokens only with zero external libraries, zero `innerHTML`, and zero CSP violations under `style-src-attr 'none'`;
   - `design-tokens` and `live-state` repository checks pass with zero violations.
 - **Gotchas:** Phase 1 keeps `15m`, `1h`, and `6h` in the daemon's fixed-size ring buffer (preserved across suspend/resume and hibernate/restore, reset on cold stop/start); `24h` and `7d` persisted history is planned as Phase 2 on the same proto contract.
+- **Observed:** not yet observed.
+
+## `sandbox-tabs-lifecycle-transitions`: Unified lifecycle transitions (Stop, Hibernate, Wake) without duplicate banners (#7010)
+
+- **Entry points:** a running or suspended hosted Sandbox's workspace page (header **Stop**, `More actions` → **Hibernate**, sidebar `...` menu on the active Sandbox), a stopped/hibernated Sandbox's centered **Start** / **Wake Sandbox** button, and the Sandboxes list page.
+- **States to exercise:**
+  - stopping a running Sandbox in-place (header pill `stopping`, centered spinner **Stopping…**, zero `?message=` action banners, zero `"This Sandbox is stopping."` top banners, zero `"Sandbox status is unavailable…"` flash, tab bar hidden);
+  - settled stopped Sandbox (minimal centered **Start Sandbox** button with bare `#icon-play` icon and quiet `"Stopped <time> · Files saved"` or `"Stopped after <duration> idle · Files saved"` line, matching Suspended and Hibernated);
+  - hibernating a running or already-suspended `standard` Sandbox in-place (Cryo-Frost dissolve — reusing existing frost when already suspended — with inline spinner **Hibernating…** and quiet `"Saving memory and processes to disk."`, header pill `hibernating`, zero `"stopping"` banners);
+  - settled hibernated Sandbox (atomic transition directly from `hibernating` to `hibernated` with zero intermediate `stopped` flash; minimal sleep-family screen with bare `#icon-play` **Wake Sandbox** button and quiet `"Hibernated … · Processes and files saved"` or idle/maintenance reason);
+  - waking a hibernated Sandbox (**Wake Sandbox** transitions in-place to the centered progress view titled `"Waking your Sandbox"` before restoring tabs);
+  - Sandboxes list page live transitions (`"Stopping <name>…"` → `"<name> stopped."`, `"Hibernating <name>…"` → `"<name> hibernated."`, `"<name> suspended."`, `"<name> is running."`) with no redundant redirect toast;
+  - `prefers-reduced-motion: reduce`, light and dark themes, desktop (1440 px) and mobile (390 px).
+- **Driving it:**
+  1. Open a running `standard` Sandbox with an active Terminal tab and click **Stop → Stop Sandbox**.
+  2. Verify no full-page reload occurs, no `"Sandbox status is unavailable…"` or `"Sandbox stop requested."` banner appears, the header pill reads `stopping`, and the viewport shows only a centered inline spinner with `"Stopping…"`.
+  3. Wait for the Sandbox to settle; verify it transitions cleanly to the minimal **Start Sandbox** button (bare play icon) and `"Stopped … · Files saved"` line.
+  4. Start the Sandbox, wait for `running`, then open `More actions` → **Hibernate → Hibernate Sandbox**.
+  5. Verify no page reload occurs, Cryo-Frost dissolves over the viewport, the header pill reads `hibernating`, the viewport shows `"Hibernating…"` and `"Saving memory and processes to disk."`, and zero `"stopping"` banners appear.
+  6. Wait for hibernate to complete; verify the page transitions directly from `hibernating` to `hibernated` without flashing `stopped`, showing the minimal **Wake Sandbox** button (bare play icon) and `"Hibernated … · Processes and files saved"`.
+  7. Click **Wake Sandbox**; verify the centered progress screen reads `"Waking your Sandbox"` until the Sandbox is ready.
+  8. Repeat **Hibernate** starting from a `suspended` Sandbox; verify Cryo-Frost stays frozen without un-frosting or reloading as it switches to `"Hibernating…"` and then settles into **Wake Sandbox**.
+- **Proof:**
+  - at most one lifecycle state surface narrates each state on the Sandbox detail page (never stacked `action-message` + `sandbox-notice` banners);
+  - Postgres `environments_live_changes` notifies `environment_changes` on `suspended_at`, `hibernated_at`, `hibernate_reason`, `hibernate_fallback_reason`, and `stop_reason` changes, and orchestration writes hibernate metadata before `state = 'stopped'` so `stopped` never flashes before `hibernated`;
+  - zero horizontal scroll at 390 px, `capitalsOffset` within 0.75 px on **Wake Sandbox**, and zero CSP violations under `style-src-attr 'none'`.
+- **Gotchas:** no-JS form POSTs keep their 303 redirect fallback, while omitting transitional `?message=` banners on the detail page and stripping `?message=` with `history.replaceState` when JS runs.
 - **Observed:** not yet observed.

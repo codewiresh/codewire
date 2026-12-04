@@ -223,8 +223,11 @@ pub(super) async fn observe_hibernate_during_scale_down(
     }
 }
 
-/// Marks a stopped environment as hibernated after orchestration has observed
-/// the host-side `hibernated` record and scaled the Pod down.
+/// Marks an environment as hibernated after orchestration has observed the
+/// host-side `hibernated` record and scaled the Pod down. Invoked while still
+/// `stopping` (before `complete_stop` flips `state` to `stopped`) so readers
+/// and SSE listeners never observe an intermediate plain-`stopped` state
+/// (#7010).
 pub(super) async fn mark_hibernated(
     authority: &ActivityAuthority,
     env_id: &str,
@@ -237,14 +240,14 @@ pub(super) async fn mark_hibernated(
     .unwrap_or_else(Utc::now);
     authority
         .execute_for_states(
-            &["stopped"],
+            &["stopping", "stopped"],
             sqlx::query(
                 "UPDATE environments
                     SET hibernated_at = $2,
                         hibernate_reason = $3,
                         hibernate_record = $4,
                         hibernate_fallback_reason = NULL
-                  WHERE id = $1 AND state = 'stopped'",
+                  WHERE id = $1 AND state IN ('stopping', 'stopped')",
             )
             .bind(env_id)
             .bind(at)

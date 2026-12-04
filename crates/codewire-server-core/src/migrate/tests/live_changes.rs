@@ -95,6 +95,35 @@ async fn live_changes_notify_once_at_commit_and_only_for_what_pages_show() -> an
         .await?;
         anyhow::ensure!(quiet(&pool, &mut listener).await?, "metering woke the pages");
 
+        // Sleep and hibernate lifecycle columns (0086, #7010) notify on change.
+        sqlx::query("UPDATE environments SET suspended_at = now() WHERE id = 'live-env'")
+            .execute(&pool)
+            .await?;
+        anyhow::ensure!(next(&mut listener).await? == format!("environment_changes {ENV}"));
+        sqlx::query("UPDATE environments SET suspended_at = NULL WHERE id = 'live-env'")
+            .execute(&pool)
+            .await?;
+        anyhow::ensure!(next(&mut listener).await? == format!("environment_changes {ENV}"));
+        sqlx::query("UPDATE environments SET stop_reason = 'hibernate_user' WHERE id = 'live-env'")
+            .execute(&pool)
+            .await?;
+        anyhow::ensure!(next(&mut listener).await? == format!("environment_changes {ENV}"));
+        sqlx::query(
+            "UPDATE environments SET hibernated_at = now(), hibernate_reason = 'user', \
+             hibernate_record = '{\"restore_generation\":1}'::jsonb WHERE id = 'live-env'",
+        )
+        .execute(&pool)
+        .await?;
+        anyhow::ensure!(next(&mut listener).await? == format!("environment_changes {ENV}"));
+        sqlx::query(
+            "UPDATE environments SET hibernate_fallback_reason = 'runtime_image_expired' \
+             WHERE id = 'live-env'",
+        )
+        .execute(&pool)
+        .await?;
+        anyhow::ensure!(next(&mut listener).await? == format!("environment_changes {ENV}"));
+        anyhow::ensure!(quiet(&pool, &mut listener).await?);
+
         // Setup moving on notifies; a pod address does not.
         sqlx::query(
             "INSERT INTO sandbox_environment_backend (environment_id, namespace) \

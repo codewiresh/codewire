@@ -1686,52 +1686,14 @@ async fn lifecycle_action<F>(
     headers: &HeaderMap,
     slug: &str,
     submission: EnvironmentIdSubmission,
-    message: &str,
+    message: &'static str,
     operation: F,
 ) -> Response
 where
     F: for<'a> FnOnce(&'a AppState, HeaderValue, String, String) -> LifecycleFuture<'a>,
 {
-    let list_context = submission.list_context.normalized();
-    let continuation = lifecycle_return_path(
-        slug,
-        &submission.environment_id,
-        &submission.return_to,
-        &list_context,
-    );
-    let (_, organization, cookie) =
-        match action_context(state, headers, slug, &submission.csrf, continuation.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
-    if !valid_identifier(&submission.environment_id) {
-        return mutation_redirect(
-            lifecycle_feedback_path(&list_context.list_url(slug), "", "invalid"),
-            "",
-            "",
-            headers,
-        );
-    }
-    let environment_id = submission.environment_id.clone();
-    match operation(state, cookie, organization.id, submission.environment_id).await {
-        Ok(()) => {
-            let destination = if message == "environment-destroying" {
-                deletion_feedback_path(&list_context.list_url(slug), &environment_id)
-            } else {
-                lifecycle_feedback_path(&continuation, message, "")
-            };
-            mutation_redirect(destination, "", "", headers)
-        }
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, headers)
-        }
-        Err(error) => mutation_redirect(
-            lifecycle_feedback_path(&continuation, "", mutation_error(&error)),
-            "",
-            "",
-            headers,
-        ),
-    }
+    super::sandbox_lifecycle::lifecycle_action(state, headers, slug, submission, message, operation)
+        .await
 }
 
 pub(super) fn lifecycle_return_path(
@@ -1749,7 +1711,7 @@ pub(super) fn lifecycle_return_path(
 
 /// Delete lands on the list and names the Sandbox there, so the page can say
 /// what became of it. Only a canonical Sandbox id is ever echoed.
-fn deletion_feedback_path(path: &str, environment_id: &str) -> String {
+pub(super) fn deletion_feedback_path(path: &str, environment_id: &str) -> String {
     let mut target = lifecycle_feedback_path(path, "environment-destroying", "");
     if super::terminal::canonical_environment_id(environment_id) {
         target.push_str("&environment=");
@@ -3727,7 +3689,8 @@ mod tests {
                 ..crashed.clone()
             },
         );
-        assert!(page.contains("data-sandbox-notice-action=\"start\">Start again</button>"));
+        assert!(page.contains("data-sandbox-notice-action=\"start\">"));
+        assert!(page.contains("data-sandbox-notice-start-label>Start again</span></button>"));
         // The message offers Start again, so the header's own Start waits
         // (owner, 2026-11-13, #3772).
         assert!(
@@ -3748,7 +3711,8 @@ mod tests {
         assert!(
             page.contains("data-sandbox-notice-text>No room to start this sandbox right now.</p>")
         );
-        assert!(page.contains("data-sandbox-notice-action=\"start\">Try again</button>"));
+        assert!(page.contains("data-sandbox-notice-action=\"start\">"));
+        assert!(page.contains("data-sandbox-notice-start-label>Try again</span></button>"));
         let page = render_terminal(
             &organization,
             crate::view::EnvironmentRow {
@@ -3999,7 +3963,7 @@ mod tests {
         };
         let deleting = sandbox(DELETING);
         assert!(deleting.starts_with(
-            " data-environment-name=\"old-pier\" data-environment-state=\"destroying\">"
+            " data-environment-name=\"old-pier\" data-environment-state=\"destroying\" data-environment-state-label=\"deleting…\">"
         ));
         assert!(deleting.contains("data-tone=\"warning\"><span class=\"cw-sr-only\" aria-hidden=\"true\">◌</span>deleting…</span>"));
         assert!(deleting.contains(&format!("href=\"/test/{DELETING}/\">Open Sandbox</a>")));

@@ -22,7 +22,7 @@ async function transport(page: Page) {
     setupFailed: false, notice: null as Record<string, unknown> | null,
     lifecycle: null as Record<string, unknown> | null };
   // Only the opted-in readiness request is answered with setupRunning and lifecycle.
-  await page.route("**/_fragments/terminal-readiness?fields=lifecycle", async (route) => {
+  await page.route("**/_fragments/terminal-readiness?fields=workspace", async (route) => {
     state.readinessReads += 1;
     await state.statusGate;
     await route.fulfill({ status: state.statusAvailable ? 200 : 503, json: {
@@ -496,7 +496,7 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await expect(menu.getByRole("button", { name: "Hibernate", exact: true })).toBeVisible();
   await menu.locator(":scope > summary").click();
 
-  // Hibernated (stopped) Sandbox: pill reads hibernated, notice says Start restores, Snapshot dialog opens.
+  // Hibernated (stopped) Sandbox: pill reads hibernated, sleep-family Wake Sandbox overlay shown, Snapshot dialog opens.
   state.running = false;
   state.detail = {
     state: "stopped", desiredState: "stopped", tone: "neutral", lastEvent: "5 min ago",
@@ -505,17 +505,19 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
     shutdownAt: null, actionsAllowed: true, pending: false,
   };
   state.lifecycle = {
-    stateLabel: "hibernated", suspended: false, hibernated: true,
+    stateLabel: "hibernated", suspended: false, hibernated: true, hibernating: false, stopping: false,
+    sleepMode: "hibernated", hibernatedMeta: "Hibernated 5 min ago · Processes and files saved", waking: false,
     suspendEligible: false, resumeEligible: false, hibernateEligible: false,
     snapshotEligible: true, forkEligible: true,
   };
   state.notice = {
-    kind: "message", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped",
-    text: "Hibernated (5 min ago). Processes and files are saved and will restore on Start.",
+    kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "",
+    text: "",
   };
   await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
   await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
-  await expect(page.locator("[data-sandbox-notice-text]")).toContainText("will restore on Start");
+  await expect(page.locator("[data-sleep-wake]")).toBeVisible();
+  await expect(page.locator("[data-suspend-meta]")).toContainText("Processes and files saved");
   menu = await openMenu(page, "More actions");
   await expect(menu.getByRole("button", { name: "Snapshot", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
@@ -3346,7 +3348,7 @@ test("a lifecycle submit remains locked across fresh polling and a cached return
   state.running = false;
   state.setupComplete = false;
   let submitted = 0;
-  await page.route("**/_actions/sandboxes/start", async (route) => {
+  await page.route("**/_actions/sandboxes/delete", async (route) => {
     submitted += 1;
     const form = new URLSearchParams(route.request().postData() || "");
     expect([...form.keys()].sort()).toEqual(["_csrf", "environment_id", "list_search", "list_state", "return_to"]);
@@ -3358,19 +3360,21 @@ test("a lifecycle submit remains locked across fresh polling and a cached return
     await route.fulfill({ status: 204, body: "" });
   });
   await openFixture(page);
-  await page.getByRole("button", { name: "Start", exact: true }).click();
+  const menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.locator('#sandbox-delete [data-sandbox-action="delete"]').click();
   await expect.poll(() => submitted).toBe(1);
   await checkReadinessNow(page);
   await expect(page.locator("[data-sandbox-observation-status]")).toContainText("Action submitted");
-  await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeDisabled();
+  await expect(page.locator('#sandbox-delete [data-sandbox-action="delete"]')).toBeDisabled();
   await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
   await expect(page.locator("[data-sandbox-observation-status]")).toContainText("outcome is not confirmed");
   await expect(page.getByRole("link", { name: "Reload Sandbox status", exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Reload Sandbox status", exact: true })).toHaveAttribute("href", "terminal-tabs.html?list_search=quiet-mesa&list_state=running");
   await expect(page.getByRole("link", { name: "Back to Sandboxes", exact: true })).toHaveAttribute("href", "sandboxes.html?search=quiet-mesa&state=running");
   await expect(page.locator("[data-terminal-reload]")).toHaveAttribute("href", "terminal-tabs.html?list_search=quiet-mesa&list_state=running");
-  await page.locator('[data-sandbox-actions] [data-sandbox-action="start"]').evaluate((button: HTMLButtonElement) => button.form!.requestSubmit(button));
-  await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeDisabled();
+  await page.locator('#sandbox-delete [data-sandbox-action="delete"]').evaluate((button: HTMLButtonElement) => button.form!.requestSubmit(button));
+  await expect(page.locator('#sandbox-delete [data-sandbox-action="delete"]')).toBeDisabled();
   expect(submitted).toBe(1);
   expect(state.launches).toBe(0);
   expect(state.stops).toBe(0);
@@ -3381,11 +3385,13 @@ test("a prevented native lifecycle submit does not leave the submission lock lat
   state.running = false;
   state.setupComplete = false;
   await openFixture(page);
+  const menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Delete", exact: true }).click();
   await page.evaluate(() => document.addEventListener("submit", (event) => event.preventDefault(), { once: true }));
-  await page.getByRole("button", { name: "Start", exact: true }).click();
-  await expect(page.locator("[data-sandbox-observation-status]")).toContainText("status is unavailable");
+  await page.locator('#sandbox-delete [data-sandbox-action="delete"]').click();
+  await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
   await checkReadinessNow(page);
-  await expect(page.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  await expect(page.locator('#sandbox-delete [data-sandbox-action="delete"]')).toBeEnabled();
   await expect(page.getByRole("link", { name: "Reload Sandbox status", exact: true })).toBeHidden();
   expect(state.launches).toBe(0);
   expect(state.stops).toBe(0);
@@ -4708,28 +4714,177 @@ test("Sandbox stop and hibernate banners clear immediately once settled (#6952)"
 
   // Transition to stopped well before the auto-dismiss timer expires: banner clears immediately.
   state.detail = { ...state.detail, state: "stopped", tone: "neutral", startEligible: true, pending: false };
-  state.notice = { kind: "message", text: "This Sandbox is stopped. Its files are kept.", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped" };
+  state.notice = { kind: "message", text: "Stopped just now · Files saved", tone: "neutral", action: "start", label: "Start Sandbox", dismissible: false, graphic: "stopped" };
   await sendLive(page, "sandbox");
   await settleReadiness(page);
   await expect(banner).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped");
-  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("This Sandbox is stopped. Its files are kept.");
+  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("Stopped just now · Files saved");
+  await expect(page.locator('[data-sandbox-notice-action="start"]')).toContainText("Start Sandbox");
 
   // Sibling hibernate request banner also clears immediately once hibernated.
   await page.unroute("**/reference/fixtures/terminal-tabs.html");
   state.detail = { ...state.detail, state: "stopping", tone: "warning", startEligible: false, pending: true };
-  state.notice = { kind: "banner", text: "This Sandbox is stopping.", tone: "info", action: "", label: "", dismissible: false, graphic: "" };
+  state.notice = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
   await routeActionBanner(page, "environment-hibernating", "Sandbox hibernate requested. Processes and files are being saved and will restore on Start.");
   await gotoFixture(page);
   await settleReadiness(page);
   await expect(banner).toBeVisible();
   state.detail = { ...state.detail, state: "stopped", tone: "neutral", startEligible: true, pending: false };
-  state.lifecycle = { stateLabel: "hibernated", suspended: false, hibernated: true, suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: true, forkEligible: true };
-  state.notice = { kind: "message", text: "Hibernated (just now). Processes and files are saved and will restore on Start.", tone: "neutral", action: "start", label: "Start", dismissible: false, graphic: "stopped" };
+  state.lifecycle = {
+    stateLabel: "hibernated", suspended: false, hibernated: true, hibernating: false, stopping: false,
+    sleepMode: "hibernated", hibernatedMeta: "Hibernated just now · Processes and files saved", waking: false,
+    suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: true, forkEligible: true,
+  };
+  state.notice = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
   await sendLive(page, "sandbox");
   await settleReadiness(page);
   await expect(banner).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
+  await expect(page.locator("[data-sleep-wake]")).toBeVisible();
+});
+
+test("in-place Stop shows centered Stopping… with zero duplicate banners and settles to Start Sandbox + Stopped meta (#7010)", async ({ page }) => {
+  const state = await transport(page);
+  let stopRequests = 0;
+  let releaseStop!: () => void;
+  const stopHeld = new Promise<void>((resolve) => { releaseStop = resolve; });
+  await page.route("**/_actions/sandboxes/stop", async (route) => {
+    expect(route.request().headers()["accept"]).toContain("application/json");
+    stopRequests += 1;
+    await stopHeld;
+    state.running = false;
+    state.detail = {
+      state: "stopping", desiredState: "stopped", tone: "warning", lastEvent: "just now",
+      resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+      startEligible: false, stopEligible: false, deleteEligible: false,
+      deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: true,
+    };
+    state.lifecycle = {
+      stateLabel: "stopping", suspended: false, hibernated: false, hibernating: false, stopping: true,
+      sleepMode: "", hibernatedMeta: "", waking: false,
+      suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "message", text: "Stopping…", tone: "neutral", action: "", label: "", dismissible: false, graphic: "stopping" };
+    await route.fulfill({ status: 200, json: { status: "stopping" } });
+  });
+  await gotoFixture(page);
+  await settleReadiness(page);
+  await page.locator('[data-dialog-open="sandbox-stop"]').click();
+  await page.locator('#sandbox-stop [data-sandbox-action="stop"]').click();
+
+  // In-flight: centered Stopping… immediately, zero "unavailable" or action banners.
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("stopping");
+  await expect(page.locator("[data-sandbox-notice]")).toHaveAttribute("data-graphic", "stopping");
+  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("Stopping…");
+  await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-action-message]")).toBeHidden();
+
+  releaseStop();
+  await settleReadiness(page);
+  expect(stopRequests).toBe(1);
+  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("Stopping…");
+  await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+
+  // Settles cleanly into stopped.
+  state.detail = { ...state.detail!, state: "stopped", tone: "neutral", startEligible: true, deleteEligible: true, pending: false };
+  state.lifecycle = { ...state.lifecycle!, stateLabel: "stopped", stopping: false, snapshotEligible: true };
+  state.notice = { kind: "message", text: "Stopped just now · Files saved", tone: "neutral", action: "start", label: "Start Sandbox", dismissible: false, graphic: "stopped" };
+  await sendLive(page, "sandbox");
+  await settleReadiness(page);
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped");
+  await expect(page.locator("[data-sandbox-notice-text]")).toHaveText("Stopped just now · Files saved");
+  await expect(page.locator('[data-sandbox-notice-action="start"]')).toBeVisible();
+  await expect(page.locator('[data-sandbox-notice-action="start"]')).toContainText("Start Sandbox");
+});
+
+test("in-place Hibernate uses Cryo-Frost, transitions atomically to Wake Sandbox, and wakes with Waking your Sandbox (#7010)", async ({ page }) => {
+  const state = await transport(page);
+  let hibernateRequests = 0;
+  let startRequests = 0;
+  let releaseWake!: () => void;
+  const wakeHeld = new Promise<void>((resolve) => { releaseWake = resolve; });
+  await page.route("**/_actions/sandboxes/hibernate", async (route) => {
+    expect(route.request().headers()["accept"]).toContain("application/json");
+    hibernateRequests += 1;
+    state.running = false;
+    state.detail = {
+      state: "stopping", desiredState: "stopped", tone: "warning", lastEvent: "just now",
+      resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+      startEligible: false, stopEligible: false, deleteEligible: false,
+      deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: true,
+    };
+    state.lifecycle = {
+      stateLabel: "hibernating", suspended: false, hibernated: false, hibernating: true, stopping: false,
+      sleepMode: "hibernating", hibernatedMeta: "", waking: false,
+      suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
+    await route.fulfill({ status: 200, json: { status: "hibernating" } });
+  });
+  await page.route("**/_actions/sandboxes/start", async (route) => {
+    expect(route.request().headers()["accept"]).toContain("application/json");
+    startRequests += 1;
+    await wakeHeld;
+    state.detail = {
+      state: "starting", desiredState: "started", tone: "warning", lastEvent: "just now",
+      resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+      startEligible: false, stopEligible: false, deleteEligible: true,
+      deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: true,
+    };
+    state.lifecycle = {
+      stateLabel: "starting", suspended: false, hibernated: false, hibernating: false, stopping: false,
+      sleepMode: "", hibernatedMeta: "", waking: true,
+      suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "setup", text: "This Sandbox is starting. Terminals open when it is ready.", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
+    await route.fulfill({ status: 200, json: { status: "starting" } });
+  });
+
+  await gotoFixture(page);
+  await settleReadiness(page);
+  await page.locator("[data-sandbox-menu] > summary").click();
+  await page.locator('[data-dialog-open="sandbox-hibernate"]').click();
+  await page.locator('#sandbox-hibernate [data-sandbox-action="hibernate"]').click();
+
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernating");
+  await expect(page.locator("[data-suspend-overlay]")).toBeVisible();
+  await expect(page.locator("[data-sleep-progress]")).toBeVisible();
+  await expect(page.locator("[data-sleep-progress-label]")).toHaveText("Hibernating…");
+  await expect(page.locator("[data-suspend-meta]")).toHaveText("Saving memory and processes to disk.");
+  await expect(page.locator("[data-sandbox-notice]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+  expect(hibernateRequests).toBe(1);
+
+  // Atomic settlement directly into hibernated (no intermediate stopped state).
+  state.detail = { ...state.detail!, state: "stopped", tone: "neutral", startEligible: true, deleteEligible: true, pending: false };
+  state.lifecycle = {
+    stateLabel: "hibernated", suspended: false, hibernated: true, hibernating: false, stopping: false,
+    sleepMode: "hibernated", hibernatedMeta: "Hibernated just now · Processes and files saved", waking: false,
+    suspendEligible: false, resumeEligible: false, hibernateEligible: false, snapshotEligible: true, forkEligible: true,
+  };
+  await sendLive(page, "sandbox");
+  await settleReadiness(page);
+  const wakeBtn = page.locator("[data-sleep-wake]");
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("hibernated");
+  await expect(wakeBtn).toBeVisible();
+  await expect(wakeBtn).toHaveText("Wake Sandbox");
+  await expect(page.locator("[data-suspend-meta]")).toHaveText("Hibernated just now · Processes and files saved");
+  await expect(page.locator("[data-sandbox-notice]")).toBeHidden();
+
+  // Click Wake Sandbox via keyboard: focus stays on button while request is held.
+  await wakeBtn.focus();
+  await page.keyboard.press("Enter");
+  await expect(wakeBtn).toHaveAttribute("aria-disabled", "true");
+  await expect(wakeBtn).toHaveText("Waking…");
+  await expect(wakeBtn).toBeFocused();
+
+  releaseWake();
+  await settleReadiness(page);
+  expect(startRequests).toBe(1);
+  await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
+  await expect(page.locator("[data-setup-progress]")).toBeVisible();
+  await expect(page.locator("#setup-progress-title")).toHaveText("Waking your Sandbox");
 });
 
 test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Continue, and Fork (#6882)", async ({ page }) => {

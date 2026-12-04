@@ -1305,21 +1305,21 @@ impl EnvironmentRow {
         crate::environment_connect::sandbox_notice(self)
     }
 
-    /// The lifecycle state as people read it. Deletion uses the product's
-    /// Delete language, a hibernated Sandbox reads "hibernated", and a
-    /// suspended Sandbox reads "suspended"; every other state reads as its name.
+    /// The lifecycle state as people read it.
     pub(crate) fn state_label(&self) -> &'static str {
-        if self.hibernated {
-            return "hibernated";
-        }
-        if self.suspended {
-            return "suspended";
-        }
-        match self.state {
-            "destroying" => "deleting…",
-            "destroyed" => "deleted",
-            state => state,
-        }
+        crate::environment_connect::lifecycle::state_label(self)
+    }
+
+    pub(crate) fn sleep_overlay_mode(&self) -> &'static str {
+        crate::environment_connect::lifecycle::sleep_overlay_mode(self)
+    }
+
+    pub(crate) fn hibernated_meta(&self) -> String {
+        crate::environment_connect::lifecycle::hibernated_meta(self)
+    }
+
+    pub(crate) fn waking(&self) -> bool {
+        crate::environment_connect::lifecycle::is_waking(self)
     }
 
     pub(crate) fn can_suspend(&self) -> bool {

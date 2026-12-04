@@ -184,6 +184,11 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
     match (row.state, row.status_code.as_str()) {
         ("destroying" | "destroyed", _) => SandboxNotice::none(),
         ("running", _) if !row.confidential_actions_allowed => SandboxNotice::none(),
+        // Sleep and stopping transitions take precedence over running notices (#7010).
+        ("running", _) if lifecycle::is_hibernating(row) => SandboxNotice::none(),
+        ("running", _) if lifecycle::is_stopping_transition(row) => {
+            SandboxNotice::message("stopping", "Stopping…".to_owned(), "neutral")
+        }
         // A failed setup leaves the Sandbox usable: the failure stays above
         // the terminals, which open so a person can fix it, then retry (#4767).
         ("running", _) if !row.setup_failure.is_empty() => SandboxNotice::banner(
@@ -250,56 +255,19 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
             SandboxNotice::banner(STARTING.to_owned(), "neutral").kind("setup")
         }
         ("stopped", _) if actions.pending => SandboxNotice::banner(PENDING.to_owned(), "info"),
-        ("stopped", _) if row.hibernated => {
-            let when = if row.hibernated_at.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", row.hibernated_at)
-            };
-            let text = if row.hibernate_reason == "idle" && row.idle_hibernate_seconds > 0 {
-                format!(
-                    "Hibernated after {} idle{when}. Processes and files are saved and will restore on Start.",
-                    codewire_project::idle_stop_words(row.idle_hibernate_seconds)
-                )
-            } else if row.hibernate_reason == "idle" {
-                format!(
-                    "Hibernated after being idle{when}. Processes and files are saved and will restore on Start."
-                )
-            } else if row.hibernate_reason == "maintenance" {
-                format!(
-                    "Hibernated for scheduled node maintenance{when}. Processes and files are saved and will restore automatically."
-                )
-            } else {
-                format!(
-                    "Hibernated{when}. Processes and files are saved and will restore on Start."
-                )
-            };
-            SandboxNotice::message("stopped", text, "neutral").offering(
-                actions.start,
-                "start",
-                "Start",
-            )
-        }
-        // It stopped itself: how long it was idle, as briefly as it can be
-        // said (#3384). `cw info` gives the full reason. Start, beside it, is
-        // how to start it again.
-        ("stopped", _) if row.stop_reason == "idle" => SandboxNotice::message(
-            "stopped",
-            format!(
-                "Stopped after {} idle. Files are kept.",
-                codewire_project::idle_stop_words(row.idle_stop_seconds)
-            ),
-            "neutral",
-        )
-        .offering(actions.start, "start", "Start"),
+        // Hibernated uses the unified sleep-family viewport overlay (#7010).
+        ("stopped", _) if row.hibernated => SandboxNotice::none(),
+        // Stopped uses the same quiet button + meta format as Suspended and
+        // Hibernated (#7010).
         ("stopped", _) => SandboxNotice::message(
             "stopped",
-            "This Sandbox is stopped. Its files are kept.".to_owned(),
+            lifecycle::stopped_meta(row),
             "neutral",
         )
-        .offering(actions.start, "start", "Start"),
+        .offering(actions.start, "start", "Start Sandbox"),
         (_, "sandbox_replacing") => SandboxNotice::banner(said(STARTING), "info"),
-        ("stopping", _) => SandboxNotice::banner("This Sandbox is stopping.".to_owned(), "info"),
+        ("stopping", _) if lifecycle::is_hibernating(row) => SandboxNotice::none(),
+        ("stopping", _) => SandboxNotice::message("stopping", "Stopping…".to_owned(), "neutral"),
         ("resizing", _) => SandboxNotice::banner(
             "This Sandbox is being resized. Terminals open when it is ready.".to_owned(),
             "info",
@@ -426,19 +394,39 @@ mod tests {
         let hibernated = environment_row(hibernated_env);
         assert!(hibernated.hibernated);
         assert_eq!(hibernated.state_label(), "hibernated");
+        assert_eq!(hibernated.sleep_overlay_mode(), "hibernated");
+        let meta = hibernated.hibernated_meta();
+        assert!(meta.contains("Hibernated after 6 hours idle"), "{meta}");
+        assert!(meta.contains("Processes and files saved"), "{meta}");
         let notice = sandbox_notice(&hibernated);
-        assert_eq!(notice.kind, "message");
-        assert_eq!(notice.action, "start");
-        assert_eq!(notice.label, "Start");
-        assert!(
-            notice.text.contains("Hibernated after 6 hours idle"),
-            "{}",
-            notice.text
-        );
-        assert!(
-            notice.text.contains("Processes and files are saved"),
-            "{}",
-            notice.text
+        assert_eq!(notice.kind, "none");
+
+        let hibernating = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000006".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: DesiredState::Stopped.into(),
+            stop_reason: "hibernate_user".into(),
+            ..Default::default()
+        });
+        assert_eq!(hibernating.state_label(), "hibernating");
+        assert_eq!(hibernating.sleep_overlay_mode(), "hibernating");
+        assert_eq!(sandbox_notice(&hibernating).kind, "none");
+
+        let stopping = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000007".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: DesiredState::Stopped.into(),
+            ..Default::default()
+        });
+        assert_eq!(stopping.state_label(), "stopping");
+        let stop_notice = sandbox_notice(&stopping);
+        assert_eq!(
+            (
+                stop_notice.kind,
+                stop_notice.graphic,
+                stop_notice.text.as_str()
+            ),
+            ("message", "stopping", "Stopping…")
         );
 
         let fallback = environment_row(Environment {
@@ -577,7 +565,11 @@ mod tests {
             let notice = sandbox_notice(&stale);
             assert_eq!(notice.tone, "neutral", "{code}");
             assert_eq!(notice.action, "start", "{code}");
-            assert_eq!(notice.text, "This Sandbox is stopped. Its files are kept.");
+            assert_eq!(notice.label, "Start Sandbox", "{code}");
+            assert_eq!(
+                notice.text,
+                format!("Stopped {} · Files saved", stale.last_event)
+            );
         }
 
         // A non-transient error on an error sandbox is never suppressed by age.

@@ -140,7 +140,7 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0087.
+    // (which equals the 41-migration history it replaced), 0002 to 0088.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
         "a691dd141d1042a07bbab6ea997ed251bd271d244dc927f92f9adbfb84ebe248";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
@@ -338,6 +338,8 @@ mod tests {
     const APPLIED_HIBERNATE_INTERCEPTION_CA_CHECKSUM: &str = "97ade9ed5ab0048d77b1228e84b8d6c0ed37b39227257ccd770bc556d4eaa872d9ca661e8eb50d17c9061473a359aa32";
     // SHA-384 of 0087_organization_tailscale.sql (#5741).
     const APPLIED_ORGANIZATION_TAILSCALE_CHECKSUM: &str = "00deaf2d19b99c11fe8fa3334950915cabbff5837d8388410eba8d69e7c81afac46a0d35b845439a37189f93773594e0";
+    // SHA-384 of 0088_live_sleep_changes.sql (#7010).
+    const APPLIED_LIVE_SLEEP_CHANGES_CHECKSUM: &str = "0c7b9165a4f2e7cb93b9d3494b73207f05eaae284e7bbfd0f4fcac3eccb8116d44882c4a902b6fb78e38d1aeb1152745";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1506,6 +1508,7 @@ mod tests {
             (85, APPLIED_ORGANIZATION_ASSISTANT_CHANNELS_CHECKSUM),
             (86, APPLIED_HIBERNATE_INTERCEPTION_CA_CHECKSUM),
             (87, APPLIED_ORGANIZATION_TAILSCALE_CHECKSUM),
+            (88, APPLIED_LIVE_SLEEP_CHANGES_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1536,8 +1539,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 87
-                    && first.iter().map(|migration| migration.0).eq(1..=87)
+                first.len() == 88
+                    && first.iter().map(|migration| migration.0).eq(1..=88)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

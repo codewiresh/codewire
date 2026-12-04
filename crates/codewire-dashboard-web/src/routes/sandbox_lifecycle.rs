@@ -80,7 +80,7 @@ pub(super) struct ForkSubmission {
     list_context: SandboxListContext,
 }
 
-fn wants_json(headers: &HeaderMap) -> bool {
+pub(super) fn wants_json(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
@@ -92,7 +92,7 @@ fn wants_json(headers: &HeaderMap) -> bool {
         })
 }
 
-fn json_response(status: StatusCode, body: impl Serialize) -> Response {
+pub(super) fn json_response(status: StatusCode, body: impl Serialize) -> Response {
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -103,7 +103,11 @@ fn json_response(status: StatusCode, body: impl Serialize) -> Response {
     response
 }
 
-fn json_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+pub(super) fn json_error(
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> Response {
     #[derive(Serialize)]
     struct ErrorBody {
         error: &'static str,
@@ -118,7 +122,7 @@ fn json_error(status: StatusCode, code: &'static str, message: &'static str) -> 
     )
 }
 
-fn json_action_context_error(response: Response) -> Response {
+pub(super) fn json_action_context_error(response: Response) -> Response {
     let status = response.status();
     if status.is_redirection() || status == StatusCode::UNAUTHORIZED {
         json_error(
@@ -141,7 +145,7 @@ fn json_action_context_error(response: Response) -> Response {
     }
 }
 
-fn connect_http_status(error: &ConnectError) -> StatusCode {
+pub(super) fn connect_http_status(error: &ConnectError) -> StatusCode {
     match error.code {
         ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
         ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
@@ -152,6 +156,123 @@ fn connect_http_status(error: &ConnectError) -> StatusCode {
         }
         ErrorCode::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+pub(super) fn lifecycle_json_outcome(
+    outcome: Result<(), ConnectError>,
+    status_name: &'static str,
+) -> Response {
+    #[derive(Serialize)]
+    struct StatusBody {
+        status: &'static str,
+    }
+    match outcome {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            StatusBody {
+                status: status_name,
+            },
+        ),
+        Err(error) if error.code == ErrorCode::Unauthenticated => json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Sign in again to manage this Sandbox.",
+        ),
+        Err(error) => {
+            let code = mutation_error(&error);
+            json_error(
+                connect_http_status(&error),
+                code,
+                super::environments::page_error(code),
+            )
+        }
+    }
+}
+
+pub(super) async fn lifecycle_action<F>(
+    state: &AppState,
+    headers: &HeaderMap,
+    slug: &str,
+    submission: EnvironmentIdSubmission,
+    message: &'static str,
+    operation: F,
+) -> Response
+where
+    F: for<'a> FnOnce(
+        &'a AppState,
+        HeaderValue,
+        String,
+        String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ConnectError>> + Send + 'a>,
+    >,
+{
+    let as_json = wants_json(headers) && message != "environment-destroying";
+    let list_context = submission.list_context.normalized();
+    let continuation = lifecycle_return_path(
+        slug,
+        &submission.environment_id,
+        &submission.return_to,
+        &list_context,
+    );
+    let (_, organization, cookie) =
+        match action_context(state, headers, slug, &submission.csrf, continuation.clone()).await {
+            Ok(context) => context,
+            Err(response) => {
+                return if as_json {
+                    json_action_context_error(response)
+                } else {
+                    response
+                };
+            }
+        };
+    if !valid_identifier(&submission.environment_id) {
+        if as_json {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                super::environments::page_error("invalid"),
+            );
+        }
+        return mutation_redirect(
+            lifecycle_feedback_path(&list_context.list_url(slug), "", "invalid"),
+            "",
+            "",
+            headers,
+        );
+    }
+    let environment_id = submission.environment_id.clone();
+    let outcome = operation(state, cookie, organization.id, submission.environment_id).await;
+    if as_json {
+        let status_name = match message {
+            "environment-started" => "starting",
+            "environment-stopping" => "stopping",
+            _ => "ok",
+        };
+        return lifecycle_json_outcome(outcome, status_name);
+    }
+    match outcome {
+        Ok(()) => {
+            let destination = if message == "environment-destroying" {
+                super::environments::deletion_feedback_path(
+                    &list_context.list_url(slug),
+                    &environment_id,
+                )
+            } else {
+                lifecycle_feedback_path(&continuation, message, "")
+            };
+            mutation_redirect(destination, "", "", headers)
+        }
+        Err(error) if error.code == ErrorCode::Unauthenticated => {
+            login_redirect(&continuation, headers)
+        }
+        Err(error) => mutation_redirect(
+            lifecycle_feedback_path(&continuation, "", mutation_error(&error)),
+            "",
+            "",
+            headers,
+        ),
     }
 }
 
@@ -368,6 +489,7 @@ pub(super) async fn hibernate(
     headers: HeaderMap,
     Form(submission): Form<EnvironmentIdSubmission>,
 ) -> Response {
+    let as_json = wants_json(&headers);
     let list_context = submission.list_context.normalized();
     let continuation = lifecycle_return_path(
         &slug,
@@ -385,9 +507,22 @@ pub(super) async fn hibernate(
     .await
     {
         Ok(context) => context,
-        Err(response) => return response,
+        Err(response) => {
+            return if as_json {
+                json_action_context_error(response)
+            } else {
+                response
+            };
+        }
     };
     if !valid_identifier(&submission.environment_id) {
+        if as_json {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                super::environments::page_error("invalid"),
+            );
+        }
         return mutation_redirect(
             lifecycle_feedback_path(&list_context.list_url(&slug), "", "invalid"),
             "",
@@ -403,6 +538,18 @@ pub(super) async fn hibernate(
     )
     .await
     {
+        Ok(()) if as_json => {
+            #[derive(Serialize)]
+            struct HibernatingBody {
+                status: &'static str,
+            }
+            json_response(
+                StatusCode::OK,
+                HibernatingBody {
+                    status: "hibernating",
+                },
+            )
+        }
         Ok(()) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "environment-hibernating", ""),
             "",
@@ -410,7 +557,23 @@ pub(super) async fn hibernate(
             &headers,
         ),
         Err(error) if error.code == ErrorCode::Unauthenticated => {
-            login_redirect(&continuation, &headers)
+            if as_json {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                    "Sign in again to manage this Sandbox.",
+                )
+            } else {
+                login_redirect(&continuation, &headers)
+            }
+        }
+        Err(error) if as_json => {
+            let code = hibernate_error(&error);
+            json_error(
+                connect_http_status(&error),
+                code,
+                super::environments::page_error(code),
+            )
         }
         Err(error) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "", hibernate_error(&error)),

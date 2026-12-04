@@ -589,6 +589,9 @@
     let runtimeAvailable = false;
     let runtimeRunning = false;
     let runtimeSuspended = root.dataset.terminalSuspended === "true";
+    let runtimeHibernating = false;
+    let runtimeHibernated = false;
+    let runtimeStopping = false;
     let runtimeStarting = false;
     // Setup completed, or failed with nothing owning the Sandbox: terminals
     // open either way (#4767).
@@ -599,7 +602,8 @@
     // asked for runs when that list settles (#4762).
     let initialOwed = false;
     let runtimeChecking = true;
-    const runtimeControlReady = () => runtimeAvailable && runtimeRunning && !runtimeSuspended;
+    const runtimeControlReady = () => runtimeAvailable && runtimeRunning
+      && !runtimeSuspended && !runtimeHibernating && !runtimeStopping;
     const runtimeReady = () => runtimeControlReady() && setupSettled;
     // Known not ready: the status says the Sandbox is stopped, suspended, or
     // still setting up. An unknown status, such as one failed poll, is not
@@ -608,11 +612,16 @@
     const runtimeBlocked = () => runtimeAvailable && !runtimeReady();
     const readinessMessage = () => runtimeChecking ? "Checking Sandbox status before restoring terminals…"
       : !runtimeAvailable ? "Sandbox status is unavailable. Terminal controls are paused."
+      : runtimeHibernating ? "Hibernating…"
+      : runtimeStopping ? "Stopping…"
+      : runtimeHibernated ? "Sandbox is hibernated. Wake to reconnect terminals."
       : runtimeSuspended ? "Sandbox is suspended. Resume to reconnect terminals."
       : !runtimeRunning ? runtimeStarting ? "This Sandbox is starting. Terminals open when it is ready."
         : "Start this Sandbox to use its terminals."
         : "Sandbox setup is not complete. Terminal controls will be available when setup completes.";
-    const readinessTone = () => runtimeAvailable && (!runtimeRunning || runtimeSuspended) ? "neutral" : "warning";
+    const readinessTone = () => runtimeAvailable
+      && (!runtimeRunning || runtimeSuspended || runtimeHibernated || runtimeHibernating || runtimeStopping)
+      ? "neutral" : "warning";
 
     function announce(text) { message.textContent = text; }
     // The empty state never invites an action the page cannot take: it
@@ -3275,6 +3284,9 @@
       runtimeChecking = !status.available && status.checking === true;
       runtimeRunning = status.running;
       runtimeSuspended = status.suspended === true;
+      runtimeHibernating = status.hibernating === true;
+      runtimeHibernated = status.hibernated === true;
+      runtimeStopping = status.stopping === true;
       runtimeStarting = status.starting === true;
       setupSettled = status.setupComplete || status.setupFailed === true;
       const ready = runtimeReady();

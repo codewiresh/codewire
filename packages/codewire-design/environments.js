@@ -604,18 +604,23 @@
     const shell = list.querySelector("[data-list-state]");
     const rows = new Map();
     list.querySelectorAll("tr[data-environment-id]").forEach((row) => {
-      const { environmentId: id, environmentName: name, environmentState: state } = row.dataset;
-      if (canonicalId(id) && name && state) rows.set(id, { name, state });
+      const { environmentId: id, environmentName: name, environmentState: state, environmentStateLabel: label } = row.dataset;
+      const effective = label || state;
+      if (canonicalId(id) && name && effective) rows.set(id, { name, state: effective });
     });
     return { query: shell ? `${shell.dataset.listSearch ?? ""}\n${shell.dataset.listState}` : null, rows };
   };
   const transitionMessage = (name, before, after) => {
-    if (before === "destroying") {
-      if (after === undefined || after === "destroyed") return `${name} deleted.`;
+    if (before === "destroying" || before === "deleting…") {
+      if (after === undefined || after === "destroyed" || after === "deleted") return `${name} deleted.`;
       return after === "error" ? `${name} could not be deleted.` : "";
     }
-    if (after === "destroying") return `Deleting ${name}…`;
+    if (after === "destroying" || after === "deleting…") return `Deleting ${name}…`;
+    if (after === "hibernating") return `Hibernating ${name}…`;
+    if (after === "stopping") return `Stopping ${name}…`;
+    if (after === "hibernated") return `${name} hibernated.`;
     if (after === "stopped") return `${name} stopped.`;
+    if (after === "suspended") return `${name} suspended.`;
     // Resize reports its own outcome; every other return to running is news.
     if (after === "running" && before !== "resizing") return `${name} is running.`;
     return "";
@@ -641,7 +646,7 @@
         if (after?.state === before.state) return;
         const message = transitionMessage(after?.name ?? before.name, before.state, after?.state);
         if (message) messages.push(message);
-        else if (before.state === "stopping") settledStopping = true;
+        else if (before.state === "stopping" || before.state === "hibernating") settledStopping = true;
       });
       if (messages.length) showInventoryStatus(status, messages.join(" "));
       else if (settledStopping && pendingRequestStatuses.has(status.textContent)) clearInventoryStatus(status);
@@ -654,6 +659,57 @@
   // once the page has loaded announces it, and starts its timer.
   const initialStatus = document.querySelector("[data-inventory-status]");
   if (initialStatus?.textContent) showInventoryStatus(initialStatus, initialStatus.textContent);
+  // Submit list-page lifecycle actions in-place via JSON so rows update live
+  // and toasts come solely from observed row transitions without a redirect (#7010).
+  const listLifecyclePath = /\/_actions\/sandboxes\/(start|stop|suspend|resume|hibernate)$/;
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !document.getElementById("environment-list")) return;
+    if (!form.closest("#organization-content")) return;
+    const match = listLifecyclePath.exec(new URL(form.action, window.location.origin).pathname);
+    if (!match) return;
+    const list = document.getElementById("environment-list");
+    const envId = form.elements.namedItem("environment_id")?.value || "";
+    if (!list || !canonicalId(envId)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const openDialog = form.closest("dialog[open]") || document.querySelector("dialog[data-inventory-stop-dialog][open]");
+    if (openDialog instanceof HTMLDialogElement) openDialog.close();
+    const openMenu = form.closest("details[open]");
+    if (openMenu instanceof HTMLDetailsElement) openMenu.open = false;
+    const body = new URLSearchParams();
+    for (const [key, val] of new FormData(form).entries()) {
+      if (typeof val === "string") body.append(key, val);
+    }
+    void (async () => {
+      try {
+        const response = await fetch(form.action, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: body.toString(),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const status = document.querySelector("[data-inventory-status]");
+          if (status) {
+            showInventoryStatus(status, typeof payload.message === "string" && payload.message
+              ? payload.message : "Could not complete Sandbox action. Try again.");
+          }
+          return;
+        }
+        await refreshRow(list, envId);
+      } catch {
+        const status = document.querySelector("[data-inventory-status]");
+        if (status) showInventoryStatus(status, "Could not reach the Sandbox service. Try again.");
+      }
+    })();
+  }, true);
   document.addEventListener("htmx:afterSwap", (event) => {
     const list = event.target instanceof Element && event.target.id === "environment-list" ? event.target : null;
     if (!list) return;

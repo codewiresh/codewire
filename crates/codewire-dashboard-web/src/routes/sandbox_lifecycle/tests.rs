@@ -644,7 +644,13 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
             .text()
             .await
             .unwrap();
-        assert!(detail_html.contains("will restore on Start."));
+        assert!(
+            detail_html.contains(
+                "data-sleep-mode=\"hibernated\" data-suspend-overlay data-visible=\"true\""
+            )
+        );
+        assert!(detail_html.contains(">Wake Sandbox</span>"));
+        assert!(detail_html.contains("Processes and files saved"));
     }
 
     // Confidential Sandbox: none of Suspend, Resume, Hibernate, Snapshot, or Fork appear.
@@ -702,8 +708,12 @@ async fn suspend_and_resume_return_no_store_json_when_requested_and_preserve_csr
         "no-store"
     );
 
-    // Valid JSON suspend & resume return 200 OK JSON without a 303 redirect.
-    for (action, expected_status) in [("suspend", "suspended"), ("resume", "resumed")] {
+    // Valid JSON suspend, resume & hibernate return 200 OK JSON without a 303 redirect.
+    for (action, expected_status) in [
+        ("suspend", "suspended"),
+        ("resume", "resumed"),
+        ("hibernate", "hibernating"),
+    ] {
         let resp = client
             .post(format!(
                 "{}/synthetic/_actions/sandboxes/{action}",
@@ -732,6 +742,7 @@ async fn suspend_and_resume_return_no_store_json_when_requested_and_preserve_csr
     let seen = calls.lock().unwrap().clone();
     assert!(seen.iter().any(|p| p.ends_with("/SuspendEnvironment")));
     assert!(seen.iter().any(|p| p.ends_with("/ResumeEnvironment")));
+    assert!(seen.iter().any(|p| p.ends_with("/HibernateEnvironment")));
 }
 
 #[tokio::test]

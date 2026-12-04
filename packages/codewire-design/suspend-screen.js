@@ -359,6 +359,7 @@
     let hasSnapshot = false;
     let rafId = null;
     let progress = 0;
+    let pendingOnSettled = null;
 
     function stopAnimation() {
       if (rafId !== null) {
@@ -426,7 +427,23 @@
     }
 
     function freeze(onSettled) {
+      // Already frozen (for example suspended -> hibernating): keep the current
+      // frosted canvas and overlay visible with zero un-frost jump (#7010).
+      if (root.dataset.suspendStage === "suspended") {
+        overlay.hidden = false;
+        overlay.dataset.visible = "true";
+        if (onSettled) onSettled();
+        return;
+      }
+      if (root.dataset.suspendStage === "frosting") {
+        if (onSettled) {
+          const prev = pendingOnSettled;
+          pendingOnSettled = () => { if (prev) prev(); onSettled(); };
+        }
+        return;
+      }
       stopAnimation();
+      pendingOnSettled = onSettled || null;
       const snap = capturePane();
       if (snap) {
         if (!glRenderer) glRenderer = createGlRenderer(fxCanvas);
@@ -443,12 +460,15 @@
         root.dataset.suspendStage = "suspended";
         overlay.hidden = false;
         overlay.dataset.visible = "true";
-        if (onSettled) onSettled();
+        const cb = pendingOnSettled;
+        pendingOnSettled = null;
+        if (cb) cb();
       });
     }
 
     function showColdSuspended() {
       stopAnimation();
+      pendingOnSettled = null;
       hasSnapshot = false;
       progress = 1;
       fxLayer.hidden = true;
@@ -460,21 +480,10 @@
 
     function thaw(onDone) {
       stopAnimation();
+      pendingOnSettled = null;
       overlay.dataset.visible = "false";
-      if (!hasSnapshot) {
-        // Cold-loaded suspended Sandbox: capture the newly restored live pane to un-frost into.
-        delete root.dataset.suspendStage;
-        const snap = capturePane();
-        if (snap) {
-          if (!glRenderer) glRenderer = createGlRenderer(fxCanvas);
-          if (glRenderer) {
-            glRenderer.upload(snap);
-            hasSnapshot = true;
-            fxLayer.hidden = false;
-            glRenderer.draw(1);
-          }
-        }
-      }
+      // Cold-loaded suspended Sandboxes have no pre-suspend canvas; clear
+      // directly instead of capturing placeholder empty-state copy (#7010).
       if (!hasSnapshot || !glRenderer || reducedMotion()) {
         clear();
         if (onDone) onDone();
@@ -489,6 +498,7 @@
 
     function clear() {
       stopAnimation();
+      pendingOnSettled = null;
       hasSnapshot = false;
       progress = 0;
       fxLayer.hidden = true;

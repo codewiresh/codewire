@@ -4,6 +4,7 @@
 /* A ready terminal, faked for the preview. */
 .cw-journey-screen { grid-row: 6; grid-column: 1; padding: var(--space-3) var(--space-4); background: var(--bg-base); }
 .cw-journey-screen[hidden] { display: none; }
+.cw-durable-terminal[data-suspend-stage] > .cw-journey-screen { visibility: hidden; }
 .cw-journey-terminal { margin: 0; color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-small); }
 .cw-journey-prompt { color: var(--success); }
 .cw-journey-cursor { display: inline-block; inline-size: 0.6em; block-size: 1.1em; vertical-align: text-bottom; background: var(--fg-primary); animation: cw-journey-blink 1s steps(1) infinite; }

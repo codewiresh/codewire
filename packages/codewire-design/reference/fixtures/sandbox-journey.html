@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
   <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/environments.css"><link rel="stylesheet" href="../../routes/terminal.css">
   <script src="../../dashboard.js" defer></script>
+  <script src="../../suspend-screen.js" defer></script>
   <link rel="stylesheet" href="sandbox-journey.css">
   <script src="sandbox-journey.js" defer></script>
 </head>
@@ -48,8 +49,20 @@
   "failureText": "npm install exited with code 1. Fix .codewire/setup.sh, then retry.",
   "failedBanner": "Setup failed at Running setup commands: npm install exited with code 1.",
   "noCapacityText": "No room to start this sandbox right now.",
-  "stoppedText": "This Sandbox is stopped. Its files are kept.",
-  "idleStoppedText": "Stopped after 6 hours idle. Files are kept.",
+  "stoppedText": "Stopped 12m ago · Files saved",
+  "stoppedNowText": "Stopped just now · Files saved",
+  "idleStoppedText": "Stopped after 6 hours idle · Files saved",
+  "stoppingText": "Stopping…",
+  "suspendedMeta": "Paused 2m ago",
+  "hibernatingMeta": "Saving memory and processes to disk.",
+  "hibernatedMeta": "Hibernated 12m ago · Processes and files saved",
+  "hibernatedIdleMeta": "Hibernated after 6 hours idle · Processes and files saved",
+  "wakingHeading": "Waking your Sandbox",
+  "wakingSteps": [
+    ["Restoring memory and processes", 2.1],
+    ["Reattaching the network", 0.9],
+    ["Waiting for the Sandbox to answer", 1.2]
+  ],
   "crashedText": "This sandbox stopped unexpectedly and is restarting.",
   "restartedText": "Restarted at 14:02 UTC after its node was replaced. Running processes were lost."
 }
@@ -134,9 +147,9 @@
           <section class="cw-sandbox-notice" aria-label="Sandbox status" data-sandbox-notice data-kind="setup" data-tone="neutral" data-graphic="">
             <svg class="cw-sandbox-notice-graphic" data-notice-graphic="crashed" viewBox="0 0 96 80" aria-hidden="true"><rect x="14" y="10" width="68" height="58" rx="8"/><path d="M14 22h68"/><path d="M33 33l8 8m0-8l-8 8M55 33l8 8m0-8l-8 8"/><path d="M36 59q12-9 24 0"/></svg>
             <svg class="cw-sandbox-notice-graphic" data-notice-graphic="no-capacity" viewBox="0 0 96 80" aria-hidden="true"><rect x="8" y="8" width="56" height="64" rx="6"/><path d="M8 29h56M8 51h56"/><rect x="15" y="14" width="18" height="10" rx="2"/><rect x="38" y="14" width="19" height="10" rx="2"/><rect x="15" y="35" width="24" height="11" rx="2"/><rect x="44" y="35" width="13" height="11" rx="2"/><rect x="15" y="57" width="13" height="10" rx="2"/><rect x="33" y="57" width="24" height="10" rx="2"/><rect x="72" y="52" width="18" height="16" rx="3" stroke-dasharray="3 3"/></svg>
-            <svg class="cw-sandbox-notice-graphic" data-notice-graphic="stopped" viewBox="0 0 96 80" aria-hidden="true"><rect x="14" y="14" width="60" height="56" rx="8"/><path d="M14 26h60"/><path d="M29 43q5 4 10 0M49 43q5 4 10 0"/><path d="M38 56q6 3 12 0"/><path d="M78 6h9l-9 10h9"/></svg>
+            <span class="cw-sandbox-notice-spinner" data-notice-graphic="stopping" aria-hidden="true"><span class="cw-spinner"></span></span>
             <p class="cw-sandbox-notice-text" role="status" data-sandbox-notice-text hidden></p>
-            <div class="cw-sandbox-notice-actions" data-journey-actions><button class="cw-button cw-button--outline cw-button--small" type="button" data-journey-action hidden></button></div>
+            <div class="cw-sandbox-notice-actions" data-journey-actions><button class="cw-button cw-button--small" type="button" data-sandbox-notice-action="start" data-journey-action hidden><svg class="cw-icon cw-suspend-play-icon cw-notice-start-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play"/></svg><span data-journey-action-label></span></button></div>
             <section class="cw-setup-progress" aria-labelledby="journey-title" data-setup-progress>
               <h2 id="journey-title" data-journey-heading></h2>
               <p class="cw-setup-progress-status cw-sr-only" role="status" data-setup-status></p>
@@ -145,7 +158,21 @@
               <div class="cw-setup-bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" data-journey-progress><span></span></div>
             </section>
           </section>
-          <div class="cw-journey-screen" data-journey-terminal hidden><pre class="cw-journey-terminal"><span class="cw-journey-prompt">dev@test3:~/app$</span> <span class="cw-journey-cursor"></span></pre></div>
+          <div class="cw-journey-screen" data-journey-terminal data-terminal-panels hidden><pre class="cw-journey-terminal"><span class="cw-journey-prompt">dev@test3:~/app$</span> cargo test --lib
+running 42 tests
+test worker::lifecycle::hibernate::marks_hibernated_before_stopped ... ok
+test routes::terminal_readiness::workspace_fields ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured
+
+<span class="cw-journey-prompt">dev@test3:~/app$</span> <span class="cw-journey-cursor"></span></pre></div>
+          <div class="cw-suspend-fx" data-suspend-fx aria-hidden="true" hidden><canvas class="cw-suspend-fx-canvas" data-suspend-fx-canvas></canvas></div>
+          <section class="cw-suspend-overlay" aria-label="Sandbox sleep state" data-sleep-mode="none" data-suspend-overlay data-visible="false" hidden>
+            <button class="cw-button" type="button" data-suspend-resume hidden><svg class="cw-icon cw-suspend-play-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play"/></svg><span data-suspend-resume-label>Resume Sandbox</span></button>
+            <button class="cw-button" type="button" data-sleep-wake hidden><svg class="cw-icon cw-suspend-play-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play"/></svg><span data-sleep-wake-label>Wake Sandbox</span></button>
+            <div class="cw-sleep-progress" data-sleep-progress hidden><span class="cw-spinner" aria-hidden="true"></span><span>Hibernating…</span></div>
+            <p class="cw-suspend-meta" data-suspend-meta hidden></p>
+          </section>
           <footer class="cw-workspace-statusbar">
             <dl class="cw-workspace-facts"><div><dt>Last event</dt><dd>just now</dd></div><div><dt>Auto-delete</dt><dd>off</dd></div><div class="cw-workspace-fact-id"><dt class="cw-sr-only">Sandbox ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div></dl>
           </footer>

@@ -189,13 +189,15 @@ test("inventory stop requested toast dismisses promptly and clears when stopping
   await page.clock.runFor(1);
   await expect(status).toBeEmpty();
 
-  // When a stopping row settles without its own announcement (e.g. leaves a filtered view), clear immediately.
+  // When a stopping row transitions live, the toast updates to the named live transition.
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
   await expect(status).toHaveText("Sandbox stop requested.");
   await refresh(page, [{ id: quietMesa, state: "stopping", tone: "warning" }]);
-  await expect(status).toHaveText("Sandbox stop requested.");
-  await refresh(page, [{ id: quietMesa, state: null }]);
-  await expect(status).toBeEmpty();
+  await expect(status).toHaveText("Stopping quiet-mesa…");
+  await refresh(page, [{ id: quietMesa, state: "hibernating", tone: "warning" }]);
+  await expect(status).toHaveText("Hibernating quiet-mesa…");
+  await refresh(page, [{ id: quietMesa, state: "hibernated", tone: "neutral" }]);
+  await expect(status).toHaveText("quiet-mesa hibernated.");
 });
 
 test("a failed refresh speaks once through the same status and keeps its note until recovery", async ({ page }) => {
