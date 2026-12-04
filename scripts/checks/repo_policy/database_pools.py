@@ -33,72 +33,91 @@ TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*(?:all\s*\(\s*)?test\b|(?:\
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?\.rs|[^/]*_tests?\.rs|tests/[^/]*(?:/.*)?)$")
 
 
+_RUST_LEX = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|b?r(#*)"'
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\.[^'\n]{0,12}|[^\\'])'"
+)
+_NON_NEWLINE = re.compile(r"[^\n]+")
+
+
+def _blank_span(span: str) -> str:
+    if "\n" not in span:
+        return " " * len(span)
+    return _NON_NEWLINE.sub(lambda m: " " * (m.end() - m.start()), span)
+
+
 def without_comments_and_strings(source: str) -> str:
     """Blanks comments, strings and char literals, keeping every line break."""
-    out = list(source)
+    chunks: list[str] = []
     length = len(source)
-
-    def blank(start: int, end: int) -> None:
-        for index in range(start, min(end, length)):
-            if out[index] != "\n":
-                out[index] = " "
-
-    index = 0
-    while index < length:
-        pair = source[index:index + 2]
-        if pair == "//":
-            end = source.find("\n", index)
-            end = length if end < 0 else end
-        elif pair == "/*":
-            depth, end = 1, index + 2
+    cursor = 0
+    while cursor < length:
+        match = _RUST_LEX.search(source, cursor)
+        if match is None:
+            chunks.append(source[cursor:])
+            break
+        start = match.start()
+        if start > cursor:
+            chunks.append(source[cursor:start])
+        token = match.group(0)
+        if token == "/*":
+            depth, end = 1, start + 2
             while end < length and depth:
-                if source[end:end + 2] == "/*":
-                    depth, end = depth + 1, end + 2
-                elif source[end:end + 2] == "*/":
-                    depth, end = depth - 1, end + 2
+                next_open = source.find("/*", end)
+                next_close = source.find("*/", end)
+                if next_close < 0:
+                    end = length
+                    break
+                if 0 <= next_open < next_close:
+                    depth += 1
+                    end = next_open + 2
                 else:
-                    end += 1
-        elif raw := re.match(r'b?r(#*)"', source[index:index + 80]):
-            closing = source.find('"' + raw.group(1), index + raw.end())
-            end = length if closing < 0 else closing + 1 + len(raw.group(1))
-        elif source[index] == '"':
-            end = index + 1
-            while end < length and source[end] != '"':
-                end += 2 if source[end] == "\\" else 1
-            end += 1
-        elif char := re.match(r"'(?:\\.[^']*|[^\\'])'", source[index:index + 16]):
-            end = index + char.end()
+                    depth -= 1
+                    end = next_close + 2
+        elif match.group(1) is not None:
+            hashes = match.group(1)
+            closing = source.find('"' + hashes, match.end())
+            end = length if closing < 0 else closing + 1 + len(hashes)
         else:
-            index += 1
-            continue
-        blank(index, end)
-        index = end
-    return "".join(out)
+            end = match.end()
+        chunks.append(_blank_span(source[start:end]))
+        cursor = end
+    return "".join(chunks)
 
 
 def production_source(source: str) -> str:
     """Rust source without comments, strings or items marked as tests."""
-    code = list(without_comments_and_strings(source))
-    text = "".join(code)
-    position = 0
-    while attribute := TEST_ATTRIBUTE.search(text, position):
+    text = without_comments_and_strings(source)
+    if not TEST_ATTRIBUTE.search(text):
+        return text
+    chunks: list[str] = []
+    length = len(text)
+    cursor = 0
+    while attribute := TEST_ATTRIBUTE.search(text, cursor):
+        start = attribute.start()
+        if start > cursor:
+            chunks.append(text[cursor:start])
         depth, end = 0, attribute.end()
-        while end < len(text):
-            if text[end] == "{":
+        while end < length:
+            ch = text[end]
+            if ch == "{":
                 depth += 1
-            elif text[end] == "}":
+            elif ch == "}":
                 depth -= 1
                 if depth == 0:
                     break
-            elif text[end] == ";" and depth == 0:
+            elif ch == ";" and depth == 0:
                 break
             end += 1
-        for index in range(attribute.start(), min(end + 1, len(text))):
-            if code[index] != "\n":
-                code[index] = " "
-        text = "".join(code)
-        position = attribute.start() + 1
-    return text
+        stop = min(end + 1, length)
+        chunks.append(_blank_span(text[start:stop]))
+        cursor = stop
+    if cursor < length:
+        chunks.append(text[cursor:])
+    return "".join(chunks)
 
 
 def violations_from(sources: dict[str, str]) -> list[str]:
@@ -107,6 +126,8 @@ def violations_from(sources: dict[str, str]) -> list[str]:
     seen: set[str] = set()
     for path, source in sorted(sources.items()):
         if path == CHECKED_OPTIONS_OWNER or TEST_FILE.search(path):
+            continue
+        if not UNCHECKED_POOL.search(source):
             continue
         production = production_source(source)
         for match in UNCHECKED_POOL.finditer(production):

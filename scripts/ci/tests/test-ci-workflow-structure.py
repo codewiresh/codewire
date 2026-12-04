@@ -55,6 +55,8 @@ WORKFLOW_MUTATIONS below).
 """
 
 import functools
+import concurrent.futures
+import os
 import re
 import subprocess
 import sys
@@ -114,15 +116,19 @@ STEPS_REF = re.compile(r"steps\.([A-Za-z0-9_-]+)\.")
 FAMILY_RUNNER = re.compile(r"scripts/ci/verify/run-product-verification\.sh")
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
 def load(text):
-    workflow = yaml.safe_load(text)
+    workflow = yaml.load(text, Loader=_YAML_LOADER)
     # PyYAML reads the bare key `on` as True.
     workflow["on"] = workflow.get("on") or workflow.pop(True)
     return workflow
 
 
 def dump(value):
-    return yaml.safe_dump(value, sort_keys=True, width=1 << 20)
+    return yaml.dump(value, Dumper=_YAML_DUMPER, sort_keys=True, width=1 << 20)
 
 
 def needs_of(job):
@@ -852,6 +858,25 @@ def workflow_texts():
     return {path.name: path.read_text() for path in sorted(WORKFLOWS.glob("*.y*ml"))}
 
 
+def _run_ci_mutation(name, text):
+    mutated = MUTATIONS[name](text)
+    if mutated == text:
+        return f"mutation {name!r} changed nothing"
+    if not check(mutated):
+        return f"mutation {name!r} was not rejected"
+    return None
+
+
+def _run_workflow_mutation(name, texts):
+    workflow, mutate = WORKFLOW_MUTATIONS[name]
+    mutated = mutate(texts[workflow])
+    if mutated == texts[workflow]:
+        return f"mutation {name!r} changed nothing"
+    if not all_workflow_errors(texts | {workflow: mutated}):
+        return f"mutation {name!r} was not rejected"
+    return None
+
+
 def main():
     text = CI.read_text()
     errors = check(text)
@@ -860,22 +885,15 @@ def main():
     if errors:
         print("test-ci-workflow-structure: FAIL\n  " + "\n  ".join(errors), file=sys.stderr)
         return 1
-    for name, mutate in MUTATIONS.items():
-        mutated = mutate(text)
-        if mutated == text:
-            print(f"test-ci-workflow-structure: FAIL mutation {name!r} changed nothing", file=sys.stderr)
-            return 1
-        if not check(mutated):
-            print(f"test-ci-workflow-structure: FAIL mutation {name!r} was not rejected", file=sys.stderr)
-            return 1
-    for name, (workflow, mutate) in WORKFLOW_MUTATIONS.items():
-        mutated = mutate(texts[workflow])
-        if mutated == texts[workflow]:
-            print(f"test-ci-workflow-structure: FAIL mutation {name!r} changed nothing", file=sys.stderr)
-            return 1
-        if not all_workflow_errors(texts | {workflow: mutated}):
-            print(f"test-ci-workflow-structure: FAIL mutation {name!r} was not rejected", file=sys.stderr)
-            return 1
+    workers = max(1, min(os.cpu_count() or 1, 8))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+        ci_futures = [pool.submit(_run_ci_mutation, name, text) for name in MUTATIONS]
+        wf_futures = [pool.submit(_run_workflow_mutation, name, texts) for name in WORKFLOW_MUTATIONS]
+        for fut in (*ci_futures, *wf_futures):
+            failure = fut.result()
+            if failure:
+                print(f"test-ci-workflow-structure: FAIL {failure}", file=sys.stderr)
+                return 1
     print(f"test-ci-workflow-structure: PASS workflows={len(texts)} ci_jobs={len(load(text)['jobs'])} "
           f"mutations_rejected={len(MUTATIONS) + len(WORKFLOW_MUTATIONS)}")
     return 0

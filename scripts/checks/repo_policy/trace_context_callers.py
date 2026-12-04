@@ -28,6 +28,8 @@ def violations_from(sources: dict[str, str]) -> list[str]:
     for path, source in sorted(sources.items()):
         if TEST_FILE.search(path):
             continue
+        if "inject_http_headers" not in source:
+            continue
         production = production_source(source)
         definitions = {match.start(1) for match in DEFINITION.finditer(production)}
         for match in NAME.finditer(production):

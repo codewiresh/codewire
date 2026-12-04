@@ -34,49 +34,84 @@ def endpoint_path_defaults(sanitized: str) -> list[str]:
     ]
 
 
+_MESH_LEX = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|b?r(#*)"'
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\[\s\S]|[^'\\])'"
+)
+_MESH_NON_NEWLINE = re.compile(r"[^\n]+")
+_MESH_CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
+
+
+def _blank_preserving_newlines(span: str) -> str:
+    if "\n" not in span:
+        return " " * len(span)
+    return _MESH_NON_NEWLINE.sub(lambda m: " " * (m.end() - m.start()), span)
+
+
 def sanitize_rust_source(text: str) -> str:
-    chars = list(text)
-
-    def blank(start: int, end: int) -> None:
-        for index in range(start, min(end, len(chars))):
-            if chars[index] != "\n":
-                chars[index] = " "
-
-    index = 0
-    while index < len(text):
-        char = text[index]
-        next_char = text[index + 1] if index + 1 < len(text) else ""
-        if char == "/" and next_char == "/":
-            end = index
-            while end < len(text) and text[end] != "\n":
-                end += 1
-            blank(index, end)
-            index = end
-        elif char == "/" and next_char == "*":
-            depth = 1
-            end = index + 2
-            while end < len(text) and depth > 0:
-                if text[end : end + 2] == "/*":
+    length = len(text)
+    chunks: list[str] = []
+    cursor = 0
+    while cursor < length:
+        match = _MESH_LEX.search(text, cursor)
+        if match is None:
+            chunks.append(text[cursor:])
+            break
+        start = match.start()
+        token = match.group(0)
+        if token.startswith("//"):
+            if start > cursor:
+                chunks.append(text[cursor:start])
+            chunks.append(" " * (match.end() - start))
+            cursor = match.end()
+        elif token == "/*":
+            if start > cursor:
+                chunks.append(text[cursor:start])
+            depth, end = 1, start + 2
+            while end < length and depth > 0:
+                next_open = text.find("/*", end)
+                next_close = text.find("*/", end)
+                if next_close < 0:
+                    end = length
+                    break
+                if 0 <= next_open < next_close:
                     depth += 1
-                    end += 2
-                elif text[end : end + 2] == "*/":
-                    depth -= 1
-                    end += 2
+                    end = next_open + 2
                 else:
-                    end += 1
-            blank(index, end)
-            index = end
+                    depth -= 1
+                    end = next_close + 2
+            chunks.append(_blank_preserving_newlines(text[start:end]))
+            cursor = end
+        elif match.group(1) is not None:
+            hashes = match.group(1)
+            closing = text.find('"' + hashes, match.end())
+            end = length if closing < 0 else closing + 1 + len(hashes)
+            chunks.append(text[cursor:end])
+            cursor = end
         else:
-            index = skip_token(text, index)
+            chunks.append(text[cursor:match.end()])
+            cursor = match.end()
 
-    comment_free = "".join(chars)
-    for match in re.finditer(r"#\[cfg\(test\)\]", comment_free):
-        if chars[match.start()] == " ":
+    comment_free = "".join(chunks)
+    if "#[cfg(test)]" not in comment_free:
+        return comment_free
+
+    out_chunks: list[str] = []
+    pos = 0
+    cf_len = len(comment_free)
+    for match in _MESH_CFG_TEST.finditer(comment_free):
+        start = match.start()
+        if start < pos:
             continue
+        if start > pos:
+            out_chunks.append(comment_free[pos:start])
         index = match.end()
         depth = 0
         entered = False
-        while index < len(comment_free):
+        while index < cf_len:
             char = comment_free[index]
             if char in {'"', "'"} or is_raw_string_start(comment_free, index):
                 index = skip_token(comment_free, index)
@@ -93,9 +128,11 @@ def sanitize_rust_source(text: str) -> str:
                     index += 1
                     break
             index += 1
-        blank(match.start(), index)
-
-    return "".join(chars)
+        out_chunks.append(_blank_preserving_newlines(comment_free[start:index]))
+        pos = index
+    if pos < cf_len:
+        out_chunks.append(comment_free[pos:])
+    return "".join(out_chunks)
 
 
 def skip_token(text: str, index: int) -> int:

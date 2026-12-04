@@ -78,28 +78,39 @@ def violations_from(sources: dict[str, str]) -> list[str]:
     """SOURCES maps repository paths under crates/ to their Rust text."""
     failures: list[str] = []
     for path, source in sorted(sources.items()):
-        production = rust_production(path, source)
-        if production is None:
+        if not path.endswith(".rs") or TEST_FILE.search(path):
             continue
+        in_projection = path in PROJECTION or path.startswith(PROJECTION_DIRECTORIES)
+        if in_projection and path not in PROJECTION:
+            failures.append(f"{path}: a new projection module joins PROJECTION after review (#4664)")
+        in_preview = path == PREVIEW or path.startswith(PREVIEW_DIRECTORY)
+        check_field = path.startswith(FIELD_CRATES) and not (
+            path in FIELD_READERS or path.startswith(FIELD_READER_MODULE)
+        )
+        if not (
+            in_projection
+            or in_preview
+            or "HOSTED_DAEMON_IDENTITY_FILES_DIRECTORY" in source
+            or (check_field and ".identity_files" in source)
+        ):
+            continue
+        production = production_source(source)
         for match in DIRECTORY.finditer(production):
             if path not in DIRECTORY_NAMERS:
                 failures.append(
                     f"{path}:{line_number(production, match.start())}: only the token-file code names the "
                     "identity token directory; a new reader is reviewed and added to DIRECTORY_NAMERS first (#4664)")
-        if path.startswith(FIELD_CRATES) and not (path in FIELD_READERS or path.startswith(FIELD_READER_MODULE)):
+        if check_field:
             for match in FIELD.finditer(production):
                 failures.append(
                     f"{path}:{line_number(production, match.start())}: only the token-file code reads "
                     "identity_files; a new reader is reviewed and added to FIELD_READERS first (#4664)")
-        in_projection = path in PROJECTION or path.startswith(PROJECTION_DIRECTORIES)
-        if in_projection and path not in PROJECTION:
-            failures.append(f"{path}: a new projection module joins PROJECTION after review (#4664)")
         if in_projection:
             for match in FILE_READ.finditer(production):
                 failures.append(
                     f"{path}:{line_number(production, match.start())}: a projection reads no file, so no "
                     f"identity token file reaches a launch's values: {match.group(0)} (#4664)")
-        if path == PREVIEW or path.startswith(PREVIEW_DIRECTORY):
+        if in_preview:
             for match in PREVIEW_FILE_ACCESS.finditer(production):
                 failures.append(
                     f"{path}:{line_number(production, match.start())}: the preview proxy uses no file system "
