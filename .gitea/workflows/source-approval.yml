@@ -186,8 +186,12 @@ jobs:
           python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate"
 
       # The workspace image pin (#6990): a change to crates/codewire-workspace-image/src/pin.rs
-      # is proved from protected base against git history (SOURCE_SHA on base, matching
-      # INPUTS_SHA256 & AGENT_VERSIONS, rotated PREVIOUS_DIGESTS) and the public GHCR index.
+      # is proved offline from protected base against git history (canonical layout,
+      # linux/amd64 + linux/arm64 platforms, rotated PREVIOUS_DIGESTS, SOURCE_SHA on
+      # base, matching INPUTS_SHA256 & AGENT_VERSIONS). Online GHCR index digest
+      # verification runs on egress-allowed trusted runners (support-images.yaml's
+      # propose-workspace-image-pin.sh and release verify-release-support-pair.sh);
+      # untrusted-light has no ghcr.io egress or Harbor pull credentials.
       # Candidate code never runs.
       - name: Prove the workspace image pin from protected base
         shell: bash
@@ -208,14 +212,10 @@ jobs:
             exit 65
           }
           python3 -I -B - "$base" "$cand" "$GITHUB_WORKSPACE/.content-scan" "${BASE_SHA:-}" "$tool" <<'PY'
-          import hashlib
           import importlib.util
-          import json
-          import os
           from pathlib import Path
           import subprocess
           import sys
-          import urllib.request
 
           base, cand, history, base_sha, tool_path = (
               Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
@@ -253,30 +253,6 @@ jobs:
               expected_agents = dict(sorted(mod.agent_versions(history, src).items()))
               if cand_pin["agents"] != expected_agents:
                   sys.exit(f"workspace image pin: AGENT_VERSIONS mismatch for {src}")
-
-          registry = os.environ.get("WORKSPACE_PIN_REGISTRY", "https://ghcr.io").rstrip("/")
-          with urllib.request.urlopen(
-              f"{registry}/token?scope=repository:codewiresh/workspace:pull", timeout=20
-          ) as resp:
-              token = json.loads(resp.read().decode())["token"]
-          req = urllib.request.Request(
-              f"{registry}/v2/codewiresh/workspace/manifests/{cand_pin['source_sha']}",
-              headers={
-                  "Authorization": f"Bearer {token}",
-                  "Accept": ", ".join(mod.INDEX_MEDIA_TYPES),
-              },
-          )
-          with urllib.request.urlopen(req, timeout=20) as resp:
-              body = resp.read()
-              hdr_digest = resp.headers.get("Docker-Content-Digest")
-          body_digest = "sha256:" + hashlib.sha256(body).hexdigest()
-          if body_digest != cand_pin["digest"] or (hdr_digest and hdr_digest != cand_pin["digest"]):
-              sys.exit(
-                  f"workspace image pin: published index digest {body_digest} does not match pinned {cand_pin['digest']}"
-              )
-          platforms = mod.index_platforms(json.loads(body.decode()))
-          if platforms != list(mod.RELEASE_PLATFORMS):
-              sys.exit(f"workspace image pin: published index serves {platforms}, expected {list(mod.RELEASE_PLATFORMS)}")
 
           print(f"workspace image pin: proved {cand_pin['digest']} from {cand_pin['source_sha'][:12]}")
           PY

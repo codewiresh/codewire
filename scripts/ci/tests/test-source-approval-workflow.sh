@@ -404,13 +404,17 @@ ln -sf /bin/true "$ws/.source-approval-base/scripts/ci/release/nix_release_pin.p
 [[ "$(nix_proof "$ws")" == 65 ]] || fail 'a base tool that is not a regular file was run'
 
 # Workspace and egress image pin proofs (#6990): protected base verifies both
-# pins as data without running candidate scripts.
+# pins offline as data without running candidate scripts or calling external registries
+# (untrusted-light has no ghcr.io egress or Harbor pull credentials).
 ws_pin_step="$FIXTURE/ws-pin-step.sh"
 awk '/^      - name: Prove the workspace image pin from protected base$/ { found = 1; next }
      found && /^        run: \|$/ { capture = 1; next }
      capture && /^      - name:/ { exit }
      capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$ws_pin_step"
 [[ -s "$ws_pin_step" ]] || fail 'missing workspace image pin proof step in source-approval.yml'
+if grep -Eq 'urllib|ghcr\.io|WORKSPACE_PIN_REGISTRY' "$ws_pin_step"; then
+  fail 'workspace image pin proof step in source-approval.yml must stay offline (untrusted-light has no ghcr.io egress)'
+fi
 
 egress_pin_step="$FIXTURE/egress-pin-step.sh"
 awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ { found = 1; next }
@@ -429,6 +433,185 @@ cp "$ROOT/scripts/ci/images/workspace-image-pin.py" "$ws_same/.source-approval-b
 (cd "$ws_same" && GITHUB_WORKSPACE="$ws_same" bash -euo pipefail "$ws_pin_step") >"$ws_same.out" 2>&1 ||
   fail "unchanged workspace pin was not skipped: $(cat "$ws_same.out")"
 grep -Fq 'unchanged from base' "$ws_same.out" || fail "unexpected unchanged workspace pin output: $(cat "$ws_same.out")"
+
+python3 -I - "$ws_pin_step" "$ROOT/scripts/ci/images/workspace-image-pin.py" "$FIXTURE/ws-pin-offline" <<'PY' ||
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+step_path, tool_src, root = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+spec = importlib.util.spec_from_file_location("ws_pin_test_tool", tool_src)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+OLD_DIGEST = "sha256:" + "a" * 64
+NEW_DIGEST = "sha256:" + "b" * 64
+OTHER_DIGEST = "sha256:" + "c" * 64
+
+
+def git(repo: Path, *args: str) -> str:
+    res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def commit_all(repo: Path, message: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def render_pin(repo: Path, digest: str, source_sha: str, previous: list[str],
+               *, platforms=None, inputs_override=None, agents_override=None) -> str:
+    pin = mod.validate({
+        "digest": digest,
+        "platforms": list(mod.RELEASE_PLATFORMS if platforms is None else platforms),
+        "source_sha": source_sha,
+        "inputs_sha256": inputs_override or mod.inputs_sha256(repo, source_sha),
+        "agents": dict(sorted((agents_override or mod.agent_versions(repo, source_sha)).items())),
+        "previous_digests": previous,
+    })
+    return mod.render(pin)
+
+
+# Build a local git history with base_sha (containing source_sha) and an unrelated side_sha.
+history = root / "history"
+history.mkdir(parents=True, exist_ok=True)
+git(history, "init", "-q", "-b", "main")
+(history / "images/base").mkdir(parents=True)
+(history / "images/workspace").mkdir(parents=True)
+(history / "images/base/apt").write_text("base-v1\n", encoding="utf-8")
+(history / "images/workspace/Dockerfile").write_text(
+    "".join(f"RUN npm install -g {pkg}@1.0.0\n" for pkg in mod.AGENT_PACKAGES.values()),
+    encoding="utf-8",
+)
+c1 = commit_all(history, "initial workspace definition")
+
+(history / "images/workspace/Dockerfile").write_text(
+    "".join(f"RUN npm install -g {pkg}@2.0.0\n" for pkg in mod.AGENT_PACKAGES.values()),
+    encoding="utf-8",
+)
+base_sha = commit_all(history, "update workspace agents")
+
+git(history, "checkout", "-q", "-b", "side", c1)
+(history / "images/workspace/Dockerfile").write_text(
+    "".join(f"RUN npm install -g {pkg}@3.0.0\n" for pkg in mod.AGENT_PACKAGES.values()),
+    encoding="utf-8",
+)
+side_sha = commit_all(history, "unrelated branch workspace change")
+git(history, "checkout", "-q", "main")
+
+base_pin_text = render_pin(history, OLD_DIGEST, c1, [])
+valid_cand_text = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST])
+
+
+def run_step(name: str, cand_text: str | None, *, symlink_cand: bool = False,
+             symlink_tool: bool = False) -> subprocess.CompletedProcess[str]:
+    ws = root / name
+    if ws.exists():
+        shutil.rmtree(ws)
+    (ws / ".source-approval-base/crates/codewire-workspace-image/src").mkdir(parents=True)
+    (ws / ".source-approval-base/scripts/ci/images").mkdir(parents=True)
+    (ws / "candidate/crates/codewire-workspace-image/src").mkdir(parents=True)
+    (ws / "candidate/scripts/ci/images").mkdir(parents=True)
+    shutil.copytree(history, ws / ".content-scan")
+
+    (ws / ".source-approval-base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+    tool_dst = ws / ".source-approval-base/scripts/ci/images/workspace-image-pin.py"
+    if symlink_tool:
+        tool_dst.symlink_to("/bin/true")
+    else:
+        shutil.copy2(tool_src, tool_dst)
+    # Candidate's own script must never execute.
+    (ws / "candidate/scripts/ci/images/workspace-image-pin.py").write_text(
+        "raise SystemExit('candidate script ran')\n", encoding="utf-8",
+    )
+    cand_pin_dst = ws / "candidate" / mod.PIN
+    if symlink_cand:
+        cand_pin_dst.symlink_to(ws / ".source-approval-base" / mod.PIN)
+    elif cand_text is not None:
+        cand_pin_dst.write_text(cand_text, encoding="utf-8")
+
+    env = dict(os.environ)
+    env["GITHUB_WORKSPACE"] = str(ws)
+    env["BASE_SHA"] = base_sha
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", str(step_path)],
+        cwd=ws, env=env, capture_output=True, text=True,
+    )
+
+
+res = run_step("valid-rotation", valid_cand_text)
+assert res.returncode == 0, f"valid changed pin failed ({res.returncode}): {res.stdout}{res.stderr}"
+assert f"workspace image pin: proved {NEW_DIGEST} from {base_sha[:12]}" in res.stdout, (
+    f"unexpected output: {res.stdout!r}"
+)
+
+# Single-platform pin is refused.
+single_plat = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], platforms=["linux/amd64"])
+res = run_step("single-platform", single_plat)
+assert res.returncode != 0 and "does not serve linux/arm64" in res.stderr, (
+    f"single-platform pin was not refused: rc={res.returncode} out={res.stdout} err={res.stderr}"
+)
+
+# Missing PREVIOUS_DIGESTS rotation is refused.
+bad_rot = render_pin(history, NEW_DIGEST, base_sha, [OTHER_DIGEST])
+res = run_step("bad-rotation", bad_rot)
+assert res.returncode != 0 and "previous digest did not rotate cleanly from base" in res.stderr, (
+    f"broken previous-digest rotation was not refused: rc={res.returncode} err={res.stderr}"
+)
+
+# SOURCE_SHA outside protected base ancestry is refused.
+bad_anc = render_pin(history, NEW_DIGEST, side_sha, [OLD_DIGEST])
+res = run_step("non-ancestor-source", bad_anc)
+assert res.returncode != 0 and "not an ancestor of protected base" in res.stderr, (
+    f"non-ancestor SOURCE_SHA was not refused: rc={res.returncode} err={res.stderr}"
+)
+
+# INPUTS_SHA256 mismatch is refused.
+bad_inputs = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], inputs_override="0" * 64)
+res = run_step("inputs-mismatch", bad_inputs)
+assert res.returncode != 0 and "INPUTS_SHA256 mismatch" in res.stderr, (
+    f"mismatched INPUTS_SHA256 was not refused: rc={res.returncode} err={res.stderr}"
+)
+
+# AGENT_VERSIONS mismatch is refused.
+bad_agents = dict(mod.agent_versions(history, base_sha))
+bad_agents["codex"] = "9.9.9"
+bad_agents_pin = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], agents_override=bad_agents)
+res = run_step("agents-mismatch", bad_agents_pin)
+assert res.returncode != 0 and "AGENT_VERSIONS mismatch" in res.stderr, (
+    f"mismatched AGENT_VERSIONS was not refused: rc={res.returncode} err={res.stderr}"
+)
+
+# Symlinked candidate pin.rs is refused (make base different so cmp does not skip).
+ws_sym = root / "symlink-cand"
+if ws_sym.exists():
+    shutil.rmtree(ws_sym)
+(ws_sym / ".source-approval-base/crates/codewire-workspace-image/src").mkdir(parents=True)
+(ws_sym / ".source-approval-base/scripts/ci/images").mkdir(parents=True)
+(ws_sym / "candidate/crates/codewire-workspace-image/src").mkdir(parents=True)
+(ws_sym / ".source-approval-base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+(ws_sym / "alt-pin.rs").write_text(valid_cand_text, encoding="utf-8")
+(ws_sym / "candidate" / mod.PIN).symlink_to(ws_sym / "alt-pin.rs")
+shutil.copy2(tool_src, ws_sym / ".source-approval-base/scripts/ci/images/workspace-image-pin.py")
+env = dict(os.environ)
+env["GITHUB_WORKSPACE"] = str(ws_sym)
+env["BASE_SHA"] = base_sha
+res = subprocess.run(["bash", "-euo", "pipefail", str(step_path)], cwd=ws_sym, env=env,
+                     capture_output=True, text=True)
+assert res.returncode != 0 and "missing or a symlink" in res.stderr, (
+    f"symlinked candidate pin was not refused: rc={res.returncode} err={res.stderr}"
+)
+
+# Symlinked base tool is refused with exit 65.
+res = run_step("symlink-tool", valid_cand_text, symlink_tool=True)
+assert res.returncode == 65, f"symlinked base tool exited {res.returncode}, expected 65"
+PY
+  fail 'workspace image pin offline proof cases failed'
 
 eg_ws="$FIXTURE/egress-pin-test"
 mkdir -p "$eg_ws/.source-approval-base/deployments/k8s/egress" \
