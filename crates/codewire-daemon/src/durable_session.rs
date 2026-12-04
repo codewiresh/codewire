@@ -7094,6 +7094,7 @@ mod tests {
         let (temp, engine) = working_dir_engine(None).await;
         let workspace = temp.path().join("workspace");
         let token_file = temp.path().join("seen-token.txt");
+        let release_file = temp.path().join("release.flag");
         let script = format!(
             "printf '%s' \"$OSC7577_TOKEN\" > '{}'; \
              python3 -c '
@@ -7113,8 +7114,13 @@ def send(key, argv):
 send(\"forged-token\", [\"claude\", \"--resume\", \"bad\"])
 send(tok, [\"/bin/sh\", \"-c\", \"id\"])
 send(tok, [\"claude\", \"--resume\", \"sess-42\"])
-'",
+# Stay alive until the daemon verifies /proc/<pid>/stat and persists the spec.
+deadline = time.monotonic() + 15.0
+while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
+    time.sleep(0.02)
+' '{}'",
             token_file.display(),
+            release_file.display(),
         );
         let launched = engine
             .launch(v1::LaunchSessionRequest {
@@ -7127,6 +7133,36 @@ send(tok, [\"claude\", \"--resume\", \"sess-42\"])
             })
             .await
             .expect("launch PTY session");
+
+        let metadata_path = engine
+            .inner
+            .root
+            .join(&launched.session_id)
+            .join(METADATA_FILE);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_resume_spec = || {
+                    std::fs::read_to_string(&metadata_path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<PersistedSession>(&raw).ok())
+                        .is_some_and(|persisted| persisted.resume_spec.is_some())
+                };
+                if has_resume_spec() {
+                    return;
+                }
+                let record = engine.get(&launched.session_id).await.unwrap();
+                if !is_live_state(record.state) {
+                    if has_resume_spec() {
+                        return;
+                    }
+                    panic!("PTY session exited before verified resume_spec was persisted");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("verified allowlisted resume spec must persist while emitter is alive");
+        std::fs::write(&release_file, b"release").expect("write release flag");
 
         let exited = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7145,14 +7181,7 @@ send(tok, [\"claude\", \"--resume\", \"sess-42\"])
 
         // Token must NEVER appear in RPC record or persisted metadata on disk.
         assert!(!format!("{exited:?}").contains(&token));
-        let raw_metadata = std::fs::read_to_string(
-            engine
-                .inner
-                .root
-                .join(&launched.session_id)
-                .join(METADATA_FILE),
-        )
-        .expect("metadata.json exists");
+        let raw_metadata = std::fs::read_to_string(&metadata_path).expect("metadata.json exists");
         assert!(
             !raw_metadata.contains(&token),
             "OSC7577_TOKEN must never be persisted to disk"
