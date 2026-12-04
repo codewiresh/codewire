@@ -1040,9 +1040,10 @@ class MainPushDeferralContractTests(unittest.TestCase):
                 self.assertEqual(actions_value(runs_on, context), expected)
         heavy = self.workflow["jobs"]["database"]["runs-on"]
         self.assertEqual(heavy, runners.HEAVY)
-        # A pull request's transport packages need the large class's memory
-        # (owner, 2026-11-12): they take the heavy pair too.
-        self.assertEqual(self.workflow["jobs"]["rust-packages"]["runs-on"], runners.HEAVY)
+        # The 12 GiB untrusted medium pool now exceeds the 11 GiB large class
+        # (infra#1534), so rust-packages runs on medium and frees the two large
+        # VMs for Database verification.
+        self.assertEqual(self.workflow["jobs"]["rust-packages"]["runs-on"], runners.MEDIUM)
         self.assertEqual(actions_value(heavy, self.context("push") | {
             "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_HEAVY": "untrusted-heavy-label"}),
             "unset-CODEWIRE_CI_RUNNER_TRUSTED_HEAVY")
