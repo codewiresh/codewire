@@ -721,12 +721,50 @@ fi
 while [ "$#" -gt 0 ]; do [ "$1" = --archive-file ] && { shift; cp "${0%/*}/archive.tar.zst" "$1"; }; shift; done
 CARGO
 chmod +x "$work/legs-bin/cargo"
-# What it writes: a zstd tar of one test binary that carries a debug section.
-mkdir -p "$work/legs-archive/target/debug/deps"
+# What it writes: a zstd tar shaped like a cargo-nextest archive, including a
+# test binary that carries a debug section plus metadata for slim slicing.
+mkdir -p "$work/legs-archive/target/nextest" "$work/legs-archive/target/debug/deps"
 cp "$(type -P true)" "$work/legs-archive/target/debug/deps/tests-0123"
 printf 'debug-info-payload' > "$work/legs-archive/payload"
 objcopy --add-section .debug_info="$work/legs-archive/payload" "$work/legs-archive/target/debug/deps/tests-0123"
-tar -c -C "$work/legs-archive" target | zstd -q -o "$work/legs-bin/archive.tar.zst"
+cat > "$work/legs-archive/target/nextest/cargo-metadata.json" <<'JSON'
+{"packages":[
+  {"id":"path+file:///ws/orch#codewire-orchestration@0.1.0","name":"codewire-orchestration"},
+  {"id":"path+file:///ws/core#codewire-server-core@0.1.0","name":"codewire-server-core"},
+  {"id":"path+file:///ws/idp#codewire-idp@0.1.0","name":"codewire-idp"},
+  {"id":"path+file:///ws/cli#codewire-cli@0.1.0","name":"codewire-cli"}
+]}
+JSON
+cat > "$work/legs-archive/target/nextest/binaries-metadata.json" <<'JSON'
+{"rust-build-meta":{
+  "target-directory":"/ws/target",
+  "non-test-binaries":{
+    "path+file:///ws/orch#codewire-orchestration@0.1.0":[{"name":"orch-bin","kind":"bin-exe","path":"debug/orch-bin"}],
+    "path+file:///ws/cli#codewire-cli@0.1.0":[{"name":"cw","kind":"bin-exe","path":"debug/cw"}]
+  }
+},"rust-binaries":{
+  "codewire-orchestration":{"binary-id":"codewire-orchestration","package-id":"path+file:///ws/orch#codewire-orchestration@0.1.0","binary-path":"/ws/target/debug/deps/orch-111"},
+  "codewire-server-core":{"binary-id":"codewire-server-core","package-id":"path+file:///ws/core#codewire-server-core@0.1.0","binary-path":"/ws/target/debug/deps/core-222"},
+  "codewire-idp":{"binary-id":"codewire-idp","package-id":"path+file:///ws/idp#codewire-idp@0.1.0","binary-path":"/ws/target/debug/deps/idp-333"},
+  "codewire-cli":{"binary-id":"codewire-cli","package-id":"path+file:///ws/cli#codewire-cli@0.1.0","binary-path":"/ws/target/debug/deps/cli-444"}
+}}
+JSON
+printf 'orch-test' > "$work/legs-archive/target/debug/deps/orch-111"
+printf 'core-test' > "$work/legs-archive/target/debug/deps/core-222"
+printf 'idp-test' > "$work/legs-archive/target/debug/deps/idp-333"
+printf 'cli-test' > "$work/legs-archive/target/debug/deps/cli-444"
+printf 'orch-bin' > "$work/legs-archive/target/debug/orch-bin"
+printf 'cw-bin' > "$work/legs-archive/target/debug/cw"
+tar -c -C "$work/legs-archive" \
+  target/nextest/binaries-metadata.json \
+  target/nextest/cargo-metadata.json \
+  target/debug/deps/tests-0123 \
+  target/debug/deps/orch-111 \
+  target/debug/deps/core-222 \
+  target/debug/deps/idp-333 \
+  target/debug/deps/cli-444 \
+  target/debug/orch-bin \
+  target/debug/cw | zstd -q -o "$work/legs-bin/archive.tar.zst"
 legs_build() {
   rm -rf "$work/legs-out" "$work/legs-state"; mkdir -p "$work/legs-out" "$work/legs-state"
   # The shared cache's credential file, as the selector leaves it in RUNNER_TEMP.
@@ -959,12 +997,15 @@ cmp -s "$work/legs-out/archive.tar.zst" "$work/store3/v1/archives/$early_digest"
 grep -q "^build-once: published archive $early_digest " "$work/legs.log" || fail 'the early upload was not reported'
 
 # When database and service families are selected on a workspace build,
-# leg_archive emits slim default-feature archives from the same target folder
-# and uploads them as soon as the leg finishes (infra#1534).
+# leg_archive slices slim default-feature archives directly from archive.tar.zst
+# (zero extra cargo invocations) and uploads them as soon as the leg finishes
+# (infra#1534).
 rm -rf "$work/store4"; mkdir -p "$work/store4/v1/archives"
 ARCHIVE_STORE_URL="file://$work/store4" LEGS_SELECTION='|valid:v3|rust|database|service_idp|complete|' \
   LEGS_BESIDE=features legs_build ok ||
   fail "a build with slim default archives failed: $(cat "$work/legs.log")"
+[ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] ||
+  fail "slim default archives invoked cargo again ($(wc -l < "$work/legs-state/calls") calls)"
 for slim in archive_database archive_services; do
   [ -f "$work/legs-out/$slim.tar.zst" ] || fail "leg_archive did not write $slim.tar.zst"
   slim_digest="$(sha256sum "$work/legs-out/$slim.tar.zst" | cut -d' ' -f1)"
@@ -973,6 +1014,18 @@ for slim in archive_database archive_services; do
   cmp -s "$work/legs-out/$slim.tar.zst" "$work/store4/v1/archives/$slim_digest" ||
     fail "leg_archive did not upload $slim.tar.zst to the archive store"
 done
+db_members="$(tar --zstd -tf "$work/legs-out/archive_database.tar.zst")"
+echo "$db_members" | grep -qx 'target/debug/deps/orch-111' || fail 'archive_database missing orchestration test binary'
+echo "$db_members" | grep -qx 'target/debug/orch-bin' || fail 'archive_database missing orchestration non-test binary'
+echo "$db_members" | grep -qx 'target/debug/deps/core-222' || fail 'archive_database missing server-core test binary'
+! echo "$db_members" | grep -qx 'target/debug/deps/idp-333' || fail 'archive_database kept unrelated idp test binary'
+! echo "$db_members" | grep -qx 'target/debug/deps/cli-444' || fail 'archive_database kept unrelated cli test binary'
+! echo "$db_members" | grep -qx 'target/debug/cw' || fail 'archive_database kept unrelated cli non-test binary'
+svc_members="$(tar --zstd -tf "$work/legs-out/archive_services.tar.zst")"
+echo "$svc_members" | grep -qx 'target/debug/deps/idp-333' || fail 'archive_services missing idp test binary'
+echo "$svc_members" | grep -qx 'target/debug/deps/core-222' || fail 'archive_services missing server-core test binary'
+! echo "$svc_members" | grep -qx 'target/debug/deps/orch-111' || fail 'archive_services kept unrelated orchestration test binary'
+! echo "$svc_members" | grep -qx 'target/debug/deps/cli-444' || fail 'archive_services kept unrelated cli test binary'
 
 # publish uploads every leg output and names its job output after the leg.
 mkdir -p "$work/out" "$work/store/v1/archives"

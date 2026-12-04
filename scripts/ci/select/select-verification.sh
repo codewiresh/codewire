@@ -2565,9 +2565,11 @@ if [ "$event_selected" = false ]; then
         select_token security
         recognized=true
         ;;
-      scripts/ci/setup/cpu-share.sh)
+      scripts/ci/setup/cpu-share.sh|scripts/ci/setup/slice-nextest-archive.py)
         # A metal guest's share of the host sizes the Rust builds, the test
-        # threads and the database lanes, so its change qualifies all three.
+        # threads and the database lanes, and slice-nextest-archive.py produces
+        # the slim archives for Database and Service verification, so a change
+        # to either qualifies Rust, Database and Services.
         select_token policy
         select_token rust
         select_token rust_workspace

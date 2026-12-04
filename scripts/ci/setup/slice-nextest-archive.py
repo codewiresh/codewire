@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Slice a cargo-nextest .tar.zst archive into package-scoped slim archives.
+
+Reuses the exact binaries already compiled in archive.tar.zst with unified
+workspace features — zero cargo/rustc invocations, single decompress pass.
+
+Usage:
+    slice-nextest-archive.py INPUT.tar.zst OUTPUT.tar.zst=pkg1,pkg2,... [...]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+BINARIES_META = "target/nextest/binaries-metadata.json"
+CARGO_META = "target/nextest/cargo-metadata.json"
+CHUNK_BYTES = 1024 * 1024
+
+
+def die(msg: str) -> None:
+    print(f"slice-nextest-archive: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def normalize_member_name(name: str) -> str:
+    while name.startswith("./"):
+        name = name[2:]
+    return name.lstrip("/")
+
+
+def to_archive_path(raw_path: str, target_dir: str) -> str:
+    prefix = target_dir.rstrip("/") + "/"
+    if raw_path.startswith(prefix):
+        return "target/" + raw_path[len(prefix) :]
+    return "target/" + raw_path.lstrip("/")
+
+
+def parse_specs(args: list[str]) -> list[tuple[Path, set[str]]]:
+    specs: list[tuple[Path, set[str]]] = []
+    for raw in args:
+        if "=" not in raw:
+            die(f"invalid slice spec (expected OUTPUT=pkg1,pkg2): {raw}")
+        out_str, pkgs_str = raw.split("=", 1)
+        pkgs = {p.strip() for p in pkgs_str.split(",") if p.strip()}
+        if not out_str or not pkgs:
+            die(f"empty output or package list in slice spec: {raw}")
+        specs.append((Path(out_str), pkgs))
+    return specs
+
+
+def build_slice_plan(
+    binaries_meta: dict,
+    cargo_meta: dict,
+    keep_pkgs: set[str],
+) -> tuple[bytes, set[str], int, int]:
+    pkg_id_to_name = {
+        pkg["id"]: pkg["name"]
+        for pkg in cargo_meta.get("packages", [])
+        if "id" in pkg and "name" in pkg
+    }
+    keep_pkg_ids = {
+        pid for pid, name in pkg_id_to_name.items() if name in keep_pkgs
+    }
+
+    rust_build_meta = binaries_meta.get("rust-build-meta") or {}
+    target_dir = rust_build_meta.get("target-directory")
+    if not isinstance(target_dir, str) or not target_dir:
+        die("binaries-metadata.json missing rust-build-meta.target-directory")
+
+    all_binaries = binaries_meta.get("rust-binaries")
+    if not isinstance(all_binaries, dict):
+        die("binaries-metadata.json missing rust-binaries")
+
+    kept_binaries = {
+        bid: entry
+        for bid, entry in all_binaries.items()
+        if entry.get("package-id") in keep_pkg_ids
+    }
+    if not kept_binaries:
+        die(f"no test binaries matched packages: {sorted(keep_pkgs)}")
+
+    all_non_test = rust_build_meta.get("non-test-binaries") or {}
+    kept_non_test = {
+        pid: entries
+        for pid, entries in all_non_test.items()
+        if pid in keep_pkg_ids
+    }
+
+    kept_paths: set[str] = set()
+    for entry in kept_binaries.values():
+        bpath = entry.get("binary-path")
+        if isinstance(bpath, str):
+            kept_paths.add(to_archive_path(bpath, target_dir))
+    for entries in kept_non_test.values():
+        for item in entries:
+            ipath = item.get("path")
+            if isinstance(ipath, str):
+                kept_paths.add(to_archive_path(ipath, target_dir))
+
+    dropped_paths: set[str] = set()
+    for entry in all_binaries.values():
+        bpath = entry.get("binary-path")
+        if isinstance(bpath, str):
+            ap = to_archive_path(bpath, target_dir)
+            if ap not in kept_paths:
+                dropped_paths.add(ap)
+    for entries in all_non_test.values():
+        for item in entries:
+            ipath = item.get("path")
+            if isinstance(ipath, str):
+                ap = to_archive_path(ipath, target_dir)
+                if ap not in kept_paths:
+                    dropped_paths.add(ap)
+
+    filtered_meta = dict(binaries_meta)
+    filtered_build_meta = dict(rust_build_meta)
+    filtered_build_meta["non-test-binaries"] = kept_non_test
+    filtered_meta["rust-build-meta"] = filtered_build_meta
+    filtered_meta["rust-binaries"] = kept_binaries
+    encoded = json.dumps(filtered_meta, separators=(",", ":")).encode("utf-8")
+    return encoded, dropped_paths, len(kept_binaries), len(all_binaries)
+
+
+class SliceWriter:
+    def __init__(
+        self,
+        out_path: Path,
+        filtered_meta_bytes: bytes,
+        dropped_paths: set[str],
+        kept_count: int,
+        total_count: int,
+    ) -> None:
+        self.out_path = out_path
+        self.tmp_path = out_path.with_name(out_path.name + ".tmp")
+        self.filtered_meta_bytes = filtered_meta_bytes
+        self.dropped_paths = dropped_paths
+        self.kept_count = kept_count
+        self.total_count = total_count
+        self.proc = subprocess.Popen(
+            ["zstd", "-T0", "-3", "-q", "-f", "-o", str(self.tmp_path)],
+            stdin=subprocess.PIPE,
+        )
+        assert self.proc.stdin is not None
+        self.stream = self.proc.stdin
+
+    def write_bytes_member(self, info: tarfile.TarInfo, data: bytes) -> None:
+        header = tarfile.TarInfo(info.name)
+        header.mode = info.mode
+        header.uid = info.uid
+        header.gid = info.gid
+        header.uname = info.uname
+        header.gname = info.gname
+        header.mtime = info.mtime
+        header.type = tarfile.REGTYPE
+        header.size = len(data)
+        self.stream.write(header.tobuf(format=tarfile.PAX_FORMAT))
+        self.stream.write(data)
+        rem = len(data) % 512
+        if rem:
+            self.stream.write(b"\0" * (512 - rem))
+
+    def write_header(self, info: tarfile.TarInfo) -> None:
+        self.stream.write(info.tobuf(format=tarfile.PAX_FORMAT))
+
+    def finish(self) -> None:
+        self.stream.write(b"\0" * 1024)
+        self.stream.close()
+        rc = self.proc.wait()
+        if rc != 0:
+            self.tmp_path.unlink(missing_ok=True)
+            die(f"zstd compression failed for {self.out_path} (exit {rc})")
+        os.replace(self.tmp_path, self.out_path)
+        size = self.out_path.stat().st_size
+        print(
+            f"slice-nextest-archive: {self.out_path.name} kept "
+            f"{self.kept_count}/{self.total_count} binaries ({size} bytes)"
+        )
+
+    def abort(self) -> None:
+        try:
+            self.stream.close()
+        except OSError:
+            pass
+        try:
+            self.proc.kill()
+            self.proc.wait()
+        except OSError:
+            pass
+        self.tmp_path.unlink(missing_ok=True)
+
+
+def slice_archive(input_path: Path, specs: list[tuple[Path, set[str]]]) -> None:
+    dec = subprocess.Popen(
+        ["zstd", "-d", "-q", "-c", str(input_path)],
+        stdout=subprocess.PIPE,
+    )
+    assert dec.stdout is not None
+    writers: list[SliceWriter] = []
+    try:
+        binaries_meta_raw: bytes | None = None
+        binaries_meta_info: tarfile.TarInfo | None = None
+        cargo_meta_raw: bytes | None = None
+        buffered: list[tuple[tarfile.TarInfo, bytes | None]] = []
+
+        with tarfile.open(fileobj=dec.stdout, mode="r|") as tar:
+            for member in tar:
+                norm = normalize_member_name(member.name)
+                if not writers:
+                    data: bytes | None = None
+                    if member.isfile():
+                        extracted = tar.extractfile(member)
+                        data = extracted.read() if extracted is not None else b""
+                    if norm == BINARIES_META:
+                        binaries_meta_raw = data
+                        binaries_meta_info = member
+                    elif norm == CARGO_META:
+                        cargo_meta_raw = data
+                        buffered.append((member, data))
+                    else:
+                        buffered.append((member, data))
+
+                    if binaries_meta_raw is not None and cargo_meta_raw is not None:
+                        binaries_meta = json.loads(binaries_meta_raw.decode("utf-8"))
+                        cargo_meta = json.loads(cargo_meta_raw.decode("utf-8"))
+                        for out_path, keep_pkgs in specs:
+                            encoded, dropped, kept_n, total_n = build_slice_plan(
+                                binaries_meta, cargo_meta, keep_pkgs
+                            )
+                            writer = SliceWriter(
+                                out_path, encoded, dropped, kept_n, total_n
+                            )
+                            assert binaries_meta_info is not None
+                            writer.write_bytes_member(binaries_meta_info, encoded)
+                            for b_info, b_data in buffered:
+                                b_norm = normalize_member_name(b_info.name)
+                                if b_norm in writer.dropped_paths:
+                                    continue
+                                if b_info.isfile():
+                                    writer.write_bytes_member(b_info, b_data or b"")
+                                else:
+                                    writer.write_header(b_info)
+                            writers.append(writer)
+                        buffered.clear()
+                    continue
+
+                active = [w for w in writers if norm not in w.dropped_paths]
+                if not active:
+                    continue
+                if member.islnk() and any(
+                    normalize_member_name(member.linkname) in w.dropped_paths
+                    for w in active
+                ):
+                    die(f"hardlink {member.name} targets dropped file {member.linkname}")
+
+                if member.isfile():
+                    extracted = tar.extractfile(member)
+                    for w in active:
+                        w.write_header(member)
+                    remaining = member.size
+                    while remaining > 0:
+                        assert extracted is not None
+                        chunk = extracted.read(min(CHUNK_BYTES, remaining))
+                        if not chunk:
+                            die(f"unexpected EOF reading {member.name}")
+                        for w in active:
+                            w.stream.write(chunk)
+                        remaining -= len(chunk)
+                    rem = member.size % 512
+                    if rem:
+                        pad = b"\0" * (512 - rem)
+                        for w in active:
+                            w.stream.write(pad)
+                else:
+                    for w in active:
+                        w.write_header(member)
+
+        if not writers:
+            die(f"archive {input_path} missing {BINARIES_META} or {CARGO_META}")
+
+        dec_rc = dec.wait()
+        if dec_rc != 0:
+            die(f"zstd decompression failed for {input_path} (exit {dec_rc})")
+        for w in writers:
+            w.finish()
+    except BaseException:
+        for w in writers:
+            w.abort()
+        try:
+            dec.kill()
+            dec.wait()
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        die("usage: slice-nextest-archive.py INPUT.tar.zst OUTPUT=pkg1,pkg2 [...]")
+    input_path = Path(argv[1])
+    if not input_path.is_file():
+        die(f"input archive does not exist: {input_path}")
+    specs = parse_specs(argv[2:])
+    slice_archive(input_path, specs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

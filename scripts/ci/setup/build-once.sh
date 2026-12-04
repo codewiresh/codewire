@@ -737,15 +737,16 @@ resolve_archive_scope() {
   ARCHIVE_SCOPE_LABEL="${packages[*]}"
 }
 
-# emit_slim_default_archives OUT: package slim default-feature archives for
-# Database and Service verification directly from the already-built
-# targets/archive directory (zero extra compilation), so those jobs fetch and
-# extract only their own default-feature crates instead of the 1.34 GB whole
-# workspace archive (infra#1534). Emitted only when strictly narrower than
-# archive.tar.zst and only when VERIFICATION_SELECTION selects those families.
+# emit_slim_default_archives OUT: slice archive.tar.zst into slim default-feature
+# archives for Database and Service verification in a single streaming pass
+# (zero cargo/rustc invocations — invoking `cargo nextest archive -p ...` would
+# change Cargo feature unification from `--workspace` and trigger a full
+# recompile). Emitted only when strictly narrower than archive.tar.zst and only
+# when VERIFICATION_SELECTION selects those families (infra#1534).
 emit_slim_default_archives() {
-  local out="$1" selection="${VERIFICATION_SELECTION:-}" pkg
+  local out="$1" selection="${VERIFICATION_SELECTION:-}"
   [ -n "$selection" ] || return 0
+  [ -f "$out/archive.tar.zst" ] || return 0
   local full_count=0
   if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
     full_count=999
@@ -753,20 +754,18 @@ emit_slim_default_archives() {
     full_count=$(( ${#ARCHIVE_PACKAGE_ARGS[@]} / 2 ))
   fi
 
+  local -a slice_specs=()
   local -a db_pkgs=(
     codewire-billing codewire-credential-service codewire-mesh
     codewire-orchestration codewire-platform-credentials codewire-server-core
   )
   if [[ "$selection" == *'|database|'* ]] && (( ${#db_pkgs[@]} < full_count )); then
-    local -a db_args=()
-    for pkg in "${db_pkgs[@]}"; do db_args+=(-p "$pkg"); done
-    phase 'database default archive' env CARGO_TARGET_DIR="$work/targets/archive" \
-      cargo nextest archive --locked "${db_args[@]}" --all-targets \
-        --archive-file "$out/archive_database.tar.zst"
+    local IFS=','
+    slice_specs+=("$out/archive_database.tar.zst=${db_pkgs[*]}")
   fi
 
   local -A svc_seen=()
-  local -a svc_pkgs=() svc_args=()
+  local -a svc_pkgs=()
   add_svc_pkg() {
     [ -z "${svc_seen[$1]:-}" ] || return 0
     svc_seen[$1]=1
@@ -798,11 +797,13 @@ emit_slim_default_archives() {
   fi
   if (( ${#svc_pkgs[@]} > 0 && ${#svc_pkgs[@]} < full_count )); then
     mapfile -t svc_pkgs < <(printf '%s\n' "${svc_pkgs[@]}" | LC_ALL=C sort)
-    for pkg in "${svc_pkgs[@]}"; do svc_args+=(-p "$pkg"); done
-    phase 'services default archive' env CARGO_TARGET_DIR="$work/targets/archive" \
-      cargo nextest archive --locked "${svc_args[@]}" --all-targets \
-        --archive-file "$out/archive_services.tar.zst"
+    local IFS=','
+    slice_specs+=("$out/archive_services.tar.zst=${svc_pkgs[*]}")
   fi
+
+  [ "${#slice_specs[@]}" -gt 0 ] || return 0
+  phase 'slim default archives' python3 -I "$ROOT/scripts/ci/setup/slice-nextest-archive.py" \
+    "$out/archive.tar.zst" "${slice_specs[@]}"
 }
 
 leg_archive() {
