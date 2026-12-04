@@ -338,6 +338,17 @@
   /* An icon button's square; the sidebar's list tools use a smaller one. */
   --icon-button-size: var(--control-height-sm);
   --sidebar-tool: 1.5rem;
+  --sidebar-end-control: 1.375rem;
+  --sidebar-row-height: var(--control-height-sm);
+  --sidebar-footer-pad-y: 0.6875rem;
+  --sidebar-session-dot: 0.375rem;
+  --sidebar-working-dot: 0.1875rem;
+  --ws-tab-gap: 0.3125rem;
+  --ws-tab-pad-x: 0.6875rem;
+  --mobile-dock-height: 3rem;
+  --mobile-touch-row: 2.75rem;
+  --sidebar-badge-dot: 0.4375rem;
+  --sidebar-rail-btn: 2.25rem;
   /* The accent button. Dark: the same cream as every filled button (owner,
      2026-11-10: "for the dark, go back to that cream button"). Light: the
      accent blue. */
@@ -601,8 +612,10 @@
   box-shadow: var(--shadow-current);
 }
 
-/* Sidebar rows use the secondary size, like the Sandbox rail beside them. */
+/* Sidebar rows use the secondary size and pill radius, matching Sandbox & session rows (#7039). */
 .cw-sidebar .cw-nav-link {
+  min-height: var(--sidebar-row-height);
+  border-radius: var(--radius-pill);
   font-size: var(--text-secondary);
 }
 
@@ -1663,6 +1676,7 @@ fieldset.cw-field > legend {
   }
 
   .cw-mobile-toggle {
+    position: relative;
     display: grid;
     width: var(--nav-row-height);
     height: var(--nav-row-height);
@@ -1672,6 +1686,18 @@ fieldset.cw-field > legend {
     background: transparent;
     color: var(--fg-secondary);
     cursor: pointer;
+  }
+
+  .cw-mobile-toggle[data-has-unread="true"]::after {
+    position: absolute;
+    top: var(--space-1);
+    right: var(--space-1);
+    width: var(--sidebar-badge-dot);
+    height: var(--sidebar-badge-dot);
+    border-radius: var(--radius-pill);
+    background: var(--info);
+    box-shadow: 0 0 0 var(--focus-ring-width) var(--bg-sidebar);
+    content: "";
   }
 
   .cw-mobile-overlay {
@@ -1750,7 +1776,8 @@ fieldset.cw-field > legend {
     text-box: trim-both cap alphabetic;
   }
 
-  .cw-button > span:not(.cw-sr-only, :has(> *)) { text-box: trim-both cap alphabetic; }
+  .cw-button > span:not(.cw-sr-only, :has(> *)),
+  .cw-nav-link > span:not(.cw-sr-only, :has(> *)) { text-box: trim-both cap alphabetic; }
 
   /* A small field's typed text centres its capitals. Its placeholder keeps
      the untrimmed line, which carries no leading so it is not split unevenly. */

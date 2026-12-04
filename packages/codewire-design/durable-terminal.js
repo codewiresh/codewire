@@ -801,6 +801,19 @@
       if (desktopPanel) desktopPanel.hidden = !sessionsVisible || !showingDesktop;
       updateControls();
       store();
+      const activeTab = tabs.get(id);
+      if (activeTab) {
+        const sessionId = activeTab.kind === "agent"
+          ? activeTab.agentSession?.sessionId || null
+          : activeTab.kind === "desktop"
+            ? "desktop"
+            : activeTab.kind === "terminal"
+              ? activeTab.id
+              : null;
+        document.dispatchEvent(new CustomEvent("codewire:workspace:active-session", {
+          detail: { environmentId: environment, kind: activeTab.kind, sessionId },
+        }));
+      }
     }
     function connectionText(tab, text, tone = "neutral") {
       tab.connectionLabel.textContent = text;
@@ -3313,10 +3326,73 @@
           // the list to "Opening a terminal…" with its controls held.
           if (launch && !again) void mutate("launch", undefined, true);
           showInventory();
+          applyPendingOpen();
           if (restore) initialStatusReceived = true;
           if (again || restore) void refresh();
         }
       }
+    }
+    let pendingOpenSpec = (() => {
+      try {
+        const raw = new URLSearchParams(window.location.search).get("open");
+        if (!raw) return null;
+        const url = new URL(window.location.href);
+        url.searchParams.delete("open");
+        window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+        return raw;
+      } catch {
+        return null;
+      }
+    })();
+    function focusOrOpenSession({ kind, sessionId, newKind }) {
+      if (newKind === "agent") {
+        if (agentChatEnabled) openAgentFrom(null);
+        return;
+      }
+      if (newKind === "terminal") {
+        void mutate("launch");
+        return;
+      }
+      if (newKind === "desktop" || kind === "desktop") {
+        openDesktopFrom(null);
+        return;
+      }
+      if (kind === "terminal" && sessionId) {
+        if (tabs.has(sessionId)) {
+          choose(sessionId, true);
+          return;
+        }
+        const match = inventory.find((s) => s.sessionId === sessionId);
+        if (match) {
+          const tab = add(match);
+          if (tab) {
+            choose(tab.id, true);
+            void connect(tab);
+          }
+        }
+        return;
+      }
+      if (kind === "agent" && sessionId) {
+        for (const tab of tabs.values()) {
+          if (tab.kind === "agent" && tab.agentSession?.sessionId === sessionId) {
+            choose(tab.id, true);
+            return;
+          }
+        }
+        const match = agentInventory.find((s) => s.sessionId === sessionId);
+        if (match) openAgentFrom(null, match);
+      }
+    }
+    function applyPendingOpen() {
+      if (!pendingOpenSpec || !authorized) return;
+      const spec = pendingOpenSpec;
+      pendingOpenSpec = null;
+      if (spec === "desktop") focusOrOpenSession({ kind: "desktop" });
+      else if (spec === "new-agent") focusOrOpenSession({ newKind: "agent" });
+      else if (spec === "new-terminal") focusOrOpenSession({ newKind: "terminal" });
+      else if (spec === "new-desktop") focusOrOpenSession({ newKind: "desktop" });
+      else if (spec.startsWith("terminal:")) focusOrOpenSession({ kind: "terminal", sessionId: spec.slice(9) });
+      else if (spec.startsWith("agent:")) focusOrOpenSession({ kind: "agent", sessionId: spec.slice(6) });
     }
     // An automatic launch is the page's one terminal opened on arrival; it
     // takes the same path and checks as New terminal.
@@ -3630,6 +3706,10 @@
       const tab = tabs.get(active);
       if (tab?.kind === "terminal") tab.presentation?.terminal?.focus();
       else if (tab?.kind === "agent") tab.panel?.querySelector("[data-agent-input]")?.focus();
+    });
+    document.addEventListener("codewire:workspace:focus-session", (event) => {
+      if (event.detail?.environmentId !== environment) return;
+      focusOrOpenSession(event.detail);
     });
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;

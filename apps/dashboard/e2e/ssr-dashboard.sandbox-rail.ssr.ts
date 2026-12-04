@@ -256,3 +256,127 @@ test("the sidebar more menu works in the phone drawer and Escape closes only the
   await expect(popover).toBeHidden();
   await expect(page.locator("[data-dashboard-app]")).toHaveAttribute("data-mobile-open", "true");
 });
+
+test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, attention filter, collapsed rail badges, and aligned tabs (#7039)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const coreItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  const mesaItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="quiet-mesa"]');
+  const suspendedItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="amber-loop"]');
+
+  // Expanded running Sandbox shows 4 sessions: working agent shows live activity,
+  // blocked agent shows title, idle terminal shows title, connected desktop shows title.
+  const coreSessions = coreItem.locator(".cw-rail-session");
+  await expect(coreSessions).toHaveCount(4);
+  await expect(coreSessions.nth(0).locator(".cw-rail-session-label")).toHaveText("Editing dashboard.css");
+  await expect(coreSessions.nth(0).locator(".cw-rail-working-dots")).toBeVisible();
+  await expect(coreSessions.nth(1).locator(".cw-rail-session-label")).toHaveText("Review migration PR");
+  await expect(coreSessions.nth(1).locator(".cw-rail-session-dot")).toBeVisible();
+  await expect(coreSessions.nth(2).locator(".cw-rail-session-label")).toHaveText("Terminal 1");
+  await expect(coreSessions.nth(3).locator(".cw-rail-session-label")).toHaveText("Desktop");
+
+  // Collapsed Sandbox rolls up unread dot + count without showing child rows.
+  await expect(mesaItem.locator("[data-rail-sessions]")).toBeHidden();
+  await expect(mesaItem.locator("[data-rail-session-count]")).toHaveText("1");
+  await expect(mesaItem.locator("[data-rail-rollup-unread]")).toBeVisible();
+
+  // Suspended Sandbox renders zero sessions.
+  await expect(suspendedItem.locator(".cw-rail-session")).toHaveCount(0);
+
+  // Hovering a session row swaps indicator for a single circular close button
+  // vertically centered inside the 30px pill.
+  const firstSession = coreSessions.nth(0);
+  await firstSession.hover();
+  const closeBtn = firstSession.locator("[data-rail-session-close]");
+  await expect(closeBtn).toBeVisible();
+  const pillMetrics = await firstSession.evaluate((li) => {
+    const row = li.querySelector(".cw-rail-session-row")!.getBoundingClientRect();
+    const close = li.querySelector("[data-rail-session-close]")!.getBoundingClientRect();
+    return {
+      rowHeight: row.height,
+      closeWidth: close.width,
+      closeHeight: close.height,
+      centerDeltaY: Math.abs((row.top + row.height / 2) - (close.top + close.height / 2)),
+    };
+  });
+  expect(pillMetrics.rowHeight).toBeCloseTo(30, 0);
+  expect(pillMetrics.closeWidth).toBeCloseTo(22, 0);
+  expect(pillMetrics.closeHeight).toBeCloseTo(22, 0);
+  expect(pillMetrics.centerDeltaY).toBeLessThanOrEqual(1);
+
+  // Attention Eye filter keeps only working / blocked / unread items.
+  const eyeBtn = sidebar.locator("[data-rail-attention]").first();
+  await expect(eyeBtn.locator("[data-rail-attention-dot]")).toBeVisible();
+  await eyeBtn.click();
+  await expect(eyeBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(coreItem.locator(".cw-rail-session")).toHaveCount(2);
+  await expect(suspendedItem).toBeHidden();
+  await eyeBtn.click();
+  await expect(coreItem.locator(".cw-rail-session")).toHaveCount(4);
+
+  // Collapsing the sidebar to 58px renders per-sandbox buttons with unread badges.
+  await sidebar.locator("[data-sidebar-close]").click();
+  await expect(sidebar.locator("[data-sidebar-collapsed-rail]")).toBeVisible();
+  await expect(sidebar.locator(".cw-collapsed-sandbox-btn")).toHaveCount(4);
+  await expect(sidebar.locator(".cw-collapsed-sandbox-badge").first()).toBeVisible();
+  await sidebar.locator("[data-sidebar-expand]").click();
+
+  // Workspace header & pill tabs & footer avatar geometry checks.
+  const geometry = await page.evaluate(() => {
+    const brandRow = document.querySelector(".cw-sidebar-slot .cw-console-brand-row")!.getBoundingClientRect();
+    const wsHeader = document.querySelector(".cw-workspace-header")!.getBoundingClientRect();
+    const firstTab = document.querySelector(".cw-terminal-tab-item")!.getBoundingClientRect();
+    const firstTabClose = document.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
+    const agentIcon = document.querySelector(".cw-agent-session-header-icon")!.getBoundingClientRect();
+    const agentTitle = document.querySelector(".cw-agent-session-header-title")!.getBoundingClientRect();
+    const footer = document.querySelector(".cw-sidebar-slot .cw-console-footer")!.getBoundingClientRect();
+    const avatar = document.querySelector(".cw-sidebar-slot .cw-console-footer .cw-org-initial")!.getBoundingClientRect();
+    return {
+      headerCenterDeltaY: Math.abs((brandRow.top + brandRow.height / 2) - (wsHeader.top + wsHeader.height / 2)),
+      tabCloseInsetRight: firstTab.right - firstTabClose.right,
+      tabCloseInsetTop: firstTabClose.top - firstTab.top,
+      agentIconCenterDeltaY: Math.abs((agentIcon.top + agentIcon.height / 2) - (agentTitle.top + agentTitle.height / 2)),
+      footerTopGap: avatar.top - footer.top,
+      footerBottomGap: footer.bottom - avatar.bottom,
+      footerLeftGap: avatar.left - footer.left,
+    };
+  });
+  expect(geometry.headerCenterDeltaY).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.tabCloseInsetRight - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.tabCloseInsetTop - 4)).toBeLessThanOrEqual(1);
+  expect(geometry.agentIconCenterDeltaY).toBeLessThanOrEqual(2);
+  expect(Math.abs(geometry.footerTopGap - geometry.footerBottomGap)).toBeLessThanOrEqual(1.5);
+  expect(Math.abs(geometry.footerTopGap - geometry.footerLeftGap)).toBeLessThanOrEqual(1.5);
+});
+
+test("mobile drawer shows grouped session cards, touch targets, floating dock, and unread badge", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  // Unread dot shows on mobile menu trigger before opening.
+  const mobileToggle = page.locator("[data-sidebar-toggle]");
+  await expect(mobileToggle).toHaveAttribute("data-has-unread", "true");
+
+  await mobileToggle.click();
+  const drawer = page.locator(".cw-mobile-drawer");
+  await expect(drawer).toBeVisible();
+  await expect(drawer.locator("[data-mobile-dock]")).toBeVisible();
+  await expect(drawer.locator(".cw-rail-session")).toHaveCount(4);
+
+  // Touch target >= 44px and zero horizontal overflow at 390px.
+  const mobileMetrics = await page.evaluate(() => {
+    const row = document.querySelector(".cw-mobile-drawer .cw-rail-session-row")!.getBoundingClientRect();
+    return {
+      rowHeight: row.height,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  expect(mobileMetrics.rowHeight).toBeGreaterThanOrEqual(44);
+  expect(mobileMetrics.overflowX).toBeLessThanOrEqual(0);
+});

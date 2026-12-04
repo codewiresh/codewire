@@ -9,8 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codewire_proto::codewire::v1::{
-    EnvironmentSession, EnvironmentSessionServiceClient, EnvironmentSessionState,
-    LaunchSessionRequest, ListSessionsRequest, StopSessionRequest,
+    EnvironmentSession, EnvironmentSessionProgramStatus, EnvironmentSessionProgramStatusState,
+    EnvironmentSessionServiceClient, EnvironmentSessionState, LaunchSessionRequest,
+    ListSessionsRequest, StopSessionRequest,
 };
 use connectrpc::{ConnectError, ErrorCode, client::ClientConfig};
 use serde::{Deserialize, Serialize};
@@ -26,11 +27,29 @@ use crate::{
 const MAX_SESSIONS: usize = 256;
 const SHELL: &str = "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProgramStatusView {
+    pub(super) state: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) app: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) message: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionView {
     session_id: String,
     state: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program_status: Option<ProgramStatusView>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +225,36 @@ fn valid_account_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+pub(super) fn sanitize_display_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(super) fn program_status_view(
+    status: EnvironmentSessionProgramStatus,
+) -> Option<ProgramStatusView> {
+    let state = match status.state.to_i32() {
+        value if value == EnvironmentSessionProgramStatusState::Idle as i32 => "idle",
+        value if value == EnvironmentSessionProgramStatusState::Working as i32 => "working",
+        value if value == EnvironmentSessionProgramStatusState::Blocked as i32 => "blocked",
+        value if value == EnvironmentSessionProgramStatusState::Done as i32 => "done",
+        value if value == EnvironmentSessionProgramStatusState::Error as i32 => "error",
+        _ => return None,
+    };
+    Some(ProgramStatusView {
+        state,
+        app: sanitize_display_text(&status.app, 32).to_ascii_lowercase(),
+        kind: sanitize_display_text(&status.kind, 32).to_ascii_lowercase(),
+        title: sanitize_display_text(&status.title, 180),
+        message: sanitize_display_text(&status.message, 180),
+    })
+}
+
 fn presentation(session: EnvironmentSession) -> Result<SessionView, ()> {
     if !session.pty || !valid_session_id(&session.session_id) {
         return Err(());
@@ -220,9 +269,16 @@ fn presentation(session: EnvironmentSession) -> Result<SessionView, ()> {
         value if value == EnvironmentSessionState::Interrupted as i32 => "interrupted",
         _ => return Err(()),
     };
+    let name = sanitize_display_text(&session.name, 64);
+    let program_status = session
+        .program_status
+        .into_option()
+        .and_then(program_status_view);
     Ok(SessionView {
         session_id: session.session_id,
         state,
+        name,
+        program_status,
     })
 }
 

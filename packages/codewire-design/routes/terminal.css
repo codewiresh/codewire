@@ -83,26 +83,27 @@
 .cw-suspend-error { max-inline-size: var(--measure); margin: 0; text-align: start; }
 .cw-suspend-error[hidden] { display: none; }
 
-/* Tabs scroll inside the bar, never the page. New terminal stays in reach
-   after the last tab, and the terminal menu stays at the end. */
-.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: stretch; border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); }
+/* Tabs scroll inside the bar, never the page. Pill tabs with equal top/bottom/
+   left inset and concentric circular close buttons (#7039). New terminal stays
+   in reach after the last tab, and the terminal menu stays at the end. */
+.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); }
 .cw-terminal-tabs-bar nav { display: flex; min-width: 0; flex: 0 1 auto; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
-.cw-terminal-tabs-bar ul { display: flex; margin: 0; padding: 0; list-style: none; }
-.cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; border-right: var(--border-width) solid var(--border-subtle); }
-.cw-terminal-tab-item:has(> [aria-selected="true"]) { background: var(--bg-base); }
-.cw-terminal-tab-item:has(> [aria-selected="true"])::before { position: absolute; inset: 0 0 auto; height: var(--tab-indicator); background: var(--fg-primary); content: ""; }
-.cw-terminal-tab { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-2); padding: 0 var(--space-1) 0 var(--space-4); border: 0; background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-tight); white-space: nowrap; cursor: pointer; }
+.cw-terminal-tabs-bar ul { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; height: var(--sidebar-row-height); border-radius: var(--radius-pill); transition: background-color 120ms ease; }
+.cw-terminal-tab-item:hover { background: var(--bg-surface-hover); }
+.cw-terminal-tab-item:has(> [aria-selected="true"]) { background: var(--bg-selected); }
+.cw-terminal-tab { display: flex; min-height: var(--sidebar-row-height); align-items: center; gap: var(--space-2); padding: 0 var(--space-1-5) 0 var(--ws-tab-pad-x); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-tight); white-space: nowrap; cursor: pointer; }
 .cw-terminal-tab:hover, .cw-terminal-tab[aria-selected="true"] { color: var(--fg-primary); }
 .cw-terminal-tab:focus-visible { outline-offset: calc(-1 * var(--focus-ring-width)); }
 .cw-terminal-tab-label { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; }
-.cw-terminal-tab-close { display: inline-grid; width: var(--touch-target); height: var(--touch-target); flex: none; place-items: center; margin-right: var(--space-2); padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); cursor: pointer; }
-.cw-terminal-tab-close:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-terminal-tab-close { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; margin-right: var(--space-1); padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+.cw-terminal-tab-close:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
 .cw-terminal-tab-close:is(:disabled, [aria-disabled="true"]) { color: var(--fg-disabled); cursor: not-allowed; }
 .cw-terminal-tab-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
-.cw-terminal-new { align-self: center; margin-inline: var(--space-2); }
-/* With no tab open the plus is the first thing on the bar. */
-.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: var(--cw-workspace-icon-start); }
-.cw-terminal-menu { align-self: center; margin: 0 var(--space-2) 0 auto; }
+.cw-terminal-new { align-self: center; border-radius: var(--radius-pill); }
+/* With no tab open the plus is the first thing on the bar, aligned with the workspace gutter. */
+.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-icon-start) - var(--ws-tab-gap) - var(--space-1)); }
+.cw-terminal-menu { align-self: center; margin: 0 var(--space-1) 0 auto; }
 .cw-terminal-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
 /* Each tab's own actions; only the selected tab's group is shown. */
 .cw-terminal-tab-actions, .cw-terminal-tab-action-group { display: grid; gap: var(--space-0-5); }
@@ -461,6 +462,16 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-thread { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-6) var(--space-5); }
 .cw-agent-thread[hidden] { display: none; }
 .cw-agent-thread-inner { display: grid; width: min(100%, var(--measure)); margin-inline: auto; align-content: start; gap: var(--space-5); }
+/* Agent session header: brand icon optically centered on the title midline,
+   smaller mono metadata underneath (#7039). */
+.cw-agent-session-header { display: grid; grid-template-columns: var(--icon-size) minmax(0, 1fr); column-gap: var(--space-2); row-gap: var(--space-1); align-items: center; padding-bottom: var(--space-3); border-bottom: var(--border-width) solid var(--border-subtle); }
+.cw-agent-session-header-icon { grid-column: 1; grid-row: 1; width: var(--icon-size); height: var(--icon-size); align-self: center; color: var(--fg-secondary); }
+.cw-agent-session-header-title { grid-column: 2; grid-row: 1; margin: 0; color: var(--fg-heading); font-size: var(--text-title); font-weight: var(--weight-semibold); line-height: var(--leading-tight); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-agent-session-header-meta { grid-column: 2; grid-row: 2; margin: 0; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); line-height: var(--leading-tight); }
+@supports (text-box: trim-both cap alphabetic) {
+  .cw-agent-session-header-title,
+  .cw-terminal-tab-label { text-box: trim-both cap alphabetic; }
+}
 .cw-agent-turn-user { justify-self: end; max-width: 85%; margin: 0; padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); background: var(--bg-surface); color: var(--fg-primary); font-size: var(--text-body); line-height: var(--leading-body); white-space: pre-wrap; overflow-wrap: anywhere; animation: cw-agent-turn-in 140ms ease-out; }
 .cw-agent-turn-user[data-state="failed"] { border: var(--border-width) solid var(--destructive); }
 .cw-agent-turn-user-images { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-2); white-space: normal; }

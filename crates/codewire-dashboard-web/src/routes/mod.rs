@@ -46,6 +46,7 @@ mod secrets_presets_envs;
 mod settings;
 mod setup_progress;
 mod setup_retry;
+mod sidebar_sessions;
 mod sign_in_methods;
 mod snapshots;
 pub(crate) mod tailscale;
@@ -964,6 +965,10 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_fragments/terminal-sessions",
             get(terminal_sessions::list),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/sidebar-sessions",
+            get(sidebar_sessions::list),
         )
         .route(
             "/{slug}/{environment_id}/_actions/terminal-sessions/launch",

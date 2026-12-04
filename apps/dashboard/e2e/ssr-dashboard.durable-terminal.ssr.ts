@@ -387,23 +387,20 @@ test("the header keeps its actions on one line and the selected tab carries the 
       expect.soft(Math.abs(offsets.at(-1)!), `${width}: ${await control.textContent()}`).toBeLessThanOrEqual(0.75);
     }
     expect(Math.max(...offsets) - Math.min(...offsets), `${width}: ${offsets}`).toBeLessThanOrEqual(0.5);
-    // The selected tab, and only it, carries the bar across its top edge.
-    const primary = await tokenColor(page, "--fg-primary");
-    const indicators = await page.locator("[data-terminal-tab-item]").evaluateAll((items) => items.map((item) => {
-      const mark = getComputedStyle(item, "::before");
-      return { selected: item.querySelector('[role="tab"]')!.getAttribute("aria-selected") === "true",
-        content: mark.content, height: parseFloat(mark.height), width: parseFloat(mark.width),
-        item: item.clientWidth, color: mark.backgroundColor };
-    }));
-    expect(indicators.filter((item) => item.selected)).toHaveLength(1);
-    for (const item of indicators) {
-      if (item.selected) {
-        expect(item.content).not.toBe("none");
-        expect(item.height).toBe(2);
-        expect(Math.abs(item.width - item.item)).toBeLessThanOrEqual(1);
-        expect(item.color).toBe(primary);
-      } else expect(item.content).toBe("none");
-    }
+    // The selected pill tab, and only it, carries the selected pill background (#7039).
+    const selectedBg = await tokenColor(page, "--bg-selected");
+    await expect.poll(async () => page.locator("[data-terminal-tab-item]").evaluateAll((items) => items.map((item) => {
+      const style = getComputedStyle(item);
+      return {
+        selected: item.querySelector('[role="tab"]')!.getAttribute("aria-selected") === "true",
+        bg: style.backgroundColor,
+        radiusOk: parseFloat(style.borderTopLeftRadius) >= 12,
+      };
+    }))).toEqual([
+      { selected: true, bg: selectedBg, radiusOk: true },
+      { selected: false, bg: "rgba(0, 0, 0, 0)", radiusOk: true },
+      { selected: false, bg: "rgba(0, 0, 0, 0)", radiusOk: true },
+    ]);
     // Tabs scroll inside their strip; New tab and the page stay put.
     await expect(page.getByRole("button", { name: "New tab", exact: true })).toBeInViewport();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
