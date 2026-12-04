@@ -41,7 +41,7 @@ k8s-openapi = { workspace = true, optional = true }
 kube = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-rsa = { version = "=0.10.0-rc.18", default-features = false, features = ["std"], optional = true }
+rsa = { version = "0.10.0", default-features = false, features = ["std"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true }

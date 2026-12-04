@@ -419,7 +419,7 @@ fn validate_rsa_private(pair: &RsaKeypair) -> Result<(), SshMaterialError> {
     // ssh-key's RsaKeypair::new intentionally does not check components. The
     // same locked RSA implementation validates n/p/q/d/e and reconstructs CRT;
     // compare the reconstruction so a corrupt imported iqmp cannot survive.
-    let validated = rsa::RsaPrivateKey::try_from(pair).map_err(|_| SshMaterialError::InvalidKey)?;
+    let validated = rsa::PrivateKey::try_from(pair).map_err(|_| SshMaterialError::InvalidKey)?;
     let normalized = RsaKeypair::try_from(&validated).map_err(|_| SshMaterialError::InvalidKey)?;
     // Do not use aggregate RsaKeypair/RsaPrivateKey equality: ssh-key
     // 0.7.0-rc.10 compares iqmp with itself. Compare all six Mpints directly;

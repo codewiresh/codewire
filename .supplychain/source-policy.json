@@ -17,7 +17,15 @@
       "kind": "osv",
       "advisory_id": "RUSTSEC-2023-0071",
       "package": "rsa",
-      "reason": "rsa 0.10.0 (2026-11-08) fixes the Marvin timing attack, but russh 0.65.0 and 0.65.1 pin rsa =0.10.0-rc.18, so Cargo cannot select it; rsa 0.9.10 is lock-only through sqlx-mysql 0.8.6 and never built. Our own use (codewire-protected-store ssh-material) validates keys and does not decrypt. Removed when russh allows rsa 0.10 (#3981). Owner approved 2026-11-10 (#3013)",
+      "reason": "All compiled rsa code uses patched rsa 0.10.0 (via russh 0.65.4, ssh-key 0.7.0-rc.12 and codewire-protected-store), which fixes the Marvin timing attack (CVE-2023-49092). Only rsa 0.9.10 remains lock-only in Cargo.lock through unused optional sqlx-mysql 0.8.6 and is never compiled. Narrowed by scripts/checks/repo_policy/rsa_floor.py (repo_checks.py rsa-floor), which enforces rsa >= 0.10.0 for all compiled crates, that any rsa < 0.10.0 is locked solely under sqlx-mysql, that no manifest enables sqlx-mysql or mysql/all-databases features, and expiry (#3981). Owner approved 2026-11-10 (#3013)",
+      "owner": "noel",
+      "expires": "2026-12-31"
+    },
+    {
+      "kind": "osv",
+      "advisory_id": "GHSA-c38w-74pg-36hr",
+      "package": "rsa",
+      "reason": "OSV alias of CVE-2023-49092 / RUSTSEC-2023-0071. All compiled rsa code uses patched rsa 0.10.0 (via russh 0.65.4, ssh-key 0.7.0-rc.12 and codewire-protected-store); only rsa 0.9.10 remains lock-only in Cargo.lock through unused optional sqlx-mysql 0.8.6 and is never compiled. Narrowed by scripts/checks/repo_policy/rsa_floor.py (repo_checks.py rsa-floor) with the same scope and expiry as RUSTSEC-2023-0071 (#3981). Owner approved 2026-11-10 (#3013)",
       "owner": "noel",
       "expires": "2026-12-31"
     },

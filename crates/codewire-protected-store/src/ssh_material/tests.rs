@@ -650,7 +650,7 @@ fn rsa_import_rejects_crt_mismatch_preserved_by_parser_but_rebuilt_by_rsa() {
     // instead derives iqmp from q and p, so a successful sign self-test alone
     // cannot establish that these original imported components are coherent.
     assert!(pair.private().iqmp() == &wrong_iqmp);
-    let reconstructed = rsa::RsaPrivateKey::try_from(pair).unwrap();
+    let reconstructed = rsa::PrivateKey::try_from(pair).unwrap();
     let reconstructed = RsaKeypair::try_from(&reconstructed).unwrap();
     assert!(reconstructed.private().iqmp() == original.private().iqmp());
     assert!(reconstructed.private().iqmp() != pair.private().iqmp());
