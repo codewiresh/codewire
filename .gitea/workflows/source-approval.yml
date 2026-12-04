@@ -185,6 +185,137 @@ jobs:
           }
           python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate"
 
+      # The workspace image pin (#6990): a change to crates/codewire-workspace-image/src/pin.rs
+      # is proved from protected base against git history (SOURCE_SHA on base, matching
+      # INPUTS_SHA256 & AGENT_VERSIONS, rotated PREVIOUS_DIGESTS) and the public GHCR index.
+      # Candidate code never runs.
+      - name: Prove the workspace image pin from protected base
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/.source-approval-base"
+          cand="$GITHUB_WORKSPACE/candidate"
+          pin_rel="crates/codewire-workspace-image/src/pin.rs"
+          tool="$base/scripts/ci/images/workspace-image-pin.py"
+          if [[ -f "$base/$pin_rel" && -f "$cand/$pin_rel" ]] && cmp -s "$base/$pin_rel" "$cand/$pin_rel"; then
+            echo "workspace image pin: unchanged from base; nothing to prove"
+            exit 0
+          fi
+          [[ -f "$tool" && ! -L "$tool" ]] || {
+            echo "protected-base workspace pin tool is not a regular file: $tool" >&2
+            exit 65
+          }
+          python3 -I -B - "$base" "$cand" "$GITHUB_WORKSPACE/.content-scan" "${BASE_SHA:-}" "$tool" <<'PY'
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import urllib.request
+
+          base, cand, history, base_sha, tool_path = (
+              Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
+          )
+          spec = importlib.util.spec_from_file_location("ws_pin_base", tool_path)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          cand_pin_path = cand / mod.PIN
+          if not cand_pin_path.is_file() or cand_pin_path.is_symlink():
+              sys.exit("workspace image pin: candidate pin.rs is missing or a symlink")
+          cand_pin = mod.parse(cand_pin_path.read_text(encoding="utf-8"))
+          missing_plat = [p for p in mod.RELEASE_PLATFORMS if p not in cand_pin["platforms"]]
+          if missing_plat:
+              sys.exit(f"workspace image pin: candidate pin does not serve {', '.join(missing_plat)}")
+
+          base_pin_path = base / mod.PIN
+          if base_pin_path.is_file() and not base_pin_path.is_symlink():
+              base_pin = mod.parse(base_pin_path.read_text(encoding="utf-8"))
+              if cand_pin["digest"] != base_pin["digest"]:
+                  if not cand_pin["previous_digests"] or cand_pin["previous_digests"][0] != base_pin["digest"]:
+                      sys.exit("workspace image pin: previous digest did not rotate cleanly from base")
+
+          if history.is_dir() and base_sha:
+              src = cand_pin["source_sha"]
+              anc = subprocess.run(
+                  ["git", "-C", str(history), "merge-base", "--is-ancestor", src, base_sha],
+                  capture_output=True, text=True,
+              )
+              if anc.returncode != 0:
+                  sys.exit(f"workspace image pin: SOURCE_SHA {src} is not an ancestor of protected base {base_sha}")
+              expected_inputs = mod.inputs_sha256(history, src)
+              if cand_pin["inputs_sha256"] != expected_inputs:
+                  sys.exit(f"workspace image pin: INPUTS_SHA256 mismatch for {src}")
+              expected_agents = dict(sorted(mod.agent_versions(history, src).items()))
+              if cand_pin["agents"] != expected_agents:
+                  sys.exit(f"workspace image pin: AGENT_VERSIONS mismatch for {src}")
+
+          registry = os.environ.get("WORKSPACE_PIN_REGISTRY", "https://ghcr.io").rstrip("/")
+          with urllib.request.urlopen(
+              f"{registry}/token?scope=repository:codewiresh/workspace:pull", timeout=20
+          ) as resp:
+              token = json.loads(resp.read().decode())["token"]
+          req = urllib.request.Request(
+              f"{registry}/v2/codewiresh/workspace/manifests/{cand_pin['source_sha']}",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": ", ".join(mod.INDEX_MEDIA_TYPES),
+              },
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              body = resp.read()
+              hdr_digest = resp.headers.get("Docker-Content-Digest")
+          body_digest = "sha256:" + hashlib.sha256(body).hexdigest()
+          if body_digest != cand_pin["digest"] or (hdr_digest and hdr_digest != cand_pin["digest"]):
+              sys.exit(
+                  f"workspace image pin: published index digest {body_digest} does not match pinned {cand_pin['digest']}"
+              )
+          platforms = mod.index_platforms(json.loads(body.decode()))
+          if platforms != list(mod.RELEASE_PLATFORMS):
+              sys.exit(f"workspace image pin: published index serves {platforms}, expected {list(mod.RELEASE_PLATFORMS)}")
+
+          print(f"workspace image pin: proved {cand_pin['digest']} from {cand_pin['source_sha'][:12]}")
+          PY
+
+      # The cw-egress image pin (#6990): a change to deployments/k8s/egress/kustomization.yaml
+      # is verified from protected base as pure data for canonical digest-only pin syntax.
+      - name: Prove the cw-egress image pin layout from protected base
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/.source-approval-base"
+          cand="$GITHUB_WORKSPACE/candidate"
+          pin_rel="deployments/k8s/egress/kustomization.yaml"
+          tool="$base/scripts/ci/images/egress-image-pin.py"
+          if [[ -f "$base/$pin_rel" && -f "$cand/$pin_rel" ]] && cmp -s "$base/$pin_rel" "$cand/$pin_rel"; then
+            echo "egress image pin: unchanged from base; nothing to prove"
+            exit 0
+          fi
+          [[ -f "$tool" && ! -L "$tool" ]] || {
+            echo "protected-base egress pin tool is not a regular file: $tool" >&2
+            exit 65
+          }
+          python3 -I -B - "$cand/$pin_rel" "$tool" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+
+          cand_path, tool_path = Path(sys.argv[1]), Path(sys.argv[2])
+          if not cand_path.is_file() or cand_path.is_symlink():
+              sys.exit("egress image pin: candidate kustomization.yaml is missing or a symlink")
+          spec = importlib.util.spec_from_file_location("egress_pin_base", tool_path)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          digest = mod.pinned(cand_path.read_text(encoding="utf-8"))
+          if not digest:
+              sys.exit("egress image pin: candidate kustomization.yaml pins no digest")
+          print(f"egress image pin: layout proved ({digest})")
+          PY
+
       - name: Verify the mounted advisory bundle
         id: advisories
         shell: bash

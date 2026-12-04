@@ -2361,7 +2361,7 @@ run_paths_case egress_pin pull_request refs/pull/6981/head false \
   'deploy policy' \
   deployments/k8s/egress/kustomization.yaml
 run_paths_case egress_pin_with_manifest pull_request refs/pull/6981/head false \
-  'confidential_script_tests deploy go_consumer_interop go_support policy release security security_idp_kek security_js' \
+  'ci_script_tests confidential_script_tests deploy go_consumer_interop go_support policy release security security_idp_kek security_js' \
   deployments/k8s/egress/kustomization.yaml deployments/k8s/egress/network-policy.yaml
 # Removing the token-based releases needs only the release proofs (#3512).
 run_paths_case retired_sdk_token_releases pull_request refs/pull/3512/head false \

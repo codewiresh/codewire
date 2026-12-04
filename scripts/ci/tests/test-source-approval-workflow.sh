@@ -51,8 +51,8 @@ grep -Fq 'base="$(git merge-base HEAD refs/remotes/origin/main)"' "$WORKFLOW" ||
 [[ "$(grep -cF 'ref: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 1 ]] ||
   fail "the protected policy base is not a merge-queue batch's main commit"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
-[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 3 ]] ||
-  fail "the content, stamp-verification and sealed scans do not check the batch's protected policy base"
+[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 4 ]] ||
+  fail "the content, workspace-pin, stamp-verification and sealed scans do not check the batch's protected policy base"
 # The private-content scan and stamp verification run for a batch too, over its
 # merge base to its head, with the squash messages the queue made.
 [[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 3 ]] ||
@@ -402,6 +402,50 @@ nix_tree "$ws/.source-approval-base"
 nix_tree "$ws/candidate"
 ln -sf /bin/true "$ws/.source-approval-base/scripts/ci/release/nix_release_pin.py"
 [[ "$(nix_proof "$ws")" == 65 ]] || fail 'a base tool that is not a regular file was run'
+
+# Workspace and egress image pin proofs (#6990): protected base verifies both
+# pins as data without running candidate scripts.
+ws_pin_step="$FIXTURE/ws-pin-step.sh"
+awk '/^      - name: Prove the workspace image pin from protected base$/ { found = 1; next }
+     found && /^        run: \|$/ { capture = 1; next }
+     capture && /^      - name:/ { exit }
+     capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$ws_pin_step"
+[[ -s "$ws_pin_step" ]] || fail 'missing workspace image pin proof step in source-approval.yml'
+
+egress_pin_step="$FIXTURE/egress-pin-step.sh"
+awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ { found = 1; next }
+     found && /^        run: \|$/ { capture = 1; next }
+     capture && /^      - name:/ { exit }
+     capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$egress_pin_step"
+[[ -s "$egress_pin_step" ]] || fail 'missing egress image pin proof step in source-approval.yml'
+
+ws_same="$FIXTURE/ws-pin-same"
+mkdir -p "$ws_same/.source-approval-base/crates/codewire-workspace-image/src" \
+         "$ws_same/.source-approval-base/scripts/ci/images" \
+         "$ws_same/candidate/crates/codewire-workspace-image/src"
+cp "$ROOT/crates/codewire-workspace-image/src/pin.rs" "$ws_same/.source-approval-base/crates/codewire-workspace-image/src/pin.rs"
+cp "$ROOT/crates/codewire-workspace-image/src/pin.rs" "$ws_same/candidate/crates/codewire-workspace-image/src/pin.rs"
+cp "$ROOT/scripts/ci/images/workspace-image-pin.py" "$ws_same/.source-approval-base/scripts/ci/images/workspace-image-pin.py"
+(cd "$ws_same" && GITHUB_WORKSPACE="$ws_same" bash -euo pipefail "$ws_pin_step") >"$ws_same.out" 2>&1 ||
+  fail "unchanged workspace pin was not skipped: $(cat "$ws_same.out")"
+grep -Fq 'unchanged from base' "$ws_same.out" || fail "unexpected unchanged workspace pin output: $(cat "$ws_same.out")"
+
+eg_ws="$FIXTURE/egress-pin-test"
+mkdir -p "$eg_ws/.source-approval-base/deployments/k8s/egress" \
+         "$eg_ws/.source-approval-base/scripts/ci/images" \
+         "$eg_ws/candidate/deployments/k8s/egress"
+cp "$ROOT/deployments/k8s/egress/kustomization.yaml" "$eg_ws/.source-approval-base/deployments/k8s/egress/kustomization.yaml"
+cp "$ROOT/scripts/ci/images/egress-image-pin.py" "$eg_ws/.source-approval-base/scripts/ci/images/egress-image-pin.py"
+sed 's/sha256:[0-9a-f]\{64\}/sha256:0000000000000000000000000000000000000000000000000000000000000001/' \
+  "$ROOT/deployments/k8s/egress/kustomization.yaml" >"$eg_ws/candidate/deployments/k8s/egress/kustomization.yaml"
+(cd "$eg_ws" && GITHUB_WORKSPACE="$eg_ws" bash -euo pipefail "$egress_pin_step") >"$eg_ws.out" 2>&1 ||
+  fail "valid egress pin layout was refused: $(cat "$eg_ws.out")"
+grep -Fq 'layout proved' "$eg_ws.out" || fail "unexpected egress pin output: $(cat "$eg_ws.out")"
+printf 'images:\n  - name: git.example.com/codewire/egress\n    newName: evil.example/egress\n    digest: sha256:0000000000000000000000000000000000000000000000000000000000000001\n' \
+  >"$eg_ws/candidate/deployments/k8s/egress/kustomization.yaml"
+if (cd "$eg_ws" && GITHUB_WORKSPACE="$eg_ws" bash -euo pipefail "$egress_pin_step") >"$eg_ws.bad.out" 2>&1; then
+  fail 'egress pin with newName was accepted'
+fi
 
 # #6802: source-approval.yml evaluates the candidate's .supplychain/source-policy.json
 # ONLY when the candidate head (or every squash in an mq/ batch that changes it)
