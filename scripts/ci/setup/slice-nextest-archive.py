@@ -5,7 +5,11 @@ Reuses the exact binaries already compiled in archive.tar.zst with unified
 workspace features — zero cargo/rustc invocations, single decompress pass.
 
 Usage:
-    slice-nextest-archive.py INPUT.tar.zst OUTPUT.tar.zst=pkg1,pkg2,... [...]
+    slice-nextest-archive.py INPUT.tar.zst OUTPUT.tar.zst=SPEC [...]
+
+Where SPEC is either:
+    pkg1,pkg2,...    keep only binaries belonging to those package names
+    @shard:I/N       keep deterministic shard I of N (1 <= I <= N) of all binaries
 """
 
 from __future__ import annotations
@@ -40,31 +44,39 @@ def to_archive_path(raw_path: str, target_dir: str) -> str:
     return "target/" + raw_path.lstrip("/")
 
 
-def parse_specs(args: list[str]) -> list[tuple[Path, set[str]]]:
-    specs: list[tuple[Path, set[str]]] = []
+def parse_specs(args: list[str]) -> list[tuple[Path, tuple[str, object]]]:
+    specs: list[tuple[Path, tuple[str, object]]] = []
     for raw in args:
         if "=" not in raw:
-            die(f"invalid slice spec (expected OUTPUT=pkg1,pkg2): {raw}")
-        out_str, pkgs_str = raw.split("=", 1)
-        pkgs = {p.strip() for p in pkgs_str.split(",") if p.strip()}
-        if not out_str or not pkgs:
-            die(f"empty output or package list in slice spec: {raw}")
-        specs.append((Path(out_str), pkgs))
+            die(f"invalid slice spec (expected OUTPUT=SPEC): {raw}")
+        out_str, spec_str = raw.split("=", 1)
+        if not out_str or not spec_str:
+            die(f"empty output or spec in slice spec: {raw}")
+        if spec_str.startswith("@shard:"):
+            parts = spec_str[len("@shard:") :].split("/")
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                die(f"invalid shard spec (expected @shard:I/N): {raw}")
+            idx, total = int(parts[0]), int(parts[1])
+            if total < 2 or idx < 1 or idx > total:
+                die(f"shard index out of range in {raw}")
+            specs.append((Path(out_str), ("shard", (idx, total))))
+        else:
+            pkgs = {p.strip() for p in spec_str.split(",") if p.strip()}
+            if not pkgs:
+                die(f"empty package list in slice spec: {raw}")
+            specs.append((Path(out_str), ("pkgs", pkgs)))
     return specs
 
 
 def build_slice_plan(
     binaries_meta: dict,
     cargo_meta: dict,
-    keep_pkgs: set[str],
+    spec: tuple[str, object],
 ) -> tuple[bytes, set[str], int, int]:
     pkg_id_to_name = {
         pkg["id"]: pkg["name"]
         for pkg in cargo_meta.get("packages", [])
         if "id" in pkg and "name" in pkg
-    }
-    keep_pkg_ids = {
-        pid for pid, name in pkg_id_to_name.items() if name in keep_pkgs
     }
 
     rust_build_meta = binaries_meta.get("rust-build-meta") or {}
@@ -76,19 +88,45 @@ def build_slice_plan(
     if not isinstance(all_binaries, dict):
         die("binaries-metadata.json missing rust-binaries")
 
-    kept_binaries = {
-        bid: entry
-        for bid, entry in all_binaries.items()
-        if entry.get("package-id") in keep_pkg_ids
-    }
-    if not kept_binaries:
-        die(f"no test binaries matched packages: {sorted(keep_pkgs)}")
+    kind, value = spec
+    if kind == "pkgs":
+        keep_pkgs = value
+        assert isinstance(keep_pkgs, set)
+        keep_pkg_ids = {
+            pid for pid, name in pkg_id_to_name.items() if name in keep_pkgs
+        }
+        kept_binaries = {
+            bid: entry
+            for bid, entry in all_binaries.items()
+            if entry.get("package-id") in keep_pkg_ids
+        }
+        if not kept_binaries:
+            die(f"no test binaries matched packages: {sorted(keep_pkgs)}")
+        non_test_pkg_ids = keep_pkg_ids
+    else:
+        idx, total = value  # type: ignore[misc]
+        ordered = sorted(
+            all_binaries.items(),
+            key=lambda item: (str(item[1].get("package-id", "")), item[0]),
+        )
+        kept_binaries = {
+            bid: entry
+            for pos, (bid, entry) in enumerate(ordered)
+            if (pos % total) == (idx - 1)
+        }
+        if not kept_binaries:
+            die(f"no test binaries matched shard {idx}/{total}")
+        non_test_pkg_ids = {
+            str(entry.get("package-id"))
+            for entry in kept_binaries.values()
+            if entry.get("package-id") is not None
+        }
 
     all_non_test = rust_build_meta.get("non-test-binaries") or {}
     kept_non_test = {
         pid: entries
         for pid, entries in all_non_test.items()
-        if pid in keep_pkg_ids
+        if pid in non_test_pkg_ids
     }
 
     kept_paths: set[str] = set()
@@ -194,7 +232,7 @@ class SliceWriter:
         self.tmp_path.unlink(missing_ok=True)
 
 
-def slice_archive(input_path: Path, specs: list[tuple[Path, set[str]]]) -> None:
+def slice_archive(input_path: Path, specs: list[tuple[Path, tuple[str, object]]]) -> None:
     dec = subprocess.Popen(
         ["zstd", "-d", "-q", "-c", str(input_path)],
         stdout=subprocess.PIPE,
@@ -227,9 +265,9 @@ def slice_archive(input_path: Path, specs: list[tuple[Path, set[str]]]) -> None:
                     if binaries_meta_raw is not None and cargo_meta_raw is not None:
                         binaries_meta = json.loads(binaries_meta_raw.decode("utf-8"))
                         cargo_meta = json.loads(cargo_meta_raw.decode("utf-8"))
-                        for out_path, keep_pkgs in specs:
+                        for out_path, spec in specs:
                             encoded, dropped, kept_n, total_n = build_slice_plan(
-                                binaries_meta, cargo_meta, keep_pkgs
+                                binaries_meta, cargo_meta, spec
                             )
                             writer = SliceWriter(
                                 out_path, encoded, dropped, kept_n, total_n

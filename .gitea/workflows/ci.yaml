@@ -901,6 +901,8 @@ jobs:
     if: ${{ needs.verification-selection.outputs.rust_compile_expected == 'true' }}
     outputs:
       archive_sha256: ${{ steps.publish.outputs.archive_sha256 }}
+      archive_packages_1_sha256: ${{ steps.publish.outputs.archive_packages_1_sha256 }}
+      archive_packages_2_sha256: ${{ steps.publish.outputs.archive_packages_2_sha256 }}
       archive_database_sha256: ${{ steps.publish.outputs.archive_database_sha256 }}
       archive_services_sha256: ${{ steps.publish.outputs.archive_services_sha256 }}
       database_sha256: ${{ steps.publish.outputs.database_sha256 }}
@@ -1095,14 +1097,22 @@ jobs:
 
   rust-packages:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential.
-    name: Rust / transport packages
+    name: Rust / transport packages (${{ matrix.shard.slug }}/2)
     # Runs on the 12 GiB untrusted medium pool (expanded from 7.8 GiB in
     # infra#2471/infra#1534), which exceeds the 11 GiB large class and keeps the
     # two large VMs dedicated to Database verification so PRs no longer wait ~93 s
-    # behind rust-packages. Main's medium runner is its warm VM, as its heavy one is.
+    # behind rust-packages. Two parallel shards split the 11,874 tests and the
+    # 1.34 GB workspace archive in half across two medium guests (or two parallel
+    # slots on main's warm VM), cutting shard wall time roughly in half.
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') }}
     enable-openid-connect: true
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - slug: '1'
+          - slug: '2'
     # Compile once (infra#1632): this shard runs the selected packages' tests
     # from the test archive the compile job built on a build runner, fetched
     # and verified by the digest that job reported from the archive store of
@@ -1167,7 +1177,7 @@ jobs:
         id: test-archive
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (contains(needs.verification-selection.outputs.selection, '|rust|') || contains(needs.verification-selection.outputs.selection, '|transport|')) }}
         env:
-          ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
+          ARCHIVE_SHA256: ${{ matrix.shard.slug == '1' && (needs.rust-compile.outputs.archive_packages_1_sha256 || needs.rust-compile.outputs.archive_sha256) || (needs.rust-compile.outputs.archive_packages_2_sha256 || needs.rust-compile.outputs.archive_sha256) }}
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$ARCHIVE_SHA256" "$RUNNER_TEMP/tests"
@@ -1219,13 +1229,15 @@ jobs:
           RUST_TRANSPORT_SHARD: packages
           RUST_TEST_ARCHIVE: ${{ steps.test-archive.outputs.ready == 'true' && format('{0}/tests', runner.temp) || '' }}
           RUST_TEST_NEXTEST: ${{ runner.temp }}/nextest/cargo-nextest
-          # These tests mostly wait: at 16 threads they averaged 1.8 cores and
-          # peaked at 5.6 (main run 26920), so twice the guest's CPU share
-          # runs at once: 32 on main's VM, 16 on a pull request's medium guest
-          # (#3602). A fixed 32, four times a medium guest's share, made this
-          # job one of the host's largest disk writers, and it timed out in a
-          # host-wide disk stall (pull request run 27253).
-          RUST_ARCHIVE_THREADS_PER_CORE: '2'
+          # When Build test archives emitted pre-sliced per-shard archives
+          # (workspace builds), each shard runs every test in its own half; on
+          # narrow PRs (no pre-sliced half), nextest hashes across the two shards.
+          RUST_TEST_PARTITION: ${{ (matrix.shard.slug == '1' && needs.rust-compile.outputs.archive_packages_1_sha256 == '' && 'hash:1/2') || (matrix.shard.slug == '2' && needs.rust-compile.outputs.archive_packages_2_sha256 == '' && 'hash:2/2') || '' }}
+          # These tests mostly wait: 2x CPU share = 16 threads per medium guest
+          # on PR/mq (32 total across 2 VMs); 1x CPU share = 16 threads per shard
+          # on main's shared warm VM (32 total across both shards, avoiding
+          # oversubscribing the single VM).
+          RUST_ARCHIVE_THREADS_PER_CORE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '2' }}
         run: scripts/ci/verify/run-product-verification.sh rust-transport
 
       - name: Report and clean Rust cache

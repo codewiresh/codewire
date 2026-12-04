@@ -296,6 +296,7 @@ if ! jq -e '
             "Rust / transport packages", "Rust / transport feature graphs",
             "Rust / transport verification", "Database verification",
             "Service control-plane verification", "Service runtime-plane verification"))
+          or (.name | startswith("Rust / transport packages ("))
           or (.name | startswith("Edge / Kind verification ("))
         )]
     | length > 0

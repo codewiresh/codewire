@@ -1006,7 +1006,7 @@ ARCHIVE_STORE_URL="file://$work/store4" LEGS_SELECTION='|valid:v3|rust|database|
   fail "a build with slim default archives failed: $(cat "$work/legs.log")"
 [ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] ||
   fail "slim default archives invoked cargo again ($(wc -l < "$work/legs-state/calls") calls)"
-for slim in archive_database archive_services; do
+for slim in archive_packages_1 archive_packages_2 archive_database archive_services; do
   [ -f "$work/legs-out/$slim.tar.zst" ] || fail "leg_archive did not write $slim.tar.zst"
   slim_digest="$(sha256sum "$work/legs-out/$slim.tar.zst" | cut -d' ' -f1)"
   grep -q "^$slim.tar.zst $slim_digest " "$work/legs-out/.published" ||
@@ -1014,6 +1014,12 @@ for slim in archive_database archive_services; do
   cmp -s "$work/legs-out/$slim.tar.zst" "$work/store4/v1/archives/$slim_digest" ||
     fail "leg_archive did not upload $slim.tar.zst to the archive store"
 done
+p1_bins="$(tar --zstd -xOf "$work/legs-out/archive_packages_1.tar.zst" target/nextest/binaries-metadata.json | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin)["rust-binaries"])))')"
+p2_bins="$(tar --zstd -xOf "$work/legs-out/archive_packages_2.tar.zst" target/nextest/binaries-metadata.json | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin)["rust-binaries"])))')"
+[ "$(printf '%s\n' "$p1_bins" | wc -l)" -eq 2 ] && [ "$(printf '%s\n' "$p2_bins" | wc -l)" -eq 2 ] ||
+  fail "archive_packages shards did not split 4 binaries 2/2: p1=$p1_bins p2=$p2_bins"
+[ -z "$(comm -12 <(printf '%s\n' "$p1_bins") <(printf '%s\n' "$p2_bins"))" ] ||
+  fail "archive_packages shards overlap: p1=$p1_bins p2=$p2_bins"
 db_members="$(tar --zstd -tf "$work/legs-out/archive_database.tar.zst")"
 echo "$db_members" | grep -qx 'target/debug/deps/orch-111' || fail 'archive_database missing orchestration test binary'
 echo "$db_members" | grep -qx 'target/debug/orch-bin' || fail 'archive_database missing orchestration non-test binary'

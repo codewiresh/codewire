@@ -755,6 +755,13 @@ emit_slim_default_archives() {
   fi
 
   local -a slice_specs=()
+  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ] \
+      && [[ "$selection" == *'|rust|'* || "$selection" == *'|transport|'* ]]; then
+    slice_specs+=(
+      "$out/archive_packages_1.tar.zst=@shard:1/2"
+      "$out/archive_packages_2.tar.zst=@shard:2/2"
+    )
+  fi
   local -a db_pkgs=(
     codewire-billing codewire-credential-service codewire-mesh
     codewire-orchestration codewire-platform-credentials codewire-server-core
