@@ -323,6 +323,17 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
   await expect(sidebar.locator("[data-sidebar-collapsed-rail]")).toBeVisible();
   await expect(sidebar.locator(".cw-collapsed-sandbox-btn")).toHaveCount(4);
   await expect(sidebar.locator(".cw-collapsed-sandbox-badge").first()).toBeVisible();
+  // Clicking the active Sandbox in the collapsed rail dispatches focus-sandbox without navigating away (#7073).
+  await page.evaluate(() => {
+    const w = window as unknown as { __focusSandboxEvents?: string[] };
+    w.__focusSandboxEvents = [];
+    document.addEventListener("codewire:workspace:focus-sandbox", (event) => {
+      w.__focusSandboxEvents!.push((event as CustomEvent<{ environmentId: string }>).detail.environmentId);
+    });
+  });
+  await sidebar.locator('.cw-collapsed-sandbox-btn[data-rail-sandbox-id="00000000-0000-0000-0000-000000000001"]').click();
+  expect(await page.evaluate(() => (window as unknown as { __focusSandboxEvents?: string[] }).__focusSandboxEvents))
+    .toEqual(["00000000-0000-0000-0000-000000000001"]);
   await sidebar.locator("[data-sidebar-expand]").click();
 
   // Workspace header & pill tabs & footer avatar geometry checks.

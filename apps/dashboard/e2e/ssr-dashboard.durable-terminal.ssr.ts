@@ -3777,10 +3777,8 @@ test("Reattaching an agent session ignores SSE replay for settled history turns 
   });
 
   await openFixture(page);
-  const home = page.locator("[data-home-tab-panel]:not([hidden])");
-  await expect(home.locator("[data-home-reattach]")).toContainText("Claude Code");
-  await home.locator("[data-home-reattach]").getByRole("button", { name: "Reattach", exact: true }).click();
-
+  // Live agent sessions hydrate directly into the top workspace tab bar on arrival (#7073).
+  await expect(page.getByRole("tab", { name: "Claude Code", exact: true })).toHaveAttribute("aria-selected", "true");
   const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
   const assistantTurns = agentPanel.locator(".cw-agent-turn-assistant");
   await expect(assistantTurns).toHaveCount(2);
@@ -3789,6 +3787,19 @@ test("Reattaching an agent session ignores SSE replay for settled history turns 
   await expect(assistantTurns.nth(0)).not.toContainText("Stale replay step");
   await expect(assistantTurns.nth(1).locator(".cw-agent-prose")).toHaveText("Second turn.");
   await expect(agentPanel.locator("[data-agent-stop]")).toBeHidden();
+
+  // Closing the hydrated tab and reattaching from Tab Home Page also ignores settled SSE replay.
+  await page.getByRole("button", { name: "Close Claude Code", exact: true }).click();
+  await page.getByRole("button", { name: "New tab", exact: true }).click();
+  const home = page.locator("[data-home-tab-panel]:not([hidden])");
+  await expect(home.locator("[data-home-reattach]")).toContainText("Claude Code");
+  await home.locator("[data-home-reattach]").getByRole("button", { name: "Reattach", exact: true }).click();
+  const reattachedPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const reattachedTurns = reattachedPanel.locator(".cw-agent-turn-assistant");
+  await expect(reattachedTurns).toHaveCount(2);
+  await expect(reattachedTurns.nth(0).locator(".cw-agent-prose")).toHaveText("All green.");
+  await expect(reattachedTurns.nth(0).locator(".cw-agent-activity-step")).toHaveCount(0);
+  await expect(reattachedTurns.nth(1).locator(".cw-agent-prose")).toHaveText("Second turn.");
 });
 
 test("Agent tab refuses launch without account identity and uses accountId from agent inventory once available", async ({ page }) => {
@@ -5286,4 +5297,151 @@ test("Agent tab composer refuses image attachments fail-closed on older Sandbox 
   await expect(agentPanel.locator("[data-agent-attachments]")).toBeHidden();
   expect(uploadCalls).toBe(0);
   expect(launchCalls).toBe(0);
+});
+
+test("navigating to Sandbox root hydrates all live agent and terminal tabs and never drops them to New tab (#7073)", async ({ page }) => {
+  const state = await transport(page);
+  const driver1 = "11111111-1111-4111-8111-111111111111";
+  const driver2 = "22222222-2222-4222-8222-222222222222";
+  const agent1Id = `session-${driver1}`;
+  const agent2Id = `session-${driver2}`;
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [],
+        sessions: [
+          { sessionId: agent1Id, driverId: driver1, launchGeneration: 1, name: "", state: "running", workingDir: "/workspace" },
+          { sessionId: agent2Id, driverId: driver2, launchGeneration: 1, name: "Claude Code", state: "running", workingDir: "/workspace" },
+        ],
+      },
+    });
+  });
+  await page.route(`**/_fragments/agents/${agent1Id}*`, async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        sessionId: agent1Id,
+        driverId: driver1,
+        launchGeneration: 1,
+        messages: [{ id: "m1", text: "First prompt", state: "completed", result: "Agent one reply.", error: "" }],
+      },
+    });
+  });
+  await page.route(`**/_fragments/agents/${agent2Id}*`, async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        sessionId: agent2Id,
+        driverId: driver2,
+        launchGeneration: 1,
+        messages: [{ id: "m2", text: "Second prompt", state: "completed", result: "Claude reply.", error: "" }],
+      },
+    });
+  });
+  for (const id of [agent1Id, agent2Id]) {
+    await page.route(`**/_events/agents/${id}`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: ": heartbeat\n\n",
+      });
+    });
+  }
+
+  // Root Sandbox URL with live agent sessions and zero terminals hydrates all live agents and never falls back to New tab.
+  await openFixture(page);
+  await expect(page.getByRole("tab", { name: "New tab", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Agent 1", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Claude Code", exact: true })).toBeVisible();
+  await expect(page.locator("[data-agent-tab-panel]:not([hidden]) .cw-agent-prose")).toHaveText("Agent one reply.");
+
+  await page.getByRole("tab", { name: "Claude Code", exact: true }).click();
+  await expect(page.locator("[data-agent-tab-panel]:not([hidden]) .cw-agent-prose")).toHaveText("Claude reply.");
+
+  // Reloading with both live terminals and live agents hydrates all of them into the top tab bar.
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  await reloadFixture(page);
+  await expect(page.getByRole("tab", { name: "New tab", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Terminal 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Agent 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Claude Code", exact: true })).toBeVisible();
+
+  // Navigating with ?open=agent:<id> keeps all live tabs and focuses the requested agent session.
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN!;
+  await page.goto(`${origin}/reference/fixtures/terminal-tabs.html?open=agent:${agent2Id}`);
+  await settleStartup(page);
+  await expect(page.getByRole("tab", { name: "Terminal 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Agent 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Claude Code", exact: true })).toHaveAttribute("aria-selected", "true");
+});
+
+test("clicking the active Sandbox title in the sidebar preserves open session tabs without reloading (#7073)", { tag: "@mobile" }, async ({ page }) => {
+  await transport(page);
+  const driver1 = "33333333-3333-4333-8333-333333333333";
+  const agent1Id = `session-${driver1}`;
+  await page.route("**/reference/fixtures/terminal-tabs.html", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.text())
+      .replaceAll('data-rail-sandbox-id="00000000-0000-0000-0000-000000000001"', `data-rail-sandbox-id="${environment}"`)
+      .replaceAll('data-rail-sandbox-name="quiet-mesa"', 'data-rail-sandbox-name="still-creek"')
+      .replaceAll('href="#quiet-mesa"', `href="/fixture-org/${environment}/"`)
+      .replaceAll(">quiet-mesa<", ">still-creek<");
+    await route.fulfill({ response, body });
+  });
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [],
+        sessions: [
+          { sessionId: agent1Id, driverId: driver1, launchGeneration: 1, name: "", state: "running", workingDir: "/workspace" },
+        ],
+      },
+    });
+  });
+  await page.route(`**/_fragments/agents/${agent1Id}*`, async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        sessionId: agent1Id,
+        driverId: driver1,
+        launchGeneration: 1,
+        messages: [{ id: "m1", text: "Hello", state: "completed", result: "Still running.", error: "" }],
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agent1Id}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: ": heartbeat\n\n",
+    });
+  });
+
+  await openFixture(page);
+  await expect(page.getByRole("tab", { name: "Agent 1", exact: true })).toHaveAttribute("aria-selected", "true");
+
+  // Open an additional New agent draft tab with unsent text to verify neither live nor draft tabs vanish.
+  await page.getByRole("button", { name: "New tab", exact: true }).click();
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const draftInput = page.locator("[data-agent-tab-panel]:not([hidden]) [data-agent-input]");
+  await draftInput.fill("Keep this draft alive");
+
+  await page.evaluate(() => { (window as unknown as { __cwNoReload?: boolean }).__cwNoReload = true; });
+
+  const isMobile = (page.viewportSize()?.width ?? 1440) < 640;
+  if (isMobile) {
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    await page.locator(`.cw-mobile-drawer .cw-rail-item[data-rail-sandbox-id="${environment}"] .cw-rail-row`).click();
+    await expect(page.locator("[data-dashboard-app]")).toHaveAttribute("data-mobile-open", "false");
+  } else {
+    await page.locator(`.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-id="${environment}"] .cw-rail-row`).click();
+  }
+
+  expect(await page.evaluate(() => (window as unknown as { __cwNoReload?: boolean }).__cwNoReload)).toBe(true);
+  await expect(page.getByRole("tab", { name: "New tab", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Agent 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "New agent", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(draftInput).toHaveValue("Keep this draft alive");
 });

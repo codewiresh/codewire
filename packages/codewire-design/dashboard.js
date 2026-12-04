@@ -2382,6 +2382,7 @@ if (app) {
         const btn = document.createElement("a");
         btn.className = "cw-collapsed-sandbox-btn";
         btn.href = rowLink.getAttribute("href") || "#";
+        btn.dataset.railSandboxId = envId;
         btn.title = name;
         btn.setAttribute("aria-label", name);
         if (currentWorkspaceEnv() === envId) btn.setAttribute("aria-current", "page");
@@ -2884,6 +2885,30 @@ if (app) {
       event.stopPropagation();
       void stopSidebarSession(closeBtn);
       return;
+    }
+
+    const sandboxLink = target.closest(".cw-rail-row, .cw-collapsed-sandbox-btn");
+    if (
+      sandboxLink instanceof HTMLAnchorElement
+      && event.button === 0
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.shiftKey
+      && !event.altKey
+    ) {
+      const envId = sandboxLink.dataset.railSandboxId
+        || sandboxLink.closest(".cw-rail-item")?.dataset.railSandboxId
+        || "";
+      if (envId && currentWorkspaceEnv() === envId) {
+        event.preventDefault();
+        document.dispatchEvent(new CustomEvent("codewire:workspace:focus-sandbox", {
+          detail: { environmentId: envId },
+        }));
+        if (app?.getAttribute("data-mobile-open") === "true") {
+          app.setAttribute("data-mobile-open", "false");
+        }
+        return;
+      }
     }
 
     const sessionLink = target.closest("[data-rail-session-link]");

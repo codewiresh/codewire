@@ -1452,3 +1452,71 @@ fn admin_overview_shows_the_month_s_cost_in_euros_from_compute_credit() {
     assert!(body.contains("<span>CPU Hours</span><strong>4.0</strong>"));
     assert!(!body.contains('€'), "a euro sign on Admin → Overview");
 }
+
+#[test]
+fn sandbox_workspace_and_rail_share_environment_id_hooks_for_tab_persistence() {
+    use codewire_proto::codewire::v1::{Environment, EnvironmentState};
+
+    let env_id = "00000000-0000-4000-8000-000000000042";
+    let sandbox = crate::environment_connect::environment_row(Environment {
+        id: env_id.into(),
+        name: "still-creek".into(),
+        state: EnvironmentState::Running.into(),
+        ..Default::default()
+    });
+    let dashboard = DashboardView {
+        has_selected_organization: true,
+        selected_organization_slug: "acme".to_owned(),
+        sandbox_rail_available: true,
+        sandboxes: vec![sandbox.clone()],
+        ..DashboardView::default()
+    };
+    let organization = crate::view::OrganizationContext {
+        id: "org_000000000000000000000000000001".to_owned(),
+        slug: "acme".to_owned(),
+        name: "Acme".to_owned(),
+        can_admin: true,
+        agent_chat: true,
+        automations: false,
+        gvisor_environments: false,
+        tailscale: false,
+        cloud_activation_pending: false,
+        assistant_channels: false,
+        environments_url: "/acme/".to_owned(),
+        presets_url: "/acme/presets/".to_owned(),
+        secrets_url: "/acme/secrets/".to_owned(),
+        api_keys_url: "/acme/api-keys/".to_owned(),
+        members_url: "/acme/members/".to_owned(),
+        billing_url: "/acme/billing/".to_owned(),
+    };
+    let page = crate::view::TerminalPageView {
+        account_id: "acct_1".to_owned(),
+        organization_id: organization.id.clone(),
+        environment: sandbox,
+        websocket_origin: "wss://codewire.test".to_owned(),
+        list_url: "/acme/".to_owned(),
+        list_context: crate::view::SandboxListContext::default(),
+        message: String::new(),
+        error: String::new(),
+    };
+    let html = crate::templates::TerminalTemplate::new(
+        &dashboard,
+        &organization,
+        &page,
+        "csrf-token",
+        "nonce-test",
+    )
+    .render()
+    .expect("render sandbox workspace");
+
+    // Sidebar title links and workspace root expose matching environment IDs so
+    // clicking the active Sandbox title preserves open tabs without a hard reload (#7073).
+    assert!(html.contains(&format!(r#"data-rail-sandbox-id="{env_id}""#)));
+    assert!(html.contains(&format!(r#"class="cw-rail-row" href="/acme/{env_id}/""#)));
+    assert!(html.contains(&format!(
+        r#"data-durable-terminal data-terminal-readiness data-metrics-stream="true" data-terminal-org-id="{}" data-terminal-environment-id="{env_id}" data-terminal-org-slug="acme" data-agent-chat-enabled="true""#,
+        organization.id
+    )));
+    assert!(html.contains(r#"data-terminal-tabs"#));
+    assert!(html.contains(r#"data-agent-tab-template"#));
+}

@@ -562,6 +562,11 @@
     let inventory = [];
     let agentInventory = [];
     let agentSupportById = new Map();
+    let initialAgentsHydrated = false;
+    let desktopDismissed = false;
+    let autoHomeTabId = null;
+    const dismissedAgentIds = new Set();
+    let agentRequestController = null;
     const terminalTabs = () => [...tabs.values()].filter((tab) => tab.kind === "terminal");
     let closeTarget = null;
     // Where focus returns when the Close dialog closes: the tab's close
@@ -1237,6 +1242,10 @@
       invalidateRename();
       for (const tab of [...tabs.values()]) dispose(tab);
       active = null;
+      initialAgentsHydrated = false;
+      desktopDismissed = false;
+      autoHomeTabId = null;
+      dismissedAgentIds.clear();
       dialog.close();
       desktopCloseDialog?.close();
       closeTarget = null;
@@ -1244,6 +1253,10 @@
       desktopCloseReturn = null;
     }
     function closeSimpleTab(tab, focusNext = true) {
+      if (tab.kind === "agent" && tab.agentSession?.sessionId) {
+        dismissedAgentIds.add(tab.agentSession.sessionId);
+      }
+      if (tab.id === autoHomeTabId) autoHomeTabId = null;
       const ids = [...tabs.keys()];
       const index = ids.indexOf(tab.id);
       dispose(tab);
@@ -1251,6 +1264,18 @@
       choose(nextId, focusNext);
       refreshHomes();
       updateControls();
+    }
+    function agentSessionLabel(session, fallbackIndex = null) {
+      const cleaned = String(session?.name || "").replace(/\s+/g, " ").trim().slice(0, 40);
+      if (cleaned) return cleaned;
+      if (fallbackIndex !== null) return `Agent ${fallbackIndex}`;
+      let liveIndex = 0;
+      for (const item of agentInventory) {
+        if (!live(item.state)) continue;
+        liveIndex += 1;
+        if (item.sessionId === session?.sessionId) return `Agent ${liveIndex}`;
+      }
+      return "Agent";
     }
     function refreshHomes() {
       const desktopOpen = tabs.has("desktop");
@@ -1278,7 +1303,7 @@
           const meta = document.createElement("span");
           meta.className = "cw-tab-home-reattach-meta";
           const name = document.createElement("span");
-          name.textContent = session.name || `Agent ${session.sessionId.slice(-8)}`;
+          name.textContent = agentSessionLabel(session);
           const sub = document.createElement("span");
           sub.className = "cw-tab-home-reattach-sub";
           sub.textContent = session.state;
@@ -1380,12 +1405,14 @@
       refreshHomes();
       return tab;
     }
-    function openDesktopFrom(replaceHomeId) {
+    function openDesktopFrom(replaceHomeId, { select = true, focus = true } = {}) {
       if (!desktopTemplate || !desktopPanel) return;
+      if (select) desktopDismissed = false;
+      if (replaceHomeId && replaceHomeId === autoHomeTabId) autoHomeTabId = null;
       if (tabs.has("desktop")) {
         const home = replaceHomeId ? tabs.get(replaceHomeId) : null;
         if (home?.kind === "home") dispose(home);
-        choose("desktop", true);
+        if (select) choose("desktop", focus);
         refreshHomes();
         return;
       }
@@ -1409,20 +1436,38 @@
           desktopCloseDialog.showModal();
           desktopCloseDialog.querySelector("[data-desktop-cancel-close]")?.focus();
         } else {
+          desktopDismissed = true;
           closeSimpleTab(tab, true);
         }
       });
-      showSessions(true);
-      choose("desktop", true);
+      if (select) {
+        showSessions(true);
+        choose("desktop", focus);
+      } else {
+        updateControls();
+      }
       refreshHomes();
+    }
+    function hydrateLiveDesktop() {
+      if (!authorized || suspended || !desktopTemplate || !desktopPanel || desktopDismissed) return false;
+      if (!desktopLive(desktopState) || tabs.has("desktop")) return false;
+      const replaceHome = autoHomeTabId && tabs.size === 1 && tabs.has(autoHomeTabId) ? autoHomeTabId : null;
+      if (!replaceHome && tabs.size >= maxTabs) return false;
+      openDesktopFrom(replaceHome, { select: Boolean(replaceHome), focus: false });
+      return true;
     }
     async function fetchAgentInventory() {
       if (!agentChatEnabled || !slug || !environment) return;
       const current = epoch;
+      const controller = new AbortController();
+      agentRequestController = controller;
+      const timeout = setTimeout(() => controller.abort(), 15000);
       try {
         const response = await fetch(`/${encodeURIComponent(slug)}/${encodeURIComponent(environment)}/_fragments/agents`, {
           credentials: "same-origin",
+          cache: "no-store",
           headers: { Accept: "application/json" },
+          signal: controller.signal,
         });
         if (response.status === 401 || response.status === 403) {
           if (current === epoch && !suspended) {
@@ -1463,10 +1508,34 @@
           refreshHomes();
         }
       } catch { /* Agents inventory is optional when older backends run. */ }
+      finally {
+        clearTimeout(timeout);
+        if (agentRequestController === controller) agentRequestController = null;
+      }
     }
-    function openAgentFrom(replaceHomeId, existingSession = null) {
-      if (!agentChatEnabled || !agentTemplate) return;
-      if (!replaceHomeId && tabs.size >= maxTabs) return;
+    function openAgentFrom(replaceHomeId, existingSession = null, { select = true, focus = true, fallbackIndex = null } = {}) {
+      if (!agentChatEnabled || !agentTemplate) return null;
+      if (existingSession?.sessionId) {
+        dismissedAgentIds.delete(existingSession.sessionId);
+        for (const existingTab of tabs.values()) {
+          if (existingTab.kind === "agent" && existingTab.agentSession?.sessionId === existingSession.sessionId) {
+            const home = replaceHomeId ? tabs.get(replaceHomeId) : null;
+            if (home?.kind === "home") {
+              if (home.id === autoHomeTabId) autoHomeTabId = null;
+              dispose(home);
+            }
+            if (select) {
+              showSessions(true);
+              choose(existingTab.id, focus);
+              if (focus) existingTab.panel?.querySelector("[data-agent-input]")?.focus();
+            }
+            refreshHomes();
+            return existingTab;
+          }
+        }
+      }
+      if (!replaceHomeId && tabs.size >= maxTabs) return null;
+      if (replaceHomeId && replaceHomeId === autoHomeTabId) autoHomeTabId = null;
       autoOpen = "off";
       failure = null;
       tabSeq += 1;
@@ -1476,6 +1545,10 @@
       const button = parts.querySelector("[data-agent-tab]");
       const panel = parts.querySelector("[data-agent-tab-panel]");
       const remove = item.querySelector("[data-agent-remove-tab]");
+      const initialLabel = existingSession ? agentSessionLabel(existingSession, fallbackIndex) : "New agent";
+      const tabLabelEl = item.querySelector("[data-agent-tab-label]");
+      if (tabLabelEl) tabLabelEl.textContent = initialLabel;
+      remove.setAttribute("aria-label", `Close ${initialLabel}`);
       button.id = `sandbox-tab-agent-${tabSeq}`;
       panel.id = `sandbox-panel-agent-${tabSeq}`;
       button.setAttribute("aria-controls", panel.id);
@@ -1484,7 +1557,7 @@
       panels.append(panel);
       const abort = new AbortController();
       const tab = {
-        id, kind: "agent", label: existingSession?.name || "New agent",
+        id, kind: "agent", label: initialLabel,
         item, button, panel, remove, abort,
         agentSession: null, eventSource: null, busy: false, renderRaf: 0,
       };
@@ -1492,10 +1565,41 @@
       button.addEventListener("click", () => choose(id));
       remove.addEventListener("click", () => closeSimpleTab(tab, true));
       wireAgentComposer(tab, existingSession);
-      showSessions(true);
-      choose(id, true);
+      if (select) {
+        showSessions(true);
+        choose(id, focus);
+        if (focus) panel.querySelector("[data-agent-input]")?.focus();
+      } else {
+        panel.hidden = true;
+      }
       refreshHomes();
-      panel.querySelector("[data-agent-input]")?.focus();
+      return tab;
+    }
+    function hydrateLiveAgents({ initial = false } = {}) {
+      if (!agentChatEnabled || !agentTemplate) return 0;
+      const openAgentIds = new Set(
+        [...tabs.values()].map((t) => t.agentSession?.sessionId).filter(Boolean),
+      );
+      let added = 0;
+      let liveIndex = 0;
+      for (const session of agentInventory) {
+        if (!live(session.state)) continue;
+        liveIndex += 1;
+        if (openAgentIds.has(session.sessionId) || dismissedAgentIds.has(session.sessionId)) continue;
+        const replaceHome = autoHomeTabId && tabs.size === 1 && tabs.has(autoHomeTabId) ? autoHomeTabId : null;
+        if (!replaceHome && tabs.size >= maxTabs) break;
+        const tab = openAgentFrom(replaceHome, session, {
+          select: false,
+          focus: false,
+          fallbackIndex: liveIndex,
+        });
+        if (tab) {
+          openAgentIds.add(session.sessionId);
+          added += 1;
+        }
+      }
+      if (initial) initialAgentsHydrated = true;
+      return added;
     }
     function wireAgentComposer(tab, existingSession = null) {
       const { panel, item, abort } = tab;
@@ -1614,11 +1718,13 @@
         if (!cleaned) return;
         tab.label = cleaned;
         if (tabLabelEl) tabLabelEl.textContent = cleaned;
+        tab.remove?.setAttribute("aria-label", `Close ${cleaned}`);
       }
 
       function restoreTabTitle(text) {
         tab.label = text;
         if (tabLabelEl) tabLabelEl.textContent = text;
+        tab.remove?.setAttribute("aria-label", `Close ${text}`);
       }
 
       function resizeComposer() {
@@ -3256,13 +3362,23 @@
         authorized = true;
         if (runtimeControlReady()) initialStatusReceived = true;
         uncertain = false;
+        if (agentChatEnabled) {
+          await fetchAgentInventory();
+          if (current !== epoch || suspended || document.hidden || foregroundCheck) return;
+        }
+        const agentSessionIds = new Set(agentInventory.map((session) => session.sessionId));
         const available = new Map(inventory.map((session) => [session.sessionId, session]));
         let missing = false;
         let savedSessions = false;
         if (!terminalTabs().length) {
           const saved = references();
           savedSessions = !!saved?.sessions.length;
-          const selected = saved ? saved.sessions : inventory.filter((session) => live(session.state)).slice(0, maxTabs).map((session) => session.sessionId);
+          const liveTerminalIds = inventory
+            .filter((session) => live(session.state) && !agentSessionIds.has(session.sessionId))
+            .map((session) => session.sessionId);
+          const selected = saved?.sessions.length
+            ? [...saved.sessions, ...liveTerminalIds.filter((id) => !saved.sessions.includes(id))].slice(0, maxTabs)
+            : liveTerminalIds.slice(0, maxTabs);
           missing = selected.some((id) => !available.has(id));
           for (const id of selected) if (available.has(id)) {
             const tab = add(available.get(id));
@@ -3278,6 +3394,8 @@
           else { missing = true; detach(tab, "This terminal is no longer available.", false, "danger"); }
           if (tab.id === reconnectId && tab.available) tab.wanted = true;
         }
+        if (!initialAgentsHydrated) hydrateLiveAgents({ initial: true });
+        hydrateLiveDesktop();
         showSessions(true);
         if (tabs.size) choose(tabs.has(active) ? active : tabs.keys().next().value);
         store();
@@ -3287,16 +3405,20 @@
         // On a ready Sandbox with nothing restored or live, open the Tab Home
         // Page instead of auto-launching an unused shell.
         if (autoOpen === "armed" && runtimeReady()) {
-          const emptyArrival = !tabs.size && !savedSessions && !inventory.some((session) => live(session.state));
+          const hasLiveAgent = agentChatEnabled && agentInventory.some((session) => live(session.state));
+          const hasLiveDesktop = !desktopDismissed && desktopLive(desktopState);
+          const emptyArrival = !tabs.size && !savedSessions
+            && !inventory.some((session) => live(session.state))
+            && !hasLiveAgent && !hasLiveDesktop;
           if (emptyArrival && homeTemplate) {
             autoOpen = "off";
-            addHomeTab(false);
+            const homeTab = addHomeTab(false);
+            if (homeTab) autoHomeTabId = homeTab.id;
           } else {
             launch = emptyArrival;
             if (!launch) autoOpen = "off";
           }
         }
-        void fetchAgentInventory();
       } catch (error) {
         if (current !== epoch || suspended) return;
         if (error.authorization) { clearReferences(); clearPresentations(); account = null; }
@@ -3345,16 +3467,17 @@
       }
     })();
     function focusOrOpenSession({ kind, sessionId, newKind }) {
+      const replaceHomeId = autoHomeTabId && tabs.size === 1 && tabs.has(autoHomeTabId) ? autoHomeTabId : null;
       if (newKind === "agent") {
-        if (agentChatEnabled) openAgentFrom(null);
+        if (agentChatEnabled) openAgentFrom(replaceHomeId);
         return;
       }
       if (newKind === "terminal") {
-        void mutate("launch");
+        void mutate("launch", undefined, false, replaceHomeId);
         return;
       }
       if (newKind === "desktop" || kind === "desktop") {
-        openDesktopFrom(null);
+        openDesktopFrom(replaceHomeId);
         return;
       }
       if (kind === "terminal" && sessionId) {
@@ -3364,8 +3487,9 @@
         }
         const match = inventory.find((s) => s.sessionId === sessionId);
         if (match) {
-          const tab = add(match);
+          const tab = add(match, replaceHomeId);
           if (tab) {
+            if (replaceHomeId && replaceHomeId === autoHomeTabId) autoHomeTabId = null;
             choose(tab.id, true);
             void connect(tab);
           }
@@ -3380,7 +3504,18 @@
           }
         }
         const match = agentInventory.find((s) => s.sessionId === sessionId);
-        if (match) openAgentFrom(null, match);
+        if (match) {
+          openAgentFrom(replaceHomeId, match);
+          return;
+        }
+        if (agentChatEnabled) {
+          void fetchAgentInventory().then(() => {
+            const loaded = agentInventory.find((s) => s.sessionId === sessionId);
+            if (!loaded) return;
+            const homeId = autoHomeTabId && tabs.size === 1 && tabs.has(autoHomeTabId) ? autoHomeTabId : null;
+            openAgentFrom(homeId, loaded);
+          });
+        }
       }
     }
     function applyPendingOpen() {
@@ -3468,6 +3603,7 @@
       }
     }
     newButton.addEventListener("click", () => {
+      autoHomeTabId = null;
       if (homeTemplate) addHomeTab(true);
       else void mutate("launch");
     });
@@ -3533,11 +3669,13 @@
       desktopCloseDialog.querySelector("[data-desktop-cancel-close]")?.addEventListener("click", () => desktopCloseDialog.close());
       desktopCloseDialog.querySelector("[data-desktop-detach-close]")?.addEventListener("click", () => {
         desktopCloseDialog.close();
+        desktopDismissed = true;
         const tab = tabs.get("desktop");
         if (tab) closeSimpleTab(tab, true);
       });
       desktopCloseDialog.querySelector("[data-desktop-stop-close]")?.addEventListener("click", () => {
         desktopCloseDialog.close();
+        desktopDismissed = true;
         document.dispatchEvent(new CustomEvent("codewire:desktop-stop", { detail: { environmentId: environment } }));
         const tab = tabs.get("desktop");
         if (tab) closeSimpleTab(tab, true);
@@ -3551,6 +3689,7 @@
     document.addEventListener("codewire:desktop-state", (event) => {
       if (event.detail?.environmentId !== environment || typeof event.detail?.state !== "string") return;
       desktopState = event.detail.state;
+      hydrateLiveDesktop();
       refreshHomes();
     });
     document.dispatchEvent(new CustomEvent("codewire:desktop-state-request", { detail: { environmentId: environment } }));
@@ -3630,6 +3769,7 @@
       suspended = true;
       epoch += 1;
       requestController?.abort();
+      agentRequestController?.abort();
       pending = false;
       authorized = false;
       invalidateRename();
@@ -3711,6 +3851,24 @@
       if (event.detail?.environmentId !== environment) return;
       focusOrOpenSession(event.detail);
     });
+    document.addEventListener("codewire:workspace:focus-sandbox", (event) => {
+      if (event.detail?.environmentId !== environment) return;
+      if (!authorized || pending || suspended || !runtimeReady()) return;
+      if (agentChatEnabled) {
+        void fetchAgentInventory().then(() => {
+          if (!authorized || suspended) return;
+          const added = hydrateLiveAgents();
+          const desktopAdded = hydrateLiveDesktop();
+          if ((added > 0 || desktopAdded) && tabs.size) {
+            showSessions(true);
+            choose(tabs.has(active) ? active : tabs.keys().next().value);
+          }
+        });
+      } else if (hydrateLiveDesktop() && tabs.size) {
+        showSessions(true);
+        choose(tabs.has(active) ? active : tabs.keys().next().value);
+      }
+    });
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;
       if (!status || status.environmentId !== environment || typeof status.running !== "boolean"
@@ -3770,6 +3928,7 @@
         epoch += 1;
         authorized = false;
         requestController?.abort();
+        agentRequestController?.abort();
         clearReferences();
         clearPresentations();
       }
