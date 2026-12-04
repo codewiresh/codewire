@@ -55,7 +55,7 @@ use tokio_util::sync::CancellationToken;
 use crate::KubernetesPlatformBridgeAuthenticator;
 use crate::mutation::{CredentialMutationOwner, RevocationTransports};
 use crate::repositories::GithubRepositoryOwner;
-pub use config::CredentialServiceConfig;
+pub use config::{CredentialServiceConfig, RewrapConfig};
 pub use hardening::harden_process;
 
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,6 +95,70 @@ pub enum RuntimeError {
     Signal,
     #[error("credential process hardening unavailable")]
     Hardening,
+}
+
+/// Closed, value-blind failure classes for the one-shot `rewrap-keks` command.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RewrapCommandError {
+    #[error("credential-kek-rewrap failure_class=configuration-invalid")]
+    Configuration,
+    #[error("credential-kek-rewrap failure_class=kubernetes-unavailable")]
+    Kubernetes,
+    #[error("credential-kek-rewrap failure_class=openbao-unavailable")]
+    OpenBao,
+    #[error("credential-kek-rewrap failure_class=database-unavailable")]
+    Database,
+    #[error("{0}")]
+    Rewrap(#[from] crate::rewrap::RewrapError),
+    #[error("credential-kek-rewrap failure_class=rewrap-incomplete")]
+    Incomplete(Box<crate::rewrap::KekRewrapReport>),
+}
+
+/// Connect to PostgreSQL and both OpenBao Transit KEK authorities, run one
+/// value-blind batch rewrap pass across all credential and application
+/// envelope tables, and close the pool before returning (#7042).
+pub async fn run_rewrap(
+    config: RewrapConfig,
+) -> Result<crate::rewrap::KekRewrapReport, RewrapCommandError> {
+    let options = config
+        .database_url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| RewrapCommandError::Configuration)?
+        .application_name("codewire-credential-service-rewrap")
+        .disable_statement_logging();
+    let pool = tokio::time::timeout(
+        DATABASE_TIMEOUT,
+        database_pool_options(config.database_max_connections).connect_with(options),
+    )
+    .await
+    .map_err(|_| RewrapCommandError::Database)?
+    .map_err(|_| RewrapCommandError::Database)?;
+
+    let outcome = async {
+        let kube_config = kube::Config::incluster().map_err(|_| RewrapCommandError::Kubernetes)?;
+        let client =
+            kube::Client::try_from(kube_config).map_err(|_| RewrapCommandError::Kubernetes)?;
+        let (authorities, _seal) =
+            kek_authorities(config.keks, &client)
+                .await
+                .map_err(|error| match error {
+                    RuntimeError::Kubernetes => RewrapCommandError::Kubernetes,
+                    _ => RewrapCommandError::OpenBao,
+                })?;
+        let credential = authorities.credential_provider();
+        let application = authorities.delegation_provider();
+        let report =
+            crate::rewrap::rewrap_all_envelopes(&pool, credential.as_ref(), application.as_ref())
+                .await?;
+        if report.totals().failed > 0 {
+            return Err(RewrapCommandError::Incomplete(Box::new(report)));
+        }
+        Ok(report)
+    }
+    .await;
+
+    pool.close().await;
+    outcome
 }
 
 /// With hosted placeholders on, every hosted lease reads, and on its first use

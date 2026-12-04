@@ -991,6 +991,12 @@ database_lane_credential_service() {
     cargo test --locked -p codewire-credential-service \
       --lib tests::database::projection:: \
       -- --ignored --nocapture --test-threads=1
+
+  counted_suite "credential KEK rewrap matrix" credential-kek-rewrap \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-credential-service \
+      --lib rewrap::tests:: \
+      -- --ignored --nocapture --test-threads=1
 }
 
 # The broker admission matrix (platform::tests, 50 tests) runs in four lanes:

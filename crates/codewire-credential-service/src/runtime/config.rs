@@ -104,6 +104,127 @@ pub(super) enum KekAuthorityConfig {
     KindTest,
 }
 
+/// Explicit inputs for `codewire-credential-service rewrap-keks` (#7042).
+///
+/// Requires only the database URI and the two distinct OpenBao Transit KEK
+/// authorities; never binds network listeners, reads shared service secrets,
+/// or honours ambient libpq/proxy overrides.
+pub struct RewrapConfig {
+    pub(super) database_url: Zeroizing<String>,
+    pub(super) keks: KekAuthorityConfig,
+    pub(super) database_max_connections: u32,
+}
+
+impl RewrapConfig {
+    pub fn from_env() -> Result<Self, RuntimeError> {
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, RuntimeError> {
+        reject_ambient_overrides(&lookup)?;
+        let database_url = Zeroizing::new(required_env(&lookup, "CREDENTIAL_DATABASE_URL")?);
+        validate_database_url(&database_url)?;
+        let keks = kek_authority_config(&lookup, false)?;
+        let database_max_connections = database_max_connections(&lookup)?;
+        Ok(Self {
+            database_url,
+            keks,
+            database_max_connections,
+        })
+    }
+}
+
+fn reject_ambient_overrides(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Result<(), RuntimeError> {
+    if LIBPQ_ENVIRONMENT.iter().any(|name| lookup(name).is_some()) {
+        return Err(RuntimeError::Configuration("libpq environment overrides"));
+    }
+    if PROXY_ENVIRONMENT.iter().any(|name| lookup(name).is_some()) {
+        return Err(RuntimeError::Configuration("ambient proxy overrides"));
+    }
+    Ok(())
+}
+
+fn required_env(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+) -> Result<String, RuntimeError> {
+    lookup(name)
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 16 * 1024)
+        .ok_or(RuntimeError::Configuration(name))
+}
+
+fn kek_authority_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    include_local_boot_seal: bool,
+) -> Result<KekAuthorityConfig, RuntimeError> {
+    match lookup("CODEWIRE_KIND_CREDENTIAL_TEST_KEK") {
+        None => {
+            let openbao_address: Url = required_env(lookup, "CREDENTIAL_BAO_ADDR")?
+                .parse()
+                .map_err(|_| RuntimeError::Configuration("CREDENTIAL_BAO_ADDR"))?;
+            let openbao_auth_mount = required_env(lookup, "CREDENTIAL_BAO_AUTH_MOUNT")?;
+            let openbao_expected_cluster_id =
+                required_env(lookup, "CREDENTIAL_BAO_EXPECTED_CLUSTER_ID")?;
+            let credential_transit_mount = required_env(lookup, "CREDENTIAL_BAO_TRANSIT_MOUNT")?;
+            let application_transit_mount =
+                required_env(lookup, "CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT")?;
+            if credential_transit_mount == application_transit_mount {
+                return Err(RuntimeError::Configuration(
+                    "distinct credential and application OpenBao authorities",
+                ));
+            }
+            let credential_openbao = OpenBaoTransitConfig::new(
+                openbao_address.clone(),
+                openbao_auth_mount.clone(),
+                required_env(lookup, "CREDENTIAL_BAO_ROLE")?,
+                credential_transit_mount,
+                // The existing derived tenant-dek primitive, in its dedicated
+                // credential Transit mount: not a new envelope or generic secret.
+                "tenant-dek".to_owned(),
+                openbao_expected_cluster_id.clone(),
+            )
+            .map_err(|_| RuntimeError::Configuration("credential OpenBao authority"))?;
+            let application_openbao = OpenBaoTransitConfig::new(
+                openbao_address,
+                openbao_auth_mount,
+                required_env(lookup, "CREDENTIAL_APPLICATION_BAO_ROLE")?,
+                application_transit_mount,
+                // Application projections use the existing tenant-secret envelope
+                // key in the independently authorized tenant Transit mount.
+                "tenant-dek".to_owned(),
+                openbao_expected_cluster_id,
+            )
+            .map_err(|_| RuntimeError::Configuration("application OpenBao authority"))?;
+            let local_boot_seal = if include_local_boot_seal {
+                local_boot_seal_config(lookup)?
+            } else {
+                None
+            };
+            Ok(KekAuthorityConfig::OpenBao {
+                credential: Box::new(credential_openbao),
+                application: Box::new(application_openbao),
+                local_boot_seal,
+            })
+        }
+        #[cfg(feature = "kind-e2e")]
+        Some(value) if value == "true" => {
+            // The Kind provider has no OpenBao to seal with.
+            if include_local_boot_seal && local_boot_seal_config(lookup)?.is_some() {
+                return Err(RuntimeError::Configuration(LOCAL_BOOT_SEAL_KEY));
+            }
+            Ok(KekAuthorityConfig::KindTest)
+        }
+        // Outside the Kind image the flag is never honoured, and any value
+        // is a startup error rather than a silent OpenBao fallback.
+        Some(_) => Err(RuntimeError::Configuration(
+            "CODEWIRE_KIND_CREDENTIAL_TEST_KEK",
+        )),
+    }
+}
+
 impl CredentialServiceConfig {
     /// Read only explicit service inputs and check the presence of forbidden
     /// libpq overrides. No shared DATABASE_URL, DB_*, SESSION_SECRET, provider
@@ -113,18 +234,8 @@ impl CredentialServiceConfig {
     }
 
     fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, RuntimeError> {
-        if LIBPQ_ENVIRONMENT.iter().any(|name| lookup(name).is_some()) {
-            return Err(RuntimeError::Configuration("libpq environment overrides"));
-        }
-        if PROXY_ENVIRONMENT.iter().any(|name| lookup(name).is_some()) {
-            return Err(RuntimeError::Configuration("ambient proxy overrides"));
-        }
-        let required = |name: &'static str| {
-            lookup(name)
-                .and_then(|value| value.into_string().ok())
-                .filter(|value| !value.is_empty() && value.len() <= 16 * 1024)
-                .ok_or(RuntimeError::Configuration(name))
-        };
+        reject_ambient_overrides(&lookup)?;
+        let required = |name: &'static str| required_env(&lookup, name);
         let path = |name| {
             let value = PathBuf::from(required(name)?);
             if !value.is_absolute() {
@@ -155,65 +266,7 @@ impl CredentialServiceConfig {
             path("CREDENTIAL_BROKER_TLS_KEY_FILE")?,
         )
         .map_err(|_| RuntimeError::Configuration("credential broker TLS files"))?;
-        let keks = match lookup("CODEWIRE_KIND_CREDENTIAL_TEST_KEK") {
-            None => {
-                let openbao_address: Url = required("CREDENTIAL_BAO_ADDR")?
-                    .parse()
-                    .map_err(|_| RuntimeError::Configuration("CREDENTIAL_BAO_ADDR"))?;
-                let openbao_auth_mount = required("CREDENTIAL_BAO_AUTH_MOUNT")?;
-                let openbao_expected_cluster_id = required("CREDENTIAL_BAO_EXPECTED_CLUSTER_ID")?;
-                let credential_transit_mount = required("CREDENTIAL_BAO_TRANSIT_MOUNT")?;
-                let application_transit_mount =
-                    required("CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT")?;
-                if credential_transit_mount == application_transit_mount {
-                    return Err(RuntimeError::Configuration(
-                        "distinct credential and application OpenBao authorities",
-                    ));
-                }
-                let credential_openbao = OpenBaoTransitConfig::new(
-                    openbao_address.clone(),
-                    openbao_auth_mount.clone(),
-                    required("CREDENTIAL_BAO_ROLE")?,
-                    credential_transit_mount,
-                    // The existing derived tenant-dek primitive, in its dedicated
-                    // credential Transit mount: not a new envelope or generic secret.
-                    "tenant-dek".to_owned(),
-                    openbao_expected_cluster_id.clone(),
-                )
-                .map_err(|_| RuntimeError::Configuration("credential OpenBao authority"))?;
-                let application_openbao = OpenBaoTransitConfig::new(
-                    openbao_address,
-                    openbao_auth_mount,
-                    required("CREDENTIAL_APPLICATION_BAO_ROLE")?,
-                    application_transit_mount,
-                    // Application projections use the existing tenant-secret envelope
-                    // key in the independently authorized tenant Transit mount.
-                    "tenant-dek".to_owned(),
-                    openbao_expected_cluster_id,
-                )
-                .map_err(|_| RuntimeError::Configuration("application OpenBao authority"))?;
-                KekAuthorityConfig::OpenBao {
-                    credential: Box::new(credential_openbao),
-                    application: Box::new(application_openbao),
-                    local_boot_seal: local_boot_seal_config(&lookup)?,
-                }
-            }
-            #[cfg(feature = "kind-e2e")]
-            Some(value) if value == "true" => {
-                // The Kind provider has no OpenBao to seal with.
-                if local_boot_seal_config(&lookup)?.is_some() {
-                    return Err(RuntimeError::Configuration(LOCAL_BOOT_SEAL_KEY));
-                }
-                KekAuthorityConfig::KindTest
-            }
-            // Outside the Kind image the flag is never honoured, and any value
-            // is a startup error rather than a silent OpenBao fallback.
-            Some(_) => {
-                return Err(RuntimeError::Configuration(
-                    "CODEWIRE_KIND_CREDENTIAL_TEST_KEK",
-                ));
-            }
-        };
+        let keks = kek_authority_config(&lookup, true)?;
         let gmail_oauth = gmail_oauth_config(&lookup, &public_origin)?;
         let slack_oauth = slack_oauth_config(&lookup, &public_origin)?;
         let notion_oauth = notion_oauth_config(&lookup, &public_origin)?;
@@ -1137,6 +1190,89 @@ mod tests {
             let mut values = inputs();
             values.insert(name, value.into());
             assert!(CredentialServiceConfig::from_lookup(|key| values.get(key).cloned()).is_err());
+        }
+    }
+
+    #[test]
+    fn rewrap_config_requires_only_database_and_distinct_openbao_authorities() {
+        let mut minimal: BTreeMap<&'static str, OsString> = [
+            (
+                "CREDENTIAL_DATABASE_URL",
+                "postgres://rewrap:synthetic-password@postgres.test:5432/codewire?sslmode=require",
+            ),
+            (
+                "CREDENTIAL_BAO_ADDR",
+                "http://bao.openbao.svc.cluster.local",
+            ),
+            ("CREDENTIAL_BAO_AUTH_MOUNT", "kubernetes"),
+            ("CREDENTIAL_BAO_ROLE", "credential-service"),
+            ("CREDENTIAL_BAO_TRANSIT_MOUNT", "credentials"),
+            (
+                "CREDENTIAL_APPLICATION_BAO_ROLE",
+                "credential-service-application",
+            ),
+            (
+                "CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT",
+                "codewire-tenant-test",
+            ),
+            ("CREDENTIAL_BAO_EXPECTED_CLUSTER_ID", "synthetic-cluster"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key, value.into()))
+        .collect();
+        minimal.insert("DATABASE_URL", "must-not-be-read".into());
+        minimal.insert("SESSION_SECRET", "must-not-be-read".into());
+
+        let config = RewrapConfig::from_lookup(|name| {
+            assert!(!matches!(
+                name,
+                "DATABASE_URL" | "SESSION_SECRET" | "HOME" | "KUBECONFIG"
+            ));
+            minimal.get(name).cloned()
+        })
+        .unwrap();
+        assert_eq!(config.database_max_connections, 16);
+
+        // Removing any required key fails closed.
+        for key in [
+            "CREDENTIAL_DATABASE_URL",
+            "CREDENTIAL_BAO_ADDR",
+            "CREDENTIAL_BAO_AUTH_MOUNT",
+            "CREDENTIAL_BAO_ROLE",
+            "CREDENTIAL_BAO_TRANSIT_MOUNT",
+            "CREDENTIAL_APPLICATION_BAO_ROLE",
+            "CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT",
+            "CREDENTIAL_BAO_EXPECTED_CLUSTER_ID",
+        ] {
+            let mut partial = minimal.clone();
+            partial.remove(key);
+            assert!(
+                RewrapConfig::from_lookup(|name| partial.get(name).cloned()).is_err(),
+                "missing {key} should fail"
+            );
+        }
+
+        // Identical transit mounts fail closed.
+        let mut same_mount = minimal.clone();
+        same_mount.insert(
+            "CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT",
+            "credentials".into(),
+        );
+        assert_eq!(
+            RewrapConfig::from_lookup(|name| same_mount.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration("distinct credential and application OpenBao authorities")
+        );
+
+        // Ambient libpq and proxy overrides fail closed.
+        for override_key in ["PGPASSWORD", "HTTP_PROXY"] {
+            let mut overridden = minimal.clone();
+            overridden.insert(override_key, "private-canary".into());
+            let error = RewrapConfig::from_lookup(|name| overridden.get(name).cloned())
+                .err()
+                .unwrap();
+            assert!(!format!("{error:?} {error}").contains("private-canary"));
         }
     }
 }

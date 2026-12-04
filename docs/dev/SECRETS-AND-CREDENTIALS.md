@@ -5938,6 +5938,78 @@ its credentials and secrets didn't arrive, with `→ cw doctor`, never a bare
 no advice on its word: `cw doctor`'s own checks name a keyring that isn't
 answering.
 
+## KEK rotation and batch rewrap (#7042)
+
+Platform credentials and application secrets are sealed with two distinct
+OpenBao Transit `tenant-dek` keys:
+
+- **Credential KEK** (`CREDENTIAL_BAO_TRANSIT_MOUNT` / `CREDENTIAL_BAO_ROLE`):
+  wraps DEKs in `platform_credential_material`,
+  `platform_credential_refresh_material` (staged rows),
+  `platform_placeholder_keys`, `platform_local_placeholder_roots`, and
+  `platform_interception_cas` (migration `0090` lets
+  `codewire_interception_ca_immutable` accept strictly advancing `key_version`
+  and `wrapped_dek` with every other column unchanged).
+- **Application KEK** (`CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT` /
+  `CREDENTIAL_APPLICATION_BAO_ROLE`): wraps DEKs in `tenant_secret_deks` and
+  `tenant_secret_kek_canary`.
+
+`codewire-credential-service rewrap-keks` runs a one-shot, strictly value-blind
+batch rewrap across all seven tables:
+
+- Refuses any extra arguments or flags (`usage: codewire-credential-service
+  [rewrap-keks]`) and hardens the process (`PR_SET_DUMPABLE=0`, zero core
+  limit) before reading configuration.
+- Requires only `CREDENTIAL_DATABASE_URL` (using a maintenance/owner login with
+  `UPDATE` privileges on the envelope tables, since the serving
+  `codewire_credential_broker` role intentionally lacks `UPDATE` grants) and
+  the two distinct OpenBao Transit authority settings (`CREDENTIAL_BAO_*` and
+  `CREDENTIAL_APPLICATION_BAO_*`). Ambient `PG*` and proxy variables are
+  rejected.
+- Never reads `ciphertext` or `nonce` bytes, never calls `KekProvider::unwrap`,
+  and never brings plaintext secret material into memory. Each matching row is
+  sent only to OpenBao Transit `/v1/<mount>/rewrap/tenant-dek`.
+- Updates each row atomically with compare-and-swap (CAS) predicates so
+  concurrent online writes are never clobbered. Already-current rows,
+  non-matching providers/keys (such as `local-keyring`), and in-flight
+  `reserved`/`started` refresh attempts (`ciphertext IS NULL`) are skipped
+  cleanly.
+- Emits one single-line, value-blind JSON summary (`event`, `totals`, `tables`
+  with integer `scanned`, `rewrapped`, `skipped`, `already_current`,
+  `skipped_non_matching`, `skipped_in_flight`, `skipped_concurrent`, and
+  `failed` counts) to stdout, and exits non-zero if `failed > 0`.
+
+### Rotation -> rewrap -> `min_decryption_version` sequence
+
+Run these steps in order (for either the credential Transit mount, the
+application Transit mount, or both):
+
+1. **Rotate the Transit key** in OpenBao from version `N` to `N + 1`:
+   ```sh
+   bao write -f <transit_mount>/keys/tenant-dek/rotate
+   ```
+   New writes immediately wrap DEKs under version `N + 1` while version `N`
+   remains decryptable.
+2. **Run the batch rewrap job** using the `codewire-credential-service` binary
+   with the exact `rewrap-keks` subcommand:
+   ```sh
+   codewire-credential-service rewrap-keks
+   ```
+   Inspect the JSON report on stdout and verify exit status `0` and
+   `totals.failed == 0`.
+3. **Confirm convergence** if any rows were skipped due to concurrent writes or
+   in-flight OAuth refreshes (`skipped_concurrent > 0` or
+   `skipped_in_flight > 0`): re-run `codewire-credential-service rewrap-keks`
+   until a pass completes with `rewrapped == 0`, `skipped_in_flight == 0`,
+   `skipped_concurrent == 0`, and `failed == 0` (and confirm in Postgres that
+   no `openbao-transit` row across the seven tables remains below `N + 1`).
+4. **Retire the old key version** by raising `min_decryption_version`:
+   ```sh
+   bao write <transit_mount>/keys/tenant-dek/config min_decryption_version=$((N + 1))
+   ```
+   Do not raise `min_decryption_version` if any pass exited non-zero or left
+   `failed > 0`.
+
 ## Dashboard
 
 The dashboard uses the same platform services as `cw --cloud`, and its forms

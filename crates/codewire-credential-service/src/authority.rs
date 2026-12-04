@@ -90,6 +90,11 @@ impl RuntimeKekAuthorities {
     }
 
     #[cfg(feature = "enrollment")]
+    pub(crate) fn credential_provider(&self) -> Arc<dyn KekProvider> {
+        self.credential.clone()
+    }
+
+    #[cfg(feature = "enrollment")]
     pub(crate) fn delegation_provider(&self) -> Arc<dyn KekProvider> {
         self.application.clone()
     }

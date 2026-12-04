@@ -1,9 +1,69 @@
+use std::ffi::OsString;
+
 use codewire_credential_service::runtime::{
-    CredentialServiceConfig, DEFAULT_LOG_FILTER, RuntimeError, harden_process, run,
+    CredentialServiceConfig, DEFAULT_LOG_FILTER, RewrapCommandError, RewrapConfig, RuntimeError,
+    harden_process, run, run_rewrap,
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CommandMode {
+    Serve,
+    RewrapKeks,
+}
+
+fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<CommandMode, ()> {
+    let mut args = args.into_iter();
+    match (args.next(), args.next()) {
+        (None, None) => Ok(CommandMode::Serve),
+        (Some(command), None) if command == "rewrap-keks" => Ok(CommandMode::RewrapKeks),
+        _ => Err(()),
+    }
+}
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    match parse_command(std::env::args_os().skip(1)) {
+        Ok(CommandMode::Serve) => serve().await,
+        Ok(CommandMode::RewrapKeks) => rewrap_keks().await,
+        Err(()) => {
+            eprintln!("usage: codewire-credential-service [rewrap-keks]");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn rewrap_keks() -> std::process::ExitCode {
+    // Before any configuration, database or OpenBao material: this process is
+    // never dumpable and never writes a core file.
+    if harden_process().is_err() {
+        eprintln!("credential-kek-rewrap failure_class=hardening-unavailable");
+        return std::process::ExitCode::FAILURE;
+    }
+    let config = match RewrapConfig::from_env() {
+        Ok(config) => config,
+        Err(_) => {
+            eprintln!("credential-kek-rewrap failure_class=configuration-invalid");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match run_rewrap(config).await {
+        Ok(report) => {
+            println!("{}", report.format_json());
+            std::process::ExitCode::SUCCESS
+        }
+        Err(RewrapCommandError::Incomplete(report)) => {
+            println!("{}", report.format_json());
+            eprintln!("credential-kek-rewrap failure_class=rewrap-incomplete");
+            std::process::ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve() -> std::process::ExitCode {
     // Keep the isolated service independent of shared SESSION_SECRET/DB
     // defaults. Structured diagnostics below contain closed failure classes,
     // and OTLP trace export joins when OTEL_EXPORTER_OTLP_ENDPOINT is set
@@ -60,4 +120,34 @@ async fn main() -> std::process::ExitCode {
     };
     tracing_guard.shutdown().await;
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_arguments_preserve_server_mode() {
+        assert_eq!(parse_command(Vec::new()), Ok(CommandMode::Serve));
+    }
+
+    #[test]
+    fn rewrap_requires_exact_single_subcommand_and_refuses_extra_args() {
+        assert_eq!(
+            parse_command([OsString::from("rewrap-keks")]),
+            Ok(CommandMode::RewrapKeks)
+        );
+        for rejected in [
+            vec!["unknown"],
+            vec!["--help"],
+            vec!["rewrap-keks", "extra"],
+            vec!["rewrap-keks", "--dry-run"],
+            vec!["rewrap-keks", "--verbose"],
+        ] {
+            assert_eq!(
+                parse_command(rejected.into_iter().map(OsString::from)),
+                Err(())
+            );
+        }
+    }
 }

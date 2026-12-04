@@ -29,6 +29,7 @@ mod objects;
 mod projection;
 #[cfg(feature = "enrollment")]
 mod repositories;
+pub mod rewrap;
 #[cfg(feature = "enrollment")]
 pub mod runtime;
 
