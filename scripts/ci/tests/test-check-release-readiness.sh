@@ -33,10 +33,11 @@ pin_ok="$tmp/pin-ok.py"
 pin_fail="$tmp/pin-fail.py"
 pair_ok="$tmp/pair-ok.sh"
 pair_fail="$tmp/pair-fail.sh"
+pair_called="$tmp/pair-called"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' >"$pin_ok"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' >"$pin_fail"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$pair_ok"
-printf '#!/usr/bin/env bash\nexit 1\n' >"$pair_fail"
+printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 0\n' "$pair_called" >"$pair_ok"
+printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 1\n' "$pair_called" >"$pair_fail"
 chmod 0755 "$pin_ok" "$pin_fail" "$pair_ok" "$pair_fail"
 
 infra="$tmp/infra"
@@ -49,38 +50,52 @@ fail_test() {
   exit 1
 }
 
-# 1. Dry-run precheck passes on main commit with fresh pin & support pair.
+# 1. Dry-run precheck passes on main commit with fresh pin without calling
+#    verify-release-support-pair.sh (offline/local checks only; untrusted-light
+#    runners have no ghcr.io:443 egress).
+rm -f "$pair_called"
 CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
-CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --dry-run-precheck >/dev/null \
-  || fail_test 'expected dry-run precheck to pass on main'
+  || fail_test 'expected dry-run precheck to pass on main without calling support-pair check'
+if [[ -e "$pair_called" ]]; then
+  fail_test 'dry-run precheck invoked verify-release-support-pair.sh'
+fi
 
 # 2. Refuses commit not on main.
 if CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
-   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
    bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$feature_sha" --dry-run-precheck >/dev/null 2>&1; then
   fail_test 'accepted commit not on main'
 fi
 
 # 3. Refuses stale workspace pin.
 if CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_fail" \
-   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
    bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --dry-run-precheck >/dev/null 2>&1; then
   fail_test 'accepted stale workspace pin'
 fi
 
-# 4. Refuses missing support pair.
+# 4. Full mode invokes verify-release-support-pair.sh and refuses missing support pair.
+rm -f "$pair_called"
 if CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
    CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
-   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --dry-run-precheck >/dev/null 2>&1; then
-  fail_test 'accepted missing support pair'
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra >/dev/null 2>&1; then
+  fail_test 'accepted missing support pair in full mode'
+fi
+if [[ ! -s "$pair_called" ]]; then
+  fail_test 'full mode did not invoke verify-release-support-pair.sh'
 fi
 
 # 5. Full mode with matching infra pins passes (skipping API receipt).
+rm -f "$pair_called"
 CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
 CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --infra-dir "$infra" >/dev/null \
   || fail_test 'expected matching infra migration pin check to pass'
+if [[ ! -s "$pair_called" ]]; then
+  fail_test 'full mode (--skip-dev-receipt) did not invoke verify-release-support-pair.sh'
+fi
 
 # 6. Full mode refuses unpinned migration in infra.
 printf "WITH pinned(version,checksum) AS (VALUES (99,'%s'))\n" "$mig1_sha" \
@@ -136,11 +151,28 @@ trap 'kill "$server_pid" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
 for _ in $(seq 1 50); do [[ -s "$port_file" ]] && break; sleep 0.1; done
 port="$(cat "$port_file")"
 
+rm -f "$pair_called"
 GITEA_TOKEN=test-token \
 GITHUB_SERVER_URL="http://127.0.0.1:${port}" \
 CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
 CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --infra-dir "$infra" >/dev/null \
   || fail_test 'expected full readiness check with mock Forgejo API to pass'
+if [[ ! -s "$pair_called" ]]; then
+  fail_test 'full default mode did not invoke verify-release-support-pair.sh'
+fi
 
-echo 'test-check-release-readiness: OK (7 cases)'
+# 8. Full default mode with mock Forgejo API still refuses missing support pair.
+rm -f "$pair_called"
+if GITEA_TOKEN=test-token \
+   GITHUB_SERVER_URL="http://127.0.0.1:${port}" \
+   CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --infra-dir "$infra" >/dev/null 2>&1; then
+  fail_test 'accepted missing support pair in full default mode'
+fi
+if [[ ! -s "$pair_called" ]]; then
+  fail_test 'full default mode did not invoke verify-release-support-pair.sh on failure case'
+fi
+
+echo 'test-check-release-readiness: OK (8 cases)'

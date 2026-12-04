@@ -249,8 +249,9 @@ jobs:
         run: scripts/ci/release/dry-run-superseded.sh "$SOURCE_SHA" "$BEFORE"
 
       # Fail fast on untrusted-light before booking the Mac or trusted builders
-      # if a dispatched release candidate lacks a fresh multi-arch workspace pin
-      # or published support pair (#6990).
+      # if a dispatched release candidate is not on main or lacks a fresh
+      # multi-arch workspace pin (#6990). Support-pair registry checks run
+      # locally in default mode (untrusted-light has no ghcr.io egress).
       - name: Verify release candidate readiness before booking builders
         if: github.event_name == 'workflow_dispatch' && steps.canonical.outputs.superseded == 'false'
         run: scripts/ci/release/check-release-readiness.sh --commit "$SOURCE_SHA" --dry-run-precheck

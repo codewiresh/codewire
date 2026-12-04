@@ -5,12 +5,16 @@
 # Checks (fail-closed):
 #   1. Candidate is a 40-char SHA on main.
 #   2. Workspace image pin is fresh and multi-platform (workspace-image-pin.py --release).
-#   3. Published support pair (base + workspace, amd64 + arm64) exists (verify-release-support-pair.sh).
+#   3. (Full mode, skipped under --dry-run-precheck):
+#      - Published support pair (base + workspace, amd64 + arm64) exists
+#        (verify-release-support-pair.sh; requires ghcr.io:443 egress, unavailable
+#        on untrusted-light CI runners).
 #   4. (Full mode, skipped under --dry-run-precheck or --skip-dev-receipt):
 #      - Exact-commit non-superseded main ci.yaml push run passed Required verification.
 #      - Exact-commit codewire/deploy promote-dev.yaml passed with pod-continuity held
 #        and no failed/cancelled run of this source logged pod-continuity replaced.
-#   5. (Full mode, when --infra-dir is given or sibling ../infra exists unless --no-infra):
+#   5. (Full mode, skipped under --dry-run-precheck; when --infra-dir is given or
+#      sibling ../infra exists unless --no-infra):
 #      - Every migration in the candidate commit is pinned with exact SHA-384 in
 #        the infra checkout's scripts/sql/codewire-dev-credential-database-preflight.sql.
 #
@@ -29,7 +33,7 @@ usage: check-release-readiness.sh --commit <40-hex-SHA> [options]
 
 Options:
   --commit SHA         Full 40-char commit SHA on main (required)
-  --dry-run-precheck   Run only credential-free checks (main ancestor, workspace pin, support pair)
+  --dry-run-precheck   Run only offline/local checks (main ancestor, workspace pin)
   --skip-dev-receipt   Skip Forgejo API main-CI and Dev promote-dev receipt checks
   --infra-dir DIR      Check candidate migrations against DIR/scripts/sql/codewire-dev-credential-database-preflight.sql
   --no-infra           Skip infra migration SHA-384 pin check even if ../infra exists
@@ -122,16 +126,18 @@ python3 "$workspace_pin_tool" --root "$ROOT" check --commit "$commit" --release 
   || fail "workspace image pin is stale or single-arch at $commit; land the proposed workspace pin first"
 ok "workspace image pin fresh and multi-platform at ${commit:0:12}"
 
+# --dry-run-precheck runs on untrusted-light runners without ghcr.io egress,
+# so stop here before registry and Forgejo API checks.
+if [[ "$dry_run_precheck" = true ]]; then
+  printf 'release-readiness: PASS (dry-run precheck) for %s\n' "$commit"
+  exit 0
+fi
+
 # 3. Published multi-platform support pair (base + workspace).
 support_pair_tool="${CHECK_RELEASE_SUPPORT_PAIR_TOOL:-$ROOT/scripts/ci/release/verify-release-support-pair.sh}"
 bash "$support_pair_tool" "$commit" \
   || fail "support pair (base + workspace, amd64 + arm64) is missing for $commit; dispatch support-images.yaml -I source_sha=$commit"
 ok "published support pair verified for ${commit:0:12}"
-
-if [[ "$dry_run_precheck" = true ]]; then
-  printf 'release-readiness: PASS (dry-run precheck) for %s\n' "$commit"
-  exit 0
-fi
 
 # 4. Exact-commit main CI + Dev acceptance receipt (promote-dev + pod-continuity held).
 if [[ "$skip_dev_receipt" = false ]]; then
