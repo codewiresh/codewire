@@ -878,6 +878,56 @@ bottom-right of the workspace showing only the live/scrubbed clock, the
 [docs/journeys/sandbox-tabs.md](docs/journeys/sandbox-tabs.md)
 (`sandbox-tabs-usage-metrics`).
 
+### Sidebar sessions, OSC 7501 status and OSC 7577 resume
+
+Each running Sandbox in the dashboard sidebar and mobile switcher lists its live
+sessions (Managed Agents, durable PTY terminals, and Desktop) directly beneath
+the Sandbox row (#7039).
+
+- **Sidebar & workspace chrome:** Sandbox headers render bold Sandbox titles
+  flush-left aligned with the session icons underneath (no leading status dot
+  and no vertical tree guide). At rest each Sandbox header shows its session
+  count and status dot on the shared right anchor column; hovering swaps cleanly
+  to `+` (new session), `⋯` (Sandbox actions), and the collapse chevron (`⌄`)
+  on that same centerline. Session rows are single-line pill rows (`30px` tall)
+  with concentric `4px`-inset `22px` right-side controls: they show live
+  activity text only while actively running or editing and default to the
+  session title otherwise, swapping the state indicator (`•••` working,
+  `--info` unread attention, `--destructive` error, `--success` connected
+  Desktop) for a circular `×` close button on hover. Collapsed Sandboxes roll up
+  unread attention and session count; an attention eye filter narrows the list
+  to sessions needing attention or actively running; the collapsed `58px` rail
+  surfaces per-sandbox unread badges. Top workspace tabs use pill geometry with
+  equal `5px` top, bottom, and left inset and align the first tab's icon with
+  the Sandbox header title. Agent session headers center the brand icon
+  optically on the title midline with smaller muted monospace metadata below.
+  The sidebar brand row aligns the toggle icon, `codewire` wordmark (with
+  `--sidebar-logo-optical-y`), and workspace header on one horizontal
+  centerline, and the bottom account footer keeps equal `17px` top, bottom, and
+  left clearance around the account avatar. On mobile, Sandboxes present a
+  flush-left bold header + grouped session card switcher with a floating bottom
+  dock (`Settings`, `Search`/`Filter`, `Attention Eye`), plus an active-session
+  top bar with an unread-badged drawer trigger.
+- **OSC 7501 (Program Status Protocol):** `codewire-daemon` answers
+  `OSC 7501 ; ? ST` capability probes on durable PTY sessions and parses
+  bounded, sanitized `id`, `state` (`idle`, `working`, `blocked`, `done`,
+  `error`, `clear`), `kind`, `app`, and base64 `title`/`msg` records directly
+  from the PTY stream (zero screen scraping). Status metadata is exposed on
+  `EnvironmentSession` and propagated to signed-in browsers through
+  identifier-only `LiveService` `SessionChanged` notices (zero polling;
+  observing never wakes a suspended VM).
+- **OSC 7577 (Program Resume Protocol):** `codewire-daemon` injects a
+  cryptographically random per-PTY `OSC7577_TOKEN` (never logged or returned
+  over RPC), verifies constant-time HMAC signatures on `OSC 7577` resume
+  registrations (`pid`, `time`, `argv`, `cwd`, `mac`), and enforces a strict
+  executable and flag allowlist before offering or executing session restoration
+  after a Sandbox restart or daemon crash. When `cw attach` or `cw run` runs
+  inside Rex or Herdr with `OSC7577_TOKEN` set, `cw` emits a signed OSC 7577
+  resume record alongside its existing OSC 7501 status record and clears it on
+  clean detach or exit.
+
+See [docs/journeys/sidebar-sessions.md](docs/journeys/sidebar-sessions.md).
+
 ## 5. Local VMs and trusted hosts
 
 ### Runtime
