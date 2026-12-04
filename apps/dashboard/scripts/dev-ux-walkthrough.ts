@@ -656,6 +656,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     await expect(github.locator("[data-github-connection-status]")).toBeAttached();
     await expect(github.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true })).toBeVisible();
     await expect(picker.locator("input")).toHaveCount(1);
+    await expect(button(picker, "Add URL")).toBeHidden();
     await expect(github.locator("[data-github-setup-link]")).toHaveText(/^(Connect GitHub|Reconnect GitHub|Manage GitHub connection|Connected as @.+)$/);
     expect(await picker.evaluate((node) => getComputedStyle(node).overflowY)).toBe("hidden");
     await fits(page, github);
@@ -911,8 +912,13 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
     await returnToSandboxOverview(page, "Runtime commands");
   } else {
     const picker = await openRepositoryPicker(page);
-    await picker.getByLabel("Repository URL", { exact: true }).fill(setup.repository);
-    await button(picker, "Add URL").click();
+    const search = picker.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true });
+    const addUrl = button(picker, "Add URL");
+    await expect(addUrl).toBeHidden();
+    await search.fill(setup.repository);
+    await expect(addUrl).toBeVisible();
+    await addUrl.click();
+    await expect(picker).toBeHidden();
     const row = page.locator("[data-repository-row]");
     await expect(row.getByLabel("Repository URL", { exact: true })).toHaveValue(setup.repository);
     await row.getByLabel("Mount path", { exact: true }).fill("missing");
