@@ -374,7 +374,7 @@ prepare() {
     echo "BUILD_ONCE_COLD=$cold"
     if sccache_on; then
       echo "SCCACHE_DIR=$sccache_dir"
-      echo "SCCACHE_CACHE_SIZE=${BUILD_ONCE_SCCACHE_SIZE:-40G}"
+      echo "SCCACHE_CACHE_SIZE=${BUILD_ONCE_SCCACHE_SIZE:-20G}"
     fi
   } >> "$GITHUB_ENV"
   {
@@ -382,6 +382,10 @@ prepare() {
     echo "$bin"
   } >> "$GITHUB_PATH"
   echo "build-once: $src is at $commit; targets $(du -sh "$work/targets" | cut -f1); cold=$cold"
+  local target_sizes
+  target_sizes="$(find "$work/targets" -mindepth 1 -maxdepth 1 -type d -exec du -sh -- {} + 2>/dev/null |
+    sort -hr | awk '{ sub(".*/", "", $2); printf "%s=%s ", $2, $1 }')"
+  [ -z "$target_sizes" ] || echo "build-once: target folders: ${target_sizes% }"
 }
 
 remove_interrupted_writes() {
@@ -451,7 +455,7 @@ job_folders() {
 bound_targets() {
   # bound_targets build|checks: nothing else bounds the target folders: each
   # leg keeps its own, and a lockfile change no longer wipes them. Above
-  # BUILD_ONCE_DISK_PERCENT (65) of the build disk, whole folders go, one at
+  # BUILD_ONCE_DISK_PERCENT (82) of the build disk, whole folders go, one at
   # a time, until the disk is back under it:
   # 1. Idle folders, least recently used first: those neither this run nor
   #    the run before it on this disk used (by their marks; a folder with no
@@ -459,14 +463,13 @@ bound_targets() {
   # 2. When only live folders are left and the disk is still over the bound,
   #    the disk is too small for one run's folders, which is logged with the
   #    size it needs. Live folders then stay, over the bound, until the disk
-  #    passes BUILD_ONCE_DISK_LIVE_PERCENT (80); past it the least recently
+  #    passes BUILD_ONCE_DISK_LIVE_PERCENT (88); past it the least recently
   #    used live folder goes. Removing a live folder makes the next run build
   #    it cold (main run 24440 removed the archive folder its own build had
   #    just filled at 71%, and the next archive leg took 780 s against 165 s
-  #    warm), while a disk over the bound costs nothing until it fills. The
-  #    guest wipes the whole folder at 85% (main run 22737: "build folder
-  #    wiped: disk 93% used"), which makes every leg cold, so live folders go
-  #    before that.
+  #    warm), while a disk over the bound costs nothing until it fills. Warm
+  #    build VMs keep their build LV without a guest-side wipe, so live
+  #    folders stay up to 88%, just below the 90% full-disk guard.
   # 3. A folder this job is about to use never goes (pull request run 24177
   #    removed the archive folder its build was about to use), unless:
   # 4. Past BUILD_ONCE_DISK_FULL_PERCENT (90) with only this job's own folders
@@ -475,7 +478,7 @@ bound_targets() {
   #    build, then "No space left on device" in seven legs at once). This
   #    job's largest folders go then, so those legs build cold, until the disk
   #    is back at or under it. A cold leg costs minutes; a full disk, the run.
-  local job="$1" limit="${BUILD_ONCE_DISK_PERCENT:-65}" ceiling="${BUILD_ONCE_DISK_LIVE_PERCENT:-80}"
+  local job="$1" limit="${BUILD_ONCE_DISK_PERCENT:-82}" ceiling="${BUILD_ONCE_DISK_LIVE_PERCENT:-88}"
   local full="${BUILD_ONCE_DISK_FULL_PERCENT:-90}"
   local current="${GITHUB_RUN_ID:-}" previous used used_kib size_kib folder name run swept table warned=false
   local -a idle=() live=()
@@ -483,11 +486,11 @@ bound_targets() {
   # Incremental sessions from the builds that were incremental (#3454).
   find "$work/targets" -xdev -mindepth 3 -maxdepth 3 -type d -name incremental \
     -exec rm -rf -- {} + 2>/dev/null || true
-  # First the units no build has read for BUILD_ONCE_SWEEP_DAYS (3): stale
+  # First the units no build has read for BUILD_ONCE_SWEEP_DAYS (2): stale
   # artifacts of crates and lockfile versions since replaced, and old
-  # incremental sessions. The disk is mounted relatime, so every build that
-  # reads an artifact keeps it fresh (cargo-sweep's own signal). A swept unit
-  # a later build needs is rebuilt by Cargo.
+  # incremental sessions. The disk is mounted relatime (24 h refresh window),
+  # so 2 days is the shortest safe sweep that never removes a file read within
+  # the last day. A swept unit a later build needs is rebuilt by Cargo.
   #
   # A build script's directory (build/<unit>) is one unit, swept whole. Cargo
   # reads its run's `output` record on every build, but the files the script
@@ -502,7 +505,7 @@ bound_targets() {
   # only a sweep removes. The second catches the out/ that Cargo recreates
   # empty after such a sweep (#3869: a pull request branched before #3850 ran
   # the per-file sweep on the shared cache, and thiserror lost private.rs).
-  local days="${BUILD_ONCE_SWEEP_DAYS:-3}" unit units=0
+  local days="${BUILD_ONCE_SWEEP_DAYS:-2}" unit units=0
   local -a build_units=()
   local -A read_units=()
   # The build-script patterns start below targets: the build folder is itself
@@ -1008,7 +1011,7 @@ sccache_selected_only() {
       SCCACHE_*|AWS_*) [[ "$keep" == *" $name "* ]] || unset "$name" ;;
     esac
   done
-  export SCCACHE_DIR="$sccache_dir" SCCACHE_CACHE_SIZE="${BUILD_ONCE_SCCACHE_SIZE:-40G}"
+  export SCCACHE_DIR="$sccache_dir" SCCACHE_CACHE_SIZE="${BUILD_ONCE_SCCACHE_SIZE:-20G}"
   if [ "$keep" = " " ]; then
     export SCCACHE_CONF=/dev/null
   else

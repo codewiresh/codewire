@@ -454,7 +454,7 @@ printf '0\n' > "$marker_root/targets/archive/.build-once-epoch"
 targets_prepare
 [ ! -e "$marker_root/targets/archive/debug/libnew.rlib" ] || fail 'a folder at an older epoch kept its targets'
 
-# The disk bound: target files no build read for 3 days go; above 65 % of the
+# The disk bound: target files no build read for 2 days go; above 82 % of the
 # disk, whole idle leg folders go, least recently used first (a folder with no
 # use mark first), and a leg's desktop folder with it. A mark that names no
 # run (from before marks named their run) is idle.
@@ -467,14 +467,14 @@ printf 'fresh' > "$marker_root/targets/archive/debug/deps/libnew.rlib"
 touch -a -d '5 days ago' "$marker_root/targets/archive/debug/deps/libold.rlib"
 touch -d '2 hours ago' "$marker_root/targets/database/.build-once-used"
 touch "$marker_root/targets/archive/.build-once-used"
-FAKE_DF_PER_LEG=20 targets_prepare
+FAKE_DF_PER_LEG=25 targets_prepare
 [ ! -e "$marker_root/targets/archive/debug/deps/libold.rlib" ] || fail 'a target file unread for 5 days was kept'
 [ -f "$marker_root/targets/archive/debug/deps/libnew.rlib" ] || fail 'a fresh target file was swept'
-grep -q 'removed 1 target files no build read for 3 days' "$work/prepare.log" || fail 'the sweep gave no count'
+grep -q 'removed 1 target files no build read for 2 days' "$work/prepare.log" || fail 'the sweep gave no count'
 [ ! -e "$marker_root/targets/features" ] || fail 'the never-used leg folder was kept over the disk bound'
 [ -d "$marker_root/targets/database" ] && [ -d "$marker_root/targets/archive" ] ||
   fail 'the bound removed more than it needed'
-grep -q 'disk 70% used (limit 65%); removing the least recently used idle target folder features' "$work/prepare.log" ||
+grep -q 'disk 85% used (limit 82%); removing the least recently used idle target folder features' "$work/prepare.log" ||
   fail 'the bound gave no reason'
 FAKE_DF_PER_LEG=20 BUILD_ONCE_DISK_PERCENT=35 targets_prepare
 [ ! -e "$marker_root/targets/database" ] && [ ! -e "$marker_root/targets/database_desktop" ] ||
@@ -517,7 +517,7 @@ FAKE_DF_PER_LEG=1 targets_prepare
   fail 'a build script unit left without out/ was kept, so Cargo would not rerun it'
 [ ! -e "$profile/build/recreated-6" ] && [ ! -e "$profile/.fingerprint/recreated-6" ] ||
   fail 'a build script unit with an empty out/ and no invoked.timestamp was kept, so Cargo would not rerun it'
-grep -q 'removed 3 build-script units no build read for 3 days or left without out/ or invoked.timestamp' \
+grep -q 'removed 3 build-script units no build read for 2 days or left without out/ or invoked.timestamp' \
   "$work/prepare.log" ||
   fail 'the unit sweep gave no count'
 rm -rf "$marker_root/targets/darwin"
@@ -543,31 +543,31 @@ just_now="$(date -d '1 minute ago' '+%Y-%m-%d %H:%M:%S')"
 # Pull request run 24177: the build's prepare at 86 % removed the idle desktop
 # folder, then the archive folder its build was about to use, whose mark tied
 # with the previous run's other legs. Run 300's build wants archive and
-# features: the idle desktop folder of run 250 goes, and at 70 % only live
-# folders are left, which stay.
+# features: the idle desktop folder of run 250 goes, and at 86 % only live
+# folders are left, which stay under the 88 % live limit.
 rm -rf "$marker_root/targets"
 mark desktop 250 '1 day ago'
 for folder in archive database features; do mark "$folder" 299 "$two_hours_ago"; done
 mark clippy 299 '1 hour ago'
-GITHUB_RUN_ID=300 VERIFICATION_SELECTION='|rust|' FAKE_DF_PER_LEG=15 targets_prepare
+GITHUB_RUN_ID=300 VERIFICATION_SELECTION='|rust|' FAKE_DF_PER_LEG=19 targets_prepare
 [ ! -e "$marker_root/targets/desktop" ] || fail 'the idle folder was kept over the bound'
-grep -q 'disk 85% used (limit 65%); removing the least recently used idle target folder desktop' "$work/prepare.log" ||
+grep -q 'disk 105% used (limit 82%); removing the least recently used idle target folder desktop' "$work/prepare.log" ||
   fail "the idle folder's removal gave no reason"
 kept archive features database clippy
 [ "$(removals)" -eq 1 ] || fail 'the bound removed a live folder under the live limit'
-grep -q '^::warning::build-once: disk too small: 108 GB needed to keep .* under the 65% bound; the 100 GB disk is 70% used. They stay over the bound up to 80%.$' \
+grep -q '^::warning::build-once: disk too small: 105 GB needed to keep .* under the 82% bound; the 100 GB disk is 86% used. They stay over the bound up to 88%.$' \
   "$work/prepare.log" || fail "the bound did not say the disk is too small: $(cat "$work/prepare.log")"
 # Main run 24440, the first on its disk: the Rust checks' prepare at 71 %
 # removed the archive folder the run's build had just filled, and the next
 # archive leg built cold. Run 400's legs are live: they stay.
 rm -rf "$marker_root/targets"
 for folder in archive features database services_control; do mark "$folder" 400 "$just_now"; done
-GITHUB_RUN_ID=400 PREPARE_JOB=checks FAKE_DF_PER_LEG=15 targets_prepare
+GITHUB_RUN_ID=400 PREPARE_JOB=checks FAKE_DF_PER_LEG=19 targets_prepare
 kept archive features database services_control
 [ "$(removals)" -eq 0 ] || fail 'the bound removed a folder the run just used'
-grep -q '::warning::build-once: disk too small: 108 GB needed' "$work/prepare.log" || fail 'a too-small disk gave no warning'
-# Only live folders, over 80 %: the least recently used live folder this job
-# does not use goes, until the disk is under 80 %; the Rust checks' folders
+grep -q '::warning::build-once: disk too small: 105 GB needed' "$work/prepare.log" || fail 'a too-small disk gave no warning'
+# Only live folders, over 88 %: the least recently used live folder this job
+# does not use goes, until the disk is under 88 %; the Rust checks' folders
 # stay, though older.
 rm -rf "$marker_root/targets"
 mark clippy 499 '1 hour ago'
@@ -575,22 +575,22 @@ mark darwin 499 '1 hour ago'
 mark features 500 '10 minutes ago'
 mark archive 500 '5 minutes ago'
 GITHUB_RUN_ID=500 PREPARE_JOB=checks FAKE_DF_PER_LEG=20 targets_prepare
-[ ! -e "$marker_root/targets/features" ] || fail 'the least recently used live folder was kept over 80 %'
-grep -q 'disk 90% used, over 80%; removing the least recently used live target folder features, which this job does not use' \
+[ ! -e "$marker_root/targets/features" ] || fail 'the least recently used live folder was kept over 88 %'
+grep -q 'disk 90% used, over 88%; removing the least recently used live target folder features, which this job does not use' \
   "$work/prepare.log" || fail "the live folder's removal gave no reason"
 kept clippy darwin archive
 [ "$(removals)" -eq 1 ] || fail 'the bound removed more live folders than it needed'
 grep -q '::warning::build-once: disk too small' "$work/prepare.log" || fail 'a too-small disk gave no warning'
-# Only the folders this job uses, over 80 %: they all stay, and the bound
+# Only the folders this job uses, over 88 %: they all stay, and the bound
 # says so.
 rm -rf "$marker_root/targets"
 for folder in $CHECK_FOLDERS; do mark "$folder" 600 "$just_now"; done
-GITHUB_RUN_ID=601 PREPARE_JOB=checks FAKE_DF_PER_LEG=15 targets_prepare
+GITHUB_RUN_ID=601 PREPARE_JOB=checks FAKE_DF_PER_LEG=16 targets_prepare
 # shellcheck disable=SC2086 # Each check folder is one argument.
 kept $CHECK_FOLDERS
 [ "$(removals)" -eq 0 ] || fail 'the bound removed a folder this job is about to use'
-grep -q 'only this job.s folders left' "$work/prepare.log" && fail 'the bound removed one of this job folders at 85 %'
-grep -q 'disk 85% used with no target folder left that this job does not use' "$work/prepare.log" ||
+grep -q 'only this job.s folders left' "$work/prepare.log" && fail 'the bound removed one of this job folders at 90 %'
+grep -q 'disk 90% used with no target folder left that this job does not use' "$work/prepare.log" ||
   fail 'the bound did not say every folder left is in use'
 # Past 90 % with only this job's folders (pull request run 44254, 91 % before
 # its build, then "No space left on device"): its largest folder goes, and
@@ -607,15 +607,17 @@ kept clippy clippy_features darwin_cw desktop
 # A main push's build runs the Rust checks beside its legs
 # (BUILD_ONCE_CHECKS): its prepare keeps their folders as its own, where a
 # build without them removes them first, as any live folder it does not use.
-# At 88 %: over the live limit, under the full-disk one.
+# At 89 % (10 + 6*13 = 88 -> use 13.5? 6 folders * 13 = 78 + 10 = 88 is NOT > 88;
+# with 14 per leg -> 94%, which exceeds 90%, so set BUILD_ONCE_DISK_FULL_PERCENT=95
+# to exercise the live limit alone without hitting the full-disk guard).
 rm -rf "$marker_root/targets"
 for folder in $CHECK_FOLDERS archive; do mark "$folder" 690 '1 hour ago'; done
-GITHUB_RUN_ID=700 PREPARE_JOB=build BUILD_ONCE_CHECKS=true FAKE_DF_PER_LEG=13 targets_prepare
+GITHUB_RUN_ID=700 PREPARE_JOB=build BUILD_ONCE_CHECKS=true BUILD_ONCE_DISK_FULL_PERCENT=95 FAKE_DF_PER_LEG=14 targets_prepare
 # shellcheck disable=SC2086 # Each check folder is one argument.
 kept $CHECK_FOLDERS archive
 [ "$(removals)" -eq 0 ] || fail 'a build with the Rust checks removed their folders'
-GITHUB_RUN_ID=700 PREPARE_JOB=build FAKE_DF_PER_LEG=13 targets_prepare
-[ "$(removals)" -gt 0 ] || fail 'a build without the Rust checks kept their folders over 80 %'
+GITHUB_RUN_ID=700 PREPARE_JOB=build BUILD_ONCE_DISK_FULL_PERCENT=95 FAKE_DF_PER_LEG=14 targets_prepare
+[ "$(removals)" -gt 0 ] || fail 'a build without the Rust checks kept their folders over 88 %'
 kept archive
 
 # job-running: a job that never reached finish has what it wrote deleted, and
