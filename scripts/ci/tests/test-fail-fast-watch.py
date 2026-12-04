@@ -466,7 +466,7 @@ class WorkflowTests(unittest.TestCase):
 
     AT_START = "Stop if a check of this run has already failed"
     # The jobs that cost a build machine, a test runner or a Kind runner.
-    COSTLY = {"rust-compile", "rust-packages", "rust-features", "rust-transport", "database",
+    COSTLY = {"rust-compile", "rust-checks", "rust-packages", "rust-features", "rust-transport", "database",
               "services-control", "services-runtime", "kind-workspace", "kind-product", "kind-daemon",
               "kind-smokes", "edge-kind"}
 

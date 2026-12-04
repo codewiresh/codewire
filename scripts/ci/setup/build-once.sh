@@ -1308,19 +1308,34 @@ publish() {
 
 checks() {
   # The Rust checks (run-rust-checks.sh) from src, in their own warm target
-  # folders, on the build runner, beside the legs (build). They share the
-  # build folder's compiler cache for dependency builds (infra#1534); a check
-  # that read a corrupt output wipes the folders its log names (clippy when it
-  # names none) and runs once more without the cache, as a leg does.
-  local log folder folders=() status=0
+  # folders, on the build runner (either beside the legs on main push or in
+  # their own parallel Rust checks job on PR/mq runs; infra#1534). They share
+  # the build folder's compiler cache for dependency builds; a check that read
+  # a corrupt output wipes the folders its log names (clippy when it names
+  # none) and runs once more without the cache, as a leg does.
+  local log folder folders=() status=0 started_sccache=false
+  if [ -z "${BUILD_ONCE_JOBSERVER:-}" ] && sccache_on; then
+    start_sccache_server checks
+    started_sccache=true
+  fi
   in_src
   for folder in "${CHECK_FOLDERS[@]}"; do
     mark_used "$work/targets/$folder"
   done
   log="$(mktemp "${RUNNER_TEMP:-/tmp}/build-once-checks.XXXXXX")"
   run_checks 2>&1 | tee "$log" || status=$?
-  [ "$status" -ne 0 ] || return 0
-  grep -Eq "$CORRUPT_OUTPUT" "$log" || return "$status"
+  if [ "$status" -eq 0 ]; then
+    if [ "$started_sccache" = true ] && [ "${BUILD_ONCE_NO_CACHE:-}" != 1 ]; then
+      sccache_leg_stats checks
+    fi
+    return 0
+  fi
+  if ! grep -Eq "$CORRUPT_OUTPUT" "$log"; then
+    if [ "$started_sccache" = true ] && [ "${BUILD_ONCE_NO_CACHE:-}" != 1 ]; then
+      sccache_leg_stats checks
+    fi
+    return "$status"
+  fi
   # The check folders the log names: a whole folder name, so darwin_cw never
   # reads as darwin.
   while read -r folder; do
@@ -1335,6 +1350,7 @@ checks() {
   done
   if sccache_on; then
     echo "build-once: the compiler cache is emptied, and the Rust checks rebuild without it"
+    "$sccache_bin" --stop-server >/dev/null 2>&1 || true
     rm -rf -- "$sccache_dir"
     unset RUSTC_WRAPPER
     heavy_unit_wrapper

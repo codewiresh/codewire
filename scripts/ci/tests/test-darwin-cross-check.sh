@@ -276,17 +276,21 @@ else:
     # infra#1534 lever 3), each Darwin check in its own target folder and
     # cargo-zigbuild wrapper folder, since the checks run at once (#3494).
     assert '\n  cw-release-assets:\n' not in ci
-    compile_job = ci.split('\n  rust-compile:\n', 1)[1].split('\n  rust-packages:\n', 1)[0]
+    compile_job = ci.split('\n  rust-compile:\n', 1)[1].split('\n  rust-checks:\n', 1)[0]
+    checks_job = ci.split('\n  rust-checks:\n', 1)[1].split('\n  rust-packages:\n', 1)[0]
     assert 'check-darwin-cross.sh' not in compile_job
-    assert '\n  rust-checks:\n' not in ci
+    assert 'check-darwin-cross.sh' not in checks_job
     cw_selected = "needs.verification-selection.outputs.cw_package_selected == 'true'"
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    assert "      BUILD_ONCE_CHECKS: 'true'\n" in compile_job
-    for job, run_name, command in ((compile_job, 'Run the build legs', 'build-once.sh build'),):
+    assert f"      BUILD_ONCE_CHECKS: ${{{{ {main_push} && 'true' || 'false' }}}}\n" in compile_job
+    for job, run_name, command, expect_main_gate in (
+        (compile_job, 'Run the build legs', 'build-once.sh build', True),
+        (checks_job, 'Run the Rust checks', 'build-once.sh checks', False),
+    ):
         setup = job.split('      - name: Set up pinned Darwin C cross-check tools\n', 1)[1].split('      - name:', 1)[0]
         assert "tested_tree_receipt != 'accepted'" in setup and cw_selected in setup
         assert "contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')" in setup
-        assert main_push not in setup
+        assert (main_push in setup) == expect_main_gate
         assert install in setup and export in setup and setup.index(install) < setup.index(export)
         assert 'scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256"' in setup
         run = job.split(f'      - name: {run_name}\n', 1)[1].split('      - name:', 1)[0]

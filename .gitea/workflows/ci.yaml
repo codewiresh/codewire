@@ -918,11 +918,12 @@ jobs:
       # its artifact-selected desktop package (build-once.sh).
       BUILD_ONCE_LOCAL_VMM: ${{ contains(needs.verification-selection.outputs.selection, '|transport|') || contains(needs.verification-selection.outputs.selection, '|rust_pkg_codewire_desktop|') || needs.verification-selection.outputs.desktop_package_selected == 'true' }}
       DESKTOP_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.desktop_package_selected }}
-      # The Rust checks run beside the legs (build-once.sh build), from the
-      # same prepared src and their own warm target folders. As their own job
-      # they started 51-177 s after the build, and the checks were shorter than
-      # the legs in every measured main run (2026-10-28).
-      BUILD_ONCE_CHECKS: 'true'
+      # On main push (1 trusted build VM), the Rust checks run beside the legs
+      # in this job (BUILD_ONCE_CHECKS=true). On PR and mq/ runs (2 untrusted
+      # xlarge build VMs), Rust checks runs as its own parallel job so clippy
+      # and Darwin cross-checks neither contend with the archive legs nor hold
+      # up Database/Service/Rust test jobs (infra#1534).
+      BUILD_ONCE_CHECKS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       # A pull request builds its head merged onto its base tip (#5146).
       BUILD_ONCE_MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
       BUILD_ONCE_MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
@@ -985,7 +986,7 @@ jobs:
       # cw-release-dry-run.yaml). The Rust checks compile them for the Mac
       # targets without the SDK (#3119 A13), with these pinned tools.
       - name: Set up pinned Darwin C cross-check tools
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (needs.verification-selection.outputs.cw_package_selected == 'true' || contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')) }}
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (needs.verification-selection.outputs.cw_package_selected == 'true' || contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')) }}
         run: |
           set -euo pipefail
           # Kept on the build disk when the runner has one (pinned-tool.sh).
@@ -1021,6 +1022,76 @@ jobs:
         id: publish
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/build-once.sh publish "$RUNNER_TEMP/build-once-out"
+
+  rust-checks:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only the warm build disk and its local disk sccache.
+    # On pull requests and merge-queue runs (2 untrusted xlarge build VMs), run
+    # clippy, feature-graph lints, local-vmm/desktop checks and Darwin
+    # cross-checks in parallel with Build test archives so downstream test jobs
+    # start as soon as the archives finish (infra#1534). Main pushes have one
+    # trusted build VM and run these checks inside Build test archives instead.
+    name: Rust checks
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_BUILD') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD') }}
+    timeout-minutes: 45
+    needs: [verification-selection]
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.verification-selection.outputs.rust_compile_expected == 'true' }}
+    env:
+      BUILD_ONCE_TREE: /ci-cache/build
+      CARGO_HOME: /ci-cache/build/cargo-home
+      BUILD_ONCE_LOCAL_VMM: ${{ contains(needs.verification-selection.outputs.selection, '|transport|') || contains(needs.verification-selection.outputs.selection, '|rust_pkg_codewire_desktop|') || needs.verification-selection.outputs.desktop_package_selected == 'true' }}
+      DESKTOP_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.desktop_package_selected }}
+      BUILD_ONCE_MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+      BUILD_ONCE_MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+      BUILD_ONCE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Reuse exact PR-head content verification
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt == 'accepted' }}
+        run: echo 'Rust checks inherited from the exact tested PR-head tree'
+
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        with:
+          ref: ${{ needs.verification-selection.outputs.source_sha }}
+          fetch-depth: ${{ needs.verification-selection.outputs.merge_onto == '' && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Stop if a check of this run has already failed
+        if: ${{ github.event_name == 'pull_request' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
+
+      - name: Verify sealed Rust toolchain
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/assert-ci-runner-image.sh
+
+      - name: Bring the warm build folder to this commit
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
+        run: scripts/ci/setup/build-once.sh prepare "$GITHUB_WORKSPACE" checks
+
+      - name: Set up pinned Darwin C cross-check tools
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (needs.verification-selection.outputs.cw_package_selected == 'true' || contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')) }}
+        run: |
+          set -euo pipefail
+          zig_url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          zig_tar="$(scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256")"
+          tar -xf "$zig_tar"
+          echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Run the Rust checks
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
+          CW_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.cw_package_selected }}
+        run: scripts/ci/setup/build-once.sh checks
+
+      - name: Put the build folder on disk
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/build-once.sh finish
 
   rust-packages:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential.
@@ -2595,6 +2666,7 @@ jobs:
       - standard
       - tooling
       - rust-compile
+      - rust-checks
       - rust-sdk-package
       - rust-packages
       - rust-features
@@ -2629,8 +2701,9 @@ jobs:
           VERIFICATION_RUST_TRANSPORT_RESULT: ${{ needs.rust-transport.result }}
           VERIFICATION_RUST_COMPILE_EXPECTED: ${{ needs.verification-selection.outputs.rust_compile_expected }}
           VERIFICATION_RUST_COMPILE_RESULT: ${{ needs.rust-compile.result }}
-          # The Rust checks run in Build test archives.
-          VERIFICATION_RUST_CHECKS_RESULT: ${{ needs.rust-compile.result }}
+          # On main push the Rust checks run in Build test archives; on PR and
+          # mq/ runs they run in their own parallel Rust checks job.
+          VERIFICATION_RUST_CHECKS_RESULT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.rust-compile.result || needs.rust-checks.result }}
           VERIFICATION_RUST_SDK_PACKAGE_EXPECTED: ${{ needs.verification-selection.outputs.rust_sdk_package_expected }}
           VERIFICATION_RUST_SDK_PACKAGE_RESULT: ${{ needs.rust-sdk-package.result }}
           VERIFICATION_RUST_SHARDS_EXPECTED: ${{ needs.verification-selection.outputs.rust_shards_expected }}

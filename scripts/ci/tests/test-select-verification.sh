@@ -5484,6 +5484,7 @@ WORK = {
     # below, as these steps' own conditions were).
     "tooling": {"Run the selected Tooling families side by side"},
     "rust-compile": {"Run the build legs"},
+    "rust-checks": {"Run the Rust checks"},
     "rust-sdk-package": {"Package the Rust SDK"},
     "rust-packages": {"Run the Rust packages shard"},
     "rust-features": {"Run the Rust features shard"},
@@ -5899,21 +5900,32 @@ for selection in sorted(set(realistic) | synthetic):
                 raise SystemExit(
                     f"{job_id} has selected work but is not dispatched for {selection} "
                     f"(cw={cw} desktop={desktop}): {gated}")
-        # The Rust checks run exactly once wherever the archives are built: in
-        # the build itself, beside its legs (BUILD_ONCE_CHECKS; infra#1534
-        # lever 3), on every event, with their Darwin tools set up there.
+        # The Rust checks run exactly once wherever the archives are built: on
+        # a main push inside Build test archives (BUILD_ONCE_CHECKS=true), and
+        # on PR/mq/dispatch runs in their own parallel rust-checks job
+        # (BUILD_ONCE_CHECKS=false) so downstream test jobs never wait on
+        # clippy/Darwin checks (infra#1534).
         compile_started = evaluate(jobs["rust-compile"]["if"], context)
-        if "rust-checks" in jobs:
-            raise SystemExit("the Rust checks have their own job again")
+        checks_started = evaluate(jobs["rust-checks"]["if"], context)
         beside = env_value(jobs["rust-compile"]["env"]["BUILD_ONCE_CHECKS"], context)
-        if beside != "true":
-            raise SystemExit(f"the build runs the Rust checks beside its legs={beside} on a {event}")
-        darwin = compile_started and any(
+        on_main_push = (event == "push to main")
+        expected_beside = "true" if on_main_push else "false"
+        if beside != expected_beside:
+            raise SystemExit(f"the build runs the Rust checks beside its legs={beside}, expected {expected_beside}, on a {event}")
+        expected_checks_started = compile_started and not on_main_push
+        if checks_started != expected_checks_started:
+            raise SystemExit(f"rust-checks started={checks_started}, expected {expected_checks_started}, on a {event} for {selection}")
+        compile_darwin = compile_started and any(
             step.get("name") == "Set up pinned Darwin C cross-check tools"
             and evaluate(step["if"], context) for step in jobs["rust-compile"]["steps"])
+        checks_darwin = checks_started and any(
+            step.get("name") == "Set up pinned Darwin C cross-check tools"
+            and evaluate(step["if"], context) for step in jobs["rust-checks"]["steps"])
         wanted_darwin = (facts[0] == "true" or "|transport_pkg_codewire_local_vmm|" in selection) and compile_started
-        if darwin != wanted_darwin:
-            raise SystemExit(f"the Darwin tools are set up={darwin} on a {event} for {selection}")
+        if compile_darwin != (wanted_darwin and on_main_push):
+            raise SystemExit(f"rust-compile Darwin tools={compile_darwin} on a {event} for {selection}")
+        if checks_darwin != (wanted_darwin and not on_main_push):
+            raise SystemExit(f"rust-checks Darwin tools={checks_darwin} on a {event} for {selection}")
         # The Tooling job starts exactly when a Tooling family is selected.
         families = tooling_parts(selection)
         if evaluate(jobs["tooling"]["if"], context) != bool(families):
@@ -5965,17 +5977,24 @@ for selection in scheduled:
         checked += 1
 print(f"dispatched jobs always have work: {checked} event, selection and artifact combinations")
 
-# Required verification takes the Rust checks' result from the job that ran
-# them, Build test archives. A failed or missing check is never read as success.
+# Required verification takes the Rust checks' result from Build test archives
+# on main push and from the parallel Rust checks job on PR/mq/dispatch runs.
+# A failed or missing check is never read as success.
 checks_result = next(step for step in jobs["required-verification"]["steps"]
                      if step.get("name") == "Require capability groups")["env"]["VERIFICATION_RUST_CHECKS_RESULT"]
-for event in ("push to main", "pull request"):
-    for compile_result in ("success", "failure", "cancelled", "skipped"):
-        context = {**EVENTS[event], "needs.rust-compile.result": compile_result}
-        seen = env_value(checks_result, context)
-        if seen != compile_result:
-            raise SystemExit(f"Required verification reads the Rust checks as {seen}, not {compile_result}, on a {event}")
-print("Rust checks: once per build, in Build test archives")
+for compile_result in ("success", "failure", "cancelled", "skipped"):
+    for rust_checks_result in ("success", "failure", "cancelled", "skipped"):
+        main_ctx = {**EVENTS["push to main"], "needs.rust-compile.result": compile_result,
+                    "needs.rust-checks.result": rust_checks_result}
+        seen_main = env_value(checks_result, main_ctx)
+        if seen_main != compile_result:
+            raise SystemExit(f"Required verification reads the Rust checks as {seen_main}, not {compile_result}, on push to main")
+        pr_ctx = {**EVENTS["pull request"], "needs.rust-compile.result": compile_result,
+                  "needs.rust-checks.result": rust_checks_result}
+        seen_pr = env_value(checks_result, pr_ctx)
+        if seen_pr != rust_checks_result:
+            raise SystemExit(f"Required verification reads the Rust checks as {seen_pr}, not {rust_checks_result}, on pull request")
+print("Rust checks: once per build, in Build test archives on main push and in parallel Rust checks on PR/mq")
 PY
 }
 defer_slow_check check_job_work
