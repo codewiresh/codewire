@@ -177,7 +177,9 @@
     let wasRunningUnpaused = false;
     const RESUME_WAIT_TIMEOUT_MS = 65_000;
     let resumeGuardTimer = null;
+    let resumeGuardDeferred = false;
     const clearResumeGuard = () => {
+      resumeGuardDeferred = false;
       if (resumeGuardTimer !== null) {
         clearTimeout(resumeGuardTimer);
         resumeGuardTimer = null;
@@ -186,6 +188,12 @@
     async function resumeTimedOut() {
       resumeGuardTimer = null;
       if (lifecycleFlow !== "resuming" || !root.isConnected) return;
+      // Do not fail a resume while the tab is hidden (`refreshNow` is a no-op
+      // while hidden); reconcile on the next visible return instead.
+      if (paused || document.hidden) {
+        resumeGuardDeferred = true;
+        return;
+      }
       await refreshNow();
       if (lifecycleFlow !== "resuming" || !root.isConnected) return;
       lifecycleFlow = "idle";
@@ -653,7 +661,10 @@
     document.addEventListener("visibilitychange", () => {
       paused = document.hidden;
       if (paused) invalidate();
-      else void refresh();
+      else if (resumeGuardDeferred && lifecycleFlow === "resuming") {
+        resumeGuardDeferred = false;
+        void resumeTimedOut();
+      } else void refresh();
     });
     window.addEventListener("pagehide", () => { paused = true; invalidate(); });
     window.addEventListener("pageshow", (event) => {
@@ -739,6 +750,7 @@
       if (action === "resume") {
         clearResumeGuard();
         lifecycleFlow = "resuming";
+        document.body.dispatchEvent(new CustomEvent("codewire:live:ensure"));
         if (lastObservation) observe(lastObservation.available, lastObservation.value);
         try {
           const result = await postLifecycle(actionUrl, body);
@@ -750,6 +762,7 @@
           // until the live-state event arrives with !suspended, bounded by a
           // one-shot safety timeout so the control can never wedge (#6996).
           if (lifecycleFlow === "resuming") {
+            document.body.dispatchEvent(new CustomEvent("codewire:live:ensure"));
             startResumeGuard();
           }
         } catch (error) {

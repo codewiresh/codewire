@@ -264,7 +264,7 @@ impl DaemonServiceImpl {
         self
     }
 
-    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+    fn authorize_without_waking<T>(&self, request: &Request<T>) -> Result<(), Status> {
         self.auth.authorize(
             request
                 .metadata()
@@ -274,6 +274,14 @@ impl DaemonServiceImpl {
         self.config
             .validate_host()
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(())
+    }
+
+    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        self.authorize_without_waking(request)?;
+        if let Some(suspend) = &self.suspend {
+            suspend.note_awake();
+        }
         Ok(())
     }
 
@@ -356,7 +364,7 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<v1::SuspendRequest>,
     ) -> Result<Response<v1::SuspendResponse>, Status> {
-        self.authorize(&request)?;
+        self.authorize_without_waking(&request)?;
         self.require_guest()?;
         let suspend = self
             .suspend
@@ -370,7 +378,7 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<v1::HibernateRequest>,
     ) -> Result<Response<v1::HibernateResponse>, Status> {
-        self.authorize(&request)?;
+        self.authorize_without_waking(&request)?;
         self.require_guest()?;
         let hibernate = self
             .hibernate

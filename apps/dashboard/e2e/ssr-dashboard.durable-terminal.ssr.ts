@@ -692,6 +692,123 @@ test("Suspend followed immediately by Resume without page refresh stays Resuming
   await expect.poll(() => state.connections.length).toBe(2);
 });
 
+test("Resume recovers live SSE after a prior 503 fallback and clears Resuming… without page refresh (#7075)", async ({ page }) => {
+  await page.clock.install();
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  let liveAttempts = 0;
+  let releaseWakeEvent = () => {};
+  const wakeEventGate = new Promise<void>((resolve) => { releaseWakeEvent = resolve; });
+  await page.route("**/_events/live", async (route) => {
+    liveAttempts += 1;
+    if (liveAttempts === 1) {
+      // Simulate a transient 503 during a rollout: EventSource transitions to
+      // CLOSED and live.js enters fallback mode.
+      await route.fulfill({ status: 503, body: "" });
+      return;
+    }
+    // Hold the recovered stream until ReportWake clears suspended_at, then
+    // deliver the real SSE sandbox frame just as /_events/live does.
+    await wakeEventGate;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: `retry: 600000\n\nevent: sandbox\ndata: ${JSON.stringify({ organization: org, environment })}\n\n`,
+    });
+  });
+  await page.route("**/_actions/sandboxes/suspend", async (route) => {
+    state.lifecycle = {
+      stateLabel: "suspended", suspended: true, hibernated: false,
+      hibernating: false, stopping: false, sleepMode: "suspended", hibernatedMeta: "", waking: false,
+      suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+    await route.fulfill({ status: 200, json: { status: "suspended" } });
+  });
+  await page.route("**/_actions/sandboxes/resume", async (route) => {
+    await route.fulfill({ status: 200, json: { status: "resuming" } });
+  });
+
+  await openFixture(page);
+  await expect.poll(() => state.connections.length).toBe(1);
+  // Load live.js as production terminal.html does; the initial 503 drops it
+  // into fallback mode.
+  await page.addScriptTag({ url: `${process.env.CODEWIRE_DESIGN_ORIGIN}/live.js` });
+  await expect.poll(() => liveAttempts).toBe(1);
+
+  // Advance past the short ensure cooldown so Resume asks live.js to restore SSE.
+  await page.clock.fastForward(2_500);
+
+  const menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Suspend", exact: true }).click();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+  const resumeBtn = page.locator("[data-suspend-resume]");
+  await expect(resumeBtn).toHaveText("Resume Sandbox");
+  await expect.poll(() => state.connections[0].closed).toBe(true);
+
+  await resumeBtn.click();
+  await expect(resumeBtn).toHaveText("Resuming…");
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("resuming…");
+  // Resume must trigger live.js to reopen /_events/live rather than remaining
+  // stuck in 60s fallback mode.
+  await expect.poll(() => liveAttempts).toBe(2);
+
+  // ReportWake clears suspended_at and Postgres -> LiveService -> /_events/live
+  // delivers the sandbox SSE event; the UI clears Resuming… with no refresh.
+  state.lifecycle = {
+    stateLabel: "running", suspended: false, hibernated: false,
+    hibernating: false, stopping: false, sleepMode: "", hibernatedMeta: "", waking: false,
+    suspendEligible: true, resumeEligible: false, hibernateEligible: true,
+    snapshotEligible: false, forkEligible: true,
+  };
+  releaseWakeEvent();
+  await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+  await expect.poll(() => state.connections.length).toBe(2);
+});
+
+test("Rapid Suspend -> Resume -> Suspend -> Resume clears Suspending… and Resuming… cleanly (#7075)", async ({ page }) => {
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  await page.route("**/_actions/sandboxes/suspend", async (route) => {
+    state.lifecycle = {
+      stateLabel: "suspended", suspended: true, hibernated: false,
+      hibernating: false, stopping: false, sleepMode: "suspended", hibernatedMeta: "", waking: false,
+      suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+    await route.fulfill({ status: 200, json: { status: "suspended" } });
+  });
+  await page.route("**/_actions/sandboxes/resume", async (route) => {
+    state.lifecycle = {
+      stateLabel: "running", suspended: false, hibernated: false,
+      hibernating: false, stopping: false, sleepMode: "", hibernatedMeta: "", waking: false,
+      suspendEligible: true, resumeEligible: false, hibernateEligible: true,
+      snapshotEligible: false, forkEligible: true,
+    };
+    await route.fulfill({ status: 200, json: { status: "resumed" } });
+  });
+
+  await openFixture(page);
+  await expect.poll(() => state.connections.length).toBe(1);
+
+  for (let cycle = 1; cycle <= 2; cycle += 1) {
+    const menu = await openMenu(page, "More actions");
+    await menu.getByRole("button", { name: "Suspend", exact: true }).click();
+    await expect(page.locator("[data-sandbox-state]")).toHaveText("suspended");
+    const resumeBtn = page.locator("[data-suspend-resume]");
+    await expect(resumeBtn).toBeVisible();
+    await expect(resumeBtn).toHaveText("Resume Sandbox");
+
+    await resumeBtn.click();
+    await expect(page.locator("[data-suspend-overlay]")).toBeHidden();
+    await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+    await expect.poll(() => state.connections.length).toBe(cycle + 1);
+  }
+});
+
 test("cold-loaded suspended Sandbox never opens terminal or desktop transports", async ({ page }) => {
   const state = await transport(page);
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];

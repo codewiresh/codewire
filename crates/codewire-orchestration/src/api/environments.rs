@@ -1545,7 +1545,9 @@ pub(crate) use idle_suspend::{
 };
 
 pub(crate) use start::start_environment_core;
-pub(crate) use suspend::{resume_environment_core, suspend_environment_core};
+pub(crate) use suspend::{
+    resume_environment_core, suspend_environment_core, try_lock_environment_sleep,
+};
 
 pub(crate) use admission::{
     QuotaRequest, check_credit_in, check_not_suspended_in, check_plan_vm_size_in, check_quota_in,

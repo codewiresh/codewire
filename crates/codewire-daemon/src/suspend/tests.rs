@@ -362,3 +362,115 @@ async fn the_rpc_needs_the_daemon_credential_and_a_daemon_without_a_suspend_says
     assert!(!again.accepted);
     assert_eq!(platform.calls(), ["hold"]);
 }
+
+fn health_request(
+    token: Option<&str>,
+) -> tonic::Request<codewire_daemon_proto::daemon::v1::GetHealthRequest> {
+    let mut request = tonic::Request::new(codewire_daemon_proto::daemon::v1::GetHealthRequest {});
+    if let Some(token) = token {
+        request.metadata_mut().insert(
+            codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+            token.parse().unwrap(),
+        );
+    }
+    request
+}
+
+#[tokio::test(start_paused = true)]
+async fn note_awake_during_answer_lead_cancels_pause_and_reports_wake_at_once() {
+    let platform = FakePlatform::new(Answer::Ok);
+    let cgroups = own_cgroups("/workload/workspace");
+    let bridge = CredentialBridge::new(None);
+    let suspend = suspend(&platform, &cgroups);
+
+    assert!(suspend.begin(&bridge).await.unwrap());
+    assert_eq!(platform.calls(), ["hold"]);
+
+    // Resume arrives 100 ms after Suspend, well before ANSWER_LEAD (1 s).
+    run_for(Duration::from_millis(100)).await;
+    suspend.note_awake();
+    run_for(Duration::from_millis(10)).await;
+
+    // Never asked the runtime to pause, released immediately, and reported the
+    // wake so orchestration clears `suspended_at` without waiting 30 s.
+    assert_eq!(platform.calls(), ["hold", "release", "report"]);
+    assert!(bridge.owner_for_test().epoch_token().is_some());
+    // A follow-up suspend is accepted immediately.
+    assert!(suspend.begin(&bridge).await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn note_awake_after_short_pause_exits_wait_for_wake_without_quiet_ticks() {
+    let platform = FakePlatform::new(Answer::Ok);
+    let cgroups = own_cgroups("/workload/workspace");
+    let bridge = CredentialBridge::new(None);
+    let suspend = suspend(&platform, &cgroups);
+
+    assert!(suspend.begin(&bridge).await.unwrap());
+    // Pause accepted after ANSWER_LEAD; simulate a short (< WAKE_GAP) resume.
+    run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+    assert_eq!(platform.calls(), ["hold", "ask"]);
+    pause_for(Duration::from_millis(500));
+
+    // Authenticated traffic arrives: exits wait_for_wake at once instead of
+    // spinning through all 30 QUIET_TICKS.
+    suspend.note_awake();
+    run_for(Duration::from_millis(10)).await;
+    assert_eq!(platform.calls(), ["hold", "ask", "release", "report"]);
+    assert!(bridge.owner_for_test().epoch_token().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticated_get_health_wakes_in_flight_suspend_while_unauthenticated_does_not() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let platform = FakePlatform::new(Answer::Ok);
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path()).with_suspend_for_test(suspend(&platform, &cgroups));
+
+    assert!(
+        daemon
+            .suspend(suspend_request(Some(TOKEN)))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+    assert_eq!(platform.calls(), ["hold"]);
+
+    // Unauthenticated health probe must not cancel the suspend.
+    let err = daemon
+        .get_health(health_request(Some("wrong-token")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    run_for(Duration::from_millis(100)).await;
+    assert_eq!(platform.calls(), ["hold"]);
+
+    // Authenticated health probe wakes/cancels immediately.
+    daemon
+        .get_health(health_request(Some(TOKEN)))
+        .await
+        .unwrap();
+    run_for(Duration::from_millis(10)).await;
+    assert_eq!(platform.calls(), ["hold", "release", "report"]);
+
+    // Rapid Suspend -> Resume -> Suspend -> Resume completes cleanly back-to-back.
+    for _ in 0..3 {
+        assert!(
+            daemon
+                .suspend(suspend_request(Some(TOKEN)))
+                .await
+                .unwrap()
+                .into_inner()
+                .accepted
+        );
+        run_for(Duration::from_millis(50)).await;
+        daemon
+            .get_health(health_request(Some(TOKEN)))
+            .await
+            .unwrap();
+        run_for(Duration::from_millis(10)).await;
+    }
+}

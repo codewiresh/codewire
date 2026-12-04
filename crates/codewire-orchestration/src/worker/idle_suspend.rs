@@ -208,6 +208,19 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                     return;
                 }
             }
+            let sleep_lock = match crate::api::environments::try_lock_environment_sleep(
+                &ctx.pool,
+                &candidate.id,
+            )
+            .await
+            {
+                Ok(Some(guard)) => guard,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: acquire sleep lock for idle suspend");
+                    return;
+                }
+            };
             let answer = environment_daemon_suspend_for_worker(
                 &ctx.pool,
                 Some(runtime),
@@ -234,6 +247,7 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                     tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: ask a sandbox to suspend");
                 }
             }
+            sleep_lock.release().await;
         })
         .await;
 }

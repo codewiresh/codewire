@@ -196,6 +196,39 @@ test("a refused live stream falls back to one resync, not a retry loop", async (
   expect(refreshes).toHaveLength(1);
 });
 
+test("a live stream that hit busy recovers on the next fallback tick (#7075)", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  let liveAttempts = 0;
+  const refreshes: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/_fragments/billing")) refreshes.push(request.url());
+  });
+  await page.route("**/_events/live", async (route) => {
+    liveAttempts += 1;
+    if (liveAttempts === 1) {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: "retry: 600000\n\nevent: busy\ndata: {}\n\n",
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: "retry: 600000\n\nevent: credit\ndata: {}\n\n",
+    });
+  });
+  await page.addScriptTag({ url: `${process.env.CODEWIRE_DESIGN_ORIGIN}/live.js` });
+  await expect.poll(() => liveAttempts).toBe(1);
+  await expect.poll(() => refreshes.length).toBe(1);
+
+  await page.clock.fastForward(60_000);
+  await expect.poll(() => liveAttempts).toBe(2);
+  await expect.poll(() => refreshes.length).toBe(2);
+});
+
 test("an opened card form holds the live refresh only while a card is typed in (#4981)", async ({ page }) => {
   // Stripe's Payment Element, reduced to what the hold reads: its change
   // event, which says whether the field is empty.

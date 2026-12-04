@@ -16,6 +16,10 @@
   if (typeof window.EventSource !== "function") return;
   const KINDS = ["sandbox", "resize", "credit", "audit", "session", "resync"];
   const FALLBACK_MS = 60_000;
+  // Minimum wait before retrying SSE after entering fallback on an explicit
+  // demand or visibility return, so a 401/403 refusal never tight-loops.
+  const RECOVER_COOLDOWN_MS = 5_000;
+  const ENSURE_COOLDOWN_MS = 2_000;
   // EventSource retries a dropped stream by itself; this many failures in a
   // row without an event means it isn't coming back soon.
   const MAX_FAILURES = 3;
@@ -24,6 +28,8 @@
   let source = null;
   let failures = 0;
   let fallback = null;
+  let fallbackAt = 0;
+  let ensureTimer = null;
   let resyncPending = false;
 
   const emit = (kind, detail) => {
@@ -40,16 +46,41 @@
     }, Math.random() * RESYNC_SPREAD_MS);
   };
 
+  const clearEnsureTimer = () => {
+    if (ensureTimer === null) return;
+    window.clearTimeout(ensureTimer);
+    ensureTimer = null;
+  };
+
+  const stopFallback = () => {
+    clearEnsureTimer();
+    if (!fallback) return;
+    window.clearInterval(fallback);
+    fallback = null;
+  };
+
+  const recover = () => {
+    if (document.visibilityState !== "visible") return;
+    stopFallback();
+    failures = 0;
+    open();
+  };
+
   const startFallback = () => {
     if (fallback) return;
     close();
+    fallbackAt = Date.now();
+    // Periodically retry opening the SSE stream while visible so a transient
+    // 503 during a deploy or a temporary `busy` limit never kills live updates
+    // for the rest of the tab's lifetime (#7075).
     fallback = window.setInterval(() => {
-      if (document.visibilityState === "visible") emit("resync", {});
+      if (document.visibilityState === "visible") recover();
     }, FALLBACK_MS);
     emit("resync", {});
   };
 
   const close = () => {
+    clearEnsureTimer();
     source?.close();
     source = null;
   };
@@ -72,28 +103,53 @@
     }
     source.addEventListener("busy", startFallback);
     source.addEventListener("error", () => {
-      // A refusal (401, 403) closes the source for good; so do repeated
-      // failures. Either way the page keeps working on the fallback.
+      // A refusal (401, 403) or transient non-200 (503 during rollout) closes
+      // the source; fall back to resync and retry SSE on cooldown.
       failures += 1;
       if (source?.readyState === EventSource.CLOSED || failures >= MAX_FAILURES) startFallback();
     });
   };
 
+  document.body.addEventListener("codewire:live:ensure", () => {
+    if (document.visibilityState !== "visible") return;
+    if (fallback) {
+      const remaining = ENSURE_COOLDOWN_MS - (Date.now() - fallbackAt);
+      if (remaining <= 0) recover();
+      else if (ensureTimer === null) {
+        ensureTimer = window.setTimeout(() => {
+          ensureTimer = null;
+          if (fallback && document.visibilityState === "visible") recover();
+        }, remaining);
+      }
+      return;
+    }
+    if (source?.readyState === EventSource.CLOSED) close();
+    if (!source) open();
+  });
+
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      if (fallback) emit("resync", {});
-      else open();
+      if (fallback) {
+        if (Date.now() - fallbackAt >= RECOVER_COOLDOWN_MS) recover();
+        else emit("resync", {});
+      } else open();
     } else {
       close();
     }
   });
   window.addEventListener("focus", () => {
-    if (fallback) emit("resync", {});
+    if (fallback) {
+      if (Date.now() - fallbackAt >= RECOVER_COOLDOWN_MS) recover();
+      else emit("resync", {});
+    }
   });
   // A page restored from the back-forward cache reopens its stream, and the
   // stream's first resync brings it up to date.
   window.addEventListener("pageshow", (event) => {
-    if (event.persisted) open();
+    if (event.persisted) {
+      if (fallback && Date.now() - fallbackAt >= RECOVER_COOLDOWN_MS) recover();
+      else open();
+    }
   });
   window.addEventListener("pagehide", close);
   open();

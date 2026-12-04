@@ -14,9 +14,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use tokio::sync::Notify;
 use tonic::Status;
 
 use crate::credential_bridge::CredentialBridge;
@@ -77,9 +78,43 @@ pub(crate) fn installed() -> Option<Arc<dyn SuspendPlatform>> {
     INSTALLED.get().cloned()
 }
 
+struct WakeSignal {
+    woken: AtomicBool,
+    notify: Notify,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            woken: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn wake(&self) {
+        self.woken.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_woken(&self) -> bool {
+        self.woken.load(Ordering::Acquire)
+    }
+
+    async fn notified(&self) {
+        // Register before re-checking `woken` so a wake arriving concurrently
+        // cannot be missed between the check and the await.
+        let notified = self.notify.notified();
+        if self.is_woken() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub(crate) struct Suspend {
     platform: Arc<dyn SuspendPlatform>,
     suspending: Arc<AtomicBool>,
+    active_wake: Arc<Mutex<Option<Arc<WakeSignal>>>>,
     own_cgroups: PathBuf,
     wall_clock: fn() -> SystemTime,
 }
@@ -89,6 +124,7 @@ impl Suspend {
         Self {
             platform,
             suspending: Arc::default(),
+            active_wake: Arc::default(),
             own_cgroups: PathBuf::from(OWN_CGROUPS),
             wall_clock: SystemTime::now,
         }
@@ -106,6 +142,25 @@ impl Suspend {
         self
     }
 
+    /// Notes that an authenticated RPC reached this daemon, proving the VM is
+    /// awake and thawed. Cancels an in-flight `ANSWER_LEAD` before `ask_pause`
+    /// or breaks out of `wait_for_wake` after a short pause (< `WAKE_GAP`) so
+    /// the daemon releases platform connections and reports the wake at once
+    /// instead of sitting for `QUIET_TICKS` (#7075).
+    pub(crate) fn note_awake(&self) {
+        if !self.suspending.load(Ordering::Acquire) {
+            return;
+        }
+        let signal = self
+            .active_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(signal) = signal {
+            signal.wake();
+        }
+    }
+
     /// Starts a suspend and answers whether it started: not while one is
     /// under way. Refused outright when this daemon is outside the workload
     /// the runtime freezes, since only a frozen daemon dials nothing between
@@ -119,12 +174,19 @@ impl Suspend {
         if self.suspending.swap(true, Ordering::SeqCst) {
             return Ok(false);
         }
+        let signal = Arc::new(WakeSignal::new());
+        *self
+            .active_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&signal));
         self.platform.hold();
         bridge.hold().await;
         tokio::spawn(run(
             Arc::clone(&self.platform),
             bridge.clone(),
             Arc::clone(&self.suspending),
+            Arc::clone(&self.active_wake),
+            signal,
             self.wall_clock,
         ));
         Ok(true)
@@ -135,40 +197,67 @@ async fn run(
     platform: Arc<dyn SuspendPlatform>,
     bridge: CredentialBridge,
     suspending: Arc<AtomicBool>,
+    active_wake: Arc<Mutex<Option<Arc<WakeSignal>>>>,
+    signal: Arc<WakeSignal>,
     wall_clock: fn() -> SystemTime,
 ) {
-    tokio::time::sleep(ANSWER_LEAD).await;
-    // The runtime pauses the VM straight after its answer, before this task
-    // runs again, so the time before the pause is read before asking: read
-    // after the answer, it already follows the resume and shows no gap.
-    let before = wall_clock();
-    let paused = match platform.ask_pause().await {
-        Ok(accepted) => accepted,
-        Err(error) => {
-            tracing::warn!(error = %error, "the suspend request to the runtime failed");
-            false
-        }
+    let cancelled_before_pause = tokio::select! {
+        () = tokio::time::sleep(ANSWER_LEAD) => signal.is_woken(),
+        () = signal.notified() => true,
     };
-    if paused {
-        wait_for_wake(wall_clock, before).await;
-    }
+    let paused = if cancelled_before_pause {
+        tracing::info!("suspend cancelled during answer lead by incoming daemon traffic");
+        false
+    } else {
+        // The runtime pauses the VM straight after its answer, before this task
+        // runs again, so the time before the pause is read before asking: read
+        // after the answer, it already follows the resume and shows no gap.
+        let before = wall_clock();
+        let paused = match platform.ask_pause().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(error = %error, "the suspend request to the runtime failed");
+                false
+            }
+        };
+        if paused {
+            wait_for_wake(wall_clock, before, &signal).await;
+        }
+        paused
+    };
     platform.release();
     bridge.release().await;
-    if paused {
+    // Orchestration marked `suspended_at` as soon as `Suspend` returned
+    // `accepted`, so a suspend cancelled during `ANSWER_LEAD` must still
+    // report the wake to clear that mark promptly.
+    if paused || cancelled_before_pause {
         platform.report_wake().await;
     }
+    *active_wake
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     suspending.store(false, Ordering::SeqCst);
 }
 
-/// Returns at the first tick after a wall-clock gap since `last`, the time
-/// read before the pause was asked for, or after [`QUIET_TICKS`] ticks
-/// without one.
-async fn wait_for_wake(wall_clock: fn() -> SystemTime, mut last: SystemTime) {
+/// Returns at the first tick after a wall-clock gap since `last`, as soon as
+/// authenticated daemon traffic arrives via `signal`, or after [`QUIET_TICKS`]
+/// ticks without either.
+async fn wait_for_wake(wall_clock: fn() -> SystemTime, mut last: SystemTime, signal: &WakeSignal) {
+    if signal.is_woken() {
+        tracing::info!("the VM resumed (daemon activity)");
+        return;
+    }
     let mut ticks = tokio::time::interval(SUSPEND_TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
     for _ in 0..QUIET_TICKS {
-        ticks.tick().await;
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = signal.notified() => {
+                tracing::info!("the VM resumed (daemon activity)");
+                return;
+            }
+        }
         let now = wall_clock();
         let gap = now.duration_since(last).unwrap_or_default();
         last = now;

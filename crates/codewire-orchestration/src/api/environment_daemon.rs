@@ -64,7 +64,9 @@ pub(crate) use metrics::{MetricsWindowChoice, open_environment_metrics_stream};
 use session_client::session_client_for_target;
 #[cfg(test)]
 pub(crate) use session_mutation::setup_admits_sessions;
-pub(crate) use suspend::{DaemonSuspend, environment_daemon_suspend_for_worker};
+pub(crate) use suspend::{
+    DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
+};
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);

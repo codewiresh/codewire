@@ -479,20 +479,31 @@
     }
 
     function thaw(onDone) {
+      // A live update arriving mid-thaw must not restart the animation or drop
+      // the pending focus callback (#7075).
+      if (root.dataset.suspendStage === "resuming") {
+        if (onDone) {
+          const prev = pendingOnSettled;
+          pendingOnSettled = () => { if (prev) prev(); onDone(); };
+        }
+        return;
+      }
       stopAnimation();
-      pendingOnSettled = null;
+      pendingOnSettled = onDone || null;
       overlay.dataset.visible = "false";
       // Cold-loaded suspended Sandboxes have no pre-suspend canvas; clear
       // directly instead of capturing placeholder empty-state copy (#7010).
       if (!hasSnapshot || !glRenderer || reducedMotion()) {
+        const cb = pendingOnSettled;
         clear();
-        if (onDone) onDone();
+        if (cb) cb();
         return;
       }
       root.dataset.suspendStage = "resuming";
       animate(progress > 0.01 ? progress : 1, 0, 520, () => {
+        const cb = pendingOnSettled;
         clear();
-        if (onDone) onDone();
+        if (cb) cb();
       });
     }
 

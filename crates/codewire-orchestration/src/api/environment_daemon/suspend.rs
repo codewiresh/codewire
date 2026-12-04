@@ -60,3 +60,29 @@ pub(crate) async fn environment_daemon_suspend_for_worker(
         )),
     }
 }
+
+/// Wakes a suspended `standard` Sandbox on port 7777 and verifies its daemon
+/// is thawed and serving authenticated RPCs (`GetHealth`).
+///
+/// Reaching an authenticated RPC also cancels an in-flight `ANSWER_LEAD` or
+/// breaks out of `wait_for_wake` on updated daemons so `ReportWake` runs at
+/// once instead of sitting for `QUIET_TICKS` (#7075).
+pub(crate) async fn environment_daemon_wake_for_worker(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    namespace: &str,
+    environment_id: &str,
+) -> AppResult<()> {
+    let (channel, token) =
+        daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
+            .await?;
+    let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
+    client
+        .get_health(authorize(v1::GetHealthRequest {}, &token)?)
+        .await
+        .map(drop)
+        .map_err(|status| {
+            AppError::InternalMsg(format!("daemon wake: {}", status.message()).into())
+        })
+}

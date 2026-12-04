@@ -1,23 +1,145 @@
 //! Manual suspend and resume of a `standard` Sandbox (#5529,
 //! `docs/dev/IDLE-STOP.md`, "Manual suspend and resume").
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
+use sha2::{Digest as _, Sha256};
+use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
 use super::*;
-use crate::api::environment_daemon::{DaemonSuspend, environment_daemon_suspend_for_worker};
-use crate::sandbox::template::{
-    RUNTIME_PROFILE_STANDARD, WORKSPACE_DAEMON_PORT, workspace_daemon_service_name,
+use crate::api::environment_daemon::{
+    DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
+use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-// Re-dial port 7777 if `suspended_at` is still set past the daemon's 1 s
-// `ANSWER_LEAD`, covering a Resume clicked right after Suspend before the
+const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+// Re-probe the daemon if `suspended_at` is still set past the daemon's 1 s
+// `ANSWER_LEAD`, covering a Resume clicked right after Suspend before an older
 // guest daemon called `ask_pause`.
-const WAKE_REDIAL_INTERVAL: Duration = Duration::from_millis(1_500);
+const WAKE_REDIAL_INTERVAL: Duration = Duration::from_millis(1_200);
+// Bounds `ANSWER_LEAD` (1 s) + `pod-runtime`'s `ANSWER_INTERVAL` (1 s) + slack.
+// A `GetHealth` probe succeeding at or after `suspended_at + OLD_DAEMON_PAUSE_SETTLE`
+// proves an older daemon's pause window has passed and the workload is thawed.
+const OLD_DAEMON_PAUSE_SETTLE: Duration = Duration::from_millis(2_500);
+// Grace after a post-settle `GetHealth` succeeds for an older daemon's natural
+// `ReportWake` (1 s `SUSPEND_TICK`) before clearing `suspended_at` directly.
+const OLD_DAEMON_WAKE_GRACE: Duration = Duration::from_millis(1_200);
+// Brief retry window when rapid `Resume -> Suspend` hits the daemon before its
+// prior suspend task finishes clearing its active flag after `report_wake`.
+const SUSPEND_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const SLEEP_LOCK_TIMEOUT_MS: u64 = 10_000;
+
+/// Per-environment in-process sleep mutex registry so concurrent requests on
+/// the same replica serialize in memory without occupying extra DB connections.
+#[derive(Default)]
+pub(crate) struct EnvironmentSleepLocks {
+    locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl EnvironmentSleepLocks {
+    pub(crate) async fn lock(&self, environment_id: &str) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(environment_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(environment_id.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    pub(crate) fn try_lock(&self, environment_id: &str) -> Option<OwnedMutexGuard<()>> {
+        let mutex = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(environment_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(environment_id.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.try_lock_owned().ok()
+    }
+}
+
+static SLEEP_LOCKS: LazyLock<EnvironmentSleepLocks> = LazyLock::new(EnvironmentSleepLocks::default);
+
+fn sleep_lock_key(environment_id: &str) -> i64 {
+    let digest = Sha256::digest(format!("codewire_env_sleep:{environment_id}"));
+    let bytes: [u8; 8] = digest[..8].try_into().expect("sha256 is 32 bytes");
+    i64::from_le_bytes(bytes)
+}
+
+/// Serializes manual suspend/resume and idle-suspend per environment both
+/// within a replica and across replicas without locking the `environments` row
+/// (so `ReportWake` can always commit `suspended_at = NULL` immediately).
+pub(crate) struct EnvironmentSleepGuard {
+    _local: OwnedMutexGuard<()>,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl EnvironmentSleepGuard {
+    pub(crate) async fn release(self) {
+        let _ = self.tx.rollback().await;
+    }
+}
+
+pub(crate) async fn lock_environment_sleep(
+    pool: &PgPool,
+    environment_id: &str,
+) -> AppResult<EnvironmentSleepGuard> {
+    let local = SLEEP_LOCKS.lock(environment_id).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query(&format!(
+        "SET LOCAL lock_timeout = '{SLEEP_LOCK_TIMEOUT_MS}ms'"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(sleep_lock_key(environment_id))
+        .execute(&mut *tx)
+        .await?;
+    Ok(EnvironmentSleepGuard { _local: local, tx })
+}
+
+/// Non-blocking variant for background `idle_suspend`: skips an environment
+/// while manual Suspend/Resume holds its sleep lock.
+pub(crate) async fn try_lock_environment_sleep(
+    pool: &PgPool,
+    environment_id: &str,
+) -> Result<Option<EnvironmentSleepGuard>, sqlx::Error> {
+    let Some(local) = SLEEP_LOCKS.try_lock(environment_id) else {
+        return Ok(None);
+    };
+    let mut tx = pool.begin().await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(sleep_lock_key(environment_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    if !acquired {
+        let _ = tx.rollback().await;
+        return Ok(None);
+    }
+    Ok(Some(EnvironmentSleepGuard { _local: local, tx }))
+}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct SuspendTarget {
@@ -116,6 +238,51 @@ async fn fetch_suspend_target(
     })
 }
 
+async fn clear_suspended_mark(
+    pool: &PgPool,
+    env_id: &str,
+    suspended_at: chrono::DateTime<chrono::Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH updated AS ( \
+             UPDATE environments SET suspended_at = NULL \
+             WHERE id = $1 AND suspended_at = $2 \
+             RETURNING org_id, id \
+         ) \
+         SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+         FROM updated",
+    )
+    .bind(env_id)
+    .bind(suspended_at)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+async fn suspend_daemon_with_retry<F, Fut>(
+    retry_timeout: Duration,
+    retry_interval: Duration,
+    mut ask_daemon: F,
+) -> AppResult<DaemonSuspend>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<DaemonSuspend>>,
+{
+    let deadline = Instant::now() + retry_timeout;
+    loop {
+        match ask_daemon().await? {
+            DaemonSuspend::NotAccepted => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(DaemonSuspend::NotAccepted);
+                }
+                tokio::time::sleep(retry_interval.min(remaining)).await;
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
 /// Pauses a running `standard` Sandbox's VM inside its Pod on demand.
 pub(crate) async fn suspend_environment_core(
     state: &ApiState,
@@ -133,64 +300,86 @@ pub(crate) async fn suspend_environment_core(
         "only environment owners can suspend environments",
     )
     .await?;
-    let target = fetch_suspend_target(&state.pool, org_id, env_id).await?;
-    if check_suspend_target(&target)? == SuspendCheck::AlreadySuspended {
-        return Ok(StatusResponse {
-            status: "already suspended",
-        });
-    }
-    let namespace = target.namespace.as_deref().ok_or_else(|| {
-        coded(
-            StatusCode::BAD_REQUEST,
-            "invalid_state",
-            "environment has no active runtime to suspend",
-        )
-    })?;
-    let answer = environment_daemon_suspend_for_worker(
-        &state.pool,
-        state.runtime.as_deref(),
-        &state.sandbox_cfg.session_secret,
-        namespace,
-        env_id,
-    )
-    .await;
-    match answer {
-        Ok(DaemonSuspend::Accepted) => {
-            sqlx::query(
-                "WITH updated AS ( \
-                     UPDATE environments SET suspended_at = NOW() \
-                     WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
-                     RETURNING org_id, id \
-                 ) \
-                 SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
-                 FROM updated",
+    let sleep_lock = lock_environment_sleep(&state.pool, env_id).await?;
+    let outcome = async {
+        let target = fetch_suspend_target(&state.pool, org_id, env_id).await?;
+        if check_suspend_target(&target)? == SuspendCheck::AlreadySuspended {
+            return Ok(StatusResponse {
+                status: "already suspended",
+            });
+        }
+        let namespace = target.namespace.as_deref().ok_or_else(|| {
+            coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_state",
+                "environment has no active runtime to suspend",
             )
-            .bind(env_id)
-            .execute(&state.pool)
-            .await?;
-            Ok(StatusResponse {
-                status: "suspended",
-            })
-        }
-        Ok(DaemonSuspend::NotAccepted) => Err(coded(
-            StatusCode::CONFLICT,
-            "suspend_refused",
-            "the sandbox could not suspend right now; try again in a moment",
-        )),
-        Ok(DaemonSuspend::CantSuspend) => Err(coded(
-            StatusCode::PRECONDITION_FAILED,
-            "suspend_unsupported",
-            "this sandbox's runtime can't suspend",
-        )),
-        Err(error) => {
-            tracing::warn!(environment_id = env_id, error = %error, "manual suspend could not reach daemon");
-            Err(coded(
-                StatusCode::BAD_GATEWAY,
-                "daemon_unreachable",
-                "could not reach the sandbox daemon to suspend it",
-            ))
+        })?;
+        let answer = suspend_daemon_with_retry(
+            SUSPEND_BUSY_RETRY_TIMEOUT,
+            SUSPEND_BUSY_RETRY_INTERVAL,
+            || {
+                environment_daemon_suspend_for_worker(
+                    &state.pool,
+                    state.runtime.as_deref(),
+                    &state.sandbox_cfg.session_secret,
+                    namespace,
+                    env_id,
+                )
+            },
+        )
+        .await;
+        match answer {
+            Ok(DaemonSuspend::Accepted) => {
+                sqlx::query(
+                    "WITH updated AS ( \
+                         UPDATE environments SET suspended_at = NOW() \
+                         WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
+                         RETURNING org_id, id \
+                     ) \
+                     SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+                     FROM updated",
+                )
+                .bind(env_id)
+                .execute(&state.pool)
+                .await?;
+                Ok(StatusResponse {
+                    status: "suspended",
+                })
+            }
+            Ok(DaemonSuspend::NotAccepted) => Err(coded(
+                StatusCode::CONFLICT,
+                "suspend_refused",
+                "the sandbox could not suspend right now; try again in a moment",
+            )),
+            Ok(DaemonSuspend::CantSuspend) => Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                "suspend_unsupported",
+                "this sandbox's runtime can't suspend",
+            )),
+            Err(error) => {
+                tracing::warn!(environment_id = env_id, error = %error, "manual suspend could not reach daemon");
+                Err(coded(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_unreachable",
+                    "could not reach the sandbox daemon to suspend it",
+                ))
+            }
         }
     }
+    .await;
+    sleep_lock.release().await;
+    outcome
+}
+
+fn remaining_to_settle(marked_at: chrono::DateTime<chrono::Utc>) -> Duration {
+    let elapsed_ms = chrono::Utc::now()
+        .signed_duration_since(marked_at)
+        .num_milliseconds();
+    // Clamp negative clock skew to 0 elapsed so we still wait the full settle
+    // window rather than trusting a pre-`ANSWER_LEAD` probe.
+    let elapsed = Duration::from_millis(u64::try_from(elapsed_ms.max(0)).unwrap_or(u64::MAX));
+    OLD_DAEMON_PAUSE_SETTLE.saturating_sub(elapsed)
 }
 
 /// Wakes a suspended `standard` Sandbox's VM inside its Pod on demand.
@@ -210,116 +399,198 @@ pub(crate) async fn resume_environment_core(
         "access denied",
     )
     .await?;
-    let target = fetch_suspend_target(&state.pool, org_id, env_id).await?;
-    if check_resume_target(&target)? == ResumeCheck::AlreadyRunning {
-        return Ok(StatusResponse {
-            status: "already running",
-        });
-    }
-    let namespace = target.namespace.as_deref().ok_or_else(|| {
-        coded(
-            StatusCode::BAD_REQUEST,
-            "invalid_state",
-            "environment has no active runtime to resume",
-        )
-    })?;
-    let address = format!(
-        "{}.{namespace}.svc.cluster.local:{WORKSPACE_DAEMON_PORT}",
-        workspace_daemon_service_name(env_id)
-    );
-    match tokio::time::timeout(
-        WAKE_CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect(&address),
-    )
-    .await
-    {
-        Ok(Ok(_stream)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(environment_id = env_id, error = %error, "manual resume connect failed");
-            return Err(coded(
-                StatusCode::BAD_GATEWAY,
-                "daemon_unreachable",
-                "could not reach the sandbox daemon to resume it",
-            ));
+    let sleep_lock = lock_environment_sleep(&state.pool, env_id).await?;
+    let outcome = async {
+        let target = fetch_suspend_target(&state.pool, org_id, env_id).await?;
+        if check_resume_target(&target)? == ResumeCheck::AlreadyRunning {
+            return Ok(StatusResponse {
+                status: "already running",
+            });
         }
-        Err(_) => {
-            tracing::warn!(environment_id = env_id, "manual resume connect timed out");
-            return Err(coded(
-                StatusCode::GATEWAY_TIMEOUT,
-                "daemon_unreachable",
-                "timed out waiting for the sandbox daemon to resume",
-            ));
-        }
-    }
-    // Opening the port-7777 connection already woke the Pod's Suspender; wait
-    // briefly for the guest daemon's wake report to clear `suspended_at` so a
-    // following `cw ls` or `cw info` immediately reads `running`. If the user
-    // resumed right after suspending (within `ANSWER_LEAD`), re-dial once past
-    // that window so a pause that landed after the first dial still wakes; if
-    // the wake report has not landed by `WAKE_CONFIRM_TIMEOUT` (e.g. a short
-    // pause below `WAKE_GAP`), report `resuming` so callers wait for the live
-    // change instead of treating the Sandbox as still suspended.
-    let status = await_wake_confirmation(
-        WAKE_CONFIRM_TIMEOUT,
-        WAKE_POLL_INTERVAL,
-        WAKE_REDIAL_INTERVAL,
-        || async {
-            let cleared: Option<bool> = sqlx::query_scalar(
-                "SELECT suspended_at IS NULL FROM environments WHERE id = $1 AND org_id = $2",
+        let Some(marked_at) = target.suspended_at else {
+            return Ok(StatusResponse {
+                status: "already running",
+            });
+        };
+        let namespace = target.namespace.as_deref().ok_or_else(|| {
+            coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_state",
+                "environment has no active runtime to resume",
             )
-            .bind(env_id)
-            .bind(org_id)
-            .fetch_optional(&state.pool)
-            .await?;
-            Ok(cleared.unwrap_or(true))
-        },
-        |budget| {
-            let address = address.clone();
-            async move {
-                let _ = tokio::time::timeout(
-                    budget.min(WAKE_CONNECT_TIMEOUT),
-                    tokio::net::TcpStream::connect(&address),
-                )
-                .await;
+        })?;
+        // Waking via authenticated `GetHealth` on port 7777 both wakes the Pod's
+        // Suspender and triggers `note_awake()` on updated daemons so an
+        // in-flight `ANSWER_LEAD` or short-pause `wait_for_wake` exits at once.
+        let mut initial_wake = tokio::time::timeout(
+            WAKE_CONNECT_TIMEOUT,
+            environment_daemon_wake_for_worker(
+                &state.pool,
+                state.runtime.as_deref(),
+                &state.sandbox_cfg.session_secret,
+                namespace,
+                env_id,
+            ),
+        )
+        .await;
+        if matches!(initial_wake, Ok(Err(_))) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            initial_wake = tokio::time::timeout(
+                WAKE_CONNECT_TIMEOUT,
+                environment_daemon_wake_for_worker(
+                    &state.pool,
+                    state.runtime.as_deref(),
+                    &state.sandbox_cfg.session_secret,
+                    namespace,
+                    env_id,
+                ),
+            )
+            .await;
+        }
+        match initial_wake {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(environment_id = env_id, error = %error, "manual resume daemon wake failed");
+                return Err(coded(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_unreachable",
+                    "could not reach the sandbox daemon to resume it",
+                ));
             }
-        },
-    )
-    .await?;
-    Ok(StatusResponse { status })
+            Err(_) => {
+                tracing::warn!(environment_id = env_id, "manual resume daemon wake timed out");
+                return Err(coded(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "daemon_unreachable",
+                    "timed out waiting for the sandbox daemon to resume",
+                ));
+            }
+        }
+        let config = WakeConfirmConfig {
+            confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+            poll_interval: WAKE_POLL_INTERVAL,
+            redial_interval: WAKE_REDIAL_INTERVAL,
+            remaining_to_settle: remaining_to_settle(marked_at),
+            old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
+        };
+        let status = await_wake_confirmation(
+            config,
+            true,
+            || async {
+                let cleared: Option<bool> = sqlx::query_scalar(
+                    "SELECT suspended_at IS NULL FROM environments WHERE id = $1 AND org_id = $2",
+                )
+                .bind(env_id)
+                .bind(org_id)
+                .fetch_optional(&state.pool)
+                .await?;
+                Ok(cleared.unwrap_or(true))
+            },
+            |budget| async move {
+                matches!(
+                    tokio::time::timeout(
+                        budget.min(WAKE_CONNECT_TIMEOUT),
+                        environment_daemon_wake_for_worker(
+                            &state.pool,
+                            state.runtime.as_deref(),
+                            &state.sandbox_cfg.session_secret,
+                            namespace,
+                            env_id,
+                        ),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            },
+            || async {
+                clear_suspended_mark(&state.pool, env_id, marked_at).await?;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(StatusResponse { status })
+    }
+    .await;
+    sleep_lock.release().await;
+    outcome
 }
 
-async fn await_wake_confirmation<C, CFut, R, RFut>(
+#[derive(Debug, Clone, Copy)]
+struct WakeConfirmConfig {
     confirm_timeout: Duration,
     poll_interval: Duration,
     redial_interval: Duration,
+    remaining_to_settle: Duration,
+    old_daemon_wake_grace: Duration,
+}
+
+async fn await_wake_confirmation<C, CFut, P, PFut, M, MFut>(
+    config: WakeConfirmConfig,
+    initial_probe_ok: bool,
     mut is_cleared: C,
-    mut redial: R,
+    mut probe_daemon: P,
+    mut clear_mark: M,
 ) -> AppResult<&'static str>
 where
     C: FnMut() -> CFut,
     CFut: std::future::Future<Output = AppResult<bool>>,
-    R: FnMut(Duration) -> RFut,
-    RFut: std::future::Future<Output = ()>,
+    P: FnMut(Duration) -> PFut,
+    PFut: std::future::Future<Output = bool>,
+    M: FnMut() -> MFut,
+    MFut: std::future::Future<Output = AppResult<()>>,
 {
-    let deadline = Instant::now() + confirm_timeout;
-    let mut next_redial = Instant::now() + redial_interval;
+    let start = Instant::now();
+    let deadline = start + config.confirm_timeout;
+    let settle_at = start + config.remaining_to_settle;
+    let mut post_settle_probe_ok_at =
+        (initial_probe_ok && config.remaining_to_settle.is_zero()).then_some(start);
+    let mut next_redial =
+        if post_settle_probe_ok_at.is_none() && !config.remaining_to_settle.is_zero() {
+            start + config.redial_interval.min(config.remaining_to_settle)
+        } else {
+            start + config.redial_interval
+        };
+
     loop {
         if is_cleared().await? {
             return Ok("resumed");
         }
         let now = Instant::now();
+        if let Some(ok_at) = post_settle_probe_ok_at
+            && now.saturating_duration_since(ok_at) >= config.old_daemon_wake_grace
+        {
+            clear_mark().await?;
+            return Ok("resumed");
+        }
         if now >= deadline {
+            if post_settle_probe_ok_at.is_some() {
+                clear_mark().await?;
+                return Ok("resumed");
+            }
             return Ok("resuming");
         }
         if now >= next_redial {
-            redial(deadline.saturating_duration_since(now)).await;
-            next_redial = Instant::now() + redial_interval;
+            let probed_at = Instant::now();
+            let ok = probe_daemon(deadline.saturating_duration_since(probed_at)).await;
+            let after_probe = Instant::now();
+            if ok && probed_at >= settle_at && post_settle_probe_ok_at.is_none() {
+                post_settle_probe_ok_at = Some(after_probe);
+            }
+            next_redial = if post_settle_probe_ok_at.is_none() && after_probe < settle_at {
+                (after_probe + config.redial_interval).min(settle_at)
+            } else {
+                after_probe + config.redial_interval
+            };
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            if post_settle_probe_ok_at.is_some() {
+                clear_mark().await?;
+                return Ok("resumed");
+            }
             return Ok("resuming");
         }
-        tokio::time::sleep(poll_interval.min(remaining)).await;
+        tokio::time::sleep(config.poll_interval.min(remaining)).await;
     }
 }
 
@@ -381,49 +652,228 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn await_wake_confirmation_redials_and_reports_resuming_until_cleared() {
+    async fn await_wake_confirmation_handles_fast_wake_old_daemon_fallback_and_frozen_workload() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        // Clears only after a redial (simulating a resume clicked during ANSWER_LEAD).
-        let redials = Arc::new(AtomicUsize::new(0));
-        let redials_check = Arc::clone(&redials);
-        let redials_dial = Arc::clone(&redials);
+        // 1. Updated daemon: ReportWake clears immediately on the first poll,
+        // without waiting for OLD_DAEMON_PAUSE_SETTLE or invoking clear_mark.
+        let cleared_fallback = Arc::new(AtomicBool::new(false));
+        let cleared_fallback_cb = Arc::clone(&cleared_fallback);
         let status = await_wake_confirmation(
-            Duration::from_secs(5),
-            Duration::from_millis(100),
-            Duration::from_millis(1_500),
-            move || {
-                let cleared = redials_check.load(Ordering::SeqCst) >= 1;
-                async move { Ok(cleared) }
+            WakeConfirmConfig {
+                confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+                poll_interval: WAKE_POLL_INTERVAL,
+                redial_interval: WAKE_REDIAL_INTERVAL,
+                remaining_to_settle: OLD_DAEMON_PAUSE_SETTLE,
+                old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
             },
-            move |_budget| {
-                redials_dial.fetch_add(1, Ordering::SeqCst);
-                async {}
+            true,
+            || async { Ok(true) },
+            |_budget| async { true },
+            move || {
+                cleared_fallback_cb.store(true, Ordering::SeqCst);
+                async { Ok(()) }
             },
         )
         .await
         .unwrap();
         assert_eq!(status, "resumed");
-        assert_eq!(redials.load(Ordering::SeqCst), 1);
+        assert!(!cleared_fallback.load(Ordering::SeqCst));
 
-        // Stays suspended past WAKE_CONFIRM_TIMEOUT (e.g. short pause below WAKE_GAP):
-        // reports "resuming" instead of falsely claiming "resumed".
+        // 2. Older daemon stuck in 30 s QUIET_TICKS after a short (< WAKE_GAP)
+        // pause: redials past OLD_DAEMON_PAUSE_SETTLE, proves authenticated
+        // GetHealth succeeded after settle, clears the mark after grace, and
+        // returns "resumed" in ~3.7 s instead of wedging for 30 s.
         let redials = Arc::new(AtomicUsize::new(0));
         let redials_dial = Arc::clone(&redials);
+        let cleared_fallback = Arc::new(AtomicBool::new(false));
+        let cleared_fallback_cb = Arc::clone(&cleared_fallback);
+        let started = Instant::now();
         let status = await_wake_confirmation(
-            Duration::from_secs(5),
-            Duration::from_millis(100),
-            Duration::from_millis(1_500),
+            WakeConfirmConfig {
+                confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+                poll_interval: WAKE_POLL_INTERVAL,
+                redial_interval: WAKE_REDIAL_INTERVAL,
+                remaining_to_settle: OLD_DAEMON_PAUSE_SETTLE,
+                old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
+            },
+            true,
             || async { Ok(false) },
             move |_budget| {
                 redials_dial.fetch_add(1, Ordering::SeqCst);
-                async {}
+                async { true }
+            },
+            move || {
+                cleared_fallback_cb.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "resumed");
+        assert!(cleared_fallback.load(Ordering::SeqCst));
+        assert!(redials.load(Ordering::SeqCst) >= 2);
+        assert!(started.elapsed() >= OLD_DAEMON_PAUSE_SETTLE + OLD_DAEMON_WAKE_GRACE);
+        assert!(started.elapsed() < WAKE_CONFIRM_TIMEOUT);
+
+        // 3. Frozen workload (thaw failed so post-settle GetHealth fails):
+        // must NOT clear `suspended_at` and reports "resuming" so liveness
+        // moves the Sandbox to error as specified.
+        let redials = Arc::new(AtomicUsize::new(0));
+        let redials_dial = Arc::clone(&redials);
+        let cleared_fallback = Arc::new(AtomicBool::new(false));
+        let cleared_fallback_cb = Arc::clone(&cleared_fallback);
+        let status = await_wake_confirmation(
+            WakeConfirmConfig {
+                confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+                poll_interval: WAKE_POLL_INTERVAL,
+                redial_interval: WAKE_REDIAL_INTERVAL,
+                remaining_to_settle: OLD_DAEMON_PAUSE_SETTLE,
+                old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
+            },
+            true,
+            || async { Ok(false) },
+            move |_budget| {
+                redials_dial.fetch_add(1, Ordering::SeqCst);
+                async { false }
+            },
+            move || {
+                cleared_fallback_cb.store(true, Ordering::SeqCst);
+                async { Ok(()) }
             },
         )
         .await
         .unwrap();
         assert_eq!(status, "resuming");
+        assert!(!cleared_fallback.load(Ordering::SeqCst));
         assert!(redials.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rapid_suspend_resume_suspend_resume_serializes_and_completes_fast() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Simulated environment row + daemon state for back-to-back and
+        /// concurrent suspend/resume serialization testing (#7075).
+        struct FakeSandbox {
+            locks: EnvironmentSleepLocks,
+            db_suspended: AtomicBool,
+            daemon_busy: AtomicBool,
+        }
+
+        impl FakeSandbox {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    locks: EnvironmentSleepLocks::default(),
+                    db_suspended: AtomicBool::new(false),
+                    daemon_busy: AtomicBool::new(false),
+                })
+            }
+
+            async fn suspend(self: &Arc<Self>, env_id: &str) -> &'static str {
+                let _guard = self.locks.lock(env_id).await;
+                if self.db_suspended.load(Ordering::SeqCst) {
+                    return "already suspended";
+                }
+                let answer = suspend_daemon_with_retry(
+                    SUSPEND_BUSY_RETRY_TIMEOUT,
+                    SUSPEND_BUSY_RETRY_INTERVAL,
+                    || {
+                        let me = Arc::clone(self);
+                        async move {
+                            // Simulate RPC latency before daemon accepts.
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if me.daemon_busy.swap(true, Ordering::SeqCst) {
+                                Ok(DaemonSuspend::NotAccepted)
+                            } else {
+                                Ok(DaemonSuspend::Accepted)
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(answer, DaemonSuspend::Accepted);
+                self.db_suspended.store(true, Ordering::SeqCst);
+                "suspended"
+            }
+
+            async fn resume(self: &Arc<Self>, env_id: &str) -> &'static str {
+                let _guard = self.locks.lock(env_id).await;
+                if !self.db_suspended.load(Ordering::SeqCst) {
+                    return "already running";
+                }
+                // Authenticated GetHealth wakes the daemon; daemon reports wake
+                // after 15 ms and clears its active suspend flag 30 ms after
+                // ReportWake (simulating the post-wake teardown window).
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    me.db_suspended.store(false, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    me.daemon_busy.store(false, Ordering::SeqCst);
+                });
+                let me_check = Arc::clone(self);
+                await_wake_confirmation(
+                    WakeConfirmConfig {
+                        confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+                        poll_interval: WAKE_POLL_INTERVAL,
+                        redial_interval: WAKE_REDIAL_INTERVAL,
+                        remaining_to_settle: OLD_DAEMON_PAUSE_SETTLE,
+                        old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
+                    },
+                    true,
+                    move || {
+                        let cleared = !me_check.db_suspended.load(Ordering::SeqCst);
+                        async move { Ok(cleared) }
+                    },
+                    |_budget| async { true },
+                    || async { Ok(()) },
+                )
+                .await
+                .unwrap()
+            }
+        }
+
+        let sandbox = FakeSandbox::new();
+        let env_id = "823b1e0f-01ef-4150-ab63-2816a0f6d229";
+        let start = Instant::now();
+
+        // 1. Rapid back-to-back Suspend -> Resume -> Suspend -> Resume.
+        // The second Suspend hits the daemon while `daemon_busy` is still
+        // clearing after ReportWake and succeeds cleanly via bounded retry.
+        assert_eq!(sandbox.suspend(env_id).await, "suspended");
+        assert!(sandbox.db_suspended.load(Ordering::SeqCst));
+        assert_eq!(sandbox.resume(env_id).await, "resumed");
+        assert!(!sandbox.db_suspended.load(Ordering::SeqCst));
+        assert_eq!(sandbox.suspend(env_id).await, "suspended");
+        assert!(sandbox.db_suspended.load(Ordering::SeqCst));
+        assert_eq!(sandbox.resume(env_id).await, "resumed");
+        assert!(!sandbox.db_suspended.load(Ordering::SeqCst));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "rapid 4-step cycle took {:?}",
+            start.elapsed()
+        );
+
+        // Wait for daemon_busy teardown before concurrent test.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 2. Overlapping concurrent Suspend + immediate Resume: Resume must
+        // serialize behind Suspend, observe `db_suspended == true`, wake it,
+        // and leave the Sandbox running (never returning "already running"
+        // while Suspend is still about to mark `suspended_at`).
+        let s1 = Arc::clone(&sandbox);
+        let suspend_task = tokio::spawn(async move { s1.suspend(env_id).await });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let s2 = Arc::clone(&sandbox);
+        let resume_task = tokio::spawn(async move { s2.resume(env_id).await });
+
+        let (suspend_status, resume_status) = tokio::join!(suspend_task, resume_task);
+        assert_eq!(suspend_status.unwrap(), "suspended");
+        assert_eq!(resume_status.unwrap(), "resumed");
+        assert!(!sandbox.db_suspended.load(Ordering::SeqCst));
     }
 }
