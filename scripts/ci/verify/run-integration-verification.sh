@@ -671,7 +671,7 @@ listed_run() {
 wait_http() {
   local name="$1" url="$2" pidfile="$3"
   local _
-  for _ in $(seq 1 45); do
+  for _ in $(seq 1 225); do
     if curl -fsS "$url" >/dev/null 2>&1; then
       log "${name} ready"
       return 0
@@ -680,7 +680,7 @@ wait_http() {
       echo "::error::${name} exited before ${url} responded"
       return 1
     fi
-    sleep 1
+    sleep 0.2
   done
   echo "::error::${name} did not become ready at ${url}"
   return 1
@@ -2890,27 +2890,47 @@ start_orchestration() {
 }
 
 run_orchestration() {
-  local logfile
+  local logfile log_smoke_pid log_smoke_status=0 wire_status=0
   start_orchestration
-  logfile="$RUN_DIR/orchestration-contract.log"
-  listed_run "Rust orchestration wire contract" "$logfile" \
-      ORCHESTRATION_BASE_URL="http://127.0.0.1:${ORCHESTRATION_PORT}" \
-      ORCHESTRATION_GLOBAL_ADMIN_SESSION_TOKEN=orchestration-global-admin-session-token \
-      ORCHESTRATION_ADMIN_SESSION_TOKEN=apikey-contract-admin-session-token \
-      ORCHESTRATION_USER_SESSION_TOKEN=apikey-contract-user-session-token \
-      ORCHESTRATION_SEEDED=1 ORCHESTRATION_KUBE_MODE=configured \
-      ORCHESTRATION_CONTRACT_SCOPE=complete TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo_ci test --locked --profile ci -p codewire-orchestration --test wire_contract \
-      --features kind-e2e configured_orchestration_wire_contract -- --ignored --exact \
-      --nocapture
-
+  # log-stream-smoke waits ~30 s for two 15 s quiet-stream heartbeats and only
+  # inserts/deletes its own UUID-nonced rows in environment_logs, which
+  # wire_contract never reads or writes; run both concurrently against the live
+  # configured orchestration process (infra#1534).
   SMOKE_CONNECT_BASE_URL="http://127.0.0.1:${ORCHESTRATION_PORT}" \
     SMOKE_DATABASE_URL="$DATABASE_URL_RUST" \
     SMOKE_ORG_ID=org_apikey_contract_1 \
     SMOKE_ENVIRONMENT_ID=env_environment_contract_read \
     SMOKE_SESSION_TOKEN=apikey-contract-admin-session-token \
     SMOKE_ASSERT_NO_BUFFERING_HEADER=1 \
-    "$CARGO_CI_DIR/log-stream-smoke"
+    "$CARGO_CI_DIR/log-stream-smoke" > "$RUN_DIR/log-stream-smoke.log" 2>&1 &
+  log_smoke_pid=$!
+
+  logfile="$RUN_DIR/orchestration-contract.log"
+  set +e
+  (
+    set -e
+    listed_run "Rust orchestration wire contract" "$logfile" \
+        ORCHESTRATION_BASE_URL="http://127.0.0.1:${ORCHESTRATION_PORT}" \
+        ORCHESTRATION_GLOBAL_ADMIN_SESSION_TOKEN=orchestration-global-admin-session-token \
+        ORCHESTRATION_ADMIN_SESSION_TOKEN=apikey-contract-admin-session-token \
+        ORCHESTRATION_USER_SESSION_TOKEN=apikey-contract-user-session-token \
+        ORCHESTRATION_SEEDED=1 ORCHESTRATION_KUBE_MODE=configured \
+        ORCHESTRATION_CONTRACT_SCOPE=complete TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+      cargo_ci test --locked --profile ci -p codewire-orchestration --test wire_contract \
+        --features kind-e2e configured_orchestration_wire_contract -- --ignored --exact \
+        --nocapture
+  )
+  wire_status=$?
+  set -e
+
+  wait "$log_smoke_pid" || log_smoke_status=$?
+  cat "$RUN_DIR/log-stream-smoke.log"
+  if [ "$wire_status" -ne 0 ]; then
+    return "$wire_status"
+  fi
+  if [ "$log_smoke_status" -ne 0 ]; then
+    return "$log_smoke_status"
+  fi
 
   stop_proc orchestration
   stop_orchestration_daemon
@@ -3094,6 +3114,35 @@ run_services() {
   if [ "$MODE" = services-control ] && integration_postgres_lanes_available; then
     run_service_control_lanes
     return
+  fi
+  if [ "$MODE" = services-runtime ] && selected service_nats \
+      && { selected service_orchestration || selected service_temporal; }; then
+    # run_nats uses only its own NATS container and extracted read-only test
+    # archives (no Postgres, Temporal, or orchestration state), so run it
+    # beside the orchestration + Temporal suites (infra#1534).
+    local nats_pid nats_status=0 orch_status=0
+    run_nats > "$RUN_DIR/nats-suite.log" 2>&1 &
+    nats_pid=$!
+    # Run each sequential suite in a `set -e` subshell outside `||`/`if` so
+    # Bash keeps `set -e` active inside nested helpers (e.g. `run_temporal`'s
+    # trailing `return 0`) and never fails open.
+    if selected service_orchestration; then
+      set +e
+      ( set -e; run_orchestration )
+      orch_status=$?
+      set -e
+    fi
+    if [ "$orch_status" -eq 0 ] && selected service_temporal; then
+      set +e
+      ( set -e; run_temporal )
+      orch_status=$?
+      set -e
+    fi
+    wait "$nats_pid" || nats_status=$?
+    cat "$RUN_DIR/nats-suite.log"
+    [ "$orch_status" -eq 0 ] || return "$orch_status"
+    [ "$nats_status" -eq 0 ] || return "$nats_status"
+    return 0
   fi
   selected service_idp && run_idp
   selected service_coordinator && run_coordinator
