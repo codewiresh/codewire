@@ -707,6 +707,8 @@ stop_proc() {
   fi
 }
 
+readonly TEST_DB_TEMPLATE_NAME='cw_test_template'
+
 reset_schema() {
   log "resetting Postgres schema"
   BILLING_FIXTURE_LOADED=false
@@ -714,6 +716,20 @@ reset_schema() {
   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
     -c 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;'
   DATABASE_URL="$DATABASE_URL_RUST" "$CARGO_CI_DIR/codewire-db-migrate"
+}
+
+# Snapshot the freshly migrated database into a read-only template database on
+# the same Postgres instance so isolated TestDatabase fixtures clone it with
+# CREATE DATABASE ... TEMPLATE instead of re-running every migration per test.
+seed_test_db_template() {
+  local db_name admin_url
+  db_name="$(sed -nE 's#^[^?]+/([^/?]+)(\?.*)?$#\1#p' <<<"$DATABASE_URL")"
+  [[ "$db_name" =~ ^[A-Za-z0-9_]+$ ]] || return 0
+  admin_url="$(sed -E 's#^([^?]+)/[^/?]+(\?.*)?$#\1/postgres\2#' <<<"$DATABASE_URL")"
+  psql "$admin_url" -v ON_ERROR_STOP=1 \
+    -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${db_name}' AND pid <> pg_backend_pid();" \
+    -c "DROP DATABASE IF EXISTS ${TEST_DB_TEMPLATE_NAME} WITH (FORCE);" \
+    -c "CREATE DATABASE ${TEST_DB_TEMPLATE_NAME} TEMPLATE \"${db_name}\";"
 }
 
 # The database suites run in lanes. Each lane keeps its suites in their
@@ -1857,6 +1873,7 @@ start_lane_databases() {
       DATABASE_URL="${lane_url[$lane]}"
       DATABASE_URL_RUST="${lane_rust_url[$lane]}"
       reset_schema
+      seed_test_db_template
     ) >"$RUN_DIR/lane-$lane-setup.log" 2>&1 &
     setup_pid[$lane]=$!
   done
@@ -1998,6 +2015,7 @@ run_database() {
     (list_database_suites) >"$list_log" 2>&1 &
     SUITE_LIST_PID=$!
     reset_schema
+    seed_test_db_template
     start_lane_databases "${DATABASE_LANES[@]}"
     wait "$SUITE_LIST_PID" || list_status=$?
     SUITE_LIST_PID=''
@@ -2006,6 +2024,7 @@ run_database() {
   else
     list_database_suites
     reset_schema
+    seed_test_db_template
     start_lane_databases "${DATABASE_LANES[@]}"
   fi
   # On a metal guest, the lanes share the job's part of the host
@@ -2039,7 +2058,8 @@ run_database() {
     echo '::error::DATABASE_LANE_ORDER must name every database lane once' >&2
     return 2
   }
-  run_lanes database "$at_once" "$lane_threads" "${DATABASE_LANE_ORDER[@]}"
+  CODEWIRE_TEST_DB_TEMPLATE="$TEST_DB_TEMPLATE_NAME" \
+    run_lanes database "$at_once" "$lane_threads" "${DATABASE_LANE_ORDER[@]}"
 }
 
 prepare_idp_keyring() {

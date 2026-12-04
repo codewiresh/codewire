@@ -56,11 +56,47 @@ impl TestDatabase {
             .await?;
         let mut url = url::Url::parse(&admin_url)?;
         url.set_path(&name);
-        sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
+        let template = std::env::var("CODEWIRE_TEST_DB_TEMPLATE")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let from_template = if let Some(template) = template {
+            ensure!(
+                template
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "CODEWIRE_TEST_DB_TEMPLATE must be lowercase ASCII alphanumeric or underscore"
+            );
+            // Serialize template clones per server so concurrent test threads
+            // never collide on PostgreSQL's source-database lock (SQLSTATE 55006).
+            const TEMPLATE_LOCK_KEY: i64 = 0x0063_775f_7465_7374;
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(TEMPLATE_LOCK_KEY)
+                .execute(&admin)
+                .await?;
+            let created = sqlx::query(&format!(
+                "CREATE DATABASE {} TEMPLATE {}",
+                quote_ident(&name),
+                quote_ident(&template)
+            ))
             .execute(&admin)
-            .await?;
+            .await;
+            let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(TEMPLATE_LOCK_KEY)
+                .execute(&admin)
+                .await;
+            created?;
+            unlocked?;
+            true
+        } else {
+            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
+                .execute(&admin)
+                .await?;
+            false
+        };
         let setup = async {
-            codewire_server_core::migrate::ensure_schema(url.as_str()).await?;
+            if !from_template {
+                codewire_server_core::migrate::ensure_schema(url.as_str()).await?;
+            }
             let pool = PgPoolOptions::new().max_connections(8).connect(url.as_str()).await?;
             sqlx::query("INSERT INTO users (id,email) VALUES ('fixture-admin','fixture-admin@example.test')")
                 .execute(&pool).await?;

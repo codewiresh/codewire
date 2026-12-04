@@ -24,12 +24,42 @@ impl Fixture {
             .connect(&admin_url)
             .await?;
         let name = format!("cw_preview_auth_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await?;
+        let template = std::env::var("CODEWIRE_TEST_DB_TEMPLATE")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let from_template = if let Some(template) = template {
+            anyhow::ensure!(
+                template
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "CODEWIRE_TEST_DB_TEMPLATE must be lowercase ASCII alphanumeric or underscore"
+            );
+            const TEMPLATE_LOCK_KEY: i64 = 0x0063_775f_7465_7374;
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(TEMPLATE_LOCK_KEY)
+                .execute(&admin)
+                .await?;
+            let created = sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE \"{template}\""))
+                .execute(&admin)
+                .await;
+            let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(TEMPLATE_LOCK_KEY)
+                .execute(&admin)
+                .await;
+            created?;
+            unlocked?;
+            true
+        } else {
+            sqlx::query(&format!("CREATE DATABASE {name}"))
+                .execute(&admin)
+                .await?;
+            false
+        };
         let mut url = url::Url::parse(&admin_url)?;
         url.set_path(&name);
-        codewire_server_core::migrate::ensure_schema(url.as_str()).await?;
+        if !from_template {
+            codewire_server_core::migrate::ensure_schema(url.as_str()).await?;
+        }
         // The acquire timeout is a hang guard, not a bound under test: a
         // handler that waited on itself for its last connection still fails
         // when it ends, but opening a connection on a loaded database host
