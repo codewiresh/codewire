@@ -2024,6 +2024,7 @@ run_release() {
   scripts/ci/tests/test-find-pending-release.sh
   python3 -B scripts/ci/tests/test-release-turn.py
   scripts/ci/tests/test-verify-release-support-pair.sh
+  scripts/ci/tests/test-check-release-readiness.sh
   scripts/ci/tests/test-mirror-git-tags.sh
   scripts/ci/tests/test-check-mirror-content.sh
   scripts/ci/tests/test-mint-github-app-token.sh

@@ -1625,9 +1625,13 @@ def check_dry_run(text, release):
     decided = steps(superseded)
     need([name for name, _ in decided][1:] == [
             "Find the last successful scheduled dry run", "Decide whether this run builds",
-            "Skip a superseded commit"],
-         "the dry run does not find the schedule baseline, then decide whether it builds, before supersession")
+            "Skip a superseded commit", "Verify release candidate readiness before booking builders"],
+         "the dry run does not find the schedule baseline, decide whether it builds, check supersession, and verify dispatch readiness")
     decided = dict(decided)
+    need("        if: github.event_name == 'workflow_dispatch' && steps.canonical.outputs.superseded == 'false'\n"
+         '        run: scripts/ci/release/check-release-readiness.sh --commit "$SOURCE_SHA" --dry-run-precheck'
+         in decided.get("Verify release candidate readiness before booking builders", ""),
+         "the dry run does not check candidate readiness on workflow_dispatch before booking builders")
     need("        id: schedule-baseline\n        if: github.event_name == 'schedule'\n        env:\n"
          "          GITEA_TOKEN: ${{ github.token }}\n        run: python3 -I -B "
          "scripts/ci/select/last-scheduled-run.py --workflow cw-release-dry-run.yaml --github-output"

@@ -248,6 +248,13 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: scripts/ci/release/dry-run-superseded.sh "$SOURCE_SHA" "$BEFORE"
 
+      # Fail fast on untrusted-light before booking the Mac or trusted builders
+      # if a dispatched release candidate lacks a fresh multi-arch workspace pin
+      # or published support pair (#6990).
+      - name: Verify release candidate readiness before booking builders
+        if: github.event_name == 'workflow_dispatch' && steps.canonical.outputs.superseded == 'false'
+        run: scripts/ci/release/check-release-readiness.sh --commit "$SOURCE_SHA" --dry-run-precheck
+
   build-runtime-linux:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
     name: Build or check the local runtime's Linux side

@@ -2928,6 +2928,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/release/require-production-accepted.sh|scripts/ci/tests/test-require-production-accepted.sh|\
       scripts/ci/release/wait-for-production-accepted.sh|scripts/ci/tests/test-wait-for-production-accepted.sh|\
       scripts/ci/release/verify-release-support-pair.sh|scripts/ci/tests/test-verify-release-support-pair.sh|\
+      scripts/ci/release/check-release-readiness.sh|scripts/ci/tests/test-check-release-readiness.sh|\
       apps/cli/GPG_PUBLIC_KEY.asc|\
       apps/cli/README.md|apps/cli/install.sh|apps/cli/install.ps1|scripts/dev/test-cw-release-update.py|\
       apps/cli/nfpm.yaml|install.sh)
