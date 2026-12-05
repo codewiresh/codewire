@@ -1546,8 +1546,12 @@ run_paths_case server_core_runtime_source pull_request refs/pull/6011/head false
 run_paths_case rust_migration_database pull_request refs/pull/61/head false \
   'database policy rust rust_pkg_codewire_billing service_billing service_integration' \
   crates/codewire-billing/src/subscription_migration.rs
-for audit_input in src/audit.rs src/audit/store.rs src/audit/store_database_tests.rs \
-  src/audit_reports.rs src/audit_reports/database_tests.rs; do
+for audit_input in src/audit.rs src/audit/store.rs src/audit/store_database_tests.rs; do
+  run_paths_case orchestration_audit_log_core pull_request refs/pull/6227/head false \
+    'database policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration' \
+    "crates/codewire-orchestration-core/$audit_input"
+done
+for audit_input in src/audit_reports.rs src/audit_reports/database_tests.rs; do
   run_paths_case orchestration_audit_log pull_request refs/pull/6227/head false \
     'database policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
     "crates/codewire-orchestration/$audit_input"
@@ -1555,10 +1559,15 @@ done
 run_paths_case orchestration_service pull_request refs/pull/7/head false \
   'policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
   crates/codewire-orchestration/src/api/environments.rs
-for profile_input in src/access_profiles.rs src/connect/access_profiles.rs tests/access_profiles.rs tests/access_profiles_support/mod.rs tests/access_profiles_timeout/mod.rs tests/access_profiles_destroy/mod.rs src/lifecycle/mod.rs src/credentials.rs src/connect/credentials.rs tests/credentials.rs tests/credentials_support/mod.rs; do
+for profile_input in src/access_profiles.rs src/connect/access_profiles.rs tests/access_profiles.rs tests/access_profiles_support/mod.rs tests/access_profiles_timeout/mod.rs tests/access_profiles_destroy/mod.rs src/connect/credentials.rs tests/credentials.rs tests/credentials_support/mod.rs; do
   run_paths_case public_platform_access_profiles pull_request refs/pull/72/head false \
     'database policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
     "crates/codewire-orchestration/$profile_input"
+done
+for profile_input in src/lifecycle/mod.rs src/credentials.rs; do
+  run_paths_case public_platform_access_profiles_core pull_request refs/pull/72/head false \
+    'database policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration' \
+    "crates/codewire-orchestration-core/$profile_input"
 done
 run_paths_case credential_kind_fixtures pull_request refs/pull/721/head false \
   'policy security security_js' scripts/ci/tests/test-kind-codex-session.py scripts/ci/tests/test-kind-codex-login.py \
@@ -1568,17 +1577,17 @@ run_paths_case orchestration_wire_contract pull_request refs/pull/71/head false 
   crates/codewire-orchestration/tests/wire_contract.rs \
   crates/codewire-orchestration/tests/wire_contract/environment.rs
 run_paths_case shared_platform_identity pull_request refs/pull/711/head false \
-  'database policy rust rust_pkg_codewire_credential_broker rust_pkg_codewire_orchestration rust_pkg_codewire_platform_credentials rust_pkg_codewire_protected_store service_integration service_orchestration' \
+  'database policy rust rust_pkg_codewire_credential_broker rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_platform_credentials rust_pkg_codewire_protected_store service_integration service_orchestration' \
   crates/codewire-protected-store/src/openbao_workload_identity.rs
 for primitive_input in src/secret_envelope.rs src/lib.rs Cargo.toml; do
   run_paths_case shared_platform_envelope pull_request refs/pull/712/head false \
-    'database policy rust rust_pkg_codewire_credential_broker rust_pkg_codewire_orchestration rust_pkg_codewire_platform_credentials rust_pkg_codewire_protected_store service_integration service_orchestration service_temporal' \
+    'database policy rust rust_pkg_codewire_credential_broker rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_platform_credentials rust_pkg_codewire_protected_store service_integration service_orchestration service_temporal' \
     "crates/codewire-protected-store/$primitive_input"
 done
 for store_consumer in postgres_secrets.rs postgres_secrets/binding.rs tenant_secret_teardown.rs; do
   run_paths_case platform_store_consumer pull_request refs/pull/713/head false \
-    'database policy rust rust_pkg_codewire_orchestration service_integration service_orchestration service_temporal' \
-    "crates/codewire-orchestration/src/worker/$store_consumer"
+    'database policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration service_temporal' \
+    "crates/codewire-orchestration-core/src/worker/$store_consumer"
 done
 run_paths_case billing_contract pull_request refs/pull/8/head false \
   'policy rust rust_pkg_codewire_billing service_billing service_integration' \
@@ -1613,13 +1622,13 @@ run_present_paths_case database_test_coverage pull_request refs/pull/2755/head f
   'database policy security security_js service_billing service_connectcore service_coordinator service_idp service_integration service_nats service_orchestration service_temporal' \
   scripts/ci/verify/database-test-coverage.py
 run_paths_case temporal_service pull_request refs/pull/84/head false \
-  'policy rust rust_pkg_codewire_orchestration service_integration service_orchestration service_temporal' \
-  crates/codewire-orchestration/src/worker/create.rs
+  'policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration service_temporal' \
+  crates/codewire-orchestration-core/src/worker/create.rs
 # The dashboard's setup_progress tests include_str! the setup worker (#3772),
 # so a change to it alone also runs the dashboard tests.
 run_paths_case setup_worker_dashboard_contract pull_request refs/pull/4748/head false \
-  'policy rust rust_pkg_codewire_orchestration service_integration service_orchestration service_temporal web rust_pkg_codewire_dashboard_web' \
-  crates/codewire-orchestration/src/worker/setup.rs
+  'policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration service_temporal web rust_pkg_codewire_dashboard_web' \
+  crates/codewire-orchestration-core/src/worker/setup.rs
 run_paths_case temporal_fencing_kind_driver pull_request refs/pull/842/head false \
   'policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
   crates/codewire-orchestration/src/bin/temporal-fencing-smoke.rs
@@ -1726,13 +1735,13 @@ run_paths_case network_policy_proto pull_request refs/pull/5270/head false \
   'contracts contracts_proto go_consumer_interop go_support policy sdk_go sdk_python sdk_ts' \
   proto/codewire/v1/network_policy.proto
 run_paths_case common_proto pull_request refs/pull/109/head false \
-  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_project_proto rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm transport_pkg_codewire_vmm_guest_probe web' \
+  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_project_proto rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm transport_pkg_codewire_vmm_guest_probe web' \
   proto/codewire/v1/common.proto
 run_paths_case environment_proto pull_request refs/pull/110/head false \
-  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm web' \
+  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm web' \
   proto/codewire/v1/environment.proto
 run_paths_case preset_proto pull_request refs/pull/1101/head false \
-  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_proto sdk_go sdk_python sdk_ts web' \
+  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_proto sdk_go sdk_python sdk_ts web' \
   proto/codewire/v1/preset.proto
 run_paths_case admin_rust_proto_boundary pull_request refs/pull/1111/head false \
   'contracts contracts_proto policy rust rust_pkg_codewire_admin_proto rust_pkg_codewire_cli_bin security security_js' \
@@ -1877,10 +1886,10 @@ run_paths_case dashboard_image_verifier pull_request refs/pull/123/head false \
   'deploy go_consumer_interop go_support policy release confidential_script_tests security security_js web' \
   scripts/ci/verify/dashboard-image.sh
 run_paths_case dashboard_sandbox_image_inputs pull_request refs/pull/1231/head false \
-  'database policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
-  crates/codewire-orchestration/src/sandbox/mod.rs \
-  crates/codewire-orchestration/src/sandbox/template.rs \
-  crates/codewire-orchestration/src/sandbox/template/network.rs
+  'database policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration' \
+  crates/codewire-orchestration-core/src/sandbox/mod.rs \
+  crates/codewire-orchestration-core/src/sandbox/template.rs \
+  crates/codewire-orchestration-core/src/sandbox/template/network.rs
 run_paths_case local_image_verifiers pull_request refs/pull/1231/head false \
   'policy security security_js' \
   scripts/ci/images/build-local-image.sh \
@@ -2253,7 +2262,7 @@ run_paths_case workspace_image_pin_push push refs/heads/main false \
   'policy change_class_workspace_pin' \
   crates/codewire-workspace-image/src/pin.rs
 run_paths_case workspace_image_pin_with_source pull_request refs/pull/2255/head false \
-  'policy rust rust_pkg_codewire_cli rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_server_core rust_pkg_codewire_workspace_image' \
+  'policy rust rust_pkg_codewire_cli rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_server_core rust_pkg_codewire_workspace_image' \
   crates/codewire-workspace-image/src/pin.rs crates/codewire-workspace-image/src/lib.rs
 # The workspace image's agent manifest and lockfile alone are the
 # workspace-agents-lock class: the workspace agents check installs the
@@ -2417,7 +2426,7 @@ run_paths_case temporal_installer_without_kind pull_request refs/pull/171/head f
 run_paths_case temporal_installer_with_kind pull_request refs/pull/172/head true \
   'edge_kind kind policy security security_js' scripts/dev/kind/install-temporal.sh scripts/ci/tests/test-install-temporal.sh
 run_paths_case ws17_wi_c3 pull_request refs/pull/173/head false \
-  'confidential_script_tests dev_smoke_script_tests docs go_consumer_interop go_support policy release rust rust_pkg_codewire_cli rust_pkg_codewire_cli_bin rust_pkg_codewire_dashboard_web rust_pkg_codewire_desktop rust_pkg_codewire_orchestration sdk_go sdk_python sdk_ts security security_go security_js service_integration service_orchestration service_temporal web' \
+  'confidential_script_tests dev_smoke_script_tests docs go_consumer_interop go_support policy release rust rust_pkg_codewire_cli rust_pkg_codewire_cli_bin rust_pkg_codewire_dashboard_web rust_pkg_codewire_desktop rust_pkg_codewire_orchestration_core sdk_go sdk_python sdk_ts security security_go security_js service_integration service_orchestration service_temporal web' \
   CONTRIBUTING.md \
   README.md \
   apps/cli/.env.example \
@@ -2490,7 +2499,7 @@ run_paths_case ws17_wi_c3 pull_request refs/pull/173/head false \
   crates/codewire-cli/src/terminal_attach.rs \
   crates/codewire-desktop/src/pane_tree.rs \
   crates/codewire-desktop/src/terminal/view.rs \
-  crates/codewire-orchestration/src/worker/setup.rs \
+  crates/codewire-orchestration-core/src/worker/setup.rs \
   docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md \
   docs/dev/CODEWIRE-MESH-MIGRATION.md \
   docs/dev/DERP-STUN.md \
@@ -3060,8 +3069,8 @@ while IFS= read -r source; do
 done <<<"$database_lane_sources"
 for runtime_input in fake.rs kubernetes.rs kubernetes/members.rs kubernetes/suspension.rs mod.rs; do
   run_paths_case "runtime_driver_selects_database_${runtime_input//[.\/]/_}" pull_request refs/pull/3628/head false \
-    'database policy rust rust_pkg_codewire_orchestration service_integration service_orchestration' \
-    "crates/codewire-orchestration/src/runtime/$runtime_input"
+    'database policy rust rust_pkg_codewire_orchestration_core service_integration service_orchestration' \
+    "crates/codewire-orchestration-core/src/runtime/$runtime_input"
 done
 # The preview matrix, exactly: the orchestration families and database.
 run_paths_case preview_database_tests_select_database push refs/heads/main false \
@@ -3233,7 +3242,7 @@ printf '%s\n' proto/codewire/v1/common.proto > "$paths_file"
 env -u GITHUB_EVENT_PATH GITHUB_OUTPUT="$output_file" GITHUB_EVENT_NAME=pull_request \
   "$SELECTOR" "$paths_file" >/dev/null
 assert_tokens github_output \
-  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_project_proto rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm transport_pkg_codewire_vmm_guest_probe web' \
+  'contracts contracts_proto go_consumer_interop go_support policy rust rust_pkg_codewire rust_pkg_codewire_cli rust_pkg_codewire_client rust_pkg_codewire_dashboard_web rust_pkg_codewire_orchestration rust_pkg_codewire_orchestration_core rust_pkg_codewire_project_proto rust_pkg_codewire_proto sdk_go sdk_python sdk_ts transport transport_pkg_codewire_local_vmm transport_pkg_codewire_vmm_guest_probe web' \
   "$(cat "$output_file")"
 
 # Exercise changed-range discovery, including fail-closed missing PR state.

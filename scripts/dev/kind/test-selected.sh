@@ -88,7 +88,7 @@ map_token() {
     # it sends the verification and two-factor email.
     rust_pkg_codewire_idp | rust_pkg_codewire_oidc) want "$token" dashboard-browser edge-contract ;;
     rust_pkg_codewire_email) want "$token" dashboard-browser ;;
-    rust_pkg_codewire_orchestration)
+    rust_pkg_codewire_orchestration | rust_pkg_codewire_orchestration_core)
       want "$token" edge-contract workspace-services final-fencing runtime-acceptance credentials ;;
     # The client's examples are the session, run and coordinator ingress smokes;
     # the SDK crate carries every RPC they make.
@@ -197,7 +197,8 @@ else
     for token in "${tokens[@]}"; do
       case "$token" in
         rust_pkg_codewire_server_core | rust_pkg_codewire_orchestration | \
-          rust_pkg_codewire_dashboard_web | rust_pkg_codewire_cli)
+          rust_pkg_codewire_orchestration_core | rust_pkg_codewire_dashboard_web | \
+          rust_pkg_codewire_cli)
           crate="${token#rust_pkg_}"
           [[ "$changed_crates" == *" ${crate//_/-} "* ]] || continue
           ;;

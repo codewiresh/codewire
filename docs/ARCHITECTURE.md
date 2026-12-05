@@ -79,7 +79,7 @@ Codewire uses the kubernetes-sigs `agent-sandbox` controller:
 | `Sandbox` | the stateful singleton Pod with stable identity and storage |
 | `SandboxWarmPool` | prestarted members of one workspace shape |
 
-The sandbox client (`crates/codewire-orchestration/src/sandbox/`) renders a
+The sandbox client (`crates/codewire-orchestration-core/src/sandbox/`) renders a
 private `SandboxTemplate` and a zero-replica shadow `SandboxWarmPool` per
 environment (the claim API requires a pool reference), then creates a claim
 named `sandbox-<environment id>`. Creation is idempotent.
@@ -150,7 +150,7 @@ Environment states: `pending`, `pending_build`, `building`, `build_failed`,
 `archiving`, `archived`, `restoring`, `resizing`, `destroying`, `destroyed`,
 `error`, `unknown`. Desired states (`started`, `stopped`, `destroyed`,
 `archived`, `resized`) drive the reconciler in
-`crates/codewire-orchestration/src/worker/lifecycle.rs`. The create flow
+`crates/codewire-orchestration-core/src/worker/lifecycle.rs`. The create flow
 (`worker/create.rs`, `CreateAction`) advances one action per pass:
 `EnsureNamespace`, `CreateClaim`, `WaitForReady`, `ResumeWorkspace`,
 `StoreBackend`, `MarkRunning`, `PublishSetup`, `Done`.

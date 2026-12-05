@@ -415,7 +415,7 @@ into a Sandbox adds its row.
 
 | Call | Where | Reaches the guest? | While suspended |
 |---|---|---|---|
-| Liveness loop, every 5 s | `crates/codewire-orchestration/src/worker/loops.rs` (`SANDBOX_LIVENESS_INTERVAL`), via `RuntimeDriver::probe` → `probe_environment` | No: it reads the Pod and claim from the Kubernetes API | Treats `suspended` with a Ready Pod as healthy |
+| Liveness loop, every 5 s | `crates/codewire-orchestration-core/src/worker/loops.rs` (`SANDBOX_LIVENESS_INTERVAL`), via `RuntimeDriver::probe` → `probe_environment` | No: it reads the Pod and claim from the Kubernetes API | Treats `suspended` with a Ready Pod as healthy |
 | Kubelet startup and readiness probes | `sandbox/template/workspace.rs` (`apply_daemon_ready_probes`: `test -f /codewire/run/daemon/ready`) | No: on `standard` the file is the runtime container's | Unchanged; the file stays |
 | Idle activity check, every 30 s | `worker/idle_stop.rs` (`environment_daemon_activity_for_worker`) | Yes, the daemon over 7777 | Never asks a `suspended` Sandbox's daemon. While suspended, `last_activity_at` doesn't move (nothing runs), so the time counts toward idle stop: a suspended Sandbox is a stop candidate like a running one, and is stopped without the daemon call (see "The stop") |
 | Credential relay epochs, reconcile every 1 s, epoch at most 600 s | `worker/credential_relay.rs` (`daemon_target`, `RECONCILE_INTERVAL`), `credential_relay/epoch.rs` (`EPOCH_MAX_LIFETIME`) | Yes, the daemon over its cluster Service | Opens no epoch for a `suspended` Sandbox; the daemon closed its own before the pause |

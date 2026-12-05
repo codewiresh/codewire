@@ -24,7 +24,7 @@ from __future__ import annotations
 from .shared import *
 
 MIGRATIONS = "crates/codewire-server-core/migrations/"
-WRITER = re.compile(r"^crates/codewire-orchestration/src/audit(?:\.rs$|/)")
+WRITER = re.compile(r"^crates/codewire-orchestration-core/src/audit(?:\.rs$|/)")
 SOURCE = re.compile(r"\.(?:rs|sql)$")
 TEST_PATH = re.compile(r"(?:^|/)tests/|(?:^|/|_)tests\.rs$")
 # A Rust string continues across `\` and a newline, so a statement split over
@@ -68,11 +68,11 @@ def writes(path: str, text: str) -> list[str]:
         elif not writer:
             failures.append(
                 f"{path} writes the Sandbox audit log ({statement!r}); only "
-                f"crates/codewire-orchestration/src/audit may (#6189)"
+                f"crates/codewire-orchestration-core/src/audit may (#6189)"
             )
     if not writer:
         failures.extend(
-            f"{path} calls {match.group(0)}; only crates/codewire-orchestration/src/audit may (#6189)"
+            f"{path} calls {match.group(0)}; only crates/codewire-orchestration-core/src/audit may (#6189)"
             for match in CALL.finditer(joined)
         )
     failures.extend(
@@ -91,7 +91,7 @@ def self_test() -> list[str]:
             failures.append(f"sandbox audit writers self-test: {message}")
 
     service = "crates/codewire-orchestration/src/api/thing.rs"
-    writer = "crates/codewire-orchestration/src/audit/store.rs"
+    writer = "crates/codewire-orchestration-core/src/audit/store.rs"
     for statement in (
         'sqlx::query("INSERT INTO sandbox_audit_events (id) VALUES ($1)")',
         'sqlx::query("insert into public.sandbox_audit_pending values (1)")',
@@ -133,7 +133,7 @@ def self_test() -> list[str]:
         'sqlx::query("SELECT codewire_flush_sandbox_audit(now(), $1)")',
     ):
         expect(not writes(writer, allowed), f"the writer was refused: {allowed!r}")
-    expect(not writes("crates/codewire-orchestration/src/audit.rs",
+    expect(not writes("crates/codewire-orchestration-core/src/audit.rs",
                       'sqlx::query("INSERT INTO sandbox_audit_pending (id) VALUES ($1)")'),
            "the module root was refused")
     for allowed in (
@@ -147,8 +147,8 @@ def self_test() -> list[str]:
            "the defining migration was refused")
     for test in (
         "crates/codewire-server-core/src/migrate/tests/sandbox_audit_log.rs",
-        "crates/codewire-orchestration/src/audit/tests.rs",
-        "crates/codewire-orchestration/src/audit/store_database_tests.rs",
+        "crates/codewire-orchestration-core/src/audit/tests.rs",
+        "crates/codewire-orchestration-core/src/audit/store_database_tests.rs",
     ):
         expect(not writes(test, write), f"a test file was refused: {test}")
     return failures

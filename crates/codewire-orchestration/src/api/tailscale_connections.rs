@@ -4,9 +4,6 @@
 #[cfg(test)]
 use crate::identity::audience::AudienceDenylist;
 pub use crate::tailscale_connections::*;
-pub(crate) use crate::tailscale_connections::{
-    environment_tailscale_cols, environment_tailscale_joins,
-};
 #[cfg(test)]
 use codewire_server_core::AppError;
 

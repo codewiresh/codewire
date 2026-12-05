@@ -354,7 +354,7 @@ if [[ "$IMAGE_ROLE" == "product" ]]; then
   registry_egress_yaml+=$'    - toFQDNs:\n        - matchName: '"$IMAGE_REGISTRY"$'\n      toPorts:\n        - ports:\n            - port: "443"\n              protocol: TCP\n'
 fi
 
-policy_source="$ROOT/crates/codewire-orchestration/src/sandbox/template/encoding.rs"
+policy_source="$ROOT/crates/codewire-orchestration-core/src/sandbox/template/encoding.rs"
 policy_rego="$(awk '
   /^const CODEWIRE_KATA_AGENT_POLICY_REGO: &str = r#"/ {
     sub(/^.*r#"/, "")

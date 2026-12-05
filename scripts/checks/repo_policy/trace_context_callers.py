@@ -15,7 +15,7 @@ DEFINITION_OWNER = "crates/codewire-server-core/src/obs.rs"
 CALLERS = (
     "crates/codewire-dashboard-web/src/transport.rs",
     "crates/codewire-egress-node/src/orchestration.rs",
-    "crates/codewire-orchestration/src/worker/credential_relay/connection.rs",
+    "crates/codewire-orchestration-core/src/worker/credential_relay/connection.rs",
 )
 NAME = re.compile(r"\binject_http_headers\b")
 DEFINITION = re.compile(r"\bfn\s+(inject_http_headers)\b")

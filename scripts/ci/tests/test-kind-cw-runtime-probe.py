@@ -195,7 +195,7 @@ class Guards(unittest.TestCase):
                 probe.original_alias_identity(path, admitted)
 
     def test_fixed_roles_match_both_rendered_template_supervisors(self):
-        source = (ROOT / "crates/codewire-orchestration/src/sandbox/template/workspace.rs").read_text()
+        source = (ROOT / "crates/codewire-orchestration-core/src/sandbox/template/workspace.rs").read_text()
         def constant(name):
             match = re.search(r"const " + name + r': &str = ("(?:\\.|[^"\\])*");', source)
             self.assertIsNotNone(match)

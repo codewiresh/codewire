@@ -1253,7 +1253,10 @@ mod enabled {
                 })),
             )
             .await?;
-            let tenant_secrets = worker::secrets::SecretStore::for_kind_e2e(self.pool.clone());
+            let tenant_secrets = worker::secrets::SecretStore::for_kind_e2e_with_provider(
+                self.pool.clone(),
+                Arc::new(codewire_protected_store::secret_envelope::TestKekProvider),
+            );
             tenant_secrets
                 .set_secret_at_path(&format!("/org-secrets/{org_id}"), "CANARY", "never-log")
                 .await?;

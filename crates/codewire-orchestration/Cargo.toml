@@ -14,6 +14,7 @@ test = true
 # Host-only evidence hooks used by the local Kind fencing smoke. Production
 # service images never enable this feature.
 kind-e2e = [
+  "codewire-orchestration-core/kind-e2e",
   "codewire-protected-store/platform-test-support",
   "codewire-proto/client",
   "connectrpc/client",
@@ -66,6 +67,7 @@ codewire-daemon-proto = { workspace = true }
 # Platform network policies compile and digest like local ones (#4000).
 codewire-egress-node = { workspace = true }
 codewire-egress-policy = { workspace = true }
+codewire-orchestration-core = { workspace = true }
 codewire-platform-credentials = { workspace = true }
 codewire-project = { workspace = true }
 codewire-project-proto = { workspace = true }
@@ -136,6 +138,7 @@ zeroize = { workspace = true }
 tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "handshake"], optional = true }
 
 [dev-dependencies]
+codewire-orchestration-core = { workspace = true, features = ["test-support"] }
 # A test checks the hosted interception bindings against the front door's
 # route table; the binary does not link the front door (#4001).
 codewire-egress-front-door-bridge = { workspace = true }

@@ -16,7 +16,7 @@ STATE="$FIXTURE/state"
 CALLS="$FIXTURE/docker-calls"
 SCRIPT="$TREE/scripts/dev/kind/dev-loop.sh"
 WORKSPACE_CONSTANTS="$TREE/crates/codewire-workspace-image/src/pin.rs"
-DIND_CONSTANTS="$TREE/crates/codewire-orchestration/src/sandbox/template/mod.rs"
+DIND_CONSTANTS="$TREE/crates/codewire-orchestration-core/src/sandbox/template/mod.rs"
 
 readonly WS_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 readonly DIND_DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -128,7 +128,7 @@ call_count() {
 real_workspace="$(sed -n 's/^pub const PUBLIC_IMAGE: &str = "\(.*\)";$/\1/p' \
   "$ROOT/crates/codewire-workspace-image/src/pin.rs")"
 real_dind="$(sed -n 's/^pub const DEFAULT_DIND_IMAGE: &str = "\(.*\)";$/\1/p' \
-  "$ROOT/crates/codewire-orchestration/src/sandbox/template/mod.rs")"
+  "$ROOT/crates/codewire-orchestration-core/src/sandbox/template/mod.rs")"
 expected="workspace ${real_workspace} <- ghcr.io/codewiresh/workspace@${real_workspace##*@}
 dind ${real_dind} <- docker.io/library/docker@${real_dind##*@}"
 actual="$(env PATH="$BIN:$PATH" "$ROOT/scripts/dev/kind/dev-loop.sh" runtime-images --dry-run)" \

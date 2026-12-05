@@ -611,7 +611,8 @@ fn the_query_asks_for_the_current_run_unless_it_names_the_next() {
 /// as not a step, before it ships.
 #[test]
 fn the_page_lists_every_setup_phase_orchestration_writes() {
-    const WORKER: &str = include_str!("../../../../codewire-orchestration/src/worker/setup.rs");
+    const WORKER: &str =
+        include_str!("../../../../codewire-orchestration-core/src/worker/setup.rs");
     const PAGE: &str = include_str!("../../../../../packages/codewire-design/setup-progress.js");
     // Rows the worker writes that are not steps of their own.
     const NOT_STEPS: [&str; 1] = ["daemon_ready"];

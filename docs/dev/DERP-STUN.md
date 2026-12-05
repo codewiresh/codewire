@@ -560,7 +560,7 @@ Tailscale's `TS_DEBUG_NEVER_DIRECT_UDP=1`.
 - **Daemon DERP/STUN/relay:** `crates/codewire-workspace-access/src/daemon_tailnet.rs`
   takes DERP and STUN from the coordinator's DERP map and direct-UDP and relay
   endpoints from the binding's access grant.
-- **Sandbox rendering/NetworkPolicy:** `crates/codewire-orchestration/src/sandbox/template/`
+- **Sandbox rendering/NetworkPolicy:** `crates/codewire-orchestration-core/src/sandbox/template/`
   renders the workspace's STUN and relay egress, the world-only ingress on
   `31000/udp`, and the `cw-tailnet-udp-<env>` LoadBalancer.
 - **UDP peer-relay allocation:** `crates/codewire-udp-relay` serves the shared

@@ -57,6 +57,7 @@ DEBT: dict[str, tuple[str, ...]] = {
         "crates/codewire-mesh/src/lib.rs",
         "crates/codewire-netstack/src/lib.rs",
         "crates/codewire-orchestration/src/lib.rs",
+        "crates/codewire-orchestration-core/src/lib.rs",
         "crates/codewire-tailnet/src/lib.rs",
         "crates/codewire-vmm-guest-probe/src/lib.rs",
         "crates/codewire-workload-secrets/src/lib.rs",

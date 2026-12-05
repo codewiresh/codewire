@@ -381,6 +381,7 @@ batches = [
     ['test', '-p', 'codewire-server-core', '--lib', '--test', 'session_auth',
      '--test', 'org_deletion_lifecycle', '--test', 'oauth_bearer_auth', '--no-run'],
     ['test', '-p', 'codewire-mesh', '--lib', '--no-run'],
+    ['test', '--locked', '-p', 'codewire-orchestration-core', '--lib', '--no-run'],
     ['test', '--locked', '-p', 'codewire-orchestration', '--lib', '--test', 'access_profiles',
      '--test', 'credentials', '--test', 'environment_external_cleanup', '--test', 'environment_sources', '--no-run'],
     ['test', '--locked', '-p', 'codewire-credential-service', '--features', 'enrollment', '--lib', '--no-run'],

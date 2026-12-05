@@ -2,7 +2,7 @@
 
 A cloud Sandbox is charged for the time it runs, at its allocated size. This
 page is the contract for when that time starts and ends. The writer is the
-billing-session loop in `crates/codewire-orchestration/src/worker/billing_sessions.rs`;
+billing-session loop in `crates/codewire-orchestration-core/src/worker/billing_sessions.rs`;
 the charge is drawn by `crates/codewire-billing/src/credit.rs`. The journey is
 [`docs/journeys/billing-and-credits.md`](../journeys/billing-and-credits.md).
 

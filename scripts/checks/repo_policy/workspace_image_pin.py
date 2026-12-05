@@ -27,7 +27,7 @@ SYNTHETIC = re.compile(r"^(?:([0-9a-f])\1{63}|(?:0123456789abcdef){4})$")
 # appear. Each is a fixture or a record, never a default a consumer pulls.
 RECORDED_DIGESTS: dict[str, tuple[tuple[str, ...], str]] = {
     "2058b7f1fd76f6f77b1dba596a9b54c698c049380e5ace6a0493f10a9d41e1b4": (
-        ("crates/codewire-orchestration/src/",),
+        ("crates/codewire-orchestration/src/", "crates/codewire-orchestration-core/src/"),
         "a non-canonical public workspace image in orchestration tests",
     ),
     "cf91240f0706a5b3da81485fbf87d65973b18d4f1067f630bc5fd513b38d1510": (

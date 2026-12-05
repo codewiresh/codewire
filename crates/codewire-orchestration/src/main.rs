@@ -794,6 +794,17 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    #[cfg(feature = "kind-e2e")]
+    let secrets = Arc::new(
+        worker::secrets::SecretStore::from_env_with_kube_and_kind_provider(
+            pool.clone(),
+            kube.clone(),
+            Some(Arc::new(
+                codewire_protected_store::secret_envelope::TestKekProvider,
+            )),
+        )?,
+    );
+    #[cfg(not(feature = "kind-e2e"))]
     let secrets = Arc::new(worker::secrets::SecretStore::from_env_with_kube(
         pool.clone(),
         kube.clone(),

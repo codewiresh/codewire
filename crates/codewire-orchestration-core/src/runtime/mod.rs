@@ -1,0 +1,1325 @@
+//! The seam between orchestration and whatever hosts an environment's runtime
+//! (#3628).
+//!
+//! Orchestration owns the binding record, credentials, billing, the state
+//! machine and metrics, and asks a [`RuntimeDriver`] for the rest by intent.
+//! [`kubernetes::KubernetesDriver`] is today's only driver, and delegates to
+//! [`SandboxClient`](crate::sandbox::client::SandboxClient) without changing
+//! behaviour. A capability's methods arrive with the callers that move onto
+//! them, so a signature is never declared before something needs it.
+
+mod backend;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+pub mod kubernetes;
+pub mod observation;
+pub mod rendering;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use crate::sandbox::ClaimOpts;
+pub use crate::sandbox::client::{
+    ClearingProgress, FailedLiveResize, KeptSnapshot, PodResizeInfeasible, PoolBornClaim,
+    ProbeResult as RuntimeProbe, WorkspacePodIdentity as Incarnation,
+    WorkspacePodReplacement as MemberReplacement, WorkspacePodResizeState as ResizeState,
+    WorkspacePvc as WorkspaceVolume, WorkspacePvcAnchor as VolumeRef,
+    WorkspaceSandboxIdentity as ScaledDownRuntime, WorkspaceStorage as VolumeIdentity,
+    WorkspaceStorageResizeOutcome as VolumeGrowth,
+};
+pub use crate::sandbox::exec::WorkspaceExecHandle as RuntimeExec;
+
+/// The member a command runs in, and the credential a `standard` member's
+/// daemon is called with (#5602): its container is outside the VM, so the
+/// command goes to the daemon over the daemon port. `None` where it could not
+/// be derived, which refuses only a `standard` member's command.
+pub struct ExecTarget<'a> {
+    pub member_name: &'a str,
+    pub daemon_credential: Option<&'a crate::sandbox::daemon_exec::WorkspaceExecCredential>,
+}
+use crate::sandbox::host_keys::HostKeyStore;
+pub use crate::sandbox::sidecar::PortForwardedStream as RuntimeStream;
+pub use crate::sandbox::snapshots::{ClearingOpts, VolumeMode};
+use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
+pub use backend::RuntimeBackend;
+pub use observation::{
+    ContainerFact, ControllerFact, EnvFact, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts,
+    RuntimeFacts, RuntimeObservation, VerifiedChain, VolumeFact,
+};
+pub use rendering::{Isolation, RenderingIdentity, RenderingIntent, WorkspaceShape};
+
+/// Where a runtime object lives. A caller names this rather than holding a
+/// client per location; for Kubernetes it is the namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub namespace: String,
+}
+
+impl Placement {
+    pub fn new(namespace: &str) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+        }
+    }
+}
+
+/// Mirrors `sessions.Phase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberPhase {
+    Pending,
+    Running,
+    Terminated,
+}
+
+/// Mirrors `sessions.Resources` — the declared (requested) compute the
+/// row is billed against. Integer widths match the schema
+/// (`cpu_millicores`/`memory_mib`/`disk_gib` are INT4 → i32).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub cpu_millicores: i32,
+    pub memory_mib: i32,
+    pub disk_gib: i32,
+    pub runtime_class: Option<String>,
+}
+
+/// One runtime the driver holds, whether or not an environment has it yet.
+#[derive(Debug, Clone)]
+pub struct RuntimeMember {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+    /// What the runtime itself records of its owner; each is empty when it
+    /// records nothing, and is a claim to check rather than an authority.
+    pub environment_id: String,
+    pub organization_id: String,
+    pub claim_uid: String,
+    /// A snapshot's clearing runtime: it has a claim but no environment.
+    pub snapshot_clearing: bool,
+    /// `Pending` also covers a runtime the driver listed but couldn't read:
+    /// it then has no owner and declares nothing, so a caller changes nothing
+    /// for it and doesn't take it for a vanished one.
+    pub phase: MemberPhase,
+    /// Why it is in that phase; may be empty.
+    pub phase_reason: String,
+    /// When a `Terminated` runtime records that it stopped running: it stopped
+    /// reporting ready, or its deletion was requested, whichever came first.
+    /// `None` in any other phase, or when it records neither.
+    pub stopped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Everything it declares, sidecars included.
+    pub declared: Resources,
+    /// The workspace's share of `declared`.
+    pub workspace: Resources,
+}
+
+/// The claim an environment's operation holds on its runtime. A driver acts
+/// only on the claim this names, fenced by its UID and generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRef {
+    pub placement: Placement,
+    pub environment_id: String,
+    pub organization_id: String,
+    pub operation_generation: i64,
+    pub name: String,
+    pub uid: String,
+}
+
+/// Result of creating or reusing a claim with optional watch-start metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimCreated {
+    pub claim: ClaimRef,
+    pub resource_version: Option<String>,
+    /// True when this call created the claim fresh (HTTP 201), so its identity
+    /// labels already match without a follow-up GET.
+    pub freshly_created: bool,
+}
+
+/// Live address of a just-bound Pod passed from `bind_before_ready` to
+/// `prove_workspace_access_fast` so the SSH probe dials directly without
+/// repeating Claim → Sandbox → Pod GETs (#6790).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundPodHint {
+    pub pod_name: String,
+    pub pod_uid: String,
+    pub pod_ip: String,
+}
+
+/// What to remove when an environment is destroyed, and what must be proven
+/// gone before that counts as done.
+pub struct RuntimeTeardown<'a> {
+    pub environment_id: &'a str,
+    /// The member the backend recorded, or empty.
+    pub known_member: &'a str,
+    pub per_environment_template: Option<&'a str>,
+    pub prove_confidential_storage_absent: bool,
+    pub recorded_volume_uid: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+/// Which of a capture's two disk snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStage {
+    /// The source's disk as it was, sign-ins included.
+    Raw,
+    /// A restore of the raw snapshot after clearing: what is kept.
+    Kept,
+}
+
+/// Whether an environment's claim can take a connection yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimReadiness {
+    Absent,
+    /// The reason is the runtime's own, and may be empty.
+    NotReady {
+        reason: String,
+    },
+    Ready,
+}
+
+/// Where a claim's runtime comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// A member of the shared pool named here, or a cold start from that
+    /// pool's rendering when it has no ready member.
+    Pool(String),
+    /// The environment's own rendering, which
+    /// [`prepare_cold_claim`](RuntimeClaims::prepare_cold_claim) made ready.
+    Cold,
+}
+
+/// Whether a shared pool can take a claim now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolState {
+    /// It can, as the pool of this name.
+    Claimable { pool: String },
+    /// This placement keeps no pools: every create is cold.
+    NoPools,
+    /// The pool could not be rendered from what was wanted.
+    Unrenderable,
+    /// The environment's own rendering is not the pool's, so a member would
+    /// not be what it asked for.
+    RenderingDiffers,
+    /// It is missing, being removed, empty, or not at this rendering's
+    /// revision and spec.
+    NotCurrent,
+    /// What runs the pool shows no claim safety on it, so a claim could adopt
+    /// a member it shouldn't.
+    ControllerIncapable,
+    /// An unclaimed member was started from another revision.
+    StaleMembers,
+}
+
+/// One pool orchestration wants: an exact shape and its unclaimed member
+/// count. The driver renders it, identity-free, from its own configuration;
+/// orchestration never handles the rendering.
+#[derive(Clone)]
+pub struct WantedPool {
+    pub configured: ConfiguredShape,
+    /// Optional per-pool runtime profile override (`None` inherits the
+    /// deployment's default warm-pool runtime profile).
+    pub profile: Option<String>,
+    /// Diagnostic runtimes only: members' images need not be digest-pinned.
+    pub allow_unpinned_images: bool,
+}
+
+impl WantedPool {
+    pub fn label(&self) -> String {
+        shape_label(self.configured.shape)
+    }
+}
+
+impl std::fmt::Debug for WantedPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WantedPool")
+            .field("configured", &self.configured)
+            .field("profile", &self.profile)
+            .field("allow_unpinned_images", &self.allow_unpinned_images)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The warm capacity orchestration wants at a placement.
+#[derive(Clone, Debug)]
+pub struct WantedPools {
+    /// In configuration order, which is the order the cap clamps them in.
+    pub pools: Vec<WantedPool>,
+    /// Validated percentage (1..=100): the share of one shared runtime host
+    /// that every pool together may reserve. Drivers without shared hosts
+    /// bound pools by their own limits.
+    pub max_host_percent: u8,
+    /// Where the image cache's DaemonSet lives, the namespace its writer
+    /// writes it in, or `None` when nothing is cached ahead of the pools, so
+    /// nothing waits for a cache.
+    pub image_cache_namespace: Option<String>,
+    /// The configuration was invalid: no pool is wanted, so every existing
+    /// one drains (review L7).
+    pub draining: bool,
+}
+
+/// What one pass over the pools did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolPass {
+    Unchanged,
+    /// What runs the pools shows no claim safety, so nothing was written
+    /// beyond a first empty pool.
+    Held,
+    Wrote,
+    /// Something changed after it was read; the next pass plans again.
+    Conflict,
+}
+
+/// Warm capacity held ahead of any environment.
+#[async_trait]
+pub trait RuntimePools: Send + Sync {
+    /// One pass toward `wanted`: keep each wanted pool at this replica's
+    /// rendering and within the node cap, replace stale unclaimed members,
+    /// and drain and remove pools nothing wants or claims any more. Run by one
+    /// replica at a time.
+    async fn keep_pools(
+        &self,
+        placement: &Placement,
+        wanted: &WantedPools,
+    ) -> anyhow::Result<PoolPass>;
+
+    /// Forget what earlier passes remembered at every placement, as a replica
+    /// that stops keeping the pools must.
+    fn forget_pool_memory(&self);
+
+    /// The wanted pools a release is rotating: this replica's rendering has no
+    /// pool yet while another revision's pool of the same shape is live.
+    /// Empty when none is, or when nothing may write pools yet.
+    async fn rotating_pools(
+        &self,
+        placement: &Placement,
+        wanted: &WantedPools,
+    ) -> anyhow::Result<Vec<WantedPool>>;
+
+    /// Make each of `pools` with one member, unless it exists, then wait until
+    /// each has a ready member. It waits without bound: the caller bounds it.
+    async fn warm_pools(&self, placement: &Placement, pools: &[WantedPool]) -> anyhow::Result<()>;
+
+    /// Whether the shared pool wanted as `pool` can take a claim for the
+    /// environment `intent` describes now: only when the environment's own
+    /// rendering is the pool's. Its members are read only
+    /// once everything else holds. A placement without pools answers
+    /// [`PoolState::NoPools`].
+    async fn pool_state(
+        &self,
+        placement: &Placement,
+        pool: &WantedPool,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<PoolState>;
+
+    /// Optimistically reserves one cached, pre-attested warm-pool slot for the
+    /// inline warm-create fast path (#6790). Returns the matched warm-pool
+    /// name when a fresh cached member is available, or `None` so the caller
+    /// falls back to Temporal.
+    fn try_reserve_inline_warm_slot(
+        &self,
+        _placement: &Placement,
+        _pool: &WantedPool,
+        _intent: &RenderingIntent,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Evicts a pre-attested member from the warm-pool cache once bound and
+    /// triggers an asynchronous refresh for replacement members.
+    fn consume_pre_attested_member(
+        &self,
+        _placement: &Placement,
+        _pool_name: &str,
+        _sandbox_name: &str,
+    ) {
+    }
+
+    /// Schedules an asynchronous refresh of `pool`'s pre-attested cache entry.
+    fn trigger_warm_pool_cache_refresh(&self, _placement: &Placement, _pool: &WantedPool) {}
+
+    /// Whether the observed runtime was born of `pool` exactly as wanted: the
+    /// claim names the pool, the runtime is the pool's rendering, and the
+    /// incarnation booted from its revision. `Ok` only after a full
+    /// comparison finds no difference; anything unreadable, missing or
+    /// different is `Err` with where it differs. A placement without pools
+    /// can vouch for nothing and is always `Err`.
+    async fn pool_birth(
+        &self,
+        placement: &Placement,
+        pool: &WantedPool,
+        observation: &RuntimeObservation,
+    ) -> Result<(), String>;
+
+    /// How many hosts at `placement` can run a confidential member now, or
+    /// `None` when that can't be known (#4281). Orchestration bounds how many
+    /// confidential activations run at once from it. A placement without
+    /// confidential hosts answers `Some(0)`.
+    async fn confidential_hosts(&self, placement: &Placement) -> Option<u32>;
+}
+
+/// An environment's claim on a runtime, from a shared pool or cold.
+#[async_trait]
+pub trait RuntimeClaims: Send + Sync {
+    /// Make the placement ready to hold claims.
+    async fn ensure_placement(&self, placement: &Placement) -> anyhow::Result<()>;
+
+    /// Make ready what a cold claim names: the environment's own rendering,
+    /// then the empty pool `claim` selects it through. If the pool can't be
+    /// made, the rendering is removed again. Each step's error says which.
+    /// `authorized` is the SHA-256 of the init data confidential storage
+    /// authorized when the runtime is measured, and `None` otherwise; the
+    /// driver refuses a mismatch before writing anything, as it does when it
+    /// publishes or refreshes a runtime.
+    async fn prepare_cold_claim(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        claim: &ClaimOpts,
+        authorized: Option<&[u8; 32]>,
+    ) -> anyhow::Result<()>;
+
+    /// Create the environment's claim, or find it if it exists. Its identity
+    /// is not converged yet: that is
+    /// [`reconcile_identity`](RuntimeLifecycle::reconcile_identity).
+    async fn claim(
+        &self,
+        placement: &Placement,
+        claim: &ClaimOpts,
+        pick: &Pick,
+    ) -> anyhow::Result<ClaimRef>;
+
+    /// Like [`Self::claim`], returning the claim's initial resourceVersion and
+    /// whether this call freshly created it (#6790).
+    async fn claim_with_details(
+        &self,
+        placement: &Placement,
+        claim: &ClaimOpts,
+        pick: &Pick,
+    ) -> anyhow::Result<ClaimCreated> {
+        let claim = self.claim(placement, claim, pick).await?;
+        Ok(ClaimCreated {
+            claim,
+            resource_version: None,
+            freshly_created: false,
+        })
+    }
+
+    /// Admit the environment's access to a member it adopted from a shared
+    /// pool, before the member's new identity has converged. `runtime_uid` is
+    /// the [`RuntimeMember::uid`] its binding recorded.
+    async fn bridge_adopted_member(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        runtime_uid: &str,
+    ) -> anyhow::Result<()>;
+
+    /// The environment's claim, when it is this exact claim and selects a
+    /// shared pool, with the runtime it holds.
+    async fn pool_born_claim(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        claim_uid: &str,
+    ) -> anyhow::Result<Option<PoolBornClaim>>;
+
+    /// Remove any bridge to the environment's runtime, then delete the
+    /// observed pool-born claim and its runtime, each only while it is the
+    /// one observed, and wait until the environment can claim again.
+    async fn withdraw_pool_born_claim(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        observed: &PoolBornClaim,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+}
+
+/// An environment's runtime over its life.
+#[async_trait]
+pub trait RuntimeLifecycle: Send + Sync {
+    /// Whether this driver can render `intent` at all, refusing with the
+    /// reason: an isolation it can't provide, or a deployment that lacks what
+    /// the intent needs.
+    fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()>;
+
+    /// Whether the runtime `intent` would run on is a managed one, or a
+    /// diagnostic one this deployment allows.
+    fn check_runtime_profile(&self, intent: &RenderingIntent) -> Result<(), String>;
+
+    /// The init data the runtime for `intent` is measured with, as this
+    /// driver renders it; `None` when that runtime isn't measured.
+    /// Confidential storage authorizes exactly these bytes before the runtime
+    /// is published.
+    fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>>;
+
+    /// Observe an environment's runtime as it stands now.
+    async fn probe(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeProbe>;
+
+    /// As [`Self::probe`], hinting the expected Sandbox/Pod name so drivers
+    /// can fetch Claim, Sandbox, and Pod in one parallel round trip.
+    async fn probe_known(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        known_member: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        let _ = known_member;
+        self.probe(placement, environment_id).await
+    }
+
+    /// Every runtime at a placement, as it stands now.
+    async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>>;
+
+    /// The environment's current members, and the one the backend recorded if
+    /// it still exists. Refuses an incomplete identity.
+    async fn members(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        known_member: &str,
+    ) -> anyhow::Result<Vec<Incarnation>>;
+
+    /// Ask for the claim's runtime to scale down: its Pod goes and its volume
+    /// stays, which is a stop (agent-sandbox's `operatingMode: Suspended`). It is
+    /// not the `suspended` state, where a `standard` VM pauses in its running Pod.
+    /// This is not evidence it has scaled down.
+    async fn scale_down(&self, claim: &ClaimRef) -> anyhow::Result<()>;
+
+    /// Wait until the claim's runtime is scaled down and every one of `previous`
+    /// and any replacement is gone. The result is what `scale_up` requires.
+    async fn wait_scaled_down(
+        &self,
+        claim: &ClaimRef,
+        known_member: &str,
+        previous: &[Incarnation],
+        timeout: Duration,
+    ) -> anyhow::Result<ScaledDownRuntime>;
+
+    /// Converge the runtime's identity for the claim's generation.
+    async fn reconcile_identity(&self, claim: &ClaimRef) -> anyhow::Result<()>;
+
+    /// Start the exact runtime whose scale-down was observed.
+    async fn scale_up(
+        &self,
+        claim: &ClaimRef,
+        suspended: &ScaledDownRuntime,
+        support_image: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Wait until the environment's runtime reports ready.
+    async fn wait_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+
+    /// Whether a placement still exists at all.
+    async fn placement_exists(&self, placement: &Placement) -> anyhow::Result<bool>;
+
+    /// Remove the environment's runtime and storage, and wait until they have
+    /// gone.
+    async fn tear_down(
+        &self,
+        placement: &Placement,
+        teardown: &RuntimeTeardown<'_>,
+    ) -> anyhow::Result<()>;
+
+    /// The incarnation the environment's claim currently points at, if it
+    /// exists.
+    async fn current_member(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Incarnation>>;
+
+    /// The name the environment's current runtime has or will have. One read
+    /// fewer than [`current_member`](Self::current_member), and it doesn't
+    /// require the runtime to exist.
+    async fn member_name(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<String>;
+
+    /// The incarnation holding this name now, if any, whoever controls it.
+    async fn member_named(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+    ) -> anyhow::Result<Option<Incarnation>>;
+
+    /// Ask for the environment's runtime to scale down, for a caller that holds
+    /// no claim: the runtime is the one its claim's status names now, so unlike
+    /// [`scale_down`](Self::scale_down) this doesn't fence on the claim's identity.
+    /// This is not evidence it has scaled down.
+    async fn scale_down_current(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Ask for the environment's runtime to run again, re-pinned to
+    /// `support_image`. The counterpart of
+    /// [`scale_down_current`](Self::scale_down_current), found the same way.
+    async fn scale_up_current(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        support_image: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Replace exactly this incarnation, re-pinned to `support_image`. It never
+    /// touches a newer one.
+    async fn replace_member(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        member: &Incarnation,
+        support_image: &str,
+    ) -> anyhow::Result<MemberReplacement>;
+
+    /// Wait until a ready incarnation other than `previous` has taken its name.
+    async fn wait_replacement(
+        &self,
+        placement: &Placement,
+        previous: &Incarnation,
+        timeout: Duration,
+    ) -> anyhow::Result<Incarnation>;
+
+    /// The environment's incarnation that has ended and that a retry must
+    /// replace. A healthy or still-starting one is never returned.
+    async fn terminal_member(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Incarnation>>;
+
+    /// Publish the measured confidential runtime `intent` describes, so that
+    /// the incarnation replacing `member_name` runs it. `authorized` is the
+    /// SHA-256 of the init data confidential storage authorized for it: the
+    /// driver refuses, before writing anything, a runtime whose own init data
+    /// differs. Returns what
+    /// [`wait_measured_runtime`](Self::wait_measured_runtime) waits to see.
+    async fn publish_measured_runtime(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        member_name: &str,
+        intent: &RenderingIntent,
+        authorized: &[u8; 32],
+    ) -> anyhow::Result<String>;
+
+    /// Wait until this exact incarnation shows the published measured runtime:
+    /// the proof that its replacement will run it.
+    async fn wait_measured_runtime(
+        &self,
+        placement: &Placement,
+        member: &Incarnation,
+        measured: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+
+    /// Bring the claim's suspended runtime to `intent` before it resumes. It
+    /// never changes a running incarnation. With hosted egress on, a Sandbox
+    /// made before it moves to `intent`'s broker-mode render here (#4000). A measured runtime takes the
+    /// SHA-256 of its authorized init data, as
+    /// [`publish_measured_runtime`](Self::publish_measured_runtime) does; any
+    /// other takes none.
+    async fn refresh_bootstrap(
+        &self,
+        claim: &ClaimRef,
+        intent: &RenderingIntent,
+        suspended: &ScaledDownRuntime,
+        authorized: Option<&[u8; 32]>,
+    ) -> anyhow::Result<()>;
+}
+
+/// What the bind reads of an environment's runtime (#3628 PR 5a). Each method
+/// is one read, or one write of the bind's §5.6 enforcement; the bind's
+/// checks stay in orchestration and read what these return.
+#[async_trait]
+pub trait RuntimeObservations: Send + Sync {
+    /// Read the claim's chain once, without waiting. Every link's controller
+    /// reference is verified, or this fails.
+    async fn observe(&self, claim: &ClaimRef) -> anyhow::Result<RuntimeObservation>;
+
+    /// Like [`Self::observe`], when the adopted runtime's name is already known
+    /// so the driver can read Claim, Sandbox and Pod in a single parallel
+    /// round trip (#6790). Every link is still read live and verified.
+    async fn observe_known(
+        &self,
+        claim: &ClaimRef,
+        _runtime_name: &str,
+    ) -> anyhow::Result<RuntimeObservation> {
+        self.observe(claim).await
+    }
+
+    /// Read again the incarnation holding this name; `None` when it is gone.
+    async fn observe_member(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+    ) -> anyhow::Result<Option<MemberFacts>>;
+
+    /// The incarnation the environment's claim names now, through its runtime.
+    async fn current_member_facts(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<MemberFacts>;
+
+    /// The workspace volume the claim's runtime owns, found through what the
+    /// backend recorded.
+    async fn workspace_volume(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+    ) -> anyhow::Result<WorkspaceVolume>;
+
+    /// Return once the observed incarnation changed, polling only it every
+    /// `poll`, or once `fallback` elapses. A failed read counts as unchanged.
+    async fn wait_member_change(
+        &self,
+        placement: &Placement,
+        observation: &RuntimeObservation,
+        poll: Duration,
+        fallback: Duration,
+    );
+
+    /// Return on the first change to the claim after the observation, or once
+    /// `fallback` elapses.
+    async fn wait_claim_change(
+        &self,
+        placement: &Placement,
+        observation: &RuntimeObservation,
+        fallback: Duration,
+    );
+
+    /// Watches `claim` from `resource_version` until the controller populates
+    /// `status.sandbox.name`, then reads the adopted Sandbox and Pod in one
+    /// parallel round trip (#6790). Defaults to sleeping `fallback` and
+    /// returning `Ok(None)` for drivers without watch support.
+    async fn observe_after_adoption(
+        &self,
+        _claim: &ClaimRef,
+        _resource_version: Option<&str>,
+        fallback: Duration,
+    ) -> anyhow::Result<Option<RuntimeObservation>> {
+        tokio::time::sleep(fallback).await;
+        Ok(None)
+    }
+
+    /// Wait until the claim's chain, still exactly `chain`, has converged.
+    async fn wait_runtime_identity(
+        &self,
+        claim: &ClaimRef,
+        chain: &VerifiedChain,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+
+    /// Re-pin the environment's runtime to `support_image` (§5.6).
+    async fn repin_daemon_image(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        support_image: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Mark `runtime`, as the bind read it, as having held its workspace, so
+    /// no later incarnation creates its disks afresh (#5602). Nothing changes
+    /// for a runtime that never creates them, or once it is marked.
+    async fn mark_vm_state_existing(
+        &self,
+        placement: &Placement,
+        runtime: &RuntimeFacts,
+    ) -> anyhow::Result<()>;
+
+    /// Sets or clears `CODEWIRE_VM_RESTORE_GENERATION` on a `standard`
+    /// Sandbox's pod template (#6647). No-op on non-`standard` Sandboxes.
+    async fn set_vm_restore_generation(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()>;
+
+    /// Delete exactly this incarnation, only while it holds this UID (§5.6).
+    async fn delete_refused_member(
+        &self,
+        placement: &Placement,
+        member: &Incarnation,
+    ) -> anyhow::Result<()>;
+
+    /// When the workspace volume `probe` found was created, for the start
+    /// marks; `None` when there is none, it is not bound yet, or the volume
+    /// bound to that name belongs to another incarnation of the claim.
+    async fn volume_created_at(
+        &self,
+        placement: &Placement,
+        probe: &RuntimeProbe,
+    ) -> anyhow::Result<Option<k8s_openapi::jiff::Timestamp>>;
+}
+
+/// How the workspace-binding service learns who is calling and what it is
+/// (#3628 PR 5b, design §4). Each method is one review or one read; the
+/// service keeps §4's order and every decision. Between
+/// [`review_member_credential`](Self::review_member_credential) and
+/// [`attested_member`](Self::attested_member) it applies the namespace check
+/// and the per-member slot, so no request limit crosses this trait.
+#[async_trait]
+pub trait RuntimeAttestation: Send + Sync {
+    /// Authenticate an incarnation's credential for the binding audience: the
+    /// only authentication. The identity it returns can be built nowhere else.
+    async fn review_member_credential(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    >;
+
+    /// The incarnation the reviewed identity names, read by its namespace and
+    /// name; `None` when there is none. The caller compares its UID with the
+    /// reviewed one.
+    async fn attested_member(
+        &self,
+        identity: &codewire_server_core::pod_identity::VerifiedPodIdentity,
+    ) -> anyhow::Result<Option<MemberFacts>>;
+
+    /// Authenticate cw-egress calling `EgressService` (#4000): the egress-node
+    /// audience, cw-egress's service account, and a Pod in `namespace`. The
+    /// caller then reads cw-egress's node from its live Pod.
+    async fn review_egress_node(
+        &self,
+        headers: &axum::http::HeaderMap,
+        namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    >;
+
+    /// Authenticate the credential service reporting credential uses to
+    /// `SandboxAuditService` (#6189): the credential-service audience, its
+    /// service account, and a Pod in `namespace`. A runtime with no
+    /// TokenReview answers unavailable.
+    async fn review_credential_service(
+        &self,
+        _headers: &axum::http::HeaderMap,
+        _namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        Err(codewire_server_core::pod_identity::PodIdentityError::Unavailable)
+    }
+
+    /// Authenticate the coordinator reporting tailnet client access to
+    /// `SandboxAuditService` (#6189): the coordinator audience, its service
+    /// account, and a Pod in `namespace`. A runtime with no TokenReview
+    /// answers unavailable.
+    async fn review_coordinator(
+        &self,
+        _headers: &axum::http::HeaderMap,
+        _namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        Err(codewire_server_core::pod_identity::PodIdentityError::Unavailable)
+    }
+
+    /// Authenticate a guest's egress token that cw-egress forwarded: the
+    /// egress audience and the sandbox service account, in `namespace`.
+    async fn review_egress_guest(
+        &self,
+        token: &str,
+        namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    >;
+
+    /// The Pod of this name in `namespace`, any role; `None` when there is
+    /// none. The caller compares its UID.
+    async fn attested_pod(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<MemberFacts>>;
+
+    /// Every NetworkPolicy in `namespace`, with its name (#4000 P6 and #4964,
+    /// the egress lockdown's out-of-band check, which compares each one that
+    /// selects the guest).
+    async fn workspace_network_policies(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<Vec<NamedNetworkPolicy>>;
+
+    /// The NetworkPolicy the sandbox controller makes from a workspace
+    /// template of `isolation` for the Sandboxes whose template hash is
+    /// `template_ref_hash`, in the form [`Self::workspace_network_policies`]
+    /// reads it back. `None` when this deployment leaves workspace
+    /// NetworkPolicies to someone else.
+    fn rendered_template_network_policy(
+        &self,
+        isolation: Isolation,
+        template_ref_hash: &str,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>>;
+
+    /// The static cluster-owned `cw-direct-warm-pool` NetworkPolicy rendered
+    /// for broker-mode direct warm-pool Pods (#7060), in the form
+    /// [`Self::workspace_network_policies`] reads back.
+    fn rendered_direct_warm_pool_network_policy(
+        &self,
+        _isolation: Isolation,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
+        Ok(None)
+    }
+
+    /// The NetworkPolicy this runtime renders for the workspace of
+    /// `environment_id`: what [`Self::workspace_network_policies`] reads back
+    /// while nobody has changed it. `None` when this deployment leaves
+    /// workspace NetworkPolicies to someone else, so there is no rendering
+    /// to compare with.
+    fn rendered_workspace_network_policy(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        isolation: Isolation,
+        runtime_class: Option<&str>,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>>;
+
+    /// The bridge this runtime renders for an adopted warm member of
+    /// `environment_id` whose Sandbox UID the binding recorded (#2434), in
+    /// the form [`Self::workspace_network_policies`] reads it back. `None`
+    /// as for [`Self::rendered_workspace_network_policy`], or when no Sandbox
+    /// UID was recorded.
+    fn rendered_warm_member_bridge(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        isolation: Isolation,
+        sandbox_uid: &str,
+        runtime_class: Option<&str>,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>>;
+
+    /// The runtime of this name; `None` when there is none.
+    async fn attested_runtime(
+        &self,
+        placement: &Placement,
+        name: &str,
+    ) -> anyhow::Result<Option<RuntimeFacts>>;
+
+    /// The transport zone the incarnation's node is labelled with, if any.
+    async fn member_transport_zone(&self, member: &MemberFacts) -> anyhow::Result<Option<String>>;
+
+    /// The environment's direct-UDP endpoints; empty when it has none.
+    async fn direct_udp_endpoints(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> Vec<String>;
+}
+
+/// How a running environment changes size without losing its identity.
+#[async_trait]
+pub trait RuntimeResize: Send + Sync {
+    /// What the environment's current member runs, and whether it can change
+    /// CPU and memory without a restart.
+    async fn resize_state(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<ResizeState>;
+
+    /// Record the size the environment's next member should have.
+    async fn set_desired_size(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        cpu_millicores: i32,
+        memory_mb: i32,
+        disk_gb: i32,
+    ) -> anyhow::Result<()>;
+
+    /// Change this exact member's CPU and memory, and wait until it runs them.
+    /// It never restarts or replaces the member. A size the member's host can
+    /// never fit fails with [`PodResizeInfeasible`].
+    async fn resize_in_place(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        member_uid: &str,
+        cpu_millicores: i32,
+        memory_mb: i32,
+        timeout: Duration,
+    ) -> anyhow::Result<ResizeState>;
+
+    /// What a failed in-place resize left on this exact member, withdrawing a
+    /// request still pending. Sizes are `(cpu_millicores, memory_mb)`.
+    async fn settle_failed_resize(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        member_uid: &str,
+        previous: (i32, i32),
+        requested: (i32, i32),
+        timeout: Duration,
+    ) -> FailedLiveResize;
+}
+
+/// An environment's persistent volume, found through what the backend recorded
+/// and never by name alone.
+#[async_trait]
+pub trait RuntimeStorage: Send + Sync {
+    /// The volume as it is now. Fails if the environment has none.
+    async fn volume(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+    ) -> anyhow::Result<VolumeIdentity>;
+
+    /// The volume, if it can grow to this size. Writes nothing.
+    async fn check_volume_growth(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+        disk_gb: i32,
+    ) -> anyhow::Result<VolumeIdentity>;
+
+    /// Ask for the volume to grow to this size. This is not evidence it has.
+    async fn grow_volume(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+        disk_gb: i32,
+    ) -> anyhow::Result<()>;
+
+    /// Wait until the volume has grown, or until only a new member can finish
+    /// growing it. It never replaces the member itself.
+    async fn wait_volume_growth(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+        disk_gb: i32,
+        timeout: Duration,
+    ) -> anyhow::Result<VolumeGrowth>;
+
+    /// Wait until the volume has this capacity, for a new member that finishes
+    /// growing it.
+    async fn wait_volume_capacity(
+        &self,
+        placement: &Placement,
+        volume: &VolumeRef,
+        disk_gb: i32,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+}
+
+/// A disk snapshot's capture, step by step, each keyed by the snapshot's id so
+/// that a retry resumes it. A step that creates something runs under the
+/// caller's lock on the capture, which is why this is not one call.
+#[async_trait]
+pub trait RuntimeSnapshots: Send + Sync {
+    /// Take the raw snapshot of this volume, or find it. It records the volume's
+    /// mode. The volume must not be mounted, and must not be one only its guest
+    /// can read.
+    async fn snapshot_volume(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+        source: &VolumeIdentity,
+        source_mode: VolumeMode,
+        snapshot_class: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Take the kept snapshot of the cleared volume, or find it. It is the one
+    /// volume a snapshot keeps, so call this only after `clearing_progress`
+    /// returned `Succeeded` and `stop_clearing` returned: the driver can't check
+    /// either, and a snapshot of an uncleared volume would keep its sign-ins.
+    async fn keep_cleared_volume(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+        snapshot_class: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Wait until this snapshot is ready, and return its size.
+    async fn wait_snapshot(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+        stage: CaptureStage,
+        timeout: Duration,
+    ) -> anyhow::Result<String>;
+
+    /// The source volume's mode, as the raw snapshot recorded it.
+    async fn raw_snapshot_mode(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+    ) -> anyhow::Result<VolumeMode>;
+
+    /// Start clearing a restore of the raw snapshot, or find it started.
+    async fn start_clearing(
+        &self,
+        placement: &Placement,
+        opts: &ClearingOpts<'_>,
+    ) -> anyhow::Result<()>;
+
+    async fn clearing_progress(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+    ) -> anyhow::Result<ClearingProgress>;
+
+    /// Stop the clearing and wait until the volume is unmounted.
+    async fn stop_clearing(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+
+    /// Delete what a capture made, the kept snapshot only if asked. An error
+    /// never stops the rest, because the raw snapshot holds sign-ins whole.
+    async fn delete_capture(
+        &self,
+        placement: &Placement,
+        snapshot_id: &str,
+        kept: KeptSnapshot,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+}
+
+/// What a member shows of where and how it runs, for the trust report. Each
+/// fact is the driver's own reading, absent when it is unknown; what the
+/// runtime means is decided by the report, never here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberEvidence {
+    /// The runtime it runs under, as the driver names it.
+    pub runtime: Option<String>,
+    /// The host it was placed on.
+    pub host: Option<String>,
+    pub address: Option<String>,
+    pub zone: Option<String>,
+    pub region: Option<String>,
+    pub workspace_image: Option<String>,
+    pub workspace_image_id: Option<String>,
+    pub dind_image: Option<String>,
+    pub dind_image_id: Option<String>,
+    pub daemon_init_image: Option<String>,
+    pub daemon_init_image_id: Option<String>,
+}
+
+/// How a client reaches a running environment.
+#[async_trait]
+pub trait RuntimeAccess: Send + Sync {
+    /// The member's evidence for the trust report; `None` when the member
+    /// can't be read. A host that can't be read leaves only its facts absent.
+    async fn member_evidence(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+    ) -> Option<MemberEvidence>;
+
+    /// The address of the environment's current member.
+    async fn member_address(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<String>;
+
+    async fn ensure_access(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()>;
+
+    /// Fast path for a freshly created claim where no pre-existing Sandbox is
+    /// bound yet: renders directly as a create and uses the warm-pool cache's
+    /// direct-UDP port table when fresh (#6790).
+    async fn ensure_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.ensure_access(placement, intent).await
+    }
+
+    async fn delete_access(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Apply the environment's own NetworkPolicy again, as its access stack
+    /// renders it, when its bound Sandbox is whole broker and the policy
+    /// exists (#6070, the startup re-apply, `egress::reapply`). It never
+    /// makes a policy, and writes only one that differs.
+    async fn reapply_broker_policy(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<crate::egress::reapply::PolicyReapply>;
+
+    /// Wait until the environment answers a connection with a host key the
+    /// store accepts.
+    async fn wait_access_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<()>;
+
+    /// [`wait_access_ready`](Self::wait_access_ready), then in the same
+    /// connection a login and an SFTP exchange, retried until it all succeeds.
+    /// Returns the incarnation it proved, as [`Incarnation::uid`].
+    async fn prove_access(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<String>;
+
+    /// Like [`Self::prove_access`], woken immediately by
+    /// `host_key_notifications` and dialing `bound_pod_hint` directly when
+    /// available (#6790).
+    async fn prove_access_fast(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+        _host_key_notifications: Option<
+            std::sync::Arc<crate::workspace_binding::HostKeyNotifications>,
+        >,
+        _bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<BoundPodHint>>>,
+    ) -> anyhow::Result<String> {
+        self.prove_access(placement, environment_id, timeout, host_keys)
+            .await
+    }
+
+    /// One attempt at what a client does first: connect, check the host key
+    /// against the store, log in and exchange SFTP.
+    async fn ssh_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<()>;
+
+    async fn claim_readiness(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<ClaimReadiness>;
+
+    /// Start a command in the workspace of this exact member, without waiting
+    /// for it to exit. Once this returns, the command may already be running.
+    async fn start_exec(
+        &self,
+        placement: &Placement,
+        target: &ExecTarget<'_>,
+        command: &[String],
+        work_dir: &str,
+        env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<RuntimeExec>;
+
+    /// The last `tail_lines` of the workspace's output, with timestamps.
+    async fn workspace_logs(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        tail_lines: i64,
+    ) -> anyhow::Result<Vec<u8>>;
+
+    /// A `standard` member's runtime container log from the last `since`,
+    /// with timestamps and at most `limit_bytes`: where the runtime's pause
+    /// records are (#5529, [`crate::pause_records`]). On `standard` the
+    /// workspace container is the runtime's.
+    async fn runtime_log_since(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        since: Duration,
+        limit_bytes: i64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let _ = (placement, member_name, since, limit_bytes);
+        anyhow::bail!("this runtime keeps no pause records")
+    }
+
+    /// A stream to the SSH server of the environment's current runtime, proven
+    /// to be the one its bound claim controls.
+    async fn ssh_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream>;
+
+    /// A stream to the environment's daemon, unauthenticated: the caller
+    /// brings the credential. The runtime is found by name alone, so unlike
+    /// [`ssh_stream`](Self::ssh_stream) this can reach a replacement that has
+    /// taken the name since the caller last looked.
+    async fn daemon_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream>;
+}
+
+/// Everything orchestration needs from a runtime.
+pub trait RuntimeDriver:
+    RuntimePools
+    + RuntimeClaims
+    + RuntimeObservations
+    + RuntimeAttestation
+    + RuntimeLifecycle
+    + RuntimeResize
+    + RuntimeStorage
+    + RuntimeSnapshots
+    + RuntimeAccess
+{
+}
+
+impl<
+    T: RuntimePools
+        + RuntimeClaims
+        + RuntimeObservations
+        + RuntimeAttestation
+        + RuntimeLifecycle
+        + RuntimeResize
+        + RuntimeStorage
+        + RuntimeSnapshots
+        + RuntimeAccess,
+> RuntimeDriver for T
+{
+}
+
+pub(crate) async fn within_workspace_deadline<T>(
+    deadline: tokio::time::Instant,
+    future: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        tokio::time::Instant::now() < deadline,
+        "workspace lifecycle observation timed out"
+    );
+    let result = tokio::time::timeout_at(deadline, future)
+        .await
+        .map_err(|_| anyhow::anyhow!("workspace lifecycle observation timed out"))??;
+    // A future that becomes ready after monopolizing its poll cannot turn a
+    // late observation into timely completion.
+    anyhow::ensure!(
+        tokio::time::Instant::now() < deadline,
+        "workspace lifecycle observation timed out"
+    );
+    Ok(result)
+}

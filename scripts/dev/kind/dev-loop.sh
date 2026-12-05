@@ -126,7 +126,7 @@ ensure_review_origin() {
 # - dind: Docker Hub's official image, pulled by its index digest alone.
 RUNTIME_IMAGES=(
   'workspace crates/codewire-workspace-image/src/pin.rs PUBLIC_IMAGE ^ghcr\.io/codewiresh/([a-z0-9-]+)@(sha256:[0-9a-f]{64})$ ghcr.io/codewiresh/\1@\2'
-  'dind crates/codewire-orchestration/src/sandbox/template/mod.rs DEFAULT_DIND_IMAGE ^docker\.io/library/docker:[0-9]+\.[0-9]+\.[0-9]+-dind@(sha256:[0-9a-f]{64})$ docker.io/library/docker@\1'
+  'dind crates/codewire-orchestration-core/src/sandbox/template/mod.rs DEFAULT_DIND_IMAGE ^docker\.io/library/docker:[0-9]+\.[0-9]+\.[0-9]+-dind@(sha256:[0-9a-f]{64})$ docker.io/library/docker@\1'
 )
 
 # Print "<name> <reference> <source>" for every row, or fail closed when a

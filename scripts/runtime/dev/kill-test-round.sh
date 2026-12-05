@@ -64,7 +64,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 IMAGE="$(sed -n 's/^pub const PUBLIC_IMAGE: &str = "\(.*\)";$/\1/p' "$ROOT/crates/codewire-workspace-image/src/pin.rs")"
 readonly IMAGE
 # The product's DinD image, as its template pins it.
-DIND_IMAGE="$(sed -n 's/^pub const DEFAULT_DIND_IMAGE: &str = "\(.*\)";$/\1/p' "$ROOT/crates/codewire-orchestration/src/sandbox/template/mod.rs")"
+DIND_IMAGE="$(sed -n 's/^pub const DEFAULT_DIND_IMAGE: &str = "\(.*\)";$/\1/p' "$ROOT/crates/codewire-orchestration-core/src/sandbox/template/mod.rs")"
 readonly DIND_IMAGE
 readonly TEST_NAME=cw-kill-test
 

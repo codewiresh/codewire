@@ -15,6 +15,7 @@ from .mesh import (
 PERMANENT_RAW_POLICY_REL = "scripts/checks/contracts/permanent-raw-surface-policy.json"
 PERMANENT_RAW_SERVICE_ROOTS = (
     "crates/codewire-orchestration",
+    "crates/codewire-orchestration-core",
     "crates/codewire-billing",
     "crates/codewire-idp",
     "crates/codewire-coordinator",

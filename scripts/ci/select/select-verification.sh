@@ -258,7 +258,7 @@ ci_script_test_input() {
     libs/gen-go/codewire/internal/v1/internalv1connect/coordinate.connect.go|\
     tests/contract/go.mod|tests/contract/billing/*|\
     crates/codewire-workspace-image/src/pin.rs|\
-    crates/codewire-orchestration/src/sandbox/template/mod.rs|\
+    crates/codewire-orchestration-core/src/sandbox/template/mod.rs|\
     crates/codewire-cw-release/src/local_runtime.rs|\
     crates/codewire-local-vmm/src/artifact.rs|crates/codewire-local-vmm/src/cw_runtime.rs|\
     crates/codewire-local-vmm/src/darwin/mod.rs|crates/codewire-local-vmm/src/runtime_install.rs|\
@@ -339,8 +339,8 @@ kind_tool_test_input() {
     apps/dashboard/e2e/*|\
     crates/codewire-client/examples/*|\
     crates/codewire-orchestration/src/bin/*|\
-    crates/codewire-orchestration/src/sandbox/template/workspace.rs|\
-    crates/codewire-orchestration/src/worker/credential_relay/epoch.rs|\
+    crates/codewire-orchestration-core/src/sandbox/template/workspace.rs|\
+    crates/codewire-orchestration-core/src/worker/credential_relay/epoch.rs|\
     crates/codewire-credential-service/src/runtime/kind/*|\
     crates/codewire-daemon/src/config.rs|\
     crates/codewire-daemon-proto/src/lib.rs|\
@@ -1461,6 +1461,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire_client
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
+        select_token rust_pkg_codewire_orchestration_core
         select_token rust_pkg_codewire_proto
         select_token transport
         select_token transport_pkg_codewire_local_vmm
@@ -1476,6 +1477,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire_client
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
+        select_token rust_pkg_codewire_orchestration_core
         select_token rust_pkg_codewire_proto
         select_token web
         recognized=true
@@ -1489,6 +1491,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire_client
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
+        select_token rust_pkg_codewire_orchestration_core
         select_token rust_pkg_codewire_project_proto
         select_token rust_pkg_codewire_proto
         select_token transport
@@ -1742,7 +1745,7 @@ if [ "$event_selected" = false ]; then
       packages/codewire-types/*)
         # Deletion-only tombstone; the earlier OpenAPI case rejects revival.
         ;;
-      crates/codewire-orchestration/src/worker/setup.rs)
+      crates/codewire-orchestration-core/src/worker/setup.rs)
         # The dashboard's setup_progress tests include_str! this file to
         # hold setup-progress.js's step list to the phases it writes (#3772).
         # No path dependency links them, so name the dashboard tests here.
@@ -1829,6 +1832,7 @@ if [ "$event_selected" = false ]; then
           select_token rust_pkg_codewire_workspace_image
           select_token rust_pkg_codewire_server_core
           select_token rust_pkg_codewire_orchestration
+          select_token rust_pkg_codewire_orchestration_core
           select_token rust_pkg_codewire_dashboard_web
           select_token rust_pkg_codewire_cli
           ;;
@@ -1945,7 +1949,7 @@ if [ "$event_selected" = false ]; then
         select_token service_integration
         select_token service_billing
         ;;
-      crates/codewire-orchestration/*)
+      crates/codewire-orchestration/*|crates/codewire-orchestration-core/*)
         select_token service_integration
         select_token service_orchestration
         ;;
@@ -1958,6 +1962,7 @@ if [ "$event_selected" = false ]; then
         select_token rust
         select_token rust_pkg_codewire_credential_broker
         select_token rust_pkg_codewire_orchestration
+        select_token rust_pkg_codewire_orchestration_core
         select_token rust_pkg_codewire_platform_credentials
         select_token database
         select_token service_integration
@@ -2079,9 +2084,9 @@ if [ "$event_selected" = false ]; then
       crates/codewire-protected-store/src/secret_envelope.rs|\
       crates/codewire-protected-store/src/lib.rs|\
       crates/codewire-protected-store/Cargo.toml|\
-      crates/codewire-orchestration/src/worker/postgres_secrets.rs|\
-      crates/codewire-orchestration/src/worker/postgres_secrets/*|\
-      crates/codewire-orchestration/src/worker/tenant_secret_teardown.rs|\
+      crates/codewire-orchestration-core/src/worker/postgres_secrets.rs|\
+      crates/codewire-orchestration-core/src/worker/postgres_secrets/*|\
+      crates/codewire-orchestration-core/src/worker/tenant_secret_teardown.rs|\
       crates/codewire-orchestration/src/api/secrets.rs|\
       crates/codewire-orchestration/src/api/secret_projects.rs|\
       crates/codewire-orchestration/src/access_profiles.rs|\
@@ -2090,18 +2095,18 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration/tests/access_profiles_support/*|\
       crates/codewire-orchestration/tests/access_profiles_timeout/*|\
       crates/codewire-orchestration/tests/access_profiles_destroy/*|\
-      crates/codewire-orchestration/src/lifecycle/mod.rs|\
-      crates/codewire-orchestration/src/credentials.rs|\
+      crates/codewire-orchestration-core/src/lifecycle/mod.rs|\
+      crates/codewire-orchestration-core/src/credentials.rs|\
       crates/codewire-orchestration/src/connect/credentials.rs|\
       crates/codewire-orchestration/tests/credentials.rs|\
       crates/codewire-orchestration/tests/credentials_support/*|\
       crates/codewire-billing/src/subscription_migration.rs|\
-      crates/codewire-orchestration/src/identity/mint/store.rs|\
-      crates/codewire-orchestration/src/worker/identity_mints.rs|\
+      crates/codewire-orchestration-core/src/identity/mint/store.rs|\
+      crates/codewire-orchestration-core/src/worker/identity_mints.rs|\
       crates/codewire-orchestration/src/api/identity.rs|\
       crates/codewire-orchestration/src/api/identity/*|\
-      crates/codewire-orchestration/src/audit.rs|\
-      crates/codewire-orchestration/src/audit/*|\
+      crates/codewire-orchestration-core/src/audit.rs|\
+      crates/codewire-orchestration-core/src/audit/*|\
       crates/codewire-orchestration/src/audit_reports.rs|\
       crates/codewire-orchestration/src/audit_reports/*)
         # Store/teardown and restricted public-profile tests need PostgreSQL;
@@ -2120,7 +2125,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-billing/src/credit_purchase.rs|\
       crates/codewire-billing/src/credit_purchase/*|\
       crates/codewire-billing/src/catalog_admin.rs|\
-      crates/codewire-orchestration/src/worker/credit_stop.rs|\
+      crates/codewire-orchestration-core/src/worker/credit_stop.rs|\
       crates/codewire-orchestration/src/api/create.rs|\
       crates/codewire-orchestration/src/api/feedback.rs|\
       crates/codewire-orchestration/src/api/live.rs|\
@@ -2131,45 +2136,50 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration/src/api/host_session.rs|\
       crates/codewire-orchestration/src/api/host_operations.rs|\
       crates/codewire-orchestration/src/api/host_operations/*|\
+      crates/codewire-orchestration-core/src/host_operations.rs|\
       crates/codewire-orchestration/src/api/host_placement.rs|\
       crates/codewire-orchestration/src/api/host_placement/*|\
       crates/codewire-orchestration/src/connect/host_agent.rs|\
       crates/codewire-orchestration/src/connect/host_agent/*|\
       crates/codewire-orchestration/src/api/host_operation_signals.rs|\
       crates/codewire-orchestration/src/api/network_policies.rs|\
+      crates/codewire-orchestration-core/src/network_policies.rs|\
       crates/codewire-orchestration/src/api/tailscale_connections.rs|\
-      crates/codewire-orchestration/src/egress/assignment.rs|\
-      crates/codewire-orchestration/src/egress/front_door_hosts.rs|\
+      crates/codewire-orchestration-core/src/tailscale_connections.rs|\
+      crates/codewire-orchestration-core/src/egress/assignment.rs|\
+      crates/codewire-orchestration-core/src/egress/front_door_hosts.rs|\
       crates/codewire-orchestration/src/api/presets.rs|\
       crates/codewire-orchestration/src/api/snapshots.rs|\
-      crates/codewire-orchestration/src/confidential_storage.rs|\
-      crates/codewire-orchestration/src/worker/abandoned_leases.rs|\
-      crates/codewire-orchestration/src/worker/activity_authority.rs|\
-      crates/codewire-orchestration/src/worker/activity_authority/*|\
-      crates/codewire-orchestration/src/worker/host_lifecycle.rs|\
-      crates/codewire-orchestration/src/worker/host_lifecycle/*|\
-      crates/codewire-orchestration/src/worker/confidential_slots.rs|\
-      crates/codewire-orchestration/src/worker/setup_lease.rs|\
-      crates/codewire-orchestration/src/worker/setup_lease/*|\
-      crates/codewire-orchestration/src/worker/snapshots.rs|\
+      crates/codewire-orchestration-core/src/confidential_storage.rs|\
+      crates/codewire-orchestration-core/src/worker/abandoned_leases.rs|\
+      crates/codewire-orchestration/src/api/abandoned_leases.rs|\
+      crates/codewire-orchestration/src/api/audit_read.rs|\
+      crates/codewire-orchestration-core/src/worker/activity_authority.rs|\
+      crates/codewire-orchestration-core/src/worker/activity_authority/*|\
+      crates/codewire-orchestration-core/src/worker/host_lifecycle.rs|\
+      crates/codewire-orchestration-core/src/worker/host_lifecycle/*|\
+      crates/codewire-orchestration-core/src/worker/confidential_slots.rs|\
+      crates/codewire-orchestration-core/src/worker/setup_lease.rs|\
+      crates/codewire-orchestration-core/src/worker/setup_lease/*|\
+      crates/codewire-orchestration-core/src/worker/snapshots.rs|\
       crates/codewire-orchestration/src/api/cw_runtime/owner.rs|\
       crates/codewire-orchestration/src/api/cw_runtime/setup_owner_tests.rs|\
       crates/codewire-orchestration/src/api/environment_daemon/session_mutation/tests.rs|\
       crates/codewire-orchestration/src/api/environment_resize.rs|\
       crates/codewire-orchestration/src/api/platform_agents/journal.rs|\
       crates/codewire-orchestration/src/connect/mesh_authorization.rs|\
-      crates/codewire-orchestration/src/worker/lifecycle.rs|\
-      crates/codewire-orchestration/src/worker/setup/post_start.rs|\
-      crates/codewire-orchestration/src/worker/setup/post_start_tests.rs|\
-      crates/codewire-orchestration/src/workspace_binding/store.rs|\
-      crates/codewire-orchestration/src/workspace_binding/bound_secrets.rs|\
-      crates/codewire-orchestration/src/workspace_binding/bound_secrets/*|\
-      crates/codewire-orchestration/src/worker/workspace_binding.rs|\
-      crates/codewire-orchestration/src/sandbox/client.rs|\
-      crates/codewire-orchestration/src/sandbox/warm_pool.rs|\
-      crates/codewire-orchestration/src/sandbox/template.rs|\
-      crates/codewire-orchestration/src/sandbox/template/*|\
-      crates/codewire-orchestration/src/runtime/*|\
+      crates/codewire-orchestration-core/src/worker/lifecycle.rs|\
+      crates/codewire-orchestration-core/src/worker/setup/post_start.rs|\
+      crates/codewire-orchestration-core/src/worker/setup/post_start_tests.rs|\
+      crates/codewire-orchestration-core/src/workspace_binding/store.rs|\
+      crates/codewire-orchestration-core/src/workspace_binding/bound_secrets.rs|\
+      crates/codewire-orchestration-core/src/workspace_binding/bound_secrets/*|\
+      crates/codewire-orchestration-core/src/worker/workspace_binding.rs|\
+      crates/codewire-orchestration-core/src/sandbox/client.rs|\
+      crates/codewire-orchestration-core/src/sandbox/warm_pool.rs|\
+      crates/codewire-orchestration-core/src/sandbox/template.rs|\
+      crates/codewire-orchestration-core/src/sandbox/template/*|\
+      crates/codewire-orchestration-core/src/runtime/*|\
       crates/codewire-orchestration/tests/environment_external_cleanup.rs|\
       crates/codewire-orchestration/tests/environment_sources.rs)
         # The workspace binding, its Sandbox reads and the pool rendering it
@@ -2452,8 +2462,8 @@ if [ "$event_selected" = false ]; then
     esac
 
     case "$path" in
-      crates/codewire-orchestration/src/temporal*|\
-      crates/codewire-orchestration/src/worker/*|\
+      crates/codewire-orchestration-core/src/temporal*|\
+      crates/codewire-orchestration-core/src/worker/*|\
       crates/codewire-protected-store/src/secret_envelope.rs|\
       crates/codewire-protected-store/src/lib.rs|\
       crates/codewire-protected-store/Cargo.toml|\
@@ -2999,9 +3009,9 @@ if [ "$event_selected" = false ]; then
         select_token policy
         recognized=true
         ;;
-      crates/codewire-orchestration/src/sandbox/mod.rs|\
-      crates/codewire-orchestration/src/sandbox/template.rs|\
-      crates/codewire-orchestration/src/sandbox/template/*)
+      crates/codewire-orchestration-core/src/sandbox/mod.rs|\
+      crates/codewire-orchestration-core/src/sandbox/template.rs|\
+      crates/codewire-orchestration-core/src/sandbox/template/*)
         select_token edge_kind
         recognized=true
         ;;

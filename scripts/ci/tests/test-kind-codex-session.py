@@ -726,7 +726,7 @@ class AcceptanceTests(unittest.TestCase):
             driver.bounded_unauthorized(time.monotonic() - 1)
 
     def test_epoch_bound_matches_production_relay(self):
-        relay = SOURCE.parents[4] / "crates/codewire-orchestration/src/worker/credential_relay/epoch.rs"
+        relay = SOURCE.parents[4] / "crates/codewire-orchestration-core/src/worker/credential_relay/epoch.rs"
         self.assertIn("const EPOCH_MAX_LIFETIME: Duration = Duration::from_secs(600);",
                       relay.read_text())
         self.assertEqual(driver.HOSTED_EPOCH_MAX_LIFETIME, 600.0)

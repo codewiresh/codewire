@@ -106,6 +106,7 @@ NON_CLI_EXCLUDED_CRATES = (
     "crates/codewire-kvm-device-plugin",
     "crates/codewire-oidc",
     "crates/codewire-orchestration",
+    "crates/codewire-orchestration-core",
     "crates/codewire-types",
     "crates/codewire-udp-relay",
     "crates/codewire-workspace-hack",

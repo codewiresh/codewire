@@ -1293,8 +1293,8 @@ WARM_BRIDGE_FIXTURE_DIR = "crates/codewire-orchestration/tests/fixtures/sandbox"
 WARM_BRIDGE_FIXTURES = {
     "daemon": f"{WARM_BRIDGE_FIXTURE_DIR}/warm-member-bridge-daemon-networkpolicy.golden.json",
 }
-WARM_BRIDGE_RENDERER = "crates/codewire-orchestration/src/sandbox/template/network.rs"
-WARM_BRIDGE_NAMING = "crates/codewire-orchestration/src/sandbox/template/naming.rs"
+WARM_BRIDGE_RENDERER = "crates/codewire-orchestration-core/src/sandbox/template/network.rs"
+WARM_BRIDGE_NAMING = "crates/codewire-orchestration-core/src/sandbox/template/naming.rs"
 AGENTS_LABEL_PREFIX = "agents.x-k8s.io/"
 SANDBOX_UID_LABEL = "agents.x-k8s.io/sandbox-uid"
 CANONICAL_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"

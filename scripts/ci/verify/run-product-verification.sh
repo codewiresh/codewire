@@ -1650,7 +1650,7 @@ run_rust() {
     scripts/ci/tests/test-admin-proto-boundary.sh --cli-dependencies
   fi
   if shard_stage checks && { selected rust_workspace || selected rust_pkg_codewire_protected_store \
-      || selected rust_pkg_codewire_orchestration; }; then
+      || selected rust_pkg_codewire_orchestration || selected rust_pkg_codewire_orchestration_core; }; then
     scripts/ci/tests/test-openbao-only-secret-authority.sh --production-features
   fi
   if selected rust_workspace || selected rust_pkg_codewire_protected_store; then
@@ -1673,7 +1673,7 @@ run_rust() {
       -p codewire-credential-broker --no-default-features --features platform --all-targets
   fi
   if selected rust_workspace || selected rust_pkg_codewire_server_core \
-      || selected rust_pkg_codewire_orchestration; then
+      || selected rust_pkg_codewire_orchestration || selected rust_pkg_codewire_orchestration_core; then
     # The shared projected-Pod verifier is opt-in. Exercise its real feature
     # and focused identity tests without depending on workspace unification.
     if shard_stage checks; then

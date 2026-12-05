@@ -225,11 +225,11 @@ if retired_dind="$(git grep -nF 'ghcr.io/codewiresh/dind' -- \
 fi
 
 for assertion in \
-  "crates/codewire-orchestration/src/sandbox/mod.rs:runtime_images::configured().workspace_image()" \
-  "crates/codewire-orchestration/src/sandbox/runtime_images.rs:workspace_image::image_at(workspace_repository)" \
+  "crates/codewire-orchestration-core/src/sandbox/mod.rs:runtime_images::configured().workspace_image()" \
+  "crates/codewire-orchestration-core/src/sandbox/runtime_images.rs:workspace_image::image_at(workspace_repository)" \
   "$runtime_defaults:pub const PUBLIC_WORKSPACE_IMAGE: &str = codewire_workspace_image::PUBLIC_IMAGE;" \
   "crates/codewire-cli/src/commands/collaboration.rs:codewire_workspace_image::PUBLIC_IMAGE" \
-  "crates/codewire-orchestration/src/sandbox/template/mod.rs:$dind_image"; do
+  "crates/codewire-orchestration-core/src/sandbox/template/mod.rs:$dind_image"; do
   path="${assertion%%:*}"
   expected="${assertion#*:}"
   if ! grep -Fq "$expected" "$path"; then
