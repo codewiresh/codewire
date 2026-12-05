@@ -1195,11 +1195,8 @@ async fn run_attach_session<S>(
     let mut refresh_due = true;
     let mut refresh = tokio::time::interval(Duration::from_millis(10));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // New output wakes the attachment at once; the interval stays as the
-    // fallback and still notices state changes. Without this a keystroke's
-    // echo waited for the next tick, about 10 ms (#3827). A session whose
-    // handle is replaced ends the watch, and the interval alone remains.
-    let mut output_grew = engine.watch_output(&session_id).ok();
+    // New output or OSC 7501 status updates wake the attachment (#3827, #7039).
+    let mut signals = attach_signals::AttachSignals::new(&engine, &session_id);
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + ATTACH_SESSION_HEARTBEAT_INTERVAL,
         ATTACH_SESSION_HEARTBEAT_INTERVAL,
@@ -1392,7 +1389,9 @@ async fn run_attach_session<S>(
                     // Restart retains a session ID. A fresh live record can
                     // supersede a terminal observation while replay is pending.
                     terminal_status = None;
-                    if !refresh_due && pending_status.is_none() && last_status.as_ref() != Some(&status) {
+                    if pending_status.is_none()
+                        && attach_signals::should_emit_live_status(refresh_due, last_status.as_ref(), &status)
+                    {
                         pending_status = Some(status);
                     }
                 }
@@ -1406,11 +1405,8 @@ async fn run_attach_session<S>(
                 }
             }
             _ = refresh.tick(), if pending_gap.is_none() && chunks.is_empty() && read.is_none() && pending_status.is_none() && !terminal_ready => refresh_due = true,
-            grew = async { output_grew.as_mut().expect("watched").changed().await }, if output_grew.is_some() && pending_gap.is_none() && chunks.is_empty() && read.is_none() && pending_status.is_none() && !terminal_ready => {
-                match grew {
-                    Ok(()) => refresh_due = true,
-                    Err(_) => output_grew = None,
-                }
+            changed = signals.changed(), if signals.is_active() && pending_gap.is_none() && chunks.is_empty() && read.is_none() && pending_status.is_none() && !terminal_ready => {
+                refresh_due |= changed;
             }
         }
     }
@@ -1559,6 +1555,7 @@ fn validate_timestamp(timestamp: Option<&prost_types::Timestamp>) -> Result<(), 
 }
 
 mod attach_resize;
+mod attach_signals;
 
 #[cfg(test)]
 mod unattended_tests;

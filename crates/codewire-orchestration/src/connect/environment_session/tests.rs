@@ -75,3 +75,63 @@ fn agent_turn_observer_handles_legacy_stderr_until_v1_stdout_is_seen() {
     assert!(!observer.observe(stderr, done.as_bytes()));
     assert_eq!(observer.state, Some(ObservedAgentTurnState::Working));
 }
+
+#[test]
+fn session_status_observer_notifies_on_osc7501_transitions_and_ignores_duplicates() {
+    let mut observer = crate::api::live::SessionStatusObserver::default();
+    let make_status = |state: v1::SessionLifecycleState,
+                       program_status: Option<v1::SessionProgramStatus>| {
+        v1::SessionStatus {
+            session_id: "session-1".into(),
+            state: state as i32,
+            exit_code: None,
+            output_end_offset: 0,
+            output_start_offset: 0,
+            message: String::new(),
+            input_end_offset: None,
+            program_status,
+        }
+    };
+    let program =
+        |state: v1::ProgramStatusState, msg: &str, with_ts: bool| v1::SessionProgramStatus {
+            state: state as i32,
+            app: "claude".into(),
+            kind: String::new(),
+            title: "Walk7039".into(),
+            message: msg.into(),
+            updated_at: with_ts.then(Default::default),
+        };
+
+    assert!(!observer.has_observed());
+    // Initial status establishes baseline without firing a redundant notice.
+    assert!(!observer.observe(&make_status(v1::SessionLifecycleState::Running, None)));
+    assert!(observer.has_observed());
+
+    // Transitioning to Working fires.
+    assert!(observer.observe(&make_status(
+        v1::SessionLifecycleState::Running,
+        Some(program(
+            v1::ProgramStatusState::Working,
+            "Running tests",
+            false
+        )),
+    )));
+    // Heartbeat with identical semantic fields and changed timestamp does not fire.
+    assert!(!observer.observe(&make_status(
+        v1::SessionLifecycleState::Running,
+        Some(program(
+            v1::ProgramStatusState::Working,
+            "Running tests",
+            true
+        )),
+    )));
+    // Transitioning to Blocked fires.
+    assert!(observer.observe(&make_status(
+        v1::SessionLifecycleState::Running,
+        Some(program(v1::ProgramStatusState::Blocked, "Approve?", true)),
+    )));
+    // Clearing program status fires.
+    assert!(observer.observe(&make_status(v1::SessionLifecycleState::Running, None)));
+    // Process exit fires.
+    assert!(observer.observe(&make_status(v1::SessionLifecycleState::Exited, None)));
+}

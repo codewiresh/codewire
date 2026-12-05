@@ -175,7 +175,7 @@ struct SessionHandle {
     /// Woken when a reader moves or leaves.
     reader_moved: tokio::sync::Notify,
     /// Streaming OSC 7501 Program Status Protocol tracker for PTY output (#7039).
-    osc7501: Mutex<osc7501::Osc7501Tracker>,
+    osc7501: osc7501::Osc7501State,
     /// Verified OSC 7577 Program Resume Protocol tracker for PTY output (#7039).
     osc7577: Mutex<osc7577::Osc7577Tracker>,
 }
@@ -200,7 +200,7 @@ impl SessionHandle {
             input_streams: input_streams::InputStreams::default(),
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
-            osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
+            osc7501: osc7501::Osc7501State::default(),
             osc7577: Mutex::new(osc7577::Osc7577Tracker::default()),
         })
     }
@@ -208,7 +208,7 @@ impl SessionHandle {
     fn record(&self, metadata: &PersistedSession) -> v1::SessionRecord {
         let mut record = metadata.to_record();
         if lifecycle_state(record.state) == v1::SessionLifecycleState::Running {
-            record.program_status = lock(&self.osc7501).active_status();
+            record.program_status = self.osc7501.active_status();
         }
         record
     }
@@ -4603,7 +4603,7 @@ async fn capture_pty_output(
     pty_control: std_mpsc::Sender<PtyRuntimeControl>,
 ) -> Result<(), SessionError> {
     while let Some(data) = output.recv().await {
-        let osc = lock(&handle.osc7501).feed(&data);
+        let osc = handle.osc7501.feed(&data);
         for reply_bytes in osc.probe_replies {
             let (reply, rx) = oneshot::channel();
             if pty_control
@@ -4637,7 +4637,7 @@ async fn capture_pty_output(
         }
         append_output(&root, &handle, v1::SessionOutputStream::Pty, &data).await?;
     }
-    lock(&handle.osc7501).clear_all();
+    handle.osc7501.clear_all();
     lock(&handle.osc7577).disarm();
     match reader_task.await {
         Ok(Ok(())) => Ok(()),
@@ -6327,7 +6327,7 @@ mod tests {
             input_streams: input_streams::InputStreams::default(),
             readers: Mutex::new(readers::Readers::default()),
             reader_moved: tokio::sync::Notify::new(),
-            osc7501: Mutex::new(osc7501::Osc7501Tracker::default()),
+            osc7501: osc7501::Osc7501State::default(),
             osc7577: Mutex::new(osc7577::Osc7577Tracker::default()),
         }
     }

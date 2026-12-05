@@ -31,6 +31,7 @@ use crate::api::environment_daemon::{
     EnvironmentDaemonSessionAttachment, attach_environment_daemon_session_core,
     get_environment_daemon_session_core,
 };
+use crate::api::live::{SessionStatusObserver, notify_session_changed};
 use crate::api::proxy::resolve_running_sandbox_target;
 use crate::api::socket_fence::{SocketAdmission, SocketRevoked, revoked_close, site};
 use crate::api::socket_keepalive::{ping, pings};
@@ -293,14 +294,26 @@ pub(super) async fn websocket(
             let start_offset = coordinates.output_offset;
             let started = Instant::now();
             let stats = std::sync::Mutex::new(RelayStats::default());
+            let (status_changed_tx, mut status_changed_rx) = mpsc::channel::<()>(1);
+            let notify_pool = state.pool.clone();
+            let notify_org = org_id.clone();
+            let notify_env = env_id.clone();
+            tokio::spawn(async move {
+                while status_changed_rx.recv().await.is_some() {
+                    notify_session_changed(&notify_pool, &notify_org, &notify_env).await;
+                }
+            });
             let end = tokio::select! {
                 end = relay(
                     &mut browser_output,
                     &mut browser_input,
                     input,
                     output,
-                    coordinates,
-                    IO_TIMEOUT,
+                    RelayOptions {
+                        coordinates,
+                        io_timeout: IO_TIMEOUT,
+                        status_changed: Some(status_changed_tx),
+                    },
                     &stats,
                 ) => end,
                 () = restart => End::Restarting,
@@ -616,13 +629,18 @@ struct PendingInput {
     deadline: Instant,
 }
 
+struct RelayOptions {
+    coordinates: Coordinates,
+    io_timeout: Duration,
+    status_changed: Option<mpsc::Sender<()>>,
+}
+
 async fn relay<Tx, Rx, Output, E>(
     browser_output: &mut Tx,
     browser_input: &mut Rx,
     input: mpsc::Sender<v1::SessionAttachMessage>,
     output: Output,
-    coordinates: Coordinates,
-    io_timeout: Duration,
+    options: RelayOptions,
     stats: &std::sync::Mutex<RelayStats>,
 ) -> End
 where
@@ -630,18 +648,10 @@ where
     Rx: Stream<Item = Result<Message, E>> + Unpin,
     Output: Stream<Item = Result<v1::SessionAttachMessage, tonic::Status>> + Unpin,
 {
+    let io_timeout = options.io_timeout;
     let (writer, mut frames) = mpsc::channel::<Message>(1);
     let reader = async move {
-        let result = relay_input(
-            browser_input,
-            input,
-            output,
-            &writer,
-            coordinates,
-            io_timeout,
-            stats,
-        )
-        .await;
+        let result = relay_input(browser_input, input, output, &writer, options, stats).await;
         drop(writer);
         result
     };
@@ -681,19 +691,24 @@ async fn relay_input<Rx, Output, E>(
     input: mpsc::Sender<v1::SessionAttachMessage>,
     mut output: Output,
     writer: &mpsc::Sender<Message>,
-    coordinates: Coordinates,
-    io_timeout: Duration,
+    options: RelayOptions,
     stats: &std::sync::Mutex<RelayStats>,
 ) -> End
 where
     Rx: Stream<Item = Result<Message, E>> + Unpin,
     Output: Stream<Item = Result<v1::SessionAttachMessage, tonic::Status>> + Unpin,
 {
+    let RelayOptions {
+        coordinates,
+        io_timeout,
+        status_changed,
+    } = options;
     let mut window = Window::new(coordinates.output_offset);
     let mut pending_frame: Option<(Message, Instant)> = None;
     let mut pending_input: VecDeque<PendingInput> = VecDeque::new();
     let mut input_bytes = 0;
     let mut terminal_seen = false;
+    let mut status_observer = SessionStatusObserver::default();
     // Daemon output read ahead of the browser window, in order; `None` is
     // the end of the daemon stream, or its failure.
     let mut backlog: VecDeque<Option<v1::SessionAttachMessage>> = VecDeque::new();
@@ -704,7 +719,14 @@ where
                 break;
             };
             backlog_bytes -= daemon_backlog_cost(message.as_ref());
-            let frame = match daemon_frame(message, &mut window, &mut terminal_seen, &coordinates) {
+            let frame = match daemon_frame(
+                message,
+                &mut window,
+                &mut terminal_seen,
+                &coordinates,
+                &mut status_observer,
+                status_changed.as_ref(),
+            ) {
                 Ok(frame) => frame,
                 Err(end) => return end,
             };
@@ -826,6 +848,8 @@ fn daemon_frame(
     window: &mut Window,
     terminal_seen: &mut bool,
     coordinates: &Coordinates,
+    status_observer: &mut SessionStatusObserver,
+    status_changed: Option<&mpsc::Sender<()>>,
 ) -> Result<ServerFrame, End> {
     let Some(message) = message else {
         return Err(if *terminal_seen {
@@ -864,6 +888,13 @@ fn daemon_frame(
                 return Err(End::Invalid);
             }
             *terminal_seen = terminal;
+            if status_observer.observe(&status)
+                && let Some(notify) = status_changed
+            {
+                // Coalesce concurrent status bursts into one pending sidebar
+                // refetch without ever blocking PTY frame delivery (#7039).
+                let _ = notify.try_send(());
+            }
             Ok(ServerFrame::Status {
                 state,
                 exit_code: status.exit_code,

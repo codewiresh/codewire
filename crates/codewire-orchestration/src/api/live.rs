@@ -516,6 +516,62 @@ pub(crate) fn start_live_watch(
     rx
 }
 
+/// Tracks semantic `(lifecycle state, OSC 7501 program_status)` transitions
+/// across daemon `SessionStatus` frames so callers publish `SessionChanged`
+/// notices only when sidebar-visible state actually changes (#7039).
+#[derive(Default)]
+pub(crate) struct SessionStatusObserver {
+    last: Option<ObservedSessionStatus>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ObservedProgramStatus {
+    state: i32,
+    app: String,
+    kind: String,
+    title: String,
+    message: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct ObservedSessionStatus {
+    state: i32,
+    program_status: Option<ObservedProgramStatus>,
+}
+
+impl SessionStatusObserver {
+    pub(crate) fn has_observed(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Returns `true` when `status` represents a semantic change after the
+    /// attachment's initial status frame.
+    pub(crate) fn observe(
+        &mut self,
+        status: &codewire_daemon_proto::daemon::v1::SessionStatus,
+    ) -> bool {
+        let fingerprint = ObservedSessionStatus {
+            state: status.state,
+            program_status: status
+                .program_status
+                .as_ref()
+                .map(|ps| ObservedProgramStatus {
+                    state: ps.state,
+                    app: ps.app.clone(),
+                    kind: ps.kind.clone(),
+                    title: ps.title.clone(),
+                    message: ps.message.clone(),
+                }),
+        };
+        if self.last.as_ref() == Some(&fingerprint) {
+            return false;
+        }
+        let had_prior = self.last.is_some();
+        self.last = Some(fingerprint);
+        had_prior
+    }
+}
+
 /// Publishes an identifier-only `session_changes` notice across orchestration
 /// replicas (best effort; a watch always resyncs on reconnect).
 pub(crate) async fn notify_session_changed(pool: &PgPool, org_id: &str, environment_id: &str) {

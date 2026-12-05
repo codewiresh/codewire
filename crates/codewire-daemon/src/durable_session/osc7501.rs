@@ -10,9 +10,13 @@
 //!   panicking or allocating unbounded memory.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use codewire_daemon_proto::daemon::v1;
+use tokio::sync::watch;
+
+use super::{SessionEngine, SessionError};
 
 const MAX_OSC_BYTES: usize = 4096;
 const MAX_TEXT_CHARS: usize = 180;
@@ -58,6 +62,70 @@ pub(super) struct FeedResult {
     /// Capability replies to write back to the PTY master when the child
     /// emitted `OSC 7501 ; ?`.
     pub(super) probe_replies: Vec<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Osc7501State {
+    tracker: Mutex<Osc7501Tracker>,
+    revision: watch::Sender<u64>,
+}
+
+impl Default for Osc7501State {
+    fn default() -> Self {
+        let (revision, _) = watch::channel(0);
+        Self {
+            tracker: Mutex::new(Osc7501Tracker::default()),
+            revision,
+        }
+    }
+}
+
+impl Osc7501State {
+    pub(super) fn feed(&self, data: &[u8]) -> FeedResult {
+        let result = self
+            .tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .feed(data);
+        if result.changed {
+            self.revision.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        result
+    }
+
+    pub(super) fn clear_all(&self) -> bool {
+        let changed = self
+            .tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_all();
+        if changed {
+            self.revision.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        changed
+    }
+
+    pub(super) fn active_status(&self) -> Option<v1::SessionProgramStatus> {
+        self.tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_status()
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+}
+
+impl SessionEngine {
+    /// Monotonic revision bumped whenever this session's summarized OSC 7501
+    /// program status changes or clears (#7039).
+    pub(crate) fn watch_program_status(
+        &self,
+        session_id: &str,
+    ) -> Result<watch::Receiver<u64>, SessionError> {
+        Ok(self.handle(session_id)?.osc7501.subscribe())
+    }
 }
 
 #[derive(Debug)]
@@ -555,5 +623,53 @@ mod tests {
         let status = tracker.active_status().unwrap();
         assert_eq!(status.state, v1::ProgramStatusState::Working as i32);
         assert_eq!(status.message, "");
+    }
+
+    #[test]
+    fn state_notifies_watchers_on_semantic_change_and_clear_without_cross_session_leakage() {
+        let session_a = Osc7501State::default();
+        let session_b = Osc7501State::default();
+        let mut rx_a = session_a.subscribe();
+        let rx_b = session_b.subscribe();
+
+        // Capability probe never bumps the status revision.
+        let probe = session_a.feed(b"\x1b]7501;?\x1b\\");
+        assert_eq!(probe.probe_replies.len(), 1);
+        assert!(!rx_a.has_changed().unwrap());
+
+        // Semantic transition bumps only session_a's revision.
+        let working = format!(
+            "\x1b]7501;id=agent:state=working:app=claude:title={}:msg={}\x1b\\",
+            b64("Walk7039"),
+            b64("Running tests")
+        );
+        assert!(session_a.feed(working.as_bytes()).changed);
+        assert!(rx_a.has_changed().unwrap());
+        let rev1 = *rx_a.borrow_and_update();
+        assert_eq!(rev1, 1);
+        assert!(!rx_b.has_changed().unwrap());
+
+        // Identical semantic state does not emit a redundant notification.
+        assert!(!session_a.feed(working.as_bytes()).changed);
+        assert!(!rx_a.has_changed().unwrap());
+
+        // Blocked transition bumps revision again.
+        assert!(
+            session_a
+                .feed(b"\x1b]7501;id=agent:state=blocked:kind=permission\x1b\\")
+                .changed
+        );
+        assert!(rx_a.has_changed().unwrap());
+        let rev2 = *rx_a.borrow_and_update();
+        assert_eq!(rev2, 2);
+
+        // Clearing active status bumps revision once; second clear is a no-op.
+        assert!(session_a.clear_all());
+        assert!(rx_a.has_changed().unwrap());
+        assert_eq!(*rx_a.borrow_and_update(), 3);
+        assert!(session_a.active_status().is_none());
+        assert!(!session_a.clear_all());
+        assert!(!rx_a.has_changed().unwrap());
+        assert!(!rx_b.has_changed().unwrap());
     }
 }

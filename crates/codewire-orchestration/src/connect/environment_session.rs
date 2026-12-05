@@ -39,21 +39,6 @@ struct PlatformSessionBackend {
     state: ApiState,
 }
 
-#[derive(PartialEq, Eq)]
-struct ObservedProgramStatus {
-    state: i32,
-    app: String,
-    kind: String,
-    title: String,
-    message: String,
-}
-
-#[derive(PartialEq, Eq)]
-struct ObservedSessionStatus {
-    state: i32,
-    program_status: Option<ObservedProgramStatus>,
-}
-
 const AGENT_STREAM_EVENT_PREFIX: &str = "\x1eCW_AGENT_V1 ";
 const LEGACY_AGENT_MESSAGE_PREFIX: &str = "cw agent driver: message ";
 const MAX_AGENT_LINE_BYTES: usize = 64 * 1024;
@@ -189,7 +174,7 @@ struct PlatformSessionAttachment {
     pool: sqlx::PgPool,
     org_id: String,
     environment_id: String,
-    last_notified: Option<ObservedSessionStatus>,
+    status_observer: crate::api::live::SessionStatusObserver,
     agent_turns: AgentTurnObserver,
     /// The terminal session in the audit log, closed when the attachment
     /// ends.
@@ -408,7 +393,7 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
             pool: self.state.pool.clone(),
             org_id: org_id.to_owned(),
             environment_id: environment_id.to_owned(),
-            last_notified: None,
+            status_observer: crate::api::live::SessionStatusObserver::default(),
             agent_turns: AgentTurnObserver::default(),
             _audit: audit,
         })
@@ -439,29 +424,13 @@ impl BridgeAttachment for PlatformSessionAttachment {
             Some(v1::SessionAttachMessage {
                 payload: Some(v1::session_attach_message::Payload::Status(status)),
             }) => {
-                let fingerprint = ObservedSessionStatus {
-                    state: status.state,
-                    program_status: status.program_status.as_ref().map(|ps| {
-                        ObservedProgramStatus {
-                            state: ps.state,
-                            app: ps.app.clone(),
-                            kind: ps.kind.clone(),
-                            title: ps.title.clone(),
-                            message: ps.message.clone(),
-                        }
-                    }),
-                };
-                if self.last_notified.as_ref() != Some(&fingerprint) {
-                    let had_prior = self.last_notified.is_some();
-                    self.last_notified = Some(fingerprint);
-                    if had_prior {
-                        crate::api::live::notify_session_changed(
-                            &self.pool,
-                            &self.org_id,
-                            &self.environment_id,
-                        )
-                        .await;
-                    }
+                if self.status_observer.observe(status) {
+                    crate::api::live::notify_session_changed(
+                        &self.pool,
+                        &self.org_id,
+                        &self.environment_id,
+                    )
+                    .await;
                 }
             }
             Some(v1::SessionAttachMessage {
@@ -470,7 +439,7 @@ impl BridgeAttachment for PlatformSessionAttachment {
                 let turn_changed = self.agent_turns.observe(chunk.stream, &chunk.data);
                 // Suppress notifications during initial history replay before the
                 // daemon delivers its first Status frame.
-                if turn_changed && self.last_notified.is_some() {
+                if turn_changed && self.status_observer.has_observed() {
                     crate::api::live::notify_session_changed(
                         &self.pool,
                         &self.org_id,

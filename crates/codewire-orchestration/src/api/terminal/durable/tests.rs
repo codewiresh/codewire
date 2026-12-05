@@ -435,6 +435,7 @@ struct Harness {
     daemon_output: mpsc::Sender<Result<v1::SessionAttachMessage, tonic::Status>>,
     daemon_input: mpsc::Receiver<v1::SessionAttachMessage>,
     rendered: mpsc::UnboundedReceiver<Message>,
+    status_changes: mpsc::Receiver<()>,
     task: tokio::task::JoinHandle<End>,
 }
 
@@ -443,18 +444,22 @@ fn harness(block_flush: bool, io_timeout: Duration) -> Harness {
     let (daemon_output, output_rx) = mpsc::channel(128);
     let (input_tx, daemon_input) = mpsc::channel(1);
     let (sent, rendered) = mpsc::unbounded_channel();
+    let (status_changed_tx, status_changes) = mpsc::channel(16);
     let task = tokio::spawn(async move {
         relay(
             &mut TestSink { sent, block_flush },
             &mut ReceiverStream::new(browser_rx),
             input_tx,
             ReceiverStream::new(output_rx),
-            Coordinates {
-                account_id: "synthetic-account".into(),
-                session_id: SESSION.into(),
-                output_offset: 0,
+            RelayOptions {
+                coordinates: Coordinates {
+                    account_id: "synthetic-account".into(),
+                    session_id: SESSION.into(),
+                    output_offset: 0,
+                },
+                io_timeout,
+                status_changed: Some(status_changed_tx),
             },
-            io_timeout,
             &std::sync::Mutex::new(RelayStats::default()),
         )
         .await
@@ -464,6 +469,7 @@ fn harness(block_flush: bool, io_timeout: Duration) -> Harness {
         daemon_output,
         daemon_input,
         rendered,
+        status_changes,
         task,
     }
 }
@@ -655,12 +661,15 @@ async fn blocked_daemon_input_reports_the_stalled_side() {
             &mut ReceiverStream::new(browser_rx),
             input_tx,
             ReceiverStream::new(output_rx),
-            Coordinates {
-                account_id: "synthetic-account".into(),
-                session_id: SESSION.into(),
-                output_offset: 7,
+            RelayOptions {
+                coordinates: Coordinates {
+                    account_id: "synthetic-account".into(),
+                    session_id: SESSION.into(),
+                    output_offset: 7,
+                },
+                io_timeout: Duration::from_millis(30),
+                status_changed: None,
             },
-            Duration::from_millis(30),
             &relay_stats,
         )
         .await
@@ -1019,4 +1028,406 @@ fn a_revocation_closes_the_viewer_saying_what_was_lost() {
         (1008, "terminal detached".to_owned())
     );
     assert_eq!(frame(End::Complete), (1000, "terminal detached".to_owned()));
+}
+
+fn status_with_program(
+    session_id: &str,
+    state: v1::SessionLifecycleState,
+    offset: u64,
+    program_status: Option<v1::SessionProgramStatus>,
+) -> v1::SessionAttachMessage {
+    v1::SessionAttachMessage {
+        payload: Some(v1::session_attach_message::Payload::Status(
+            v1::SessionStatus {
+                session_id: session_id.into(),
+                state: state.into(),
+                exit_code: (state == v1::SessionLifecycleState::Exited).then_some(0),
+                output_end_offset: offset,
+                output_start_offset: 0,
+                message: String::new(),
+                input_end_offset: None,
+                program_status,
+            },
+        )),
+    }
+}
+
+/// #7039: Browser durable PTY terminal attachments must publish live
+/// `SessionChanged` notices on OSC 7501 `program_status` transitions and exit
+/// without leaking daemon program_status metadata into the WebSocket frame.
+#[tokio::test]
+async fn osc7501_program_status_transitions_trigger_live_session_change_notices() {
+    let mut h = harness(false, Duration::from_secs(30));
+    let program = |state: v1::ProgramStatusState, kind: &str, msg: &str, with_ts: bool| {
+        v1::SessionProgramStatus {
+            state: state as i32,
+            app: "claude".into(),
+            kind: kind.into(),
+            title: "Walk7039".into(),
+            message: msg.into(),
+            updated_at: with_ts.then(Default::default),
+        }
+    };
+
+    // Initial status establishes baseline without firing a redundant notice.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+    assert!(h.status_changes.try_recv().is_err());
+
+    // Transition None -> Working triggers live SessionChanged notice.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            Some(program(
+                v1::ProgramStatusState::Working,
+                "",
+                "Running tests",
+                false,
+            )),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+    timeout(Duration::from_secs(30), h.status_changes.recv())
+        .await
+        .expect("working transition notifies")
+        .expect("notifier open");
+
+    // Repeated heartbeat with changed updated_at only must not re-notify.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            Some(program(
+                v1::ProgramStatusState::Working,
+                "",
+                "Running tests",
+                true,
+            )),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+    assert!(h.status_changes.try_recv().is_err());
+
+    // Transition Working -> Blocked triggers live notice.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            Some(program(
+                v1::ProgramStatusState::Blocked,
+                "permission",
+                "Approve migration?",
+                true,
+            )),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+    timeout(Duration::from_secs(30), h.status_changes.recv())
+        .await
+        .expect("blocked transition notifies")
+        .expect("notifier open");
+
+    // Clearing program_status triggers live notice.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+    timeout(Duration::from_secs(30), h.status_changes.recv())
+        .await
+        .expect("clear transition notifies")
+        .expect("notifier open");
+
+    // Terminal exit triggers live notice too.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Exited,
+            0,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"exited","exitCode":0})
+    );
+    timeout(Duration::from_secs(30), h.status_changes.recv())
+        .await
+        .expect("exit transition notifies")
+        .expect("notifier open");
+
+    drop(h.daemon_output);
+    assert_eq!(h.task.await.unwrap(), End::Complete);
+}
+
+#[tokio::test]
+async fn invalid_status_frame_never_triggers_live_session_change_notice() {
+    let mut h = harness(false, Duration::from_secs(30));
+    h.daemon_output
+        .send(Ok(status_with_program(
+            SESSION,
+            v1::SessionLifecycleState::Running,
+            0,
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered(&mut h).await,
+        json!({"type":"status","state":"running"})
+    );
+
+    // Mismatched session_id must fail the relay without notifying LiveService.
+    h.daemon_output
+        .send(Ok(status_with_program(
+            "session-other",
+            v1::SessionLifecycleState::Running,
+            0,
+            Some(v1::SessionProgramStatus {
+                state: v1::ProgramStatusState::Working as i32,
+                app: "claude".into(),
+                kind: String::new(),
+                title: "Forged".into(),
+                message: "Should not notify".into(),
+                updated_at: None,
+            }),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(30), h.task)
+            .await
+            .unwrap()
+            .unwrap(),
+        End::Invalid
+    );
+    assert!(h.status_changes.try_recv().is_err());
+}
+
+/// #7039: End-to-end proof from a real daemon PTY emitting OSC 7501 sequences
+/// through `AttachSession` gRPC into `durable::relay` -> live `SessionChanged`
+/// notification channel without reload or polling.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_daemon_pty_osc7501_emits_status_and_triggers_browser_relay_notification() {
+    use codewire_daemon::Config;
+    use codewire_daemon::service::DaemonServiceImpl;
+    use codewire_daemon_proto::daemon::v1::daemon_service_client::DaemonServiceClient;
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonServiceServer;
+    use codewire_daemon_proto::{DAEMON_AUTH_TOKEN_HEADER, DaemonAuthToken};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::metadata::MetadataValue;
+    use tonic::transport::Endpoint;
+
+    const TOKEN: &str = "synthetic-osc7501-durable-relay-token";
+    fn auth<T>(mut req: tonic::Request<T>) -> tonic::Request<T> {
+        req.metadata_mut()
+            .insert(DAEMON_AUTH_TOKEN_HEADER, MetadataValue::from_static(TOKEN));
+        req
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = Config {
+        interception: None,
+        listen_addr: "unused:0".into(),
+        workspace_root: temp.path().to_path_buf(),
+        home_root: temp.path().to_path_buf(),
+        mount_roots: Vec::new(),
+        auth_token: DaemonAuthToken::new(TOKEN).unwrap(),
+        process_execution: codewire_daemon::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: None,
+    };
+    let daemon = DaemonServiceImpl::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(DaemonServiceServer::new(daemon))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = DaemonServiceClient::new(channel);
+    let launched = client
+        .launch_session(auth(tonic::Request::new(v1::LaunchSessionRequest {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo 2>/dev/null || true; while IFS= read -r cmd; do \
+                 case \"$cmd\" in \
+                   work) printf '\\033]7501;id=a:state=working:app=claude:title=V2FsazcwMzk=:msg=UnVubmluZyB0ZXN0cw==\\033\\\\' ;; \
+                   block) printf '\\033]7501;id=a:state=blocked:kind=permission:msg=QXBwcm92ZT8=\\033\\\\' ;; \
+                   clear) printf '\\033]7501;id=a:state=clear\\033\\\\' ;; \
+                   quit) exit 0 ;; \
+                 esac; done"
+                    .into(),
+            ],
+            pty: true,
+            width: 80,
+            height: 24,
+            ..Default::default()
+        })))
+        .await
+        .expect("launch PTY")
+        .into_inner()
+        .session
+        .expect("session record");
+    let session_id = launched.session_id;
+
+    let (daemon_in_tx, daemon_in_rx) = mpsc::channel(32);
+    daemon_in_tx
+        .send(v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Attach(
+                v1::AttachSessionRequest {
+                    session_id: session_id.clone(),
+                    output_offset: 0,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let daemon_out = client
+        .attach_session(auth(tonic::Request::new(ReceiverStream::new(daemon_in_rx))))
+        .await
+        .expect("attach session")
+        .into_inner();
+
+    let (browser, browser_rx) = mpsc::channel(128);
+    let (sent, mut rendered_rx) = mpsc::unbounded_channel();
+    let (status_changed_tx, mut status_changes) = mpsc::channel(16);
+    let relay_session_id = session_id.clone();
+    let relay_task = tokio::spawn(async move {
+        relay(
+            &mut TestSink {
+                sent,
+                block_flush: false,
+            },
+            &mut ReceiverStream::new(browser_rx),
+            daemon_in_tx,
+            daemon_out,
+            RelayOptions {
+                coordinates: Coordinates {
+                    account_id: "synthetic-account".into(),
+                    session_id: relay_session_id,
+                    output_offset: 0,
+                },
+                io_timeout: Duration::from_secs(30),
+                status_changed: Some(status_changed_tx),
+            },
+            &std::sync::Mutex::new(RelayStats::default()),
+        )
+        .await
+    });
+
+    // Wait for initial Status frame from daemon before driving transitions.
+    timeout(Duration::from_secs(30), async {
+        while let Some(msg) = rendered_rx.recv().await {
+            if let Message::Text(text) = msg {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"] == "output" {
+                    send(
+                        &browser,
+                        json!({"type":"ack","offset": frame["nextOffset"]}),
+                    )
+                    .await;
+                } else if frame["type"] == "status" {
+                    assert_eq!(frame["state"], "running");
+                    return;
+                }
+            }
+        }
+        panic!("relay closed before initial status");
+    })
+    .await
+    .expect("initial status arrived");
+    assert!(status_changes.try_recv().is_err());
+
+    // Drive working -> blocked -> clear -> quit through browser input frames
+    // and assert live notification fires on every transition.
+    for (cmd, expected_state) in [
+        ("work\n", Some(v1::ProgramStatusState::Working as i32)),
+        ("block\n", Some(v1::ProgramStatusState::Blocked as i32)),
+        ("clear\n", None),
+    ] {
+        send(&browser, json!({"type":"input","data": cmd})).await;
+        timeout(Duration::from_secs(30), status_changes.recv())
+            .await
+            .expect("live status_changed notification arrived")
+            .expect("notifier open");
+        let record = client
+            .get_session(auth(tonic::Request::new(v1::GetSessionRequest {
+                session_id: session_id.clone(),
+            })))
+            .await
+            .expect("get session")
+            .into_inner()
+            .session
+            .expect("record");
+        assert_eq!(
+            record.program_status.map(|ps| ps.state),
+            expected_state,
+            "after command {cmd:?}"
+        );
+    }
+
+    send(&browser, json!({"type":"input","data": "quit\n"})).await;
+    timeout(Duration::from_secs(30), status_changes.recv())
+        .await
+        .expect("exit notification arrived")
+        .expect("notifier open");
+    assert_eq!(
+        timeout(Duration::from_secs(30), relay_task)
+            .await
+            .unwrap()
+            .unwrap(),
+        End::Complete
+    );
+    server.abort();
 }
