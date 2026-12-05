@@ -99,4 +99,38 @@ admin:
    Sandbox back to `Private` as the creator: confirm the member's active stream
    is ended and new requests are refused.
 
-**Observed** · not yet observed.
+**Observed** · Dev 2026-12-05 (`https://codewire-dev.sh`, delivered source
+`8061dce63a` carrying `#6934` `aea41cb4d6`, `codewire/deploy` `ade535c3`,
+`promote-dev` run `97132`, migration `0094` `environment visibility` applied):
+all 6 steps passed in a disposable bounded-credit test organization with
+synthetic creator, regular member, and organization owner accounts across live
+Chromium dashboard UI and Connect APIs:
+1. Create Sandbox rendered the `Privacy` secondary row (`Private · Only you`,
+   `#icon-eye-off`); Privacy page measured `0.01px` icon-to-copy and `0px`
+   icon-to-radio vertical centering for both `Private` (`#icon-eye-off`) and
+   `Organization` (`#icon-eye`); selecting `Organization` with personal
+   secrets (`include_user_secrets`) showed the non-blocking warning while
+   keeping submit enabled; created a `Private` Sandbox (`running`).
+2. Creator sidebar rail (`#icon-eye-off`, tooltip `"Private — only you can open or use"`)
+   and All Sandboxes table (bare `#icon-eye-off` icon, no pill or visible text
+   label) rendered as specified.
+3. Regular member saw `0` links on the Sandboxes page, received HTTP `403` on
+   direct workspace URL open, received `[]` from `ListEnvironments`, and
+   received `403` (`permission_denied`) on `GetEnvironment`, `Exec`, `Stop`,
+   `Delete`, and `SetEnvironmentVisibility`.
+4. Organization admin saw the `Private` Sandbox in the Sandboxes table,
+   workspace lifecycle-only view, and `ListAuditEvents` (`200`); received `403`
+   (`permission_denied`) on `Exec`, `ListFiles`, `GetDesktop`, `ListSessions`,
+   `StartEnvironment` (running and stopped), `SetEnvironmentVisibility`, and
+   `GrantEnvironmentAccess`; `StopEnvironment` (`200`) and `DeleteEnvironment`
+   (`200`) succeeded.
+5. Creator switched visibility to `Organization` via workspace `Edit → Privacy`
+   UI; `#icon-eye` appeared in the workspace header pill, sidebar rail, and
+   table; regular member saw the Sandbox, opened the workspace (`200`), and
+   ran `Exec` (`exit 0`, stdout `vis-walk-member-exec-ok`), while `Stop`,
+   `Delete`, and `SetEnvironmentVisibility` stayed `403`.
+6. With the regular member holding a live `StreamExec` stream (`STREAM_READY`),
+   switching back to `Private` terminated the active stream in `42ms`
+   (`permission_denied`: `access revoked`), and subsequent member `Exec` and
+   `GetEnvironment` calls returned `403`.
+Production: not yet observed.
