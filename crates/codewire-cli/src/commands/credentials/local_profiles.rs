@@ -18,6 +18,11 @@ pub(super) async fn set_profile_entry(
 ) -> anyhow::Result<()> {
     let selector = profile_set_credential(&args)?;
     let slot = args.slot.as_deref().context("a provider is required")?;
+    anyhow::ensure!(
+        !crate::commands::credential_input::is_registry_slot(slot),
+        "container registry credentials attach to cloud profiles; run `cw credentials --cloud --profile {} set registry NAME`",
+        args.profile
+    );
     let credential = resolve_credential(client, selector, slot_provider(slot)).await?;
     let slot = profile_slot_for(
         &credential.metadata.display_name,
@@ -113,6 +118,15 @@ pub(super) async fn unset_profile_entry(
     client: &mut LocalCredentialClient,
     args: CredentialProfileSlotArgs,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !crate::commands::credential_input::is_registry_slot(&args.slot),
+        "container registry credentials attach to cloud profiles; run `cw credentials --cloud --profile {} unset registry`",
+        args.profile
+    );
+    anyhow::ensure!(
+        args.credential.is_none(),
+        "only `unset registry` takes a credential name"
+    );
     let slot = profile_unset_slot(&args.slot)?;
     let profile = resolve_profile(client, &args.profile).await?;
     let mut entries = profile.profile.entries.clone();

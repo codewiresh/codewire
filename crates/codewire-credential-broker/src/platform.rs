@@ -30,6 +30,7 @@ pub use lease::PlatformCredentialLease;
 mod lease_budget;
 mod placeholders;
 mod refresh_errors;
+mod registry;
 mod runtime_errors;
 use crate::RateLimitClose;
 pub(crate) use lease_budget::LeaseBudget;
@@ -344,6 +345,15 @@ pub trait PlatformRuntimeAuthority: Send + Sync {
         Err(PlatformRuntimeError::Denied)
     }
 
+    /// Reevaluate an owner's exact explicit profile selection for host-bound
+    /// registry credentials without a hosted environment row (#5967).
+    async fn owner_local_registry_grants(
+        &self,
+        _expected: &PlatformRuntimeSession,
+    ) -> Result<codewire_access::AvailableRegistryGrants, PlatformRuntimeError> {
+        Ok(codewire_access::AvailableRegistryGrants::default())
+    }
+
     /// Only recipient ciphertext for the sources already bound by the trusted
     /// authority. An identity-only test adapter remains explicitly deny-only.
     /// `application_key` is the environment's application-secret key, never
@@ -426,6 +436,9 @@ pub struct PlatformBrokerLeaseProvider<A> {
     /// This intercepted hosted epoch's bound-secret grants (#4003), read at
     /// admission and dropped with the epoch.
     bound: Option<bound_secrets::EpochBoundSecrets>,
+    /// This intercepted epoch's host-bound Docker/OCI registry credential
+    /// grants (#5967), read at admission and dropped with the epoch.
+    registry: Option<registry::EpochRegistryCredentials>,
     #[cfg(all(feature = "ssh-agent", target_os = "linux"))]
     ssh: Option<ssh::Epoch>,
 }
@@ -473,6 +486,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             placeholders: None,
             uses: None,
             bound: None,
+            registry: None,
             #[cfg(all(feature = "ssh-agent", target_os = "linux"))]
             ssh: None,
         })
@@ -1150,6 +1164,54 @@ impl<A: PlatformRuntimeAuthority + 'static> BrokerLeaseProvider for PlatformBrok
         row: &BoundSecretRow,
     ) -> Result<Zeroizing<Vec<u8>>, BoundSecretLeaseError> {
         self.bound_secret_value(secret, host, row).await
+    }
+
+    fn registry_credentials(
+        &self,
+    ) -> Result<
+        &[crate::registry::EpochRegistryCredential],
+        crate::registry::RegistryCredentialLeaseError,
+    > {
+        self.registry
+            .as_ref()
+            .map_or(Ok(&[]), |registry| registry.granted())
+    }
+
+    async fn lease_registry_credential_value(
+        &self,
+        credential_id: &CredentialId,
+        host: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, crate::registry::RegistryCredentialLeaseError> {
+        self.registry_credential_value(credential_id, host).await
+    }
+
+    async fn lease_registry_credential_active(
+        &self,
+        credential_id: &CredentialId,
+        host: &str,
+    ) -> Result<(), crate::registry::RegistryCredentialLeaseError> {
+        self.registry_credential_active(credential_id, host).await
+    }
+
+    fn audit_registry_swap(&self, swap: crate::registry::RegistryCredentialSwap<'_>) {
+        if let Some(uses) = &self.uses
+            && matches!(
+                swap.outcome,
+                "token_issued" | "token_swapped" | "basic_swapped"
+            )
+        {
+            crate::credential_uses::swapped(uses, swap.credential_id, "registry");
+        }
+        tracing::info!(
+            event = "registry_credential_swap",
+            environment_id = self.session.context.environment_id.as_str(),
+            user_id = self.session.context.user_id.as_str(),
+            credential_id = swap.credential_id,
+            host = swap.host,
+            presentation = swap.presentation,
+            repository = swap.repository.unwrap_or(""),
+            outcome = swap.outcome,
+        );
     }
 
     /// A listed direct delivery exception; see [`codex_login_admissible`].

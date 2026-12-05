@@ -155,6 +155,16 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     /// projection then refuses a bound secret by name; a plain secret
     /// projects as before.
     pub(super) async fn application_secret_key(&self) -> Option<ApplicationSecretKey> {
+        self.environment_placeholder_key()
+            .await
+            .map(|key| ApplicationSecretKey::derive(&key))
+    }
+
+    /// The environment's [`PlaceholderKey`], read for one admission or
+    /// projection call and dropped by the caller. Used for host-bound secrets
+    /// (after domain-expanding to [`ApplicationSecretKey`]) and host-bound
+    /// registry credential placeholders (#5967).
+    pub(super) async fn environment_placeholder_key(&self) -> Option<PlaceholderKey> {
         self.placeholders.as_ref()?;
         let context = &self.session.context;
         let key = match &self.session.identity {
@@ -170,12 +180,12 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             }
         };
         match key {
-            Ok(key) => Some(ApplicationSecretKey::derive(&key)),
+            Ok(key) => Some(key),
             Err(error) => {
                 tracing::warn!(
                     environment_id = context.environment_id.as_str(),
                     reason = placeholder_failure(&error).label(),
-                    "projection has no application-secret key: its environment's key could not be read"
+                    "environment has no placeholder key: its key could not be read"
                 );
                 None
             }

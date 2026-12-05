@@ -1047,6 +1047,7 @@ impl SessionClient {
                             .map(|clients| clients.encode().to_owned())
                             .unwrap_or_default(),
                         projection_selection_sha256: Vec::new(),
+                        registry_credentials: Vec::new(),
                     },
                 )),
             })

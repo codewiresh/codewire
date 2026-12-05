@@ -141,6 +141,55 @@ pub fn prepare_local_credential_broker_process() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Docker CLI invokes `docker-credential-codewire <action>` when `credHelpers`
+/// names `"codewire"` (#5967). Detected via `argv[0]` before normal CLI
+/// startup so no ambient config or store loads.
+#[cfg(target_os = "linux")]
+pub fn is_docker_credential_helper(program: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(program).file_name()
+        == Some(std::ffi::OsStr::new("docker-credential-codewire"))
+}
+
+/// Serve the read-only Docker credential helper protocol (`get` returns only
+/// non-secret username + per-environment static `cwp1_` placeholder; `store`,
+/// `erase`, and `list` are refused). Returns process exit code.
+#[cfg(target_os = "linux")]
+pub fn run_docker_credential_helper(action: &str) -> i32 {
+    use std::io::Read as _;
+
+    let docker_dir = env::var_os("DOCKER_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
+    let Some(docker_dir) = docker_dir else {
+        eprintln!("credentials not found in native keychain");
+        return 1;
+    };
+    let entries = match codewire_daemon::docker_config::DockerRegistryConfig::new(docker_dir)
+        .read_entries()
+    {
+        Ok(entries) => entries,
+        Err(_) => {
+            eprintln!("credentials not found in native keychain");
+            return 1;
+        }
+    };
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().take(1024).read_to_string(&mut stdin_buf); // Best-effort bounded stdin read for Docker helper protocol.
+    match codewire_daemon::docker_config::handle_docker_credential_helper(
+        action, &stdin_buf, &entries,
+    ) {
+        Ok(json) => {
+            println!("{json}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
 /// The repository executor gives Git this private symlink to the current cw
 /// binary, allowing a shell-free SSH trampoline before normal CLI startup.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

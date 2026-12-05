@@ -61,7 +61,7 @@ pub enum LocalCredentialError {
     /// A new or renamed credential's name starts with a provider id and `/`,
     /// which `PROVIDER/NAME` would read as another credential.
     #[error(
-        "a new local credential name may not start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/"
+        "a new local credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/"
     )]
     CredentialNameReservesProvider,
     #[error("local credential is not available")]

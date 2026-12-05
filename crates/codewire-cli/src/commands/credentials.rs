@@ -896,6 +896,11 @@ async fn add_credential(
         )
         .await;
     }
+    if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Registry) {
+        anyhow::bail!(
+            "container registry credentials are stored in your Codewire account; run `cw credentials --cloud add registry`"
+        );
+    }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
         let name = validate_ssh_import(&args)?;
         let records = store_wait::waiting_on_store(false, client.list_credentials()).await?;
@@ -1565,6 +1570,7 @@ mod tests {
                 display_name: display_name.into(),
                 account_hint: Some("work@example.test".into()),
                 ssh_public_key: None,
+                registry_binding: None,
                 status: CredentialStatus::Active,
                 expires_at_unix: None,
                 revocation_generation: 1,
@@ -1585,6 +1591,7 @@ mod tests {
                 name: AccessProfileName::parse(name).unwrap(),
                 revision: 1,
                 entries: BTreeMap::new(),
+                bound_entries: BTreeMap::new(),
             },
             created_at_unix_ms: 10,
             updated_at_unix_ms: 20,
@@ -1692,6 +1699,7 @@ mod tests {
                 output: crate::commands::OutputFormat::Text,
                 expires_at: None,
                 key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 account_hint: None,
                 guided: false,
             }))
@@ -2034,6 +2042,7 @@ mod tests {
                 output: crate::commands::OutputFormat::Text,
                 expires_at: None,
                 key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 account_hint: None,
                 guided: false,
             },
@@ -2427,6 +2436,7 @@ mod tests {
                 output: crate::commands::OutputFormat::Text,
                 expires_at: None,
                 key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 account_hint: None,
                 guided: false,
             }));
@@ -2447,6 +2457,7 @@ mod tests {
             account_hint: None,
             expires_at,
             key_file: None,
+            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
             yes: false,
             output: crate::commands::OutputFormat::Text,
             guided: false,

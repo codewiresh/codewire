@@ -25,13 +25,58 @@ use crate::commands::{CredentialGenerateArgs, CredentialsCommand, OutputFormat};
 /// The type positional's help, the same for both verbs: every picker type's
 /// word, in picker order.
 pub(in crate::commands) const TYPE_HELP: &str =
-    "codex, github, claude-token, anthropic, openai, gemini, antigravity or ssh";
+    "codex, github, claude-token, anthropic, openai, gemini, antigravity, ssh or registry";
 pub(in crate::commands) const KEY_FILE_HELP: &str = "OpenSSH private-key file to import, for ssh";
 pub(in crate::commands) const YES_HELP: &str = "Confirm reconnecting an existing named credential";
 /// `add`'s and `connect`'s one help line: what each of the registry's flows
 /// does, since both verbs run every type's own flow.
-pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str =
-    "Sign in, paste a key or token, or set up an SSH key; asks for anything missing at a terminal";
+pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str = "Sign in, paste a key or token, add a container registry, or set up an SSH key; asks for anything missing at a terminal";
+
+/// Registry-specific flags accepted by `add registry` (and rejected for every
+/// other credential type by [`route`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
+pub(crate) struct RegistryAddArgs {
+    #[arg(
+        long,
+        value_name = "PRESET",
+        help = "Container registry preset: docker-hub or ghcr, for registry"
+    )]
+    pub(crate) preset: Option<String>,
+    #[arg(
+        long = "host",
+        value_name = "HOST",
+        help = "Container registry hostname (repeatable), for a custom registry"
+    )]
+    pub(crate) hosts: Vec<String>,
+    #[arg(
+        long,
+        value_name = "USERNAME",
+        help = "Registry username, for registry"
+    )]
+    pub(crate) username: Option<String>,
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Optional HTTPS token endpoint URL (for example https://auth.example.com/token), for a custom registry"
+    )]
+    pub(crate) token_endpoint: Option<String>,
+}
+
+impl RegistryAddArgs {
+    pub(crate) fn ensure_absent(&self, label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.preset.is_none(), "--preset doesn't apply to {label}");
+        anyhow::ensure!(self.hosts.is_empty(), "--host doesn't apply to {label}");
+        anyhow::ensure!(
+            self.username.is_none(),
+            "--username doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.token_endpoint.is_none(),
+            "--token-endpoint doesn't apply to {label}"
+        );
+        Ok(())
+    }
+}
 
 /// `cw credentials add`'s arguments, the same flags as `connect`'s.
 #[derive(Debug, Args)]
@@ -46,6 +91,8 @@ pub(crate) struct CredentialAddArgs {
     pub(crate) expires_at: Option<u64>,
     #[arg(long, value_name = "PATH", help = KEY_FILE_HELP)]
     pub(crate) key_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) registry: RegistryAddArgs,
     #[arg(short, long, help = YES_HELP)]
     pub(crate) yes: bool,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
@@ -134,6 +181,7 @@ struct Typed {
     account_hint: Option<String>,
     expires_at: Option<u64>,
     key_file: Option<PathBuf>,
+    registry: RegistryAddArgs,
     yes: bool,
     output: OutputFormat,
     guided: bool,
@@ -152,6 +200,7 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
             account_hint: add.account_hint.take(),
             expires_at: add.expires_at,
             key_file: add.key_file.take(),
+            registry: std::mem::take(&mut add.registry),
             yes: add.yes,
             output: add.output,
             guided: add.guided,
@@ -171,6 +220,7 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
                 account_hint: connect.account_hint.take(),
                 expires_at: connect.expires_at,
                 key_file: connect.key_file.take(),
+                registry: std::mem::take(&mut connect.registry),
                 yes: connect.yes,
                 output: connect.output,
                 guided: connect.guided,
@@ -192,6 +242,15 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
                 "--key-file doesn't apply to {}",
                 row.label
             );
+            if row.flow != CredentialFlow::Registry {
+                typed.registry.ensure_absent(row.label)?;
+            } else {
+                anyhow::ensure!(
+                    typed.account_hint.is_none(),
+                    "--account-hint doesn't apply to {}",
+                    row.label
+                );
+            }
         }
         *command = CredentialsCommand::Add(CredentialAddArgs {
             provider: typed.word,
@@ -199,6 +258,7 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
             account_hint: typed.account_hint,
             expires_at: typed.expires_at,
             key_file: typed.key_file,
+            registry: typed.registry,
             yes: typed.yes,
             output: typed.output,
             guided: typed.guided,
@@ -210,6 +270,7 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
         "--key-file doesn't apply to {}",
         row.label
     );
+    typed.registry.ensure_absent(row.label)?;
     // A Claude token's expiry is always one year, which its refusal says.
     anyhow::ensure!(
         typed.expires_at.is_none() || row.flow != CredentialFlow::Paste,
@@ -235,6 +296,7 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
         yes: typed.yes,
         output: typed.output,
         key_file: None,
+        registry: RegistryAddArgs::default(),
         expires_at: None,
         account_hint: None,
         guided: typed.guided,

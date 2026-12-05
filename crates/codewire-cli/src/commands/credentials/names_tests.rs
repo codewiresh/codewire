@@ -232,6 +232,7 @@ fn only_a_name_another_provider_has_needs_names_per_provider() {
             output: crate::commands::OutputFormat::Text,
             expires_at: None,
             key_file: None,
+            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
             account_hint: None,
             guided: false,
         }))
@@ -266,6 +267,7 @@ fn only_a_name_another_provider_has_needs_names_per_provider() {
             account_hint: None,
             expires_at: None,
             key_file: None,
+            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
             yes: false,
             output: crate::commands::OutputFormat::Text,
             guided: false,

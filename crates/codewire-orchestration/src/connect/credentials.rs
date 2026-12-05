@@ -86,7 +86,7 @@ impl CredentialService for MetadataService {
             }
         };
         let credential = match bounded(&ctx, self.credentials.get(&user, selector)).await? {
-            CredentialLookup::Found(credential) => credential,
+            CredentialLookup::Found(credential) => *credential,
             CredentialLookup::Ambiguous(providers) => {
                 return Err(ambiguous_name(&providers, &ctx));
             }
@@ -176,6 +176,16 @@ fn proto_credential(value: codewire_access::CredentialMetadata) -> Credential {
                 ..Default::default()
             })
             .into(),
+        registry_binding: value
+            .registry_binding
+            .map(|binding| codewire_proto::codewire::v1::RegistryBinding {
+                registry_hosts: binding.registry_hosts,
+                username: binding.username,
+                token_endpoint: binding.token_endpoint,
+                preset: binding.preset,
+                ..Default::default()
+            })
+            .into(),
         status: match value.status {
             Status::Active => CredentialStatus::Active,
             Status::Revoked => CredentialStatus::Revoked,
@@ -212,6 +222,7 @@ mod tests {
             display_name: "work-ssh".into(),
             account_hint: None,
             ssh_public_key: Some(public.clone()),
+            registry_binding: None,
             status: Status::Active,
             expires_at_unix: None,
             revocation_generation: 1,
@@ -252,6 +263,7 @@ mod tests {
                         display_name: "Synthetic metadata".into(),
                         account_hint: present.then(|| "Synthetic account".into()),
                         ssh_public_key: None,
+                        registry_binding: None,
                         status,
                         expires_at_unix: present.then_some(u64::MAX),
                         revocation_generation: u64::MAX,

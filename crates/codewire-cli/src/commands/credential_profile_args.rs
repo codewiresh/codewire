@@ -72,6 +72,11 @@ pub(crate) struct CredentialProfileSlotArgs {
     pub(crate) profile: String,
     #[arg(value_name = "PROVIDER", value_parser = ProfileSlotParser, help = SLOT_HELP)]
     pub(crate) slot: String,
+    #[arg(
+        value_name = "CREDENTIAL",
+        help = "Registry credential name to remove when unsetting registry"
+    )]
+    pub(crate) credential: Option<String>,
 }
 
 #[derive(Debug)]

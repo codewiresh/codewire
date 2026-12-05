@@ -46,6 +46,20 @@ func sshCredentialProto() *codewirev1.Credential {
 		SshPublicKey: &codewirev1.SshPublicKey{Openssh: "ssh-ed25519 AAAAC3NzaSynthetic", Fingerprint: "SHA256:synthetic-public-fingerprint"}}
 }
 
+func registryCredentialProto() *codewirev1.Credential {
+	tokenEndpoint := "https://ghcr.io/token"
+	preset := "ghcr"
+	return &codewirev1.Credential{Id: "credential-registry", Name: "ghcr-prod", Provider: "registry",
+		AuthenticationKind: codewirev1.CredentialAuthenticationKind_CREDENTIAL_AUTHENTICATION_KIND_API_KEY,
+		Status:             codewirev1.CredentialStatus_CREDENTIAL_STATUS_ACTIVE, RevocationGeneration: credentialExact,
+		RegistryBinding: &codewirev1.RegistryBinding{
+			RegistryHosts: []string{"ghcr.io"},
+			Username:      "octocat",
+			TokenEndpoint: &tokenEndpoint,
+			Preset:        &preset,
+		}}
+}
+
 func (f *credentialFixture) record(method string, message proto.Message) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -85,6 +99,14 @@ func (f *credentialFixture) GetCredential(_ context.Context, req *connect.Reques
 	f.record("GetCredential", req.Msg)
 	if req.Msg.GetCredentialId() == "missing" {
 		return connect.NewResponse(&codewirev1.GetCredentialResponse{}), nil
+	}
+	if req.Msg.GetName() == "registry" {
+		return connect.NewResponse(&codewirev1.GetCredentialResponse{Credential: registryCredentialProto()}), nil
+	}
+	if req.Msg.GetName() == "registry-missing-binding" {
+		value := registryCredentialProto()
+		value.RegistryBinding = nil
+		return connect.NewResponse(&codewirev1.GetCredentialResponse{Credential: value}), nil
 	}
 	value := credentialProto()
 	statuses := map[string]codewirev1.CredentialStatus{
@@ -197,6 +219,13 @@ func TestCredentialsMetadataAndExactLifecycle(t *testing.T) {
 	}
 	if values[1].AuthenticationKind != "ssh_key" || values[1].SSHPublicKey == nil || values[1].SSHPublicKey.OpenSSH != "ssh-ed25519 AAAAC3NzaSynthetic" || values[1].SSHPublicKey.Fingerprint != "SHA256:synthetic-public-fingerprint" {
 		t.Fatalf("SSH public metadata changed: %#v", values[1])
+	}
+	registryValue, err := c.Credentials.GetByName(ctx, "registry")
+	if err != nil || registryValue.RegistryBinding == nil || len(registryValue.RegistryBinding.RegistryHosts) != 1 || registryValue.RegistryBinding.RegistryHosts[0] != "ghcr.io" || registryValue.RegistryBinding.Username != "octocat" || registryValue.RegistryBinding.TokenEndpoint == nil || *registryValue.RegistryBinding.TokenEndpoint != "https://ghcr.io/token" || registryValue.RegistryBinding.Preset == nil || *registryValue.RegistryBinding.Preset != "ghcr" {
+		t.Fatalf("registry binding metadata changed: %#v %v", registryValue, err)
+	}
+	if _, err := c.Credentials.GetByName(ctx, "registry-missing-binding"); err == nil {
+		t.Fatal("accepted registry credential without binding metadata")
 	}
 	if _, err = c.Credentials.Get(ctx, "credential-one"); err != nil {
 		t.Fatal(err)

@@ -187,6 +187,31 @@ pub(super) async fn add_api_key(
         .ok_or(Error::PublicationUnknown)
 }
 
+pub(super) async fn add_registry(
+    shared: &Shared,
+    scope: &Scope,
+    name: String,
+    binding: codewire_access::StoredRegistryBinding,
+    expires_at_unix: Option<u64>,
+    material: ProtectedValue,
+) -> Result<CredentialMetadata, Error> {
+    let prepared = scope
+        .wait(shared.store.prepare_registry_creation(
+            &scope.owner,
+            name,
+            binding,
+            expires_at_unix,
+            &material,
+        ))
+        .await?
+        .map_err(store_error)?;
+    drop(material);
+    publish(shared, scope, Mutation::Create(Box::new(prepared)))
+        .await
+        .result?
+        .ok_or(Error::PublicationUnknown)
+}
+
 pub(super) async fn rename(
     shared: &Shared,
     scope: &Scope,

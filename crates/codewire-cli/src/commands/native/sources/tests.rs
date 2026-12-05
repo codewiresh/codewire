@@ -872,6 +872,7 @@ fn local_profile(
             name: codewire_access::AccessProfileName::parse(name).unwrap(),
             revision: 1,
             entries: std::collections::BTreeMap::new(),
+            bound_entries: std::collections::BTreeMap::new(),
         },
         created_at_unix_ms: 10,
         updated_at_unix_ms: 20,

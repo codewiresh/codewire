@@ -22,6 +22,10 @@ pub enum CredentialFlow {
     Paste,
     /// An SSH key Codewire generates, or an imported OpenSSH key file.
     SshKey,
+    /// A Docker/OCI registry binding (preset or custom hosts, username, optional
+    /// token endpoint) and password/token pasted at a hidden prompt or read from
+    /// stdin (#5967).
+    Registry,
 }
 
 /// The `cw credentials` subcommand whose flow runs a type. `add` and
@@ -47,6 +51,9 @@ pub enum AgentHolds {
     InDeliveredLogin,
     /// The SSH agent socket; no key or placeholder is in the environment.
     SshAgent,
+    /// Docker's `docker-credential-codewire` helper returning a static
+    /// placeholder swapped at the front door (#5967).
+    DockerHelper,
 }
 
 /// One credential type.
@@ -76,7 +83,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 15] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -211,6 +218,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 15] = [
         hosts: &[],
         detail: "generate one, or import an OpenSSH key file",
         how: "an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file",
+    },
+    CredentialType {
+        word: "registry",
+        label: "Container registry",
+        short: "Registry",
+        provider: "registry",
+        form: CredentialAuthKind::AccessToken,
+        slots: &[],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Registry,
+        http: None,
+        agent: AgentHolds::DockerHelper,
+        hosts: &[],
+        detail: "Docker Hub, GHCR, or a private OCI registry",
+        how: "Docker Hub, GHCR, or private registry host, username, and password or token from stdin",
     },
     CredentialType {
         word: "gmail",

@@ -17,14 +17,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_access::{
     AccessError, AccessProfile, AccessProfileId, AccessProfileName, AvailableGrants,
-    CapabilitySlot, CredentialId, CredentialMetadata, DerivedGrant, EnvironmentAccessBinding,
-    EnvironmentId, GrantContext, GrantPlacement, Owner, OwnerId, Placement, ProviderCatalog,
-    ProviderId, derive_account_github_grant, derive_available_grants, validate_profile_entries,
+    AvailableRegistryGrants, BoundCredentialSlot, CapabilitySlot, CredentialId, CredentialMetadata,
+    DerivedGrant, EnvironmentAccessBinding, EnvironmentId, GrantContext, GrantPlacement, Owner,
+    OwnerId, Placement, ProviderCatalog, ProviderId, ReservedHosts, derive_account_github_grant,
+    derive_available_grants, derive_registry_grants, validate_profile_entries,
 };
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::model::{parse_auth_kind, parse_ssh_public_key, parse_status};
+use crate::model::{parse_auth_kind, parse_registry_binding, parse_ssh_public_key, parse_status};
 mod bindings;
 mod bound;
 mod revisions;
@@ -228,6 +229,17 @@ impl PlatformAccessProfileStore {
         name: AccessProfileName,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfile, Error> {
+        self.create_with_bound(owner, name, entries, BTreeMap::new())
+            .await
+    }
+
+    pub async fn create_with_bound(
+        &self,
+        owner: &Owner,
+        name: AccessProfileName,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfile, Error> {
         let profile = AccessProfile {
             id: AccessProfileId::parse(Uuid::new_v4().to_string())
                 .map_err(|_| Error::InvalidInput)?,
@@ -236,6 +248,7 @@ impl PlatformAccessProfileStore {
             name,
             revision: 1,
             entries,
+            bound_entries,
         };
         let mut tx = self.begin_transaction().await?;
         lock_owner(&mut tx, owner).await?;
@@ -477,9 +490,28 @@ impl PlatformAccessProfileStore {
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfile, Error> {
+        self.update_with_bound(owner, id, expected_revision, entries, BTreeMap::new())
+            .await
+    }
+
+    pub async fn update_with_bound(
+        &self,
+        owner: &Owner,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfile, Error> {
         let mut tx = self.begin_transaction().await?;
         let edit = self
-            .update_in(&mut tx, owner, id, expected_revision, entries)
+            .update_in_with_bound(
+                &mut tx,
+                owner,
+                id,
+                expected_revision,
+                entries,
+                bound_entries,
+            )
             .await?;
         tx.commit().await.map_err(database_error)?;
         Ok(edit.profile)
@@ -503,6 +535,19 @@ impl PlatformAccessProfileStore {
         id: &AccessProfileId,
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
+    ) -> Result<ProfileEdit, Error> {
+        self.update_in_with_bound(tx, owner, id, expected_revision, entries, BTreeMap::new())
+            .await
+    }
+
+    pub async fn update_in_with_bound(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
     ) -> Result<ProfileEdit, Error> {
         let expected = generation(expected_revision)?;
         let next = expected.checked_add(1).ok_or(Error::InvalidInput)?;
@@ -543,13 +588,19 @@ impl PlatformAccessProfileStore {
         let profile = AccessProfile {
             revision: next as u64,
             entries,
+            bound_entries,
             ..current.clone()
         };
         let credentials = load_credentials(tx, &profile).await?;
         // The replaced revision's own credentials, for the edit's record: each
         // not already locked above, in the same sorted order.
         let mut before = BTreeMap::new();
-        for credential_id in current.entries.values().collect::<BTreeSet<_>>() {
+        for credential_id in current
+            .entries
+            .values()
+            .chain(current.bound_entries.values())
+            .collect::<BTreeSet<_>>()
+        {
             let metadata = match credentials.get(credential_id) {
                 Some(metadata) => metadata.clone(),
                 None => lock_credential(tx, &current.owner, credential_id).await?,
@@ -723,6 +774,110 @@ impl PlatformAccessProfileStore {
         };
         tx.commit().await.map_err(database_error)?;
         Ok(grants)
+    }
+
+    /// Evaluate the host-bound Docker/OCI registry credentials selected by a
+    /// hosted environment's bound profile revision (#5967). Mirrors
+    /// [`Self::evaluate_grants`]: re-fences the environment, locks the bound
+    /// profile and its credentials, and returns active registry grants plus
+    /// withheld entries without decrypting any material.
+    pub async fn evaluate_registry_grants(
+        &self,
+        context: &GrantContext,
+        reserved: &ReservedHosts,
+    ) -> Result<AvailableRegistryGrants, Error> {
+        let mut tx = self.begin_transaction().await?;
+        lock_runtime_environment(&mut tx, context, true).await?;
+        let grants = match load_bound_profile(&mut tx, context, None).await? {
+            Some(bound) => {
+                validate_personal_confirmation(
+                    context,
+                    &bound.profile,
+                    &bound.binding.personal_confirmation,
+                )?;
+                let credentials = lock_profile_credentials(&mut tx, &bound.profile).await?;
+                derive_registry_grants(
+                    context,
+                    &bound.binding.binding,
+                    &bound.profile,
+                    &credentials,
+                    &self.catalog,
+                    reserved,
+                    unix_now()?,
+                )
+                .map_err(access_error)?
+            }
+            None => AvailableRegistryGrants::default(),
+        };
+        tx.commit().await.map_err(database_error)?;
+        Ok(grants)
+    }
+
+    /// Evaluate host-bound Docker/OCI registry credentials for an explicit
+    /// owner-authenticated local selection in the caller's transaction (#5967).
+    pub async fn evaluate_owner_registry_selection_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: &GrantContext,
+        binding: &EnvironmentAccessBinding,
+        personal_confirmation: &PersonalConfirmation,
+        reserved: &ReservedHosts,
+    ) -> Result<AvailableRegistryGrants, Error> {
+        if context.placement != GrantPlacement::PlatformToLocal {
+            return Err(Error::InvalidInput);
+        }
+        validate_binding(context, binding)?;
+        let profile = profile_for_context(tx, context, binding).await?;
+        validate_personal_confirmation(context, &profile, personal_confirmation)?;
+        let credentials = load_credentials(tx, &profile).await?;
+        derive_registry_grants(
+            context,
+            binding,
+            &profile,
+            &credentials,
+            &self.catalog,
+            reserved,
+            unix_now()?,
+        )
+        .map_err(access_error)
+    }
+
+    /// Non-secret host-bound registry metadata for an environment's currently
+    /// bound profile revision (#5967). Used by orchestration's first-bind and
+    /// egress services (which hold no KEK access) to derive front-door
+    /// interception hosts for bound registries.
+    pub async fn bound_registry_bindings(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<Vec<(CredentialId, codewire_access::StoredRegistryBinding)>, Error> {
+        let now = i64::try_from(unix_now()?).map_err(|_| Error::ClockUnavailable)?;
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT c.id, c.registry_binding::text \
+             FROM platform_environment_access_bindings b \
+             JOIN platform_access_profile_entries e \
+               ON e.profile_id = b.profile_id AND e.revision = b.profile_revision \
+             JOIN platform_credentials c ON c.id = e.credential_id \
+             WHERE b.environment_id = $1 \
+               AND e.capability_slot LIKE 'bound/%' \
+               AND c.provider = 'registry' \
+               AND c.status = 'active' \
+               AND (c.expires_at_unix IS NULL OR c.expires_at_unix > $2) \
+             ORDER BY c.id",
+        )
+        .bind(environment_id.as_str())
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, raw) in rows {
+            let credential_id = CredentialId::parse(id).map_err(|_| Error::CorruptRecord)?;
+            let binding = parse_registry_binding(raw)
+                .map_err(|_| Error::CorruptRecord)?
+                .ok_or(Error::CorruptRecord)?;
+            out.push((credential_id, binding));
+        }
+        Ok(out)
     }
 
     async fn admit_account_github(
@@ -934,13 +1089,7 @@ async fn load_profile(
     .fetch_all(&mut **tx)
     .await
     .map_err(database_error)?;
-    let mut entries = BTreeMap::new();
-    for (slot, credential) in rows {
-        entries.insert(
-            CapabilitySlot::parse(slot).map_err(|_| Error::CorruptRecord)?,
-            CredentialId::parse(credential).map_err(|_| Error::CorruptRecord)?,
-        );
-    }
+    let (entries, bound_entries) = parse_profile_entry_rows(rows)?;
     Ok(AccessProfile {
         id: id.clone(),
         placement: Placement::Platform,
@@ -949,7 +1098,31 @@ async fn load_profile(
             .map_err(|_| Error::CorruptRecord)?,
         revision,
         entries,
+        bound_entries,
     })
+}
+
+pub(super) type ParsedProfileEntries = (
+    BTreeMap<CapabilitySlot, CredentialId>,
+    BTreeMap<BoundCredentialSlot, CredentialId>,
+);
+
+pub(super) fn parse_profile_entry_rows(
+    rows: Vec<(String, String)>,
+) -> Result<ParsedProfileEntries, Error> {
+    let mut entries = BTreeMap::new();
+    let mut bound_entries = BTreeMap::new();
+    for (slot, credential) in rows {
+        let cred_id = CredentialId::parse(credential).map_err(|_| Error::CorruptRecord)?;
+        if slot.starts_with("bound/") {
+            let bound = BoundCredentialSlot::parse(&slot).map_err(|_| Error::CorruptRecord)?;
+            bound_entries.insert(bound, cred_id);
+        } else {
+            let cap = CapabilitySlot::parse(slot).map_err(|_| Error::CorruptRecord)?;
+            entries.insert(cap, cred_id);
+        }
+    }
+    Ok((entries, bound_entries))
 }
 
 async fn insert_revision(
@@ -977,6 +1150,19 @@ async fn insert_revision(
         .await
         .map_err(database_error)?;
     }
+    for (slot, credential) in &profile.bound_entries {
+        sqlx::query(
+            "INSERT INTO platform_access_profile_entries \
+             (profile_id,revision,capability_slot,credential_id) VALUES ($1,$2,$3,$4)",
+        )
+        .bind(profile.id.as_str())
+        .bind(generation(profile.revision)?)
+        .bind(slot.to_string())
+        .bind(credential.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+    }
     Ok(())
 }
 
@@ -994,7 +1180,12 @@ async fn load_credentials(
     let mut credentials = BTreeMap::new();
     // A shared lock fences replacement/revocation/deletion through admission.
     // Deterministic order avoids opposite-order locks across multi-slot profiles.
-    for id in profile.entries.values().collect::<BTreeSet<_>>() {
+    for id in profile
+        .entries
+        .values()
+        .chain(profile.bound_entries.values())
+        .collect::<BTreeSet<_>>()
+    {
         let metadata = lock_credential(tx, &profile.owner, id).await?;
         credentials.insert(id.clone(), metadata);
     }
@@ -1032,8 +1223,13 @@ async fn lock_credential(
     // Retain the applied helper's exact signature and SHARE fence. Only
     // after it has locked this owner-scoped identity may the existing
     // metadata SELECT authority read the additive public fields.
-    let (ssh_public_key, ssh_fingerprint): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT ssh_public_key,ssh_fingerprint FROM public.platform_credentials \
+    let (ssh_public_key, ssh_fingerprint, registry_binding): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT ssh_public_key,ssh_fingerprint,registry_binding::text \
+                 FROM public.platform_credentials \
                  WHERE id=$1 AND (user_id=$2 OR organization_id=$3)",
     )
     .bind(id.as_str())
@@ -1043,7 +1239,14 @@ async fn lock_credential(
     .await
     .map_err(database_error)?
     .ok_or(Error::NotFound)?;
-    credential_metadata(owner, id, row, ssh_public_key, ssh_fingerprint)
+    credential_metadata(
+        owner,
+        id,
+        row,
+        ssh_public_key,
+        ssh_fingerprint,
+        registry_binding,
+    )
 }
 
 /// The columns `codewire_platform_lock_credential` returns for a locked row.
@@ -1058,13 +1261,15 @@ struct CredentialMetadataRow {
     revocation_generation: i64,
 }
 
-/// Validated metadata of one locked credential row and its public SSH key.
+/// Validated metadata of one locked credential row and its public SSH key or
+/// registry binding.
 fn credential_metadata(
     owner: &Owner,
     id: &CredentialId,
     row: CredentialMetadataRow,
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
+    registry_binding: Option<String>,
 ) -> Result<CredentialMetadata, Error> {
     let metadata = CredentialMetadata {
         id: id.clone(),
@@ -1076,6 +1281,8 @@ fn credential_metadata(
         display_name: row.display_name,
         account_hint: row.account_hint,
         ssh_public_key: parse_ssh_public_key(ssh_public_key, ssh_fingerprint)
+            .map_err(|_| Error::CorruptRecord)?,
+        registry_binding: parse_registry_binding(registry_binding)
             .map_err(|_| Error::CorruptRecord)?,
         status: parse_status(&row.status).map_err(|_| Error::CorruptRecord)?,
         expires_at_unix: row
@@ -1364,9 +1571,11 @@ const LOCK_CREDENTIALS_IN_ORDER: &str = "WITH RECURSIVE locked AS ( \
     CROSS JOIN LATERAL (SELECT f.* FROM public.codewire_platform_lock_credential( \
         ($1::text[])[previous.ordinal + 1], $2::text, $3::text) AS f LIMIT 1) AS l \
     WHERE previous.ordinal < cardinality($1::text[])) \
-    SELECT locked.*, k.found AS public_key_found, k.ssh_public_key, k.ssh_fingerprint \
+    SELECT locked.*, k.found AS public_key_found, k.ssh_public_key, k.ssh_fingerprint, \
+        k.registry_binding \
     FROM locked \
-    LEFT JOIN LATERAL (SELECT true AS found, c.ssh_public_key, c.ssh_fingerprint \
+    LEFT JOIN LATERAL (SELECT true AS found, c.ssh_public_key, c.ssh_fingerprint, \
+        c.registry_binding::text AS registry_binding \
         FROM public.platform_credentials AS c \
         WHERE c.id=($1::text[])[locked.ordinal] \
         AND (c.user_id=$2::text OR c.organization_id=$3::text)) AS k ON true \
@@ -1385,6 +1594,7 @@ struct LockedCredentialRow {
     public_key_found: Option<bool>,
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
+    registry_binding: Option<String>,
 }
 
 impl LockedCredentialRow {
@@ -1407,7 +1617,14 @@ impl LockedCredentialRow {
                 .revocation_generation
                 .ok_or(Error::DatabaseUnavailable)?,
         };
-        credential_metadata(owner, id, row, self.ssh_public_key, self.ssh_fingerprint)
+        credential_metadata(
+            owner,
+            id,
+            row,
+            self.ssh_public_key,
+            self.ssh_fingerprint,
+            self.registry_binding,
+        )
     }
 }
 
@@ -1430,6 +1647,7 @@ async fn lock_profile_credentials(
     let ids: Vec<&CredentialId> = profile
         .entries
         .values()
+        .chain(profile.bound_entries.values())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

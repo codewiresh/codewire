@@ -510,6 +510,19 @@ impl fmt::Display for BoundCredentialSlot {
     }
 }
 
+impl Serialize for BoundCredentialSlot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundCredentialSlot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Static per-environment placeholder for a registry credential: `cwp1_` and
 /// 43 base64url characters, derived from the environment's [`PlaceholderKey`],
 /// environment ID, and credential ID under its own HMAC domain. Never stored

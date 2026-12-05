@@ -19,8 +19,9 @@ API for it (docs/dev/MACOS-CLI.md), so it is refused there."""
 reason = """Roles that run only inside a hosted Sandbox, which is Linux: the platform cw \
 runtime, platform agent control and peer, the environment launcher, the hosted daemon and \
 access, snapshot clearing, a standard Pod's VM runtime (`cw __pod-runtime`, #5602), which \
-needs /dev/kvm, and its Phase 1 isolated arbitrary-OCI pull helper (`cw __guest-oci-pull`), \
-which runs only inside the Linux guest VM. A Mac never runs them."""
+needs /dev/kvm, its Phase 1 isolated arbitrary-OCI pull helper (`cw __guest-oci-pull`), \
+and the guest Docker registry credential helper (`docker-credential-codewire`, #5967), \
+which run only inside the Linux guest VM. A Mac never runs them."""
 
 [groups.credentials]
 reason = """Local credential confinement and stores: Landlock, seccomp and Secret Service \
@@ -100,7 +101,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli-bin/examples/dev_mesh_probe.rs" = { group = "linux-tests", count = 4 }
 "crates/codewire-cli-bin/examples/hosted_guest.rs" = { group = "hosted", count = 3 }
 "crates/codewire-cli-bin/src/local_mesh_helper.rs" = { group = "member", count = 2 }
-"crates/codewire-cli-bin/src/main.rs" = { group = "dispatch", count = 13 }
+"crates/codewire-cli-bin/src/main.rs" = { group = "dispatch", count = 15 }
 "crates/codewire-cli-bin/tests/broker_confinement.rs" = { group = "credentials", count = 2 }
 "crates/codewire-cli-bin/tests/guided_credentials.rs" = { group = "terminal-tests", count = 2 }
 "crates/codewire-cli-bin/tests/host_member_control.rs" = { group = "member", count = 1 }
@@ -167,7 +168,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/hosted_binding.rs" = { group = "hosted", count = 31 }
 "crates/codewire-cli/src/hosted_binding/tests.rs" = { group = "hosted", count = 3 }
 "crates/codewire-cli/src/hosted_daemon.rs" = { group = "hosted", count = 65 }
-"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 61 }
+"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 63 }
 "crates/codewire-cli/src/process.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/public_fetch.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/public_fetch/http.rs" = { group = "linux-tests", count = 1 }

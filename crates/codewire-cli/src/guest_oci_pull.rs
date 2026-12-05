@@ -11,9 +11,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use clap::Args;
-use codewire_local_vmm::oci::streaming_pull::{StreamingPullLimits, pull_and_unpack_image_disk};
+use codewire_local_vmm::oci::streaming_pull::{
+    OciPullAuth, StreamingPullLimits, pull_and_unpack_image_disk_with_auth,
+};
 use codewire_vmm_guest_probe::image_disk::parse_build_id_hex;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Args)]
 pub(crate) struct GuestOciPullArgs {
@@ -41,12 +44,46 @@ pub(crate) struct GuestOciPullArgs {
     /// Cluster DNS IPv4 address for the lockdown self-check.
     #[arg(long)]
     cluster_dns_ip: Option<Ipv4Addr>,
+    /// Optional non-secret username for a bound private registry credential (#5967).
+    #[arg(long)]
+    registry_username: Option<String>,
+    /// Optional path to a private file containing only the static `cwp1_` placeholder (#5967).
+    #[arg(long)]
+    registry_placeholder_file: Option<PathBuf>,
+    /// Optional path to the DER-encoded interception CA certificate for private registry pull (#5967).
+    #[arg(long)]
+    registry_ca_der_file: Option<PathBuf>,
 }
 
 pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
     let build_id = parse_build_id_hex(&args.build_id).ok_or_else(|| {
         anyhow::anyhow!("invalid --build-id: expected 32 lowercase hex characters")
     })?;
+
+    let pull_auth = match (args.registry_username, args.registry_placeholder_file) {
+        (Some(username), Some(placeholder_file)) => {
+            let raw = std::fs::read_to_string(&placeholder_file)
+                .context("read private registry placeholder file")?;
+            let placeholder = codewire_access::RegistryPlaceholder::parse(raw.trim())
+                .context("validate private registry placeholder")?;
+            let extra_ca_der = args
+                .registry_ca_der_file
+                .as_ref()
+                .map(|path| std::fs::read(path).context("read private registry CA file"))
+                .transpose()?;
+            Some(OciPullAuth {
+                username,
+                secret: Zeroizing::new(placeholder.as_str().to_owned()),
+                extra_ca_der,
+            })
+        }
+        (None, None) => None,
+        _ => {
+            anyhow::bail!(
+                "--registry-username and --registry-placeholder-file must be supplied together"
+            );
+        }
+    };
 
     let egress = crate::hosted_egress::start_image_pull(
         args.egress_stream_addr,
@@ -57,12 +94,13 @@ pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
     .await
     .context("establish image-pull egress tunnel")?;
 
-    let result = pull_and_unpack_image_disk(
+    let result = pull_and_unpack_image_disk_with_auth(
         &args.image,
         &args.image_dir,
         &args.scratch_file,
         build_id,
         StreamingPullLimits::HOSTED_DEFAULT,
+        pull_auth,
     )
     .await;
 

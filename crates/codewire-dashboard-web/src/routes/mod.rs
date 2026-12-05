@@ -480,6 +480,10 @@ fn credentials_routes() -> Router<AppState> {
             post(credentials::add_api_key_action).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
+            "/settings/credentials/_actions/credentials/registry/add",
+            post(credentials::registry::add_registry_action).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
             "/settings/credentials/_actions/credentials/api-key/rotate",
             post(credentials::rotate_api_key_action).layer(DefaultBodyLimit::max(8 * 1024)),
         )

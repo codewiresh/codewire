@@ -6,15 +6,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     AccessProfile, AccessProfileEntry, AccessProfileServiceClient, AddApiKeyCredentialRequest,
-    AddClaudeSubscriptionTokenCredentialRequest, AddSshCredentialRequest,
-    CompleteGithubAppAuthorizationRequest, CreateAccessProfileRequest, Credential,
-    CredentialAuthenticationKind, CredentialMutationServiceClient, CredentialServiceClient,
-    CredentialStatus, DeleteAccessProfileRequest, EnrollCodexRequest, EnrollCodexResponse,
-    GenerateSshCredentialRequest, GetAccessProfileRequest, GetCredentialRequest,
-    GithubAppAccountKind, GithubAppPendingPermissions, ListAccessProfilesRequest,
-    ListCredentialsRequest, RenameAccessProfileRequest, RenameCredentialRequest,
-    RotateApiKeyCredentialRequest, enroll_codex_response, get_access_profile_request,
-    get_credential_request,
+    AddClaudeSubscriptionTokenCredentialRequest, AddRegistryCredentialRequest,
+    AddSshCredentialRequest, CompleteGithubAppAuthorizationRequest, CreateAccessProfileRequest,
+    Credential, CredentialAuthenticationKind, CredentialMutationServiceClient,
+    CredentialServiceClient, CredentialStatus, DeleteAccessProfileRequest, EnrollCodexRequest,
+    EnrollCodexResponse, GenerateSshCredentialRequest, GetAccessProfileRequest,
+    GetCredentialRequest, GithubAppAccountKind, GithubAppPendingPermissions,
+    ListAccessProfilesRequest, ListCredentialsRequest, RenameAccessProfileRequest,
+    RenameCredentialRequest, RotateApiKeyCredentialRequest, enroll_codex_response,
+    get_access_profile_request, get_credential_request,
 };
 use connectrpc::{
     ConnectError, ErrorCode,
@@ -371,6 +371,44 @@ pub(crate) async fn add_api_key(
         &name,
         &provider,
         CredentialAuthenticationKind::ApiKey,
+        expires_at_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn add_registry(
+    state: &AppState,
+    cookie: HeaderValue,
+    name: String,
+    preset: Option<String>,
+    registry_hosts: Vec<String>,
+    username: String,
+    token_endpoint: Option<String>,
+    password: Vec<u8>,
+    expires_at_unix: Option<u64>,
+) -> Result<(), ConnectError> {
+    let response = mutation_client(state, cookie)
+        .add_registry_credential(AddRegistryCredentialRequest {
+            name: name.clone(),
+            preset,
+            registry_hosts,
+            username,
+            token_endpoint,
+            password,
+            expires_at_unix,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let credential = response
+        .credential
+        .into_option()
+        .ok_or_else(invalid_metadata)?;
+    validate_created_ack(
+        &credential,
+        &name,
+        "registry",
+        CredentialAuthenticationKind::AccessToken,
         expires_at_unix,
     )
 }
@@ -1059,6 +1097,7 @@ fn build_settings_data_at(
             "messaging" => choices.messaging.push(choice),
             "notion" => choices.notion.push(choice),
             "ssh" => choices.ssh.push(choice),
+            "registry" => choices.registries.push(choice),
             _ => unreachable!("credential_slot returns a closed slot"),
         }
         credential_index.insert(
@@ -1072,6 +1111,21 @@ fn build_settings_data_at(
                 withheld,
             ),
         );
+        let account_hint = if slot == "registry" {
+            credential
+                .registry_binding
+                .as_option()
+                .map(|binding| {
+                    format!(
+                        "{} · {}",
+                        binding.username,
+                        binding.registry_hosts.join(", ")
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            credential.account_hint.unwrap_or_default()
+        };
         let revoked = credential.status == CredentialStatus::Revoked;
         rows.push(CredentialRowView {
             id: credential.id,
@@ -1081,10 +1135,11 @@ fn build_settings_data_at(
                 "codex" => "codex",
                 "github" => "github",
                 "openai" | "anthropic" | "gemini" | "antigravity" | "claude-token" | "claude"
-                | "ssh" | "gmail" | "slack" | "linq" | "blooio" | "notion" => "",
+                | "ssh" | "registry" | "gmail" | "slack" | "linq" | "blooio" | "sendblue"
+                | "notion" => "",
                 _ => unreachable!("credential_form returns a closed form"),
             },
-            account_hint: credential.account_hint.unwrap_or_default(),
+            account_hint,
             status,
             status_tone,
             api_key: matches!(form, "openai" | "anthropic" | "gemini" | "linq" | "blooio"),
@@ -1124,11 +1179,12 @@ fn build_settings_data_at(
             || codewire_access::AccessProfileName::parse(&profile.name).is_err()
             || profile.revision == 0
             || profile.revision > i64::MAX as u64
-            || profile.entries.len() > 6
+            || profile.entries.len() > 32
         {
             return Err(invalid_metadata());
         }
         let mut selected = BTreeMap::new();
+        let mut selected_registries = Vec::new();
         let mut entries = Vec::with_capacity(profile.entries.len());
         let mut attention = Vec::new();
         for entry in profile.entries {
@@ -1137,15 +1193,28 @@ fn build_settings_data_at(
             else {
                 return Err(invalid_metadata());
             };
-            if entry.capability_slot != *credential_slot
+            let is_bound_registry = *credential_slot == "registry"
+                && entry
+                    .capability_slot
+                    .strip_prefix("bound/")
+                    .is_some_and(|bound_id| bound_id == entry.credential_id);
+            if (!is_bound_registry && entry.capability_slot != *credential_slot)
                 || selected
                     .insert(entry.capability_slot.clone(), entry.credential_id.clone())
                     .is_some()
             {
                 return Err(invalid_metadata());
             }
+            if is_bound_registry {
+                selected_registries.push(entry.credential_id.clone());
+            }
+            let label = if is_bound_registry {
+                "Container registry"
+            } else {
+                slot_label(&entry.capability_slot).ok_or_else(invalid_metadata)?
+            };
             entries.push(CredentialProfileEntryView {
-                slot: slot_label(&entry.capability_slot).ok_or_else(invalid_metadata)?,
+                slot: label,
                 credential: credential_name.clone(),
                 status,
                 status_tone,
@@ -1192,6 +1261,7 @@ fn build_settings_data_at(
             messaging: selected.remove("messaging").unwrap_or_default(),
             notion: selected.remove("notion").unwrap_or_default(),
             ssh: selected.remove("ssh").unwrap_or_default(),
+            registries: selected_registries,
         });
     }
 
@@ -1250,6 +1320,34 @@ pub(crate) fn validate_credential_metadata(credential: &Credential) -> Result<()
             return Err(invalid_metadata());
         }
     } else if credential.ssh_public_key.is_set() {
+        return Err(invalid_metadata());
+    }
+    if slot == "registry" {
+        if credential.account_hint.is_some() {
+            return Err(invalid_metadata());
+        }
+        let binding = credential
+            .registry_binding
+            .as_option()
+            .ok_or_else(invalid_metadata)?;
+        if binding.registry_hosts.is_empty()
+            || binding.username.is_empty()
+            || binding.username.len() > 256
+            || binding.username.bytes().any(|byte| byte.is_ascii_control())
+            || binding.registry_hosts.iter().any(|host| {
+                host.is_empty()
+                    || host.len() > 255
+                    || host.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.token_endpoint.as_ref().is_some_and(|endpoint| {
+                endpoint.is_empty()
+                    || endpoint.len() > 255
+                    || endpoint.bytes().any(|byte| byte.is_ascii_control())
+            })
+        {
+            return Err(invalid_metadata());
+        }
+    } else if credential.registry_binding.is_set() {
         return Err(invalid_metadata());
     }
     Ok(())
@@ -1333,7 +1431,12 @@ fn canonical_entries(
 ) -> Result<BTreeMap<String, String>, ConnectError> {
     let mut canonical = BTreeMap::new();
     for entry in entries {
-        if slot_label(&entry.capability_slot).is_none()
+        let is_valid_slot = slot_label(&entry.capability_slot).is_some()
+            || entry
+                .capability_slot
+                .strip_prefix("bound/")
+                .is_some_and(|bound_id| bound_id == entry.credential_id);
+        if !is_valid_slot
             || exact_id(&entry.credential_id).is_err()
             || canonical
                 .insert(entry.capability_slot.clone(), entry.credential_id.clone())
@@ -1399,6 +1502,7 @@ pub(crate) fn credential_type(
     let form = match credential.authentication_kind {
         kind if kind == CredentialAuthenticationKind::Oauth => Form::OAuth,
         kind if kind == CredentialAuthenticationKind::ApiKey => Form::ApiKey,
+        kind if kind == CredentialAuthenticationKind::AccessToken => Form::AccessToken,
         kind if kind == CredentialAuthenticationKind::ClaudeSignIn => Form::ClaudeSignIn,
         kind if kind == CredentialAuthenticationKind::SshKey => Form::SshKey,
         _ => return Err(invalid_metadata()),
@@ -1455,6 +1559,7 @@ fn attention_notice(form: &str) -> &'static str {
         "claude-token" => "Claude subscription token needs replacing",
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
+        "registry" => "Container registry credential needs replacing",
         _ => unreachable!("closed form"),
     }
 }
@@ -1470,7 +1575,7 @@ fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
         "codex" | "github" => "reconnect",
         "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" => "",
+        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" => "",
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -2502,6 +2607,9 @@ mod tests {
             let kind = match row.form {
                 codewire_access::CredentialAuthKind::OAuth => CredentialAuthenticationKind::Oauth,
                 codewire_access::CredentialAuthKind::ApiKey => CredentialAuthenticationKind::ApiKey,
+                codewire_access::CredentialAuthKind::AccessToken => {
+                    CredentialAuthenticationKind::AccessToken
+                }
                 codewire_access::CredentialAuthKind::ClaudeSignIn => {
                     CredentialAuthenticationKind::ClaudeSignIn
                 }
@@ -2524,7 +2632,8 @@ mod tests {
                 row.word
             );
             assert!(
-                row.slots.contains(&form_slot(form.word)),
+                row.slots.contains(&form_slot(form.word))
+                    || (row.word == "registry" && form_slot(form.word) == "registry"),
                 "{} fills {}",
                 row.word,
                 form.word

@@ -773,16 +773,27 @@ impl WorkspaceBindingState {
         let intercepts = crate::egress::assignment::interception_bindings(true, clients)
             .map_err(|_| BindError::Unavailable)?;
         let needed = crate::egress::front_door_hosts::needed(&intercepts);
-        let bound_hosts =
+        let mut bound_hosts =
             match super::bound_secrets::bound_hosts(bound_secrets, &intercepts, &self.reserved) {
                 Ok(hosts) => hosts,
                 Err(refusal) => {
                     return Err(self.refuse_bound_secrets(pod_uid, binding, &refusal).await);
                 }
             };
+        let registry_hosts = self
+            .store
+            .bound_registry_hosts(&binding.environment_id)
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        for host in registry_hosts {
+            if !bound_hosts.contains(&host) {
+                bound_hosts.insert(host);
+            }
+        }
         let mut missing = crate::egress::front_door_hosts::missing(&needed, &reported.hosts);
-        // A bound secret's hosts are in no fixed table: the front door serves
-        // them only when it says it serves bound-secret routes at all.
+        // A bound secret's or registry credential's hosts are in no fixed
+        // table: the front door serves them only when it says it serves
+        // bound-secret routes at all.
         if !reported.bound_routes {
             missing.extend(bound_hosts);
         }

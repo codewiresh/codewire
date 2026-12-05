@@ -80,11 +80,15 @@ fn the_picker_shows_every_type_as_approved() {
             ("Gemini API key", "paste a key from aistudio.google.com"),
             ("Antigravity", "sign in with Google for Antigravity"),
             ("SSH key", "generate one, or import an OpenSSH key file"),
+            (
+                "Container registry",
+                "Docker Hub, GHCR, or a private OCI registry",
+            ),
         ]
     );
     let words = picker.iter().map(|row| row.word).collect::<Vec<_>>();
-    assert_eq!(TYPE_HELP, format!("{} or ssh", words[..7].join(", ")));
-    assert_eq!(words[7], "ssh");
+    assert_eq!(TYPE_HELP, format!("{} or registry", words[..8].join(", ")));
+    assert_eq!(words[8], "registry");
     // Help output hides native `claude` while explicit `connect claude` still parses.
     for verb in ["add", "connect"] {
         let mut command = <Cli as clap::CommandFactory>::command();
@@ -142,6 +146,18 @@ fn a_flag_the_types_flow_doesnt_take_is_refused() {
             "--key-file doesn't apply to Anthropic API key",
         ),
         (&["add", "ssh", "-y"], "--yes doesn't apply to SSH key"),
+        (
+            &["add", "anthropic", "--preset", "ghcr"],
+            "--preset doesn't apply to Anthropic API key",
+        ),
+        (
+            &["connect", "codex", "--host", "registry.example.com"],
+            "--host doesn't apply to Codex",
+        ),
+        (
+            &["add", "registry", "--key-file", "/k"],
+            "--key-file doesn't apply to Container registry",
+        ),
     ] {
         let argv = [
             &["cw", "credentials", "--local"][..],
@@ -262,6 +278,7 @@ fn the_verbs_help_names_every_flow() {
             CredentialFlow::SignIn => "Sign in",
             CredentialFlow::Paste => "paste a key or token",
             CredentialFlow::SshKey => "set up an SSH key",
+            CredentialFlow::Registry => "add a container registry",
         };
         assert!(ADD_AND_CONNECT_ABOUT.contains(named), "{}", row.word);
     }

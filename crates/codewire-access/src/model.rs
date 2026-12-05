@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccessError, AccessProfileId, AccessProfileName, BrokerOperationId, BrokerRouteId,
-    CapabilitySlot, CredentialId, EnvironmentId, OwnerId, ProviderId,
+    AccessError, AccessProfileId, AccessProfileName, BoundCredentialSlot, BrokerOperationId,
+    BrokerRouteId, CapabilitySlot, CredentialId, EnvironmentId, OwnerId, ProviderId, ReservedHosts,
+    StoredRegistryBinding,
 };
 
 const MAX_LABEL_BYTES: usize = 256;
@@ -141,6 +142,8 @@ pub struct CredentialMetadata {
     pub account_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_public_key: Option<SshPublicKeyMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_binding: Option<StoredRegistryBinding>,
     pub status: CredentialStatus,
     /// Hard deadline for credential use, including refresh. OAuth access-token
     /// expiry is a separate provider detail inside the protected material.
@@ -187,6 +190,24 @@ impl CredentialMetadata {
                 })?
                 .validate()?;
         }
+        if self.provider.as_str() == "registry" || self.registry_binding.is_some() {
+            if self.provider.as_str() != "registry"
+                || self.authentication_kind != CredentialAuthKind::AccessToken
+            {
+                return Err(AccessError::InvalidField {
+                    field: "registry credential metadata",
+                });
+            }
+            self.registry_binding
+                .as_ref()
+                .ok_or(AccessError::InvalidField {
+                    field: "registry binding metadata",
+                })?
+                .parse(&ReservedHosts::default())
+                .map_err(|_| AccessError::InvalidField {
+                    field: "registry binding metadata",
+                })?;
+        }
         if self.revocation_generation == 0 {
             return Err(AccessError::ZeroGeneration {
                 field: "credential revocation generation",
@@ -224,6 +245,11 @@ pub struct AccessProfile {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entries: BTreeMap<CapabilitySlot, CredentialId>,
+    /// Host-bound credential entries keyed by `bound/<credential_id>` (#5967).
+    /// Disjoint from built-in capability slots so a profile can attach multiple
+    /// Docker/OCI registries with non-overlapping hosts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
 }
 
 impl AccessProfile {
@@ -239,6 +265,13 @@ impl AccessProfile {
             return Err(AccessError::InvalidField {
                 field: "access profile GitHub entry",
             });
+        }
+        for (slot, credential_id) in &self.bound_entries {
+            if slot.credential_id() != credential_id {
+                return Err(AccessError::CredentialIdentityMismatch {
+                    credential: credential_id.clone(),
+                });
+            }
         }
         Ok(())
     }

@@ -19,6 +19,15 @@ class SshPublicKey(TypedDict):
     fingerprint: str
 
 
+class RegistryBinding(TypedDict):
+    """Non-secret Docker/OCI registry binding metadata; never password or token."""
+
+    registry_hosts: list[str]
+    username: str
+    token_endpoint: str | None
+    preset: str | None
+
+
 class Credential(TypedDict):
     """Metadata only; no provider token or protected-store reference."""
 
@@ -31,6 +40,7 @@ class Credential(TypedDict):
     expires_at_unix: int | None
     revocation_generation: int
     ssh_public_key: SshPublicKey | None
+    registry_binding: RegistryBinding | None
 
 
 class GithubRepository(TypedDict):
@@ -124,6 +134,8 @@ def _credential(value: pb.Credential) -> Credential:
     if ((value.authentication_kind == pb.CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY)
             != value.HasField("ssh_public_key")):
         raise RuntimeError("credential response contains mismatched SSH public metadata")
+    if (value.provider == "registry") != value.HasField("registry_binding"):
+        raise RuntimeError("credential response contains mismatched registry binding metadata")
     return {
         "id": value.id, "name": value.name, "provider": value.provider,
         "authentication_kind": kinds[value.authentication_kind],
@@ -135,6 +147,20 @@ def _credential(value: pb.Credential) -> Credential:
             "openssh": value.ssh_public_key.openssh,
             "fingerprint": value.ssh_public_key.fingerprint,
         } if value.HasField("ssh_public_key") else None,
+        "registry_binding": {
+            "registry_hosts": list(value.registry_binding.registry_hosts),
+            "username": value.registry_binding.username,
+            "token_endpoint": (
+                value.registry_binding.token_endpoint
+                if value.registry_binding.HasField("token_endpoint")
+                else None
+            ),
+            "preset": (
+                value.registry_binding.preset
+                if value.registry_binding.HasField("preset")
+                else None
+            ),
+        } if value.HasField("registry_binding") else None,
     }
 
 

@@ -176,6 +176,7 @@ pub(crate) fn load_profile(
         name: AccessProfileName::parse(raw.1).map_err(|_| LocalCredentialError::CorruptMetadata)?,
         revision,
         entries,
+        bound_entries: BTreeMap::new(),
     };
     profile
         .validate()
@@ -263,6 +264,7 @@ pub(crate) fn load_profile_revision(
         name: AccessProfileName::parse(raw.1).map_err(|_| LocalCredentialError::CorruptMetadata)?,
         revision,
         entries: load_profile_entries(connection, id, revision)?,
+        bound_entries: BTreeMap::new(),
     };
     profile
         .validate()

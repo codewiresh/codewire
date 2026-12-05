@@ -26,7 +26,9 @@ use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
 use crate::access_profiles::edit::ReachedEnvironment;
-use crate::access_profiles::{AccessProfiles, ProfileSelector, ProfileUpdate, profile_entries};
+use crate::access_profiles::{
+    AccessProfiles, ProfileSelector, ProfileUpdate, profile_entries_with_bound,
+};
 
 /// The ErrorInfo reason of a profile edit that moves a slot to a different
 /// directly delivered credential without its owner's confirmation of where it
@@ -157,7 +159,7 @@ impl AccessProfileService for ProfileConnectService {
     ) -> ServiceResult<CreateAccessProfileResponse> {
         let user = account_user(&ctx)?;
         let request = request.to_owned_message();
-        let entries = profile_entries(
+        let (entries, bound_entries) = profile_entries_with_bound(
             request
                 .entries
                 .iter()
@@ -167,7 +169,8 @@ impl AccessProfileService for ProfileConnectService {
         let profile = bounded(
             &ctx,
             self.request_bound,
-            self.profiles.create(&user, &request.name, entries),
+            self.profiles
+                .create_with_bound(&user, &request.name, entries, bound_entries),
         )
         .await?;
         connectrpc::Response::ok(CreateAccessProfileResponse {
@@ -183,7 +186,7 @@ impl AccessProfileService for ProfileConnectService {
     ) -> ServiceResult<UpdateAccessProfileResponse> {
         let user = account_user(&ctx)?;
         let request = request.to_owned_message();
-        let entries = profile_entries(
+        let (entries, bound_entries) = profile_entries_with_bound(
             request
                 .entries
                 .iter()
@@ -197,11 +200,12 @@ impl AccessProfileService for ProfileConnectService {
         let update = bounded(
             &ctx,
             self.request_bound,
-            self.profiles.update(
+            self.profiles.update_with_bound(
                 &user,
                 &request.access_profile_id,
                 request.expected_revision,
                 entries,
+                bound_entries,
                 confirmed.as_deref(),
             ),
         )
@@ -392,6 +396,16 @@ fn proto_profile(profile: codewire_access::AccessProfile, is_default: bool) -> A
                 credential_id: id.as_str().to_owned(),
                 ..Default::default()
             })
+            .chain(
+                profile
+                    .bound_entries
+                    .into_iter()
+                    .map(|(slot, id)| AccessProfileEntry {
+                        capability_slot: slot.to_string(),
+                        credential_id: id.as_str().to_owned(),
+                        ..Default::default()
+                    }),
+            )
             .collect(),
         is_default,
         ..Default::default()

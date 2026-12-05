@@ -149,7 +149,7 @@ async fn reconnect_target(
     if record.version.revocation_generation != revision {
         return Err(Error::StaleRevision);
     }
-    Ok(EnrollmentTarget::Reconnect(record))
+    Ok(EnrollmentTarget::Reconnect(Box::new(record)))
 }
 
 pub(super) fn github_app_error(error: GitHubAppAuthorizationError) -> Error {

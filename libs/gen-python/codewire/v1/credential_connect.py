@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -567,6 +567,9 @@ class CredentialMutationService(Protocol):
     async def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def add_registry_credential(self, request: AddRegistryCredentialRequest, ctx: RequestContext[AddRegistryCredentialRequest, AddRegistryCredentialResponse]) -> AddRegistryCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -758,6 +761,16 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.add_messaging_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/AddRegistryCredential": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AddRegistryCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddRegistryCredentialRequest,
+                        output=AddRegistryCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.add_registry_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -1177,6 +1190,26 @@ class CredentialMutationServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def add_registry_credential(
+        self,
+        request: AddRegistryCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddRegistryCredentialResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddRegistryCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddRegistryCredentialRequest,
+                output=AddRegistryCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def rename_credential(
         self,
         request: RenameCredentialRequest,
@@ -1344,6 +1377,9 @@ class CredentialMutationServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def add_registry_credential(self, request: AddRegistryCredentialRequest, ctx: RequestContext[AddRegistryCredentialRequest, AddRegistryCredentialResponse]) -> AddRegistryCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
@@ -1535,6 +1571,16 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.add_messaging_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/AddRegistryCredential": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AddRegistryCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddRegistryCredentialRequest,
+                        output=AddRegistryCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.add_registry_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -1933,6 +1979,25 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=AddMessagingCredentialRequest,
                 output=AddMessagingCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def add_registry_credential(
+        self,
+        request: AddRegistryCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddRegistryCredentialResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddRegistryCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddRegistryCredentialRequest,
+                output=AddRegistryCredentialResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

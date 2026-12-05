@@ -181,3 +181,38 @@ fn docker_credential_helper_answers_only_bound_registries_with_placeholders() {
         Err(DockerHelperError::InvalidAction("bogus".to_owned()))
     );
 }
+
+#[test]
+fn sync_with_entries_round_trips_and_cleans_up_entries_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let docker_dir = dir.path().join(".docker");
+    let cfg = DockerRegistryConfig::new(&docker_dir);
+    let ph = placeholder("00aa");
+    let entries = vec![DockerCredentialEntry {
+        registry_host: GHCR_REGISTRY_HOST.to_owned(),
+        username: "octocat".to_owned(),
+        placeholder: ph.clone(),
+    }];
+
+    assert_eq!(
+        cfg.sync_with_entries(&entries).unwrap(),
+        DockerConfigSync::Updated
+    );
+    let read_back = cfg.read_entries().unwrap();
+    assert_eq!(read_back.len(), 1);
+    assert_eq!(read_back[0].registry_host, GHCR_REGISTRY_HOST);
+    assert_eq!(read_back[0].username, "octocat");
+    assert_eq!(read_back[0].placeholder.as_str(), ph.as_str());
+
+    let entries_path = docker_dir.join(".codewire-registry-entries.json");
+    let mode = fs::metadata(&entries_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Clearing entries removes the private entries file and credHelpers entry.
+    assert_eq!(
+        cfg.sync_with_entries(&[]).unwrap(),
+        DockerConfigSync::Cleaned
+    );
+    assert!(!entries_path.exists());
+    assert!(cfg.read_entries().unwrap().is_empty());
+}

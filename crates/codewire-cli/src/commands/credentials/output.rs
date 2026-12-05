@@ -33,6 +33,8 @@ pub(in crate::commands) struct CredentialView {
     account_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh_public_key: Option<codewire_access::SshPublicKeyMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry_binding: Option<codewire_access::StoredRegistryBinding>,
     status: &'static str,
     expires_at_unix: Option<u64>,
     revocation_generation: u64,
@@ -64,6 +66,7 @@ impl From<&CredentialRecord> for CredentialView {
             name: record.metadata.display_name.clone(),
             account_hint: record.metadata.account_hint.clone(),
             ssh_public_key: record.metadata.ssh_public_key.clone(),
+            registry_binding: record.metadata.registry_binding.clone(),
             status: status_label(record.metadata.status),
             expires_at_unix: record.metadata.expires_at_unix,
             revocation_generation: record.metadata.revocation_generation,
@@ -115,6 +118,14 @@ impl CredentialView {
                 codewire_access::SshPublicKeyMetadata {
                     openssh: key.openssh.clone(),
                     fingerprint: key.fingerprint.clone(),
+                }
+            }),
+            registry_binding: credential.registry_binding.as_option().map(|binding| {
+                codewire_access::StoredRegistryBinding {
+                    registry_hosts: binding.registry_hosts.clone(),
+                    username: binding.username.clone(),
+                    token_endpoint: binding.token_endpoint.clone(),
+                    preset: binding.preset.clone(),
                 }
             }),
             status: cloud_status(credential)?,
@@ -572,7 +583,7 @@ pub(in crate::commands) mod refusal {
                 .collect(),
         );
         format!(
-            "{provider} has no key to add; `add` takes an API key ({api_keys}), or an SSH key with `add ssh --key-file PATH`. Use `connect` for {connect_types}"
+            "{provider} has no key to add; `add` takes an API key ({api_keys}), a container registry with `add registry`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for {connect_types}"
         )
     }
 
@@ -589,6 +600,9 @@ pub(in crate::commands) mod refusal {
 
     /// `rotate` on an SSH key.
     pub(in crate::commands) const ROTATE_SSH: &str = "an SSH key isn't rotated in place; make a new one with `cw credentials generate ssh` or `add ssh`, then put it in the profile";
+
+    /// `rotate` on a container registry credential.
+    pub(in crate::commands) const ROTATE_REGISTRY: &str = "a container registry credential isn't rotated in place; add a new one with `cw credentials add registry`, then put it in the profile";
 
     /// `rotate` on a credential that comes from a provider sign-in.
     pub(in crate::commands) const ROTATE_CONNECTED: &str = "this credential comes from a provider sign-in, so it isn't pasted; reconnect it with `cw credentials connect` and its --name";
@@ -905,10 +919,17 @@ fn format_credentials_text(views: &[CredentialView], with_profiles: bool, now_un
         let rows: Vec<[String; 4]> = sorted.iter().map(|view| cells(view)).collect();
         table(["NAME", "KIND", "STATUS", "EXPIRES"], &rows)
     };
-    if let [view] = views
-        && let Some(key) = &view.ssh_public_key
-    {
-        output.push_str(&format!("  {}\n  {}\n", key.openssh, key.fingerprint));
+    if let [view] = views {
+        if let Some(key) = &view.ssh_public_key {
+            output.push_str(&format!("  {}\n  {}\n", key.openssh, key.fingerprint));
+        }
+        if let Some(binding) = &view.registry_binding {
+            output.push_str(&format!(
+                "  hosts: {}  username: {}\n",
+                binding.registry_hosts.join(", "),
+                binding.username
+            ));
+        }
     }
     output
 }
@@ -977,6 +998,12 @@ impl AccessProfileView {
                 .entries
                 .iter()
                 .map(|(slot, credential)| (slot.to_string(), credential.to_string()))
+                .chain(
+                    profile
+                        .bound_entries
+                        .iter()
+                        .map(|(slot, credential)| (slot.to_string(), credential.to_string())),
+                )
                 .collect(),
             github_connection: None,
             profile_created_at_unix_ms: Some(profile_created_at_unix_ms),
@@ -1405,6 +1432,7 @@ mod tests {
         assert_eq!(label("google", Kind::ApiKey), "Gemini API key");
         assert_eq!(label("google", Kind::Oauth), "Antigravity");
         assert_eq!(label("ssh", Kind::SshKey), "SSH key");
+        assert_eq!(label("registry", Kind::AccessToken), "Container registry");
         for row in &codewire_access::CREDENTIAL_TYPES {
             assert_eq!(
                 kind_label(row.provider, authentication_kind_label(row.form)),
@@ -1415,7 +1443,7 @@ mod tests {
         }
         assert_eq!(
             refusal::add_unsupported("mistral"),
-            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
+            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), a container registry with `add registry`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
         );
     }
 

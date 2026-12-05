@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-12-03
+updated: 2026-12-04
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -121,6 +121,7 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `anthropic`, `openai`, `gemini` | API key from stdin |
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
+| `registry` | Docker Hub, GHCR, or private registry host, username, and password or token from stdin |
 | `gmail` | Gmail: Google OAuth sign-in; defaults to read and draft at the front door |
 | `slack` | Slack: Slack OAuth v2 sign-in |
 | `notion` | Notion: Notion OAuth 2.0 sign-in |

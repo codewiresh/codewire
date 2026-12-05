@@ -490,6 +490,7 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
         crate::commands::CredentialProfileSlotArgs {
             profile: "same".into(),
             slot: "openai".into(),
+            credential: None,
         },
     )
     .await
@@ -628,6 +629,7 @@ async fn claude_slot_alias_sets_replaces_and_unsets_canonical_anthropic_slot_loc
         crate::commands::CredentialProfileSlotArgs {
             profile: "work".into(),
             slot: "claude".into(),
+            credential: None,
         },
     )
     .await
@@ -640,6 +642,7 @@ async fn claude_slot_alias_sets_replaces_and_unsets_canonical_anthropic_slot_loc
         crate::commands::CredentialProfileSlotArgs {
             profile: "work".into(),
             slot: "CLAUDE".into(),
+            credential: None,
         },
     )
     .await

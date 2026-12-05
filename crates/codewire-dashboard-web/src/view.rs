@@ -460,6 +460,7 @@ pub(crate) struct CredentialChoicesView {
     pub(crate) messaging: Vec<CredentialChoiceView>,
     pub(crate) notion: Vec<CredentialChoiceView>,
     pub(crate) ssh: Vec<CredentialChoiceView>,
+    pub(crate) registries: Vec<CredentialChoiceView>,
 }
 
 #[derive(Clone, Debug)]
@@ -522,6 +523,7 @@ impl CredentialRowView {
                 "iMessage / SMS (Linq)" | "iMessage / SMS (Blooio)" => "icon-imessage",
                 "Codex" => "icon-codex",
                 "GitHub" => "icon-github",
+                "Container registry" => "icon-box",
                 _ => "icon-key",
             }
         }
@@ -555,6 +557,13 @@ pub(crate) struct CredentialProfileRowView {
     pub(crate) messaging: String,
     pub(crate) notion: String,
     pub(crate) ssh: String,
+    pub(crate) registries: Vec<String>,
+}
+
+impl CredentialProfileRowView {
+    pub(crate) fn has_registry(&self, id: &str) -> bool {
+        self.registries.iter().any(|item| item == id)
+    }
 }
 
 /// One capability a credential withholds, and where it is put right.
@@ -768,6 +777,8 @@ pub(crate) struct CredentialProfileCreateSubmission {
     pub(crate) notion: String,
     #[serde(default)]
     pub(crate) ssh: String,
+    #[serde(default)]
+    pub(crate) registries: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -796,6 +807,8 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) notion: Option<String>,
     #[serde(default)]
     pub(crate) ssh: String,
+    #[serde(default)]
+    pub(crate) registries: Option<Vec<String>>,
     /// The environments a confirmation dialog listed, space-separated;
     /// absent from the edit itself (#6339).
     #[serde(default)]
@@ -829,6 +842,25 @@ pub(crate) struct CredentialApiKeySubmission {
     pub(crate) provider: String,
     pub(crate) name: String,
     pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) expiration_utc: String,
+}
+
+// Deliberately not Debug: submitted registry password/token material must not
+// enter derived diagnostics or a retained form model.
+#[derive(Deserialize)]
+pub(crate) struct CredentialRegistrySubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    #[serde(default)]
+    pub(crate) preset: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) registry_hosts: String,
+    pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) token_endpoint: String,
+    pub(crate) password: String,
     #[serde(default)]
     pub(crate) expiration_utc: String,
 }

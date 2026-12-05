@@ -194,13 +194,13 @@ impl PinnedRevision<'_> {
         if self.slots.len() != self.credentials.len() {
             return Err(Error::DatabaseUnavailable);
         }
-        let mut entries = BTreeMap::new();
-        for (slot, credential) in self.slots.iter().zip(&self.credentials) {
-            entries.insert(
-                CapabilitySlot::parse(slot.as_str()).map_err(|_| Error::CorruptRecord)?,
-                CredentialId::parse(credential.as_str()).map_err(|_| Error::CorruptRecord)?,
-            );
-        }
+        let pairs: Vec<(String, String)> = self
+            .slots
+            .iter()
+            .cloned()
+            .zip(self.credentials.iter().cloned())
+            .collect();
+        let (entries, bound_entries) = super::parse_profile_entry_rows(pairs)?;
         Ok(AccessProfile {
             id: self.binding.profile_id.clone(),
             placement: Placement::Platform,
@@ -209,6 +209,7 @@ impl PinnedRevision<'_> {
                 .map_err(|_| Error::CorruptRecord)?,
             revision,
             entries,
+            bound_entries,
         })
     }
 }

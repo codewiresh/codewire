@@ -42,6 +42,11 @@ message CredentialBridgeOpen {
   // boot digest). Only orchestration's credential relay sets it; the client
   // delegation path refuses a non-empty value.
   bytes projection_selection_sha256 = 7;
+  // Host-bound Docker/OCI registry credentials selected by this epoch's profile
+  // (#5967). Each entry carries only bound registry hosts, non-secret username,
+  // and the static per-environment cwp1_ placeholder for docker-credential-codewire,
+  // never a real password or issued bearer token.
+  repeated CredentialBridgeRegistryCredential registry_credentials = 8;
 }
 
 // One capability slot's placeholder. Not a secret, as it is worthless outside
@@ -49,6 +54,15 @@ message CredentialBridgeOpen {
 message CredentialBridgePlaceholder {
   string capability_slot = 1;
   string placeholder = 2 [debug_redact = true];
+}
+
+// One host-bound Docker/OCI registry credential projected to the guest's
+// ~/.docker/config.json and docker-credential-codewire helper (#5967).
+// Never carries the real password or an issued bearer token.
+message CredentialBridgeRegistryCredential {
+  repeated string registry_hosts = 1;
+  string username = 2;
+  string placeholder = 3 [debug_redact = true];
 }
 
 message CredentialHttpHeader {

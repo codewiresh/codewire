@@ -13,7 +13,15 @@ use super::*;
 
 pub(super) fn missing(args: &CredentialsArgs) -> bool {
     match &args.command {
-        CredentialsCommand::Add(a) => a.provider.is_none() || a.name.is_none(),
+        CredentialsCommand::Add(a) => {
+            if a.provider.as_deref() == Some("registry") {
+                a.name.is_none()
+                    || (a.registry.preset.is_none() && a.registry.hosts.is_empty())
+                    || a.registry.username.is_none()
+            } else {
+                a.provider.is_none() || a.name.is_none()
+            }
+        }
         CredentialsCommand::Connect(a) => {
             (a.credential_type.is_none() && a.provider.is_none()) || a.name.is_none()
         }
@@ -46,22 +54,26 @@ pub(super) async fn complete(
     match &mut args.command {
         CredentialsCommand::Add(a) => {
             a.guided |= guided;
-            fill_name(&mut a.name)?;
-            if a.provider.as_deref() == Some("ssh") && a.key_file.is_none() {
-                a.key_file = Some(
-                    guided::text("OpenSSH private-key file", None, |value| {
-                        let path = std::path::Path::new(value);
-                        if path
-                            .symlink_metadata()
-                            .is_ok_and(|metadata| metadata.is_file())
-                        {
-                            Ok(())
-                        } else {
-                            Err("Choose an existing private-key file".into())
-                        }
-                    })?
-                    .into(),
-                );
+            if a.provider.as_deref() == Some("registry") {
+                super::platform_credentials::complete_guided_registry(a)?;
+            } else {
+                fill_name(&mut a.name)?;
+                if a.provider.as_deref() == Some("ssh") && a.key_file.is_none() {
+                    a.key_file = Some(
+                        guided::text("OpenSSH private-key file", None, |value| {
+                            let path = std::path::Path::new(value);
+                            if path
+                                .symlink_metadata()
+                                .is_ok_and(|metadata| metadata.is_file())
+                            {
+                                Ok(())
+                            } else {
+                                Err("Choose an existing private-key file".into())
+                            }
+                        })?
+                        .into(),
+                    );
+                }
             }
         }
         CredentialsCommand::Connect(a) => {
@@ -321,6 +333,7 @@ async fn enroll_for_profile(
             account_hint: None,
             expires_at: None,
             key_file: None,
+            registry: types::RegistryAddArgs::default(),
             yes: false,
             output: crate::commands::OutputFormat::Text,
             guided: false,
@@ -344,7 +357,10 @@ async fn enroll_for_profile(
 fn enroll_options_for_slot(slot: &str) -> Vec<&'static codewire_access::CredentialType> {
     types::picker_credential_types()
         .into_iter()
-        .filter(|row| row.slots.contains(&slot))
+        .filter(|row| {
+            row.slots.contains(&slot)
+                || (slot == "registry" && row.flow == codewire_access::CredentialFlow::Registry)
+        })
         .collect()
 }
 
@@ -369,6 +385,9 @@ pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
         _ => return None,
     };
     let row = codewire_access::credential_type(word)?;
+    if row.flow == codewire_access::CredentialFlow::Registry {
+        return Some("registry".to_owned());
+    }
     let slot = if row.slots.contains(&row.word) {
         row.word
     } else {
@@ -590,6 +609,7 @@ mod tests {
                 ("openai", "OpenAI API key"),
                 ("gemini", "Gemini API key"),
                 ("ssh", "SSH key"),
+                ("registry", "Container registry"),
             ]
         );
         assert_eq!(
@@ -600,7 +620,8 @@ mod tests {
                 "anthropic",
                 "gemini",
                 "antigravity",
-                "ssh"
+                "ssh",
+                "registry"
             ]
         );
     }
@@ -754,7 +775,13 @@ mod tests {
             let options = enroll_options_for_slot(slot);
             assert!(!options.is_empty(), "slot {slot} has no enroll option");
             for row in options {
-                assert!(row.slots.contains(&slot), "{} not in {slot}", row.word);
+                assert!(
+                    row.slots.contains(&slot)
+                        || (slot == "registry"
+                            && row.flow == codewire_access::CredentialFlow::Registry),
+                    "{} not in {slot}",
+                    row.word
+                );
                 assert_ne!(
                     row.form,
                     codewire_access::CredentialAuthKind::ClaudeSignIn,
@@ -769,6 +796,7 @@ mod tests {
                 account_hint: None,
                 expires_at: None,
                 key_file: None,
+                registry: types::RegistryAddArgs::default(),
                 yes: false,
                 output: OutputFormat::Text,
                 guided: true,
@@ -777,6 +805,8 @@ mod tests {
             let slot = assignment_slot(&command);
             if row.slots == ["github"] {
                 assert_eq!(slot, None, "github has no profile slot");
+            } else if row.flow == codewire_access::CredentialFlow::Registry {
+                assert_eq!(slot.as_deref(), Some("registry"));
             } else {
                 let assigned = slot.expect("every non-github type has an assignment slot");
                 assert!(
@@ -793,6 +823,7 @@ mod tests {
             account_hint: None,
             expires_at: None,
             key_file: None,
+            registry: types::RegistryAddArgs::default(),
             yes: false,
             output: OutputFormat::Text,
             guided: true,

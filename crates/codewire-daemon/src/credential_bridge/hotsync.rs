@@ -5,8 +5,11 @@
 
 use std::io;
 
-use codewire_access::{ManagedCredentialClient, ManagedCredentialClients, ProjectedPlaceholders};
-use codewire_credential_bridge::EpochProjection;
+use codewire_access::{
+    BoundHost, ManagedCredentialClient, ManagedCredentialClients, ProjectedPlaceholders,
+    RegistryPlaceholder, ReservedHosts,
+};
+use codewire_credential_bridge::{EpochProjection, EpochRegistryProjection};
 use codewire_daemon_proto::codewire::bridge::v1;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +25,7 @@ pub(super) fn parse_open_projection(
     open: &v1::CredentialBridgeOpen,
     intercepted: bool,
 ) -> Result<EpochProjection, Status> {
-    if !intercepted && !open.placeholders.is_empty() {
+    if !intercepted && (!open.placeholders.is_empty() || !open.registry_credentials.is_empty()) {
         return Err(Status::invalid_argument(
             "credential bridge placeholders are not projected here",
         ));
@@ -54,10 +57,35 @@ pub(super) fn parse_open_projection(
             })?;
         Some(digest)
     };
+    let mut registry_credentials = Vec::with_capacity(open.registry_credentials.len());
+    let reserved = ReservedHosts::default();
+    for entry in &open.registry_credentials {
+        if entry.registry_hosts.is_empty() || entry.username.is_empty() {
+            return Err(Status::invalid_argument(
+                "credential bridge registry credential is invalid",
+            ));
+        }
+        let mut hosts = Vec::with_capacity(entry.registry_hosts.len());
+        for host in &entry.registry_hosts {
+            let parsed = BoundHost::parse(host, &reserved).map_err(|_| {
+                Status::invalid_argument("credential bridge registry host is invalid")
+            })?;
+            hosts.push(parsed.as_str().to_owned());
+        }
+        let placeholder = RegistryPlaceholder::parse(&entry.placeholder).map_err(|_| {
+            Status::invalid_argument("credential bridge registry placeholder is invalid")
+        })?;
+        registry_credentials.push(EpochRegistryProjection {
+            registry_hosts: hosts,
+            username: entry.username.clone(),
+            placeholder,
+        });
+    }
     Ok(EpochProjection {
         placeholders,
         managed_credential_clients,
         projection_selection_sha256,
+        registry_credentials,
     })
 }
 
@@ -309,6 +337,7 @@ mod tests {
             }],
             managed_credential_clients: clients.encode().to_owned(),
             projection_selection_sha256: digest.to_vec(),
+            registry_credentials: Vec::new(),
         };
         let parsed = parse_open_projection(&open, true).unwrap();
         assert_eq!(parsed.managed_credential_clients, Some(clients));
@@ -338,6 +367,32 @@ mod tests {
 
         // Placeholders on non-intercepted daemon are rejected.
         assert!(parse_open_projection(&open, false).is_err());
+
+        // Registry credentials require interception and valid placeholders.
+        let mut with_registry = empty.clone();
+        let reg_ph = codewire_access::RegistryPlaceholder::derive(
+            &codewire_access::PlaceholderKey::from_slice(
+                &[7; codewire_access::PLACEHOLDER_KEY_BYTES],
+            )
+            .unwrap(),
+            &codewire_access::EnvironmentId::parse("a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417").unwrap(),
+            &codewire_access::CredentialId::parse("0f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f0001").unwrap(),
+        );
+        with_registry
+            .registry_credentials
+            .push(v1::CredentialBridgeRegistryCredential {
+                registry_hosts: vec!["ghcr.io".to_owned()],
+                username: "octocat".to_owned(),
+                placeholder: reg_ph.as_str().to_owned(),
+            });
+        let parsed_reg = parse_open_projection(&with_registry, true).unwrap();
+        assert_eq!(parsed_reg.registry_credentials.len(), 1);
+        assert_eq!(
+            parsed_reg.registry_credentials[0].registry_hosts,
+            vec!["ghcr.io".to_owned()]
+        );
+        assert_eq!(parsed_reg.registry_credentials[0].username, "octocat");
+        assert!(parse_open_projection(&with_registry, false).is_err());
     }
 
     #[test]
@@ -352,6 +407,7 @@ mod tests {
             placeholders,
             managed_credential_clients: Some(updated_clients),
             projection_selection_sha256: Some([0x22; 32]),
+            registry_credentials: Vec::new(),
         };
 
         let applied = apply_epoch_projection(&base, &projection);
@@ -376,6 +432,7 @@ mod tests {
                 placeholders: ProjectedPlaceholders::default(),
                 managed_credential_clients: Some(ManagedCredentialClients::default()),
                 projection_selection_sha256: Some([0x33; 32]),
+                registry_credentials: Vec::new(),
             },
         );
         assert_eq!(
@@ -436,6 +493,7 @@ mod tests {
                         ManagedCredentialClients::from_profile_slots(["ssh"]).unwrap(),
                     ),
                     projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -460,6 +518,7 @@ mod tests {
                     placeholders: ProjectedPlaceholders::default(),
                     managed_credential_clients: Some(ManagedCredentialClients::default()),
                     projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -508,6 +567,7 @@ mod tests {
                         ManagedCredentialClients::from_profile_slots(["ssh"]).unwrap(),
                     ),
                     projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -573,6 +633,7 @@ mod tests {
                         ManagedCredentialClients::from_profile_slots(["ssh"]).unwrap(),
                     ),
                     projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )

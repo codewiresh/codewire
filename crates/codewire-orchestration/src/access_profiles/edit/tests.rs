@@ -21,6 +21,7 @@ fn credential(
         display_name: display_name.into(),
         account_hint: None,
         ssh_public_key: None,
+        registry_binding: None,
         status: CredentialStatus::Active,
         expires_at_unix: None,
         revocation_generation: 1,
@@ -39,6 +40,7 @@ fn profile(revision: u64, entries: &[(&str, &CredentialId)]) -> AccessProfile {
             .iter()
             .map(|(slot, id)| (CapabilitySlot::parse(*slot).unwrap(), (*id).clone()))
             .collect(),
+        bound_entries: BTreeMap::new(),
     }
 }
 

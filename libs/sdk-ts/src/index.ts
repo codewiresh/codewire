@@ -115,6 +115,7 @@ export { Credentials, EnrollmentOutcomeUnknownError } from "./credentials.js";
 export type {
   Credential,
   CredentialProvider,
+  RegistryBinding,
   SshPublicKey,
   GithubRepository,
   GithubRepositoryPage,

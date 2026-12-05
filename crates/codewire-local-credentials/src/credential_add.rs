@@ -57,6 +57,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             display_name: input.display_name,
             account_hint: input.account_hint,
             ssh_public_key,
+            registry_binding: None,
             status: CredentialStatus::Active,
             expires_at_unix: input.expires_at_unix,
             revocation_generation: 1,

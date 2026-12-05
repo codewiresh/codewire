@@ -584,6 +584,36 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn add_registry_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AddRegistryCredentialRequest>,
+    ) -> ServiceResult<proto::AddRegistryCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let password = zeroize::Zeroizing::new(std::mem::take(&mut request.password));
+        let metadata = self
+            .owner
+            .add_registry_credential(
+                authority,
+                super::registry::RegistryCredentialInput {
+                    name: request.name,
+                    registry_hosts: request.registry_hosts,
+                    username: request.username,
+                    token_endpoint: request.token_endpoint,
+                    preset: request.preset,
+                    password,
+                    expires_at_unix: request.expires_at_unix,
+                },
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::AddRegistryCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn revoke_credential(
         &self,
         ctx: RequestContext,
@@ -699,6 +729,16 @@ pub(super) fn credential(metadata: CredentialMetadata) -> proto::Credential {
                 ..Default::default()
             })
             .into(),
+        registry_binding: metadata
+            .registry_binding
+            .map(|binding| proto::RegistryBinding {
+                registry_hosts: binding.registry_hosts,
+                username: binding.username,
+                token_endpoint: binding.token_endpoint,
+                preset: binding.preset,
+                ..Default::default()
+            })
+            .into(),
         status: match metadata.status {
             CredentialStatus::Active => proto::CredentialStatus::Active,
             CredentialStatus::Expired => proto::CredentialStatus::Expired,
@@ -803,7 +843,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         }
         Error::NameReservesProvider => (
             ConnectCode::InvalidArgument,
-            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
+            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
         ),
         Error::GmailOAuthNotConfigured => (
             ConnectCode::FailedPrecondition,

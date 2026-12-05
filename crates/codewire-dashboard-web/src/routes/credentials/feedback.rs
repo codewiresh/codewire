@@ -10,6 +10,7 @@ pub(crate) fn approved_message(code: &str) -> &'static str {
     match code {
         "identity-saved" => "Git commit identity saved.",
         "credential-added" => "API key credential added.",
+        "registry-added" => "Container registry credential added.",
         "credential-generated" => "SSH identity generated.",
         "credential-imported" => "SSH identity imported.",
         "credential-renamed" => "Credential renamed.",
@@ -47,6 +48,7 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
             "The Git commit identity change could not be confirmed. Reload before trying again."
         }
         "credential-invalid" => "The credential submission is invalid.",
+        "registry-invalid" => "Check the registry preset or host, username, and password or token.",
         "claude-token-invalid" => {
             "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token."
         }

@@ -23,17 +23,27 @@ type SSHPublicKey struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
+// RegistryBinding is non-secret Docker/OCI registry binding metadata; the
+// password or token never has a credential metadata representation.
+type RegistryBinding struct {
+	RegistryHosts []string `json:"registry_hosts"`
+	Username      string   `json:"username"`
+	TokenEndpoint *string  `json:"token_endpoint,omitempty"`
+	Preset        *string  `json:"preset,omitempty"`
+}
+
 // Credential is personal platform metadata, without a provider token or store reference.
 type Credential struct {
-	ID                   string        `json:"id"`
-	Name                 string        `json:"name"`
-	Provider             string        `json:"provider"`
-	AuthenticationKind   string        `json:"authentication_kind"`
-	AccountHint          *string       `json:"account_hint,omitempty"`
-	Status               string        `json:"status"`
-	ExpiresAtUnix        *uint64       `json:"expires_at_unix,omitempty"`
-	RevocationGeneration uint64        `json:"revocation_generation"`
-	SSHPublicKey         *SSHPublicKey `json:"ssh_public_key,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name"`
+	Provider             string           `json:"provider"`
+	AuthenticationKind   string           `json:"authentication_kind"`
+	AccountHint          *string          `json:"account_hint,omitempty"`
+	Status               string           `json:"status"`
+	ExpiresAtUnix        *uint64          `json:"expires_at_unix,omitempty"`
+	RevocationGeneration uint64           `json:"revocation_generation"`
+	SSHPublicKey         *SSHPublicKey    `json:"ssh_public_key,omitempty"`
+	RegistryBinding      *RegistryBinding `json:"registry_binding,omitempty"`
 }
 
 // CodexDeviceChallenge contains a one-time code for the requesting user, never routine logs.
@@ -179,26 +189,47 @@ func fromProtoCredential(value *codewirev1.Credential) (*Credential, error) {
 	if (kind == "ssh_key") != (value.GetSshPublicKey() != nil) {
 		return nil, fmt.Errorf("codewire: credential response contains inconsistent SSH metadata")
 	}
+	if (value.GetProvider() == "registry") != (value.GetRegistryBinding() != nil) {
+		return nil, fmt.Errorf("codewire: credential response contains inconsistent registry metadata")
+	}
 	var sshPublicKey *SSHPublicKey
 	if value.GetSshPublicKey() != nil {
 		sshPublicKey = &SSHPublicKey{OpenSSH: value.GetSshPublicKey().GetOpenssh(), Fingerprint: value.GetSshPublicKey().GetFingerprint()}
 	}
+	var registryBinding *RegistryBinding
+	if binding := value.GetRegistryBinding(); binding != nil {
+		hosts := make([]string, len(binding.GetRegistryHosts()))
+		copy(hosts, binding.GetRegistryHosts())
+		registryBinding = &RegistryBinding{
+			RegistryHosts: hosts,
+			Username:      binding.GetUsername(),
+			TokenEndpoint: binding.TokenEndpoint,
+			Preset:        binding.Preset,
+		}
+	}
 	return &Credential{ID: value.GetId(), Name: value.GetName(), Provider: value.GetProvider(),
 		AuthenticationKind: kind, AccountHint: value.AccountHint, Status: status,
-		ExpiresAtUnix: value.ExpiresAtUnix, RevocationGeneration: value.GetRevocationGeneration(), SSHPublicKey: sshPublicKey}, nil
+		ExpiresAtUnix: value.ExpiresAtUnix, RevocationGeneration: value.GetRevocationGeneration(),
+		SSHPublicKey: sshPublicKey, RegistryBinding: registryBinding}, nil
 }
 
 func ensureCredentialConverterCoverage() error {
 	credentialConverterCoverageOnce.Do(func() {
 		messages := codewirev1.File_codewire_v1_credential_proto.Messages()
 		credentialConverterCoverageErr = ensureDescriptorCoverage("credential metadata", messages.ByName("Credential"), map[protoreflect.FieldNumber]protoreflect.Name{
-			1: "id", 2: "name", 3: "provider", 4: "authentication_kind", 5: "account_hint", 6: "status", 7: "expires_at_unix", 8: "revocation_generation", 9: "ssh_public_key",
+			1: "id", 2: "name", 3: "provider", 4: "authentication_kind", 5: "account_hint", 6: "status", 7: "expires_at_unix", 8: "revocation_generation", 9: "ssh_public_key", 10: "registry_binding",
 		})
 		if credentialConverterCoverageErr != nil {
 			return
 		}
 		credentialConverterCoverageErr = ensureDescriptorCoverage("SSH public key", messages.ByName("SshPublicKey"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "openssh", 2: "fingerprint",
+		})
+		if credentialConverterCoverageErr != nil {
+			return
+		}
+		credentialConverterCoverageErr = ensureDescriptorCoverage("registry binding", messages.ByName("RegistryBinding"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "registry_hosts", 2: "username", 3: "token_endpoint", 4: "preset",
 		})
 		if credentialConverterCoverageErr != nil {
 			return

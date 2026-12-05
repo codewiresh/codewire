@@ -355,6 +355,7 @@ fn public_metadata() -> (CredentialMetadata, SshPublicKey) {
             openssh: public.openssh().into(),
             fingerprint: public.fingerprint().into(),
         }),
+        registry_binding: None,
     };
     (metadata, public)
 }

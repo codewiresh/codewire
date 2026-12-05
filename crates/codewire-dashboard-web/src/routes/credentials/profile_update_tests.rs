@@ -203,6 +203,7 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        Vec::new(),
     )
     .unwrap();
     assert_eq!(profile_entries.len(), 1);
@@ -219,6 +220,7 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        Vec::new(),
     )
     .unwrap();
     assert_eq!(gemini_entries.len(), 1);
@@ -235,11 +237,29 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        Vec::new(),
     )
     .unwrap();
     assert_eq!(antigravity_entries.len(), 1);
     assert_eq!(antigravity_entries[0].capability_slot, "antigravity");
     assert_eq!(antigravity_entries[0].credential_id, id);
+    let reg_entries = entries(
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        vec![id.into()],
+    )
+    .unwrap();
+    assert_eq!(reg_entries.len(), 1);
+    assert_eq!(reg_entries[0].capability_slot, format!("bound/{id}"));
+    assert_eq!(reg_entries[0].credential_id, id);
     assert!(
         entries(
             "not-an-id".into(),
@@ -252,8 +272,85 @@ fn entries_are_closed_and_use_exact_credential_ids() {
             String::new(),
             String::new(),
             String::new(),
+            Vec::new(),
         )
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
+    const REG_ONE: &str = "55555555-5555-4555-8555-555555555555";
+    const REG_TWO: &str = "66666666-6666-4666-8666-666666666666";
+    let bound_one = format!("bound/{REG_ONE}");
+    let bound_two = format!("bound/{REG_TWO}");
+    let (api, calls) = upstream(vec![entry("codex", CODEX_ID), entry(&bound_one, REG_ONE)]).await;
+    let dashboard = serve(crate::app(config(&api.origin))).await;
+
+    // Submitting two registry checkboxes attaches both bound entries.
+    let (status, location) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("messaging", ""),
+            ("registries_present", "1"),
+            ("registry", REG_ONE),
+            ("registry", REG_TWO),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(location.contains("message=profile-updated"), "{location}");
+
+    // Submitting registries_present without any checked registry clears them.
+    let (status, _) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("messaging", ""),
+            ("registries_present", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // Omitting registries_present preserves the existing bound entry.
+    let (status, _) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("messaging", ""),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let updates = update_requests(&calls);
+    assert_eq!(updates.len(), 3);
+    assert_eq!(
+        updates[0].entries,
+        vec![
+            entry("codex", CODEX_ID),
+            entry(&bound_one, REG_ONE),
+            entry(&bound_two, REG_TWO),
+        ]
+    );
+    assert_eq!(updates[1].entries, vec![entry("codex", CODEX_ID)]);
+    assert_eq!(
+        updates[2].entries,
+        vec![entry("codex", CODEX_ID), entry(&bound_one, REG_ONE)]
     );
 }
 
@@ -315,6 +412,7 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
             ("notion", ""),
             ("messaging", ""),
             ("ssh", ""),
+            ("registries_present", "1"),
         ],
     )
     .await;
@@ -390,6 +488,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             messaging: String::new(),
             notion: String::new(),
             ssh: String::new(),
+            registries: Vec::new(),
         }],
         choices: CredentialChoicesView::default(),
     };
@@ -402,6 +501,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
         gemini: Some(String::new()),
         antigravity: None,
         ssh: String::new(),
+        registries: None,
         environments,
     };
     let confirmation = |html: &str| {

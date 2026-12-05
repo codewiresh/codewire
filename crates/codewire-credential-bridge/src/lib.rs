@@ -113,13 +113,25 @@ pub struct CredentialBridgeOutput {
 /// draining one, relaying only the requests already sent on it. A local VM
 /// restored from a VM checkpoint moves the bridge to its new identity with
 /// [`CredentialBridge::rotate_identity`].
+/// One host-bound Docker/OCI registry credential projected on
+/// `CredentialBridgeOpen` (#5967). Carries only bound registry hosts, the
+/// non-secret username, and the static per-environment `cwp1_` placeholder —
+/// never the real password or an issued bearer token.
+#[derive(Clone, Debug)]
+pub struct EpochRegistryProjection {
+    pub registry_hosts: Vec<String>,
+    pub username: String,
+    pub placeholder: codewire_access::RegistryPlaceholder,
+}
+
 /// Hot-synced epoch projection state carried on `CredentialBridgeOpen`
-/// (#4001, #6736). Material-free.
+/// (#4001, #6736, #5967). Material-free.
 #[derive(Clone, Debug, Default)]
 pub struct EpochProjection {
     pub placeholders: ProjectedPlaceholders,
     pub managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
     pub projection_selection_sha256: Option<[u8; 32]>,
+    pub registry_credentials: Vec<EpochRegistryProjection>,
 }
 
 /// Snapshot broadcast whenever a new bridge epoch activates (#6736).
@@ -1121,6 +1133,7 @@ impl PreparedBridgeConnection {
                 placeholders,
                 managed_credential_clients: None,
                 projection_selection_sha256: None,
+                registry_credentials: Vec::new(),
             },
             replacement,
         )

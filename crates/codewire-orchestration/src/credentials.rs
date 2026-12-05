@@ -72,12 +72,12 @@ impl Credentials {
                 .reader
                 .get(&owner, &credential_id(id)?)
                 .await
-                .map(CredentialLookup::Found)
+                .map(|credential| CredentialLookup::Found(Box::new(credential)))
                 .map_err(metadata_error),
             CredentialSelector::Name { name, provider } => {
                 let provider = provider.map(credential_provider).transpose()?;
                 match self.reader.resolve(&owner, name, provider.as_ref()).await {
-                    Ok(credential) => Ok(CredentialLookup::Found(credential)),
+                    Ok(credential) => Ok(CredentialLookup::Found(Box::new(credential))),
                     Err(CredentialNameError::Ambiguous { providers }) => {
                         Ok(CredentialLookup::Ambiguous(providers))
                     }
@@ -98,7 +98,7 @@ pub enum CredentialSelector<'a> {
 }
 
 pub enum CredentialLookup {
-    Found(CredentialMetadata),
+    Found(Box<CredentialMetadata>),
     /// The name matches the caller's credentials of these providers, sorted.
     Ambiguous(Vec<ProviderId>),
 }

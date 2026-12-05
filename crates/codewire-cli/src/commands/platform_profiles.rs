@@ -6,8 +6,9 @@ use codewire_access::{AccessProfileScope, CredentialAuthKind, ProviderId};
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
-    CredentialOperation, ParsedProfileSelector, parse_profile_selector, profile_set_credential,
-    profile_slot_for, profile_unset_slot, slot_provider,
+    CredentialOperation, ParsedProfileSelector, is_registry_slot, parse_profile_selector,
+    profile_registry_slot_for, profile_set_credential, profile_slot_for, profile_unset_slot,
+    slot_provider,
 };
 use super::*;
 
@@ -71,18 +72,17 @@ async fn handle_profile(
         }
         CredentialProfileCommand::Set(args) => {
             let selector = profile_set_credential(&args)?;
-            let slot = args.slot.as_deref().context("a provider is required")?;
+            let slot_arg = args.slot.as_deref().context("a provider is required")?;
             let credential =
-                super::platform_credentials::resolve_in(client, selector, slot_provider(slot))
+                super::platform_credentials::resolve_in(client, selector, slot_provider(slot_arg))
                     .await?;
             let kind = platform_authentication_kind(&credential)?;
-            let slot = profile_slot_for(
-                &credential.name,
-                slot,
-                &ProviderId::parse(&credential.provider)?,
-                kind,
-            )?
-            .to_string();
+            let provider = ProviderId::parse(&credential.provider)?;
+            let slot = if is_registry_slot(slot_arg) {
+                profile_registry_slot_for(&credential.name, &provider, kind, &credential.id)?
+            } else {
+                profile_slot_for(&credential.name, slot_arg, &provider, kind)?.to_string()
+            };
             let (profile, name) = profile_for_set(client, &args.profile).await?;
             let held = credential.name.clone();
             let entry = rpc::AccessProfileEntry {
@@ -116,6 +116,56 @@ async fn handle_profile(
             }
         }
         CredentialProfileCommand::Unset(args) => {
+            if is_registry_slot(&args.slot) {
+                let mut profile = resolve_profile(client, &args.profile, None).await?;
+                let bound_slots: Vec<String> = profile
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        codewire_access::BoundCredentialSlot::parse(&entry.capability_slot).is_ok()
+                    })
+                    .map(|entry| entry.capability_slot.clone())
+                    .collect();
+                let target_slot = if let Some(selector) = args.credential.as_deref() {
+                    let credential =
+                        super::platform_credentials::resolve_in(client, selector, Some("registry"))
+                            .await?;
+                    format!("bound/{}", credential.id)
+                } else {
+                    match bound_slots.as_slice() {
+                        [] => {
+                            anyhow::bail!(super::credentials::output::refusal::slot_not_selected(
+                                "cloud",
+                                &profile.name,
+                                "registry"
+                            ))
+                        }
+                        [only] => only.clone(),
+                        _ => anyhow::bail!(
+                            "profile {:?} holds multiple registry credentials; pass `unset registry NAME` to choose which one to remove",
+                            profile.name
+                        ),
+                    }
+                };
+                let before = profile.entries.len();
+                profile
+                    .entries
+                    .retain(|entry| entry.capability_slot != target_slot);
+                anyhow::ensure!(
+                    profile.entries.len() != before,
+                    super::credentials::output::refusal::slot_not_selected(
+                        "cloud",
+                        &profile.name,
+                        "registry"
+                    )
+                );
+                let done = super::credentials::output::profile_removed(&profile.name, "registry");
+                return update_profile(client, profile, &done, false).await;
+            }
+            anyhow::ensure!(
+                args.credential.is_none(),
+                "only `unset registry` takes a credential name"
+            );
             let slot = profile_unset_slot(&args.slot)?;
             let slot = slot.as_str();
             let mut profile = resolve_profile(client, &args.profile, None).await?;
@@ -836,6 +886,7 @@ mod tests {
             CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
                 profile: "work".into(),
                 slot: "ssh".into(),
+                credential: None,
             }),
         )
         .await
@@ -863,6 +914,7 @@ mod tests {
             CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
                 profile: "work".into(),
                 slot: "github".into(),
+                credential: None,
             }),
         ] {
             let error = handle_profile(&client(&server), command).await.unwrap_err();
@@ -1361,6 +1413,125 @@ mod tests {
             CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
                 profile: "work".into(),
                 slot: "claude".into(),
+                credential: None,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn registry_set_and_unset_bind_and_unbind_bound_slots() {
+        let server = MockServer::start().await;
+        let reg_id = "22222222-2222-4222-8222-222222222222";
+        let bound_slot = format!("bound/{reg_id}");
+        let reg_credential = rpc::Credential {
+            id: reg_id.into(),
+            name: "ghcr-work".into(),
+            provider: "registry".into(),
+            authentication_kind: rpc::CredentialAuthenticationKind::AccessToken.into(),
+            status: rpc::CredentialStatus::Active.into(),
+            revocation_generation: 1,
+            registry_binding: Some(rpc::RegistryBinding {
+                registry_hosts: vec!["ghcr.io".into()],
+                username: "octocat".into(),
+                token_endpoint: None,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        unary(
+            &server,
+            "CredentialService",
+            "GetCredential",
+            rpc::GetCredentialRequest {
+                selector: Some(rpc::get_credential_request::Selector::Name(
+                    "ghcr-work".into(),
+                )),
+                provider: Some("registry".into()),
+                ..Default::default()
+            },
+            rpc::GetCredentialResponse {
+                credential: Some(reg_credential.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let initial = profile();
+        expect_list(&server, vec![initial.clone()]).await;
+        let mut expected_entries = initial.entries.clone();
+        expected_entries.push(rpc::AccessProfileEntry {
+            capability_slot: bound_slot.clone(),
+            credential_id: reg_id.into(),
+            ..Default::default()
+        });
+        let with_registry = rpc::AccessProfile {
+            revision: REVISION + 1,
+            entries: expected_entries.clone(),
+            ..initial.clone()
+        };
+        unary(
+            &server,
+            "AccessProfileService",
+            "UpdateAccessProfile",
+            rpc::UpdateAccessProfileRequest {
+                access_profile_id: PROFILE.into(),
+                expected_revision: REVISION,
+                entries: expected_entries,
+                ..Default::default()
+            },
+            rpc::UpdateAccessProfileResponse {
+                access_profile: Some(with_registry.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Set(CredentialProfileSetArgs {
+                profile: "work".into(),
+                slot: Some("registry".into()),
+                credential: Some("ghcr-work".into()),
+                yes: false,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+        server.reset().await;
+
+        // Unset `registry` without naming it removes the sole attached registry.
+        expect_list(&server, vec![with_registry.clone()]).await;
+        expect_exact(&server, None, with_registry.clone()).await;
+        unary(
+            &server,
+            "AccessProfileService",
+            "UpdateAccessProfile",
+            rpc::UpdateAccessProfileRequest {
+                access_profile_id: PROFILE.into(),
+                expected_revision: REVISION + 1,
+                entries: initial.entries.clone(),
+                ..Default::default()
+            },
+            rpc::UpdateAccessProfileResponse {
+                access_profile: Some(rpc::AccessProfile {
+                    revision: REVISION + 2,
+                    entries: initial.entries,
+                    ..initial
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Unset(CredentialProfileSlotArgs {
+                profile: "work".into(),
+                slot: "registry".into(),
+                credential: None,
             }),
         )
         .await

@@ -537,14 +537,26 @@ pub(super) fn registry_client(
     https_only: bool,
     read_timeout: Duration,
 ) -> Result<Client, RegistryResolverError> {
-    Client::builder()
+    registry_client_with_ca(https_only, read_timeout, None)
+}
+
+pub(super) fn registry_client_with_ca(
+    https_only: bool,
+    read_timeout: Duration,
+    extra_ca_der: Option<&[u8]>,
+) -> Result<Client, RegistryResolverError> {
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(https_only)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(read_timeout)
-        .user_agent("codewire-local-vmm/1")
-        .build()
-        .map_err(|_| RegistryResolverError::Client)
+        .user_agent("codewire-local-vmm/1");
+    if let Some(der) = extra_ca_der {
+        let cert =
+            reqwest::Certificate::from_der(der).map_err(|_| RegistryResolverError::Client)?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().map_err(|_| RegistryResolverError::Client)
 }
 
 struct FetchedDocument {

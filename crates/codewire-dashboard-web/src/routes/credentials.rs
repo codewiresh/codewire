@@ -50,6 +50,7 @@ pub(crate) mod feedback;
 pub(super) mod github_install;
 mod lifecycle;
 mod profiles;
+pub(super) mod registry;
 use super::onboarding::credentials::{
     InPlaceDialogState, OnboardingReturn, render_in_place_for_onboarding,
 };
@@ -1494,6 +1495,7 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
             | "add-anthropic-api-key"
             | "add-gemini-api-key"
             | "add-claude-subscription-token"
+            | "add-registry"
             | "add-ssh"
             | "generate-ssh"
             | "import-ssh"
@@ -1595,6 +1597,7 @@ mod tests {
                 messaging: String::new(),
                 notion: String::new(),
                 ssh: String::new(),
+                registries: Vec::new(),
             }],
             choices: CredentialChoicesView::default(),
         }
@@ -1844,6 +1847,7 @@ mod tests {
             "github/authorize",
             "credentials/oauth/enroll",
             "credentials/api-key/add",
+            "credentials/registry/add",
             "credentials/claude-subscription-token/add",
             "credentials/ssh/generate",
             "credentials/ssh/import",
@@ -2301,7 +2305,7 @@ mod tests {
         );
         // Rows open their actions from a menu with no per-row manage dialog;
         // the profile row has Rename, Edit identities and Delete dialogs.
-        assert_eq!(html.matches("data-dialog id=").count(), 18);
+        assert_eq!(html.matches("data-dialog id=").count(), 19);
         assert!(!html.contains("data-dialog-auto-open"));
         assert!(!html.contains("<dialog open"));
         assert!(html.contains("name=\"expected_revocation_generation\" value=\"7\""));
@@ -2520,7 +2524,7 @@ mod tests {
                 .map(|tag| tag.split('>').next().unwrap())
                 .filter(|tag| tag.contains("data-dialog-private"))
                 .collect::<Vec<_>>();
-            assert_eq!(secrets.len(), 6);
+            assert_eq!(secrets.len(), 7);
             for tag in secrets {
                 assert!(!tag.contains(" value="), "{dialog}: {tag}");
             }

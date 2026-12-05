@@ -580,6 +580,16 @@ pub const CREDENTIAL_BRIDGE_INTERCEPTED_HEADER: &str = "x-codewire-credential-br
 /// it into the daemon's `CredentialBridgeOpen.placeholders`, and never logs or
 /// forwards the header itself.
 pub const CREDENTIAL_BRIDGE_PLACEHOLDERS_HEADER: &str = "x-codewire-credential-bridge-placeholders";
+/// Response header on the broker's admitted `CredentialBridge` stream of an
+/// intercepted epoch (#5967): prost-encoded `CredentialBridgeOpen` carrying only
+/// `registry_credentials` (hosts, non-secret username, static `cwp1_`
+/// placeholder). The relay copies them into `CredentialBridgeOpen.registry_credentials`
+/// for the guest daemon's `~/.docker/config.json` and `docker-credential-codewire`
+/// helper and never logs or forwards the header itself.
+pub const CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER: &str =
+    "x-codewire-credential-bridge-registry-credentials-bin";
+/// Maximum decoded byte size of [`CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER`].
+pub const CREDENTIAL_BRIDGE_MAX_REGISTRY_HEADER_BYTES: usize = 16 * 1024;
 /// Response header on the broker's admitted `CredentialBridge` stream: the
 /// canonical encoded `ManagedCredentialClients` for this epoch (#6736). The
 /// relay copies it into `CredentialBridgeOpen.managed_credential_clients` so

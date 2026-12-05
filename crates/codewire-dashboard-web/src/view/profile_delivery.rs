@@ -17,6 +17,7 @@ pub(crate) struct ProfileDeliveryView {
     pub(crate) gemini: Option<String>,
     pub(crate) antigravity: Option<String>,
     pub(crate) ssh: String,
+    pub(crate) registries: Option<Vec<String>>,
     pub(crate) environments: Vec<ReachedEnvironment>,
 }
 
@@ -157,6 +158,7 @@ mod tests {
                 gemini: None,
                 antigravity: None,
                 ssh: String::new(),
+                registries: None,
                 environments,
             }
             .reach_heading()

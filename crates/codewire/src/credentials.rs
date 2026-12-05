@@ -94,6 +94,20 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    /// Submit a Docker/OCI registry credential for protected storage. There is
+    /// deliberately no read-back method; the reply contains only committed
+    /// metadata and non-secret registry binding details.
+    pub async fn add_registry_credential(
+        &self,
+        request: AddRegistryCredentialRequest,
+    ) -> Result<AddRegistryCredentialResponse, ClientError> {
+        self.credential_mutations
+            .add_registry_credential_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     /// Submit a pasted Claude subscription token (`claude setup-token`) for
     /// protected storage, or replace an exact existing one. There is no
     /// read-back method; the reply contains only committed metadata.
@@ -419,7 +433,7 @@ fn github_enrollment_refusal(error: connectrpc::ConnectError) -> ClientError {
 }
 
 /// A new name that `PROVIDER/NAME` would read as another credential.
-const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/, google/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/, which reads as a provider; choose another name; no platform credential was changed";
+const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/, google/, registry/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/, which reads as a provider; choose another name; no platform credential was changed";
 
 fn codewire_reason(error: &ClientError) -> Option<&str> {
     error
@@ -672,6 +686,29 @@ mod tests {
         )
         .await;
         client.add_api_key_credential(request).await.unwrap();
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn registry_enrollment_uses_write_only_authenticated_mutation() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let request = AddRegistryCredentialRequest {
+            name: "ghcr-work".into(),
+            preset: Some("ghcr".into()),
+            username: "octocat".into(),
+            password: b"synthetic-registry-token".to_vec(),
+            expires_at_unix: Some(4_102_444_800),
+            ..Default::default()
+        };
+        unary(
+            &server,
+            "/codewire.v1.CredentialMutationService/AddRegistryCredential",
+            request.encode_to_vec(),
+            AddRegistryCredentialResponse::default().encode_to_vec(),
+        )
+        .await;
+        client.add_registry_credential(request).await.unwrap();
         server.verify().await;
     }
 

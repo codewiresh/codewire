@@ -58,7 +58,7 @@ const footer = async (owner: Locator, primary?: string, destructive = false) => 
   }
 };
 
-test("eight full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
+test("nine full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
   const errors: string[] = [];
   const posts: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -66,7 +66,7 @@ test("eight full-row choices open focused provider editors with Back and one foo
   const add = action(page, "Add credential");
   await add.click();
   const chooser = dialog(page, "Add credential");
-  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(8);
+  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
   await expect(action(chooser, "Connect Claude")).toHaveCount(0);
   for (const icon of ["icon-github", "icon-antigravity", "icon-codex", "icon-claude", "icon-openai", "icon-gemini"]) {
     await expect(chooser.locator(`use[href*="#${icon}"]`).first()).toBeAttached();
@@ -84,6 +84,7 @@ test("eight full-row choices open focused provider editors with Back and one foo
     ["Add OpenAI key", "Add OpenAI API key", "Add API key", "openai"],
     ["Add Anthropic key", "Add Anthropic API key", "Add API key", "anthropic"],
     ["Add Gemini key", "Add Gemini API key", "Add API key", "google"],
+    ["Add registry", "Add container registry", "Add registry", ""],
   ]) {
     const row = action(chooser, name);
     await row.click();
@@ -779,8 +780,8 @@ test("Add credential renders its providers directly inside the modal with separa
       hasDescription: (node.querySelector("div > span")?.textContent?.trim().length ?? 0) > 0,
     };
   }));
-  expect(rows).toHaveLength(8);
-  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(7).fill(true)]);
+  expect(rows).toHaveLength(9);
+  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(8).fill(true)]);
   expect(rows.every((r) => r.hasDescription)).toBe(true);
   await fits(page, add);
 });

@@ -720,6 +720,7 @@ pub(super) fn expiry_arg(value: &str) -> Result<u64, String> {
 pub(super) enum AddKind {
     ApiKey,
     SshKey,
+    Registry,
 }
 
 /// The types `add`'s own flow runs, the same in both placements, each with
@@ -737,6 +738,7 @@ pub(super) fn add_providers() -> Vec<(&'static str, AddKind, &'static str)> {
         .map(|row| {
             let kind = match row.flow {
                 CredentialFlow::SshKey => AddKind::SshKey,
+                CredentialFlow::Registry => AddKind::Registry,
                 CredentialFlow::Paste | CredentialFlow::SignIn => AddKind::ApiKey,
             };
             (row.word, kind, row.label)
@@ -756,12 +758,13 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 13] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 14] = [
     "codex",
     "openai",
     "github",
     "anthropic",
     "ssh",
+    "registry",
     "claude",
     "claude-token",
     "claude-subscription",
@@ -773,7 +776,7 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 13] = [
 ];
 
 /// How a credentials command names one credential.
-pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh or google), name:NAME or id:UUID";
+pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google or registry), name:NAME or id:UUID";
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.
@@ -803,6 +806,9 @@ pub(super) fn paste_prompt(provider: &str, kind: CredentialAuthKind) -> String {
         }
         ("github", CredentialAuthKind::AccessToken) => {
             "Paste your GitHub access token (from github.com/settings/tokens)".to_owned()
+        }
+        ("registry", CredentialAuthKind::AccessToken) => {
+            "Paste your registry password or access token".to_owned()
         }
         (provider, _) => format!("Paste the {provider} {what}"),
     }
@@ -1403,8 +1409,8 @@ pub(super) use profile_slot::CLAUDE_SLOT_ALIAS;
 use profile_slot::PROFILE_PROVIDERS;
 pub(super) use profile_slot::{
     PROFILE_SLOTS, ProfileSlotParser, SLOT_HELP, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot,
-    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
-    supported_profile_slot,
+    is_registry_slot, profile_registry_slot_for, profile_set_credential, profile_slot_for,
+    profile_unset_slot, slot_provider, supported_profile_slot,
 };
 
 #[cfg(test)]
@@ -1428,9 +1434,12 @@ mod tests {
             dashboard_only,
             BTreeSet::from(types::DASHBOARD_ONLY_CREDENTIAL_WORDS)
         );
-        let slots: BTreeSet<&str> = types::cli_credential_types()
+        let mut slots: BTreeSet<&str> = types::cli_credential_types()
             .flat_map(|row| row.slots.iter().copied())
             .collect();
+        // Container registries bind per credential (`bound/<id>`) under the
+        // `registry` CLI selector rather than a single capability slot.
+        slots.insert("registry");
         assert_eq!(BTreeSet::from(PROFILE_SLOTS), slots);
         let providers: BTreeSet<&str> = types::cli_credential_types()
             .map(|row| row.provider)
@@ -2067,6 +2076,7 @@ mod tests {
             account_hint: None,
             expires_at: None,
             key_file: Some("/deliberately-absent-key".into()),
+            registry: types::RegistryAddArgs::default(),
 
             yes: false,
 

@@ -130,6 +130,7 @@ fn args(provider: CredentialConnectProviderArg, name: &str, yes: bool) -> Creden
         output: crate::commands::OutputFormat::Text,
         expires_at: None,
         key_file: None,
+        registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
         account_hint: None,
         guided: false,
     }

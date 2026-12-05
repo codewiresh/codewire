@@ -11,7 +11,7 @@ use super::GITHUB_ALWAYS_INCLUDED;
 use crate::commands::{CredentialProfileSetArgs, trimmed_required};
 
 /// Canonical profile slots, in `set`'s picker order.
-pub(in crate::commands) const PROFILE_SLOTS: [&str; 7] = [
+pub(in crate::commands) const PROFILE_SLOTS: [&str; 8] = [
     "codex",
     "openai",
     "github",
@@ -19,6 +19,7 @@ pub(in crate::commands) const PROFILE_SLOTS: [&str; 7] = [
     "gemini",
     "antigravity",
     "ssh",
+    "registry",
 ];
 
 /// CLI input alias for the canonical `anthropic` profile slot (#6820).
@@ -29,10 +30,11 @@ pub(in crate::commands) const SLOT_HELP: &str =
     "Which of the profile's providers (claude is an alias for anthropic)";
 
 /// Error message naming every supported profile slot.
-pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, antigravity or ssh";
+pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, antigravity, ssh or registry";
 
 /// The providers whose credentials a profile may hold.
-pub(super) const PROFILE_PROVIDERS: [&str; 5] = ["openai", "anthropic", "github", "google", "ssh"];
+pub(super) const PROFILE_PROVIDERS: [&str; 6] =
+    ["openai", "anthropic", "github", "google", "ssh", "registry"];
 
 /// Canonical profile slot for user input, accepting `claude` as a
 /// case-insensitive alias for `anthropic` (#6820).
@@ -99,6 +101,11 @@ pub(in crate::commands) fn profile_set_credential(
         .ok_or_else(|| anyhow::anyhow!("select a credential for this provider"))
 }
 
+/// Whether `slot` selects the multi-entry container registry binding surface.
+pub(in crate::commands) fn is_registry_slot(slot: &str) -> bool {
+    canonical_profile_slot(slot) == Some("registry")
+}
+
 /// The provider whose credentials a profile slot takes, so `set SLOT NAME`
 /// needs no `PROVIDER/` (#4928): derived from `CREDENTIAL_TYPES` for every
 /// selectable slot (GitHub has no profile slot).
@@ -107,10 +114,39 @@ pub(in crate::commands) fn slot_provider(slot: &str) -> Option<&'static str> {
     if canonical == "github" {
         return None;
     }
+    if canonical == "registry" {
+        return Some("registry");
+    }
     codewire_access::CREDENTIAL_TYPES
         .iter()
         .find(|row| row.slots.contains(&canonical))
         .map(|row| row.provider)
+}
+
+/// Validate a credential being attached via `set registry NAME` and return its
+/// bound profile entry slot (`bound/<credential_id>`).
+pub(in crate::commands) fn profile_registry_slot_for(
+    name: &str,
+    provider: &ProviderId,
+    kind: CredentialAuthKind,
+    credential_id: &str,
+) -> anyhow::Result<String> {
+    if provider.as_str() == "registry" && kind == CredentialAuthKind::AccessToken {
+        let bound = codewire_access::BoundCredentialSlot::new(
+            codewire_access::CredentialId::parse(credential_id)
+                .context("invalid registry credential id")?,
+        );
+        return Ok(bound.to_string());
+    }
+    let label = crate::commands::credentials::output::authentication_kind_label;
+    let kind_name =
+        crate::commands::credentials::output::kind_label(provider.as_str(), label(kind));
+    anyhow::bail!(crate::commands::credentials::output::refusal::wrong_kind(
+        name,
+        &kind_name,
+        "registry",
+        &["Container registry".to_owned()],
+    ))
 }
 
 pub(in crate::commands) fn supported_profile_slot(
@@ -248,7 +284,11 @@ mod tests {
             }
             let providers: std::collections::BTreeSet<&str> = codewire_access::CREDENTIAL_TYPES
                 .iter()
-                .filter(|row| row.slots.contains(&slot))
+                .filter(|row| {
+                    row.slots.contains(&slot)
+                        || (slot == "registry"
+                            && row.flow == codewire_access::CredentialFlow::Registry)
+                })
                 .map(|row| row.provider)
                 .collect();
             assert_eq!(providers.len(), 1, "slot {slot} maps to {providers:?}");

@@ -252,7 +252,8 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
 
     // Leaf signing still includes `api.anthropic.com` even with zero active grants.
     let empty_grants = codewire_access::AvailableGrants::default();
-    let hosts = crate::platform::bridge::interception_leaf_hosts(&empty_grants, Some(config), &[]);
+    let hosts =
+        crate::platform::bridge::interception_leaf_hosts(&empty_grants, Some(config), &[], &[]);
     assert_eq!(hosts, BTreeSet::from(["api.anthropic.com"]));
 
     // Claude sign-in and Codex hosts likewise stay signed after a live unset.
@@ -264,6 +265,7 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
             intercepted_credential_clients: sign_in,
             projection_selection_sha256: [0xab; 32],
         }),
+        &[],
         &[],
     );
     assert_eq!(
@@ -279,6 +281,7 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
             intercepted_credential_clients: codex,
             projection_selection_sha256: [0xab; 32],
         }),
+        &[],
         &[],
     );
     assert_eq!(

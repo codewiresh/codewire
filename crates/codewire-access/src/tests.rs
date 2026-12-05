@@ -61,6 +61,7 @@ fn credential(id: &str, owner: Owner) -> CredentialMetadata {
         display_name: id.to_string(),
         account_hint: Some(format!("{id}@example.test")),
         ssh_public_key: None,
+        registry_binding: None,
         status: CredentialStatus::Active,
         expires_at_unix: Some(4_102_444_800),
         revocation_generation: 1,
@@ -123,6 +124,7 @@ fn profile(id: &str, owner: Owner, credential: &str) -> AccessProfile {
         entries: [(slot("codex"), credential_id(credential))]
             .into_iter()
             .collect(),
+        bound_entries: BTreeMap::new(),
     }
 }
 
@@ -1171,4 +1173,105 @@ fn every_store_refreshes_exactly_the_provider_logins_that_rotate() {
     ] {
         assert!(!with("anthropic", kind).is_refreshable_login(), "{kind:?}");
     }
+}
+
+#[test]
+fn registry_profile_entries_validate_hosts_and_derive_grants() {
+    let user = Owner::User(owner_id("user-one"));
+    let catalog = builtin_provider_catalog();
+    let docker_hub = CredentialMetadata {
+        id: credential_id("reg-docker"),
+        placement: Placement::Platform,
+        owner: user.clone(),
+        provider: provider_id("registry"),
+        authentication_kind: CredentialAuthKind::AccessToken,
+        display_name: "docker-hub".into(),
+        account_hint: None,
+        ssh_public_key: None,
+        registry_binding: Some(registry_preset("docker-hub").unwrap().binding("octocat")),
+        status: CredentialStatus::Active,
+        expires_at_unix: None,
+        revocation_generation: 1,
+    };
+    let ghcr = CredentialMetadata {
+        id: credential_id("reg-ghcr"),
+        display_name: "ghcr".into(),
+        registry_binding: Some(registry_preset("ghcr").unwrap().binding("octocat")),
+        ..docker_hub.clone()
+    };
+    let docker_hub_dup = CredentialMetadata {
+        id: credential_id("reg-docker-2"),
+        display_name: "docker-hub-2".into(),
+        ..docker_hub.clone()
+    };
+    let revoked = CredentialMetadata {
+        id: credential_id("reg-revoked"),
+        display_name: "private-revoked".into(),
+        status: CredentialStatus::Revoked,
+        registry_binding: Some(StoredRegistryBinding {
+            registry_hosts: vec!["registry.example.test".into()],
+            username: "robot".into(),
+            token_endpoint: None,
+            preset: None,
+        }),
+        ..docker_hub.clone()
+    };
+
+    docker_hub.validate().unwrap();
+    let mut bad_provider = docker_hub.clone();
+    bad_provider.provider = provider_id("openai");
+    assert!(bad_provider.validate().is_err());
+
+    let credentials: BTreeMap<_, _> = [&docker_hub, &ghcr, &docker_hub_dup, &revoked]
+        .into_iter()
+        .map(|c| (c.id.clone(), c.clone()))
+        .collect();
+
+    let mut work = AccessProfile {
+        placement: Placement::Platform,
+        entries: BTreeMap::new(),
+        bound_entries: [
+            (
+                BoundCredentialSlot::new(docker_hub.id.clone()),
+                docker_hub.id.clone(),
+            ),
+            (BoundCredentialSlot::new(ghcr.id.clone()), ghcr.id.clone()),
+            (
+                BoundCredentialSlot::new(revoked.id.clone()),
+                revoked.id.clone(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..profile("work", user.clone(), "unused")
+    };
+    validate_profile_entries(&work, &credentials, &catalog).unwrap();
+
+    let mut grant_context = context(credentials.keys().cloned());
+    grant_context.placement = GrantPlacement::Platform;
+    grant_context.organization_id = Some(owner_id("org-one"));
+    grant_context.allow_personal_credentials = true;
+    let derived = derive_registry_grants(
+        &grant_context,
+        &binding(&work),
+        &work,
+        &credentials,
+        &catalog,
+        &ReservedHosts::default(),
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(derived.grants.len(), 2);
+    assert_eq!(derived.withheld.len(), 1);
+    assert_eq!(
+        derived.withheld[&BoundCredentialSlot::new(revoked.id.clone())].reason,
+        WithheldReason::Revoked
+    );
+
+    // Two credentials binding the same registry host in one profile are refused.
+    work.bound_entries.insert(
+        BoundCredentialSlot::new(docker_hub_dup.id.clone()),
+        docker_hub_dup.id.clone(),
+    );
+    assert!(validate_profile_entries(&work, &credentials, &catalog).is_err());
 }

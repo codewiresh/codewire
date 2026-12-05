@@ -886,6 +886,9 @@ async fn run_epoch_on(
             // Whole or not at all: the daemon never projects part of a set.
             let placeholders = broker_placeholders(response.metadata(), config.interception)
                 .ok_or(Some(Unadmitted::BrokerPlaceholders))?;
+            let registry_credentials =
+                broker_registry_credentials(response.metadata(), config.interception)
+                    .ok_or(Some(Unadmitted::BrokerPlaceholders))?;
             let managed_clients = broker_managed_clients(response.metadata())
                 .ok_or(Some(Unadmitted::BrokerProjectionConfig))?;
             let selection_sha256 = broker_selection_sha256(response.metadata())
@@ -926,11 +929,12 @@ async fn run_epoch_on(
                 return Err(None);
             }
             let sender = prepared
-                .activate_with_projection(
+                .activate_with_registry(
                     &capabilities,
                     &placeholders,
                     managed_clients,
                     selection_sha256,
+                    registry_credentials,
                 )
                 .await
                 .map_err(|_| Some(Unadmitted::Activation))?;
@@ -1276,6 +1280,31 @@ pub(super) fn broker_placeholders(
         (false, None, _) => Some(ProjectedPlaceholders::default()),
         (true, Some(value), None) => ProjectedPlaceholders::from_header(value.to_str().ok()?).ok(),
         _ => None,
+    }
+}
+
+/// Host-bound Docker/OCI registry credentials admitted on an intercepted epoch
+/// (#5967): prost-encoded `CredentialBridgeOpen.registry_credentials`. Absent
+/// when none are selected; refused on a non-intercepted epoch or when malformed.
+pub(super) fn broker_registry_credentials(
+    metadata: &tonic::metadata::MetadataMap,
+    intercepted: bool,
+) -> Option<Vec<v1::CredentialBridgeRegistryCredential>> {
+    let mut values = metadata
+        .get_all_bin(codewire_daemon_proto::CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER)
+        .iter();
+    match (intercepted, values.next(), values.next()) {
+        (_, None, _) => Some(Vec::new()),
+        (false, Some(_), _) => None,
+        (true, Some(value), None) => {
+            let bytes = value.to_bytes().ok()?;
+            if bytes.len() > codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_REGISTRY_HEADER_BYTES {
+                return None;
+            }
+            let open = v1::CredentialBridgeOpen::decode(bytes.as_ref()).ok()?;
+            Some(open.registry_credentials)
+        }
+        (true, Some(_), Some(_)) => None,
     }
 }
 

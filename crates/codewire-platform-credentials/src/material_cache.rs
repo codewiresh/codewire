@@ -72,7 +72,7 @@ struct Entry {
 /// What one retained value was read for.
 #[derive(PartialEq, Eq)]
 enum EntryKey {
-    Credential(CredentialRecord),
+    Credential(Box<CredentialRecord>),
     Secret(SecretVersion),
 }
 
@@ -139,10 +139,9 @@ impl EpochMaterialCache {
     /// filled less than [`MATERIAL_REUSE_TTL`] ago.
     pub fn get(&self, record: &CredentialRecord) -> Option<ProtectedValue> {
         let entries = self.entries();
-        let entry = entries
-            .values
-            .iter()
-            .find(|entry| matches!(&entry.key, EntryKey::Credential(held) if held == record))?;
+        let entry = entries.values.iter().find(
+            |entry| matches!(&entry.key, EntryKey::Credential(held) if held.as_ref() == record),
+        )?;
         ProtectedValue::from_slice(&entry.value).ok()
     }
 
@@ -179,7 +178,7 @@ impl EpochMaterialCache {
     pub fn fill(&self, record: &CredentialRecord, value: &ProtectedValue) {
         let same = |entry: &Entry| entry.key.credential() == Some(&record.metadata.id);
         self.insert(
-            EntryKey::Credential(record.clone()),
+            EntryKey::Credential(Box::new(record.clone())),
             value.expose_secret(),
             same,
         );
@@ -349,6 +348,7 @@ mod tests {
                 display_name: "Synthetic".into(),
                 account_hint: None,
                 ssh_public_key: None,
+                registry_binding: None,
                 status: CredentialStatus::Active,
                 expires_at_unix: None,
                 revocation_generation: 1,

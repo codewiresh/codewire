@@ -238,6 +238,35 @@ async fn apply_epoch(
         .as_ref()
         .map_or(0, |bridge| bridge.environment_generation);
 
+    // Converge `~/.docker/config.json` and the `docker-credential-codewire`
+    // placeholder table on every epoch activation (#5967). Only static
+    // per-environment placeholders are written, never real registry passwords
+    // or issued bearer tokens.
+    let docker_entries: Vec<crate::docker_config::DockerCredentialEntry> = snapshot
+        .projection
+        .registry_credentials
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .registry_hosts
+                .iter()
+                .map(|host| crate::docker_config::DockerCredentialEntry {
+                    registry_host: host.clone(),
+                    username: entry.username.clone(),
+                    placeholder: entry.placeholder.clone(),
+                })
+        })
+        .collect();
+    if let Err(error) =
+        crate::docker_config::DockerRegistryConfig::new(base_config.home_root.join(".docker"))
+            .sync_with_entries(&docker_entries)
+    {
+        tracing::warn!(
+            error = %error,
+            "failed to converge managed Docker registry configuration for epoch"
+        );
+    }
+
     // Stop deselected writers first so they cannot race file cleanup, and
     // forget Codewire's written record so re-adding the slot later in the same
     // running sandbox is never mistaken for a user logout (#6736).
@@ -560,6 +589,7 @@ mod tests {
                             .unwrap(),
                     ),
                     projection_selection_sha256: Some([0x10; 32]),
+                    registry_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -601,6 +631,7 @@ mod tests {
                             .unwrap(),
                     ),
                     projection_selection_sha256: Some([0x20; 32]),
+                    registry_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -632,6 +663,7 @@ mod tests {
                     placeholders: ProjectedPlaceholders::default(),
                     managed_credential_clients: Some(ManagedCredentialClients::default()),
                     projection_selection_sha256: Some([0x30; 32]),
+                    registry_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -663,6 +695,7 @@ mod tests {
                         ManagedCredentialClients::from_profile_slots(["antigravity"]).unwrap(),
                     ),
                     projection_selection_sha256: Some([0x40; 32]),
+                    registry_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )

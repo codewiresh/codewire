@@ -7,7 +7,12 @@
 
 use std::collections::BTreeSet;
 
-use axum::{Form, extract::State, http::HeaderMap, response::Response};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse as _, Response},
+};
 use codewire_proto::codewire::v1::{AccessProfile, AccessProfileEntry};
 
 use super::{
@@ -31,8 +36,11 @@ pub(in crate::routes) async fn create_profile_action(
     State(state): State<AppState>,
     CredentialQuery(query): CredentialQuery,
     headers: HeaderMap,
-    Form(form): Form<CredentialProfileCreateSubmission>,
+    body: Bytes,
 ) -> Response {
+    let Ok(form) = parse_profile_create_submission(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let dialog = "create-profile";
     let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
         Ok(cookie) => cookie,
@@ -53,6 +61,7 @@ pub(in crate::routes) async fn create_profile_action(
         form.messaging,
         form.notion,
         form.ssh,
+        form.registries,
     ) {
         Ok(entries) => entries,
         Err(()) => return page_error_redirect("profile-invalid", dialog, &query, &headers),
@@ -67,8 +76,11 @@ pub(in crate::routes) async fn update_profile_action(
     State(state): State<AppState>,
     CredentialQuery(query): CredentialQuery,
     headers: HeaderMap,
-    Form(form): Form<CredentialProfileUpdateSubmission>,
+    body: Bytes,
 ) -> Response {
+    let Ok(form) = parse_profile_update_submission(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let dialog = row_action_dialog("profile", &form.profile_id, "edit");
     let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
         Ok(cookie) => cookie,
@@ -87,6 +99,7 @@ pub(in crate::routes) async fn update_profile_action(
     let retained_gemini = form.gemini.clone();
     let retained_antigravity = form.antigravity.clone();
     let retained_ssh = form.ssh.clone();
+    let retained_registries = form.registries.clone();
     let (explicit_gemini, preserve_gemini) = match form.gemini {
         Some(value) => (value, false),
         None => (String::new(), true),
@@ -111,6 +124,10 @@ pub(in crate::routes) async fn update_profile_action(
         Some(value) => (value, false),
         None => (String::new(), true),
     };
+    let (explicit_registries, preserve_registries) = match form.registries {
+        Some(value) => (value, false),
+        None => (Vec::new(), true),
+    };
     let mut profile_entries = match entries(
         form.codex,
         form.openai,
@@ -122,6 +139,7 @@ pub(in crate::routes) async fn update_profile_action(
         explicit_messaging,
         explicit_notion,
         form.ssh,
+        explicit_registries,
     ) {
         Ok(entries) => entries,
         Err(()) => return page_error_redirect("profile-invalid", &dialog, &query, &headers),
@@ -132,6 +150,7 @@ pub(in crate::routes) async fn update_profile_action(
         || preserve_slack
         || preserve_messaging
         || preserve_notion
+        || preserve_registries
     {
         let existing = match credentials_connect::get_profile_revision(
             &state,
@@ -174,6 +193,11 @@ pub(in crate::routes) async fn update_profile_action(
         {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
+        if preserve_registries
+            && append_preserved_bound_entries(&existing, &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
     }
     match credentials_connect::update_profile(
         &state,
@@ -196,6 +220,7 @@ pub(in crate::routes) async fn update_profile_action(
                 gemini: retained_gemini,
                 antigravity: retained_antigravity,
                 ssh: retained_ssh,
+                registries: retained_registries,
                 environments,
             };
             ask(&state, &headers, &query, delivery).await
@@ -289,6 +314,7 @@ pub(super) fn entries(
     messaging: String,
     notion: String,
     ssh: String,
+    registries: Vec<String>,
 ) -> Result<Vec<AccessProfileEntry>, ()> {
     let mut entries = Vec::new();
     for (slot, credential_id) in [
@@ -313,7 +339,158 @@ pub(super) fn entries(
             ..Default::default()
         });
     }
+    let mut seen_registries = BTreeSet::new();
+    for credential_id in registries {
+        if credential_id.is_empty() {
+            continue;
+        }
+        exact_id(&credential_id)?;
+        if !seen_registries.insert(credential_id.clone()) {
+            return Err(());
+        }
+        entries.push(AccessProfileEntry {
+            capability_slot: format!("bound/{credential_id}"),
+            credential_id,
+            ..Default::default()
+        });
+    }
     Ok(entries)
+}
+
+fn append_preserved_bound_entries(
+    existing: &AccessProfile,
+    target: &mut Vec<AccessProfileEntry>,
+) -> Result<(), ()> {
+    for entry in &existing.entries {
+        if entry
+            .capability_slot
+            .strip_prefix("bound/")
+            .is_some_and(|bound_id| bound_id == entry.credential_id)
+        {
+            exact_id(&entry.credential_id)?;
+            target.push(AccessProfileEntry {
+                capability_slot: entry.capability_slot.clone(),
+                credential_id: entry.credential_id.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreateSubmission, ()> {
+    let mut csrf = None;
+    let mut name = None;
+    let mut codex = String::new();
+    let mut openai = String::new();
+    let mut anthropic = String::new();
+    let mut gemini = String::new();
+    let mut antigravity = String::new();
+    let mut gmail = String::new();
+    let mut slack = String::new();
+    let mut messaging = String::new();
+    let mut notion = String::new();
+    let mut ssh = String::new();
+    let mut registries = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(body) {
+        let value = value.into_owned();
+        match key.as_ref() {
+            "_csrf" => csrf = Some(value),
+            "name" => name = Some(value),
+            "codex" => codex = value,
+            "openai" => openai = value,
+            "anthropic" => anthropic = value,
+            "gemini" => gemini = value,
+            "antigravity" => antigravity = value,
+            "gmail" => gmail = value,
+            "slack" => slack = value,
+            "messaging" => messaging = value,
+            "notion" => notion = value,
+            "ssh" => ssh = value,
+            "registry" if !value.is_empty() => registries.push(value),
+            _ => {}
+        }
+    }
+    Ok(CredentialProfileCreateSubmission {
+        csrf: csrf.ok_or(())?,
+        name: name.ok_or(())?,
+        codex,
+        openai,
+        anthropic,
+        gemini,
+        antigravity,
+        gmail,
+        slack,
+        messaging,
+        notion,
+        ssh,
+        registries,
+    })
+}
+
+fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdateSubmission, ()> {
+    let mut csrf = None;
+    let mut profile_id = None;
+    let mut expected_revision = None;
+    let mut codex = String::new();
+    let mut openai = String::new();
+    let mut anthropic = String::new();
+    let mut gemini = None;
+    let mut antigravity = None;
+    let mut gmail = None;
+    let mut slack = None;
+    let mut messaging = None;
+    let mut notion = None;
+    let mut ssh = String::new();
+    let mut registries_present = false;
+    let mut registries = Vec::new();
+    let mut confirmed_environments = None;
+    for (key, value) in url::form_urlencoded::parse(body) {
+        let value = value.into_owned();
+        match key.as_ref() {
+            "_csrf" => csrf = Some(value),
+            "profile_id" => profile_id = Some(value),
+            "expected_revision" => {
+                expected_revision = Some(value.parse::<u64>().map_err(|_| ())?);
+            }
+            "codex" => codex = value,
+            "openai" => openai = value,
+            "anthropic" => anthropic = value,
+            "gemini" => gemini = Some(value),
+            "antigravity" => antigravity = Some(value),
+            "gmail" => gmail = Some(value),
+            "slack" => slack = Some(value),
+            "messaging" => messaging = Some(value),
+            "notion" => notion = Some(value),
+            "ssh" => ssh = value,
+            "registries_present" => registries_present = true,
+            "registry" => {
+                registries_present = true;
+                if !value.is_empty() {
+                    registries.push(value);
+                }
+            }
+            "confirmed_environments" => confirmed_environments = Some(value),
+            _ => {}
+        }
+    }
+    Ok(CredentialProfileUpdateSubmission {
+        csrf: csrf.ok_or(())?,
+        profile_id: profile_id.ok_or(())?,
+        expected_revision: expected_revision.ok_or(())?,
+        codex,
+        openai,
+        anthropic,
+        gemini,
+        antigravity,
+        gmail,
+        slack,
+        messaging,
+        notion,
+        ssh,
+        registries: registries_present.then_some(registries),
+        confirmed_environments,
+    })
 }
 
 fn append_preserved_slot(

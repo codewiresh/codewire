@@ -46,6 +46,7 @@ impl Lease {
                 display_name: "synthetic-anthropic".into(),
                 account_hint: None,
                 ssh_public_key: None,
+                registry_binding: None,
                 status: CredentialStatus::Active,
                 expires_at_unix: None,
                 revocation_generation: 7,

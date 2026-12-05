@@ -1,5 +1,9 @@
 //! Personal platform credential commands: write-only keys and managed OAuth.
 
+mod registry;
+
+pub(super) use registry::complete_guided_registry;
+
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::connect::{
@@ -122,6 +126,9 @@ async fn handle_with_receipt(
         CredentialsCommand::Add(args) => {
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
                 return import_ssh(client, &args, execution).await;
+            }
+            if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Registry) {
+                return registry::add_registry(client, &args, execution).await;
             }
             if args.provider.as_deref() == Some(CLAUDE_SUBSCRIPTION) {
                 return super::credential_input::connect::connect(
@@ -279,6 +286,9 @@ fn rotation_metadata(
 ) -> anyhow::Result<rpc::Credential> {
     if current.authentication_kind == rpc::CredentialAuthenticationKind::SshKey {
         anyhow::bail!(super::credentials::output::refusal::ROTATE_SSH);
+    }
+    if current.provider == "registry" {
+        anyhow::bail!(super::credentials::output::refusal::ROTATE_REGISTRY);
     }
     anyhow::ensure!(
         matches!(current.provider.as_str(), "openai" | "anthropic" | "google")
@@ -1587,6 +1597,7 @@ mod tests {
             account_hint: None,
             expires_at: None,
             key_file: None,
+            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
             yes: false,
             output: crate::commands::OutputFormat::Text,
             guided: false,
@@ -1613,6 +1624,7 @@ mod tests {
                 account_hint: None,
                 expires_at: None,
                 key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 yes: false,
                 output: crate::commands::OutputFormat::Text,
                 guided: false,
@@ -2378,6 +2390,7 @@ mod tests {
             account_hint: None,
             expires_at: None,
             key_file: None,
+            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
 
             yes: false,
 
@@ -2487,6 +2500,7 @@ mod tests {
                 output: crate::commands::OutputFormat::Text,
                 expires_at: None,
                 key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 account_hint: None,
                 guided: false,
             }),

@@ -1973,6 +1973,7 @@ mod tests {
             display_name: "synthetic".into(),
             account_hint: None,
             ssh_public_key: None,
+            registry_binding: None,
             status,
             expires_at_unix: None,
             revocation_generation: 1,

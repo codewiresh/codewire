@@ -58,8 +58,9 @@ pub use front_door::{
     binds_messaging, binds_notion, binds_slack, front_door_hosts, one_label_under, routed_suffix,
 };
 pub use grant::{
-    AvailableGrants, DerivedGrant, GrantContext, GrantPlacement, GrantProfile, UngrantedGitHub,
-    Withheld, WithheldReason, derive_account_github_grant, derive_available_grants, derive_grants,
+    AvailableGrants, AvailableRegistryGrants, DerivedGrant, DerivedRegistryGrant, GrantContext,
+    GrantPlacement, GrantProfile, UngrantedGitHub, Withheld, WithheldReason,
+    derive_account_github_grant, derive_available_grants, derive_grants, derive_registry_grants,
     ungranted_github, validate_profile_entries,
 };
 pub use id::{

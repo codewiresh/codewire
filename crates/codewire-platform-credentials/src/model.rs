@@ -1,6 +1,6 @@
 use codewire_access::{
     CredentialAuthKind, CredentialId, CredentialMetadata, CredentialStatus, Owner, Placement,
-    ProviderCatalog, ProviderId, SshPublicKeyMetadata,
+    ProviderCatalog, ProviderId, ReservedHosts, SshPublicKeyMetadata, StoredRegistryBinding,
 };
 use codewire_protected_store::secret_envelope::{DekContext, TenantSecretScope};
 
@@ -72,10 +72,12 @@ impl CredentialRecord {
         registration: CredentialRegistration,
         catalog: &ProviderCatalog,
     ) -> Result<Self, Error> {
-        if registration.authentication_kind == CredentialAuthKind::SshKey {
+        if registration.authentication_kind == CredentialAuthKind::SshKey
+            || registration.provider.as_str() == "registry"
+        {
             return Err(Error::UnsupportedCredential);
         }
-        Self::registered_with_public_key(owner, registration, None, catalog)
+        Self::registered_with_metadata(owner, registration, None, None, catalog)
     }
 
     pub(crate) fn registered_ssh(
@@ -85,7 +87,7 @@ impl CredentialRecord {
         public_key: &codewire_protected_store::ssh_material::SshPublicKey,
         catalog: &ProviderCatalog,
     ) -> Result<Self, Error> {
-        Self::registered_with_public_key(
+        Self::registered_with_metadata(
             owner,
             CredentialRegistration {
                 provider: ProviderId::parse("ssh").expect("built-in provider"),
@@ -98,14 +100,41 @@ impl CredentialRecord {
                 openssh: public_key.openssh().to_owned(),
                 fingerprint: public_key.fingerprint().to_owned(),
             }),
+            None,
             catalog,
         )
     }
 
-    fn registered_with_public_key(
+    pub(crate) fn registered_registry(
+        owner: &Owner,
+        name: String,
+        binding: StoredRegistryBinding,
+        expires_at_unix: Option<u64>,
+        catalog: &ProviderCatalog,
+    ) -> Result<Self, Error> {
+        binding
+            .parse(&ReservedHosts::default())
+            .map_err(|_| Error::InvalidInput)?;
+        Self::registered_with_metadata(
+            owner,
+            CredentialRegistration {
+                provider: ProviderId::parse("registry").expect("built-in provider"),
+                authentication_kind: CredentialAuthKind::AccessToken,
+                display_name: name,
+                account_hint: None,
+                expires_at_unix,
+            },
+            None,
+            Some(binding),
+            catalog,
+        )
+    }
+
+    fn registered_with_metadata(
         owner: &Owner,
         registration: CredentialRegistration,
         ssh_public_key: Option<SshPublicKeyMetadata>,
+        registry_binding: Option<StoredRegistryBinding>,
         catalog: &ProviderCatalog,
     ) -> Result<Self, Error> {
         // OAuth logins are personal; an organization never holds one.
@@ -127,6 +156,7 @@ impl CredentialRecord {
                 display_name: registration.display_name,
                 account_hint: registration.account_hint,
                 ssh_public_key,
+                registry_binding,
                 status: CredentialStatus::Active,
                 expires_at_unix: registration.expires_at_unix,
                 revocation_generation: version.revocation_generation,
@@ -236,6 +266,20 @@ pub(crate) fn parse_ssh_public_key(
         })),
         _ => Err(Error::CorruptRecord),
     }
+}
+
+pub(crate) fn parse_registry_binding(
+    raw: Option<String>,
+) -> Result<Option<StoredRegistryBinding>, Error> {
+    let Some(json) = raw else {
+        return Ok(None);
+    };
+    let parsed: StoredRegistryBinding =
+        serde_json::from_str(&json).map_err(|_| Error::CorruptRecord)?;
+    parsed
+        .parse(&ReservedHosts::default())
+        .map_err(|_| Error::CorruptRecord)?;
+    Ok(Some(parsed))
 }
 
 pub(crate) fn parse_status(value: &str) -> Result<CredentialStatus, Error> {

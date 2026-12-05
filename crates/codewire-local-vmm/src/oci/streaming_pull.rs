@@ -23,7 +23,9 @@ use codewire_vmm_guest_probe::oci_unpack::{
 use codewire_vmm_guest_probe::{LayerEncoding, SetupArchitecture, Sha256Value};
 use futures::StreamExt as _;
 use oci_spec::image::{ImageIndex, ImageManifest};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, LOCATION};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, HeaderValue, LOCATION, WWW_AUTHENTICATE,
+};
 use reqwest::{Client, Response, StatusCode};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -33,7 +35,7 @@ use zeroize::Zeroizing;
 use super::registry::{
     AnonymousTokenResponse, BLOB_ATTEMPTS, BearerChallenge, BearerToken, MANIFEST_ACCEPT,
     MAXIMUM_REDIRECTS, MAXIMUM_TOKEN_RESPONSE_BYTES, bearer_challenge, bounded_response_body,
-    distribution_url, parse_digest_header, registry_client, response_media_type,
+    distribution_url, parse_digest_header, registry_client_with_ca, response_media_type,
     select_platform_manifest, status_error, validate_image_configuration, validate_index,
     validate_manifest, validate_transport_url,
 };
@@ -111,22 +113,103 @@ pub enum StreamingPullError {
     Io(#[from] io::Error),
 }
 
+/// Private registry authentication for `oci-pull` (#5967).
+///
+/// In a hosted Phase 1 VM, `secret` is only the static per-environment `cwp1_`
+/// placeholder swapped by the credential broker at the front door — never a
+/// real registry password or issued bearer token. Never printed in `Debug`.
+#[derive(Clone)]
+pub struct OciPullAuth {
+    pub username: String,
+    pub secret: Zeroizing<String>,
+    pub extra_ca_der: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for OciPullAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OciPullAuth")
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field("has_extra_ca", &self.extra_ca_der.is_some())
+            .finish()
+    }
+}
+
+impl OciPullAuth {
+    fn basic_header_value(&self) -> Result<HeaderValue, RegistryResolverError> {
+        let mut raw = Zeroizing::new(Vec::with_capacity(
+            self.username.len() + 1 + self.secret.len(),
+        ));
+        raw.extend_from_slice(self.username.as_bytes());
+        raw.push(b':');
+        raw.extend_from_slice(self.secret.as_bytes());
+        let encoded = Zeroizing::new(encode_base64_standard(&raw));
+        HeaderValue::from_str(&format!("Basic {}", encoded.as_str()))
+            .map_err(|_| RegistryResolverError::AuthenticationFailed)
+    }
+}
+
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+enum RegistryAuthHeader {
+    Bearer(BearerToken),
+    Basic(HeaderValue),
+}
+
+impl RegistryAuthHeader {
+    fn header_value(&self) -> Result<HeaderValue, RegistryResolverError> {
+        match self {
+            Self::Bearer(token) => token.header_value(),
+            Self::Basic(value) => Ok(value.clone()),
+        }
+    }
+}
+
 struct PullClient {
     client: Client,
     architecture: OciArchitecture,
     limits: StreamingPullLimits,
     base_override: Option<Url>,
     allow_plain_http: bool,
+    auth: Option<OciPullAuth>,
 }
 
 impl PullClient {
-    fn new(limits: StreamingPullLimits) -> Result<Self, StreamingPullError> {
+    fn new(
+        limits: StreamingPullLimits,
+        auth: Option<OciPullAuth>,
+    ) -> Result<Self, StreamingPullError> {
+        let ca_der = auth.as_ref().and_then(|a| a.extra_ca_der.as_deref());
         Ok(Self {
-            client: registry_client(true, limits.read_timeout)?,
+            client: registry_client_with_ca(true, limits.read_timeout, ca_der)?,
             architecture: OciArchitecture::native()?,
             limits,
             base_override: None,
             allow_plain_http: false,
+            auth,
         })
     }
 
@@ -136,12 +219,23 @@ impl PullClient {
         architecture: OciArchitecture,
         limits: StreamingPullLimits,
     ) -> Result<Self, StreamingPullError> {
+        Self::for_test_with_auth(base, architecture, limits, None)
+    }
+
+    #[cfg(test)]
+    fn for_test_with_auth(
+        base: Url,
+        architecture: OciArchitecture,
+        limits: StreamingPullLimits,
+        auth: Option<OciPullAuth>,
+    ) -> Result<Self, StreamingPullError> {
         Ok(Self {
-            client: registry_client(false, limits.read_timeout)?,
+            client: registry_client_with_ca(false, limits.read_timeout, None)?,
             architecture,
             limits,
             base_override: Some(base),
             allow_plain_http: true,
+            auth,
         })
     }
 
@@ -166,12 +260,14 @@ impl PullClient {
             parsed.manifest_reference(),
         )?;
         let first = self.send_manifest(&manifest_url, None).await?;
-        let (response, bearer) = if first.status() == StatusCode::UNAUTHORIZED {
-            let challenge =
-                bearer_challenge(first.headers(), parsed.repository(), self.allow_plain_http)?;
-            let token = self.fetch_anonymous_token(challenge).await?;
-            let response = self.send_manifest(&manifest_url, Some(&token)).await?;
-            (response, Some(token))
+        let (response, auth_header) = if first.status() == StatusCode::UNAUTHORIZED {
+            let auth_header = self
+                .resolve_unauthorized_auth(first.headers(), parsed.repository())
+                .await?;
+            let response = self
+                .send_manifest(&manifest_url, Some(&auth_header))
+                .await?;
+            (response, Some(auth_header))
         } else {
             (first, None)
         };
@@ -189,7 +285,9 @@ impl PullClient {
                 "manifests",
                 selected.digest.as_str(),
             )?;
-            let response = self.send_manifest(&selected_url, bearer.as_ref()).await?;
+            let response = self
+                .send_manifest(&selected_url, auth_header.as_ref())
+                .await?;
             document = self
                 .admit_manifest_response(response, Some(&selected.digest), Some(&selected))
                 .await?;
@@ -229,7 +327,12 @@ impl PullClient {
         }
 
         let config_bytes = self
-            .fetch_small_blob(&base, parsed.repository(), &config_desc, bearer.as_ref())
+            .fetch_small_blob(
+                &base,
+                parsed.repository(),
+                &config_desc,
+                auth_header.as_ref(),
+            )
             .await?;
         let diff_ids = validate_image_configuration(&config_bytes, self.architecture)?;
         if diff_ids.len() != layers.len() {
@@ -246,7 +349,7 @@ impl PullClient {
                 &base,
                 parsed.repository(),
                 layer,
-                bearer.as_ref(),
+                auth_header.as_ref(),
                 &mut scratch,
             )
             .await?;
@@ -297,20 +400,105 @@ impl PullClient {
     async fn send_manifest(
         &self,
         url: &Url,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
     ) -> Result<Response, RegistryResolverError> {
         let mut request = self
             .client
             .get(url.clone())
             .header(ACCEPT, MANIFEST_ACCEPT)
             .timeout(self.limits.document_timeout);
-        if let Some(bearer) = bearer {
-            request = request.header(AUTHORIZATION, bearer.header_value()?);
+        if let Some(auth) = auth {
+            request = request.header(AUTHORIZATION, auth.header_value()?);
         }
         request
             .send()
             .await
             .map_err(|_| RegistryResolverError::Transport)
+    }
+
+    async fn send_manifest_head(
+        &self,
+        url: &Url,
+        auth: Option<&RegistryAuthHeader>,
+    ) -> Result<Response, RegistryResolverError> {
+        let mut request = self
+            .client
+            .head(url.clone())
+            .header(ACCEPT, MANIFEST_ACCEPT)
+            .timeout(self.limits.document_timeout);
+        if let Some(auth) = auth {
+            request = request.header(AUTHORIZATION, auth.header_value()?);
+        }
+        request
+            .send()
+            .await
+            .map_err(|_| RegistryResolverError::Transport)
+    }
+
+    async fn resolve_unauthorized_auth(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        repository: &str,
+    ) -> Result<RegistryAuthHeader, RegistryResolverError> {
+        let is_basic_challenge = headers
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| {
+                value
+                    .trim_start()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic"))
+            });
+        if is_basic_challenge && let Some(auth) = &self.auth {
+            return Ok(RegistryAuthHeader::Basic(auth.basic_header_value()?));
+        }
+        let challenge = bearer_challenge(headers, repository, self.allow_plain_http)?;
+        let token = self.fetch_token(challenge).await?;
+        Ok(RegistryAuthHeader::Bearer(token))
+    }
+
+    /// Verify that the requesting environment's own registry credential still
+    /// authorizes the exact `host/repository@digest` manifest via `HEAD` before
+    /// reusing any cached private-image disk (cw-security condition 3, #5967).
+    /// Any error, timeout, or non-2xx refuses reuse.
+    async fn verify_manifest_head(&self, image_ref: &str) -> Result<(), StreamingPullError> {
+        let parsed = RegistryReference::parse_normalized(image_ref)?;
+        let base = match &self.base_override {
+            Some(base) => base.clone(),
+            None => parsed.distribution_base_url()?,
+        };
+        validate_transport_url(&base, self.allow_plain_http, true)?;
+        let manifest_url = distribution_url(
+            &base,
+            parsed.repository(),
+            "manifests",
+            parsed.manifest_reference(),
+        )?;
+        let first = self.send_manifest_head(&manifest_url, None).await?;
+        let response = if first.status() == StatusCode::UNAUTHORIZED {
+            let auth_header = self
+                .resolve_unauthorized_auth(first.headers(), parsed.repository())
+                .await?;
+            self.send_manifest_head(&manifest_url, Some(&auth_header))
+                .await?
+        } else {
+            first
+        };
+        if !response.status().is_success() {
+            return Err(status_error(response.status()).into());
+        }
+        if let Some(expected_digest) = parsed.digest()
+            && let Some(header_digest) = response
+                .headers()
+                .get("docker-content-digest")
+                .map(parse_digest_header)
+                .transpose()?
+            && &header_digest != expected_digest
+        {
+            return Err(RegistryResolverError::DigestMismatch.into());
+        }
+        Ok(())
     }
 
     async fn admit_manifest_response(
@@ -359,7 +547,7 @@ impl PullClient {
         })
     }
 
-    async fn fetch_anonymous_token(
+    async fn fetch_token(
         &self,
         challenge: BearerChallenge,
     ) -> Result<BearerToken, RegistryResolverError> {
@@ -371,10 +559,11 @@ impl PullClient {
             }
             query.append_pair("scope", &challenge.scope);
         }
-        let response = self
-            .client
-            .get(url)
-            .timeout(self.limits.document_timeout)
+        let mut request = self.client.get(url).timeout(self.limits.document_timeout);
+        if let Some(auth) = &self.auth {
+            request = request.header(AUTHORIZATION, auth.basic_header_value()?);
+        }
+        let response = request
             .send()
             .await
             .map_err(|_| RegistryResolverError::Transport)?;
@@ -398,14 +587,14 @@ impl PullClient {
         base: &Url,
         repository: &str,
         descriptor: &ResolvedDescriptor,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
     ) -> Result<Vec<u8>, RegistryResolverError> {
         let response = self
             .open_blob_response(
                 base,
                 repository,
                 descriptor,
-                bearer,
+                auth,
                 self.limits.document_timeout,
             )
             .await?;
@@ -425,7 +614,7 @@ impl PullClient {
         base: &Url,
         repository: &str,
         descriptor: &ResolvedDescriptor,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
         scratch: &mut File,
     ) -> Result<(), StreamingPullError> {
         let mut attempt = 1;
@@ -433,7 +622,7 @@ impl PullClient {
             scratch.set_len(0)?;
             scratch.seek(SeekFrom::Start(0))?;
             match self
-                .download_blob_once(base, repository, descriptor, bearer, scratch)
+                .download_blob_once(base, repository, descriptor, auth, scratch)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -452,17 +641,11 @@ impl PullClient {
         base: &Url,
         repository: &str,
         descriptor: &ResolvedDescriptor,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
         scratch: &mut File,
     ) -> Result<(), StreamingPullError> {
         let response = self
-            .open_blob_response(
-                base,
-                repository,
-                descriptor,
-                bearer,
-                self.limits.pull_timeout,
-            )
+            .open_blob_response(base, repository, descriptor, auth, self.limits.pull_timeout)
             .await?;
         let mut stream = response.bytes_stream();
         let mut written = 0_u64;
@@ -495,11 +678,11 @@ impl PullClient {
         base: &Url,
         repository: &str,
         descriptor: &ResolvedDescriptor,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
         timeout: Duration,
     ) -> Result<Response, RegistryResolverError> {
         let mut url = distribution_url(base, repository, "blobs", descriptor.digest.as_str())?;
-        let mut response = self.send_blob(&url, bearer, timeout).await?;
+        let mut response = self.send_blob(&url, auth, timeout).await?;
         for _ in 0..MAXIMUM_REDIRECTS {
             if response.status().is_redirection() {
                 let location = response
@@ -511,6 +694,7 @@ impl PullClient {
                     .join(location)
                     .map_err(|_| RegistryResolverError::UnsafeRedirect)?;
                 validate_transport_url(&url, self.allow_plain_http, false)?;
+                // Never forward Authorization headers to CDN redirect targets.
                 response = self.send_blob(&url, None, timeout).await?;
                 continue;
             }
@@ -537,12 +721,12 @@ impl PullClient {
     async fn send_blob(
         &self,
         url: &Url,
-        bearer: Option<&BearerToken>,
+        auth: Option<&RegistryAuthHeader>,
         timeout: Duration,
     ) -> Result<Response, RegistryResolverError> {
         let mut request = self.client.get(url.clone()).timeout(timeout);
-        if let Some(bearer) = bearer {
-            request = request.header(AUTHORIZATION, bearer.header_value()?);
+        if let Some(auth) = auth {
+            request = request.header(AUTHORIZATION, auth.header_value()?);
         }
         request
             .send()
@@ -583,10 +767,49 @@ pub async fn pull_and_unpack_image_disk(
     build_id: BuildId,
     limits: StreamingPullLimits,
 ) -> Result<StreamingPullOutcome, StreamingPullError> {
-    let client = PullClient::new(limits)?;
+    pull_and_unpack_image_disk_with_auth(
+        image_ref,
+        image_dir,
+        scratch_file_path,
+        build_id,
+        limits,
+        None,
+    )
+    .await
+}
+
+/// [`pull_and_unpack_image_disk`] with optional private registry authentication
+/// (#5967). In hosted Sandboxes, `auth.secret` carries only a per-environment
+/// static `cwp1_` placeholder swapped at the credential front door.
+pub async fn pull_and_unpack_image_disk_with_auth(
+    image_ref: &str,
+    image_dir: &Path,
+    scratch_file_path: &Path,
+    build_id: BuildId,
+    limits: StreamingPullLimits,
+    auth: Option<OciPullAuth>,
+) -> Result<StreamingPullOutcome, StreamingPullError> {
+    let client = PullClient::new(limits, auth)?;
     tokio::time::timeout(
         limits.pull_timeout,
         client.pull_and_unpack(image_ref, image_dir, scratch_file_path, build_id),
+    )
+    .await
+    .map_err(|_| StreamingPullError::Timeout)?
+}
+
+/// Perform an exact manifest `HEAD` under `auth` before reusing any cached
+/// private-image disk (cw-security condition 3, #5967). Any error, timeout, or
+/// non-2xx refuses reuse.
+pub async fn verify_private_manifest_head(
+    image_ref: &str,
+    auth: OciPullAuth,
+    limits: StreamingPullLimits,
+) -> Result<(), StreamingPullError> {
+    let client = PullClient::new(limits, Some(auth))?;
+    tokio::time::timeout(
+        limits.document_timeout,
+        client.verify_manifest_head(image_ref),
     )
     .await
     .map_err(|_| StreamingPullError::Timeout)?

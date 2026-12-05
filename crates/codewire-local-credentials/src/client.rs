@@ -1393,6 +1393,7 @@ pub(crate) fn credential_from_proto(value: v1::Credential) -> Result<CredentialR
             openssh: key.openssh,
             fingerprint: key.fingerprint,
         }),
+        registry_binding: None,
         status: status_from_proto(value.status)?,
         expires_at_unix: value.expires_at_unix,
         revocation_generation: value.revocation_generation,
@@ -1453,6 +1454,7 @@ fn profile_from_proto(value: v1::AccessProfileRevision) -> Result<AccessProfile,
         name: AccessProfileName::parse(value.name).map_err(data_loss)?,
         revision: value.revision,
         entries,
+        bound_entries: BTreeMap::new(),
     };
     profile.validate().map_err(data_loss)?;
     Ok(profile)

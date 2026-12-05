@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codewire_access::{
-    AccessProfile, AccessProfileId, AccessProfileName, CapabilitySlot, CredentialId,
-    EnvironmentAccessBinding, EnvironmentId, GrantContext, GrantPlacement, Owner, OwnerId,
-    builtin_provider_catalog,
+    AccessProfile, AccessProfileId, AccessProfileName, BoundCredentialSlot, CapabilitySlot,
+    CredentialId, EnvironmentAccessBinding, EnvironmentId, GrantContext, GrantPlacement, Owner,
+    OwnerId, builtin_provider_catalog,
 };
 use codewire_platform_credentials::{
     PlatformAccessProfileStore, PlatformBindingMetadata, PlatformProfileError,
@@ -199,10 +199,21 @@ impl AccessProfiles {
         name: &str,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> AppResult<(AccessProfile, bool)> {
+        self.create_with_bound(user, name, entries, BTreeMap::new())
+            .await
+    }
+
+    pub async fn create_with_bound(
+        &self,
+        user: &AuthUser,
+        name: &str,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> AppResult<(AccessProfile, bool)> {
         let owner = personal_owner(user)?;
         let profile = self
             .profiles
-            .create(&owner, profile_name(name)?, entries)
+            .create_with_bound(&owner, profile_name(name)?, entries, bound_entries)
             .await
             .map_err(profile_error)?;
         self.with_default(&owner, profile).await
@@ -216,6 +227,26 @@ impl AccessProfiles {
         entries: BTreeMap<CapabilitySlot, CredentialId>,
         confirmed: Option<&[String]>,
     ) -> AppResult<ProfileUpdate> {
+        self.update_with_bound(
+            user,
+            id,
+            expected_revision,
+            entries,
+            BTreeMap::new(),
+            confirmed,
+        )
+        .await
+    }
+
+    pub async fn update_with_bound(
+        &self,
+        user: &AuthUser,
+        id: &str,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
+        confirmed: Option<&[String]>,
+    ) -> AppResult<ProfileUpdate> {
         let owner = personal_owner(user)?;
         positive_revision(expected_revision)?;
         let id = profile_id(id)?;
@@ -226,7 +257,14 @@ impl AccessProfiles {
             .map_err(profile_error)?;
         let edit = self
             .profiles
-            .update_in(&mut tx, &owner, &id, expected_revision, entries)
+            .update_in_with_bound(
+                &mut tx,
+                &owner,
+                &id,
+                expected_revision,
+                entries,
+                bound_entries,
+            )
             .await
             .map_err(profile_error)?;
         let mut reached = edit::reached(&mut tx, edit.profile.id.as_str())
@@ -366,31 +404,58 @@ pub enum ProfileSelector<'a> {
     Name(&'a str),
 }
 
-/// Preserve duplicate detection before constructing the canonical entry map.
-/// Every personal profile includes the owner's one GitHub connection, so a
-/// legacy client's `github` entry is accepted and its credential ID discarded.
-pub fn profile_entries<'a>(
+/// Split raw profile entry pairs into built-in capability slots and host-bound
+/// credential slots (`bound/<credential_id>`), rejecting duplicates and
+/// malformed identifiers (#5967).
+pub fn profile_entries_with_bound<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> AppResult<BTreeMap<CapabilitySlot, CredentialId>> {
-    let mut parsed = BTreeMap::new();
+) -> AppResult<(
+    BTreeMap<CapabilitySlot, CredentialId>,
+    BTreeMap<BoundCredentialSlot, CredentialId>,
+)> {
+    let mut capability_entries = BTreeMap::new();
+    let mut bound_entries = BTreeMap::new();
     let mut github = false;
     for (slot, id) in entries {
-        if parsed.len() >= 128 {
+        if capability_entries.len() + bound_entries.len() >= 128 {
             return Err(invalid_profile());
         }
-        let slot = CapabilitySlot::parse(slot).map_err(|_| invalid_profile())?;
         let id = CredentialId::parse(id).map_err(|_| invalid_profile())?;
+        if slot.starts_with("bound/") {
+            let bound = BoundCredentialSlot::parse(slot).map_err(|_| invalid_profile())?;
+            if bound.credential_id() != &id {
+                return Err(invalid_profile());
+            }
+            if bound_entries.insert(bound, id).is_some() {
+                return Err(invalid_profile());
+            }
+            continue;
+        }
+        let slot = CapabilitySlot::parse(slot).map_err(|_| invalid_profile())?;
         if slot == CapabilitySlot::github() {
             if std::mem::replace(&mut github, true) {
                 return Err(invalid_profile());
             }
             continue;
         }
-        if parsed.insert(slot, id).is_some() {
+        if capability_entries.insert(slot, id).is_some() {
             return Err(invalid_profile());
         }
     }
-    Ok(parsed)
+    Ok((capability_entries, bound_entries))
+}
+
+/// Preserve duplicate detection before constructing the canonical entry map.
+/// Every personal profile includes the owner's one GitHub connection, so a
+/// legacy client's `github` entry is accepted and its credential ID discarded.
+pub fn profile_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> AppResult<BTreeMap<CapabilitySlot, CredentialId>> {
+    let (capability_entries, bound_entries) = profile_entries_with_bound(entries)?;
+    if !bound_entries.is_empty() {
+        return Err(invalid_profile());
+    }
+    Ok(capability_entries)
 }
 
 pub fn parse_binding(

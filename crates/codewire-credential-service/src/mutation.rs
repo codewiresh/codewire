@@ -15,6 +15,7 @@ mod github_app;
 mod keys;
 mod provider_revocation;
 mod publication;
+mod registry;
 mod ssh;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -524,7 +525,7 @@ struct Events<T = EnrollCodexResponse> {
 enum EnrollmentTarget {
     Create(String),
     CreateGithubAccount,
-    Reconnect(CredentialRecord),
+    Reconnect(Box<CredentialRecord>),
 }
 
 fn replacement_selector(
@@ -637,7 +638,7 @@ async fn enrollment_target(
         if record.version.revocation_generation != revision {
             return Err(Error::StaleRevision);
         }
-        EnrollmentTarget::Reconnect(record)
+        EnrollmentTarget::Reconnect(Box::new(record))
     } else {
         EnrollmentTarget::Create(name)
     };

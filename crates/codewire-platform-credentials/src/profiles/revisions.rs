@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use codewire_access::{AccessProfile, AccessProfileId, CapabilitySlot, CredentialId, Owner};
+use codewire_access::{AccessProfile, AccessProfileId, Owner};
 
 use super::{
     Error, PlatformAccessProfileStore, database_error, generation, load_default, load_profile,
@@ -68,19 +68,23 @@ impl PlatformAccessProfileStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(database_error)?;
-        let mut entries: BTreeMap<i64, BTreeMap<CapabilitySlot, CredentialId>> = BTreeMap::new();
+        let mut by_revision: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
         for (revision, slot, credential) in rows {
-            entries.entry(revision).or_default().insert(
-                CapabilitySlot::parse(slot).map_err(|_| Error::CorruptRecord)?,
-                CredentialId::parse(credential).map_err(|_| Error::CorruptRecord)?,
-            );
+            by_revision
+                .entry(revision)
+                .or_default()
+                .push((slot, credential));
         }
         let revisions = page
             .into_iter()
             .map(|(revision, created_at_unix_ms)| {
+                let (entries, bound_entries) = super::parse_profile_entry_rows(
+                    by_revision.remove(&revision).unwrap_or_default(),
+                )?;
                 let profile = AccessProfile {
                     revision: positive(revision)?,
-                    entries: entries.remove(&revision).unwrap_or_default(),
+                    entries,
+                    bound_entries,
                     ..current.clone()
                 };
                 Ok((profile, created_at_unix_ms))

@@ -55,6 +55,8 @@ pub(crate) struct CredentialConnectArgs {
     pub(crate) expires_at: Option<u64>,
     #[arg(long, value_name = "PATH", help = super::types::KEY_FILE_HELP)]
     pub(crate) key_file: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub(crate) registry: super::types::RegistryAddArgs,
     #[arg(long, value_name = "HINT", hide = true)]
     pub(crate) account_hint: Option<String>,
     #[arg(skip)]
@@ -94,6 +96,7 @@ pub(in crate::commands) fn claude_token_from_alias(
         args.key_file.is_none(),
         "--key-file is only valid for add ssh"
     );
+    args.registry.ensure_absent("Claude (token)")?;
     anyhow::ensure!(
         args.account_hint.is_none(),
         "a Claude token doesn't use --account-hint"
@@ -110,6 +113,7 @@ pub(in crate::commands) fn claude_token_from_alias(
         output: crate::commands::OutputFormat::Text,
         expires_at: None,
         key_file: None,
+        registry: super::types::RegistryAddArgs::default(),
         account_hint: None,
         guided: args.guided,
     })

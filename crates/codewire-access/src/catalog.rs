@@ -246,6 +246,11 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                 policy(&[CredentialAuthKind::OAuth], &[("api", "notion-api")]),
             )]),
         },
+        ProviderDefinition {
+            id: ProviderId::parse("registry").expect("built-in registry provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::AccessToken]),
+            capabilities: BTreeMap::new(),
+        },
     ])
     .expect("built-in provider catalog")
 }
@@ -282,6 +287,7 @@ mod tests {
             display_name: "synthetic-only".into(),
             account_hint: None,
             ssh_public_key: None,
+            registry_binding: None,
             status: CredentialStatus::Active,
             expires_at_unix: None,
             revocation_generation: 1,

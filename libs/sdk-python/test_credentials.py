@@ -72,6 +72,14 @@ class CredentialFixture:
             value.ssh_public_key.CopyFrom(pb.SshPublicKey(
                 openssh="ssh-ed25519 synthetic-public-key", fingerprint="SHA256:synthetic"))
             return pb.GetCredentialResponse(credential=value)
+        if request.name == "registry":
+            value = self.credential()
+            value.provider = "registry"
+            value.authentication_kind = pb.CREDENTIAL_AUTHENTICATION_KIND_API_KEY
+            value.registry_binding.CopyFrom(pb.RegistryBinding(
+                registry_hosts=["ghcr.io"], username="octocat",
+                token_endpoint="https://ghcr.io/token", preset="ghcr"))
+            return pb.GetCredentialResponse(credential=value)
         statuses = {"revoked": pb.CREDENTIAL_STATUS_REVOKED, "expired": pb.CREDENTIAL_STATUS_EXPIRED,
                     "refresh_failed": pb.CREDENTIAL_STATUS_REFRESH_FAILED}
         return pb.GetCredentialResponse(credential=self.credential(statuses.get(request.name, pb.CREDENTIAL_STATUS_ACTIVE)))
@@ -104,6 +112,7 @@ class CredentialFixture:
     start_notion_sign_in = unsupported_mutation
     complete_notion_sign_in = unsupported_mutation
     add_messaging_credential = unsupported_mutation
+    add_registry_credential = unsupported_mutation
     rename_credential = unsupported_mutation
     rotate_api_key_credential = unsupported_mutation
     generate_ssh_credential = unsupported_mutation
@@ -162,6 +171,7 @@ class CredentialsTestCase(unittest.TestCase):
         self.assertEqual(values[0]["expires_at_unix"], MAXIMUM)
         self.assertIsNone(values[0]["account_hint"])
         self.assertIsNone(values[0]["ssh_public_key"])
+        self.assertIsNone(values[0]["registry_binding"])
         self.assertEqual([request.page_token for _, request in self.fixture.calls], ["", "page-two"])
         self.cw.credentials.get("credential-one")
         self.assertEqual(self.fixture.calls[-1][1].WhichOneof("selector"), "credential_id")
@@ -214,6 +224,17 @@ class CredentialsTestCase(unittest.TestCase):
         value.ssh_public_key.CopyFrom(pb.SshPublicKey(openssh="synthetic-public-key"))
         with self.assertRaisesRegex(RuntimeError, "mismatched SSH"):
             _credential(value)
+
+    def test_registry_metadata_preserves_binding_without_secret(self):
+        value = self.cw.credentials.get_by_name("registry")
+        self.assertEqual(value["provider"], "registry")
+        self.assertEqual(value["registry_binding"], {
+            "registry_hosts": ["ghcr.io"], "username": "octocat",
+            "token_endpoint": "https://ghcr.io/token", "preset": "ghcr"})
+        bad = self.fixture.credential()
+        bad.provider = "registry"
+        with self.assertRaisesRegex(RuntimeError, "mismatched registry"):
+            _credential(bad)
 
     def test_lifecycle_exact_cas_and_no_retry(self):
         self.assertEqual(self.cw.credentials.revoke("credential-one", EXACT)["status"], "revoked")

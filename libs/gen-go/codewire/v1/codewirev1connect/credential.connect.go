@@ -98,6 +98,9 @@ const (
 	// CredentialMutationServiceAddMessagingCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddMessagingCredential RPC.
 	CredentialMutationServiceAddMessagingCredentialProcedure = "/codewire.v1.CredentialMutationService/AddMessagingCredential"
+	// CredentialMutationServiceAddRegistryCredentialProcedure is the fully-qualified name of the
+	// CredentialMutationService's AddRegistryCredential RPC.
+	CredentialMutationServiceAddRegistryCredentialProcedure = "/codewire.v1.CredentialMutationService/AddRegistryCredential"
 	// CredentialMutationServiceRenameCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's RenameCredential RPC.
 	CredentialMutationServiceRenameCredentialProcedure = "/codewire.v1.CredentialMutationService/RenameCredential"
@@ -392,6 +395,11 @@ type CredentialMutationServiceClient interface {
 	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
 	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
+	// Write-only Docker/OCI registry credential (Docker Hub, GHCR, or private
+	// registry) bound to exact registry hosts, fixed username, and optional exact
+	// HTTPS token endpoint (#5967). Password/token is KEK-sealed and never
+	// returned or delivered to a Sandbox; only placeholders reach the guest.
+	AddRegistryCredential(context.Context, *connect.Request[v1.AddRegistryCredentialRequest]) (*connect.Response[v1.AddRegistryCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -507,6 +515,12 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
 			connect.WithClientOptions(opts...),
 		),
+		addRegistryCredential: connect.NewClient[v1.AddRegistryCredentialRequest, v1.AddRegistryCredentialResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceAddRegistryCredentialProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("AddRegistryCredential")),
+			connect.WithClientOptions(opts...),
+		),
 		renameCredential: connect.NewClient[v1.RenameCredentialRequest, v1.RenameCredentialResponse](
 			httpClient,
 			baseURL+CredentialMutationServiceRenameCredentialProcedure,
@@ -564,6 +578,7 @@ type credentialMutationServiceClient struct {
 	startNotionSignIn                    *connect.Client[v1.StartNotionSignInRequest, v1.StartNotionSignInResponse]
 	completeNotionSignIn                 *connect.Client[v1.CompleteNotionSignInRequest, v1.CompleteNotionSignInResponse]
 	addMessagingCredential               *connect.Client[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse]
+	addRegistryCredential                *connect.Client[v1.AddRegistryCredentialRequest, v1.AddRegistryCredentialResponse]
 	renameCredential                     *connect.Client[v1.RenameCredentialRequest, v1.RenameCredentialResponse]
 	rotateApiKeyCredential               *connect.Client[v1.RotateApiKeyCredentialRequest, v1.RotateApiKeyCredentialResponse]
 	generateSshCredential                *connect.Client[v1.GenerateSshCredentialRequest, v1.GenerateSshCredentialResponse]
@@ -652,6 +667,11 @@ func (c *credentialMutationServiceClient) CompleteNotionSignIn(ctx context.Conte
 // AddMessagingCredential calls codewire.v1.CredentialMutationService.AddMessagingCredential.
 func (c *credentialMutationServiceClient) AddMessagingCredential(ctx context.Context, req *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
 	return c.addMessagingCredential.CallUnary(ctx, req)
+}
+
+// AddRegistryCredential calls codewire.v1.CredentialMutationService.AddRegistryCredential.
+func (c *credentialMutationServiceClient) AddRegistryCredential(ctx context.Context, req *connect.Request[v1.AddRegistryCredentialRequest]) (*connect.Response[v1.AddRegistryCredentialResponse], error) {
+	return c.addRegistryCredential.CallUnary(ctx, req)
 }
 
 // RenameCredential calls codewire.v1.CredentialMutationService.RenameCredential.
@@ -746,6 +766,11 @@ type CredentialMutationServiceHandler interface {
 	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
 	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
+	// Write-only Docker/OCI registry credential (Docker Hub, GHCR, or private
+	// registry) bound to exact registry hosts, fixed username, and optional exact
+	// HTTPS token endpoint (#5967). Password/token is KEK-sealed and never
+	// returned or delivered to a Sandbox; only placeholders reach the guest.
+	AddRegistryCredential(context.Context, *connect.Request[v1.AddRegistryCredentialRequest]) (*connect.Response[v1.AddRegistryCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -857,6 +882,12 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
 		connect.WithHandlerOptions(opts...),
 	)
+	credentialMutationServiceAddRegistryCredentialHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceAddRegistryCredentialProcedure,
+		svc.AddRegistryCredential,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("AddRegistryCredential")),
+		connect.WithHandlerOptions(opts...),
+	)
 	credentialMutationServiceRenameCredentialHandler := connect.NewUnaryHandler(
 		CredentialMutationServiceRenameCredentialProcedure,
 		svc.RenameCredential,
@@ -927,6 +958,8 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceCompleteNotionSignInHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddMessagingCredentialProcedure:
 			credentialMutationServiceAddMessagingCredentialHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceAddRegistryCredentialProcedure:
+			credentialMutationServiceAddRegistryCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRenameCredentialProcedure:
 			credentialMutationServiceRenameCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRotateApiKeyCredentialProcedure:
@@ -1010,6 +1043,10 @@ func (UnimplementedCredentialMutationServiceHandler) CompleteNotionSignIn(contex
 
 func (UnimplementedCredentialMutationServiceHandler) AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddMessagingCredential is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) AddRegistryCredential(context.Context, *connect.Request[v1.AddRegistryCredentialRequest]) (*connect.Response[v1.AddRegistryCredentialResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddRegistryCredential is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error) {

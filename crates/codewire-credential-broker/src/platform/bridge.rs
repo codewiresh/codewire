@@ -430,7 +430,7 @@ where
         I: Stream<Item = Result<v1::CredentialBridgeGuestMessage, Status>> + Send + 'static,
         F: Future<Output = Result<(Arc<B>, I), PlatformBridgeAuthenticationError>> + Send,
     {
-        let (stream, expires_at_unix, _, _, _) = self.serve(admission, Joinable::No).await?;
+        let (stream, expires_at_unix, _, _, _, _) = self.serve(admission, Joinable::No).await?;
         Ok((stream, expires_at_unix))
     }
 
@@ -467,7 +467,7 @@ where
             said.store(intercepted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, projected, _) = self
+        let (stream, expires_at_unix, handle, projected, _, _) = self
             .serve(admission, Joinable::Binding(intercepted))
             .await?;
         let joinable = match (handle, projected) {
@@ -513,7 +513,7 @@ where
             declared.store(wanted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, _, _) = self
+        let (stream, expires_at_unix, handle, _, _, _) = self
             .serve(admission, Joinable::Owner(owner, front_door))
             .await?;
         Ok((
@@ -593,6 +593,7 @@ where
             Option<EpochHandle>,
             Option<ProjectedPlaceholders>,
             Option<super::EpochProjectionConfig>,
+            Vec<v1::CredentialBridgeRegistryCredential>,
         ),
         Status,
     >
@@ -651,6 +652,7 @@ where
             generation,
             projected,
             projection_config,
+            registry_credentials,
         } = admission?;
         sink.epoch.ensure_live().map_err(bridge_status)?;
         let expires_at_unix = sink.epoch.expires_at_unix;
@@ -688,6 +690,7 @@ where
                 None,
                 None,
                 projection_config,
+                Vec::new(),
             ));
         };
         // An intercepted hosted epoch is served only with the placeholders it
@@ -725,6 +728,7 @@ where
             Some(handle),
             projected,
             projection_config,
+            registry_credentials,
         ))
     }
 
@@ -886,7 +890,7 @@ where
             if intercepted && !self.state.hosted_placeholders {
                 self.log_placeholders_off();
             }
-            let (projected, bound) = if intercepted {
+            let (projected, bound, registry) = if intercepted {
                 (
                     Some(
                         provider
@@ -900,11 +904,18 @@ where
                             .await
                             .map_err(lease_status)?,
                     ),
+                    Some(
+                        provider
+                            .admitted_registry_credentials(false)
+                            .await
+                            .map_err(lease_status)?,
+                    ),
                 )
             } else if delegated_front_door {
                 // A local VM's delegation that declared a front door swaps
-                // the bound secrets its boot's sealed record grants (#4003):
-                // the boot's front door relays them here.
+                // the bound secrets its boot's sealed record grants (#4003)
+                // and any bound registry credentials selected in its profile
+                // (#5967): the boot's front door relays them here.
                 (
                     None,
                     Some(
@@ -913,16 +924,30 @@ where
                             .await
                             .map_err(lease_status)?,
                     ),
+                    Some(
+                        provider
+                            .admitted_registry_credentials(true)
+                            .await
+                            .map_err(lease_status)?,
+                    ),
                 )
             } else {
-                (None, None)
+                (None, None, None)
             };
-            Ok::<_, Status>((admitted, projected, bound, projection_config))
+            Ok::<_, Status>((admitted, projected, bound, registry, projection_config))
         })
         .await
         .map_err(|_| denied())??;
-        let (admitted, projected, bound, projection_config) = admitted;
-        let provider = PlatformBrokerLeaseProvider { bound, ..provider };
+        let (admitted, projected, bound, registry, projection_config) = admitted;
+        let registry_credentials = registry
+            .as_ref()
+            .map(super::registry::EpochRegistryCredentials::bridge_entries)
+            .unwrap_or_default();
+        let provider = PlatformBrokerLeaseProvider {
+            bound,
+            registry,
+            ..provider
+        };
         epoch.ensure_live().map_err(bridge_status)?;
         // A forward from here would leave from the platform, past the
         // Sandbox's own policy and cw-egress, so none is sent (#5555). Where
@@ -952,6 +977,7 @@ where
             generation,
             projected,
             projection_config,
+            registry_credentials,
         })
     }
 }
@@ -990,6 +1016,9 @@ struct Admission<A, U> {
     /// Hot-synced epoch projection config (#6736); `None` when the authority
     /// does not advertise one.
     projection_config: Option<super::EpochProjectionConfig>,
+    /// Host-bound registry credentials projected to the guest's Docker helper
+    /// on an intercepted epoch (#5967).
+    registry_credentials: Vec<v1::CredentialBridgeRegistryCredential>,
 }
 
 /// What an intercepted epoch's admission gives the relay alone, in its
@@ -1083,9 +1112,24 @@ where
                 .await
                 .map_err(runtime_status)?;
             // A bound secret's hosts, as its Pod's first bind recorded them and
-            // only for a secret its selection holds (#4003).
+            // only for a secret its selection holds (#4003), plus bound Docker/OCI
+            // registry hosts and token-endpoint hosts (#5967).
             let bound = authority.bound_secrets().await.map_err(runtime_status)?;
-            let hosts = interception_leaf_hosts(&grants, projection_config, &bound);
+            let registry_grants = self
+                .state
+                .profiles
+                .evaluate_registry_grants(
+                    &session.context,
+                    &codewire_access::ReservedHosts::default(),
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            let hosts = interception_leaf_hosts(
+                &grants,
+                projection_config,
+                &bound,
+                &registry_grants.grants,
+            );
             tracing::Span::current().record("host_count", hosts.len());
             interception
                 .sign(interception::LeavesFor {
@@ -1110,7 +1154,14 @@ where
         spans::in_span(spans::admit_epoch(), async move {
             let intercepted = Arc::new(AtomicBool::new(false));
             let said = Arc::clone(&intercepted);
-            let (stream, expires_at_unix, handle, projected, projection_config) = self
+            let (
+                stream,
+                expires_at_unix,
+                handle,
+                projected,
+                projection_config,
+                registry_credentials,
+            ) = self
                 .serve(
                     async move {
                         let (metadata, _, input) = request.into_parts();
@@ -1153,6 +1204,20 @@ where
                     handle.header_value(),
                 );
                 insert_placeholders(response.metadata_mut(), &placeholders)?;
+                if !registry_credentials.is_empty() {
+                    let encoded = prost::Message::encode_to_vec(&v1::CredentialBridgeOpen {
+                        registry_credentials,
+                        ..Default::default()
+                    });
+                    if encoded.len()
+                        <= codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_REGISTRY_HEADER_BYTES
+                    {
+                        response.metadata_mut().insert_bin(
+                            codewire_daemon_proto::CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER,
+                            tonic::metadata::MetadataValue::from_bytes(&encoded),
+                        );
+                    }
+                }
             }
             // Hot-synced managed clients and projection selection digest (#6736).
             if let Some(config) = projection_config {
@@ -1393,6 +1458,7 @@ fn interception_leaf_hosts<'a>(
     grants: &codewire_access::AvailableGrants,
     projection_config: Option<super::EpochProjectionConfig>,
     bound: &'a [codewire_access::FirstBindSecret],
+    registry_grants: &'a [codewire_access::DerivedRegistryGrant],
 ) -> BTreeSet<&'a str> {
     let claude_sign_in = projection_config.is_some_and(|config| {
         config.managed_credential_clients.anthropic_sign_in()
@@ -1416,6 +1482,11 @@ fn interception_leaf_hosts<'a>(
     }
     for secret in bound {
         for host in &secret.hosts {
+            hosts.insert(host.as_str());
+        }
+    }
+    for grant in registry_grants {
+        for host in grant.binding.all_bound_hosts() {
             hosts.insert(host.as_str());
         }
     }

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_access::{
     CredentialAuthKind, CredentialId, CredentialMetadata, CredentialStatus, Owner, OwnerId,
-    Placement, ProviderCatalog, ProviderId,
+    Placement, ProviderCatalog, ProviderId, StoredRegistryBinding,
 };
 use codewire_protected_store::ProtectedValue;
 use codewire_protected_store::secret_envelope::{
@@ -17,7 +17,9 @@ use sqlx::{Executor, PgPool, Postgres, Transaction};
 mod local_placeholder_root;
 mod placeholder_key;
 
-use crate::model::{auth_kind, parse_auth_kind, parse_ssh_public_key, parse_status};
+use crate::model::{
+    auth_kind, parse_auth_kind, parse_registry_binding, parse_ssh_public_key, parse_status,
+};
 use crate::{
     CredentialNameError, CredentialRecord, CredentialRegistration, CredentialVersion,
     PlatformCredentialError as Error,
@@ -36,7 +38,7 @@ const MAX_METADATA_PAGE: u32 = 1000;
 const METADATA_COLUMNS: &str = "c.id, c.user_id, c.organization_id, c.provider, \
     c.authentication_kind, c.display_name, c.account_hint, c.status, \
     c.expires_at_unix, c.revocation_generation, c.material_generation, \
-    c.ssh_public_key, c.ssh_fingerprint";
+    c.ssh_public_key, c.ssh_fingerprint, c.registry_binding::text AS registry_binding";
 const OWNER_PREDICATE: &str = "((
     $1 = 'user' AND c.user_id = $2
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)
@@ -324,6 +326,29 @@ impl PlatformCredentialStore {
         Ok(PreparedCredentialCreation { record, material })
     }
 
+    /// Seal a host-bound Docker/OCI registry credential before the publication
+    /// transaction (#5967). Validates the binding and seals the password/token
+    /// under a fresh KEK-wrapped DEK.
+    pub async fn prepare_registry_creation(
+        &self,
+        owner: &Owner,
+        name: String,
+        binding: StoredRegistryBinding,
+        expires_at_unix: Option<u64>,
+        material: &ProtectedValue,
+    ) -> Result<PreparedCredentialCreation, Error> {
+        let record = CredentialRecord::registered_registry(
+            owner,
+            name,
+            binding,
+            expires_at_unix,
+            &self.reader.catalog,
+        )?;
+        check_owner(&self.reader.pool, owner, false).await?;
+        let material = self.prepare(&record, material).await?;
+        Ok(PreparedCredentialCreation { record, material })
+    }
+
     /// Publish in the caller's transaction so original authentication locks
     /// and credential creation share one commit boundary. The caller must
     /// authorize this exact owner, retain its fences, recheck deadlines after
@@ -343,12 +368,19 @@ impl PlatformCredentialStore {
         validate_wrapper(&material.wrapped, self.provider.kind())?;
         check_owner(&mut **tx, owner, true).await?;
         let (user_id, organization_id) = owner_columns(owner);
+        let registry_binding_json = record
+            .metadata
+            .registry_binding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Error::InvalidInput)?;
         sqlx::query(
             "INSERT INTO platform_credentials \
              (id, user_id, organization_id, provider, authentication_kind, display_name, \
               account_hint, status, expires_at_unix, revocation_generation, material_generation, \
-              ssh_public_key, ssh_fingerprint) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,1,1,$9,$10)",
+              ssh_public_key, ssh_fingerprint, registry_binding) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,1,1,$9,$10,$11::jsonb)",
         )
         .bind(record.metadata.id.as_str())
         .bind(user_id)
@@ -372,6 +404,7 @@ impl PlatformCredentialStore {
                 .as_ref()
                 .map(|key| key.fingerprint.as_str()),
         )
+        .bind(registry_binding_json)
         .execute(&mut **tx)
         .await
         .map_err(database_error)?;
@@ -871,6 +904,7 @@ struct MetadataRow {
     account_hint: Option<String>,
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
+    registry_binding: Option<String>,
     status: String,
     expires_at_unix: Option<i64>,
     revocation_generation: i64,
@@ -902,6 +936,7 @@ impl MetadataRow {
                 display_name: self.display_name,
                 account_hint: self.account_hint,
                 ssh_public_key: parse_ssh_public_key(self.ssh_public_key, self.ssh_fingerprint)?,
+                registry_binding: parse_registry_binding(self.registry_binding)?,
                 status: parse_status(&self.status)?,
                 expires_at_unix: self
                     .expires_at_unix

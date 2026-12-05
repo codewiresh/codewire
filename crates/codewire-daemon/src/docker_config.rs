@@ -19,7 +19,8 @@ use std::io;
 use std::path::PathBuf;
 
 use codewire_access::{
-    DOCKER_CREDENTIAL_HELPER_NAME, RegistryPlaceholder, normalize_docker_server_url,
+    DOCKER_CREDENTIAL_HELPER_NAME, RegistryPlaceholder, docker_config_key_for_host,
+    normalize_docker_server_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -31,8 +32,10 @@ const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const DOCKER_CONFIG_FILE: &str = "config.json";
 const MANAGED_STATE_FILE: &str = ".codewire-managed-registries.json";
+const MANAGED_ENTRIES_FILE: &str = ".codewire-registry-entries.json";
 const MAX_DOCKER_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_MANAGED_STATE_BYTES: u64 = 16 * 1024;
+const MAX_MANAGED_ENTRIES_BYTES: u64 = 32 * 1024;
 
 /// What one `~/.docker/config.json` sync did. Never names secret contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +52,20 @@ pub enum DockerConfigSync {
 #[serde(deny_unknown_fields)]
 struct ManagedRegistryState {
     keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDockerEntry {
+    registry_host: String,
+    username: String,
+    placeholder: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedRegistryEntries {
+    entries: Vec<StoredDockerEntry>,
 }
 
 /// Manages Codewire's `credHelpers` entries inside a Docker config directory
@@ -159,6 +176,83 @@ impl DockerRegistryConfig {
             Ok(DockerConfigSync::Updated)
         } else {
             Ok(DockerConfigSync::Unchanged)
+        }
+    }
+
+    /// Converge both `~/.docker/config.json` `credHelpers` entries and the
+    /// private `0600` placeholder table read by `docker-credential-codewire`.
+    /// Never writes a real password or issued bearer token; unlinks the table
+    /// immediately when `entries` is empty.
+    pub fn sync_with_entries(
+        &self,
+        entries: &[DockerCredentialEntry],
+    ) -> io::Result<DockerConfigSync> {
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|entry| docker_config_key_for_host(&entry.registry_host).to_owned())
+            .collect();
+        let outcome = self.sync(&keys)?;
+        if entries.is_empty() {
+            if self.directory.exists()
+                && let Some(directory) = PrivateDirectory::open(&self.directory)?
+            {
+                directory.unlink(MANAGED_ENTRIES_FILE)?;
+            }
+            return Ok(outcome);
+        }
+        ensure_private_directory(&self.directory, DIRECTORY_MODE)?;
+        let directory = PrivateDirectory::open(&self.directory)?.ok_or_else(foreign_owner)?;
+        let stored = ManagedRegistryEntries {
+            entries: entries
+                .iter()
+                .map(|entry| StoredDockerEntry {
+                    registry_host: entry.registry_host.clone(),
+                    username: entry.username.clone(),
+                    placeholder: entry.placeholder.as_str().to_owned(),
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
+        write_file_atomically(&directory, MANAGED_ENTRIES_FILE, &bytes)?;
+        Ok(outcome)
+    }
+
+    /// Read the active per-environment placeholder entries for
+    /// `docker-credential-codewire get`, failing closed on symlinks, foreign
+    /// ownership, or malformed placeholders.
+    pub fn read_entries(&self) -> io::Result<Vec<DockerCredentialEntry>> {
+        if !self.directory.exists() {
+            return Ok(Vec::new());
+        }
+        let directory = PrivateDirectory::open(&self.directory)?.ok_or_else(foreign_owner)?;
+        match directory.read(MANAGED_ENTRIES_FILE, MAX_MANAGED_ENTRIES_BYTES)? {
+            Entry::Absent => Ok(Vec::new()),
+            Entry::Foreign => Err(foreign_owner()),
+            Entry::Owned(file) => {
+                let stored: ManagedRegistryEntries = serde_json::from_slice(&file.contents)
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("managed registry entries are invalid: {error}"),
+                        )
+                    })?;
+                let mut out = Vec::with_capacity(stored.entries.len());
+                for item in stored.entries {
+                    let placeholder =
+                        RegistryPlaceholder::parse(&item.placeholder).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "managed registry entry has an invalid placeholder",
+                            )
+                        })?;
+                    out.push(DockerCredentialEntry {
+                        registry_host: item.registry_host,
+                        username: item.username,
+                        placeholder,
+                    });
+                }
+                Ok(out)
+            }
         }
     }
 }

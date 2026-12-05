@@ -839,6 +839,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            bound_entries: std::collections::BTreeMap::new(),
         }
     }
 

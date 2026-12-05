@@ -124,6 +124,25 @@ fn main() {
         }
         return;
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .next()
+        .as_deref()
+        .is_some_and(codewire_cli::is_docker_credential_helper)
+    {
+        std::process::exit(codewire_cli::run_docker_credential_helper(
+            std::env::args().nth(1).as_deref().unwrap_or_default(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "__docker-credential-codewire")
+    {
+        std::process::exit(codewire_cli::run_docker_credential_helper(
+            std::env::args().nth(2).as_deref().unwrap_or_default(),
+        ));
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os()
         .next()

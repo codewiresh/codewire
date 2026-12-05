@@ -87,6 +87,19 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
       fingerprint: "SHA256:synthetic-fingerprint",
     },
   };
+  const registryCredential = {
+    ...credential,
+    id: "credential-registry",
+    name: "ghcr-prod",
+    provider: "registry",
+    authenticationKind: "CREDENTIAL_AUTHENTICATION_KIND_API_KEY",
+    registryBinding: {
+      registryHosts: ["ghcr.io"],
+      username: "octocat",
+      tokenEndpoint: "https://ghcr.io/token",
+      preset: "ghcr",
+    },
+  };
   const challenge = { verificationUrl: "https://auth.openai.com/codex/device",
     userCode: "SYNTHETIC-CODE", expiresAtUnix: maximum.toString() };
   const calls: { method: string; body: Record<string, any> }[] = [];
@@ -120,7 +133,11 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
             ? { ...sshCredential, sshPublicKey: undefined }
             : body.name === "oauth-with-public"
               ? { ...credential, sshPublicKey: sshCredential.sshPublicKey }
-              : { ...credential, status: statuses[body.name] ?? credential.status } });
+              : body.name === "registry"
+                ? registryCredential
+                : body.name === "registry-missing-binding"
+                  ? { ...registryCredential, registryBinding: undefined }
+                  : { ...credential, status: statuses[body.name] ?? credential.status } });
       }
       if (method === "RevokeCredential") {
         if (body.credentialId === "stale") return unary({ code: "aborted", message: "stale revision" }, 409);
@@ -197,6 +214,18 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
   await assert.rejects(
     cw.credentials.getByName("oauth-with-public"),
     /SSH public metadata exactly for SSH credentials/,
+  );
+  const registry = await cw.credentials.getByName("registry");
+  assert.equal(registry.provider, "registry");
+  assert.deepEqual(registry.registry_binding, {
+    registry_hosts: ["ghcr.io"],
+    username: "octocat",
+    token_endpoint: "https://ghcr.io/token",
+    preset: "ghcr",
+  });
+  await assert.rejects(
+    cw.credentials.getByName("registry-missing-binding"),
+    /registry binding metadata exactly for registry credentials/,
   );
   assert.equal((await cw.credentials.revoke("credential-one", exact)).status, "revoked");
   assert.equal(calls.at(-1)!.body.expectedRevocationGeneration, exact.toString());

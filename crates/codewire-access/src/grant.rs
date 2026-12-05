@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccessError, AccessProfile, AccessProfileId, CapabilitySlot, CredentialId, CredentialMetadata,
-    CredentialStatus, EnvironmentAccessBinding, EnvironmentId, GrantPermission, Owner, OwnerId,
-    Placement, ProviderCatalog,
+    AccessError, AccessProfile, AccessProfileId, BoundCredentialSlot, CapabilitySlot, CredentialId,
+    CredentialMetadata, CredentialStatus, EnvironmentAccessBinding, EnvironmentId, GrantPermission,
+    MAX_BOUND_HOSTS_PER_ENVIRONMENT, Owner, OwnerId, Placement, ProviderCatalog, RegistryBinding,
+    ReservedHosts,
 };
 
 /// Closed credential-storage and execution-target combinations. This describes
@@ -161,7 +162,204 @@ pub fn validate_profile_entries(
             });
         }
     }
+
+    let mut bound_hosts = BTreeSet::new();
+    for (slot, credential_id) in &profile.bound_entries {
+        if slot.credential_id() != credential_id {
+            return Err(AccessError::CredentialIdentityMismatch {
+                credential: credential_id.clone(),
+            });
+        }
+        let credential =
+            credentials
+                .get(credential_id)
+                .ok_or_else(|| AccessError::CredentialMissing {
+                    credential: credential_id.clone(),
+                })?;
+        if &credential.id != credential_id {
+            return Err(AccessError::CredentialIdentityMismatch {
+                credential: credential_id.clone(),
+            });
+        }
+        credential.validate()?;
+        if credential.placement != profile.placement {
+            return Err(AccessError::PlacementMismatch {
+                subject: "credential",
+            });
+        }
+        validate_profile_entry_owner(profile, credential)?;
+        if !credential.owner.may_hold(credential.authentication_kind) {
+            return Err(AccessError::OrganizationOAuthUnsupported);
+        }
+        let stored_binding =
+            credential
+                .registry_binding
+                .as_ref()
+                .ok_or(AccessError::InvalidField {
+                    field: "bound credential entry",
+                })?;
+        let parsed = stored_binding
+            .parse(&ReservedHosts::default())
+            .map_err(|_| AccessError::InvalidField {
+                field: "registry binding metadata",
+            })?;
+        for host in parsed.all_bound_hosts() {
+            if !bound_hosts.insert(host.as_str().to_owned()) {
+                return Err(AccessError::InvalidField {
+                    field: "overlapping registry hosts",
+                });
+            }
+        }
+        if bound_hosts.len() > MAX_BOUND_HOSTS_PER_ENVIRONMENT {
+            return Err(AccessError::InvalidField {
+                field: "bound registry host limit",
+            });
+        }
+    }
     Ok(())
+}
+
+/// Material-free grant for one host-bound Docker/OCI registry credential
+/// selected by an environment's profile (#5967).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedRegistryGrant {
+    pub environment_id: EnvironmentId,
+    pub environment_generation: u64,
+    pub profile: GrantProfile,
+    pub slot: BoundCredentialSlot,
+    pub credential_id: CredentialId,
+    pub credential_revocation_generation: u64,
+    pub expires_at_unix: Option<u64>,
+    pub binding: RegistryBinding,
+}
+
+/// Admitted registry grants and lifecycle-withheld bound entries for one
+/// profile revision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvailableRegistryGrants {
+    pub grants: Vec<DerivedRegistryGrant>,
+    pub withheld: BTreeMap<BoundCredentialSlot, Withheld>,
+}
+
+/// Evaluate the host-bound Docker/OCI registry credentials selected by
+/// `profile.bound_entries` under `context` and `binding` (#5967).
+///
+/// Mirrors [`derive_available_grants`]: structural, owner, authorization, and
+/// host-binding failures reject the selection; credential lifecycle (revoked or
+/// expired) withholds only that registry entry.
+pub fn derive_registry_grants(
+    context: &GrantContext,
+    binding: &EnvironmentAccessBinding,
+    profile: &AccessProfile,
+    credentials: &BTreeMap<CredentialId, CredentialMetadata>,
+    catalog: &ProviderCatalog,
+    reserved: &ReservedHosts,
+    now_unix: u64,
+) -> Result<AvailableRegistryGrants, AccessError> {
+    context.validate()?;
+    binding.validate()?;
+    validate_profile_entries(profile, credentials, catalog)?;
+    if binding.environment_id != context.environment_id
+        || binding.profile_id != profile.id
+        || binding.profile_revision != profile.revision
+    {
+        return Err(AccessError::BindingMismatch);
+    }
+    if profile.placement != context.placement.credential_storage() {
+        return Err(AccessError::PlacementMismatch {
+            subject: "access profile",
+        });
+    }
+    validate_profile_owner(context, &profile.owner)?;
+
+    let mut grants = Vec::with_capacity(profile.bound_entries.len());
+    let mut withheld = BTreeMap::new();
+    for (slot, credential_id) in &profile.bound_entries {
+        if !context.authorized_credentials.contains(credential_id) {
+            return Err(AccessError::CredentialNotAuthorized {
+                credential: credential_id.clone(),
+            });
+        }
+        let credential =
+            credentials
+                .get(credential_id)
+                .ok_or_else(|| AccessError::CredentialMissing {
+                    credential: credential_id.clone(),
+                })?;
+        validate_credential_owner(context, &profile.owner, credential)?;
+        match credential.status {
+            CredentialStatus::Active => {}
+            CredentialStatus::Expired => {
+                withheld.insert(
+                    slot.clone(),
+                    Withheld {
+                        credential: credential_id.clone(),
+                        reason: WithheldReason::Expired,
+                    },
+                );
+                continue;
+            }
+            CredentialStatus::Revoked => {
+                withheld.insert(
+                    slot.clone(),
+                    Withheld {
+                        credential: credential_id.clone(),
+                        reason: WithheldReason::Revoked,
+                    },
+                );
+                continue;
+            }
+            CredentialStatus::RefreshFailed => {
+                withheld.insert(
+                    slot.clone(),
+                    Withheld {
+                        credential: credential_id.clone(),
+                        reason: WithheldReason::NeedsReconnect,
+                    },
+                );
+                continue;
+            }
+        }
+        if credential
+            .expires_at_unix
+            .is_some_and(|expires_at| expires_at <= now_unix)
+        {
+            withheld.insert(
+                slot.clone(),
+                Withheld {
+                    credential: credential_id.clone(),
+                    reason: WithheldReason::Expired,
+                },
+            );
+            continue;
+        }
+        let stored_binding =
+            credential
+                .registry_binding
+                .as_ref()
+                .ok_or(AccessError::InvalidField {
+                    field: "registry binding metadata",
+                })?;
+        let parsed = stored_binding
+            .parse(reserved)
+            .map_err(|_| AccessError::InvalidField {
+                field: "registry binding metadata",
+            })?;
+        grants.push(DerivedRegistryGrant {
+            environment_id: context.environment_id.clone(),
+            environment_generation: context.environment_generation,
+            profile: GrantProfile {
+                id: profile.id.clone(),
+                revision: profile.revision,
+            },
+            slot: slot.clone(),
+            credential_id: credential_id.clone(),
+            credential_revocation_generation: credential.revocation_generation,
+            expires_at_unix: credential.expires_at_unix,
+            binding: parsed,
+        });
+    }
+    Ok(AvailableRegistryGrants { grants, withheld })
 }
 
 /// Grants for one bound profile revision, admitted one capability at a time.

@@ -719,10 +719,21 @@ impl EgressServiceState {
         let policy = environment_policy(&self.pool, &binding.environment_id, self.network_policies)
             .await
             .map_err(|error| unavailable("read the environment's policy", error))?;
+        let mut bound_hosts = binding.bound_hosts.clone();
+        let registry_hosts = self
+            .bindings
+            .bound_registry_hosts(&binding.environment_id)
+            .await
+            .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
+        for host in registry_hosts {
+            if !bound_hosts.contains(&host) {
+                bound_hosts.push(host);
+            }
+        }
         let intercepts = binding_intercepts(
             self.intercepts(Some(&binding))?,
             &binding.managed_credential_clients,
-            &binding.bound_hosts,
+            &bound_hosts,
         )?;
         Ok(Assignment::Bound {
             environment_id: binding.environment_id,
@@ -1078,10 +1089,23 @@ impl EgressService for EgressConnectService {
                 .state
                 .interception_ca(&guest, &facts, binding.as_ref())
                 .await?;
-            let bound_hosts = binding
+            let mut bound_hosts = binding
                 .as_ref()
                 .map(|b| b.bound_hosts.clone())
                 .unwrap_or_default();
+            if let Some(b) = &binding {
+                let registry_hosts = self
+                    .state
+                    .bindings
+                    .bound_registry_hosts(&b.environment_id)
+                    .await
+                    .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
+                for host in registry_hosts {
+                    if !bound_hosts.contains(&host) {
+                        bound_hosts.push(host);
+                    }
+                }
+            }
             let assignment = self.state.assignment_of(binding).await?;
             // A front door that reports fewer names than the Pod is intercepted
             // for keeps every binding, and refuses the lost ones by name (#6421).
