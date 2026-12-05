@@ -336,6 +336,8 @@ ARG TARGETARCH
 ARG BUN_VERSION=1.4.4
 RUN set -euo pipefail; \
     NPM_CONFIG_PREFIX=/usr/local npm install -g --ignore-scripts npm@12.2.0 pnpm@12.9.0 yarn@1.22.22; \
+    ln -s ../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js /usr/local/bin/node-gyp; \
+    node-gyp --version; \
     npm cache clean --force; \
     case "$TARGETARCH" in \
       amd64) bun_arch=x64; bun_sha=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c ;; \

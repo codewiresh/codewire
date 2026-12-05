@@ -195,7 +195,7 @@ fn workspace_oci_config_with_options(
             { "destination": CONTAINER_MACHINE_ID_DESTINATION, "type": "none", "source": CONTAINER_MACHINE_ID_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_HOSTS_DESTINATION, "type": "none", "source": CONTAINER_HOSTS_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_RESOLV_CONF_DESTINATION, "type": "none", "source": CONTAINER_RESOLV_CONF_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
-            { "destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777", "size=256m"] },
+            { "destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777", "size=50%"] },
             { "destination": WORKSPACE_PATH, "type": "none", "source": PERSISTENT_WORKSPACE_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
             { "destination": plan.identity.home, "type": "none", "source": HOME_MERGED_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
             { "destination": crate::CODEX_GUEST_HOME_PATH, "type": "none", "source": PERSISTENT_CODEX_HOME_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
@@ -396,5 +396,27 @@ mod tests {
                 .iter()
                 .any(|mount| mount["destination"] == "/codewire/run")
         );
+    }
+
+    #[test]
+    fn tmp_mount_scales_with_guest_memory_and_keeps_nosuid() {
+        let plan = super::super::tests::test_workspace_plan();
+        let config: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, true, true, true).unwrap(),
+        )
+        .unwrap();
+        let mounts = config["mounts"].as_array().unwrap();
+        let tmp = mounts
+            .iter()
+            .find(|mount| mount["destination"] == "/tmp")
+            .expect("/tmp mount");
+        assert_eq!(tmp["type"], "tmpfs");
+        let options = tmp["options"].as_array().unwrap();
+        for expected in ["nosuid", "nodev", "mode=1777", "size=50%"] {
+            assert!(
+                options.contains(&serde_json::json!(expected)),
+                "/tmp mount missing option {expected}: {options:?}"
+            );
+        }
     }
 }
