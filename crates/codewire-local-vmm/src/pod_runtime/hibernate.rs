@@ -412,6 +412,7 @@ pub(super) fn admit_hibernate_restore(
     settings: &PodSettings,
     image_disk_id: &str,
     build_id: &str,
+    root_generation: &str,
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
@@ -420,6 +421,7 @@ pub(super) fn admit_hibernate_restore(
         settings,
         image_disk_id,
         build_id,
+        root_generation,
         expected_generation,
         current_vmm_sha256,
     );
@@ -460,6 +462,7 @@ fn admit_hibernate_restore_inner(
     settings: &PodSettings,
     image_disk_id: &str,
     build_id: &str,
+    root_generation: &str,
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
@@ -521,6 +524,17 @@ fn admit_hibernate_restore_inner(
     if let Some(docker_bytes) = settings.docker_disk_bytes
         && let Ok(meta) = fs::symlink_metadata(state_disk.with_file_name("docker.raw"))
         && meta.len() != docker_bytes
+    {
+        return Err(FallbackReason::VmConfigMismatch);
+    }
+    let root_disk = engine_root
+        .join("vms")
+        .join(super::POD_VM_ID.to_string())
+        .join("generations")
+        .join(root_generation)
+        .join("root.raw");
+    if let Ok(meta) = fs::symlink_metadata(&root_disk)
+        && meta.len() != settings.root_disk_bytes
     {
         return Err(FallbackReason::VmConfigMismatch);
     }
@@ -762,6 +776,7 @@ mod tests {
             vcpus: 2,
             memory_mib: 4096,
             state_disk_bytes: 20 * 1024 * 1024 * 1024,
+            root_disk_bytes: super::super::DEFAULT_ROOT_DISK_BYTES,
             docker_disk_bytes: None,
             workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
             image_source: super::super::PodImageSource::ImageDisk {
@@ -855,10 +870,18 @@ mod tests {
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
 
         let (disk_id, build_id) = disk_ids(&settings);
+        let root_gen = "e".repeat(64);
         // First admission succeeds and consumes the external generation guard.
-        let admitted =
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
-                .unwrap();
+        let admitted = admit_hibernate_restore(
+            engine.path(),
+            &settings,
+            disk_id,
+            build_id,
+            &root_gen,
+            5,
+            &vmm_sha,
+        )
+        .unwrap();
         assert_eq!(admitted.restore_generation, 5);
         assert!(
             !engine
@@ -876,9 +899,16 @@ mod tests {
 
         // Second attempt (e.g. Pod restarted with same restore generation) is
         // refused with GenerationConsumed and cleans up artifacts.
-        let second =
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
-                .unwrap_err();
+        let second = admit_hibernate_restore(
+            engine.path(),
+            &settings,
+            disk_id,
+            build_id,
+            &root_gen,
+            5,
+            &vmm_sha,
+        )
+        .unwrap_err();
         assert_eq!(second, FallbackReason::GenerationConsumed);
         assert!(!checkpoints_in_dir(engine.path()).exists());
         assert!(!engine.path().join(HIBERNATE_DIR_NAME).exists());
@@ -892,12 +922,21 @@ mod tests {
         let other_vmm = "f".repeat(64);
         let settings = sample_settings(Some(&runtime_digest));
         let (disk_id, build_id) = disk_ids(&settings);
+        let root_gen = "e".repeat(64);
 
         // 1. VMM digest mismatch
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &other_vmm)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &other_vmm
+            )
+            .unwrap_err(),
             FallbackReason::VmmDigestMismatch
         );
         assert!(!checkpoints_in_dir(engine.path()).exists());
@@ -911,6 +950,7 @@ mod tests {
                 &mismatched_runtime,
                 disk_id,
                 build_id,
+                &root_gen,
                 5,
                 &vmm_sha
             )
@@ -928,6 +968,7 @@ mod tests {
                 &settings,
                 disk_id,
                 &rebuilt_build_id,
+                &root_gen,
                 5,
                 &vmm_sha
             )
@@ -940,8 +981,16 @@ mod tests {
         let mut resized = settings.clone();
         resized.memory_mib = 8192;
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &resized, disk_id, build_id, 5, &vmm_sha)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &resized,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
 
@@ -951,8 +1000,16 @@ mod tests {
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&cfg, b"corrupted").unwrap();
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::DamagedMemoryFile
         );
         assert!(!checkpoints_in_dir(engine.path()).exists());
@@ -960,8 +1017,16 @@ mod tests {
         // 6. Wrong expected generation
         let engine = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 6, &vmm_sha)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                6,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::GenerationMismatch
         );
     }
@@ -1022,9 +1087,17 @@ mod tests {
         // bypasses DAC write checks on 0o500 directories).
         if unsafe { libc::geteuid() } != 0 {
             let (disk_id, build_id) = disk_ids(&settings);
+            let root_gen = "e".repeat(64);
             fs::set_permissions(&hib_dir, fs::Permissions::from_mode(0o500)).unwrap();
-            let outcome =
-                admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha);
+            let outcome = admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha,
+            );
             fs::set_permissions(&hib_dir, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(outcome.is_err());
         }
@@ -1090,9 +1163,18 @@ mod tests {
             .unwrap();
 
         let (disk_id, build_id) = disk_ids(&settings);
+        let root_gen = "e".repeat(64);
         assert_eq!(
-            admit_hibernate_restore(engine.path(), &settings, disk_id, build_id, 5, &vmm_sha)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
 
@@ -1108,8 +1190,44 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            admit_hibernate_restore(engine2.path(), &settings, disk_id, build_id, 5, &vmm_sha)
-                .unwrap_err(),
+            admit_hibernate_restore(
+                engine2.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
+            FallbackReason::VmConfigMismatch
+        );
+
+        let engine3 = setup_hibernated_engine(&settings, &vmm_sha, &runtime_digest, 5);
+        let root_disk3 = engine3
+            .path()
+            .join("vms")
+            .join(super::POD_VM_ID.to_string())
+            .join("generations")
+            .join(&root_gen)
+            .join("root.raw");
+        fs::create_dir_all(root_disk3.parent().unwrap()).unwrap();
+        let rfile = fs::File::create(&root_disk3).unwrap();
+        rfile
+            .set_len(settings.root_disk_bytes - 1024 * 1024)
+            .unwrap();
+
+        assert_eq!(
+            admit_hibernate_restore(
+                engine3.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
             FallbackReason::VmConfigMismatch
         );
     }

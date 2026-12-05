@@ -156,6 +156,10 @@ fn warm_claimed_standard_sandbox_8gib_to_16gib_updates_vm_env_and_preserves_vmm_
         expected.state_disk_mib.to_string()
     );
     assert_eq!(
+        env["CODEWIRE_VM_ROOT_DISK_MIB"],
+        expected.root_disk_mib.to_string()
+    );
+    assert_eq!(
         env["CODEWIRE_VM_DOCKER_DISK_MIB"],
         expected.docker_disk_mib.to_string()
     );
@@ -185,6 +189,7 @@ fn cold_created_standard_resize_matches_fresh_template_across_cpu_ram_and_disk()
         "CODEWIRE_VM_VCPUS",
         "CODEWIRE_VM_MEMORY_MIB",
         "CODEWIRE_VM_STATE_DISK_MIB",
+        "CODEWIRE_VM_ROOT_DISK_MIB",
         "CODEWIRE_VM_DOCKER_DISK_MIB",
     ] {
         assert_eq!(env[key], fresh_env[key], "{key}");
@@ -217,6 +222,10 @@ fn cold_created_standard_resize_matches_fresh_template_across_cpu_ram_and_disk()
     assert_eq!(
         env_after_shrink["CODEWIRE_VM_STATE_DISK_MIB"],
         fresh_env["CODEWIRE_VM_STATE_DISK_MIB"]
+    );
+    assert_eq!(
+        env_after_shrink["CODEWIRE_VM_ROOT_DISK_MIB"],
+        fresh_env["CODEWIRE_VM_ROOT_DISK_MIB"]
     );
     assert_eq!(
         env_after_shrink["CODEWIRE_VM_DOCKER_DISK_MIB"],
@@ -274,12 +283,14 @@ fn standard_resize_never_shrinks_disk_env_and_rejects_invalid_sizing() {
         &standard_opts(2_000, 8_192, 60, CpuSharingRatio::NONE, false),
     );
     let before_state = workspace_env(&sandbox)["CODEWIRE_VM_STATE_DISK_MIB"].clone();
+    let before_root = workspace_env(&sandbox)["CODEWIRE_VM_ROOT_DISK_MIB"].clone();
     let before_docker = workspace_env(&sandbox)["CODEWIRE_VM_DOCKER_DISK_MIB"].clone();
 
     // Passing a smaller disk_gb never shrinks VM disk env vars or disk annotation.
     apply_resize_to_runtime_object(&mut sandbox, 2_000, 8_192, 20, false).unwrap();
     let after = workspace_env(&sandbox);
     assert_eq!(after["CODEWIRE_VM_STATE_DISK_MIB"], before_state);
+    assert_eq!(after["CODEWIRE_VM_ROOT_DISK_MIB"], before_root);
     assert_eq!(after["CODEWIRE_VM_DOCKER_DISK_MIB"], before_docker);
     assert_eq!(
         sandbox.pointer(&format!(
@@ -365,4 +376,37 @@ fn standard_oci_pull_resize_preserves_unbilled_image_headroom() {
         template.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
         Some(&json!(grown_pvc))
     );
+}
+
+#[test]
+fn standard_resize_leaves_legacy_sandbox_without_root_disk_env_unovercommitted() {
+    // A Sandbox rendered before #7118 had no CODEWIRE_VM_ROOT_DISK_MIB and
+    // split 120 GiB after a fixed 4 GiB root into 54,963 MiB each for state
+    // and Docker. Resizing RAM must not inject a larger root disk budget on
+    // top of those existing disks.
+    let mut legacy = render_sandbox_template(
+        NAMESPACE,
+        &standard_opts(2_000, 8_192, 120, CpuSharingRatio::NONE, false),
+    );
+    let env_list = legacy
+        .pointer_mut("/spec/podTemplate/spec/containers/0/env")
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    env_list.retain(|entry| entry["name"] != "CODEWIRE_VM_ROOT_DISK_MIB");
+    for entry in env_list.iter_mut() {
+        if matches!(
+            entry["name"].as_str(),
+            Some("CODEWIRE_VM_STATE_DISK_MIB" | "CODEWIRE_VM_DOCKER_DISK_MIB")
+        ) {
+            entry["value"] = json!("54963");
+        }
+    }
+
+    apply_resize_to_runtime_object(&mut legacy, 4_000, 16_384, 120, false).unwrap();
+    let env = workspace_env(&legacy);
+    assert!(!env.contains_key("CODEWIRE_VM_ROOT_DISK_MIB"));
+    assert_eq!(env["CODEWIRE_VM_STATE_DISK_MIB"], "54963");
+    assert_eq!(env["CODEWIRE_VM_DOCKER_DISK_MIB"], "54963");
+    assert_eq!(env["CODEWIRE_VM_VCPUS"], "4");
+    assert_eq!(env["CODEWIRE_VM_MEMORY_MIB"], "16384");
 }

@@ -13,10 +13,10 @@ use codewire_daemon_proto::{
     POD_RUNTIME_IMAGE_DIGEST_ENV, POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
     POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_IMAGE_DISK_MOUNT_PATH, POD_RUNTIME_IMAGE_SOURCE_ENV,
     POD_RUNTIME_IMAGE_SOURCE_OCI_PULL, POD_RUNTIME_MEMORY_MIB_ENV, POD_RUNTIME_PLATFORM_PEERS_ENV,
-    POD_RUNTIME_RESTORE_GENERATION_ENV, POD_RUNTIME_STATE_DISK_MIB_ENV,
-    POD_RUNTIME_STATE_MOUNT_PATH, POD_RUNTIME_UDP_PEERS_ENV, POD_RUNTIME_VCPUS_ENV,
-    POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_EXISTING, POD_RUNTIME_VM_STATE_NEW,
-    POD_RUNTIME_WORKSPACE_IMAGE_ENV, POD_RUNTIME_WORKSPACE_INIT_AUTO,
+    POD_RUNTIME_RESTORE_GENERATION_ENV, POD_RUNTIME_ROOT_DISK_MIB_ENV,
+    POD_RUNTIME_STATE_DISK_MIB_ENV, POD_RUNTIME_STATE_MOUNT_PATH, POD_RUNTIME_UDP_PEERS_ENV,
+    POD_RUNTIME_VCPUS_ENV, POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_EXISTING,
+    POD_RUNTIME_VM_STATE_NEW, POD_RUNTIME_WORKSPACE_IMAGE_ENV, POD_RUNTIME_WORKSPACE_INIT_AUTO,
     POD_RUNTIME_WORKSPACE_INIT_ENV, POD_RUNTIME_WORKSPACE_INIT_IMAGE,
     POD_RUNTIME_WORKSPACE_INIT_SYSTEMD,
 };
@@ -72,10 +72,22 @@ const IMAGE_DISK_VOLUME: &str = "image-disk";
 /// fill the volume under them.
 const STATE_DISK_RESERVE_PERCENT: i64 = 7;
 const STATE_DISK_RESERVE_MIB: i64 = 256;
-/// The VM's root disk, its changes over the image, which `cw __pod-runtime`
-/// also keeps on the Sandbox's volume. It costs the user this much of their
-/// disk against `commodity` until it moves to the Pod's own storage (#5602).
-const STANDARD_ROOT_DISK_MIB: i64 = 4_096;
+/// Minimum size in MiB of the VM's rootfs overlay upper disk (`CWROOT1` /
+/// `root.raw`), preserved on small disks (`< 24 GiB`) so state and Docker
+/// disks still have room (#7118).
+pub(super) const STANDARD_ROOT_DISK_MIN_MIB: i64 = 4_096;
+/// Upper cap in MiB on the VM's rootfs overlay upper disk (32 GiB), keeping
+/// large disks predominantly allocated to `/workspace` and Docker (#7118).
+pub(super) const STANDARD_ROOT_DISK_MAX_MIB: i64 = 32_768;
+/// Smallest Sandbox disk (GiB) at which [`root_disk_mib`] scales above
+/// [`STANDARD_ROOT_DISK_MIN_MIB`].
+const STANDARD_ROOT_DISK_SCALE_START_GIB: i64 = 24;
+/// Root overlay growth slope (MiB per GiB above 23 GiB). Kept well below the
+/// ~952 MiB/GiB usable volume slope so root, state, and Docker budgets all
+/// grow monotonically across disk resizes without overcommitting the PVC,
+/// while allocating >= 16,384 MiB (and >= 16,000 MiB free on ext4) on 60+ GiB
+/// disks and capping at 32,768 MiB on 120+ GiB disks (#7118).
+const STANDARD_ROOT_DISK_STEP_MIB_PER_GIB: i64 = 352;
 /// The Docker data disk's share of the room the VM's disks have on the
 /// volume; the state disk has the rest. The disks are never larger together
 /// than that room, so the guest can never fill the volume under them.
@@ -661,13 +673,31 @@ pub fn workspace_pvc_target_gib_for_image_source(
     }
 }
 
-/// The room in MiB the VM's state and Docker disks share on a volume of
-/// `disk_gib`, which also holds its root disk.
-pub(super) fn disks_mib(disk_gib: i64) -> i64 {
+/// Usable volume space in MiB on a `disk_gib` volume after ext4's non-root
+/// block reserve and fixed filesystem metadata margin.
+pub(super) fn usable_volume_mib(disk_gib: i64) -> i64 {
     let volume = disk_gib.saturating_mul(1_024);
-    volume.saturating_mul(100 - STATE_DISK_RESERVE_PERCENT) / 100
-        - STATE_DISK_RESERVE_MIB
-        - STANDARD_ROOT_DISK_MIB
+    volume.saturating_mul(100 - STATE_DISK_RESERVE_PERCENT) / 100 - STATE_DISK_RESERVE_MIB
+}
+
+/// The VM's root overlay disk (`CWROOT1` / `root.raw`), in MiB, on a volume of
+/// `disk_gib`. Keeps 4,096 MiB for small disks (`< 24 GiB`), scales
+/// monotonically through >= 16,384 MiB on 60–120 GiB disks, and caps at
+/// 32,768 MiB (#7118).
+pub(super) fn root_disk_mib(disk_gib: i64) -> i64 {
+    if disk_gib < STANDARD_ROOT_DISK_SCALE_START_GIB {
+        return STANDARD_ROOT_DISK_MIN_MIB;
+    }
+    let extra_gib = disk_gib.saturating_sub(STANDARD_ROOT_DISK_SCALE_START_GIB - 1);
+    STANDARD_ROOT_DISK_MIN_MIB
+        .saturating_add(extra_gib.saturating_mul(STANDARD_ROOT_DISK_STEP_MIB_PER_GIB))
+        .min(STANDARD_ROOT_DISK_MAX_MIB)
+}
+
+/// The room in MiB the VM's state and Docker disks share on a volume of
+/// `disk_gib`, after reserving [`root_disk_mib`].
+pub(super) fn disks_mib(disk_gib: i64) -> i64 {
+    usable_volume_mib(disk_gib) - root_disk_mib(disk_gib)
 }
 
 /// The VM's Docker data disk, in MiB, on a volume of `disk_gib`.
@@ -750,6 +780,7 @@ pub(crate) struct StandardSizing {
     pub memory_limit: String,
     pub vcpus: i64,
     pub memory_mib: i64,
+    pub root_disk_mib: i64,
     pub state_disk_mib: i64,
     pub docker_disk_mib: i64,
     pub disk_gib: i64,
@@ -772,6 +803,7 @@ impl StandardSizing {
             memory_limit: format!("{}Mi", memory_mib + i64::from(STANDARD_VMM_MEMORY_MIB)),
             vcpus: vcpus(cpu_millicores),
             memory_mib,
+            root_disk_mib: root_disk_mib(disk_gib),
             state_disk_mib: state_disk_mib(disk_gib),
             docker_disk_mib: docker_disk_mib(disk_gib),
             disk_gib,
@@ -811,6 +843,15 @@ pub(crate) fn apply_sizing_to_runtime_object(
         POD_RUNTIME_STATE_DISK_MIB_ENV,
         sizing.state_disk_mib,
         true,
+    )?;
+    // Optional on resize so pre-existing Sandboxes rendered without
+    // CODEWIRE_VM_ROOT_DISK_MIB keep their implicit 4 GiB root disk rather than
+    // adding root budget on top of already-sized state and Docker disks.
+    grow_env_i64(
+        env,
+        POD_RUNTIME_ROOT_DISK_MIB_ENV,
+        sizing.root_disk_mib,
+        false,
     )?;
     grow_env_i64(
         env,
@@ -1075,6 +1116,10 @@ fn settings(
         (
             POD_RUNTIME_STATE_DISK_MIB_ENV,
             sizing.state_disk_mib.to_string(),
+        ),
+        (
+            POD_RUNTIME_ROOT_DISK_MIB_ENV,
+            sizing.root_disk_mib.to_string(),
         ),
         (
             POD_RUNTIME_DOCKER_DISK_MIB_ENV,

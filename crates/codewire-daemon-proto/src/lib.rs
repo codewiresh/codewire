@@ -137,6 +137,11 @@ pub const EGRESS_STREAM_PORT: u16 = 8089;
 pub const POD_RUNTIME_VCPUS_ENV: &str = "CODEWIRE_VM_VCPUS";
 pub const POD_RUNTIME_MEMORY_MIB_ENV: &str = "CODEWIRE_VM_MEMORY_MIB";
 pub const POD_RUNTIME_STATE_DISK_MIB_ENV: &str = "CODEWIRE_VM_STATE_DISK_MIB";
+/// The size in MiB of the VM's rootfs overlay upper disk (`CWROOT1` /
+/// `root.raw`), a sparse file on the Sandbox's volume beside the state disk
+/// (#7118). When absent on Sandboxes rendered before scaled root disks, the
+/// runtime keeps its historical 4,096 MiB default.
+pub const POD_RUNTIME_ROOT_DISK_MIB_ENV: &str = "CODEWIRE_VM_ROOT_DISK_MIB";
 /// The size in MiB of the VM's Docker data disk, a file on the Sandbox's
 /// volume beside the state disk (#5602). The runtime creates it whenever it
 /// is missing: its data is disposable.

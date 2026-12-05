@@ -198,6 +198,7 @@ fn a_standard_workspace_hands_cw_pod_runtime_its_settings_by_their_names() {
         // 20 GiB less 7%, 256 MiB and the 4 GiB root disk is 14694 MiB,
         // shared evenly by the state and Docker disks.
         ("CODEWIRE_VM_STATE_DISK_MIB", "7347"),
+        ("CODEWIRE_VM_ROOT_DISK_MIB", "4096"),
         ("CODEWIRE_VM_DOCKER_DISK_MIB", "7347"),
         // Until its daemon's first bind is answered.
         ("CODEWIRE_VM_STATE", "new"),
@@ -624,17 +625,29 @@ fn a_standard_sandbox_is_never_re_rendered_on_start() {
 #[test]
 fn the_state_and_docker_disks_never_outgrow_the_room_the_volume_has() {
     use super::standard::{
-        MIN_DISK_GIB, MIN_DOCKER_DISK_MIB, disks_mib, docker_disk_mib, state_disk_mib,
+        MIN_DISK_GIB, MIN_DOCKER_DISK_MIB, STANDARD_ROOT_DISK_MAX_MIB, STANDARD_ROOT_DISK_MIN_MIB,
+        disks_mib, docker_disk_mib, root_disk_mib, state_disk_mib, usable_volume_mib,
     };
 
-    for disk_gib in [MIN_DISK_GIB, 9, 10, 20, 200] {
+    for disk_gib in [MIN_DISK_GIB, 9, 10, 20, 23, 24, 32, 40, 60, 80, 120, 200] {
+        let root = root_disk_mib(disk_gib);
         let docker = docker_disk_mib(disk_gib);
         let state = state_disk_mib(disk_gib);
+        let usable = usable_volume_mib(disk_gib);
+        assert!(
+            (STANDARD_ROOT_DISK_MIN_MIB..=STANDARD_ROOT_DISK_MAX_MIB).contains(&root),
+            "{disk_gib}: root={root}"
+        );
         assert!(docker >= MIN_DOCKER_DISK_MIB, "{disk_gib}");
         assert!(state > 0, "{disk_gib}");
         assert_eq!(state + docker, disks_mib(disk_gib), "{disk_gib}");
+        assert!(
+            root + state + docker <= usable,
+            "{disk_gib}: {root} + {state} + {docker} > {usable}"
+        );
     }
-    // The smallest disk: about 1.6 GiB each.
+    // The smallest disk: 4 GiB root and about 1.6 GiB each for state/Docker.
+    assert_eq!(root_disk_mib(MIN_DISK_GIB), 4_096);
     assert_eq!(
         (state_disk_mib(MIN_DISK_GIB), docker_disk_mib(MIN_DISK_GIB)),
         (1633, 1633)
@@ -642,6 +655,88 @@ fn the_state_and_docker_disks_never_outgrow_the_room_the_volume_has() {
     // An odd room gives the state disk the extra MiB.
     assert_eq!(disks_mib(10) % 2, 1);
     assert_eq!(state_disk_mib(10), docker_disk_mib(10) + 1);
+}
+
+#[test]
+fn root_disk_scales_across_small_medium_and_large_budgets_monotonically() {
+    use super::standard::{
+        MIN_DISK_GIB, MIN_DOCKER_DISK_MIB, STANDARD_ROOT_DISK_MAX_MIB, STANDARD_ROOT_DISK_MIN_MIB,
+        docker_disk_mib, root_disk_mib, state_disk_mib, usable_volume_mib,
+    };
+
+    // Small disks (< 24 GiB) preserve the exact 4,096 MiB root budget.
+    for small in [MIN_DISK_GIB, 10, 16, 20, 23] {
+        assert_eq!(root_disk_mib(small), 4_096, "small disk {small} GiB");
+    }
+
+    // Medium and large disks (60-120+ GiB) provide >= 16,384 MiB on root
+    // (leaving headroom for >= 16,000 MiB available on ext4) and cap at 32 GiB,
+    // while keeping ample room for state + Docker.
+    for large in [60, 80, 100, 120, 200, 500] {
+        let root = root_disk_mib(large);
+        let state = state_disk_mib(large);
+        let docker = docker_disk_mib(large);
+        assert!(root >= 16_384, "{large} GiB root={root} must be >= 16384");
+        assert!(
+            root <= STANDARD_ROOT_DISK_MAX_MIB,
+            "{large} GiB root={root} must be <= {STANDARD_ROOT_DISK_MAX_MIB}"
+        );
+        assert!(
+            state + docker > root,
+            "{large} GiB should leave more space for workspace+Docker than root"
+        );
+    }
+
+    // Every disk budget (root, state, docker) grows monotonically with disk_gib
+    // and never overcommits usable_volume_mib, so disk resize never shrinks a
+    // sparse disk or exceeds the PVC.
+    let mut prev = (0_i64, 0_i64, 0_i64);
+    for disk_gib in MIN_DISK_GIB..=256 {
+        let root = root_disk_mib(disk_gib);
+        let state = state_disk_mib(disk_gib);
+        let docker = docker_disk_mib(disk_gib);
+        let usable = usable_volume_mib(disk_gib);
+        assert!(root >= STANDARD_ROOT_DISK_MIN_MIB, "{disk_gib}");
+        assert!(docker >= MIN_DOCKER_DISK_MIB, "{disk_gib}");
+        assert!(state > 0, "{disk_gib}");
+        assert!(
+            root + state + docker <= usable,
+            "{disk_gib}: {root} + {state} + {docker} > {usable}"
+        );
+        assert!(root >= prev.0, "root shrank at {disk_gib}");
+        assert!(state >= prev.1, "state shrank at {disk_gib}");
+        assert!(docker >= prev.2, "docker shrank at {disk_gib}");
+        prev = (root, state, docker);
+    }
+
+    // Rendered Pod specs pass the scaled CODEWIRE_VM_ROOT_DISK_MIB matching
+    // root_disk_mib(disk_gib) and respecting usable_volume_mib.
+    for disk_gib in [MIN_DISK_GIB, 20, 60, 120] {
+        let rendered = render_sandbox_template(NAMESPACE, &TemplateOpts { disk_gib, ..opts() });
+        let vars = env(&rendered);
+        let root: i64 = vars["CODEWIRE_VM_ROOT_DISK_MIB"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let state: i64 = vars["CODEWIRE_VM_STATE_DISK_MIB"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let docker: i64 = vars["CODEWIRE_VM_DOCKER_DISK_MIB"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(root, root_disk_mib(disk_gib), "{disk_gib}");
+        assert!(root + state + docker <= usable_volume_mib(disk_gib));
+        if disk_gib < 24 {
+            assert_eq!(root, 4_096, "{disk_gib}");
+        } else if disk_gib >= 60 {
+            assert!(root >= 16_384, "{disk_gib}");
+        }
+    }
 }
 
 #[test]

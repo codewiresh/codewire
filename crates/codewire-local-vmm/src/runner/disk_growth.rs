@@ -56,16 +56,18 @@ impl CloudHypervisorRunner {
         Ok(target_bytes)
     }
 
-    /// Grow existing hosted `standard` Pod disks (`state.raw` and, when
-    /// enabled, `docker.raw`) up to their configured target sizes before cold
-    /// boot. Missing disks are left for initial provisioning, already-sized
-    /// disks are a no-op, and shrink requests fail closed.
+    /// Grow existing hosted `standard` Pod disks (`state.raw`, `docker.raw`
+    /// when enabled, and the active generation's `root.raw` when present) up
+    /// to their configured target sizes before cold boot. Missing disks are
+    /// left for initial provisioning, already-sized disks are a no-op, and
+    /// shrink requests fail closed.
     #[cfg(target_os = "linux")]
     pub(crate) async fn grow_hosted_disks(
         &self,
         vm_id: Uuid,
         state_disk_bytes: u64,
         docker_disk_bytes: Option<u64>,
+        root_disk: Option<(&str, u64)>,
     ) -> Result<(), RunnerError> {
         if state_disk_bytes < MINIMUM_STATE_DISK_BYTES
             || !state_disk_bytes.is_multiple_of(1024 * 1024)
@@ -74,6 +76,11 @@ impl CloudHypervisorRunner {
         }
         if let Some(bytes) = docker_disk_bytes
             && (bytes < MINIMUM_DOCKER_DISK_BYTES || !bytes.is_multiple_of(1024 * 1024))
+        {
+            return Err(RunnerError::InvalidDiskGrowth(bytes));
+        }
+        if let Some((_, bytes)) = root_disk
+            && !crate::generation::valid_root_disk_bytes(bytes)
         {
             return Err(RunnerError::InvalidDiskGrowth(bytes));
         }
@@ -112,6 +119,29 @@ impl CloudHypervisorRunner {
         {
             state.docker_disk = Some(updated);
             state.write_atomic(&paths.state_file)?;
+        }
+
+        if let Some((generation, target_bytes)) = root_disk {
+            let root_path = super::root_disk_path(&paths, generation)?;
+            if root_path.exists()
+                && let Some(generation_dir) = root_path.parent()
+                && let Some(updated) = grow_one_hosted_disk(
+                    generation_dir,
+                    Path::new("root.raw"),
+                    &root_path,
+                    persisted
+                        .as_ref()
+                        .filter(|state| state.root_generation.as_deref() == Some(generation))
+                        .and_then(|state| state.root_disk.as_ref()),
+                    target_bytes,
+                )
+                .await?
+                && let Some(state) = persisted.as_mut()
+                && state.root_generation.as_deref() == Some(generation)
+            {
+                state.root_disk = Some(updated);
+                state.write_atomic(&paths.state_file)?;
+            }
         }
 
         Ok(())
@@ -331,8 +361,11 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::generation::ensure_empty_root_generation;
     use crate::host::process::ProcessIdentity;
-    use crate::state::{PERSISTED_STATE_SCHEMA_VERSION, PersistedVmState, VmPhase};
+    use crate::state::{
+        MINIMUM_ROOT_DISK_BYTES, PERSISTED_STATE_SCHEMA_VERSION, PersistedVmState, VmPhase,
+    };
     use crate::workspace::{ensure_docker_data_disk, ensure_empty_state_disk};
 
     #[tokio::test]
@@ -350,15 +383,22 @@ mod tests {
 
         let initial_state = MINIMUM_STATE_DISK_BYTES;
         let initial_docker = MINIMUM_DOCKER_DISK_BYTES;
+        let initial_root = MINIMUM_ROOT_DISK_BYTES;
+        let root_generation = "a".repeat(64);
         ensure_empty_state_disk(engine.path(), vm_id, initial_state).unwrap();
         ensure_docker_data_disk(engine.path(), vm_id, initial_docker).unwrap();
+        let created_root =
+            ensure_empty_root_generation(engine.path(), vm_id, &root_generation, initial_root)
+                .unwrap();
 
         let paths = VmPaths::create(&engine, vm_id).unwrap();
         let mut prior_state = StateDiskIdentity::capture(&paths.state_disk).unwrap();
         let mut prior_docker = StateDiskIdentity::capture(&paths.docker_disk).unwrap();
+        let mut prior_root = created_root.identity;
         // Simulate CSI remount changing st_dev on the replacement Pod.
         prior_state.file.device = prior_state.file.device.wrapping_add(1);
         prior_docker.file.device = prior_docker.file.device.wrapping_add(1);
+        prior_root.file.device = prior_root.file.device.wrapping_add(1);
 
         // Perturb start_time_ticks so read_stopped_persisted_state sees IdentityMismatch
         // and treats the previous boot's VMM process as exited.
@@ -375,8 +415,8 @@ mod tests {
             process: dead_process,
             state_disk: prior_state,
             docker_disk: Some(prior_docker),
-            root_generation: None,
-            root_disk: None,
+            root_generation: Some(root_generation.clone()),
+            root_disk: Some(prior_root),
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -386,8 +426,9 @@ mod tests {
 
         let grown_state = initial_state + 64 * 1024 * 1024;
         let grown_docker = initial_docker + 64 * 1024 * 1024;
+        let grown_root = initial_root + 64 * 1024 * 1024;
 
-        // Grow both state.raw and docker.raw via the same path `pod_runtime` calls.
+        // Grow state.raw, docker.raw, and root.raw via the same path `pod_runtime` calls.
         let mut loaded = read_stopped_persisted_state(&paths, vm_id)
             .unwrap()
             .unwrap();
@@ -413,11 +454,24 @@ mod tests {
         .unwrap()
         .expect("docker disk must grow");
         loaded.docker_disk = Some(updated_docker);
+        let root_path = super::super::root_disk_path(&paths, &root_generation).unwrap();
+        let updated_root = grow_one_hosted_disk(
+            root_path.parent().unwrap(),
+            Path::new("root.raw"),
+            &root_path,
+            loaded.root_disk.as_ref(),
+            grown_root,
+        )
+        .await
+        .unwrap()
+        .expect("root disk must grow");
+        loaded.root_disk = Some(updated_root);
         loaded.write_atomic(&paths.state_file).unwrap();
 
-        // Both disks now admit cleanly at their grown sizes.
+        // All three disks now admit cleanly at their grown sizes.
         ensure_empty_state_disk(engine.path(), vm_id, grown_state).unwrap();
         ensure_docker_data_disk(engine.path(), vm_id, grown_docker).unwrap();
+        ensure_empty_root_generation(engine.path(), vm_id, &root_generation, grown_root).unwrap();
 
         // A second boot at the same size is a fast no-op.
         let persisted_after = PersistedVmState::read(&paths.state_file).unwrap();
@@ -425,6 +479,10 @@ mod tests {
         assert_eq!(
             persisted_after.docker_disk.as_ref().unwrap().file.size,
             grown_docker
+        );
+        assert_eq!(
+            persisted_after.root_disk.as_ref().unwrap().file.size,
+            grown_root
         );
         assert!(
             grow_one_hosted_disk(

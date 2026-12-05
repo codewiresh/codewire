@@ -210,6 +210,10 @@
                 "value": "7347"
               },
               {
+                "name": "CODEWIRE_VM_ROOT_DISK_MIB",
+                "value": "4096"
+              },
+              {
                 "name": "CODEWIRE_VM_DOCKER_DISK_MIB",
                 "value": "7347"
               },
