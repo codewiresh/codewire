@@ -415,7 +415,10 @@ const TAG_LEN: usize = 32;
 /// other (cw-security's condition): the binding, the shim, the user, the Pod,
 /// the host-terminated tailnet flag, and, with hosted egress, the platform
 /// peers' addresses. Kind's test deployment alone sets the Codex sign-in check
-/// period.
+/// period. `HOME` and `USER` stay accepted on the wire for Pod/restore
+/// compatibility, while guest `container_plan` derives the daemon's `HOME`,
+/// `USER`, `LOGNAME`, and `CODEWIRE_HOME_ROOT` from the validated
+/// `WorkspacePlan` identity so arbitrary OCI images keep their uid-1000 home.
 pub const HOSTED_ENVIRONMENT_NAMES: [&str; 13] = [
     "CODEWIRE_API_ADDR",
     "CODEWIRE_CLUSTER_DNS_IP",

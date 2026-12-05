@@ -884,9 +884,11 @@ fn kernel_command_line() -> Result<String> {
 
 /// Inside the container: a hosted workspace's plan runs the hosted daemon in
 /// place of the image's own command, with the settings' environment added and
-/// `CODEWIRE_HOME_ROOT` pinned to the guest-validated workspace home so images
-/// with a non-`/home/codewire` uid-1000 home (such as `ubuntu:24.04` or `node`)
-/// match the mounted persistent home. Any other workspace's plan is unchanged.
+/// `HOME`, `USER`, `LOGNAME`, and `CODEWIRE_HOME_ROOT` pinned to the
+/// guest-validated workspace identity so Pod-template defaults (`HOME`/`USER`
+/// for `codewire`) never clobber an arbitrary OCI image's uid-1000 home or
+/// username, and untrusted image env entries can never override them. Any
+/// other workspace's plan is unchanged.
 fn container_plan(plan: WorkspacePlan) -> Result<WorkspacePlan> {
     let bytes = match fs::read(CONTAINER_ENVIRONMENT_PATH) {
         Ok(bytes) => bytes,
@@ -898,21 +900,32 @@ fn container_plan(plan: WorkspacePlan) -> Result<WorkspacePlan> {
     Ok(apply_hosted_container_plan(plan, &environment))
 }
 
+fn is_guest_identity_env(name: &str) -> bool {
+    matches!(name, "HOME" | "USER" | "LOGNAME")
+}
+
 fn apply_hosted_container_plan(
     mut plan: WorkspacePlan,
     environment: &BTreeMap<String, String>,
 ) -> WorkspacePlan {
     let home_root = codewire_daemon::HOME_ROOT_ENV;
     plan.environment.retain(|entry| {
-        entry
-            .split_once('=')
-            .is_none_or(|(name, _)| !environment.contains_key(name) && name != home_root)
+        entry.split_once('=').is_none_or(|(name, _)| {
+            !environment.contains_key(name) && name != home_root && !is_guest_identity_env(name)
+        })
     });
     plan.environment.extend(
         environment
             .iter()
+            .filter(|(name, _)| !is_guest_identity_env(name))
             .map(|(name, value)| format!("{name}={value}")),
     );
+    plan.environment
+        .push(format!("HOME={}", plan.identity.home));
+    plan.environment
+        .push(format!("USER={}", plan.identity.username));
+    plan.environment
+        .push(format!("LOGNAME={}", plan.identity.username));
     if !environment.contains_key(home_root) {
         plan.environment
             .push(format!("{home_root}={}", plan.identity.home));
@@ -1539,6 +1552,132 @@ mod tests {
         assert_eq!(
             overridden_roots,
             vec![&format!("{}=/home/team", codewire_daemon::HOME_ROOT_ENV)]
+        );
+    }
+
+    #[test]
+    fn hosted_container_plan_preserves_guest_identity_home_and_user_over_pod_defaults() {
+        let pod_defaults = BTreeMap::from([
+            (
+                "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
+                "127.0.0.1:17777".to_owned(),
+            ),
+            ("HOME".to_owned(), "/home/codewire".to_owned()),
+            ("USER".to_owned(), "codewire".to_owned()),
+        ]);
+
+        let make_plan = |username: &str, home: &str, extra_env: Vec<String>| WorkspacePlan {
+            schema_version: 1,
+            root_generation: "0".repeat(64),
+            project_sha256: "0".repeat(64),
+            installation_plan_sha256: None,
+            identity: WorkspaceIdentity {
+                username: username.to_owned(),
+                home: home.to_owned(),
+                shell: "/bin/bash".to_owned(),
+                uid: 1000,
+                gid: 1000,
+                additional_gids: Vec::new(),
+            },
+            environment: extra_env,
+            explicit_environment_keys: Vec::new(),
+            workload_args: vec!["/bin/sh".to_owned()],
+            workload_cwd: home.to_owned(),
+            session_cwd: home.to_owned(),
+            install_command: String::new(),
+            startup_script: String::new(),
+            skills_selected: false,
+        };
+
+        let env_values = |workload: &WorkspacePlan, key: &str| -> Vec<String> {
+            let prefix = format!("{key}=");
+            workload
+                .environment
+                .iter()
+                .filter_map(|entry| entry.strip_prefix(&prefix).map(str::to_owned))
+                .collect()
+        };
+
+        // 1. Default workspace image (`codewire` uid 1000 at `/home/codewire`).
+        let default_workload = apply_hosted_container_plan(
+            make_plan(
+                "codewire",
+                "/home/codewire",
+                vec![
+                    "HOME=/home/codewire".to_owned(),
+                    "USER=codewire".to_owned(),
+                    "LOGNAME=codewire".to_owned(),
+                ],
+            ),
+            &pod_defaults,
+        );
+        assert_eq!(
+            env_values(&default_workload, "HOME"),
+            vec!["/home/codewire"]
+        );
+        assert_eq!(env_values(&default_workload, "USER"), vec!["codewire"]);
+        assert_eq!(env_values(&default_workload, "LOGNAME"), vec!["codewire"]);
+        assert_eq!(
+            env_values(&default_workload, codewire_daemon::HOME_ROOT_ENV),
+            vec!["/home/codewire"]
+        );
+
+        // 2. Arbitrary OCI image adopting an existing uid-1000 user at `/home/user`
+        //    (Pod template's hardcoded `HOME=/home/codewire` and `USER=codewire`
+        //    must not clobber the guest-validated identity).
+        let uid1000_workload = apply_hosted_container_plan(
+            make_plan(
+                "user",
+                "/home/user",
+                vec![
+                    "HOME=/home/user".to_owned(),
+                    "USER=user".to_owned(),
+                    "LOGNAME=user".to_owned(),
+                    "PATH=/usr/bin:/bin".to_owned(),
+                ],
+            ),
+            &pod_defaults,
+        );
+        assert_eq!(env_values(&uid1000_workload, "HOME"), vec!["/home/user"]);
+        assert_eq!(env_values(&uid1000_workload, "USER"), vec!["user"]);
+        assert_eq!(env_values(&uid1000_workload, "LOGNAME"), vec!["user"]);
+        assert_eq!(
+            env_values(&uid1000_workload, codewire_daemon::HOME_ROOT_ENV),
+            vec!["/home/user"]
+        );
+        assert_eq!(
+            env_values(&uid1000_workload, "CODEWIRE_WORKSPACE_SHIM_ADDR"),
+            vec!["127.0.0.1:17777"]
+        );
+
+        // 3. Root-default arbitrary OCI image (e.g. Alpine) synthesized to uid 1000
+        //    `codewire` at `/home/codewire`, even if the image sets untrusted
+        //    `HOME`/`USER`/`LOGNAME`/`CODEWIRE_HOME_ROOT` entries.
+        let root_default_workload = apply_hosted_container_plan(
+            make_plan(
+                "codewire",
+                "/home/codewire",
+                vec![
+                    "HOME=/root".to_owned(),
+                    "USER=root".to_owned(),
+                    "LOGNAME=root".to_owned(),
+                    format!("{}=/etc/untrusted", codewire_daemon::HOME_ROOT_ENV),
+                ],
+            ),
+            &pod_defaults,
+        );
+        assert_eq!(
+            env_values(&root_default_workload, "HOME"),
+            vec!["/home/codewire"]
+        );
+        assert_eq!(env_values(&root_default_workload, "USER"), vec!["codewire"]);
+        assert_eq!(
+            env_values(&root_default_workload, "LOGNAME"),
+            vec!["codewire"]
+        );
+        assert_eq!(
+            env_values(&root_default_workload, codewire_daemon::HOME_ROOT_ENV),
+            vec!["/home/codewire"]
         );
     }
 }
