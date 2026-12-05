@@ -244,3 +244,23 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
   - zero horizontal scroll at 390 px, `capitalsOffset` within 0.75 px on **Wake Sandbox**, and zero CSP violations under `style-src-attr 'none'`.
 - **Gotchas:** no-JS form POSTs keep their 303 redirect fallback, while omitting transitional `?message=` banners on the detail page and stripping `?message=` with `history.replaceState` when JS runs.
 - **Observed:** not yet observed.
+
+## `sandbox-tabs-agent-long-conversations`: Long conversation pagination, context usage, Compact, and truncation notices
+
+- **Entry points:** Tab Home Page → **Running in this Sandbox** (reattaching a session with >20 turns), or an active Agent Chat tab whose context window fills up or produces a >1 MiB reply.
+- **States to exercise:**
+  - reattaching a session with >20 stored turns (initial page loads the latest 20 turns concurrently and shows `Load earlier messages (N remaining)` at the top of the thread);
+  - clicking **Load earlier messages** (fetches `?before=<oldest_message_id>&limit=20`, prepends older turns without jumping the viewport, and hides the button once `remainingCount === 0`, or shows an inline retryable error on failure);
+  - viewing an assistant turn whose stored payload hit the 1 MiB cap (`result_truncated: true`), showing `Response truncated at the 1 MiB storage limit.`;
+  - observing context usage (`Context 84% · 842k / 1M`) and **Compact** underneath the left edge of the sticky bottom composer, clicking **Compact** to send `/compact`, and watching the live `usage` SSE event drop usage back to neutral tone;
+  - scrolling a long thread while verifying the sticky composer stays pinned to the bottom and stays horizontally aligned with the thread cards beside the full-height scrollbar.
+- **Driving it:**
+  1. Reattach an Agent Chat session with 55 stored turns where Turn #54 has `result_truncated: true` and context usage is at `84%` (`842k / 1M`).
+  2. Verify the initial read loads Turns #36–#55, displays `Response truncated at the 1 MiB storage limit.` beneath Turn #54, and shows `Context 84% · 842k / 1M` with `Compact` underneath the left edge of the composer in `warning` tone.
+  3. Scroll to the top of the panel, click `Load earlier messages (35 remaining)`, and verify Turns #16–#35 prepend in place while preserving scroll position and updating the button to `Load earlier messages (15 remaining)`.
+  4. Click `Compact`, verify `/_actions/agents/control` submits `/compact`, and verify the streamed `usage` event updates the meter to `Context 14% · 142k / 1M` in `neutral` tone.
+- **Proof:**
+  - `GET /_fragments/agents/{session_id}?before=<id>&limit=<n>` reads up to 100 stored message summaries, slices newest-first pages, and fetches each page's message bodies concurrently;
+  - `.cw-agent-panel[data-agent-active="true"]` owns the single vertical scrollbar (`scrollbar-gutter: stable`) with a sticky bottom `.cw-agent-empty` so thread cards and composer align to the exact pixel at desktop and narrow viewports;
+  - zero `innerHTML`, zero CSP violations, zero browser polling.
+- **Observed:** not yet observed on Dev (observed locally in Chromium against the fixture preview).

@@ -343,15 +343,17 @@ async fn agent_thread_read_unwraps_daemon_get_message_envelopes_when_status_retu
     let (upstream, read_kinds) = mock_agent_upstream(false).await;
     let body = get_agent_thread(&upstream.origin).await;
     assert_flat_thread_messages(&body);
-    assert_eq!(
-        *read_kinds.lock().unwrap(),
-        vec![
-            "current".to_owned(),
-            format!("message:{MSG_IMAGE_ONLY}"),
-            format!("message:{MSG_TEXT_AND_IMAGE}"),
-            format!("message:{MSG_TEXT_ONLY}"),
-        ]
-    );
+    let mut kinds = read_kinds.lock().unwrap().clone();
+    assert_eq!(kinds.first().map(String::as_str), Some("current"));
+    let mut message_reads = kinds.split_off(1);
+    message_reads.sort();
+    let mut expected = vec![
+        format!("message:{MSG_IMAGE_ONLY}"),
+        format!("message:{MSG_TEXT_AND_IMAGE}"),
+        format!("message:{MSG_TEXT_ONLY}"),
+    ];
+    expected.sort();
+    assert_eq!(message_reads, expected);
 }
 
 #[test]

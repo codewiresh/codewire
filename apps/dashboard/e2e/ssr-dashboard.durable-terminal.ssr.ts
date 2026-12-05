@@ -4498,13 +4498,12 @@ test("Agent tab auto-follows large streaming chunks at bottom and stops hijackin
   await openFixture(page);
   await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
   const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
-  const thread = agentPanel.locator("[data-agent-thread]");
   await agentPanel.locator("[data-agent-input]").fill("Stream a long response");
   await agentPanel.locator("[data-agent-input]").press("Enter");
 
   // Large first chunk (>120px tall) must still keep the thread pinned at bottom.
   await expect(agentPanel.locator(".cw-agent-prose")).toContainText("Paragraph 24");
-  const pinnedAfterTallChunk = await thread.evaluate((el) => {
+  const pinnedAfterTallChunk = await agentPanel.evaluate((el) => {
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, distance };
   });
@@ -4512,13 +4511,13 @@ test("Agent tab auto-follows large streaming chunks at bottom and stops hijackin
   expect(pinnedAfterTallChunk.distance).toBeLessThanOrEqual(4);
 
   // User scrolls up to read Paragraph 1; subsequent chunks must not yank them back down.
-  await thread.evaluate((el) => {
+  await agentPanel.evaluate((el) => {
     el.scrollTop = 40;
     el.dispatchEvent(new Event("scroll"));
   });
   releaseSecondChunk();
   await expect(agentPanel.locator(".cw-agent-prose")).toContainText("Later paragraph 8");
-  const scrollTopAfterMore = await thread.evaluate((el) => el.scrollTop);
+  const scrollTopAfterMore = await agentPanel.evaluate((el) => el.scrollTop);
   expect(scrollTopAfterMore).toBeLessThanOrEqual(60);
 });
 
@@ -4699,6 +4698,132 @@ test("Agent tab streams and renders full Markdown suite CSP-safely without inner
   await expect(codeblocks.nth(0).locator("pre code")).toHaveText("cargo test -p codewire-dashboard-web");
   await expect(codeblocks.nth(1).locator(".cw-agent-codeblock-head span")).toHaveText("markdown");
   await expect(codeblocks.nth(1).locator("pre code")).toHaveText("```rust\nfn nested_fence() {}\n```");
+
+  expect(cspViolations).toEqual([]);
+});
+
+test("agent chat paginates long history, shows 1 MiB truncation notice, aligns sticky composer, and compacts context", { tag: "@mobile" }, async ({ page }) => {
+  const cspViolations: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && /Content Security Policy/i.test(msg.text())) {
+      cspViolations.push(msg.text());
+    }
+  });
+  await transport(page);
+  const driverId = "11111111-1111-4111-8111-111111111111";
+  const agentSessionId = `session-${driverId}`;
+  const contextSize = 1_000_000;
+  const allMessages = Array.from({ length: 55 }, (_, i) => {
+    const n = i + 1;
+    return {
+      id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+      text: `Turn #${n}: check migration step ${n}`,
+      result: n === 54 ? "Partial dump before cap…" : `Completed step #${n}.`,
+      state: "completed",
+      result_truncated: n === 54,
+      usage: { used: Math.min(842_000, 15_000 * n), size: contextSize },
+    };
+  });
+  const compactRequests: string[] = [];
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [{ agent: "agy", steer: false, interrupt: true }],
+        sessions: [
+          {
+            sessionId: agentSessionId,
+            driverId,
+            launchGeneration: 1,
+            name: "Antigravity — Long Thread",
+            workingDir: "/workspace",
+            state: "running",
+          },
+        ],
+      },
+    });
+  });
+  await page.route(`**/_fragments/agents/${agentSessionId}*`, async (route) => {
+    const url = new URL(route.request().url());
+    const before = url.searchParams.get("before");
+    const limit = Math.max(1, Math.min(20, Number(url.searchParams.get("limit") || 20)));
+    const end = before ? Math.max(0, allMessages.findIndex((m) => m.id === before)) : allMessages.length;
+    const start = Math.max(0, end - limit);
+    const pageMsgs = allMessages.slice(start, end);
+    await route.fulfill({
+      json: {
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        current: { usage: { used: 842_000, size: contextSize } },
+        messages: pageMsgs,
+        hasMore: start > 0,
+        remainingCount: start,
+        totalMessages: allMessages.length,
+        oldestMessageId: pageMsgs[0]?.id ?? null,
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    const body = [
+      `id: 1\nevent: usage\ndata: ${JSON.stringify({ v: 1, t: "usage", used: 842_000, size: contextSize })}\n\n`,
+    ].join("");
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body,
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    const payload = JSON.parse(route.request().postData() || "{}") as { text?: string; requestId?: string };
+    if (payload.text) compactRequests.push(payload.text);
+    await route.fulfill({
+      json: {
+        requestId: payload.requestId || "compact-req",
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        phase: "completed",
+        lifecycle: "running",
+      },
+    });
+  });
+
+  await openFixture(page);
+  await expect(page.getByRole("tab", { name: "Antigravity — Long Thread", exact: true })).toHaveAttribute("aria-selected", "true");
+
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const contextWrap = agentPanel.locator("[data-agent-context]");
+  await expect(contextWrap).toBeVisible();
+  await expect(contextWrap).toHaveAttribute("data-tone", "warning");
+  await expect(agentPanel.locator("[data-agent-context-meter]")).toHaveText("Context 84% · 842k / 1M");
+
+  // Truncation notice on Turn #54
+  const truncatedNotes = agentPanel.locator("[data-agent-truncated]:not([hidden])");
+  await expect(truncatedNotes).toHaveCount(1);
+  await expect(truncatedNotes.first()).toHaveText("Response truncated at the 1 MiB storage limit.");
+
+  // Thread and sticky bottom composer stay horizontally aligned beside the single scrollbar
+  const alignment = await agentPanel.evaluate((el) => {
+    const t = el.querySelector(".cw-agent-thread-inner")!.getBoundingClientRect();
+    const c = el.querySelector(".cw-agent-composer")!.getBoundingClientRect();
+    return { deltaLeft: Math.abs(t.left - c.left), deltaRight: Math.abs(t.right - c.right) };
+  });
+  expect(alignment.deltaLeft).toBeLessThanOrEqual(1);
+  expect(alignment.deltaRight).toBeLessThanOrEqual(1);
+
+  // Scroll to top and load earlier messages (35 -> 15 remaining)
+  await agentPanel.evaluate((el) => { el.scrollTop = 0; });
+  const loadEarlier = agentPanel.locator("[data-agent-load-earlier]");
+  await expect(loadEarlier).toBeVisible();
+  await expect(loadEarlier).toHaveText("Load earlier messages (35 remaining)");
+  await loadEarlier.click();
+  await expect(loadEarlier).toHaveText("Load earlier messages (15 remaining)");
+
+  // Clicking Compact submits /compact via control route
+  await agentPanel.locator("[data-agent-compact]").click();
+  await expect.poll(() => compactRequests).toContain("/compact");
 
   expect(cspViolations).toEqual([]);
 });

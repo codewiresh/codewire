@@ -1652,6 +1652,10 @@
       let queuedItems = [];
       let pendingAttachments = [];
       let dragDepth = 0;
+      let historyHasMore = false;
+      let historyRemaining = 0;
+      let historyOldestId = null;
+      let loadingEarlier = false;
       const turnsByMessage = new Map();
       const userBubblesByKey = new Map();
 
@@ -1714,6 +1718,63 @@
           queueList.append(li);
         }
         queueBox.hidden = false;
+      }
+
+      // History pagination bar at the top of the thread ("Load earlier messages").
+      const loadEarlierBar = document.createElement("div");
+      loadEarlierBar.className = "cw-agent-load-earlier";
+      loadEarlierBar.hidden = true;
+      const loadEarlierBtn = document.createElement("button");
+      loadEarlierBtn.type = "button";
+      loadEarlierBtn.className = "cw-button cw-button--outline cw-button--small";
+      loadEarlierBtn.dataset.agentLoadEarlier = "true";
+      loadEarlierBtn.textContent = "Load earlier messages";
+      const loadEarlierErr = document.createElement("p");
+      loadEarlierErr.className = "cw-agent-load-earlier-error";
+      loadEarlierErr.setAttribute("role", "alert");
+      loadEarlierErr.hidden = true;
+      loadEarlierBar.append(loadEarlierBtn, loadEarlierErr);
+      threadInner?.prepend(loadEarlierBar);
+
+      // Context usage meter + Compact action underneath the composer.
+      const contextWrap = document.createElement("div");
+      contextWrap.className = "cw-agent-context";
+      contextWrap.dataset.agentContext = "true";
+      contextWrap.hidden = true;
+      const contextMeter = document.createElement("span");
+      contextMeter.className = "cw-agent-context-meter";
+      contextMeter.dataset.agentContextMeter = "true";
+      const compactBtn = document.createElement("button");
+      compactBtn.type = "button";
+      compactBtn.className = "cw-agent-compact";
+      compactBtn.dataset.agentCompact = "true";
+      compactBtn.textContent = "Compact";
+      compactBtn.title = "Compact conversation history to free context window";
+      contextWrap.append(contextMeter, compactBtn);
+      form?.after(contextWrap);
+
+      function formatTokens(count) {
+        if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`;
+        if (count >= 1_000) return `${(count / 1_000).toFixed(count >= 100_000 ? 0 : 1)}k`;
+        return String(count);
+      }
+
+      function updateContextUsage(used, size) {
+        if (typeof used !== "number" || typeof size !== "number" || size <= 0 || used < 0) return;
+        const pct = Math.min(100, Math.round((used / size) * 100));
+        contextMeter.textContent = `Context ${pct}% · ${formatTokens(used)} / ${formatTokens(size)}`;
+        contextWrap.dataset.tone = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "neutral";
+        contextWrap.hidden = false;
+      }
+
+      function syncLoadEarlier() {
+        loadEarlierBar.hidden = !historyHasMore;
+        loadEarlierBtn.disabled = loadingEarlier;
+        loadEarlierBtn.textContent = loadingEarlier
+          ? "Loading earlier messages…"
+          : historyRemaining > 0
+            ? `Load earlier messages (${historyRemaining} remaining)`
+            : "Load earlier messages";
       }
 
       const currentAgent = () => agentCatalog.find((a) => a.id === selectedAgentId) || agentCatalog[0];
@@ -1844,9 +1905,9 @@
 
       // Track user scroll intent directly so large streaming chunks never drop
       // auto-follow and manual upward scrolls are never yanked back down.
-      thread?.addEventListener("scroll", () => {
-        const currentTop = thread.scrollTop;
-        const distance = thread.scrollHeight - currentTop - thread.clientHeight;
+      panel?.addEventListener("scroll", () => {
+        const currentTop = panel.scrollTop;
+        const distance = panel.scrollHeight - currentTop - panel.clientHeight;
         if (currentTop < lastScrollTop - 2 && distance > 40) {
           stickToBottom = false;
         } else if (distance <= 40) {
@@ -1856,13 +1917,13 @@
       }, { passive: true, signal });
 
       function scrollToBottom(smooth = false) {
-        if (!thread || thread.hidden) return;
-        if (smooth && !prefersReducedMotion() && typeof thread.scrollTo === "function") {
-          thread.scrollTo({ top: thread.scrollHeight, behavior: "smooth" });
+        if (!panel || !thread || thread.hidden) return;
+        if (smooth && !prefersReducedMotion() && typeof panel.scrollTo === "function") {
+          panel.scrollTo({ top: panel.scrollHeight, behavior: "smooth" });
         } else {
-          thread.scrollTop = thread.scrollHeight;
+          panel.scrollTop = panel.scrollHeight;
         }
-        lastScrollTop = thread.scrollTop;
+        lastScrollTop = panel.scrollTop;
       }
 
       function scrollThreadIfNearBottom() {
@@ -2098,6 +2159,7 @@
           stopBtn.hidden = !tab.busy || !tab.agentSession;
           stopBtn.setAttribute("aria-disabled", String(stopping));
         }
+        compactBtn.disabled = tab.busy || submitting || !tab.agentSession;
         sendBtn.disabled = !canSubmit();
       }
 
@@ -2132,7 +2194,7 @@
       }
 
       function appendUserMessage(text, opts = {}) {
-        const { key = null, pending = false, smooth = false, attachments = [] } = opts;
+        const { key = null, pending = false, smooth = false, attachments = [], container = threadInner, scroll = true } = opts;
         activateThreadView();
         const validAttachments = Array.isArray(attachments)
           ? attachments.filter((item) => attachmentPreviewUrl(item))
@@ -2163,11 +2225,13 @@
           bubble.textContent = text;
         }
         if (pending) bubble.dataset.pending = "true";
-        threadInner?.append(bubble);
+        container?.append(bubble);
         const entry = { el: bubble, text, attachments: validAttachments, pending, actionsEl: null };
         if (key) userBubblesByKey.set(String(key), entry);
-        stickToBottom = true;
-        scrollToBottom(smooth);
+        if (scroll) {
+          stickToBottom = true;
+          scrollToBottom(smooth);
+        }
         return entry;
       }
 
@@ -2192,7 +2256,7 @@
       }
 
       function createAssistantTurn(messageId, agentName, opts = {}) {
-        const { optimistic = false, label = "Thinking…" } = opts;
+        const { optimistic = false, label = "Thinking…", container = threadInner, makeActive = true } = opts;
         activateThreadView();
         const wrap = document.createElement("article");
         wrap.className = "cw-agent-turn-assistant";
@@ -2214,6 +2278,12 @@
         activity.append(summary, stepsList);
         const prose = document.createElement("div");
         prose.className = "cw-agent-prose";
+        const truncatedNote = document.createElement("p");
+        truncatedNote.className = "cw-agent-truncated-note";
+        truncatedNote.setAttribute("role", "note");
+        truncatedNote.dataset.agentTruncated = "true";
+        truncatedNote.textContent = "Response truncated at the 1 MiB storage limit.";
+        truncatedNote.hidden = true;
         const metaRow = document.createElement("div");
         metaRow.className = "cw-agent-turn-meta-row";
         metaRow.hidden = true;
@@ -2222,8 +2292,8 @@
         const actions = document.createElement("div");
         actions.className = "cw-agent-turn-actions";
         metaRow.append(meta, actions);
-        wrap.append(activity, prose, metaRow);
-        threadInner?.append(wrap);
+        wrap.append(activity, prose, truncatedNote, metaRow);
+        container?.append(wrap);
         const turn = {
           messageId,
           agentName,
@@ -2236,6 +2306,7 @@
           summaryText,
           stepsList,
           prose,
+          truncatedNote,
           metaRow,
           meta,
           actions,
@@ -2244,8 +2315,10 @@
           confirmed: !optimistic,
         };
         turnsByMessage.set(messageId, turn);
-        activeTurn = turn;
-        scrollThreadIfNearBottom();
+        if (makeActive) {
+          activeTurn = turn;
+          scrollThreadIfNearBottom();
+        }
         return turn;
       }
 
@@ -2376,7 +2449,8 @@
         }
       }
 
-      function settleTurn(turn, state, errorText) {
+      function settleTurn(turn, state, errorText, opts = {}) {
+        const { truncated = false, scroll = true } = opts;
         if (!turn || turn.settled) return;
         turn.settled = true;
         if (tab.renderRaf) {
@@ -2385,6 +2459,9 @@
         }
         renderMarkdown(turn.prose, turn.text);
         turn.renderedText = turn.text;
+        if (turn.truncatedNote) {
+          turn.truncatedNote.hidden = !truncated;
+        }
         const elapsedSec = Math.max(0.1, (Date.now() - turn.startedAt) / 1000).toFixed(1);
         const stepCount = turn.steps.size;
         turn.activity.dataset.busy = "false";
@@ -2427,10 +2504,12 @@
         }
         turn.metaRow.hidden = false;
         if (activeTurn === turn) activeTurn = null;
-        tab.busy = false;
-        syncBusyControls();
-        publishSidebarSessionState(state === "error" || state === "failed" ? "error" : "idle", "");
-        scrollThreadIfNearBottom();
+        if (scroll) {
+          tab.busy = false;
+          syncBusyControls();
+          publishSidebarSessionState(state === "error" || state === "failed" ? "error" : "idle", "");
+          scrollThreadIfNearBottom();
+        }
       }
 
       const TERMINAL_AGENT_STATES = new Set(["completed", "error", "failed", "interrupted", "unknown"]);
@@ -2453,13 +2532,15 @@
         return [];
       }
 
-      async function fetchAgentThread() {
+      async function fetchAgentThread(opts = {}) {
         if (!tab.agentSession || tab.disposed) return null;
         try {
           const query = new URLSearchParams({
             driver_id: tab.agentSession.driverId,
             launch_generation: String(tab.agentSession.launchGeneration),
           });
+          if (opts.before) query.set("before", String(opts.before));
+          if (opts.limit) query.set("limit", String(opts.limit));
           const res = await fetch(
             `${basePrefix}/_fragments/agents/${encodeURIComponent(tab.agentSession.sessionId)}?${query}`,
             { credentials: "same-origin", headers: { Accept: "application/json" } },
@@ -2470,6 +2551,125 @@
           return null;
         }
       }
+
+      function applyUsageRecord(usage) {
+        if (!usage || typeof usage !== "object") return;
+        const used = typeof usage.used === "number"
+          ? usage.used
+          : typeof usage.totalTokens === "number"
+            ? usage.totalTokens
+            : typeof usage.inputTokens === "number"
+              ? usage.inputTokens + (typeof usage.outputTokens === "number" ? usage.outputTokens : 0)
+              : null;
+        const size = typeof usage.size === "number"
+          ? usage.size
+          : typeof usage.contextWindow === "number"
+            ? usage.contextWindow
+            : null;
+        if (used !== null && size !== null && size > 0) {
+          updateContextUsage(used, size);
+        }
+      }
+
+      function renderHistoryMessages(messages, opts = {}) {
+        const { container = threadInner, prepend = false } = opts;
+        const frag = prepend ? document.createDocumentFragment() : null;
+        const target = frag || container;
+        let restoredWorking = false;
+        for (const rawMsg of messages || []) {
+          const msg = unwrapAgentMessage(rawMsg);
+          if (!msg) continue;
+          if (msg.id && turnsByMessage.has(msg.id)) continue;
+          const msgAction = typeof msg.action === "string" ? msg.action : "";
+          if (NON_CONVERSATIONAL_AGENT_ACTIONS.has(msgAction)) continue;
+          const msgAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          if (msgAction !== "continue" && (msg.text || msgAttachments.length > 0)) {
+            appendUserMessage(msg.text || "", {
+              key: msg.id || null,
+              attachments: msgAttachments,
+              container: target,
+              scroll: !prepend,
+            });
+          }
+          const truncated = Boolean(msg.result_truncated || msg.resultTruncated);
+          if (msgAction === "steer") {
+            if (msg.result || msg.error) {
+              const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName, {
+                container: target,
+                makeActive: !prepend,
+              });
+              turn.text = msg.result || "";
+              settleTurn(turn, msg.state || "completed", msg.error, {
+                truncated,
+                scroll: !prepend,
+              });
+            }
+            if (!prepend && msg.usage) applyUsageRecord(msg.usage);
+            continue;
+          }
+          const terminal = TERMINAL_AGENT_STATES.has(msg.state);
+          if (msg.result || msg.error || terminal) {
+            const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName, {
+              container: target,
+              makeActive: !prepend,
+            });
+            turn.text = msg.result || "";
+            settleTurn(turn, msg.state || "completed", msg.error, {
+              truncated,
+              scroll: !prepend,
+            });
+          } else if (!prepend && IN_FLIGHT_AGENT_STATES.has(msg.state)) {
+            tab.busy = true;
+            restoredWorking = true;
+            createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
+            syncBusyControls();
+          }
+          if (!prepend && msg.usage) applyUsageRecord(msg.usage);
+        }
+        if (frag && threadInner) {
+          const anchorNode = loadEarlierBar.nextSibling;
+          threadInner.insertBefore(frag, anchorNode);
+        }
+        return { restoredWorking };
+      }
+
+      async function loadEarlierMessages() {
+        if (loadingEarlier || !historyHasMore || !historyOldestId || tab.disposed) return;
+        loadingEarlier = true;
+        loadEarlierErr.hidden = true;
+        syncLoadEarlier();
+        try {
+          const data = await fetchAgentThread({ before: historyOldestId });
+          if (tab.disposed) return;
+          if (!data || !Array.isArray(data.messages)) {
+            loadEarlierErr.textContent = "Could not load earlier messages. Try again.";
+            loadEarlierErr.hidden = false;
+            return;
+          }
+          const pageMessages = threadMessagesFromPayload(data);
+          const prevHeight = panel ? panel.scrollHeight : 0;
+          const prevTop = panel ? panel.scrollTop : 0;
+          renderHistoryMessages(pageMessages, { prepend: true });
+          historyHasMore = Boolean(data.hasMore ?? data.has_more);
+          historyRemaining = Number(data.remainingCount ?? data.remaining_count ?? 0);
+          historyOldestId = data.oldestMessageId || data.oldest_message_id || pageMessages[0]?.id || historyOldestId;
+          if (panel) {
+            panel.scrollTop = prevTop + (panel.scrollHeight - prevHeight);
+            lastScrollTop = panel.scrollTop;
+          }
+        } finally {
+          loadingEarlier = false;
+          syncLoadEarlier();
+        }
+      }
+
+      loadEarlierBtn.addEventListener("click", () => { void loadEarlierMessages(); }, { signal });
+      compactBtn.addEventListener("click", () => {
+        if (tab.busy || submitting || !tab.agentSession) return;
+        input.value = "/compact";
+        syncBusyControls();
+        form?.requestSubmit();
+      }, { signal });
 
       async function hydrateAndSettleTurn(turn, msgId, fallbackState, fallbackError, forceHydrate) {
         if (!turn || turn.settled) return;
@@ -2486,10 +2686,12 @@
           const match = messages.find((m) => m && m.id === msgId) || messages[messages.length - 1];
           if (match) {
             if (match.result && !turn.text) turn.text = match.result;
+            if (match.usage) applyUsageRecord(match.usage);
             settleTurn(
               turn,
               TERMINAL_AGENT_STATES.has(match.state) ? match.state : fallbackState,
               match.error || fallbackError,
+              { truncated: Boolean(match.result_truncated || match.resultTruncated) },
             );
             return;
           }
@@ -2510,7 +2712,10 @@
           const match = messages.find((m) => m && m.id === turn.messageId);
           if (match && (TERMINAL_AGENT_STATES.has(match.state) || match.result || match.error)) {
             if (match.result && !turn.text) turn.text = match.result;
-            settleTurn(turn, match.state || "completed", match.error);
+            if (match.usage) applyUsageRecord(match.usage);
+            settleTurn(turn, match.state || "completed", match.error, {
+              truncated: Boolean(match.result_truncated || match.resultTruncated),
+            });
           }
         } finally {
           turn.reconciling = false;
@@ -2620,9 +2825,14 @@
           upsertToolStep(turn, data.id, data.summary || "", data.ok === false ? "failed" : "done");
           publishSidebarSessionState("working", "");
         });
+        source.addEventListener("usage", (event) => {
+          const data = parseData(event);
+          if (data) applyUsageRecord(data);
+        });
         source.addEventListener("turn_end", (event) => {
           const data = parseData(event);
           if (!data || isSettledMessage(data.msg)) return;
+          if (data.usage) applyUsageRecord(data.usage);
           const turn = resolveTurn(data.msg);
           void hydrateAndSettleTurn(
             turn,
@@ -2702,34 +2912,13 @@
             tab.agentSession.queueFollowUps = configAgent.id === "pi";
             syncTrigger();
           }
-          let restoredWorking = false;
-          for (const msg of threadMessagesFromPayload(data)) {
-            const msgAction = typeof msg.action === "string" ? msg.action : "";
-            if (NON_CONVERSATIONAL_AGENT_ACTIONS.has(msgAction)) continue;
-            const msgAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
-            if (msgAction !== "continue" && (msg.text || msgAttachments.length > 0)) {
-              appendUserMessage(msg.text || "", { key: msg.id || null, attachments: msgAttachments });
-            }
-            if (msgAction === "steer") {
-              if (msg.result || msg.error) {
-                const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
-                turn.text = msg.result || "";
-                settleTurn(turn, msg.state || "completed", msg.error);
-              }
-              continue;
-            }
-            const terminal = TERMINAL_AGENT_STATES.has(msg.state);
-            if (msg.result || msg.error || terminal) {
-              const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
-              turn.text = msg.result || "";
-              settleTurn(turn, msg.state || "completed", msg.error);
-            } else if (IN_FLIGHT_AGENT_STATES.has(msg.state)) {
-              tab.busy = true;
-              restoredWorking = true;
-              createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
-              syncBusyControls();
-            }
-          }
+          const pageMessages = threadMessagesFromPayload(data);
+          historyHasMore = Boolean(data.hasMore ?? data.has_more);
+          historyRemaining = Number(data.remainingCount ?? data.remaining_count ?? 0);
+          historyOldestId = data.oldestMessageId || data.oldest_message_id || pageMessages[0]?.id || null;
+          syncLoadEarlier();
+          const { restoredWorking } = renderHistoryMessages(pageMessages);
+          if (data.current?.usage) applyUsageRecord(data.current.usage);
           const driverPhase = data.current?.driver?.phase;
           const hasActiveDriver = Boolean(data.current?.driver?.active_message_id);
           if (restoredWorking || driverPhase === "busy" || driverPhase === "starting" || hasActiveDriver) {
@@ -2737,6 +2926,7 @@
             syncBusyControls();
             publishSidebarSessionState("working", "");
           } else {
+            syncBusyControls();
             publishSidebarSessionState(driverPhase === "failed" ? "error" : "idle", "");
           }
         }
@@ -3241,7 +3431,7 @@
           if (input.value.trim().length === 0 && pendingAttachments.length === 0) {
             userEntry.el.remove();
             userBubblesByKey.delete(requestId);
-            if (isLaunch && (!threadInner || threadInner.childElementCount === 0)) {
+            if (isLaunch && (!threadInner || !threadInner.querySelector(".cw-agent-turn-user, .cw-agent-turn-assistant"))) {
               if (prevActive) panel.dataset.agentActive = prevActive;
               else delete panel.dataset.agentActive;
               if (thread) thread.hidden = prevThreadHidden;

@@ -58,7 +58,8 @@ const MAX_EVENT_JSON_BYTES: usize = 32 * 1024;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_WORKING_DIR_BYTES: usize = 512;
 const MAX_MODEL_BYTES: usize = 128;
-const MAX_READ_MESSAGES: usize = 100;
+const MAX_READ_MESSAGES: usize = 20;
+const MAX_HISTORY_INDEX: usize = 100;
 
 pub(super) struct AgentContext {
     pub(super) account_id: String,
@@ -116,6 +117,11 @@ struct AgentThreadResponse {
     launch_generation: u64,
     current: Value,
     messages: Vec<Value>,
+    has_more: bool,
+    remaining_count: usize,
+    total_messages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oldest_message_id: Option<String>,
 }
 
 // No Debug: CSRF and user prompts are private authority/content.
@@ -161,6 +167,10 @@ pub(super) struct ControlAgentBody {
 pub(super) struct ReadAgentQuery {
     driver_id: String,
     launch_generation: u64,
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -690,9 +700,17 @@ pub(super) async fn read(
     if !valid_session_id(&session_id)
         || !canonical_environment_id(&query.driver_id)
         || query.launch_generation == 0
+        || query
+            .before
+            .as_deref()
+            .is_some_and(|id| !canonical_environment_id(id))
     {
         return failure(StatusCode::BAD_REQUEST, "invalid-request");
     }
+    let page_limit = query
+        .limit
+        .unwrap_or(MAX_READ_MESSAGES)
+        .clamp(1, MAX_READ_MESSAGES);
     let ctx = match context(&state, &headers, &slug, &environment_id).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -721,7 +739,7 @@ pub(super) async fn read(
             driver_id: query.driver_id.clone(),
             expected_launch_generation: query.launch_generation,
             kind: EnvironmentAgentRecordKind::Current.into(),
-            limit: MAX_READ_MESSAGES as u32,
+            limit: MAX_HISTORY_INDEX as u32,
             ..Default::default()
         })
         .await
@@ -733,38 +751,60 @@ pub(super) async fn read(
         Ok(value) => value,
         Err(_) => return failure(StatusCode::BAD_GATEWAY, "agents-unavailable"),
     };
-    let mut messages = Vec::new();
-    if let Some(items) = current.get("messages").and_then(Value::as_array) {
-        for item in items.iter().take(MAX_READ_MESSAGES) {
-            let Some(candidate) = unwrap_message_record(item.clone()) else {
-                continue;
-            };
-            let Some(message_id) = candidate.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if !canonical_environment_id(message_id) {
-                continue;
-            }
-            if is_complete_message_record(&candidate) {
-                messages.push(candidate);
-                continue;
-            }
-            if let Ok(record) = read_one_message(
+    let empty_items = Vec::new();
+    let items = current
+        .get("messages")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_items);
+    let unwrapped_items: Vec<Value> = items
+        .iter()
+        .filter_map(|item| unwrap_message_record(item.clone()))
+        .collect();
+    let total_messages = unwrapped_items.len();
+    let (selected_ids, has_more, remaining_count, oldest_message_id) =
+        slice_message_page(&unwrapped_items, query.before.as_deref(), page_limit);
+    let mut ordered = Vec::new();
+    let mut reads = tokio::task::JoinSet::new();
+    for (idx, message_id) in selected_ids.into_iter().enumerate() {
+        if let Some(candidate) = unwrapped_items
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(message_id))
+            .filter(|item| is_complete_message_record(item))
+        {
+            ordered.push((idx, candidate.clone()));
+            continue;
+        }
+        let rpc = rpc.clone();
+        let org_id = ctx.org_id.clone();
+        let environment_id = environment_id.clone();
+        let scope = scope.clone();
+        let session_id = session_id.clone();
+        let driver_id = query.driver_id.clone();
+        let launch_generation = query.launch_generation;
+        let message_id = message_id.to_owned();
+        reads.spawn(async move {
+            read_one_message(
                 &rpc,
-                &ctx.org_id,
+                &org_id,
                 &environment_id,
                 &scope,
                 &session_id,
-                &query.driver_id,
-                query.launch_generation,
-                message_id,
+                &driver_id,
+                launch_generation,
+                &message_id,
             )
             .await
-            {
-                messages.push(record);
-            }
+            .ok()
+            .map(|record| (idx, record))
+        });
+    }
+    while let Some(joined) = reads.join_next().await {
+        if let Ok(Some(item)) = joined {
+            ordered.push(item);
         }
     }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let messages: Vec<Value> = ordered.into_iter().map(|(_, record)| record).collect();
     json_response(
         StatusCode::OK,
         AgentThreadResponse {
@@ -773,6 +813,10 @@ pub(super) async fn read(
             launch_generation: query.launch_generation,
             current,
             messages,
+            has_more,
+            remaining_count,
+            total_messages,
+            oldest_message_id,
         },
     )
 }
@@ -803,6 +847,31 @@ fn is_complete_message_record(value: &Value) -> bool {
             && map.get("state").and_then(Value::as_str).is_some()
             && map.get("text").and_then(Value::as_str).is_some()
     })
+}
+
+/// Slices a chronological message summary list (`oldest..newest`) into one page
+/// of canonical message IDs, ending immediately before `before` (or at the tail
+/// when `before` is `None`). Returns `(ids, has_more, remaining_count, oldest_id)`.
+fn slice_message_page<'a>(
+    items: &'a [Value],
+    before: Option<&str>,
+    limit: usize,
+) -> (Vec<&'a str>, bool, usize, Option<String>) {
+    let valid_ids: Vec<&'a str> = items
+        .iter()
+        .filter_map(|summary| summary.get("id").and_then(Value::as_str))
+        .filter(|id| canonical_environment_id(id))
+        .collect();
+    let end = match before {
+        Some(cursor) => valid_ids.iter().position(|id| *id == cursor).unwrap_or(0),
+        None => valid_ids.len(),
+    };
+    let start = end.saturating_sub(limit);
+    let page = valid_ids[start..end].to_vec();
+    let has_more = start > 0;
+    let remaining_count = start;
+    let oldest_id = page.first().map(|id| (*id).to_owned());
+    (page, has_more, remaining_count, oldest_id)
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit RPC coordinates")]
@@ -947,6 +1016,7 @@ fn parse_event_line(raw: &[u8]) -> Option<(&'static str, String)> {
         "tool_end" => "tool_end",
         "turn_end" => "turn_end",
         "inbox" => "inbox",
+        "usage" => "usage",
         _ => return None,
     };
     let canonical = serde_json::to_string(&parsed).ok()?;
@@ -1326,6 +1396,40 @@ mod tests {
         };
         let modern_view = supported_view(&modern).expect("qualified agent view");
         assert!(modern_view.attachments);
+    }
+
+    #[test]
+    fn slice_message_page_paginates_newest_first_and_tracks_remaining_count() {
+        let ids: Vec<String> = (1..=5)
+            .map(|n| format!("00000000-0000-4000-8000-00000000000{n}"))
+            .collect();
+        let items: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+
+        // First page (tail): items 4, 5
+        let (page1, has_more1, rem1, oldest1) = slice_message_page(&items, None, 2);
+        assert_eq!(page1, vec![ids[3].as_str(), ids[4].as_str()]);
+        assert!(has_more1);
+        assert_eq!(rem1, 3);
+        assert_eq!(oldest1.as_deref(), Some(ids[3].as_str()));
+
+        // Second page (before item 4): items 2, 3
+        let (page2, has_more2, rem2, oldest2) = slice_message_page(&items, oldest1.as_deref(), 2);
+        assert_eq!(page2, vec![ids[1].as_str(), ids[2].as_str()]);
+        assert!(has_more2);
+        assert_eq!(rem2, 1);
+        assert_eq!(oldest2.as_deref(), Some(ids[1].as_str()));
+
+        // Final page (before item 2): item 1
+        let (page3, has_more3, rem3, oldest3) = slice_message_page(&items, oldest2.as_deref(), 2);
+        assert_eq!(page3, vec![ids[0].as_str()]);
+        assert!(!has_more3);
+        assert_eq!(rem3, 0);
+        assert_eq!(oldest3.as_deref(), Some(ids[0].as_str()));
+
+        // Usage SSE event is allowed
+        let usage_line =
+            b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"usage\",\"used\":42000,\"size\":200000}";
+        assert_eq!(parse_event_line(usage_line).map(|(t, _)| t), Some("usage"));
     }
 }
 
