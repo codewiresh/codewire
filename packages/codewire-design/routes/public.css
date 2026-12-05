@@ -2009,6 +2009,8 @@ body[data-route="home"] .eco-item h3 { margin: 0; font: 500 var(--bento-fs-18)/v
 body[data-route="home"] .eco-item p { margin: 0; font: 400 var(--bento-fs-14)/var(--bento-lh-15) var(--f-sans); color: var(--bento-obsidian-grey); flex: 1; }
 body[data-route="home"] .eco-link { display: inline-flex; align-items: center; gap: var(--bento-6); font: 500 var(--bento-fs-135)/var(--lh-none) var(--f-sans); color: var(--bento-obsidian-ink); transition: color .15s ease; }
 body[data-route="home"] .eco-link:hover { color: var(--bento-obsidian-signal); }
+body[data-route="home"] .eco-link-icon { width: var(--bento-14); height: var(--bento-14); flex: none; display: block; opacity: .78; transition: transform .15s ease, opacity .15s ease; }
+body[data-route="home"] .eco-link:hover .eco-link-icon { opacity: 1; transform: translate(1px, -1px); }
 
 /* Row 8: 4x2 capabilities grid */
 body[data-route="home"] .features-card { padding: var(--bento-pad-features); }
@@ -2132,7 +2134,8 @@ body[data-route="home"] .toast {
   body[data-route="home"] .cw-proxy-event,
   body[data-route="home"] .cw-proxy-actors > li,
   body[data-route="home"] .cw-start-stages li,
-  body[data-route="home"] .cw-sleep-events li { transition: none; }
+  body[data-route="home"] .cw-sleep-events li,
+  body[data-route="home"] .eco-link-icon { transition: none; }
   html.js body[data-route="home"] .footer-wordmark:not(.in) svg,
   body[data-route="home"] .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
 }
