@@ -271,3 +271,115 @@ test("Settings keeps the top header sticky and the Settings sidebar fixed while 
     await mobileContext.close();
   }
 });
+
+test("Settings navigation highlights the active tab with a rounded background pill and no left-hand bar", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+
+  const contrastRatio = (fg: string, bg: string) => {
+    const parse = (color: string) => {
+      const match = color.match(/rgba?\(([^)]+)\)/);
+      if (!match) throw new Error(`Unparseable color: ${color}`);
+      const [r, g, b] = match[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+      return [r, g, b];
+    };
+    const lum = ([r, g, b]: number[]) => {
+      const ch = (v: number) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+    };
+    const [light, dark] = [lum(parse(fg)), lum(parse(bg))].sort((a, b) => b - a);
+    return (light + 0.05) / (dark + 0.05);
+  };
+
+  for (const colorScheme of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const fixture of ["settings-account.html", "organization-billing.html"]) {
+      await page.goto(`${origin}/reference/fixtures/${fixture}`);
+      const nav = page.locator(".cw-context-nav");
+      const active = nav.locator('.cw-context-nav-links .cw-nav-link[aria-current="page"]');
+      const inactive = nav.locator('.cw-context-nav-links .cw-nav-link:not([aria-current="page"])').first();
+      await expect(active).toHaveCount(1);
+      await expect(active).toBeVisible();
+      await expect(inactive).toBeVisible();
+
+      // Move pointer off the navigation and wait for any hover transition to settle.
+      await page.mouse.move(1, 1);
+      await expect.poll(() =>
+        inactive.evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).toBe("rgba(0, 0, 0, 0)");
+      await active.scrollIntoViewIfNeeded();
+
+      const rest = await page.evaluate(() => {
+        const aside = document.querySelector(".cw-context-nav") as HTMLElement;
+        const activeEl = aside.querySelector('.cw-context-nav-links .cw-nav-link[aria-current="page"]') as HTMLElement;
+        const inactiveEl = aside.querySelector('.cw-context-nav-links .cw-nav-link:not([aria-current="page"])') as HTMLElement;
+        const asideStyle = getComputedStyle(aside);
+        const activeStyle = getComputedStyle(activeEl);
+        const inactiveStyle = getComputedStyle(inactiveEl);
+        const activeBefore = getComputedStyle(activeEl, "::before").content;
+        const activeAfter = getComputedStyle(activeEl, "::after").content;
+        const activeRect = activeEl.getBoundingClientRect();
+        const asideRect = aside.getBoundingClientRect();
+        return {
+          asideBg: asideStyle.backgroundColor,
+          activeBg: activeStyle.backgroundColor,
+          activeColor: activeStyle.color,
+          activeBoxShadow: activeStyle.boxShadow,
+          activeBorderLeftWidth: activeStyle.borderLeftWidth,
+          activeBorderLeftStyle: activeStyle.borderLeftStyle,
+          activeRadius: parseFloat(activeStyle.borderTopLeftRadius),
+          activeFontWeight: Number(activeStyle.fontWeight),
+          activeBefore,
+          activeAfter,
+          activeHeight: activeRect.height,
+          activeWithinAside: activeRect.top >= asideRect.top - 1 && activeRect.bottom <= asideRect.bottom + 1,
+          inactiveBg: inactiveStyle.backgroundColor,
+          inactiveBoxShadow: inactiveStyle.boxShadow,
+          inactiveBorderLeftWidth: inactiveStyle.borderLeftWidth,
+          inactiveRadius: parseFloat(inactiveStyle.borderTopLeftRadius),
+        };
+      });
+
+      const label = `${fixture} (${colorScheme})`;
+      expect(rest.activeBoxShadow, `${label}: zero left-hand box-shadow bar`).toBe("none");
+      expect(rest.activeBorderLeftWidth, `${label}: zero left-hand border width`).toBe("0px");
+      expect(rest.activeBorderLeftStyle, `${label}: zero left-hand border style`).toBe("none");
+      expect(rest.activeBefore, `${label}: no ::before accent bar`).toBe("none");
+      expect(rest.activeAfter, `${label}: no ::after accent bar`).toBe("none");
+      expect(rest.activeRadius, `${label}: active pill border-radius`).toBeGreaterThanOrEqual(999);
+      expect(rest.inactiveRadius, `${label}: inactive pill border-radius`).toBeGreaterThanOrEqual(999);
+      expect(rest.activeFontWeight, `${label}: active label weight`).toBeGreaterThanOrEqual(500);
+      expect(rest.activeHeight, `${label}: active pill height`).toBeGreaterThanOrEqual(30);
+      expect(rest.activeWithinAside, `${label}: active pill fits inside nav`).toBe(true);
+      expect(rest.inactiveBg, `${label}: resting inactive tab is transparent`).toBe("rgba(0, 0, 0, 0)");
+      expect(rest.inactiveBoxShadow, `${label}: resting inactive has no shadow`).toBe("none");
+      expect(rest.inactiveBorderLeftWidth, `${label}: resting inactive has no border`).toBe("0px");
+      expect(rest.activeBg, `${label}: active pill has non-transparent background`).not.toBe("rgba(0, 0, 0, 0)");
+      expect(rest.activeBg, `${label}: active pill contrasts with nav surface`).not.toBe(rest.asideBg);
+      expect(contrastRatio(rest.activeColor, rest.activeBg), `${label}: active pill text WCAG AA contrast`).toBeGreaterThanOrEqual(4.5);
+
+      await inactive.hover();
+      await inactive.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      const hovered = await inactive.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return { bg: s.backgroundColor, color: s.color, boxShadow: s.boxShadow };
+      });
+      expect(hovered.bg, `${label}: hover pill is non-transparent`).not.toBe("rgba(0, 0, 0, 0)");
+      expect(hovered.bg, `${label}: hover pill contrasts with nav surface`).not.toBe(rest.asideBg);
+      expect(hovered.bg, `${label}: hover pill is distinct from active pill`).not.toBe(rest.activeBg);
+      expect(hovered.boxShadow, `${label}: hover pill has no bar shadow`).toBe("none");
+      expect(contrastRatio(hovered.color, hovered.bg), `${label}: hovered pill text WCAG AA contrast`).toBeGreaterThanOrEqual(4.5);
+
+      await active.hover();
+      await active.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      await expect.poll(() =>
+        active.evaluate((el) => getComputedStyle(el).backgroundColor),
+      ).toBe(rest.activeBg);
+      const activeHoveredShadow = await active.evaluate((el) => getComputedStyle(el).boxShadow);
+      expect(activeHoveredShadow, `${label}: hovered active pill keeps zero bar shadow`).toBe("none");
+    }
+  }
+});

@@ -30,6 +30,36 @@ test.describe.serial("server-rendered settings mutations", () => {
       await ensureTestOrg("SSR Settings Identity", org.slug, ownerId);
       const context = `?org=${encodeURIComponent(org.slug)}`;
       await page.goto(`/settings/credentials/${context}`);
+      const activeNav = page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]');
+      const inactiveNav = page.locator('.cw-context-nav .cw-nav-link:not([aria-current="page"])').first();
+      await expect(activeNav).toHaveText("Credentials");
+      await page.mouse.move(1, 1);
+      const navStyle = await page.evaluate(() => {
+        const aside = document.querySelector(".cw-context-nav") as HTMLElement;
+        const active = aside.querySelector('.cw-nav-link[aria-current="page"]') as HTMLElement;
+        const inactive = aside.querySelector('.cw-nav-link:not([aria-current="page"])') as HTMLElement;
+        const aStyle = getComputedStyle(active);
+        const iStyle = getComputedStyle(inactive);
+        return {
+          asideBg: getComputedStyle(aside).backgroundColor,
+          activeBg: aStyle.backgroundColor,
+          activeBoxShadow: aStyle.boxShadow,
+          activeBorderLeftWidth: aStyle.borderLeftWidth,
+          activeRadius: parseFloat(aStyle.borderTopLeftRadius),
+          inactiveBg: iStyle.backgroundColor,
+        };
+      });
+      expect(navStyle.activeBoxShadow).toBe("none");
+      expect(navStyle.activeBorderLeftWidth).toBe("0px");
+      expect(navStyle.activeRadius).toBeGreaterThanOrEqual(999);
+      expect(navStyle.activeBg).not.toBe("rgba(0, 0, 0, 0)");
+      expect(navStyle.activeBg).not.toBe(navStyle.asideBg);
+      expect(navStyle.inactiveBg).toBe("rgba(0, 0, 0, 0)");
+      await inactiveNav.hover();
+      await inactiveNav.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      const hoverBg = await inactiveNav.evaluate((el) => getComputedStyle(el).backgroundColor);
+      expect(hoverBg).not.toBe("rgba(0, 0, 0, 0)");
+      expect(hoverBg).not.toBe(navStyle.activeBg);
       const form = page.locator('form[action^="/settings/credentials/_actions/git-identity"]');
       const name = form.getByLabel("Commit author name", { exact: true });
       const email = form.getByLabel("Commit author email", { exact: true });

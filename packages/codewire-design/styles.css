@@ -601,23 +601,37 @@
   font-size: var(--text-body);
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.cw-nav-link:hover,
-.cw-nav-link[aria-current="page"] {
+.cw-nav-link:hover {
   background: var(--bg-surface);
   color: var(--fg-primary);
 }
 
 .cw-nav-link[aria-current="page"] {
-  box-shadow: var(--shadow-current);
+  background: var(--bg-selected);
+  color: var(--fg-primary);
+  font-weight: var(--weight-medium);
 }
 
-/* Sidebar rows use the secondary size and pill radius, matching Sandbox & session rows (#7039). */
+/* Sidebar and Settings context navigation rows use the pill radius, matching Sandbox & session rows. */
 .cw-sidebar .cw-nav-link {
   min-height: var(--sidebar-row-height);
   border-radius: var(--radius-pill);
   font-size: var(--text-secondary);
+}
+
+.cw-context-nav-links .cw-nav-link {
+  border-radius: var(--radius-pill);
+}
+
+.cw-sidebar .cw-nav-link:hover {
+  background: var(--bg-surface-hover);
+}
+
+.cw-sidebar .cw-nav-link[aria-current="page"] {
+  background: var(--bg-selected);
 }
 
 
