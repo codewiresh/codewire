@@ -1,4 +1,5 @@
-import { expect, pauseClock, test, type Page } from "./helpers/fixture-test";
+import { readFileSync } from "node:fs";
+import { artifactScreenshot, expect, pauseClock, test, type Page } from "./helpers/fixture-test";
 
 // The Sandbox rail is rendered in the desktop sidebar and again in the mobile
 // drawer. Only the copy on screen refreshes (#3395), and only when the live
@@ -303,7 +304,7 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
       centerDeltaY: Math.abs((row.top + row.height / 2) - (close.top + close.height / 2)),
     };
   });
-  expect(pillMetrics.rowHeight).toBeCloseTo(30, 0);
+  expect(pillMetrics.rowHeight).toBeCloseTo(32, 0);
   expect(pillMetrics.closeWidth).toBeCloseTo(22, 0);
   expect(pillMetrics.closeHeight).toBeCloseTo(22, 0);
   expect(pillMetrics.centerDeltaY).toBeLessThanOrEqual(1);
@@ -341,6 +342,7 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     const brandRow = document.querySelector(".cw-sidebar-slot .cw-console-brand-row")!.getBoundingClientRect();
     const wsHeader = document.querySelector(".cw-workspace-header")!.getBoundingClientRect();
     const firstTab = document.querySelector(".cw-terminal-tab-item")!.getBoundingClientRect();
+    const firstTabIcon = document.querySelector(".cw-terminal-tab .cw-icon")!.getBoundingClientRect();
     const firstTabClose = document.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
     const agentIcon = document.querySelector(".cw-agent-session-header-icon")!.getBoundingClientRect();
     const agentTitle = document.querySelector(".cw-agent-session-header-title")!.getBoundingClientRect();
@@ -348,6 +350,8 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     const avatar = document.querySelector(".cw-sidebar-slot .cw-console-footer .cw-org-initial")!.getBoundingClientRect();
     return {
       headerCenterDeltaY: Math.abs((brandRow.top + brandRow.height / 2) - (wsHeader.top + wsHeader.height / 2)),
+      tabIconInsetLeft: firstTabIcon.left - firstTab.left,
+      tabIconInsetTop: firstTabIcon.top - firstTab.top,
       tabCloseInsetRight: firstTab.right - firstTabClose.right,
       tabCloseInsetTop: firstTabClose.top - firstTab.top,
       agentIconCenterDeltaY: Math.abs((agentIcon.top + agentIcon.height / 2) - (agentTitle.top + agentTitle.height / 2)),
@@ -357,8 +361,9 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     };
   });
   expect(geometry.headerCenterDeltaY).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.tabCloseInsetRight - 4)).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.tabCloseInsetTop - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.tabIconInsetLeft - geometry.tabIconInsetTop)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.tabCloseInsetRight - 5)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.tabCloseInsetTop - 5)).toBeLessThanOrEqual(1);
   expect(geometry.agentIconCenterDeltaY).toBeLessThanOrEqual(2);
   expect(Math.abs(geometry.footerTopGap - geometry.footerBottomGap)).toBeLessThanOrEqual(1.5);
   expect(Math.abs(geometry.footerTopGap - geometry.footerLeftGap)).toBeLessThanOrEqual(1.5);
@@ -579,14 +584,14 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
   });
   expect(restMetrics.sbBg).toBe("rgba(0, 0, 0, 0)");
   expect(restMetrics.sessBg).toBe("rgba(0, 0, 0, 0)");
-  expect(restMetrics.sbPadLeft).toBe("9px");
-  expect(restMetrics.sbPadRight).toBe("4px");
-  expect(restMetrics.sessPadLeft).toBe("9px");
-  expect(restMetrics.sessPadRight).toBe("4px");
+  expect(restMetrics.sbPadLeft).toBe("8px");
+  expect(restMetrics.sbPadRight).toBe("5px");
+  expect(restMetrics.sessPadLeft).toBe("7px");
+  expect(restMetrics.sessPadRight).toBe("5px");
   expect(restMetrics.flushLeftDelta).toBeLessThanOrEqual(1);
-  expect(Math.abs(restMetrics.closeRightInset - 4)).toBeLessThanOrEqual(1);
-  expect(Math.abs(restMetrics.closeTopInset - 4)).toBeLessThanOrEqual(1);
-  expect(Math.abs(restMetrics.actionsRightInset - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.closeRightInset - 5)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.closeTopInset - 5)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.actionsRightInset - 5)).toBeLessThanOrEqual(1);
 
   // Hovering a Sandbox row shows its pill fill; clicking the chevron and moving
   // the mouse away returns the pill to a transparent resting background (never
@@ -747,4 +752,270 @@ test("managed Agent Chat working dots render on initial load and clear live on s
   await expect.poll(() => fetchCount).toBe(countBeforeRelease + 1);
   await expect(sessionRow).toHaveAttribute("data-session-state", "idle");
   await expect(sessionRow.locator(".cw-rail-working-dots")).toHaveCount(0);
+});
+
+test("sidebar Sandbox and session labels keep descenders unclipped with identical vertical metrics when collapsed, expanded, hovered, focused, or on touch mobile", async ({ page, browser }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const coreItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  const coreHead = coreItem.locator(".cw-rail-sandbox-head");
+  const coreNameSelector = '.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-name';
+  const sessionLabelSelector = '.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-session-label';
+
+  // Use a label composed entirely of lowercase descenders ("ggjpqy") on both
+  // the Sandbox row and its first session row.
+  await page.evaluate(() => {
+    const sbName = document.querySelector('.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-name');
+    if (sbName) sbName.textContent = "ggjpqy";
+    const sessLabel = document.querySelector('.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-session-label');
+    if (sessLabel) sessLabel.textContent = "ggjpqy";
+  });
+
+  const measureLabel = (targetPage: Page, selector: string) =>
+    targetPage.evaluate((sel) => {
+      const label = document.querySelector<HTMLElement>(sel)!;
+      const row = label.closest<HTMLElement>(".cw-rail-row, .cw-rail-session-row")!;
+      const labelRect = label.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const textRect = range.getBoundingClientRect();
+      const style = getComputedStyle(label);
+      return {
+        rowHeight: rowRect.height,
+        labelTop: labelRect.top,
+        labelBottom: labelRect.bottom,
+        labelHeight: labelRect.height,
+        textTop: textRect.top,
+        textBottom: textRect.bottom,
+        textHeight: textRect.height,
+        textOffsetInRow: textRect.top - rowRect.top,
+        maskImage: style.maskImage,
+        overflowX: style.overflowX,
+        overflowY: style.overflowY,
+      };
+    }, selector);
+
+  // Sample rendered pixels below the alphabetic baseline (bottom 25% of the
+  // glyph range) inside the row's CSS-pixel screenshot to prove descenders
+  // actually paint rather than being sliced off by mask-image's border-box clip.
+  let shotIndex = 0;
+  const measureDescenderInk = async (targetPage: Page, selector: string) => {
+    shotIndex += 1;
+    const region = await targetPage.evaluate((sel) => {
+      const el = document.querySelector<HTMLElement>(sel)!;
+      const row = el.closest<HTMLElement>(".cw-rail-row, .cw-rail-session-row")!;
+      const rowRect = row.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const tr = range.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.floor(tr.left - rowRect.left)),
+        y: Math.max(0, Math.floor(tr.top - rowRect.top)),
+        width: Math.max(20, Math.ceil(tr.width)),
+        height: Math.ceil(tr.height),
+      };
+    }, selector);
+    const rowLocator = targetPage.locator(selector).first().locator("..");
+    const path = await artifactScreenshot(rowLocator, `descender-check-${shotIndex}.png`);
+    const b64 = readFileSync(path).toString("base64");
+    return targetPage.evaluate(async ({ encoded, box }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${encoded}`;
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const bgR = data[0];
+      const bgG = data[1];
+      const bgB = data[2];
+      const xStart = Math.min(width, box.x);
+      const xEnd = Math.min(width, box.x + box.width);
+      const yStart = Math.min(height, box.y + Math.floor(box.height * 0.72));
+      const yEnd = Math.min(height, box.y + box.height + 1);
+      let ink = 0;
+      for (let y = yStart; y < yEnd; y += 1) {
+        for (let x = xStart; x < xEnd; x += 1) {
+          const idx = (y * width + x) * 4;
+          const delta = Math.abs(data[idx] - bgR) + Math.abs(data[idx + 1] - bgG) + Math.abs(data[idx + 2] - bgB);
+          if (delta > 40) ink += 1;
+        }
+      }
+      return ink;
+    }, { encoded: b64, box: region });
+  };
+
+  // 1. Expanded resting
+  await page.mouse.move(900, 450);
+  await expect(coreItem).toHaveAttribute("data-rail-expanded", "true");
+  const expandedResting = await measureLabel(page, coreNameSelector);
+  const expandedRestingInk = await measureDescenderInk(page, coreNameSelector);
+  expect(expandedResting.labelTop).toBeLessThanOrEqual(expandedResting.textTop);
+  expect(expandedResting.labelBottom).toBeGreaterThanOrEqual(expandedResting.textBottom);
+  expect(expandedResting.overflowX).toBe("clip");
+  expect(expandedResting.overflowY).toBe("visible");
+  expect(expandedRestingInk).toBeGreaterThan(20);
+
+  // 2. Expanded hovered (fade mask active)
+  await coreHead.hover();
+  const expandedHovered = await measureLabel(page, coreNameSelector);
+  const expandedHoveredInk = await measureDescenderInk(page, coreNameSelector);
+  expect(expandedHovered.maskImage).not.toBe("none");
+  expect(expandedHovered.labelTop).toBeLessThanOrEqual(expandedHovered.textTop);
+  expect(expandedHovered.labelBottom).toBeGreaterThanOrEqual(expandedHovered.textBottom);
+  expect(expandedHoveredInk).toBeGreaterThan(20);
+
+  // 3. Collapsed hovered (right after clicking chevron)
+  await coreHead.locator("[data-rail-toggle]").click();
+  await expect(coreItem).toHaveAttribute("data-rail-expanded", "false");
+  const collapsedHovered = await measureLabel(page, coreNameSelector);
+  const collapsedHoveredInk = await measureDescenderInk(page, coreNameSelector);
+  expect(collapsedHovered.maskImage).not.toBe("none");
+  expect(collapsedHovered.labelTop).toBeLessThanOrEqual(collapsedHovered.textTop);
+  expect(collapsedHovered.labelBottom).toBeGreaterThanOrEqual(collapsedHovered.textBottom);
+  expect(collapsedHoveredInk).toBeGreaterThan(20);
+
+  // 4. Collapsed resting
+  await page.mouse.move(900, 450);
+  const collapsedResting = await measureLabel(page, coreNameSelector);
+  const collapsedRestingInk = await measureDescenderInk(page, coreNameSelector);
+  expect(collapsedResting.labelTop).toBeLessThanOrEqual(collapsedResting.textTop);
+  expect(collapsedResting.labelBottom).toBeGreaterThanOrEqual(collapsedResting.textBottom);
+  expect(collapsedRestingInk).toBeGreaterThan(20);
+
+  // Vertical text metrics must stay identical across expanded/collapsed and
+  // resting/hovered transitions (zero shift, identical row height).
+  for (const state of [expandedHovered, collapsedHovered, collapsedResting]) {
+    expect(state.rowHeight).toBeCloseTo(expandedResting.rowHeight, 1);
+    expect(state.textHeight).toBeCloseTo(expandedResting.textHeight, 1);
+    expect(state.textOffsetInRow).toBeCloseTo(expandedResting.textOffsetInRow, 1);
+    expect(state.labelHeight).toBeCloseTo(expandedResting.labelHeight, 1);
+  }
+
+  // 5. Re-expand and verify hovered session label (also uses fade mask) keeps descenders.
+  await coreHead.hover();
+  await coreHead.locator("[data-rail-toggle]").click();
+  await expect(coreItem).toHaveAttribute("data-rail-expanded", "true");
+  await page.evaluate(() => {
+    const sessLabel = document.querySelector('.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-session-label');
+    if (sessLabel) sessLabel.textContent = "ggjpqy";
+  });
+  await coreItem.locator(".cw-rail-session").first().hover();
+  const sessionHovered = await measureLabel(page, sessionLabelSelector);
+  const sessionHoveredInk = await measureDescenderInk(page, sessionLabelSelector);
+  expect(sessionHovered.maskImage).not.toBe("none");
+  expect(sessionHovered.labelTop).toBeLessThanOrEqual(sessionHovered.textTop);
+  expect(sessionHovered.labelBottom).toBeGreaterThanOrEqual(sessionHovered.textBottom);
+  expect(sessionHoveredInk).toBeGreaterThan(20);
+
+  // 6. Mobile touch drawer (pointer: coarse applies fade mask unconditionally):
+  // verify zero descender clipping in both expanded and collapsed states.
+  const mobileContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const mobilePage = await mobileContext.newPage();
+    await mobilePage.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+    await mobilePage.evaluate(() => {
+      const sbName = document.querySelector('.cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-name');
+      if (sbName) sbName.textContent = "ggjpqy";
+    });
+    await mobilePage.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(mobilePage.locator(".cw-mobile-drawer")).toBeVisible();
+    const mobileNameSelector = '.cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name="codewire-core"] .cw-rail-name';
+
+    const mobileExpanded = await measureLabel(mobilePage, mobileNameSelector);
+    const mobileExpandedInk = await measureDescenderInk(mobilePage, mobileNameSelector);
+    expect(mobileExpanded.maskImage).not.toBe("none");
+    expect(mobileExpanded.labelTop).toBeLessThanOrEqual(mobileExpanded.textTop);
+    expect(mobileExpanded.labelBottom).toBeGreaterThanOrEqual(mobileExpanded.textBottom);
+    expect(mobileExpandedInk).toBeGreaterThan(20);
+
+    await mobilePage.locator('.cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name="codewire-core"] [data-rail-toggle]').click();
+    await expect(mobilePage.locator('.cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name="codewire-core"]')).toHaveAttribute("data-rail-expanded", "false");
+    const mobileCollapsed = await measureLabel(mobilePage, mobileNameSelector);
+    const mobileCollapsedInk = await measureDescenderInk(mobilePage, mobileNameSelector);
+    expect(mobileCollapsed.maskImage).not.toBe("none");
+    expect(mobileCollapsed.labelTop).toBeLessThanOrEqual(mobileCollapsed.textTop);
+    expect(mobileCollapsed.labelBottom).toBeGreaterThanOrEqual(mobileCollapsed.textBottom);
+    expect(mobileCollapsed.textHeight).toBeCloseTo(mobileExpanded.textHeight, 1);
+    expect(mobileCollapsed.textOffsetInRow).toBeCloseTo(mobileExpanded.textOffsetInRow, 1);
+    expect(mobileCollapsedInk).toBeGreaterThan(20);
+  } finally {
+    await mobileContext.close();
+  }
+
+  // 7. Symmetric 24px sidebar anchors (left and right), concentric 32px pill
+  // padding, VM ex-alphabetic vs session cap-alphabetic alignment, expanded VM
+  // bottom spacing, and account menu icon-to-text alignment.
+  await page.locator(".cw-sidebar-slot .cw-account-menu > summary").click();
+  const polish = await page.evaluate(() => {
+    const sb = document.querySelector(".cw-sidebar-slot .cw-console-sidebar")!;
+    const sbR = sb.getBoundingClientRect();
+    const centerFromLeft = (sel: string) => {
+      const r = sb.querySelector(sel)!.getBoundingClientRect();
+      return r.left + r.width / 2 - sbR.left;
+    };
+    const centerFromRight = (sel: string) => {
+      const r = sb.querySelector(sel)!.getBoundingClientRect();
+      return sbR.right - (r.left + r.width / 2);
+    };
+    const leftCenters = [
+      "[data-sidebar-close] .cw-icon",
+      ".cw-org-switcher .cw-org-initial",
+      ".cw-console-create > .cw-icon",
+      "[data-rail-sort] .cw-icon",
+      ".cw-rail-session-icon",
+      ".cw-console-get-started li:nth-child(1) .cw-icon",
+      ".cw-account-menu .cw-org-initial",
+    ].map(centerFromLeft);
+    const rightCenters = [
+      ".cw-org-chevron",
+      "[aria-label='View all sandboxes'] .cw-icon",
+      ".cw-rail-item:nth-child(1) .cw-rail-dot",
+      ".cw-rail-session-close .cw-icon",
+      ".cw-account-chevrons",
+    ].map(centerFromRight);
+    const sessRow = sb.querySelector(".cw-rail-session-row")!.getBoundingClientRect();
+    const sessIcon = sb.querySelector(".cw-rail-session-icon")!.getBoundingClientRect();
+    const expandedSessions = sb.querySelector('.cw-rail-item[data-rail-sandbox-name="codewire-core"] > .cw-rail-sessions')!;
+    const vmNameStyle = getComputedStyle(sb.querySelector(".cw-rail-name")!);
+    const sessionLabelStyle = getComputedStyle(sb.querySelector(".cw-rail-session-label")!);
+    const accountPanel = sb.querySelector(".cw-account-menu .cw-menu-panel")!;
+    const menuItems = Array.from(accountPanel.querySelectorAll<HTMLElement>(".cw-menu-item")).map((row) => {
+      const span = row.querySelector("span")!;
+      return getComputedStyle(span).textBoxEdge;
+    });
+    return {
+      leftCenters,
+      rightCenters,
+      sessIconPadLeft: sessIcon.left - sessRow.left,
+      sessIconPadTop: sessIcon.top - sessRow.top,
+      expandedMarginBottom: parseFloat(getComputedStyle(expandedSessions).marginBottom),
+      vmTextBoxEdge: vmNameStyle.textBoxEdge,
+      sessionTextBoxEdge: sessionLabelStyle.textBoxEdge,
+      menuItemEdges: menuItems,
+      themeValue: accountPanel.querySelector("[data-theme-value]")?.textContent?.trim() ?? "",
+      hasSeparator: Boolean(accountPanel.querySelector(".cw-menu-separator")),
+    };
+  });
+  for (const x of [...polish.leftCenters, ...polish.rightCenters]) {
+    expect(Math.abs(x - 24)).toBeLessThanOrEqual(1);
+  }
+  expect(Math.abs(polish.sessIconPadLeft - polish.sessIconPadTop)).toBeLessThanOrEqual(0.5);
+  expect(polish.expandedMarginBottom).toBeGreaterThanOrEqual(8);
+  expect(polish.vmTextBoxEdge).toBe("ex alphabetic");
+  expect(polish.sessionTextBoxEdge).toBe("cap alphabetic");
+  expect(polish.menuItemEdges).toEqual(["cap alphabetic", "cap alphabetic", "cap alphabetic"]);
+  expect(polish.themeValue).toBe("System");
+  expect(polish.hasSeparator).toBe(true);
 });

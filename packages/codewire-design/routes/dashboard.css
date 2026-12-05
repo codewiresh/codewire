@@ -20,31 +20,35 @@
   --cw-sidebar-row-pad-end: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2);
   --cw-sidebar-mark: var(--sidebar-mark);
   --cw-sidebar-gap: var(--space-2);
-  /* The anchor lines' distance from the sidebar's edges. */
-  --cw-sidebar-anchor: calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-row-padding) + var(--cw-sidebar-mark) / 2);
+  /* The anchor lines' distance from the sidebar's edges (mirror-symmetric
+     across all uniform 32px sidebar pills). */
+  --cw-sidebar-anchor: calc(var(--cw-sidebar-gutter) + var(--sidebar-row-height) / 2);
+  --cw-sidebar-anchor-end: var(--cw-sidebar-anchor);
   /* Where text starts, from a row's edge. */
   --cw-sidebar-text: calc(var(--cw-sidebar-row-padding) + var(--cw-sidebar-mark) + var(--cw-sidebar-gap));
   /* Where a row with no mark starts, from a row's edge: the left anchor. */
   --cw-sidebar-plain: calc(var(--cw-sidebar-row-padding) + var(--cw-sidebar-mark) / 2);
+  --control-height: var(--sidebar-row-height);
   --section-label-padding-start: var(--cw-sidebar-plain);
   --button-padding-x: var(--cw-sidebar-row-padding);
   --nav-link-padding-start: var(--cw-sidebar-row-padding);
   --nav-link-padding-end: var(--cw-sidebar-row-padding);
 }
 .cw-console-sidebar :is(.cw-org-switcher > summary, .cw-console-create, .cw-rail-row, .cw-nav-link, .cw-account-menu > summary) { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--cw-sidebar-mark); align-items: center; column-gap: var(--cw-sidebar-gap); }
+.cw-console-sidebar:has([data-rail-attention]) :is(.cw-org-switcher > summary, .cw-account-menu > summary) { grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); padding-inline-end: calc(var(--cw-sidebar-row-pad-end) - var(--border-width)); }
 .cw-rail-row { padding-inline: var(--cw-sidebar-row-padding); }
 .cw-console-sidebar :is(.cw-org-initial, .cw-console-create > .cw-icon, .cw-rail-row > .cw-rail-dot, .cw-nav-link > .cw-icon) { grid-column: 1; justify-self: center; }
 .cw-console-sidebar :is(.cw-org-switcher-label, .cw-console-create > span, .cw-rail-row > .cw-rail-name, .cw-account-name) { grid-column: 2; justify-self: start; }
 .cw-console-sidebar :is(.cw-org-chevron, .cw-rail-state, .cw-account-chevrons) { grid-column: 3; justify-self: center; }
 /* Flush-left bold Sandbox headers with right-anchored count + status dot (#7039). */
-.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--cw-sidebar-row-padding); }
+.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 calc((var(--sidebar-row-height) - var(--icon-size)) / 2); }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-name { grid-column: 1; justify-self: start; }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-meta { grid-column: 2; justify-self: end; }
 .cw-console-sidebar .cw-nav-link:not(:has(> .cw-icon)) { display: block; --nav-link-padding-start: var(--cw-sidebar-plain); }
 .cw-rail-status { padding-inline: var(--cw-sidebar-plain) var(--cw-sidebar-row-padding); }
 /* The list's tools share the row grid: sort on the left anchor, the heading on
    the text line, then attention eye, filter and expand, expand on the right anchor. */
-.cw-console-rail-heading { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--cw-sidebar-mark) var(--cw-sidebar-mark); align-items: center; column-gap: var(--cw-sidebar-gap); padding-inline: var(--cw-sidebar-row-padding); --icon-button-size: var(--sidebar-tool); }
+.cw-console-rail-heading { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--cw-sidebar-mark) var(--cw-sidebar-mark); align-items: center; column-gap: var(--cw-sidebar-gap); padding-inline: var(--cw-sidebar-row-padding); --icon-button-size: var(--sidebar-tool); --icon-button-radius: var(--radius-pill); }
 .cw-console-rail-heading:has(> [data-rail-attention]) { grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control) var(--sidebar-end-control) var(--sidebar-end-control); padding-inline: var(--cw-sidebar-row-padding) var(--cw-sidebar-row-pad-end); --icon-button-size: var(--sidebar-end-control); }
 .cw-console-rail-heading > * { justify-self: center; }
 .cw-console-rail-heading > h2 { justify-self: start; }
@@ -88,8 +92,8 @@
 /* The button trims its label to the capitals and baseline, so clip only
    sideways for the ellipsis; hidden would cut off g, p and y below it. */
 .cw-org-switcher-label { min-width: 0; flex: 1; overflow-x: clip; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
-.cw-org-switcher .cw-org-chevron { width: var(--icon-size-sm); height: var(--icon-size-sm); color: var(--fg-tertiary); }
-.cw-org-initial { display: grid; width: var(--sidebar-mark); height: var(--sidebar-mark); flex: none; place-items: center; border-radius: var(--radius-sm); background: var(--bg-selected); color: var(--fg-secondary); font-size: var(--text-micro); font-weight: var(--weight-semibold); }
+.cw-org-switcher .cw-org-chevron { width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
+.cw-org-initial { display: grid; width: var(--sidebar-mark); height: var(--sidebar-mark); flex: none; place-items: center; border-radius: var(--radius-pill); background: var(--bg-selected); color: var(--fg-secondary); font-size: var(--text-micro); font-weight: var(--weight-semibold); }
 .cw-org-menu li:last-child { margin-top: var(--space-1); padding-top: var(--space-1); border-top: 1px solid var(--border-subtle); }
 
 .cw-console-sandboxes { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 var(--cw-sidebar-gutter) var(--space-3); }
@@ -128,6 +132,7 @@
 .cw-rail-more { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease, transform 120ms ease; }
 .cw-rail-action > .cw-icon,
 .cw-rail-more > .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
+.cw-rail-toggle > .cw-icon { width: var(--icon-size); height: var(--icon-size); }
 .cw-rail-action:is(:hover, :focus-visible, [aria-expanded="true"]),
 .cw-rail-more:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
 .cw-rail-more[aria-expanded="true"]:hover,
@@ -144,13 +149,14 @@
 /* Nested per-Sandbox sessions: full pills aligned flush with the sidebar mark
    and right anchor columns; no vertical tree lines (#7039). */
 .cw-rail-sessions { display: grid; gap: var(--space-0-5); margin: 0; padding: 0; list-style: none; }
+.cw-rail-item:not(:last-child) > .cw-rail-sessions { margin-bottom: var(--space-2); }
 .cw-rail-sessions[hidden] { display: none; }
 .cw-rail-session { position: relative; }
 .cw-rail-session-row { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); align-items: center; column-gap: var(--cw-sidebar-gap); min-height: var(--sidebar-row-height); padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--cw-sidebar-row-padding); border-radius: var(--radius-pill); color: var(--fg-secondary); text-decoration: none; transition: background-color 120ms ease, color 120ms ease; }
 .cw-rail-session-row:hover,
 .cw-rail-session:hover > .cw-rail-session-row { background: var(--bg-surface-hover); color: var(--fg-primary); }
 .cw-rail-session-row[aria-current="page"] { color: var(--fg-primary); font-weight: var(--weight-medium); }
-.cw-rail-session-icon { grid-column: 1; justify-self: start; width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
+.cw-rail-session-icon { grid-column: 1; justify-self: center; width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
 .cw-rail-session-row[aria-current="page"] .cw-rail-session-icon,
 .cw-rail-session-row:hover .cw-rail-session-icon { color: var(--fg-primary); }
 .cw-rail-session-label { grid-column: 2; justify-self: start; width: 100%; overflow-x: clip; font-family: var(--font-sans); font-size: var(--text-secondary); line-height: var(--leading-ui); text-overflow: ellipsis; white-space: nowrap; }
@@ -182,9 +188,20 @@
 /* Equal clearance around the account avatar on top, bottom, and left (#7039). */
 .cw-console-footer { padding: var(--sidebar-footer-pad-y) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
 
+/* Trimming to cap/x-height and baseline leaves ascenders and descenders outside
+   the content box, so symmetric block padding keeps the border-box (and the
+   inline-end fade mask's border-box clip) clear of g, j, p, q, y without
+   shifting alignment. Sandbox names are lowercase-only and centre on ex-height. */
 @supports (text-box: trim-both cap alphabetic) {
-  .cw-console-sidebar :is(.cw-org-switcher-label, .cw-rail-name, .cw-rail-session-label, .cw-account-name) {
+  .cw-console-sidebar :is(.cw-org-switcher-label, .cw-rail-session-label, .cw-account-name) {
+    padding-block: var(--space-1-5);
     text-box: trim-both cap alphabetic;
+  }
+}
+@supports (text-box: trim-both ex alphabetic) {
+  .cw-console-sidebar .cw-rail-name {
+    padding-block: var(--space-1-5);
+    text-box: trim-both ex alphabetic;
   }
 }
 /* The signed-in account: its initial on the left anchor, its name on the text
@@ -192,7 +209,7 @@
 .cw-account-menu { position: relative; }
 .cw-account-menu > summary { width: 100%; min-height: var(--sidebar-row-height); }
 .cw-account-name { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
-.cw-account-chevrons { width: var(--icon-size-sm); height: var(--icon-size-sm); color: var(--fg-tertiary); }
+.cw-account-menu .cw-account-chevrons { width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
 
 .cw-console-header { position: sticky; top: var(--banner-offset); z-index: 30; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: 1px solid var(--border-subtle); background: var(--bg-base); color: var(--fg-tertiary); }
 .cw-console-breadcrumb { display: flex; align-items: center; gap: var(--space-3); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-ui); }
@@ -201,7 +218,8 @@
 .cw-console-support { color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-ui); }
 .cw-console-support:hover { color: var(--fg-primary); }
 .cw-user-menu .cw-user-chevrons { width: var(--icon-size-sm); height: var(--icon-size-sm); color: var(--fg-tertiary); }
-.cw-user-menu-identity { display: grid; gap: var(--space-0-5); margin-bottom: var(--space-1); padding: var(--space-2); border-bottom: 1px solid var(--border-subtle); }
+.cw-user-menu-identity { margin: 0; padding: var(--space-2) var(--space-2) var(--space-1-5); overflow-x: clip; color: var(--fg-tertiary); font-size: var(--text-secondary); line-height: var(--leading-ui); text-overflow: ellipsis; white-space: nowrap; }
+.cw-user-menu-identity:has(strong) { display: grid; gap: var(--space-0-5); margin-bottom: var(--space-1); padding: var(--space-2); border-bottom: 1px solid var(--border-subtle); }
 .cw-user-menu-identity strong { color: var(--fg-primary); font-size: var(--text-secondary); font-weight: var(--weight-semibold); }
 .cw-user-menu-identity span { color: var(--fg-tertiary); font-size: var(--text-small); }
 

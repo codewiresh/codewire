@@ -90,10 +90,11 @@
     <details class="cw-menu cw-account-menu">
       <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">{{ view.user_initial() }}</span><span class="cw-account-name">{{ view.user_name }}</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevrons-up-down"/></svg></summary>
       <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
-        <div class="cw-user-menu-identity"><strong>{{ view.user_name }}</strong><span>Authenticated account</span></div>
-        <a href="{{ view.settings_url }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg>Settings</a>
-        <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-moon"/></svg><span data-theme-label>Theme: System</span></button>
-        <form method="post" action="/settings/_actions/sign-out" data-sign-out><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-menu-item" type="submit"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-log-out"/></svg>Sign Out</button></form>
+        <p class="cw-user-menu-identity">{{ view.user_name }}</p>
+        <a class="cw-menu-item" href="{{ view.settings_url }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>Settings</span></a>
+        <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+        <hr class="cw-menu-separator">
+        <form method="post" action="/settings/_actions/sign-out" data-sign-out><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-menu-item" type="submit"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
       </div>
     </details>
   </div>

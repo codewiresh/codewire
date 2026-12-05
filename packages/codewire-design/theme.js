@@ -47,8 +47,10 @@
   const sync = () => {
     document.querySelectorAll('[data-theme-switch]').forEach((button) => {
       button.dataset.themeCurrent = choice;
+      const value = button.querySelector('[data-theme-value]');
       const label = button.querySelector('[data-theme-label]');
-      if (label) label.textContent = 'Theme: ' + MODE_NAMES[choice];
+      if (value) value.textContent = MODE_NAMES[choice];
+      else if (label) label.textContent = 'Theme: ' + MODE_NAMES[choice];
       else button.setAttribute('aria-label', 'Theme: ' + MODE_NAMES[choice] + '. Switch theme');
     });
     document.querySelectorAll('[data-theme-mode]').forEach((button) => {

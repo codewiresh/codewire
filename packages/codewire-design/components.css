@@ -675,9 +675,9 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 }
 
 .cw-menu-separator {
-  margin: var(--space-1) 0;
+  margin: var(--space-1) var(--space-2);
   border: 0;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--border);
 }
 
 .cw-menu-danger,
@@ -1052,7 +1052,12 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
     text-box: trim-both cap alphabetic;
   }
 
-  .cw-text-action > span:not(.cw-sr-only, :has(> *)) { text-box: trim-both cap alphabetic; }
+  .cw-text-action > span:not(.cw-sr-only, :has(> *)),
+  .cw-menu-item > span:not(.cw-sr-only, :has(> *)),
+  :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > :is(a, button):not(.cw-button, .cw-icon-button, .cw-link-button) > span:not(.cw-sr-only, :has(> *)),
+  :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > form > button:not(.cw-button) > span:not(.cw-sr-only, :has(> *)) {
+    text-box: trim-both cap alphabetic;
+  }
 }
 
 /* Field row: fields side by side with a trailing action, such as a remove

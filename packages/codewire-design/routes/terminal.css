@@ -86,7 +86,7 @@
 /* Tabs scroll inside the bar, never the page. Pill tabs with equal top/bottom/
    left inset and concentric circular close buttons (#7039). New terminal stays
    in reach after the last tab, and the terminal menu stays at the end. */
-.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); }
+.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); --icon-button-size: var(--sidebar-row-height); --icon-button-radius: var(--radius-pill); }
 .cw-terminal-tabs-bar nav { display: flex; min-width: 0; flex: 0 1 auto; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .cw-terminal-tabs-bar ul { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; height: var(--sidebar-row-height); border-radius: var(--radius-pill); transition: background-color 120ms ease; }
@@ -96,13 +96,13 @@
 .cw-terminal-tab:hover, .cw-terminal-tab[aria-selected="true"] { color: var(--fg-primary); }
 .cw-terminal-tab:focus-visible { outline-offset: calc(-1 * var(--focus-ring-width)); }
 .cw-terminal-tab-label { max-width: 12rem; overflow-x: clip; text-overflow: ellipsis; }
-.cw-terminal-tab-close { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; margin-right: var(--space-1); padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+.cw-terminal-tab-close { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; margin-right: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2); padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
 .cw-terminal-tab-close:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
 .cw-terminal-tab-close:is(:disabled, [aria-disabled="true"]) { color: var(--fg-disabled); cursor: not-allowed; }
 .cw-terminal-tab-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
-.cw-terminal-new { align-self: center; border-radius: var(--radius-pill); }
+.cw-terminal-new { align-self: center; }
 /* With no tab open the plus is the first thing on the bar, aligned with the workspace gutter. */
-.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-icon-start) - var(--ws-tab-gap) - var(--space-1)); }
+.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset) - var(--ws-tab-gap) - var(--space-1)); }
 .cw-terminal-menu { align-self: center; margin: 0 var(--space-1) 0 auto; }
 .cw-terminal-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
 /* Each tab's own actions; only the selected tab's group is shown. */
