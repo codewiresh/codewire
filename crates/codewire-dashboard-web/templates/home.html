@@ -347,78 +347,58 @@
   </section>
 
   <section class="tile tile--dark workbench-card" id="workbench" data-st="3" aria-labelledby="wb-title">
-    <div class="wb-left">
+    <div class="wb-head">
       <h2 class="wb-title" id="wb-title">One CLI and SDK your agents and scripts can drive.</h2>
-
-      <div class="wb-list" role="tablist" aria-label="Codewire workflow examples">
-        <div class="wb-item active" data-wb="create">
-          <button type="button" class="cw-wb-btn" role="tab" aria-selected="true">
-            <span class="wb-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></span>
-            <span>Create a persistent VM from any repository</span>
-          </button>
-          <div class="wb-detail"><div class="wb-detail-inner">
-            <p>Clone your repo straight into a dedicated Linux VM with persistent disk and isolated kernel.</p>
-            <code class="wb-cmd-chip">$ cw <span class="kw">create</span> <span class="fl">--name</span> pr-42 <span class="fl">--repo</span> <span class="str">github.com/acme/api</span></code>
-            <div class="wb-prog-track" aria-hidden="true"><b class="wb-prog-bar"></b></div>
-          </div></div>
-        </div>
-
-        <div class="wb-item" data-wb="preview">
-          <button type="button" class="cw-wb-btn" role="tab" aria-selected="false">
-            <span class="wb-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></span>
-            <span>Give your app an instant HTTPS preview URL</span>
-          </button>
-          <div class="wb-detail"><div class="wb-detail-inner">
-            <p>Publish any listening port for yourself, your organization, or anyone with the link.</p>
-            <code class="wb-cmd-chip">$ cw <span class="kw">ports</span> pr-42 <span class="fl">--publish</span> 3000 <span class="fl">--label</span> web</code>
-            <div class="wb-prog-track" aria-hidden="true"><b class="wb-prog-bar"></b></div>
-          </div></div>
-        </div>
-
-        <div class="wb-item" data-wb="fork">
-          <button type="button" class="cw-wb-btn" role="tab" aria-selected="false">
-            <span class="wb-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></span>
-            <span>Fork a running sandbox to test parallel approaches</span>
-          </button>
-          <div class="wb-detail"><div class="wb-detail-inner">
-            <p>Branch a warm build or agent session with live memory, open servers, and files intact.</p>
-            <code class="wb-cmd-chip">$ cw <span class="kw">fork</span> pr-42 <span class="fl">--name</span> pr-42-alt</code>
-            <div class="wb-prog-track" aria-hidden="true"><b class="wb-prog-bar"></b></div>
-          </div></div>
-        </div>
-
-        <div class="wb-item" data-wb="sdk">
-          <button type="button" class="cw-wb-btn" role="tab" aria-selected="false">
-            <span class="wb-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></span>
-            <span>Create and orchestrate sandboxes from code</span>
-          </button>
-          <div class="wb-detail"><div class="wb-detail-inner">
-            <p>First-class MIT-licensed SDKs for Python, TypeScript, Go, and Rust.</p>
-            <div class="wb-prog-track" aria-hidden="true"><b class="wb-prog-bar"></b></div>
-          </div></div>
-        </div>
-      </div>
-
       <div class="pill-row">
         <a class="pill pill--secondary" href="/docs/quickstart">CLI Quickstart →</a>
         <a class="pill pill--secondary" href="/docs">SDK Reference →</a>
       </div>
     </div>
 
-    <div class="wb-stage">
-      <div class="wb-stage-bar">
-        <span class="wb-stage-title" id="wbStageTitle">Terminal · cw create</span>
-        <div class="sdk-tabs" id="sdkTabs" hidden>
-          <button type="button" class="cw-sdk-tab active" data-sdk="py">Python</button>
-          <button type="button" class="cw-sdk-tab" data-sdk="ts">TypeScript</button>
-          <button type="button" class="cw-sdk-tab" data-sdk="go">Go</button>
-          <button type="button" class="cw-sdk-tab" data-sdk="rs">Rust</button>
-        </div>
+    <div class="wb-body">
+      <div class="wb-copy-stack">
+        <article class="wb-slide active" data-wb="create">
+          <p class="wb-kicker">01 / Create</p>
+          <h3>Create a persistent VM from any repository</h3>
+          <p>Clone your repo straight into a dedicated Linux VM with persistent disk and isolated kernel.</p>
+          <code class="wb-cmd-chip">$ cw <span class="kw">create</span> <span class="fl">--name</span> pr-42 <span class="fl">--repo</span> <span class="str">github.com/acme/api</span></code>
+        </article>
+
+        <article class="wb-slide" data-wb="preview">
+          <p class="wb-kicker">02 / Live previews</p>
+          <h3>Give your app an instant HTTPS preview URL</h3>
+          <p>Publish any listening port for yourself, your organization, or anyone with the link.</p>
+          <code class="wb-cmd-chip">$ cw <span class="kw">ports</span> pr-42 <span class="fl">--publish</span> 3000 <span class="fl">--label</span> web</code>
+        </article>
+
+        <article class="wb-slide" data-wb="fork">
+          <p class="wb-kicker">03 / Live forks</p>
+          <h3>Fork a running sandbox to test parallel approaches</h3>
+          <p>Branch a warm build or agent session with live memory, open servers, and files intact.</p>
+          <code class="wb-cmd-chip">$ cw <span class="kw">fork</span> pr-42 <span class="fl">--name</span> pr-42-alt</code>
+        </article>
+
+        <article class="wb-slide" data-wb="sdk">
+          <p class="wb-kicker">04 / SDKs</p>
+          <h3>Create and orchestrate sandboxes from code</h3>
+          <p>First-class MIT-licensed SDKs for Python, TypeScript, Go, and Rust.</p>
+        </article>
       </div>
 
-      <div class="wb-stage-body">
-        <div class="wb-view active" data-wb-view="create">
-          <pre class="wb-pre"><span class="p">$ </span>cw create --name pr-42 --repo https://github.com/codewiresh/example.git
+      <div class="wb-stage">
+        <div class="wb-stage-bar">
+          <span class="wb-stage-title" id="wbStageTitle">Terminal · cw create</span>
+          <div class="sdk-tabs" id="sdkTabs" hidden>
+            <button type="button" class="cw-sdk-tab active" data-sdk="py">Python</button>
+            <button type="button" class="cw-sdk-tab" data-sdk="ts">TypeScript</button>
+            <button type="button" class="cw-sdk-tab" data-sdk="go">Go</button>
+            <button type="button" class="cw-sdk-tab" data-sdk="rs">Rust</button>
+          </div>
+        </div>
+
+        <div class="wb-stage-body">
+          <div class="wb-view active" data-wb-view="create">
+            <pre class="wb-pre"><span class="p">$ </span>cw create --name pr-42 --repo https://github.com/codewiresh/example.git
 <span class="ok">✓</span> Environment pr-42 created · cloud VM (2 vCPU · 8 GiB RAM · 20 GiB disk)
 
 <span class="p">$ </span>cw run --in pr-42 --name web --detach -- npm run dev
@@ -428,32 +408,32 @@
 <span class="ok">✓</span> Session pr-42/claude active · credential proxy attached
 <span class="p">  ▸</span> Running vitest suite across 14 files…
 <span class="ok">  ✓</span> All 14 test suites passed</pre>
-        </div>
+          </div>
 
-        <div class="wb-view" data-wb-view="preview">
-          <pre class="wb-pre"><span class="p">$ </span>cw ports pr-42 --publish 3000 --label web
+          <div class="wb-view" data-wb-view="preview">
+            <pre class="wb-pre"><span class="p">$ </span>cw ports pr-42 --publish 3000 --label web
 <span class="ok">✓</span> Port 3000 registered as web
   URL:    <span class="b">https://web-28b97-acme.cwpreview.sh</span>
   Access: creator</pre>
-          <div class="wb-browser">
-            <div class="wb-browser-bar">
-              <div class="win-dots" aria-hidden="true"><i></i><i></i><i></i></div>
-              <div class="wb-browser-url">
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1"/><path d="M5 7V5a3 3 0 0 1 6 0v2"/></svg>
-                <span>https://web-28b97-acme.cwpreview.sh</span>
+            <div class="wb-browser">
+              <div class="wb-browser-bar">
+                <div class="win-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="wb-browser-url">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1"/><path d="M5 7V5a3 3 0 0 1 6 0v2"/></svg>
+                  <span>https://web-28b97-acme.cwpreview.sh</span>
+                </div>
+              </div>
+              <div class="wb-browser-page">
+                <div class="wb-browser-nav"><b>Example</b><span>Home</span><span>How it works</span></div>
+                <h4>Hello from Codewire.</h4>
+                <p>Served straight from port 3000 inside your isolated sandbox VM over HTTPS.</p>
+                <button type="button" class="cw-wb-counter" id="previewCounter">Count is 3</button>
               </div>
             </div>
-            <div class="wb-browser-page">
-              <div class="wb-browser-nav"><b>Example</b><span>Home</span><span>How it works</span></div>
-              <h4>Hello from Codewire.</h4>
-              <p>Served straight from port 3000 inside your isolated sandbox VM over HTTPS.</p>
-              <button type="button" class="cw-wb-counter" id="previewCounter">Count is 3</button>
-            </div>
           </div>
-        </div>
 
-        <div class="wb-view" data-wb-view="fork">
-          <pre class="wb-pre"><span class="p">$ </span>cw checkpoint pr-42 --label warm-deps
+          <div class="wb-view" data-wb-view="fork">
+            <pre class="wb-pre"><span class="p">$ </span>cw checkpoint pr-42 --label warm-deps
 <span class="ok">✓</span> Saved memory, devices, and disk snapshot in 140 ms (pr-42 kept running)
 
 <span class="p">$ </span>cw fork pr-42 --name pr-42-a --name pr-42-b --name pr-42-c
@@ -461,10 +441,10 @@
   <span class="b">pr-42-a</span>  ready · 4.9 ms wake · fresh mesh identity
   <span class="b">pr-42-b</span>  ready · 5.1 ms wake · fresh mesh identity
   <span class="b">pr-42-c</span>  ready · 4.8 ms wake · fresh mesh identity</pre>
-        </div>
+          </div>
 
-        <div class="wb-view" data-wb-view="sdk">
-          <pre class="wb-pre" id="sdkCode"><span class="kw">from</span> codewire <span class="kw">import</span> <span class="ty">Codewire</span>
+          <div class="wb-view" data-wb-view="sdk">
+            <pre class="wb-pre" id="sdkCode"><span class="kw">from</span> codewire <span class="kw">import</span> <span class="ty">Codewire</span>
 
 cw = <span class="ty">Codewire</span>()
 env = cw.environments.<span class="fn">create</span>(
@@ -475,8 +455,16 @@ env = cw.environments.<span class="fn">create</span>(
 )
 result = env.<span class="fn">exec</span>(command=[<span class="str">"pytest"</span>, <span class="str">"-q"</span>])
 port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span>, label=<span class="str">"app"</span>)  <span class="com"># example.py</span></pre>
+          </div>
         </div>
       </div>
+    </div>
+
+    <div class="wb-dots" role="tablist" aria-label="Codewire workflow examples">
+      <button type="button" class="cw-wb-dot active" data-wb-dot="create" role="tab" aria-selected="true" aria-label="Create a persistent VM from any repository"><span class="wb-dot-track" aria-hidden="true"><b class="wb-dot-fill"></b></span></button>
+      <button type="button" class="cw-wb-dot" data-wb-dot="preview" role="tab" aria-selected="false" aria-label="Give your app an instant HTTPS preview URL"><span class="wb-dot-track" aria-hidden="true"><b class="wb-dot-fill"></b></span></button>
+      <button type="button" class="cw-wb-dot" data-wb-dot="fork" role="tab" aria-selected="false" aria-label="Fork a running sandbox to test parallel approaches"><span class="wb-dot-track" aria-hidden="true"><b class="wb-dot-fill"></b></span></button>
+      <button type="button" class="cw-wb-dot" data-wb-dot="sdk" role="tab" aria-selected="false" aria-label="Create and orchestrate sandboxes from code"><span class="wb-dot-track" aria-hidden="true"><b class="wb-dot-fill"></b></span></button>
     </div>
   </section>
 

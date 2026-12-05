@@ -466,23 +466,25 @@ void main() {
         fork: 'Live forks · cw checkpoint & fork',
         sdk: 'Programmatic sandboxes · SDKs',
       };
-      const wbItems = $$('.wb-item', wbSec);
+      const wbSlides = $$('.wb-slide', wbSec);
+      const wbDots = $$('.cw-wb-dot', wbSec);
       const wbViews = $$('.wb-view', wbSec);
       const WB_DURATION = 5200;
       let wbIndex = 0, wbElapsed = 0, wbLast = 0, wbVis = false, wbHover = false, wbManualUntil = 0;
 
       const setWorkbench = (index, manual) => {
-        wbIndex = (index + wbItems.length) % wbItems.length;
+        wbIndex = (index + wbSlides.length) % wbSlides.length;
         wbElapsed = 0;
         if (manual) wbManualUntil = performance.now() + 18000;
-        const activeItem = wbItems[wbIndex];
-        const k = activeItem.dataset.wb;
-        wbItems.forEach((it, i) => {
+        const activeSlide = wbSlides[wbIndex];
+        const k = activeSlide.dataset.wb;
+        wbSlides.forEach((sl, i) => sl.classList.toggle('active', i === wbIndex));
+        wbDots.forEach((dot, i) => {
           const on = i === wbIndex;
-          it.classList.toggle('active', on);
-          $('.cw-wb-btn', it)?.setAttribute('aria-selected', String(on));
-          const bar = $('.wb-prog-bar', it);
-          if (bar) bar.style.width = '0%';
+          dot.classList.toggle('active', on);
+          dot.setAttribute('aria-selected', String(on));
+          const fill = $('.wb-dot-fill', dot);
+          if (fill) fill.style.width = (on && reduce) ? '100%' : '0%';
         });
         wbViews.forEach((v) => v.classList.toggle('active', v.dataset.wbView === k));
         const titleEl = $('#wbStageTitle');
@@ -493,24 +495,27 @@ void main() {
         if (stageEl) stageEl.dataset.wbActive = k;
       };
 
-      wbItems.forEach((item, idx) => {
-        $('.cw-wb-btn', item)?.addEventListener('click', () => setWorkbench(idx, true));
+      wbDots.forEach((dot, idx) => {
+        dot.addEventListener('click', () => setWorkbench(idx, true));
       });
       wbSec.addEventListener('pointerenter', () => { wbHover = true; });
       wbSec.addEventListener('pointerleave', () => { wbHover = false; wbLast = 0; });
       new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.25 }).observe(wbSec);
 
-      if (!reduce) {
+      if (reduce) {
+        const fill = $('.wb-dot-fill', wbDots[wbIndex]);
+        if (fill) fill.style.width = '100%';
+      } else {
         const wbTick = (now) => {
           const dt = wbLast ? Math.min(100, now - wbLast) : 0;
           wbLast = now;
-          const activeBar = $('.wb-prog-bar', wbItems[wbIndex]);
+          const activeFill = $('.wb-dot-fill', wbDots[wbIndex]);
           if (wbVis && !wbHover && !document.hidden && now > wbManualUntil) {
             wbElapsed += dt;
-            if (activeBar) activeBar.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
+            if (activeFill) activeFill.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
             if (wbElapsed >= WB_DURATION) setWorkbench(wbIndex + 1, false);
-          } else if (activeBar && now <= wbManualUntil) {
-            activeBar.style.width = '100%';
+          } else if (activeFill && now <= wbManualUntil) {
+            activeFill.style.width = '100%';
           }
           requestAnimationFrame(wbTick);
         };
