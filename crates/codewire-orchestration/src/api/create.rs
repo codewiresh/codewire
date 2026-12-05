@@ -549,22 +549,27 @@ pub(super) struct RecordedRuntime {
     pub(super) profile: String,
 }
 
-/// Resolve the normalized image a create stores: on a hosted, non-fork,
-/// standard-tier create whose deployment default profile is `standard` over a
-/// systemd disk, the canonical default workspace image resolves to that disk's
-/// systemd workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the
-/// `standard` profile").
+/// Resolve the normalized image a create stores: on a hosted, standard-tier
+/// create whose deployment default profile is `standard` over a systemd disk,
+/// the canonical default workspace image resolves to that disk's systemd
+/// workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the `standard`
+/// profile").
+///
+/// For snapshot forks (`source_snapshot_systemd = Some(is_systemd)`), a fork
+/// of a plain workspace (`Some(false)`) never rewrites to a systemd image,
+/// whereas a fork of a systemd workspace (`Some(true)`) resolves the canonical
+/// workspace alias to the deployment's systemd disk image (#7133).
 pub(crate) fn resolve_create_workspace_image(
     image_ref: &str,
     cfg: &SandboxWorkerCfg,
     isolation_tier: &str,
     placed_on_host: bool,
-    from_snapshot: bool,
+    source_snapshot_systemd: Option<bool>,
 ) -> String {
     let normalized = normalize_image_ref(image_ref);
     if isolation_tier == "standard"
         && !placed_on_host
-        && !from_snapshot
+        && source_snapshot_systemd != Some(false)
         && crate::sandbox::is_canonical_workspace_runtime_image(&normalized)
     {
         let wanted = crate::sandbox::standard_move::wanted_profile(cfg);
@@ -589,12 +594,18 @@ async fn admit_runtime_create(
     isolation_tier: &str,
 ) -> AppResult<RecordedRuntime> {
     if !body.project_spec.image.is_empty() {
+        let source_snapshot_systemd = match body.source_snapshot_id.as_deref() {
+            Some(snapshot_id) => {
+                Some(source_snapshot_is_systemd(&state.pool, org_id, snapshot_id).await?)
+            }
+            None => None,
+        };
         body.project_spec.image = resolve_create_workspace_image(
             &body.project_spec.image,
             &state.sandbox_cfg,
             isolation_tier,
             body.placement_host.is_some(),
-            body.source_snapshot_id.is_some(),
+            source_snapshot_systemd,
         );
     }
     let image = &body.project_spec.image;
@@ -1250,7 +1261,19 @@ pub(crate) async fn create_environment_core(
     require_gvisor_access(pool, &state.sandbox_cfg, user, org_id, isolation_tier).await?;
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
-    let mut runtime = admit_runtime_create(state, user, org_id, &mut body, isolation_tier).await?;
+    let mut runtime = if had_image {
+        admit_runtime_create(state, user, org_id, &mut body, isolation_tier).await?
+    } else {
+        RecordedRuntime {
+            systemd_workspace: false,
+            profile: crate::sandbox::standard_move::create_profile(
+                &state.sandbox_cfg,
+                isolation_tier,
+                "",
+            )
+            .to_owned(),
+        }
+    };
 
     take_create_limits(pool, &user.user_id).await?;
 
@@ -1296,7 +1319,7 @@ pub(crate) async fn create_environment_core(
                 let preset =
                     resolve_create_defaults(pool, user, org_id, &mut body, isolation_tier).await?;
                 if !had_image {
-                    if !body.project_spec.image.is_empty() {
+                    if !body.project_spec.image.is_empty() || body.source_snapshot_id.is_some() {
                         runtime =
                             admit_runtime_create(state, user, org_id, &mut body, isolation_tier)
                                 .await?;
@@ -1396,7 +1419,10 @@ mod timeouts;
 
 use create_defaults::resolve_create_defaults;
 pub(crate) use source_snapshot::{SnapshotTimeouts, admit_source_snapshot};
-use source_snapshot::{fit_disk_to_source_snapshot, validate_source_snapshot_request};
+use source_snapshot::{
+    fit_disk_to_source_snapshot, source_snapshot_image, source_snapshot_is_systemd,
+    validate_source_snapshot_request,
+};
 
 #[cfg(test)]
 mod identity_database_tests;
@@ -2576,32 +2602,67 @@ credentials: {profile: user/work}
         };
         let canonical = crate::sandbox::canonical_workspace_runtime_image();
 
-        // Default / canonical workspace creates resolve to the systemd disk image.
+        // Default / canonical workspace creates and forks of systemd snapshots
+        // resolve to the systemd disk image (#7133).
         for input in [
             "workspace",
             crate::sandbox::PUBLIC_CANONICAL_WORKSPACE_RUNTIME_IMAGE,
             canonical,
         ] {
             assert_eq!(
-                resolve_create_workspace_image(input, &standard_cfg, "standard", false, false),
+                resolve_create_workspace_image(input, &standard_cfg, "standard", false, None),
+                SYSTEMD_IMAGE
+            );
+            assert_eq!(
+                resolve_create_workspace_image(input, &standard_cfg, "standard", false, Some(true)),
                 SYSTEMD_IMAGE
             );
         }
-        // Custom images, confidential, host placement, and snapshot forks never rewrite.
+        // Custom images, confidential, host placement, and plain-snapshot forks never rewrite.
         assert_eq!(
-            resolve_create_workspace_image("python:3.12", &standard_cfg, "standard", false, false),
+            resolve_create_workspace_image("python:3.12", &standard_cfg, "standard", false, None),
             "python:3.12"
         );
         assert_eq!(
-            resolve_create_workspace_image(canonical, &standard_cfg, "confidential", false, false),
+            resolve_create_workspace_image(
+                "python:3.12",
+                &standard_cfg,
+                "standard",
+                false,
+                Some(true),
+            ),
+            "python:3.12"
+        );
+        assert_eq!(
+            resolve_create_workspace_image(canonical, &standard_cfg, "confidential", false, None),
             canonical
         );
         assert_eq!(
-            resolve_create_workspace_image(canonical, &standard_cfg, "standard", true, false),
+            resolve_create_workspace_image(
+                canonical,
+                &standard_cfg,
+                "confidential",
+                false,
+                Some(true),
+            ),
             canonical
         );
         assert_eq!(
-            resolve_create_workspace_image(canonical, &standard_cfg, "standard", false, true),
+            resolve_create_workspace_image(canonical, &standard_cfg, "standard", true, None),
+            canonical
+        );
+        assert_eq!(
+            resolve_create_workspace_image(canonical, &standard_cfg, "standard", true, Some(true)),
+            canonical
+        );
+        assert_eq!(
+            resolve_create_workspace_image(
+                canonical,
+                &standard_cfg,
+                "standard",
+                false,
+                Some(false)
+            ),
             canonical
         );
         // On a `commodity` deployment, canonical creates keep the canonical image (no per-org move).
@@ -2611,8 +2672,54 @@ credentials: {profile: user/work}
             ..SandboxWorkerCfg::default()
         };
         assert_eq!(
-            resolve_create_workspace_image(canonical, &commodity_cfg, "standard", false, false),
+            resolve_create_workspace_image(canonical, &commodity_cfg, "standard", false, None),
             canonical
+        );
+        assert_eq!(
+            resolve_create_workspace_image(
+                canonical,
+                &commodity_cfg,
+                "standard",
+                false,
+                Some(true),
+            ),
+            canonical
+        );
+        // A systemd snapshot fork with the canonical workspace alias resolves to the
+        // pinned systemd disk image and passes deployment_refusal (#7133), whereas an
+        // unresolved canonical alias is refused as systemd_workspace_not_offered.
+        let resolved_fork_image = resolve_create_workspace_image(
+            "workspace",
+            &standard_cfg,
+            "standard",
+            false,
+            Some(true),
+        );
+        assert_eq!(
+            crate::sandbox::systemd_workspace::deployment_refusal(
+                &images,
+                &resolved_fork_image,
+                "standard",
+                RUNTIME_PROFILE_STANDARD,
+            ),
+            None
+        );
+        let unresolved_plain_image = resolve_create_workspace_image(
+            "workspace",
+            &standard_cfg,
+            "standard",
+            false,
+            Some(false),
+        );
+        assert_eq!(
+            crate::sandbox::systemd_workspace::deployment_refusal(
+                &images,
+                &unresolved_plain_image,
+                "standard",
+                RUNTIME_PROFILE_STANDARD,
+            )
+            .map(|refusal| refusal.code),
+            Some("systemd_workspace_not_offered")
         );
     }
 

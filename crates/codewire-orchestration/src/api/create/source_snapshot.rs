@@ -49,6 +49,52 @@ fn snapshot_disk_gib(size_bytes: i64) -> u64 {
     u64::try_from(size_bytes).unwrap_or(0).div_ceil(1 << 30)
 }
 
+/// Whether `snapshot_id`'s source environment was recorded as a systemd
+/// workspace (`environments.systemd_workspace`). Matches
+/// [`crate::sandbox::systemd_workspace::admit_create`].
+pub(super) async fn source_snapshot_is_systemd(
+    pool: &PgPool,
+    org_id: &str,
+    snapshot_id: &str,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT e.systemd_workspace FROM hosted_snapshots s
+           JOIN environments e ON e.id = s.source_environment_id
+          WHERE s.id = $1 AND s.org_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
+/// The image recorded on `snapshot_id`'s source environment when the caller
+/// owns the ready snapshot, falling back to the canonical workspace image if
+/// the source environment row is gone. Used when a snapshot fork omits
+/// `project_spec.image` (such as dashboard forks and SDK restores; #7133).
+pub(super) async fn source_snapshot_image(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+    snapshot_id: &str,
+) -> AppResult<Option<String>> {
+    let row: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '')
+           FROM hosted_snapshots s
+           LEFT JOIN environments e ON e.id = s.source_environment_id
+          WHERE s.id = $1 AND s.org_id = $2 AND s.created_by = $3 AND s.state = 'ready'",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|image| {
+        image.unwrap_or_else(|| crate::sandbox::canonical_workspace_runtime_image().to_owned())
+    }))
+}
+
 /// A create from a snapshot whose request names no disk gets at least the
 /// snapshot's size, so a plain restore of a disk larger than the default works
 /// (#6276). A snapshot it can't read is left to the admission to refuse.

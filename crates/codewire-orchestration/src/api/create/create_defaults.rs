@@ -60,6 +60,17 @@ pub(super) async fn resolve_create_defaults(
             }
             None => return Err(repository_analysis_pending()),
         }
+    } else if let Some(snapshot_id) = body.source_snapshot_id.as_deref() {
+        let Some(image) = source_snapshot_image(pool, org_id, &user.user_id, snapshot_id).await?
+        else {
+            return Err(coded(
+                StatusCode::BAD_REQUEST,
+                "missing_input",
+                "project_spec must select a preset, image, or repository",
+            ));
+        };
+        body.project_spec.image = image;
+        None
     } else {
         return Err(coded(
             StatusCode::BAD_REQUEST,
