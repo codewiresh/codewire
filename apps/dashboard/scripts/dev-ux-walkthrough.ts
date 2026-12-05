@@ -444,7 +444,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   });
   await stage(`credentials-chooser-${width}`, async () => {
     await add.click();
-    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(8);
+    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
     await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
     await fits(page, chooser);
   });
@@ -457,6 +457,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     ["openai", "Add OpenAI key", "Add OpenAI API key"],
     ["anthropic", "Add Anthropic key", "Add Anthropic API key"],
     ["ssh", "Add SSH key", "Add SSH key"],
+    ["registry", "Add registry", "Add container registry"],
   ]) {
     await stage(`credentials-${key}-${width}`, async () => {
       const githubConnected = key === "github" && await chooser.getByRole("button", { name: /^Connected as @/ }).count() > 0;
