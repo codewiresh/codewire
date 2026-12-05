@@ -172,6 +172,7 @@ export type {
   UpdateEnvironmentLabelsRequest,
   UpdateEnvironmentSourcesRequest,
   IsolationTier,
+  EnvironmentVisibility,
   EnvironmentResources,
   EnvironmentResizeFailure,
   EnvironmentResizeOperation,

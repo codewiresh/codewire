@@ -69,5 +69,8 @@ pub(super) fn create_body(
         network_policy: (!request.network_policy.is_empty()).then_some(request.network_policy),
         tailscale,
         labels,
+        visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
+            request.visibility,
+        )?,
     })
 }

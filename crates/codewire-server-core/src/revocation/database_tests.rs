@@ -127,6 +127,7 @@ async fn each_loss_ends_its_streams_through_the_backstop_alone() {
                 client_id: "codewire-cli".into(),
             },
             organization: None,
+            environment: None,
         },
     )
     .await;
@@ -139,6 +140,7 @@ async fn each_loss_ends_its_streams_through_the_backstop_alone() {
                 key_id: a.key_id.clone(),
             },
             organization: None,
+            environment: None,
         },
     )
     .await;
@@ -193,6 +195,7 @@ async fn a_revoked_grant_ends_streams_of_its_client_only() {
             client_id: client.into(),
         },
         organization: None,
+        environment: None,
     };
     let cli = admitted(&fence, &pool, &token("codewire-cli")).await;
     let desktop = admitted(&fence, &pool, &token("codewire-desktop")).await;
@@ -247,6 +250,7 @@ async fn a_user_token_stream_ends_with_its_row_and_its_grant() {
                 client_id: "codewire-cli".into(),
             },
             organization: None,
+            environment: None,
         };
         watches.push((token_id, admitted(&fence, &pool, &admitted_by).await));
     }
@@ -913,6 +917,7 @@ async fn a_deletion_start_ends_every_members_streams_into_the_organization() {
                 key_id: member.key_id.clone(),
             },
             organization: Some(deleted.clone()),
+            environment: None,
         },
     )
     .await;

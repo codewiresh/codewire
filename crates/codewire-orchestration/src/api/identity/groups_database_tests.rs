@@ -246,7 +246,10 @@ async fn db_setting_groups_names_everyone_who_can_run_code_in_the_sandbox() -> a
             .execute(&db.pool)
             .await?;
 
-        let outcome = bounded(set_groups(
+        // On a private Sandbox, only the creator and members with an explicit
+        // owner/operator grant can run code; organization admins without an
+        // explicit grant and viewer-only members are excluded.
+        let private_outcome = bounded(set_groups(
             &db.pool,
             &session("ig-org-owner"),
             "ig-org",
@@ -254,12 +257,40 @@ async fn db_setting_groups_names_everyone_who_can_run_code_in_the_sandbox() -> a
             &names(&["data-readers"]),
         ))
         .await??;
-        let runners: Vec<(String, CodeRunnerReason)> = outcome
+        let private_runners: Vec<(String, CodeRunnerReason)> = private_outcome
             .can_run_code
             .iter()
             .map(|runner| (runner.email.clone(), runner.reason))
             .collect();
-        let expected = [
+        let expected_private = [
+            ("ig-org-alice@example.test", CodeRunnerReason::Creator),
+            ("ig-org-carol@example.test", CodeRunnerReason::OwnerGrant),
+            ("ig-org-admin@example.test", CodeRunnerReason::OperatorGrant),
+            ("ig-org-bob@example.test", CodeRunnerReason::OperatorGrant),
+        ]
+        .map(|(email, reason)| (email.to_owned(), reason));
+        anyhow::ensure!(private_runners == expected_private, "{private_runners:?}");
+
+        // On an organization-visible Sandbox, organization admins and every
+        // current organization member (including viewer-only members) can run
+        // code, while removed former members remain excluded.
+        sqlx::query("UPDATE environments SET visibility = 'organization' WHERE id = 'ig-env'")
+            .execute(&db.pool)
+            .await?;
+        let org_outcome = bounded(set_groups(
+            &db.pool,
+            &session("ig-org-owner"),
+            "ig-org",
+            "ig-env",
+            &names(&["data-readers"]),
+        ))
+        .await??;
+        let org_runners: Vec<(String, CodeRunnerReason)> = org_outcome
+            .can_run_code
+            .iter()
+            .map(|runner| (runner.email.clone(), runner.reason))
+            .collect();
+        let expected_org = [
             ("ig-org-alice@example.test", CodeRunnerReason::Creator),
             ("ig-org-carol@example.test", CodeRunnerReason::OwnerGrant),
             ("ig-org-admin@example.test", CodeRunnerReason::OperatorGrant),
@@ -277,9 +308,15 @@ async fn db_setting_groups_names_everyone_who_can_run_code_in_the_sandbox() -> a
                 "ig-org-super@example.test",
                 CodeRunnerReason::OrganizationAdmin,
             ),
+            // A non-admin member (even with only a viewer grant) has implicit
+            // operator access on an organization-visible Sandbox.
+            (
+                "ig-org-dave@example.test",
+                CodeRunnerReason::OrganizationMember,
+            ),
         ]
         .map(|(email, reason)| (email.to_owned(), reason));
-        anyhow::ensure!(runners == expected, "{runners:?}");
+        anyhow::ensure!(org_runners == expected_org, "{org_runners:?}");
         Ok(())
     }
     .await;
@@ -352,6 +389,31 @@ async fn db_granting_operator_or_owner_on_a_grouped_sandbox_needs_an_admin() -> 
         ))
         .await?;
         anyhow::ensure!(code(refused.unwrap_err()) == "identity_groups_need_admin");
+        // Switching a grouped Sandbox to organization visibility also grants
+        // implicit operator access to every member, so a non-admin cannot do it.
+        let refused_org_vis = bounded(crate::api::environments::set_environment_visibility_core(
+            &state,
+            &alice,
+            "ig-org",
+            "ig-env",
+            crate::api::environments::EnvironmentVisibility::Organization,
+        ))
+        .await?;
+        anyhow::ensure!(code(refused_org_vis.unwrap_err()) == "identity_groups_need_admin");
+        // While ig-env is Alice's private Sandbox, an org admin cannot grant
+        // operator access on it; once organization-visible, the admin can.
+        let refused_private_admin = bounded(grant_environment_access_core(
+            &state,
+            &session("ig-org-admin"),
+            "ig-org",
+            "ig-env",
+            grant_body("ig-org-carol", "operator"),
+        ))
+        .await?;
+        anyhow::ensure!(refused_private_admin.unwrap_err().is_forbidden());
+        sqlx::query("UPDATE environments SET visibility = 'organization' WHERE id = 'ig-env'")
+            .execute(&db.pool)
+            .await?;
         bounded(grant_environment_access_core(
             &state,
             &session("ig-org-admin"),

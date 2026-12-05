@@ -42,9 +42,9 @@ sits in the vertical centre of each control.
 ## `sandbox-settings-edit`
 
 From a test Sandbox workspace, open Edit. Verify that the existing
-credential and secret sources come first, followed by the Network policy and
-Ports rows. Open Ports, add a port, and reopen Edit to verify the saved
-value. Change the Sandbox's network policy and verify the current policy
+credential and secret sources come first, followed by the Privacy, Network
+policy and Ports rows. Open Ports, add a port, and reopen Edit to verify the
+saved value. Change the Sandbox's network policy and verify the current policy
 after returning to the main screen. Change a credential source on a running
 Sandbox, exercise the restart confirmation, then reopen Edit to verify the
 saved selection. A refused change keeps the currently applied settings and
@@ -68,5 +68,35 @@ access**, grant Codewire access to another GitHub organization or repository,
 return to the tab (or click **Refresh**), and verify the repository list
 reloads and shows the newly accessible repositories without leaving Create
 Sandbox or losing the draft.
+
+**Observed** · not yet observed.
+
+## `sandbox-visibility`
+
+In a test organization with a creator, a regular member, and an organization
+admin:
+
+1. Open Create Sandbox, confirm `Privacy` appears as a secondary row showing
+   the eye-closed icon and `Private · Only you` (with or without a preset).
+   Open `Privacy`, verify vertically centered eye-closed `Private` and eye-open
+   `Organization` radio options, check that selecting `Organization` with
+   personal credentials or personal secrets shows a non-blocking warning, then
+   create a `Private` Sandbox.
+2. Confirm the sidebar rail shows the eye-closed icon (with tooltip) and the
+   All Sandboxes table shows the bare eye-closed icon (no pill or text label).
+3. As the regular member, confirm the `Private` Sandbox is hidden from the
+   sidebar and Sandboxes list and direct API/URL open is refused (`403`).
+4. As the organization admin, confirm the `Private` Sandbox appears in the
+   organization list and billing/audit view, `Stop` and `Delete` are allowed,
+   and terminal/exec/files/desktop/start/settings/visibility change are refused
+   (`403`).
+5. As the creator, open `Edit → Privacy` from the Sandbox workspace header or
+   Edit modal, switch to `Organization`, and verify the eye-open icon appears
+   in the header, sidebar, and table. Confirm the regular member now sees the
+   Sandbox and can open a terminal and run `exec`, while `Stop`, `Delete`, and
+   `Privacy` remain restricted.
+6. While the regular member holds an active terminal/exec stream, switch the
+   Sandbox back to `Private` as the creator: confirm the member's active stream
+   is ended and new requests are refused.
 
 **Observed** · not yet observed.

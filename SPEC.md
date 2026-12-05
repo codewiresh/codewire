@@ -829,22 +829,61 @@ Target, not shipped (#6799): Create Sandbox opens a centered modal. Name is edit
 and can be regenerated. A user can choose a preset or enter settings and
 save them as a named preset. The main screen shows, in order, Name,
 Preset, resources, repositories, credentials and application secrets, then
-one summary row each for Workspace image, Runtime commands, Network policy
-and Ports. Each row opens its own screen with only a Back control; Back
-returns to the main screen and preserves entries. The Ports row says how
-many preview ports are configured, or that none are. Password managers do
-not offer to fill the Name field. The draft kept in the tab is saved
-silently, with no message saying so. The startup script editor accepts a
-Bash file and can copy the script.
+a Privacy summary row (shown with or without a preset) and one summary row
+each for Workspace image, Runtime commands, Network policy and Ports. Each row
+opens its own screen with only a Back control; Back returns to the main screen
+and preserves entries. The Ports row says how many preview ports are configured,
+or that none are. Password managers do not offer to fill the Name field. The
+draft kept in the tab is saved silently, with no message saying so. The startup
+script editor accepts a Bash file and can copy the script.
 
 Edit in the Sandbox workspace opens one modal with credential and secret
-sources first, then Network policy and Ports summary rows that open their
-own screens the same way. The modal uses current settings and the existing
+sources first, then Privacy, Network policy and Ports summary rows that open
+their own screens the same way. The modal uses current settings and the existing
 permissions for each action. A source change that interrupts sessions
 requires confirmation.
 
+### Sandbox visibility
+
+A hosted Sandbox has a visibility of `private` (the default, and the backfill
+for existing Sandboxes) or `organization`:
+
+- **`private`:** Only the creator (while an organization member) and members
+  with explicit `environment_access` grants can open, attach terminals, run
+  `exec`, transfer files, use the desktop, manage ports, or edit settings.
+  Regular organization members do not see other members' `private` Sandboxes
+  in listings or live event streams, and direct access is refused. Organization
+  owners and admins still see `private` Sandboxes in organization listings and
+  audit logs for billing and governance, and may inspect metadata and **Stop**
+  or **Delete** them, but are refused interactive/runtime access (terminal,
+  exec, files, desktop, start, resume, suspend, hibernate, ports, resize,
+  source changes, and visibility changes) on another member's `private`
+  Sandbox.
+- **`organization`:** Visible to and usable by every current member of the
+  organization at `operator` access (open, terminal, exec, files, desktop,
+  start, resume, preview ports, audit log). Destructive and governance
+  actions (`stop`, `suspend`, `hibernate`, `delete`, `resize`, `protect`,
+  `ttl`, idle timeouts, visibility changes, and `environment_access` grants)
+  stay restricted to the creator, organization owners/admins, or explicit
+  `owner` grants. Switching a Sandbox that carries identity groups to
+  `organization` visibility requires an organization owner or admin
+  (`identity_groups_need_admin`), matching the `operator` grant boundary.
+- **Personal credentials and secrets:** Never hard-blocked on `organization`
+  Sandboxes; Create Sandbox and Edit Sandbox display a clear warning when
+  personal credentials or personal secrets are attached to an `organization`
+  Sandbox.
+- **Switching `organization` to `private`:** Immediately refuses new
+  non-creator/non-granted requests and ends active non-creator streams on that
+  Sandbox through the stream revocation fence.
+- **Indicators:** Eye-closed (`#icon-eye-off`) indicates `private` and
+  eye-open (`#icon-eye`) indicates `organization` — shown subtly in the sidebar
+  rail trailing column (with tooltip), as a bare icon in the All Sandboxes
+  table (no pill or text label), as a header pill in the Sandbox workspace, and
+  on the Privacy secondary row and Privacy sub-page in Create Sandbox and Edit
+  Sandbox.
+
 The [Sandbox settings journey](docs/journeys/sandbox-settings.md) walks both
-flows with a real Sandbox.
+flows and Sandbox visibility with a real Sandbox.
 
 In Create Sandbox's **Add repository** popover, one unified input (`Search GitHub or paste a Git URL`) searches accessible GitHub repositories or accepts a pasted Git URL (revealing **Add URL** only when a URL is entered). The popover uses one borderless scrollable list with no outer scrollbar, omits redundant `Public` badges, `+ Add` labels, and `Load more` buttons (loading additional pages on scroll), and pins the GitHub footer at the bottom. A connected GitHub account shows `Connected as @<handle>` beside **Configure GitHub access** (opening the Codewire GitHub App installation page in a new tab so the user can install Codewire on another organization or add repositories) and a **Refresh** control that reloads the repository list (and refreshes once when the tab regains focus after clicking **Configure GitHub access**). In Settings → Credentials, the **Add credential** dialog keeps the GitHub action button and labels it `Connected as @<handle>` when GitHub is already connected; clicking it opens the **GitHub connection** dialog with **Configure GitHub access**, **Reconnect**, and **Disconnect**. The connected GitHub row's actions menu also offers **Configure GitHub access** directly (#6950).
 

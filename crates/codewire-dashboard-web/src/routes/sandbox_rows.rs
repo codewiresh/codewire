@@ -10,8 +10,9 @@ use axum::{
 };
 
 use super::environments::{
-    EnvironmentsQuery, allowlisted_state, apply_confidential_visibility, bounded_query,
-    default_create_form, environments_path, filtered_environments,
+    EnvironmentsQuery, allowlisted_state, apply_confidential_visibility,
+    apply_sandbox_visibility_presentation, bounded_query, default_create_form, environments_path,
+    filtered_environments,
 };
 use crate::{
     environment_connect,
@@ -61,7 +62,7 @@ pub(super) async fn row_fragment(
         return StatusCode::NOT_FOUND.into_response();
     }
     let continuation = environments_path(&slug);
-    let (_, organization, cookie) =
+    let (dashboard, organization, cookie) =
         match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
@@ -80,6 +81,7 @@ pub(super) async fn row_fragment(
         return StatusCode::NO_CONTENT.into_response();
     };
     apply_confidential_visibility(&state, &mut row);
+    apply_sandbox_visibility_presentation(&dashboard.account_id, organization.can_admin, &mut row);
     let mut rows = vec![row];
     environment_connect::mark_credential_attention(&state, cookie, &mut rows).await;
     let page = list_page(rows, &query, &headers, None);

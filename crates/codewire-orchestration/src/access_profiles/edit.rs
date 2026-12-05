@@ -61,17 +61,19 @@ impl EditReach {
 
 /// The environments that select `profile_id`, read in the edit's
 /// transaction. Shared follows the rule that decides who can open an
-/// environment: its creator, the organization's owners and admins, and
-/// members granted access to it, so it is shared when any current member
-/// other than its creator is one of the last two.
+/// environment: its creator, every current organization member when
+/// `visibility = 'organization'`, and members with an explicit
+/// `environment_access` grant, so it is shared when any current member other
+/// than its creator can open it.
 pub async fn reached(
     tx: &mut Transaction<'_, Postgres>,
     profile_id: &str,
 ) -> Result<Vec<ReachedEnvironment>, sqlx::Error> {
     let rows: Vec<(String, String, Option<String>, String, bool)> = sqlx::query_as(
         "SELECT e.id, e.org_id, e.name, e.desired_state, \
-           (EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = e.org_id \
-                      AND m.user_id <> e.created_by AND m.role IN ('owner', 'admin')) \
+           ((e.visibility = 'organization' \
+             AND EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = e.org_id \
+                           AND m.user_id <> e.created_by)) \
             OR EXISTS (SELECT 1 FROM environment_access a \
                        JOIN org_members m ON m.org_id = e.org_id AND m.user_id = a.user_id \
                        WHERE a.environment_id = e.id AND a.user_id <> e.created_by)) AS shared \

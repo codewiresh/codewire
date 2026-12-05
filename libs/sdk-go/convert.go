@@ -763,6 +763,10 @@ func createEnvironmentRequest(orgID string, body CreateEnvironmentBody) (*codewi
 	if err != nil {
 		return nil, err
 	}
+	visibility, err := toProtoEnvironmentVisibility(body.Visibility)
+	if err != nil {
+		return nil, err
+	}
 	projectSpec, err := toProtoProjectSpec(&body.ProjectSpec)
 	if err != nil {
 		return nil, err
@@ -777,7 +781,7 @@ func createEnvironmentRequest(orgID string, body CreateEnvironmentBody) (*codewi
 	}
 	return &codewirev1.CreateEnvironmentRequest{
 		OrgId: orgID, PresetId: copyStringPointer(body.PresetId), Name: copyStringPointer(body.Name),
-		TtlSeconds: ttl, IdleStopSeconds: idleStop, IdleSuspendSeconds: idleSuspend, IdleHibernateSeconds: idleHibernate, IsolationTier: isolation, ProjectSpec: projectSpec,
+		TtlSeconds: ttl, IdleStopSeconds: idleStop, IdleSuspendSeconds: idleSuspend, IdleHibernateSeconds: idleHibernate, IsolationTier: isolation, Visibility: visibility, ProjectSpec: projectSpec,
 		ExpectedProfileRevision:    copyUint64Pointer(body.ExpectedProfileRevision),
 		ConfirmPersonalCredentials: body.ConfirmPersonalCredentials, ConfirmPersonalSecrets: body.ConfirmPersonalSecrets,
 		OmitApplicationPreviews: body.OmitApplicationPreviews,
@@ -857,6 +861,10 @@ func fromProtoEnvironment(environment *codewirev1.Environment) (EnvironmentData,
 	if err != nil {
 		return EnvironmentData{}, err
 	}
+	visibility, err := environmentVisibility(environment.GetVisibility())
+	if err != nil {
+		return EnvironmentData{}, err
+	}
 	sourceSelection, err := fromProtoEnvironmentSourceSelection(environment.GetSourceSelection())
 	if err != nil {
 		return EnvironmentData{}, err
@@ -897,6 +905,7 @@ func fromProtoEnvironment(environment *codewirev1.Environment) (EnvironmentData,
 		Host:  environmentHost(environment.GetHost()),
 		State: environmentState(environment.GetState()), StateChangedAt: valueOrEmpty(stateChangedAt), StoppedAt: stoppedAt,
 		TotalRunningSeconds: int64(environment.GetTotalRunningSeconds()), TtlSeconds: ttl, Type: environment.GetType(),
+		Visibility: visibility,
 	}, nil
 }
 
@@ -1240,6 +1249,32 @@ func toProtoIsolationTier(tier *string) (codewirev1.IsolationTier, error) {
 	return codewirev1.IsolationTier_ISOLATION_TIER_UNSPECIFIED, fmt.Errorf("codewire: isolation_tier must be standard, gvisor, or confidential")
 }
 
+func environmentVisibility(visibility codewirev1.EnvironmentVisibility) (string, error) {
+	switch visibility {
+	case codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_UNSPECIFIED,
+		codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_PRIVATE:
+		return "private", nil
+	case codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_ORGANIZATION:
+		return "organization", nil
+	default:
+		return "", fmt.Errorf("codewire: unknown environment visibility %d", visibility)
+	}
+}
+
+func toProtoEnvironmentVisibility(visibility *string) (codewirev1.EnvironmentVisibility, error) {
+	if visibility == nil || *visibility == "" {
+		return codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_UNSPECIFIED, nil
+	}
+	switch *visibility {
+	case "private":
+		return codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_PRIVATE, nil
+	case "organization":
+		return codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_ORGANIZATION, nil
+	default:
+		return codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_UNSPECIFIED, fmt.Errorf("codewire: visibility must be private or organization")
+	}
+}
+
 func toProtoEnvironmentState(state *string) codewirev1.EnvironmentState {
 	if state == nil || *state == "" {
 		return codewirev1.EnvironmentState_ENVIRONMENT_STATE_UNSPECIFIED
@@ -1382,7 +1417,7 @@ func ensureEnvironmentConverterCoverage() error {
 		environmentCoverageErr = ensureDescriptorCoverage("environment", messages.ByName("Environment"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "id", 2: "org_id", 3: "created_by", 4: "preset_id", 5: "type", 6: "name", 7: "state", 8: "desired_state", 9: "error_reason", 10: "recoverable", 11: "state_changed_at", 12: "retry_count", 13: "setup_phase", 14: "setup_complete", 15: "setup_error", 16: "ttl_seconds", 17: "shutdown_at", 18: "cpu_millicores", 19: "memory_mb", 20: "disk_gb", 21: "total_running_seconds", 22: "created_at", 23: "started_at", 24: "stopped_at", 25: "destroyed_at", 26: "protected", 27: "deletion_requested_at", 28: "deletion_grace_until", 29: "preset_name", 30: "network", 31: "ports", 32: "isolation_tier",
 			// Managed Tailscale attachment (#5741) is not exposed on the Go SDK yet.
-			33: "operation_generation", 34: "source_selection", 35: "network_state", 36: "network_failure", 37: "error_code", 38: "network_policy", 39: "stop_reason", 40: "idle_stop_seconds", 41: "idle_stop_enforced", 43: "restarted_at", 44: "restart_cause", 45: "host", 46: "idle_suspend_seconds", 47: "suspended_at", 48: "idle_hibernate_seconds", 49: "hibernated_at", 50: "hibernate_reason", 51: "hibernate_fallback_reason", 52: "labels", 53: "tailscale",
+			33: "operation_generation", 34: "source_selection", 35: "network_state", 36: "network_failure", 37: "error_code", 38: "network_policy", 39: "stop_reason", 40: "idle_stop_seconds", 41: "idle_stop_enforced", 43: "restarted_at", 44: "restart_cause", 45: "host", 46: "idle_suspend_seconds", 47: "suspended_at", 48: "idle_hibernate_seconds", 49: "hibernated_at", 50: "hibernate_reason", 51: "hibernate_fallback_reason", 52: "labels", 53: "tailscale", 54: "visibility",
 		})
 		if environmentCoverageErr != nil {
 			return
@@ -1392,7 +1427,7 @@ func ensureEnvironmentConverterCoverage() error {
 			// It offers no placement on a host, which is a preview (#3609), and sends no
 			// request ID, so placement (34) and request_id (35) stay unset too.
 			// Managed Tailscale attachment (#5741) is not exposed on the Go SDK yet, so tailscale (40) stays unset.
-			1: "org_id", 2: "preset_id", 3: "name", 7: "ttl_seconds", 24: "isolation_tier", 25: "project_spec", 26: "expected_profile_revision", 27: "confirm_personal_credentials", 28: "confirm_personal_secrets", 29: "omit_application_previews", 30: "network", 31: "source_snapshot_id", 32: "organization", 33: "network_policy", 34: "placement", 35: "request_id", 36: "idle_stop_seconds", 37: "idle_suspend_seconds", 38: "idle_hibernate_seconds", 39: "labels", 40: "tailscale",
+			1: "org_id", 2: "preset_id", 3: "name", 7: "ttl_seconds", 24: "isolation_tier", 25: "project_spec", 26: "expected_profile_revision", 27: "confirm_personal_credentials", 28: "confirm_personal_secrets", 29: "omit_application_previews", 30: "network", 31: "source_snapshot_id", 32: "organization", 33: "network_policy", 34: "placement", 35: "request_id", 36: "idle_stop_seconds", 37: "idle_suspend_seconds", 38: "idle_hibernate_seconds", 39: "labels", 40: "tailscale", 41: "visibility",
 		})
 		if environmentCoverageErr != nil {
 			return

@@ -606,6 +606,9 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) environment_id: &'a str,
     pub(crate) editor: Option<crate::view::EnvironmentSourcesEditView>,
+    pub(crate) visibility: &'a str,
+    pub(crate) can_edit_visibility: bool,
+    pub(crate) has_personal_sources: bool,
     pub(crate) network_selection: &'a str,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,
@@ -622,6 +625,26 @@ impl SandboxSettingsTemplate<'_> {
         match self.tailscale {
             Some(ts) => ts.summary_label(),
             None => "Off".to_owned(),
+        }
+    }
+
+    pub(crate) fn is_organization_visible(&self) -> bool {
+        self.visibility == "organization"
+    }
+
+    pub(crate) fn visibility_icon(&self) -> &'static str {
+        if self.is_organization_visible() {
+            "icon-eye"
+        } else {
+            "icon-eye-off"
+        }
+    }
+
+    pub(crate) fn visibility_summary(&self) -> String {
+        if self.is_organization_visible() {
+            format!("Organization · {}", self.organization.name)
+        } else {
+            "Private · Only you".to_owned()
         }
     }
 

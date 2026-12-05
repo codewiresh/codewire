@@ -97,6 +97,7 @@ pub(super) fn proto_environment(
             "gvisor" => proto::IsolationTier::Gvisor.into(),
             unexpected => return invalid_stored_value("environment isolation tier", unexpected),
         },
+        visibility: environment.visibility.to_proto().into(),
         ..Default::default()
     })
 }
@@ -205,6 +206,7 @@ mod tests {
             network_policy: None,
             tailscale: None,
             labels: Default::default(),
+            visibility: Default::default(),
             ports: Vec::new(),
             isolation_tier: "standard".into(),
         }

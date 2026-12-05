@@ -222,6 +222,7 @@ func TestEnvironmentConvertersGolden(t *testing.T) {
 			Credentials: &codewirev1.ProjectCredentialBinding{Profile: "platform:id:profile-one"}, ProfileRevision: &profileRevision,
 		},
 		IsolationTier: codewirev1.IsolationTier_ISOLATION_TIER_CONFIDENTIAL,
+		Visibility:    codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_ORGANIZATION,
 		Ports: []*codewirev1.Port{{
 			Id: "port_1", EnvironmentId: "env_1", Port: 3000, Label: "web", Access: codewirev1.PortAccess_PORT_ACCESS_PUBLIC,
 			PreviewUrl: testStringPointer("https://preview.example.test"), CreatedAt: timestamppb.New(time.Date(2026, 3, 1, 0, 6, 0, 0, time.UTC)),
@@ -247,7 +248,8 @@ func TestEnvironmentConvertersGolden(t *testing.T) {
 			Credentials: &ProjectCredentialBinding{Profile: "platform:id:profile-one"}, ProfileRevision: &profileRevision,
 		},
 		TotalRunningSeconds: 123, TtlSeconds: testInt64Pointer(3600), Type: "sandbox",
-		Labels: map[string]string{"team": "search"},
+		Labels:     map[string]string{"team": "search"},
+		Visibility: "organization",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("converted environment mismatch (-want +got):\nwant: %#v\n got: %#v", want, got)
@@ -255,6 +257,10 @@ func TestEnvironmentConvertersGolden(t *testing.T) {
 	invalidEnvironment := &codewirev1.Environment{IsolationTier: codewirev1.IsolationTier(-1)}
 	if _, err := fromProtoEnvironment(invalidEnvironment); err == nil {
 		t.Error("environment converter accepted an unknown isolation tier")
+	}
+	invalidVisibilityEnv := &codewirev1.Environment{Visibility: codewirev1.EnvironmentVisibility(-1)}
+	if _, err := fromProtoEnvironment(invalidVisibilityEnv); err == nil {
+		t.Error("environment converter accepted an unknown visibility")
 	}
 
 	file, err := fromProtoFileEntry(&codewirev1.FileEntry{
@@ -477,11 +483,12 @@ func TestCreateEnvironmentRequestPreservesOwnedNestedValues(t *testing.T) {
 	empty := ""
 	zero := int64(0)
 	confidential := "confidential"
+	organization := "organization"
 	destination := "/workspace/repo"
 	profileRevision := uint64(9_007_199_254_741_009)
 	platform := ProjectStoragePlacementPlatform
 	request, err := createEnvironmentRequest("org_1", CreateEnvironmentBody{
-		Name: &empty, PresetId: &empty, IsolationTier: &confidential, TtlSeconds: &zero, IdleStopSeconds: &zero, IdleSuspendSeconds: &zero,
+		Name: &empty, PresetId: &empty, IsolationTier: &confidential, Visibility: &organization, TtlSeconds: &zero, IdleStopSeconds: &zero, IdleSuspendSeconds: &zero,
 		ExpectedProfileRevision: &profileRevision, ConfirmPersonalCredentials: true, ConfirmPersonalSecrets: true,
 		ProjectSpec: ProjectSpec{
 			SchemaVersion: 1, WorkingDirectory: destination,
@@ -504,6 +511,9 @@ func TestCreateEnvironmentRequestPreservesOwnedNestedValues(t *testing.T) {
 	}
 	if request.GetIsolationTier() != codewirev1.IsolationTier_ISOLATION_TIER_CONFIDENTIAL {
 		t.Errorf("request changed isolation tier: %#v", request)
+	}
+	if request.GetVisibility() != codewirev1.EnvironmentVisibility_ENVIRONMENT_VISIBILITY_ORGANIZATION {
+		t.Errorf("request changed visibility: %#v", request)
 	}
 	if request.GetProjectSpec().GetAgents().GetTools()[0] != "codex" || request.GetProjectSpec().GetApplicationPorts()[0].GetPort() != 3000 || request.GetProjectSpec().GetRepositories()[0].GetSource() != "ssh://git@example.test/repo" || request.GetProjectSpec().GetRepositories()[0].GetDestination() != destination || len(request.GetProjectSpec().GetRepositories()[0].GetKnownHosts()) != 1 {
 		t.Errorf("request changed nested values: %#v", request)
@@ -528,6 +538,10 @@ func TestCreateEnvironmentRequestPreservesOwnedNestedValues(t *testing.T) {
 	invalidIsolation := "container"
 	if _, err := createEnvironmentRequest("org_1", CreateEnvironmentBody{IsolationTier: &invalidIsolation}); err == nil {
 		t.Error("create environment request accepted an unknown isolation tier")
+	}
+	invalidVisibility := "public"
+	if _, err := createEnvironmentRequest("org_1", CreateEnvironmentBody{Visibility: &invalidVisibility}); err == nil {
+		t.Error("create environment request accepted an unknown visibility")
 	}
 }
 

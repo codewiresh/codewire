@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
+from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, SetEnvironmentVisibilityRequest, SetEnvironmentVisibilityResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -120,6 +120,9 @@ class EnvironmentService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def retry_environment_setup(self, request: RetryEnvironmentSetupRequest, ctx: RequestContext[RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse]) -> RetryEnvironmentSetupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_environment_visibility(self, request: SetEnvironmentVisibilityRequest, ctx: RequestContext[SetEnvironmentVisibilityRequest, SetEnvironmentVisibilityResponse]) -> SetEnvironmentVisibilityResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def list_environment_access(self, request: ListEnvironmentAccessRequest, ctx: RequestContext[ListEnvironmentAccessRequest, ListEnvironmentAccessResponse]) -> ListEnvironmentAccessResponse:
@@ -443,6 +446,16 @@ class EnvironmentServiceASGIApplication(ConnectASGIApplication[EnvironmentServic
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.retry_environment_setup,
+                ),
+                "/codewire.v1.EnvironmentService/SetEnvironmentVisibility": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetEnvironmentVisibility",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=SetEnvironmentVisibilityRequest,
+                        output=SetEnvironmentVisibilityResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_environment_visibility,
                 ),
                 "/codewire.v1.EnvironmentService/ListEnvironmentAccess": Endpoint.unary(
                     method=MethodInfo(
@@ -1138,6 +1151,26 @@ class EnvironmentServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def set_environment_visibility(
+        self,
+        request: SetEnvironmentVisibilityRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetEnvironmentVisibilityResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetEnvironmentVisibility",
+                service_name="codewire.v1.EnvironmentService",
+                input=SetEnvironmentVisibilityRequest,
+                output=SetEnvironmentVisibilityResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def list_environment_access(
         self,
         request: ListEnvironmentAccessRequest,
@@ -1346,6 +1379,9 @@ class EnvironmentServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def retry_environment_setup(self, request: RetryEnvironmentSetupRequest, ctx: RequestContext[RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse]) -> RetryEnvironmentSetupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def set_environment_visibility(self, request: SetEnvironmentVisibilityRequest, ctx: RequestContext[SetEnvironmentVisibilityRequest, SetEnvironmentVisibilityResponse]) -> SetEnvironmentVisibilityResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def list_environment_access(self, request: ListEnvironmentAccessRequest, ctx: RequestContext[ListEnvironmentAccessRequest, ListEnvironmentAccessResponse]) -> ListEnvironmentAccessResponse:
@@ -1667,6 +1703,16 @@ class EnvironmentServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.retry_environment_setup,
+                ),
+                "/codewire.v1.EnvironmentService/SetEnvironmentVisibility": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetEnvironmentVisibility",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=SetEnvironmentVisibilityRequest,
+                        output=SetEnvironmentVisibilityResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_environment_visibility,
                 ),
                 "/codewire.v1.EnvironmentService/ListEnvironmentAccess": EndpointSync.unary(
                     method=MethodInfo(
@@ -2328,6 +2374,25 @@ class EnvironmentServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.EnvironmentService",
                 input=RetryEnvironmentSetupRequest,
                 output=RetryEnvironmentSetupResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_environment_visibility(
+        self,
+        request: SetEnvironmentVisibilityRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetEnvironmentVisibilityResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetEnvironmentVisibility",
+                service_name="codewire.v1.EnvironmentService",
+                input=SetEnvironmentVisibilityRequest,
+                output=SetEnvironmentVisibilityResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

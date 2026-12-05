@@ -220,3 +220,169 @@ async fn db_an_audit_notice_reaches_only_those_who_may_read_that_log() -> anyhow
     .await;
     db.finish(result).await
 }
+
+async fn channel_notice(
+    db: &TestDatabase,
+    channel: &str,
+    org_id: &str,
+    environment: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(channel)
+        .bind(format!("{org_id}:{environment}"))
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_sandbox_resize_and_session_notices_respect_visibility() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.organization("vis-live-org").await?;
+        for user in ["vis-alice", "vis-bob", "vis-carol"] {
+            db.user(user).await?;
+            member(&db, user, "vis-live-org").await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
+             VALUES ('vis-preset', 'vis-live-org', 'P', 'p', \
+               '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb); \
+             INSERT INTO environments (id, org_id, created_by, preset_id, name, type, state, \
+               desired_state, visibility, project_spec) VALUES \
+             ('vis-alice-priv', 'vis-live-org', 'vis-alice', 'vis-preset', 'priv', 'sandbox', \
+               'running', 'started', 'private', \
+               '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb), \
+             ('vis-alice-org', 'vis-live-org', 'vis-alice', 'vis-preset', 'org', 'sandbox', \
+               'running', 'started', 'organization', \
+               '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb); \
+             INSERT INTO environment_access (id, environment_id, user_id, permission, granted_by) \
+             VALUES ('vis-g-1', 'vis-alice-priv', 'vis-bob', 'viewer', 'vis-alice');",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let notifications =
+            LiveNotifications::new(MAX_WATCHES_PER_ACCOUNT, MAX_WATCHES_PER_PROCESS);
+        let mut probe = notifications.signals.subscribe();
+        let listener = spawn_live_listener(db.pool.clone(), notifications.clone());
+        loop {
+            match tokio::time::timeout(HANG, probe.recv()).await?? {
+                LiveSignal::Resync => break,
+                _ => continue,
+            }
+        }
+
+        let mut owner =
+            open_live_watch(&db.pool, &notifications, &session("fixture-admin")).await?;
+        let mut alice = open_live_watch(&db.pool, &notifications, &session("vis-alice")).await?;
+        let mut bob = open_live_watch(&db.pool, &notifications, &session("vis-bob")).await?;
+        let mut carol = open_live_watch(&db.pool, &notifications, &session("vis-carol")).await?;
+
+        for env in ["vis-alice-priv", "vis-alice-org"] {
+            for channel in [
+                ENVIRONMENT_CHANGES_CHANNEL,
+                RESIZE_CHANGES_CHANNEL,
+                AUDIT_CHANGES_CHANNEL,
+                SESSION_CHANGES_CHANNEL,
+            ] {
+                channel_notice(&db, channel, "vis-live-org", env).await?;
+            }
+        }
+        notify(&db, "vis-live-org").await?;
+
+        let sandbox = |env: &str| LiveEvent::Sandbox {
+            org: "vis-live-org".into(),
+            environment: env.into(),
+        };
+        let resize = |env: &str| LiveEvent::Resize {
+            org: "vis-live-org".into(),
+            environment: env.into(),
+        };
+        let audit = |env: &str| LiveEvent::Audit {
+            org: "vis-live-org".into(),
+            environment: env.into(),
+        };
+        let sess = |env: &str| LiveEvent::Session {
+            org: "vis-live-org".into(),
+            environment: env.into(),
+        };
+        let credit = LiveEvent::Credit {
+            org: "vis-live-org".into(),
+        };
+
+        // Org owner sees Sandbox/Resize/Audit for Alice's private Sandbox,
+        // NOT Session for Alice's private Sandbox, and all four for the org Sandbox.
+        for expected in [
+            sandbox("vis-alice-priv"),
+            resize("vis-alice-priv"),
+            audit("vis-alice-priv"),
+            sandbox("vis-alice-org"),
+            resize("vis-alice-org"),
+            audit("vis-alice-org"),
+            sess("vis-alice-org"),
+            credit.clone(),
+        ] {
+            anyhow::ensure!(
+                next_change(&mut owner).await? == expected,
+                "owner expected {expected:?}"
+            );
+        }
+
+        // Creator Alice receives every notice for both of her Sandboxes.
+        for expected in [
+            sandbox("vis-alice-priv"),
+            resize("vis-alice-priv"),
+            audit("vis-alice-priv"),
+            sess("vis-alice-priv"),
+            sandbox("vis-alice-org"),
+            resize("vis-alice-org"),
+            audit("vis-alice-org"),
+            sess("vis-alice-org"),
+            credit.clone(),
+        ] {
+            anyhow::ensure!(
+                next_change(&mut alice).await? == expected,
+                "creator expected {expected:?}"
+            );
+        }
+
+        // Bob (viewer grant on Alice's private Sandbox) receives Sandbox/Resize
+        // for the private Sandbox (NOT Audit/Session) and all four for the org Sandbox.
+        for expected in [
+            sandbox("vis-alice-priv"),
+            resize("vis-alice-priv"),
+            sandbox("vis-alice-org"),
+            resize("vis-alice-org"),
+            audit("vis-alice-org"),
+            sess("vis-alice-org"),
+            credit.clone(),
+        ] {
+            anyhow::ensure!(
+                next_change(&mut bob).await? == expected,
+                "viewer-granted member expected {expected:?}"
+            );
+        }
+
+        // Carol (plain org member) NEVER receives any notice for Alice's private
+        // Sandbox, and receives all four for the organization-visible Sandbox.
+        for expected in [
+            sandbox("vis-alice-org"),
+            resize("vis-alice-org"),
+            audit("vis-alice-org"),
+            sess("vis-alice-org"),
+            credit.clone(),
+        ] {
+            anyhow::ensure!(
+                next_change(&mut carol).await? == expected,
+                "plain member expected {expected:?}"
+            );
+        }
+
+        listener.abort();
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

@@ -94,6 +94,8 @@ export interface EnvironmentPort {
 
 export type IsolationTier = "standard" | "gvisor" | "confidential";
 
+export type EnvironmentVisibility = "private" | "organization";
+
 export interface EnvironmentData {
   cpu_millicores: number;
   created_at: string;
@@ -126,6 +128,8 @@ export interface EnvironmentData {
   /** Set when a start of a hibernated environment had to fall back to a cold disk boot. */
   hibernate_fallback_reason?: string | null;
   isolation_tier: IsolationTier;
+  /** Who in the organization can use this Sandbox: `private` or `organization`. */
+  visibility: EnvironmentVisibility;
   memory_mb: number;
   name?: string | null;
   network?: string | null;
@@ -250,6 +254,7 @@ export interface CreateEnvironmentRequest {
   preset_id?: string | null;
   ttl_seconds?: number | null;
   isolation_tier?: IsolationTier;
+  visibility?: EnvironmentVisibility;
   project_spec: ProjectSpec;
   expected_profile_revision?: bigint;
   confirm_personal_credentials?: boolean;

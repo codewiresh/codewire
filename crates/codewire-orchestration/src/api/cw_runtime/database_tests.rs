@@ -1345,7 +1345,7 @@ database_case!(
             tokio::spawn(async move { journal.admit_facts(facts, user, request, None).await });
         wait_blocked_query(
             &f.pool,
-            "SELECT org_id,created_by,isolation_tier FROM environments",
+            "SELECT org_id, created_by, isolation_tier, visibility FROM environments",
             blocker,
         )
         .await?;

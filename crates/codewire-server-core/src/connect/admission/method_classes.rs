@@ -137,6 +137,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.EnvironmentService/SetEnvironmentIdleSuspend", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/SetEnvironmentIdleHibernate", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/SetEnvironmentStartupScript", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/SetEnvironmentVisibility", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/GetEnvironmentTrustReport", EveryKey),
     ("/codewire.v1.EnvironmentService/GetEnvironmentHostKey", EveryKey),
     ("/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus", EveryKey),

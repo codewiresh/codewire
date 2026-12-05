@@ -39,6 +39,7 @@ from codewire.v1.environment_pb2 import (
     SuspendEnvironmentRequest,
     UpdateEnvironmentLabelsRequest,
     UpdateEnvironmentSourcesRequest,
+    EnvironmentVisibility,
     IsolationTier,
 )
 from codewire.v1.port_connect import PortServiceClientSync
@@ -77,6 +78,16 @@ def _isolation_tier(value: str | None) -> int:
     raise ValueError("codewire: isolation_tier must be standard, gvisor, or confidential")
 
 
+def _environment_visibility(value: str | None) -> int:
+    if value is None or value == "":
+        return EnvironmentVisibility.ENVIRONMENT_VISIBILITY_UNSPECIFIED
+    if value == "private":
+        return EnvironmentVisibility.ENVIRONMENT_VISIBILITY_PRIVATE
+    if value == "organization":
+        return EnvironmentVisibility.ENVIRONMENT_VISIBILITY_ORGANIZATION
+    raise ValueError("codewire: visibility must be private or organization")
+
+
 class Environments:
     def __init__(self, context: ConnectContext):
         self._context = context
@@ -91,6 +102,7 @@ class Environments:
         name: str | None = None,
         ttl_seconds: int | None = None,
         isolation_tier: str | None = None,
+        visibility: str | None = None,
         expected_profile_revision: int | None = None,
         confirm_personal_credentials: bool = False,
         confirm_personal_secrets: bool = False,
@@ -107,6 +119,7 @@ class Environments:
         request = CreateEnvironmentRequest(
             org_id=self._context.resolve_org_id(),
             isolation_tier=_isolation_tier(isolation_tier),
+            visibility=_environment_visibility(visibility),
             confirm_personal_credentials=explicit_bool(
                 confirm_personal_credentials, "confirm_personal_credentials"
             ),

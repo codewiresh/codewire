@@ -58,6 +58,8 @@ pub enum Revocation {
     Membership,
     /// The stream's organization started to be deleted.
     Organization,
+    /// The stream's environment moved from `organization` visibility to `private`.
+    EnvironmentVisibility,
 }
 
 impl Revocation {
@@ -71,6 +73,7 @@ impl Revocation {
             "user_token" => Self::UserToken,
             "membership" => Self::Membership,
             "organization" => Self::Organization,
+            "environment_visibility" => Self::EnvironmentVisibility,
             _ => return None,
         })
     }
@@ -86,6 +89,7 @@ impl Revocation {
             Self::UserToken => "user_token",
             Self::Membership => "membership",
             Self::Organization => "organization",
+            Self::EnvironmentVisibility => "environment_visibility",
         }
     }
 }
@@ -115,6 +119,7 @@ pub struct Admitted {
     user_id: String,
     credential: AdmittedCredential,
     organization: Option<String>,
+    environment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +150,7 @@ impl Admitted {
                 session_id: session_id.into(),
             },
             organization: None,
+            environment: None,
         }
     }
 
@@ -182,6 +188,7 @@ impl Admitted {
             user_id: user.user_id.clone(),
             credential,
             organization: None,
+            environment: None,
         })
     }
 
@@ -194,12 +201,24 @@ impl Admitted {
         self
     }
 
+    /// The stream attaches to `environment_id`, so non-creator streams also end
+    /// if the environment's visibility switches from `organization` to `private`.
+    #[must_use]
+    pub fn in_environment(mut self, environment_id: impl Into<String>) -> Self {
+        self.environment = Some(environment_id.into());
+        self
+    }
+
     pub fn user_id(&self) -> &str {
         &self.user_id
     }
 
     pub fn organization(&self) -> Option<&str> {
         self.organization.as_deref()
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
     }
 
     /// Whether `other` names the same user and credential. A request's
@@ -217,6 +236,9 @@ impl Admitted {
                 org_id: org_id.clone(),
             });
             keys.push(Authority::Organization(org_id.clone()));
+        }
+        if let Some(environment_id) = &self.environment {
+            keys.push(Authority::EnvironmentVisibility(environment_id.clone()));
         }
         keys
     }
@@ -266,6 +288,7 @@ enum Authority {
     UserToken(String),
     Membership { user_id: String, org_id: String },
     Organization(String),
+    EnvironmentVisibility(String),
 }
 
 /// A `pg_current_snapshot()`: which transactions had committed when it was
@@ -405,6 +428,7 @@ struct Registry {
 }
 
 struct Entry {
+    user_id: String,
     keys: Vec<Authority>,
     snapshot: Snapshot,
     revoked: watch::Sender<Option<Revocation>>,
@@ -447,6 +471,7 @@ impl Drop for Watch {
 impl Registry {
     fn insert(
         &mut self,
+        user_id: String,
         keys: Vec<Authority>,
         snapshot: Snapshot,
     ) -> (u64, watch::Receiver<Option<Revocation>>) {
@@ -459,6 +484,7 @@ impl Registry {
         self.entries.insert(
             id,
             Entry {
+                user_id,
                 keys,
                 snapshot,
                 revoked,
@@ -487,6 +513,9 @@ impl Registry {
         };
         for entry in ids.iter().filter_map(|id| self.entries.get(id)) {
             if entry.snapshot.sees(row.xact) {
+                continue;
+            }
+            if row.exempt_user_id.as_deref() == Some(entry.user_id.as_str()) {
                 continue;
             }
             entry.revoked.send_if_modified(|revoked| {
@@ -577,7 +606,7 @@ impl Fence {
             .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(admitted.keys(), snapshot);
+            .insert(admitted.user_id.clone(), admitted.keys(), snapshot);
         Watch {
             registry: Arc::clone(&self.registry),
             id,
@@ -689,6 +718,7 @@ struct LogEntry {
     key: Authority,
     revocation: Revocation,
     xact: u64,
+    exempt_user_id: Option<String>,
 }
 
 impl LogRow {
@@ -699,6 +729,7 @@ impl LogRow {
             return None;
         };
         let id = self.credential_id.clone();
+        let mut exempt_user_id = None;
         let key = match revocation {
             Revocation::User => Authority::User(id),
             Revocation::Session => Authority::Session(id),
@@ -723,11 +754,16 @@ impl LogRow {
                     Authority::Organization(org_id)
                 }
             }
+            Revocation::EnvironmentVisibility => {
+                exempt_user_id = Some(self.user_id.clone());
+                Authority::EnvironmentVisibility(id)
+            }
         };
         Some(LogEntry {
             key,
             revocation,
             xact,
+            exempt_user_id,
         })
     }
 }

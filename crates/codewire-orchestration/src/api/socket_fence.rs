@@ -132,9 +132,13 @@ impl SocketAdmission {
                 }
             }
         };
-        // The re-read compares the credential alone, so the organization
-        // joins only the registration.
+        // The re-read compares the credential alone, so the organization and
+        // environment join only the registration.
         let fenced = admitted.clone().in_organization(org_id);
+        let fenced = match site.environment_id.as_deref() {
+            Some(environment_id) => fenced.in_environment(environment_id),
+            None => fenced,
+        };
         let watch = fence
             .admit(pool, &fenced, recheck)
             .await

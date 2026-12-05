@@ -98,6 +98,8 @@ pub(crate) struct Selections {
     disk: String,
     ttl: String,
     isolation_tier: String,
+    #[serde(default)]
+    visibility: String,
     ports: Vec<Preview>,
     secret_project: String,
     credential_profile: String,
@@ -186,6 +188,11 @@ impl SelectionDraft {
         // A draft saved without its own lifetime follows the restored preset.
         form.follow_preset_ttl();
         form.isolation_tier.clone_from(&selections.isolation_tier);
+        form.visibility = if selections.visibility == "organization" {
+            "organization".to_owned()
+        } else {
+            "private".to_owned()
+        };
         form.app_ports = selections
             .ports
             .iter()
@@ -231,6 +238,7 @@ impl Selections {
                 self.isolation_tier.as_str(),
                 "standard" | "confidential" | "gvisor"
             )
+            || !matches!(self.visibility.as_str(), "" | "private" | "organization")
             || self.ports.len() > 16
             || self.ports.iter().any(|port| {
                 !number(&port.port, 1, 65_535)

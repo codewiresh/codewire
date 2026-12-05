@@ -18,11 +18,13 @@ class IdentityGroupUserReason(int, metaclass=_enum_type_wrapper.EnumTypeWrapper)
     IDENTITY_GROUP_USER_REASON_OWNER_GRANT: _ClassVar[IdentityGroupUserReason]
     IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT: _ClassVar[IdentityGroupUserReason]
     IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN: _ClassVar[IdentityGroupUserReason]
+    IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER: _ClassVar[IdentityGroupUserReason]
 IDENTITY_GROUP_USER_REASON_UNSPECIFIED: IdentityGroupUserReason
 IDENTITY_GROUP_USER_REASON_CREATOR: IdentityGroupUserReason
 IDENTITY_GROUP_USER_REASON_OWNER_GRANT: IdentityGroupUserReason
 IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT: IdentityGroupUserReason
 IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN: IdentityGroupUserReason
+IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER: IdentityGroupUserReason
 
 class EnvironmentIdentityGroups(_message.Message):
     __slots__ = ("environment_id", "groups", "version", "updated_at")

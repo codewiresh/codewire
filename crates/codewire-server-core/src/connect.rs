@@ -1147,7 +1147,9 @@ fn normalize_method_path(path: String) -> String {
 mod admission;
 mod sandbox;
 
-pub use admission::{AdmissionRecheck, admit_stream, require_key_permission};
+pub use admission::{
+    AdmissionRecheck, admit_environment_stream, admit_stream, require_key_permission,
+};
 pub use sandbox::{
     AuthenticatedCaller, auth_caller, require_sandbox_capability, sandbox_permission_denied,
     sandbox_principal,

@@ -38,6 +38,7 @@ import {
   EnvironmentHostSchema,
   EnvironmentSchema,
   EnvironmentState,
+  EnvironmentVisibility as ProtoEnvironmentVisibility,
   IsolationTier as ProtoIsolationTier,
   ListEnvironmentsRequestSchema,
   NetworkAttachmentFailure as ProtoNetworkAttachmentFailure,
@@ -101,6 +102,7 @@ import type {
   EnvironmentSourcesUpdate,
   EnvironmentResizeOperation,
   EnvironmentPort,
+  EnvironmentVisibility,
   ExecRequest,
   ExecResult,
   FileEntry,
@@ -332,6 +334,33 @@ function toProtoIsolationTier(value: IsolationTier | undefined): ProtoIsolationT
       return ProtoIsolationTier.GVISOR;
     default:
       throw new Error("codewire: isolation_tier must be standard, gvisor, or confidential");
+  }
+}
+
+function mapEnvironmentVisibility(value: ProtoEnvironmentVisibility): EnvironmentVisibility {
+  switch (value) {
+    case ProtoEnvironmentVisibility.UNSPECIFIED:
+    case ProtoEnvironmentVisibility.PRIVATE:
+      return "private";
+    case ProtoEnvironmentVisibility.ORGANIZATION:
+      return "organization";
+    default:
+      throw new Error(`codewire: unknown environment visibility ${value}`);
+  }
+}
+
+function toProtoEnvironmentVisibility(
+  value: EnvironmentVisibility | undefined,
+): ProtoEnvironmentVisibility {
+  switch (value) {
+    case undefined:
+      return ProtoEnvironmentVisibility.UNSPECIFIED;
+    case "private":
+      return ProtoEnvironmentVisibility.PRIVATE;
+    case "organization":
+      return ProtoEnvironmentVisibility.ORGANIZATION;
+    default:
+      throw new Error("codewire: visibility must be private or organization");
   }
 }
 
@@ -787,6 +816,7 @@ export function fromProtoEnvironment(value: ProtoEnvironment): EnvironmentData {
     hibernate_reason: optionalString(value.hibernateReason),
     hibernate_fallback_reason: optionalString(value.hibernateFallbackReason),
     isolation_tier: mapIsolationTier(value.isolationTier),
+    visibility: mapEnvironmentVisibility(value.visibility),
     memory_mb: value.memoryMb,
     name: optionalString(value.name),
     network: optionalString(value.network),
@@ -1159,6 +1189,7 @@ export function toProtoCreateEnvironmentRequest(
     name: body.name ?? undefined,
     ttlSeconds: int32("ttl_seconds", body.ttl_seconds),
     isolationTier: toProtoIsolationTier(body.isolation_tier),
+    visibility: toProtoEnvironmentVisibility(body.visibility),
     projectSpec,
     expectedProfileRevision: uint64(
       "expected_profile_revision",
@@ -1365,7 +1396,7 @@ export function assertRuntimeConverterCoverage(): void {
   ]));
   assertDescriptorCoverage("environment", EnvironmentSchema.fields, new Map([
     // Managed Tailscale attachment (#5741) is not exposed on the TS SDK yet.
-    [1, "id"], [2, "org_id"], [3, "created_by"], [4, "preset_id"], [5, "type"], [6, "name"], [7, "state"], [8, "desired_state"], [9, "error_reason"], [10, "recoverable"], [11, "state_changed_at"], [12, "retry_count"], [13, "setup_phase"], [14, "setup_complete"], [15, "setup_error"], [16, "ttl_seconds"], [17, "shutdown_at"], [18, "cpu_millicores"], [19, "memory_mb"], [20, "disk_gb"], [21, "total_running_seconds"], [22, "created_at"], [23, "started_at"], [24, "stopped_at"], [25, "destroyed_at"], [26, "protected"], [27, "deletion_requested_at"], [28, "deletion_grace_until"], [29, "preset_name"], [30, "network"], [31, "ports"], [32, "isolation_tier"], [33, "operation_generation"], [34, "source_selection"], [35, "network_state"], [36, "network_failure"], [37, "error_code"], [38, "network_policy"], [39, "stop_reason"], [40, "idle_stop_seconds"], [41, "idle_stop_enforced"], [43, "restarted_at"], [44, "restart_cause"], [45, "host"], [46, "idle_suspend_seconds"], [47, "suspended_at"], [48, "idle_hibernate_seconds"], [49, "hibernated_at"], [50, "hibernate_reason"], [51, "hibernate_fallback_reason"], [52, "labels"], [53, "tailscale"],
+    [1, "id"], [2, "org_id"], [3, "created_by"], [4, "preset_id"], [5, "type"], [6, "name"], [7, "state"], [8, "desired_state"], [9, "error_reason"], [10, "recoverable"], [11, "state_changed_at"], [12, "retry_count"], [13, "setup_phase"], [14, "setup_complete"], [15, "setup_error"], [16, "ttl_seconds"], [17, "shutdown_at"], [18, "cpu_millicores"], [19, "memory_mb"], [20, "disk_gb"], [21, "total_running_seconds"], [22, "created_at"], [23, "started_at"], [24, "stopped_at"], [25, "destroyed_at"], [26, "protected"], [27, "deletion_requested_at"], [28, "deletion_grace_until"], [29, "preset_name"], [30, "network"], [31, "ports"], [32, "isolation_tier"], [33, "operation_generation"], [34, "source_selection"], [35, "network_state"], [36, "network_failure"], [37, "error_code"], [38, "network_policy"], [39, "stop_reason"], [40, "idle_stop_seconds"], [41, "idle_stop_enforced"], [43, "restarted_at"], [44, "restart_cause"], [45, "host"], [46, "idle_suspend_seconds"], [47, "suspended_at"], [48, "idle_hibernate_seconds"], [49, "hibernated_at"], [50, "hibernate_reason"], [51, "hibernate_fallback_reason"], [52, "labels"], [53, "tailscale"], [54, "visibility"],
   ]));
   assertDescriptorCoverage("environment host", EnvironmentHostSchema.fields, new Map([
     [1, "id"], [2, "name"],
@@ -1375,7 +1406,7 @@ export function assertRuntimeConverterCoverage(): void {
     // It offers no placement on a host, which is a preview (#3609), and sends
     // no request ID, so placement (34) and request_id (35) stay unset too.
     // Managed Tailscale attachment (#5741) is not exposed on the TS SDK yet.
-    [1, "org_id"], [2, "preset_id"], [3, "name"], [7, "ttl_seconds"], [24, "isolation_tier"], [25, "project_spec"], [26, "expected_profile_revision"], [27, "confirm_personal_credentials"], [28, "confirm_personal_secrets"], [29, "omit_application_previews"], [30, "network"], [31, "source_snapshot_id"], [32, "organization"], [33, "network_policy"], [34, "placement"], [35, "request_id"], [36, "idle_stop_seconds"], [37, "idle_suspend_seconds"], [38, "idle_hibernate_seconds"], [39, "labels"], [40, "tailscale"],
+    [1, "org_id"], [2, "preset_id"], [3, "name"], [7, "ttl_seconds"], [24, "isolation_tier"], [25, "project_spec"], [26, "expected_profile_revision"], [27, "confirm_personal_credentials"], [28, "confirm_personal_secrets"], [29, "omit_application_previews"], [30, "network"], [31, "source_snapshot_id"], [32, "organization"], [33, "network_policy"], [34, "placement"], [35, "request_id"], [36, "idle_stop_seconds"], [37, "idle_suspend_seconds"], [38, "idle_hibernate_seconds"], [39, "labels"], [40, "tailscale"], [41, "visibility"],
   ]));
   assertDescriptorCoverage("list environments request", ListEnvironmentsRequestSchema.fields, new Map([
     // The SDK reads every page itself and never asks for destroyed environments

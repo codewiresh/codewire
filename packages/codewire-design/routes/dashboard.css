@@ -121,6 +121,8 @@
 .cw-rail-dot[data-tone="danger"] { background: var(--destructive); }
 /* Legacy rail-state support for fixtures that still render region text. */
 .cw-rail-state { color: var(--fg-tertiary); font-family: var(--font-sans); font-size: var(--text-micro); line-height: var(--leading-tight); transition: opacity 120ms ease; }
+.cw-rail-visibility { display: inline-grid; place-items: center; color: var(--fg-tertiary); }
+.cw-rail-visibility > .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 .cw-rail-sandbox-head:is(:hover, :has(:focus-visible), [data-menu-open="true"]) .cw-rail-name,
 .cw-rail-item[data-menu-open="true"] > .cw-rail-sandbox-head .cw-rail-name { text-overflow: clip; -webkit-mask-image: var(--fade-inline-end); mask-image: var(--fade-inline-end); }
 .cw-rail-sandbox-head:is(:hover, :has(:focus-visible), [data-menu-open="true"]) :is(.cw-rail-meta, .cw-rail-state),

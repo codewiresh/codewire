@@ -99,6 +99,8 @@ pub struct CreateEnvironmentBody {
     pub tailscale: Option<super::tailscale_connections::CreateEnvironmentTailscaleInput>,
     /// Its labels. A create from a snapshot takes only these.
     pub labels: super::environment_labels::Labels,
+    /// Sandbox visibility (`private` by default, or `organization`).
+    pub visibility: super::environments::EnvironmentVisibility,
 }
 
 /// Mirrors `api.Preset` (the slice the create flow consumes; the full
@@ -842,10 +844,10 @@ async fn insert_environment(
              shutdown_at, project_spec, source_snapshot_id,
              runtime_backend, host_id, create_request_id, idle_stop_seconds,
              systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-             labels)
+             labels, visibility)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
              CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
          RETURNING id"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
@@ -911,6 +913,7 @@ async fn insert_environment(
         .bind(idle_suspend_seconds)
         .bind(idle_hibernate_seconds)
         .bind(sqlx::types::Json(&p.body.labels))
+        .bind(p.body.visibility.as_str())
         .fetch_one(&mut *transaction)
         .await
         .map_err(insert_refused)?;

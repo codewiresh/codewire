@@ -40,7 +40,7 @@ impl Destroyed<'_> {
 }
 
 async fn listed(fixture: &LeaseFixture, q: ListEnvironmentsQuery) -> Vec<String> {
-    let mut ids: Vec<String> = list_environment_rows(&fixture.pool, &fixture.id, &q)
+    let mut ids: Vec<String> = list_environment_rows(&fixture.pool, &fixture.id, None, &q)
         .await
         .unwrap()
         .into_iter()
@@ -122,7 +122,7 @@ async fn db_a_failed_create_is_listed_for_a_day_and_only_on_request() {
     wanted.sort();
     assert_eq!(listed(&fixture, query(true)).await, wanted);
 
-    let failed = list_environment_rows(&fixture.pool, &fixture.id, &query(true))
+    let failed = list_environment_rows(&fixture.pool, &fixture.id, None, &query(true))
         .await
         .unwrap()
         .into_iter()

@@ -75,6 +75,11 @@ pub(super) async fn page(
         crate::billing_banner::price_sandbox(facts, &mut environment);
     }
     super::environments::apply_confidential_visibility(&state, &mut environment);
+    super::environments::apply_sandbox_visibility_presentation(
+        &identity.id,
+        organization.can_admin,
+        &mut environment,
+    );
     environment_connect::hydrate_bound_sources(&state, cookie, &organization.id, &mut environment)
         .await;
     let websocket_origin =
@@ -262,6 +267,9 @@ mod tests {
                    hibernated: bool| {
             crate::view::EnvironmentRow {
                 id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
+                created_by: "synthetic-account".into(),
+                visibility: "private",
+                lifecycle_only: false,
                 name: "demo".into(),
                 state,
                 state_tone: "neutral",
@@ -393,7 +401,7 @@ mod tests {
         assert!(template.contains("href=\"{{ page.list_context.detail_url(organization.slug, page.environment.id) }}\" data-sandbox-observation-reload"));
         assert!(!template.contains("cw-action-menu--danger"));
         assert!(
-            template.contains("{% if page.environment.confidential_actions_allowed %}<noscript>")
+            template.contains("{% if page.environment.interactive_actions_allowed() %}<noscript>")
         );
         assert!(template.contains("href=\"{{ organization.environments_url }}?ports={{ page.environment.id }}\">Manage Ports</a>"));
         assert_eq!(template.matches("data-terminal-root ").count(), 1);

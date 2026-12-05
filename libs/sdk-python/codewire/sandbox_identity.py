@@ -27,7 +27,14 @@ class EnvironmentIdentityGroups(TypedDict):
 
 
 # "unknown" is a reason this SDK does not know yet; it never fails a read.
-GroupUserReason = Literal["creator", "owner_grant", "operator_grant", "organization_admin", "unknown"]
+GroupUserReason = Literal[
+    "creator",
+    "owner_grant",
+    "operator_grant",
+    "organization_admin",
+    "organization_member",
+    "unknown",
+]
 
 
 class IdentityGroupUser(TypedDict):
@@ -69,6 +76,7 @@ _REASONS: dict[int, GroupUserReason] = {
     pb.IDENTITY_GROUP_USER_REASON_OWNER_GRANT: "owner_grant",
     pb.IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT: "operator_grant",
     pb.IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN: "organization_admin",
+    pb.IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER: "organization_member",
 }
 
 

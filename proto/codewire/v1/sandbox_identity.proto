@@ -102,8 +102,10 @@ enum IdentityGroupUserReason {
   IDENTITY_GROUP_USER_REASON_OWNER_GRANT = 2;
   // They were granted `operator` on it.
   IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT = 3;
-  // They are an owner or admin of the organization.
+  // They are an owner or admin of the organization (on an organization-visible Sandbox).
   IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN = 4;
+  // The Sandbox has organization visibility, so every organization member can run code in it.
+  IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER = 5;
 }
 
 // A member who can run code in a Sandbox, and so use its groups.

@@ -53,8 +53,13 @@ pub(crate) async fn fenced_stream(
     org_id: &str,
     environment_id: &str,
 ) -> Result<codewire_daemon_bridge::drain::EndSignal, connectrpc::ConnectError> {
-    let (admitted, watch) =
-        codewire_server_core::connect::admit_stream(ctx, &state.revocation, Some(org_id)).await?;
+    let (admitted, watch) = codewire_server_core::connect::admit_environment_stream(
+        ctx,
+        &state.revocation,
+        org_id,
+        environment_id,
+    )
+    .await?;
     Ok(watch.into_connect_end(
         state.pool.clone(),
         admitted,

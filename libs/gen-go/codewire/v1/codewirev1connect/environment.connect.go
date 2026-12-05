@@ -120,6 +120,9 @@ const (
 	// EnvironmentServiceRetryEnvironmentSetupProcedure is the fully-qualified name of the
 	// EnvironmentService's RetryEnvironmentSetup RPC.
 	EnvironmentServiceRetryEnvironmentSetupProcedure = "/codewire.v1.EnvironmentService/RetryEnvironmentSetup"
+	// EnvironmentServiceSetEnvironmentVisibilityProcedure is the fully-qualified name of the
+	// EnvironmentService's SetEnvironmentVisibility RPC.
+	EnvironmentServiceSetEnvironmentVisibilityProcedure = "/codewire.v1.EnvironmentService/SetEnvironmentVisibility"
 	// EnvironmentServiceListEnvironmentAccessProcedure is the fully-qualified name of the
 	// EnvironmentService's ListEnvironmentAccess RPC.
 	EnvironmentServiceListEnvironmentAccessProcedure = "/codewire.v1.EnvironmentService/ListEnvironmentAccess"
@@ -204,6 +207,9 @@ type EnvironmentServiceClient interface {
 	// Runs a running Sandbox's failed project setup again, from the step it
 	// failed at; steps that completed are not run again (#4767).
 	RetryEnvironmentSetup(context.Context, *connect.Request[v1.RetryEnvironmentSetupRequest]) (*connect.Response[v1.RetryEnvironmentSetupResponse], error)
+	// Changes who in the organization can see and use a Sandbox. Switching from
+	// ORGANIZATION to PRIVATE ends active non-creator streams on it.
+	SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error)
 	ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error)
 	GrantEnvironmentAccess(context.Context, *connect.Request[v1.GrantEnvironmentAccessRequest]) (*connect.Response[v1.GrantEnvironmentAccessResponse], error)
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
@@ -408,6 +414,12 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(environmentServiceMethods.ByName("RetryEnvironmentSetup")),
 			connect.WithClientOptions(opts...),
 		),
+		setEnvironmentVisibility: connect.NewClient[v1.SetEnvironmentVisibilityRequest, v1.SetEnvironmentVisibilityResponse](
+			httpClient,
+			baseURL+EnvironmentServiceSetEnvironmentVisibilityProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentVisibility")),
+			connect.WithClientOptions(opts...),
+		),
 		listEnvironmentAccess: connect.NewClient[v1.ListEnvironmentAccessRequest, v1.ListEnvironmentAccessResponse](
 			httpClient,
 			baseURL+EnvironmentServiceListEnvironmentAccessProcedure,
@@ -481,6 +493,7 @@ type environmentServiceClient struct {
 	streamEnvironmentDaemonLogs   *connect.Client[v1.StreamEnvironmentDaemonLogsRequest, v1.StreamEnvironmentDaemonLogsResponse]
 	repairEnvironmentDaemon       *connect.Client[v1.RepairEnvironmentDaemonRequest, v1.RepairEnvironmentDaemonResponse]
 	retryEnvironmentSetup         *connect.Client[v1.RetryEnvironmentSetupRequest, v1.RetryEnvironmentSetupResponse]
+	setEnvironmentVisibility      *connect.Client[v1.SetEnvironmentVisibilityRequest, v1.SetEnvironmentVisibilityResponse]
 	listEnvironmentAccess         *connect.Client[v1.ListEnvironmentAccessRequest, v1.ListEnvironmentAccessResponse]
 	grantEnvironmentAccess        *connect.Client[v1.GrantEnvironmentAccessRequest, v1.GrantEnvironmentAccessResponse]
 	revokeEnvironmentAccess       *connect.Client[v1.RevokeEnvironmentAccessRequest, v1.RevokeEnvironmentAccessResponse]
@@ -634,6 +647,11 @@ func (c *environmentServiceClient) RetryEnvironmentSetup(ctx context.Context, re
 	return c.retryEnvironmentSetup.CallUnary(ctx, req)
 }
 
+// SetEnvironmentVisibility calls codewire.v1.EnvironmentService.SetEnvironmentVisibility.
+func (c *environmentServiceClient) SetEnvironmentVisibility(ctx context.Context, req *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error) {
+	return c.setEnvironmentVisibility.CallUnary(ctx, req)
+}
+
 // ListEnvironmentAccess calls codewire.v1.EnvironmentService.ListEnvironmentAccess.
 func (c *environmentServiceClient) ListEnvironmentAccess(ctx context.Context, req *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error) {
 	return c.listEnvironmentAccess.CallUnary(ctx, req)
@@ -728,6 +746,9 @@ type EnvironmentServiceHandler interface {
 	// Runs a running Sandbox's failed project setup again, from the step it
 	// failed at; steps that completed are not run again (#4767).
 	RetryEnvironmentSetup(context.Context, *connect.Request[v1.RetryEnvironmentSetupRequest]) (*connect.Response[v1.RetryEnvironmentSetupResponse], error)
+	// Changes who in the organization can see and use a Sandbox. Switching from
+	// ORGANIZATION to PRIVATE ends active non-creator streams on it.
+	SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error)
 	ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error)
 	GrantEnvironmentAccess(context.Context, *connect.Request[v1.GrantEnvironmentAccessRequest]) (*connect.Response[v1.GrantEnvironmentAccessResponse], error)
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
@@ -928,6 +949,12 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		connect.WithSchema(environmentServiceMethods.ByName("RetryEnvironmentSetup")),
 		connect.WithHandlerOptions(opts...),
 	)
+	environmentServiceSetEnvironmentVisibilityHandler := connect.NewUnaryHandler(
+		EnvironmentServiceSetEnvironmentVisibilityProcedure,
+		svc.SetEnvironmentVisibility,
+		connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentVisibility")),
+		connect.WithHandlerOptions(opts...),
+	)
 	environmentServiceListEnvironmentAccessHandler := connect.NewUnaryHandler(
 		EnvironmentServiceListEnvironmentAccessProcedure,
 		svc.ListEnvironmentAccess,
@@ -1027,6 +1054,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceRepairEnvironmentDaemonHandler.ServeHTTP(w, r)
 		case EnvironmentServiceRetryEnvironmentSetupProcedure:
 			environmentServiceRetryEnvironmentSetupHandler.ServeHTTP(w, r)
+		case EnvironmentServiceSetEnvironmentVisibilityProcedure:
+			environmentServiceSetEnvironmentVisibilityHandler.ServeHTTP(w, r)
 		case EnvironmentServiceListEnvironmentAccessProcedure:
 			environmentServiceListEnvironmentAccessHandler.ServeHTTP(w, r)
 		case EnvironmentServiceGrantEnvironmentAccessProcedure:
@@ -1162,6 +1191,10 @@ func (UnimplementedEnvironmentServiceHandler) RepairEnvironmentDaemon(context.Co
 
 func (UnimplementedEnvironmentServiceHandler) RetryEnvironmentSetup(context.Context, *connect.Request[v1.RetryEnvironmentSetupRequest]) (*connect.Response[v1.RetryEnvironmentSetupResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.RetryEnvironmentSetup is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.SetEnvironmentVisibility is not implemented"))
 }
 
 func (UnimplementedEnvironmentServiceHandler) ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error) {

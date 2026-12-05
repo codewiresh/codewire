@@ -1818,6 +1818,15 @@ impl proto::EnvironmentService for SupervisorRpc {
         self.public_update_labels(request).await
     }
 
+    async fn set_environment_visibility(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::SetEnvironmentVisibilityRequest>,
+    ) -> ServiceResult<proto::SetEnvironmentVisibilityResponse> {
+        // Local VMs run on the owner's machine only; visibility is hosted-only.
+        unsupported()
+    }
+
     async fn get_environment_trust_report(
         &self,
         _ctx: RequestContext,

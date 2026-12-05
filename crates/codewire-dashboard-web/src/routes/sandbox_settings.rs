@@ -4,12 +4,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use codewire_proto::codewire::v1::UpdateEnvironmentNetworkPolicyRequest;
+use codewire_proto::codewire::v1::{EnvironmentVisibility, UpdateEnvironmentNetworkPolicyRequest};
 use connectrpc::ErrorCode;
 use serde::Deserialize;
 
 use super::{
-    environments::{apply_confidential_visibility, edit_sources_view},
+    environments::{
+        apply_confidential_visibility, apply_sandbox_visibility_presentation, edit_sources_view,
+    },
     organization_governance::{action_context, connect_page_error, get_context, mutation_redirect},
     terminal::{canonical_environment_id, terminal_path},
 };
@@ -35,7 +37,8 @@ pub(super) async fn fragment(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &path).await {
+    let (dashboard, organization, cookie) = match get_context(&state, &headers, &slug, &path).await
+    {
         Ok(context) => context,
         Err(response) => return response,
     };
@@ -51,9 +54,17 @@ pub(super) async fn fragment(
         Err(error) => return connect_page_error(error, &path, &headers),
     };
     apply_confidential_visibility(&state, &mut environment);
-    if !environment.confidential_actions_allowed {
+    apply_sandbox_visibility_presentation(
+        &dashboard.account_id,
+        organization.can_admin,
+        &mut environment,
+    );
+    if !environment.interactive_actions_allowed() {
         return error_page(WebError::Forbidden);
     }
+    let can_edit_visibility = environment.can_destroy
+        && (environment.created_by == dashboard.account_id
+            || (organization.can_admin && environment.is_organization_visible()));
     let (policy_list, tailscale_list, editor) = tokio::join!(
         network_policies_connect::list(&state, cookie.clone(), &organization.id),
         async {
@@ -81,12 +92,19 @@ pub(super) async fn fragment(
             edit_sources_view(&environment, fields)
         },
     );
+    let has_personal_sources = environment
+        .sources
+        .as_ref()
+        .is_some_and(|sources| sources.personal || !sources.profile.is_empty());
     render_template(
         StatusCode::OK,
         SandboxSettingsTemplate {
             organization: &organization,
             environment_id: &environment_id,
             editor,
+            visibility: environment.visibility,
+            can_edit_visibility,
+            has_personal_sources,
             network_selection: &environment.network_policy,
             network_policies: policy_list.ok(),
             tailscale: environment.tailscale.as_ref(),
@@ -252,6 +270,53 @@ pub(super) async fn update_inbound_channels(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct VisibilitySubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    visibility: String,
+}
+
+pub(super) async fn update_visibility(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<VisibilitySubmission>,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let visibility = match form.visibility.trim() {
+        "private" => EnvironmentVisibility::Private,
+        "organization" => EnvironmentVisibility::Organization,
+        _ => return mutation_redirect(path, "", "visibility-change-failed", &headers),
+    };
+    match environment_connect::set_visibility(
+        &state,
+        cookie,
+        organization.id,
+        environment_id,
+        visibility,
+    )
+    .await
+    {
+        Ok(_) => mutation_redirect(path, "visibility-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            mutation_redirect(path, "", "visibility-not-authorized", &headers)
+        }
+        Err(_) => mutation_redirect(path, "", "visibility-change-failed", &headers),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use askama::Template as _;
@@ -345,6 +410,9 @@ mod tests {
                 organization: &organization,
                 environment_id: ENV_ID,
                 editor: None,
+                visibility: "private",
+                can_edit_visibility: true,
+                has_personal_sources: false,
                 network_selection: wire,
                 network_policies: None,
                 tailscale: None,
@@ -357,15 +425,17 @@ mod tests {
                 html.contains(&format!("data-workspace-network-summary>{expected}</span>")),
                 "wire value `{wire}` should render `{expected}`, got:\n{html}"
             );
-            // Network policy and Ports follow the sources; Tailscale stays hidden
-            // while the organization has not opted in.
+            // Privacy, Network policy, and Ports follow the sources; Tailscale
+            // stays hidden while the organization has not opted in.
             let at = |marker: &str| {
                 html.find(marker)
                     .unwrap_or_else(|| panic!("missing {marker}"))
             };
             let order = [
+                at("data-workspace-detail-open=\"privacy\""),
                 at("data-workspace-detail-open=\"network\""),
                 at("data-workspace-detail-open=\"ports\""),
+                at("data-workspace-detail=\"privacy\""),
                 at("data-workspace-detail=\"network\" hidden"),
                 at("data-workspace-detail=\"ports\" hidden"),
                 at("id=\"sandbox-ports-content\""),
@@ -376,7 +446,7 @@ mod tests {
             assert_eq!(
                 html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                     .count(),
-                2
+                3
             );
             assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
@@ -387,6 +457,9 @@ mod tests {
             organization: &opted_in,
             environment_id: ENV_ID,
             editor: None,
+            visibility: "private",
+            can_edit_visibility: true,
+            has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
             tailscale: None,
@@ -400,7 +473,7 @@ mod tests {
         assert_eq!(
             html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                 .count(),
-            3
+            4
         );
     }
 
@@ -520,6 +593,9 @@ mod tests {
             organization: &organization,
             environment_id: ENV_ID,
             editor: None,
+            visibility: "private",
+            can_edit_visibility: true,
+            has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
             tailscale: None,
@@ -536,6 +612,9 @@ mod tests {
             organization: &organization,
             environment_id: ENV_ID,
             editor: None,
+            visibility: "private",
+            can_edit_visibility: true,
+            has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
             tailscale: None,
@@ -559,5 +638,102 @@ mod tests {
         .expect("inbound channels fragment template");
         assert!(fragment_html.contains("Enable inbound channels for this Sandbox"));
         assert!(fragment_html.contains("cw-checkbox"));
+    }
+
+    #[tokio::test]
+    async fn update_visibility_calls_rpc_and_redirects_with_status() {
+        let upstream = serve(Router::new().fallback(any(|request: axum::extract::Request| async move {
+            let path = request.uri().path().to_owned();
+            if path == "/api/auth/get-session" {
+                return Json(serde_json::json!({"user": {"id": "synthetic-account", "email": "synthetic@example.test", "two_factor_enabled": true}})).into_response();
+            }
+            let bytes = if path.ends_with("/ListOrganizations") {
+                ListOrganizationsResponse {
+                    organizations: vec![OrganizationMembership {
+                        organization: Some(Organization {
+                            id: ORG.into(),
+                            name: "Synthetic".into(),
+                            slug: "synthetic".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        role: OrgRole::Admin.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/ListEnvironments") {
+                ListEnvironmentsResponse::default().encode_to_vec()
+            } else if path.ends_with("/SetEnvironmentVisibility") {
+                codewire_proto::codewire::v1::SetEnvironmentVisibilityResponse {
+                    visibility: codewire_proto::codewire::v1::EnvironmentVisibility::Organization
+                        .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/proto")],
+                bytes,
+            )
+                .into_response()
+        })))
+        .await;
+
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+
+        let ok = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/visibility",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[("_csrf", CSRF), ("visibility", "organization")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            ok.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?message=visibility-updated").as_str())
+        );
+
+        let invalid = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/visibility",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[("_csrf", CSRF), ("visibility", "public")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            invalid
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?error=visibility-change-failed").as_str())
+        );
     }
 }

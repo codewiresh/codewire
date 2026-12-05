@@ -94,6 +94,9 @@ service EnvironmentService {
   // Runs a running Sandbox's failed project setup again, from the step it
   // failed at; steps that completed are not run again (#4767).
   rpc RetryEnvironmentSetup(RetryEnvironmentSetupRequest) returns (RetryEnvironmentSetupResponse);
+  // Changes who in the organization can see and use a Sandbox. Switching from
+  // ORGANIZATION to PRIVATE ends active non-creator streams on it.
+  rpc SetEnvironmentVisibility(SetEnvironmentVisibilityRequest) returns (SetEnvironmentVisibilityResponse);
   rpc ListEnvironmentAccess(ListEnvironmentAccessRequest) returns (ListEnvironmentAccessResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -152,6 +155,14 @@ enum IsolationTier {
   ISOLATION_TIER_STANDARD = 1;
   ISOLATION_TIER_CONFIDENTIAL = 2;
   ISOLATION_TIER_GVISOR = 3;
+}
+
+// EnvironmentVisibility controls who in the Sandbox's organization can see
+// and use it. Defaults to PRIVATE.
+enum EnvironmentVisibility {
+  ENVIRONMENT_VISIBILITY_UNSPECIFIED = 0;
+  ENVIRONMENT_VISIBILITY_PRIVATE = 1;
+  ENVIRONMENT_VISIBILITY_ORGANIZATION = 2;
 }
 
 message Environment {
@@ -254,6 +265,8 @@ message Environment {
   // Managed userspace Tailscale client state (#5741). Absent when the Sandbox
   // has no managed Tailscale configuration.
   EnvironmentTailscaleStatus tailscale = 53;
+  // Who in the organization can see and use this Sandbox.
+  EnvironmentVisibility visibility = 54;
 }
 
 // The host an environment runs on, as it is now.
@@ -377,6 +390,9 @@ message CreateEnvironmentRequest {
   map<string, string> labels = 39;
   // Optional managed userspace Tailscale connection to start on boot (#5741).
   CreateEnvironmentTailscaleSelection tailscale = 40;
+  // Who in the organization can see and use this Sandbox. Unspecified defaults
+  // to ENVIRONMENT_VISIBILITY_PRIVATE.
+  EnvironmentVisibility visibility = 41;
 }
 
 // An environment's placement (#3609). Exactly one field is set.
@@ -1054,4 +1070,14 @@ message StreamEnvironmentMetricsResponse {
     EnvironmentMetricsStatus status = 3;
     StreamHeartbeat heartbeat = 4;
   }
+}
+
+message SetEnvironmentVisibilityRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  EnvironmentVisibility visibility = 3;
+}
+
+message SetEnvironmentVisibilityResponse {
+  EnvironmentVisibility visibility = 1;
 }

@@ -8,12 +8,13 @@ use codewire_proto::codewire::{
         DesiredState, Environment, EnvironmentMetricsWindow, EnvironmentResizeExecutionMode,
         EnvironmentResizeOperation, EnvironmentResizeOperationState, EnvironmentResizePlan,
         EnvironmentResources, EnvironmentServiceClient, EnvironmentSourcesUpdateOutcome,
-        EnvironmentState, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest,
-        GetEnvironmentTrustReportRequest, ListEnvironmentsRequest, ListPortsRequest,
-        PlanEnvironmentResizeRequest, Port, PortAccess, PortServiceClient,
-        ResizeEnvironmentRequest, StartEnvironmentRequest, StopEnvironmentRequest,
-        StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest,
-        StreamLogsResponse, UpdateEnvironmentSourcesRequest,
+        EnvironmentState, EnvironmentVisibility, GetEnvironmentRequest,
+        GetEnvironmentResizeOperationRequest, GetEnvironmentTrustReportRequest,
+        ListEnvironmentsRequest, ListPortsRequest, PlanEnvironmentResizeRequest, Port, PortAccess,
+        PortServiceClient, ResizeEnvironmentRequest, SetEnvironmentVisibilityRequest,
+        StartEnvironmentRequest, StopEnvironmentRequest, StreamEnvironmentMetricsRequest,
+        StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse,
+        UpdateEnvironmentSourcesRequest,
     },
 };
 use connectrpc::{ConnectError, client::ClientConfig};
@@ -528,6 +529,28 @@ pub(crate) async fn start_environment(
     Ok(())
 }
 
+pub(crate) async fn set_visibility(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    environment_id: String,
+    visibility: EnvironmentVisibility,
+) -> Result<EnvironmentVisibility, ConnectError> {
+    let response = environment_client(state, cookie)
+        .set_environment_visibility(SetEnvironmentVisibilityRequest {
+            org_id,
+            environment_id,
+            visibility: visibility.into(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response
+        .visibility
+        .as_known()
+        .unwrap_or(EnvironmentVisibility::Private))
+}
+
 pub(crate) async fn update_environment_sources(
     state: &AppState,
     cookie: HeaderValue,
@@ -1036,6 +1059,12 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
     let stopping_like = lifecycle::is_stopping_like(state, desired_state);
     EnvironmentRow {
         id: environment.id.clone(),
+        created_by: environment.created_by.clone(),
+        visibility: match environment.visibility.as_known() {
+            Some(EnvironmentVisibility::Organization) => "organization",
+            _ => "private",
+        },
+        lifecycle_only: false,
         name: display_name,
         state,
         state_tone: if stopping_like {

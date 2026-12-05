@@ -48,13 +48,13 @@ use crate::api::environment_sources::{
 };
 use crate::api::environment_startup_script::set_environment_startup_script_core;
 use crate::api::environments::{
-    Environment, EnvironmentPort, ListEnvironmentsQuery, StartOutcomeCore,
+    Environment, EnvironmentPort, EnvironmentVisibility, ListEnvironmentsQuery, StartOutcomeCore,
     cancel_environment_deletion_core, delete_environment_core, extend_environment_ttl_core,
     get_environment_core, hibernate_environment_core, list_environments_core,
     protect_environment_core, require_org_member, resume_environment_core,
     set_environment_idle_hibernate_core, set_environment_idle_stop_core,
-    set_environment_idle_suspend_core, start_environment_core, stop_environment_core,
-    suspend_environment_core, unprotect_environment_core,
+    set_environment_idle_suspend_core, set_environment_visibility_core, start_environment_core,
+    stop_environment_core, suspend_environment_core, unprotect_environment_core,
 };
 use crate::api::host_key::{RecordedHostKeys, get_environment_host_key_core};
 use crate::api::logs::{
@@ -770,6 +770,30 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         })
     }
 
+    async fn set_environment_visibility(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::SetEnvironmentVisibilityRequest>,
+    ) -> ServiceResult<proto::SetEnvironmentVisibilityResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let visibility = EnvironmentVisibility::from_set_proto(request.visibility)
+            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let updated = set_environment_visibility_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            visibility,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        connectrpc::Response::ok(proto::SetEnvironmentVisibilityResponse {
+            visibility: updated.to_proto().into(),
+            ..Default::default()
+        })
+    }
+
     async fn get_environment_trust_report(
         &self,
         ctx: RequestContext,
@@ -1285,6 +1309,7 @@ fn proto_create_request(
         omit_application_previews: body.omit_application_previews,
         network: body.network.unwrap_or_default(),
         network_policy: body.network_policy.unwrap_or_default(),
+        visibility: body.visibility.to_proto().into(),
         ..Default::default()
     }
 }

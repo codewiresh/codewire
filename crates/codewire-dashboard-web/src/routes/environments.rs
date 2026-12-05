@@ -169,6 +169,7 @@ struct EnvironmentSubmission {
     tailscale_selection: String,
     tailscale_control_url: String,
     tailscale_accept_routes: bool,
+    visibility: String,
     preset_name: String,
     save_preset: bool,
     agent_secret_supplied: bool,
@@ -293,6 +294,7 @@ impl EnvironmentSubmission {
             tailscale_selection: take(&mut values, "tailscale_selection"),
             tailscale_control_url: take(&mut values, "tailscale_control_url"),
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
+            visibility: normalize_visibility(&take(&mut values, "visibility")).to_owned(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
             input: CreateInput {
@@ -348,6 +350,7 @@ impl EnvironmentSubmission {
             tailscale_control_url: self.tailscale_control_url.trim().to_owned(),
             tailscale_accept_routes: self.tailscale_accept_routes,
             tailscale_connections: None,
+            visibility: normalize_visibility(&self.visibility).to_owned(),
             image: input.image.trim().to_owned(),
             repositories: repository_rows(&input.repositories),
             install_command: input.install_command.clone(),
@@ -489,6 +492,11 @@ impl EnvironmentSubmission {
             self.tailscale_selection_proto()
         } else {
             None
+        }
+        .into();
+        request.visibility = match self.visibility.trim() {
+            "organization" => codewire_proto::codewire::v1::EnvironmentVisibility::Organization,
+            _ => codewire_proto::codewire::v1::EnvironmentVisibility::Private,
         }
         .into();
         Some(request)
@@ -816,7 +824,7 @@ pub(super) async fn list_fragment(
     headers: HeaderMap,
 ) -> Response {
     let continuation = environments_path(&slug);
-    let (_, organization, cookie) =
+    let (dashboard, organization, cookie) =
         match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
@@ -828,6 +836,11 @@ pub(super) async fn list_fragment(
         };
     for environment in &mut environments {
         apply_confidential_visibility(&state, environment);
+        apply_sandbox_visibility_presentation(
+            &dashboard.account_id,
+            organization.can_admin,
+            environment,
+        );
     }
     // An organization with no Sandboxes at all, not merely none matching a
     // search, gets the start panel. Its refresh says it is showing, and while
@@ -1906,6 +1919,14 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
     result
 }
 
+pub(super) fn normalize_visibility(value: &str) -> &'static str {
+    if value.trim() == "organization" {
+        "organization"
+    } else {
+        "private"
+    }
+}
+
 /// Confidential actions follow the deployment's switch. Whether the
 /// organization has opted in, and the caller is its member, is the server's
 /// decision; it refuses with its reason.
@@ -1917,6 +1938,19 @@ pub(super) fn apply_confidential_visibility(
         environment.isolation_tier,
         state.confidential_storage_enabled,
     );
+}
+
+/// Marks another member's `private` Sandbox as lifecycle-only for an
+/// organization admin (presentation only; orchestration enforces authorization).
+pub(super) fn apply_sandbox_visibility_presentation(
+    viewer_account_id: &str,
+    organization_can_admin: bool,
+    environment: &mut crate::view::EnvironmentRow,
+) {
+    environment.lifecycle_only = organization_can_admin
+        && !environment.is_organization_visible()
+        && !environment.created_by.is_empty()
+        && environment.created_by != viewer_account_id;
 }
 
 fn confidential_interaction_visible(tier: &str, enabled: bool) -> bool {
@@ -1943,6 +1977,11 @@ async fn build_page(
     let confidential_actions_allowed = state.confidential_storage_enabled;
     for environment in &mut environments {
         apply_confidential_visibility(state, environment);
+        apply_sandbox_visibility_presentation(
+            &dashboard.account_id,
+            organization.can_admin,
+            environment,
+        );
     }
     let (options, ()) = tokio::join!(
         environment_connect::create_options(
@@ -2245,6 +2284,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         tailscale_control_url: String::new(),
         tailscale_accept_routes: true,
         tailscale_connections: None,
+        visibility: "private".to_owned(),
         image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
         repositories: vec![EnvironmentRepositoryFormRow {
             index: 100,
@@ -2481,6 +2521,7 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "port-deleted" => "Port deleted.",
         "network-policy-updated" => "Network policy saved.",
         "tailscale-updated" => "Tailscale settings updated.",
+        "visibility-updated" => "Sandbox privacy saved.",
         _ => "",
     }
 }
@@ -2583,6 +2624,10 @@ pub(super) fn page_error(value: &str) -> &'static str {
         "tailscale-change-failed" => {
             "Tailscale settings could not be updated. Open Edit again to check the current status."
         }
+        "visibility-change-failed" => {
+            "Sandbox privacy could not be saved. Open Edit again to review the current setting."
+        }
+        "visibility-not-authorized" => "Only the Sandbox owner can change its privacy.",
         "suspend-unsupported" => "Only standard Sandboxes can be suspended or resumed.",
         "suspend-refused" => "The Sandbox could not suspend right now. Try again in a moment.",
         "hibernate-unsupported" => "Only standard Sandboxes can be hibernated.",
@@ -3427,6 +3472,9 @@ mod tests {
         let page = EnvironmentsPageView {
             environments: vec![crate::view::EnvironmentRow {
                 id: "env-test".into(),
+                created_by: "user-1".into(),
+                visibility: "private",
+                lifecycle_only: false,
                 name: "Confidential test".into(),
                 state: "running",
                 state_tone: "success",
@@ -3494,7 +3542,7 @@ mod tests {
         .unwrap();
         assert!(rendered.contains(">Stop</button>"));
         assert!(rendered.contains("Delete permanently"));
-        assert_eq!(rendered.matches("scope=\"col\"").count(), 7);
+        assert_eq!(rendered.matches("scope=\"col\"").count(), 8);
         assert!(!rendered.contains("<th>"));
         assert!(!rendered.contains("Snapshots are coming soon"));
         assert!(!rendered.contains("Region unavailable"));
@@ -3515,8 +3563,8 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert_eq!(rendered.matches("scope=\"col\"").count(), 7);
-        assert!(rendered.contains("colspan=\"7\""));
+        assert_eq!(rendered.matches("scope=\"col\"").count(), 8);
+        assert!(rendered.contains("colspan=\"8\""));
         assert!(!rendered.contains("Region unavailable"));
     }
 
@@ -3527,6 +3575,9 @@ mod tests {
     ) -> crate::view::EnvironmentRow {
         crate::view::EnvironmentRow {
             id: id.into(),
+            created_by: "user-1".into(),
+            visibility: "private",
+            lifecycle_only: false,
             name: "Resize test".into(),
             state: "running",
             state_tone: "success",
@@ -4131,7 +4182,7 @@ mod tests {
         };
         let deleting = sandbox(DELETING);
         assert!(deleting.starts_with(
-            " data-environment-name=\"old-pier\" data-environment-state=\"destroying\" data-environment-state-label=\"deleting…\">"
+            " data-environment-name=\"old-pier\" data-environment-state=\"destroying\" data-environment-state-label=\"deleting…\" data-environment-visibility=\"private\">"
         ));
         assert!(deleting.contains("data-tone=\"warning\"><span class=\"cw-sr-only\" aria-hidden=\"true\">◌</span>deleting…</span>"));
         assert!(deleting.contains(&format!("href=\"/test/{DELETING}/\">Open Sandbox</a>")));
@@ -4325,7 +4376,9 @@ mod tests {
         row.last_event = "6m ago".into();
         let html = render_terminal(&organization, row.clone());
         assert!(html.contains("<h1><button class=\"cw-workspace-title-trigger\" type=\"button\" popovertarget=\"sandbox-details-card\" popovertargetaction=\"show\" data-field-help-trigger>quiet-mesa</button></h1><div class=\"cw-field-help-popover cw-workspace-details-popover\" id=\"sandbox-details-card\" popover=\"auto\" data-field-help-popover>"));
-        assert!(html.contains("<span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span><span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
+        assert!(html.contains("<span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span>"));
+        assert!(html.contains("<button class=\"cw-visibility-pill\" type=\"button\" data-dialog-open=\"sandbox-ports\" data-open-workspace-detail=\"privacy\""));
+        assert!(html.contains("<span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
         assert!(!html.contains("sandbox-details-title"));
         assert!(!html.contains(">Sandbox</h2>"));
         assert_eq!(
@@ -4336,6 +4389,7 @@ mod tests {
             2
         );
         assert!(html.contains("<dt>Last event</dt><dd data-sandbox-last-event>6m ago</dd>"));
+        assert!(html.contains("<dt>Privacy</dt><dd>Private</dd>"));
         assert!(html.contains(&format!("href=\"vscode://vscode-remote/ssh-remote+cw-cloud-{ID}/workspace\" data-sandbox-action=\"connect\"><span>Open in VS Code</span><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg#icon-external\"/></svg></a>")));
         for (state, label) in [
             ("unscheduled", "off"),

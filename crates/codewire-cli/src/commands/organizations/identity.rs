@@ -341,6 +341,9 @@ fn reason_name(user: &IdentityGroupUser) -> &'static str {
         Some(IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN) => {
             "organization_admin"
         }
+        Some(IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER) => {
+            "organization_member"
+        }
         Some(IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_UNSPECIFIED) | None => "unknown",
     }
 }
@@ -351,6 +354,7 @@ fn reason_text(user: &IdentityGroupUser) -> &'static str {
         "owner" => "granted owner",
         "operator" => "granted operator",
         "organization_admin" => "organization owner or admin",
+        "organization_member" => "organization member",
         _ => "can run code",
     }
 }

@@ -20,6 +20,7 @@ fn by_token(a: &Account) -> Admitted {
             client_id: "codewire-cli".into(),
         },
         organization: None,
+        environment: None,
     }
 }
 

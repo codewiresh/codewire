@@ -1222,6 +1222,9 @@ pub(crate) struct EnvironmentPortRow {
 #[derive(Clone, Debug)]
 pub(crate) struct EnvironmentRow {
     pub(crate) id: String,
+    pub(crate) created_by: String,
+    pub(crate) visibility: &'static str,
+    pub(crate) lifecycle_only: bool,
     pub(crate) name: String,
     pub(crate) state: &'static str,
     pub(crate) state_tone: &'static str,
@@ -1394,6 +1397,39 @@ impl EnvironmentRow {
         }
     }
 
+    pub(crate) fn is_organization_visible(&self) -> bool {
+        self.visibility == "organization"
+    }
+
+    pub(crate) fn visibility_label(&self) -> &'static str {
+        if self.is_organization_visible() {
+            "Organization"
+        } else {
+            "Private"
+        }
+    }
+
+    pub(crate) fn visibility_icon(&self) -> &'static str {
+        if self.is_organization_visible() {
+            "icon-eye"
+        } else {
+            "icon-eye-off"
+        }
+    }
+
+    pub(crate) fn visibility_tooltip(&self) -> &'static str {
+        if self.is_organization_visible() {
+            "Organization — usable by organization members"
+        } else if self.lifecycle_only {
+            "Private — only its creator can open or use; organization admins can Stop or Delete"
+        } else {
+            "Private — only you can open or use"
+        }
+    }
+
+    pub(crate) fn interactive_actions_allowed(&self) -> bool {
+        self.confidential_actions_allowed && !self.lifecycle_only
+    }
     /// What the Sandbox's page says about its state (#3772).
     pub(crate) fn notice(&self) -> crate::environment_connect::SandboxNotice {
         crate::environment_connect::sandbox_notice(self)
@@ -2106,6 +2142,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) tailscale_control_url: String,
     pub(crate) tailscale_accept_routes: bool,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
+    pub(crate) visibility: String,
     // Retained while custom workspace image selection is disabled in the UI.
     #[allow(dead_code)]
     pub(crate) image: String,
@@ -2247,6 +2284,35 @@ impl EnvironmentCreateFormView {
 
     pub(crate) fn show_isolation_controls(&self) -> bool {
         self.show_confidential_controls || self.gvisor_available
+    }
+
+    pub(crate) fn visibility_selected(&self, value: &str) -> bool {
+        let current = if self.visibility == "organization" {
+            "organization"
+        } else {
+            "private"
+        };
+        current == value
+    }
+
+    pub(crate) fn is_organization_visible(&self) -> bool {
+        self.visibility == "organization"
+    }
+
+    pub(crate) fn visibility_icon(&self) -> &'static str {
+        if self.is_organization_visible() {
+            "icon-eye"
+        } else {
+            "icon-eye-off"
+        }
+    }
+
+    pub(crate) fn visibility_summary(&self, org_name: &str) -> String {
+        if self.is_organization_visible() {
+            format!("Organization · {org_name}")
+        } else {
+            "Private · Only you".to_owned()
+        }
     }
 
     pub(crate) fn has_non_source_errors(&self) -> bool {

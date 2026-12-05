@@ -40,6 +40,7 @@ pub struct Environment {
     pub id: String,
     pub org_id: String,
     pub created_by: String,
+    pub visibility: EnvironmentVisibility,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
     #[serde(rename = "type")]
@@ -194,7 +195,7 @@ pub(crate) fn compute_preview_url(
 /// a host has no Sandbox row and nothing to set up, so its setup reads
 /// complete (#6397).
 pub(crate) const ENV_SELECT_COLS: &str = concat!(
-    r#"e.id, e.org_id, e.created_by,
+    r#"e.id, e.org_id, e.created_by, e.visibility,
     CASE WHEN t.auto_image_ref IS NULL THEN e.preset_id ELSE NULL END AS preset_id,
     e.type, e.name,
     e.state, e.desired_state, e.error_reason, e.error_code, e.stop_reason,
@@ -254,10 +255,15 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
     let operation_generation =
         u64::try_from(row.try_get::<i64, _>("environment_operation_generation")?)
             .map_err(|_| invalid_source_metadata())?;
+    let visibility_raw: String = row.try_get("visibility")?;
+    let visibility = EnvironmentVisibility::parse(&visibility_raw).ok_or_else(|| {
+        sqlx::Error::Decode(std::io::Error::other("invalid stored environment visibility").into())
+    })?;
     Ok(Environment {
         id: row.try_get("id")?,
         org_id: row.try_get("org_id")?,
         created_by: row.try_get("created_by")?,
+        visibility,
         preset_id: row.try_get("preset_id")?,
         env_type: row.try_get("type")?,
         name: row.try_get("name")?,
@@ -381,11 +387,10 @@ fn source_selection_metadata(
     super::environment_sources::selection_from_spec(&spec, binding.as_ref()).ok()
 }
 
-/// Mirrors `requireEnvironmentAccess` (permission hierarchy
-/// viewer < operator < owner; creator and org owner/admin bypass;
-/// denials audit-logged with severity warning). `denied` is the
-/// handler-specific 403 detail — Go handlers wrap the access error
-/// with their own message.
+/// Enforces environment access under Sandbox visibility (`private` vs
+/// `organization`), permission hierarchy (`viewer < operator < owner`),
+/// current organization membership, and explicit `environment_access` grants.
+/// Denials are audit-logged with severity warning.
 pub(crate) async fn require_environment_access(
     pool: &PgPool,
     user: &AuthUser,
@@ -401,18 +406,18 @@ pub(crate) async fn require_environment_access(
         return Err(coded(StatusCode::FORBIDDEN, "access_denied", denied));
     }
 
-    let environment: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT org_id, created_by FROM environments WHERE id = $1")
+    let environment: Option<visibility::EnvironmentAccessRow> =
+        sqlx::query_as("SELECT org_id, created_by, visibility FROM environments WHERE id = $1")
             .bind(env_id)
             .fetch_optional(pool)
             .await?;
-    let Some((environment_org_id, created_by)) = environment else {
+    let Some(environment) = environment else {
         return Err(coded(StatusCode::FORBIDDEN, "access_denied", denied));
     };
     // Every shortcut below is scoped to the environment's actual tenant.
     // Without this comparison, a caller can put an organization they own in
     // the path and authorize access to an environment from another tenant.
-    if environment_org_id != org_id {
+    if environment.org_id != org_id {
         return Err(coded(StatusCode::FORBIDDEN, "access_denied", denied));
     }
     // Every shortcut below requires current membership. Removing a member
@@ -431,16 +436,13 @@ pub(crate) async fn require_environment_access(
         .await;
         return Err(coded(StatusCode::FORBIDDEN, "access_denied", denied));
     };
-    if created_by.as_deref() == Some(user.user_id.as_str()) || role == "owner" || role == "admin" {
+    let visibility = EnvironmentVisibility::parse(&environment.visibility)
+        .unwrap_or(EnvironmentVisibility::Private);
+    let is_creator = environment.created_by.as_deref() == Some(user.user_id.as_str());
+    if visibility::implicit_access_allowed(is_creator, &role, visibility, min_permission) {
         return Ok(());
     }
 
-    let level = |p: &str| match p {
-        "viewer" => 1,
-        "operator" => 2,
-        "owner" => 3,
-        _ => 0,
-    };
     let grant: Option<(String,)> = sqlx::query_as(
         "SELECT permission FROM environment_access WHERE environment_id = $1 AND user_id = $2",
     )
@@ -463,7 +465,10 @@ pub(crate) async fn require_environment_access(
             .await;
             Err(coded(StatusCode::FORBIDDEN, "access_denied", denied))
         }
-        Some((permission,)) if level(&permission) < level(min_permission) => {
+        Some((permission,))
+            if visibility::permission_level(&permission)
+                < visibility::permission_level(min_permission) =>
+        {
             log_audit_event(
                 pool,
                 "environment.access.denied",
@@ -478,6 +483,14 @@ pub(crate) async fn require_environment_access(
         }
         Some(_) => Ok(()),
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct CwRuntimeOperatorEnvironmentRow {
+    org_id: String,
+    created_by: Option<String>,
+    isolation_tier: String,
+    visibility: String,
 }
 
 /// Current operator fence for the additive cw-runtime journal. Existing pool
@@ -515,16 +528,16 @@ pub(crate) async fn lock_cw_runtime_operator_in(
     if active != Some(true) {
         return Err(denied());
     }
-    let environment: Option<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT org_id,created_by,isolation_tier FROM environments WHERE id=$1 FOR UPDATE",
+    let environment: Option<CwRuntimeOperatorEnvironmentRow> = sqlx::query_as(
+        "SELECT org_id, created_by, isolation_tier, visibility FROM environments WHERE id=$1 FOR UPDATE",
     )
     .bind(env_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((actual_org, creator, tier)) = environment else {
+    let Some(environment) = environment else {
         return Err(denied());
     };
-    if actual_org != org_id {
+    if environment.org_id != org_id {
         return Err(denied());
     }
     let role: Option<String> =
@@ -543,13 +556,15 @@ pub(crate) async fn lock_cw_runtime_operator_in(
     .bind(&user.user_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if creator.as_deref() != Some(user.user_id.as_str())
-        && !matches!(role.as_str(), "owner" | "admin")
+    let visibility = EnvironmentVisibility::parse(&environment.visibility)
+        .unwrap_or(EnvironmentVisibility::Private);
+    let is_creator = environment.created_by.as_deref() == Some(user.user_id.as_str());
+    if !visibility::implicit_access_allowed(is_creator, &role, visibility, "operator")
         && !matches!(grant.as_deref(), Some("operator" | "owner"))
     {
         return Err(denied());
     }
-    require_confidential_access(&mut **tx, flags, user, org_id, &tier).await
+    require_confidential_access(&mut **tx, flags, user, org_id, &environment.isolation_tier).await
 }
 
 /// Mirrors `auth.LogAuditEvent` (warn-only, severity "warning").
@@ -616,20 +631,26 @@ pub(crate) async fn list_environments_core(
     org_id: &str,
     q: ListEnvironmentsQuery,
 ) -> AppResult<Vec<Environment>> {
-    if user_org_role(&state.pool, user, org_id).await?.is_none() {
+    let Some(role) = user_org_role(&state.pool, user, org_id).await? else {
         return Err(coded(
             StatusCode::NOT_FOUND,
             "org_not_found",
             "organization not found",
         ));
-    }
-    list_environment_rows(&state.pool, org_id, &q).await
+    };
+    let visible_to_user =
+        (!matches!(role.as_str(), "owner" | "admin")).then_some(user.user_id.as_str());
+    list_environment_rows(&state.pool, org_id, visible_to_user, &q).await
 }
 
-/// The organization's environments under the query's filters, newest first.
+/// The organization's environments visible to the caller, newest first.
+/// Organization owners and admins see every Sandbox in the organization;
+/// regular members see `organization` Sandboxes, Sandboxes they created, and
+/// Sandboxes with an explicit `environment_access` grant.
 async fn list_environment_rows(
     pool: &PgPool,
     org_id: &str,
+    visible_to_user: Option<&str>,
     q: &ListEnvironmentsQuery,
 ) -> AppResult<Vec<Environment>> {
     // Mirrors listEnvironments' dynamic filters (strPtrOrNil: empty
@@ -640,6 +661,14 @@ async fn list_environment_rows(
     let env_type = (!q.env_type.is_empty()).then_some(q.env_type.as_str());
     let st = (!q.state.is_empty()).then_some(q.state.as_str());
     let mut idx = 2;
+    if visible_to_user.is_some() {
+        sql.push_str(&format!(
+            " AND (e.visibility = 'organization' OR e.created_by = ${idx} \
+               OR EXISTS (SELECT 1 FROM environment_access a \
+                          WHERE a.environment_id = e.id AND a.user_id = ${idx}))"
+        ));
+        idx += 1;
+    }
     if env_type.is_some() {
         sql.push_str(&format!(" AND e.type = ${idx}"));
         idx += 1;
@@ -664,6 +693,9 @@ async fn list_environment_rows(
     sql.push_str(" ORDER BY e.created_at DESC");
 
     let mut query = sqlx::query(&sql).bind(org_id);
+    if let Some(user_id) = visible_to_user {
+        query = query.bind(user_id);
+    }
     if let Some(t) = env_type {
         query = query.bind(t.to_string());
     }
@@ -1028,12 +1060,11 @@ pub(crate) async fn delete_environment_core(
     env_id: &str,
 ) -> AppResult<()> {
     require_org_member(&state.pool, user, org_id).await?;
-    require_environment_access(
+    require_environment_lifecycle_access(
         &state.pool,
         user,
         env_id,
         org_id,
-        "owner",
         "only environment owners can delete environments",
     )
     .await?;
@@ -1127,12 +1158,11 @@ pub(crate) async fn stop_environment_core(
     env_id: &str,
 ) -> AppResult<StatusResponse> {
     require_org_member(&state.pool, user, org_id).await?;
-    require_environment_access(
+    require_environment_lifecycle_access(
         &state.pool,
         user,
         env_id,
         org_id,
-        "owner",
         "only environment owners can stop environments",
     )
     .await?;
@@ -1352,6 +1382,12 @@ mod start;
 #[cfg(test)]
 pub(crate) use start::require_selected_secret_project_environment;
 mod suspend;
+mod visibility;
+
+pub use visibility::EnvironmentVisibility;
+pub(crate) use visibility::{
+    require_environment_lifecycle_access, set_environment_visibility_core,
+};
 
 pub(crate) use idle_hibernate::{
     hibernate_environment_core, require_standard_for_idle_hibernate,
@@ -1634,6 +1670,7 @@ mod tests {
             id: "e1".into(),
             org_id: "o1".into(),
             created_by: "u1".into(),
+            visibility: EnvironmentVisibility::Private,
             preset_id: None,
             env_type: "sandbox".into(),
             name: Some("n".into()),

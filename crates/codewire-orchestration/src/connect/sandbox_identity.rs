@@ -318,6 +318,9 @@ fn proto_runner(runner: CodeRunner) -> IdentityGroupUser {
         CodeRunnerReason::OrganizationAdmin => {
             IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN
         }
+        CodeRunnerReason::OrganizationMember => {
+            IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER
+        }
     };
     IdentityGroupUser {
         user_id: runner.user_id,

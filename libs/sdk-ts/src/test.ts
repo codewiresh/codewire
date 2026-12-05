@@ -17,6 +17,7 @@ import {
   EnvironmentService,
   EnvironmentSourcesUpdateOutcome,
   EnvironmentState,
+  EnvironmentVisibility,
   IsolationTier,
   NetworkAttachmentFailure,
   NetworkAttachmentState,
@@ -937,6 +938,7 @@ async function runTests() {
     stoppedAt: timestamp,
     destroyedAt: timestamp,
     isolationTier: IsolationTier.CONFIDENTIAL,
+    visibility: EnvironmentVisibility.ORGANIZATION,
     presetName: "Go",
     sourceSelection: {
       secrets: {
@@ -961,6 +963,7 @@ async function runTests() {
   assert(convertedEnvironment.cpu_millicores === 2000, "environment numbers keep SDK number values");
   assert(convertedEnvironment.desired_state === "started", "environment desired state preserves REST value");
   assert(convertedEnvironment.isolation_tier === "confidential", "environment isolation tier preserves the public value");
+  assert(convertedEnvironment.visibility === "organization", "environment visibility preserves the public value");
   assert(convertedEnvironment.ports?.[0]?.access === "org_members", "environment ports preserve access values");
   assert(convertedEnvironment.ports?.[0]?.preview_url === "https://preview.example.test", "environment ports preserve optional URLs");
   assert(convertedEnvironment.ttl_seconds === 300, "environment optional numbers are retained");
@@ -1033,6 +1036,7 @@ async function runTests() {
 
   const createEnvironment = toProtoCreateEnvironmentRequest("org_test", {
     isolation_tier: "confidential",
+    visibility: "organization",
     expected_profile_revision: 9_007_199_254_741_009n,
     confirm_personal_credentials: true,
     confirm_personal_secrets: true,
@@ -1062,6 +1066,7 @@ async function runTests() {
     }).isolationTier === IsolationTier.GVISOR,
     "create environment preserves gvisor isolation",
   );
+  assert(createEnvironment.visibility === EnvironmentVisibility.ORGANIZATION, "create environment preserves organization visibility");
   assert(createEnvironment.projectSpec?.repositories[0]?.destination === "/workspace/platform", "create environment preserves repository destinations");
   assert(createEnvironment.projectSpec?.repositories[0]?.revision === "deadbeef", "create environment preserves repository revisions");
   assert(createEnvironment.projectSpec?.resources?.memoryMib === 16384n, "create environment preserves project resource units");
@@ -1961,7 +1966,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 238;
+  const expectedAssertions = 240;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(

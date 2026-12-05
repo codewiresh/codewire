@@ -64,7 +64,7 @@ test("a click anywhere on a row opens its Sandbox, except on the row menu", { ta
   await menu.locator(":scope > summary").click();
   await expect(menu).toHaveJSProperty("open", false);
   // A click on the State cell, away from the name, lands on the row's one link.
-  const state = (await row.locator("td").nth(1).boundingBox())!;
+  const state = (await row.locator("td:has(.cw-status)").boundingBox())!;
   await page.mouse.click(state.x + state.width / 2, state.y + state.height / 2);
   await expect(page).toHaveURL(new URL(href!, list).href);
 });

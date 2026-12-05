@@ -69,7 +69,7 @@ fn sandbox_list_replaces_automatic_deletion_subline_with_ttl_column_and_two_line
     .expect("render environment list");
 
     assert!(html.contains(
-        "<thead><tr><th scope=\"col\">Name</th><th scope=\"col\">State</th><th scope=\"col\">Resources</th><th scope=\"col\">TTL</th><th scope=\"col\">Last event</th><th scope=\"col\">Created</th><th scope=\"col\"><span class=\"cw-sr-only\">Actions</span></th></tr></thead>"
+        "<thead><tr><th scope=\"col\">Name</th><th scope=\"col\" class=\"cw-col-privacy\"><span class=\"cw-sr-only\">Privacy</span></th><th scope=\"col\">State</th><th scope=\"col\">Resources</th><th scope=\"col\">TTL</th><th scope=\"col\">Last event</th><th scope=\"col\">Created</th><th scope=\"col\"><span class=\"cw-sr-only\">Actions</span></th></tr></thead>"
     ));
     assert!(!html.contains("Automatic deletion: Not currently scheduled"));
     assert!(!html.contains("Automatic deletion: <time"));

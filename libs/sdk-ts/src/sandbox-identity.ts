@@ -21,7 +21,13 @@ export interface EnvironmentIdentityGroups {
 }
 
 /** `unknown` is a reason this SDK does not know yet; it never fails a read. */
-export type IdentityGroupUserReasonName = "creator" | "owner_grant" | "operator_grant" | "organization_admin" | "unknown";
+export type IdentityGroupUserReasonName =
+  | "creator"
+  | "owner_grant"
+  | "operator_grant"
+  | "organization_admin"
+  | "organization_member"
+  | "unknown";
 
 /** A member who can run code in a Sandbox, and so use its groups. */
 export interface IdentityGroupUser {
@@ -91,6 +97,7 @@ const REASONS: Record<number, IdentityGroupUserReasonName> = {
   [IdentityGroupUserReason.OWNER_GRANT]: "owner_grant",
   [IdentityGroupUserReason.OPERATOR_GRANT]: "operator_grant",
   [IdentityGroupUserReason.ORGANIZATION_ADMIN]: "organization_admin",
+  [IdentityGroupUserReason.ORGANIZATION_MEMBER]: "organization_member",
 };
 
 export function fromIdentityGroupUser(user: ProtoIdentityGroupUser): IdentityGroupUser {

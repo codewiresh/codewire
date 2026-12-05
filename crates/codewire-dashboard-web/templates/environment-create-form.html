@@ -97,6 +97,43 @@
       {% if form.show_isolation_controls() %}<section class="cw-create-panel" aria-labelledby="isolation-tier-title"><div class="cw-create-panel-heading"><h3 id="isolation-tier-title">Isolation</h3></div><div class="cw-field"><select class="cw-select" id="environment-isolation-tier" name="isolation_tier" aria-label="Isolation tier"><option value="standard"{% if form.isolation_selected("standard") %} selected{% endif %}>Standard</option>{% if form.gvisor_available %}<option value="gvisor"{% if form.isolation_selected("gvisor") %} selected{% endif %}>gVisor (50% off compute)</option>{% endif %}{% if form.show_confidential_controls %}<option value="confidential"{% if form.isolation_selected("confidential") %} selected{% endif %}{% if !form.confidential_available %} disabled{% endif %}>Confidential</option>{% endif %}</select></div></section>{% else %}<input type="hidden" name="isolation_tier" value="standard">{% endif %}
       {% endif %}
       </div>
+      <div class="cw-sandbox-overview" data-sandbox-overview>
+        <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="privacy">
+          <span class="cw-sandbox-section-name">Privacy</span>
+          <span class="cw-sandbox-section-value cw-sandbox-section-value--icon" data-sandbox-summary>
+            <svg class="cw-icon" aria-hidden="true"><use data-privacy-summary-icon href="/assets/codewire/icons-v2.svg#{{ form.visibility_icon() }}"/></svg>
+            <span data-privacy-summary-text>{{ form.visibility_summary(organization.name) }}</span>
+          </span>
+          <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+        </button>
+      </div>
+      <section class="cw-sandbox-inline cw-privacy-page" data-sandbox-detail="privacy" data-org-name="{{ organization.name }}" aria-label="Privacy">
+        <div class="cw-privacy-option-list" role="radiogroup" aria-label="Sandbox privacy">
+          <label class="cw-privacy-option">
+            <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-eye-off"/></svg></span>
+            <span class="cw-privacy-option-copy">
+              <strong>Private</strong>
+              <small>Only you can open, connect to, or use this Sandbox.</small>
+            </span>
+            <input class="cw-radio" type="radio" name="visibility" value="private"{% if form.visibility_selected("private") %} checked{% endif %}>
+          </label>
+          <label class="cw-privacy-option">
+            <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-eye"/></svg></span>
+            <span class="cw-privacy-option-copy">
+              <strong>Organization</strong>
+              <small>Any member of {{ organization.name }} can open and work in this Sandbox.</small>
+            </span>
+            <input class="cw-radio" type="radio" name="visibility" value="organization"{% if form.visibility_selected("organization") %} checked{% endif %}>
+          </label>
+        </div>
+        <p class="cw-panel-help" data-privacy-helper{% if form.is_organization_visible() %} hidden{% endif %}>Organization owners and admins can still see Private Sandboxes in billing and audit logs, and may Stop or Delete them, but cannot open sessions or edit settings.</p>
+        <p class="cw-alert cw-alert--warning cw-privacy-warning" role="status" data-privacy-warning hidden>Personal credentials or personal secrets attached to an Organization Sandbox can be used by any member of {{ organization.name }} who opens it.</p>
+        <dl class="cw-access-summary" data-privacy-access-summary>
+          <div><dt>You (creator)</dt><dd>Full access</dd></div>
+          <div><dt>Organization members</dt><dd data-privacy-access-members>{% if form.is_organization_visible() %}Open, terminal, files, ports, start{% else %}No access unless explicitly granted{% endif %}</dd></div>
+          <div><dt>Organization admins</dt><dd data-privacy-access-admins>{% if form.is_organization_visible() %}Full access{% else %}Billing, audit logs, Stop and Delete only{% endif %}</dd></div>
+        </dl>
+      </section>
       <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image, runtime, network and ports">
         <input type="hidden" name="application_previews_explicit" value="true">
         <div class="cw-sandbox-overview" data-sandbox-overview>

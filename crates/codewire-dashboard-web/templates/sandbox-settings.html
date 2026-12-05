@@ -4,6 +4,14 @@
     {% let sources_in_workspace = true %}
     {% include "environment-sources-editor-form.html" %}
   {% endif %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="privacy">
+    <span class="cw-sandbox-section-name">Privacy</span>
+    <span class="cw-sandbox-section-value cw-sandbox-section-value--icon" data-workspace-privacy-summary>
+      <svg class="cw-icon" aria-hidden="true"><use data-workspace-privacy-icon href="/assets/codewire/icons-v2.svg#{{ self.visibility_icon() }}"/></svg>
+      <span data-workspace-privacy-text>{{ self.visibility_summary() }}</span>
+    </span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
   <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="network">
     <span class="cw-sandbox-section-name">Network policy</span>
     <span class="cw-sandbox-section-value" data-workspace-network-summary>{{ self.network_selection_label() }}</span>
@@ -33,8 +41,43 @@
   </button>
   {% endif %}
 </div>
+<section class="cw-sandbox-inline cw-privacy-page" aria-labelledby="sandbox-edit-privacy" data-workspace-detail="privacy" data-org-name="{{ organization.name }}" data-has-personal-sources="{{ has_personal_sources }}" hidden>
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-privacy" tabindex="-1">Privacy</h3>
+  </header>
+  <form class="cw-sandbox-inline" id="workspace-visibility" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/visibility">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <div class="cw-privacy-option-list" role="radiogroup" aria-label="Sandbox privacy">
+      <label class="cw-privacy-option">
+        <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-eye-off"/></svg></span>
+        <span class="cw-privacy-option-copy">
+          <strong>Private</strong>
+          <small>Only its creator (and explicitly granted members) can open or use this Sandbox.</small>
+        </span>
+        <input class="cw-radio" type="radio" name="visibility" value="private"{% if !self.is_organization_visible() %} checked{% endif %}{% if !can_edit_visibility %} disabled{% endif %}>
+      </label>
+      <label class="cw-privacy-option">
+        <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-eye"/></svg></span>
+        <span class="cw-privacy-option-copy">
+          <strong>Organization</strong>
+          <small>Any member of {{ organization.name }} can open and work in this Sandbox.</small>
+        </span>
+        <input class="cw-radio" type="radio" name="visibility" value="organization"{% if self.is_organization_visible() %} checked{% endif %}{% if !can_edit_visibility %} disabled{% endif %}>
+      </label>
+    </div>
+    {% if !can_edit_visibility %}<p class="cw-panel-help">Only the Sandbox owner can change its privacy.</p>{% else %}<p class="cw-panel-help" data-workspace-privacy-helper>{% if self.is_organization_visible() %}Switching to Private immediately ends other members' active sessions on this Sandbox.{% else %}Organization owners and admins can still see Private Sandboxes in billing and audit logs, and may Stop or Delete them, but cannot open sessions or edit settings.{% endif %}</p>{% endif %}
+    <p class="cw-alert cw-alert--warning cw-privacy-warning" role="status" data-workspace-privacy-warning{% if !(self.is_organization_visible() && has_personal_sources) %} hidden{% endif %}>Personal credentials or personal secrets attached to an Organization Sandbox can be used by any member of {{ organization.name }} who opens it.</p>
+    <dl class="cw-access-summary">
+      <div><dt>Creator</dt><dd>Full access</dd></div>
+      <div><dt>Organization members</dt><dd data-workspace-privacy-members>{% if self.is_organization_visible() %}Open, terminal, files, ports, start{% else %}No access unless explicitly granted{% endif %}</dd></div>
+      <div><dt>Organization admins</dt><dd data-workspace-privacy-admins>{% if self.is_organization_visible() %}Full access{% else %}Billing, audit logs, Stop and Delete only{% endif %}</dd></div>
+    </dl>
+    {% if can_edit_visibility %}<div class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-privacy-save>Save privacy</button></div>{% endif %}
+  </form>
+</section>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-detail="network" hidden>
-  <header class="cw-create-section-label">
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
     <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
     <h3 id="sandbox-edit-network" tabindex="-1">Network policy</h3>
   </header>
@@ -43,7 +86,7 @@
   {% include "sandbox-network-policy-options.html" %}
 </section>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports" data-workspace-detail="ports" hidden>
-  <header class="cw-create-section-label">
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
     <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
     <h3 id="sandbox-edit-ports" tabindex="-1">Ports</h3>
   </header>

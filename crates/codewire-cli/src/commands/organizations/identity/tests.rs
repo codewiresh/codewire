@@ -171,6 +171,10 @@ fn setting_groups_says_who_can_run_code_and_so_use_them() {
             "carol@example.com",
             IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN,
         ),
+        user(
+            "dave@example.com",
+            IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER,
+        ),
     ];
     let text = set_groups_text(
         "app",
@@ -187,6 +191,7 @@ fn setting_groups_says_who_can_run_code_and_so_use_them() {
          alice@example.com · created it\n  \
          bob@example.com · granted operator\n  \
          carol@example.com · organization owner or admin\n  \
+         dave@example.com · organization member\n  \
          and every process running in app.\n\
          \n\
          The Sandbox gets the change within 5 minutes, when it renews its token. Tokens already issued keep their groups until they expire, within 10 minutes.\n"

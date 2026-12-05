@@ -12,14 +12,19 @@
 [data-restore-create-draft][hidden] { display: none; }
 .cw-sandbox-table-shell { overflow: visible; }
 .cw-sandbox-table { table-layout: fixed; }
-.cw-sandbox-table th:nth-child(1) { width: 23%; }
-.cw-sandbox-table th:nth-child(2) { width: 8rem; }
-.cw-sandbox-table th:nth-child(3) { width: 21%; }
-.cw-sandbox-table th:nth-child(4) { width: 7rem; }
-.cw-sandbox-table th:nth-child(5) { width: 14%; }
-.cw-sandbox-table th:nth-child(6) { width: 13%; }
+.cw-sandbox-table th:nth-child(1) { width: 21%; }
+.cw-sandbox-table th:nth-child(2) { width: var(--space-10); }
+.cw-sandbox-table th:nth-child(3) { width: 8rem; }
+.cw-sandbox-table th:nth-child(4) { width: 20%; }
+.cw-sandbox-table th:nth-child(5) { width: 7rem; }
+.cw-sandbox-table th:nth-child(6) { width: 14%; }
+.cw-sandbox-table th:nth-child(7) { width: 12%; }
 .cw-sandbox-table th:last-child { width: var(--space-12); }
 .cw-sandbox-table td { overflow: hidden; color: var(--fg-secondary); text-overflow: ellipsis; white-space: nowrap; }
+.cw-sandbox-table .cw-col-privacy,
+.cw-sandbox-table .cw-privacy-cell { text-align: center; overflow: visible; }
+.cw-table-visibility { position: relative; z-index: 1; display: inline-grid; place-items: center; color: var(--fg-tertiary); vertical-align: middle; }
+.cw-table-visibility > .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 .cw-sandbox-table .cw-action-cell { overflow: visible; text-align: right; }
 /* The cell right-aligns its menu button; a row's dialogs read from the start. */
 .cw-sandbox-table .cw-action-cell > dialog { text-align: start; }
@@ -174,9 +179,12 @@
 .cw-port-dialog { width: min(42rem, calc(100% - var(--space-8))); }
 
 /* Below 64rem the sidebar still takes its width, so the table has a phone's
-   room: it keeps the name, state, TTL and actions. */
+   room: it keeps the name, privacy icon, state, TTL and actions. */
 @media (max-width: 64rem) {
-  .cw-sandbox-table :is(th, td):is(:nth-child(3), :nth-child(5), :nth-child(6)) { display: none; }
+  .cw-sandbox-table :is(th, td):is(:nth-child(4), :nth-child(6), :nth-child(7)) { display: none; }
+  .cw-sandbox-table th:nth-child(2) { width: var(--space-8); }
+  .cw-sandbox-table th:nth-child(3) { width: 6.25rem; }
+  .cw-sandbox-table th:nth-child(5) { width: 5.5rem; }
   .cw-sandbox-table th:nth-child(1) { width: auto; }
 }
 
@@ -189,9 +197,11 @@
   .cw-environment-toolbar > .cw-button { width: 100%; margin-left: 0; }
   .cw-filter-menu-panel { right: 0; left: auto; }
   .cw-sandbox-table :is(th, td) { padding-inline: var(--space-2); }
-  .cw-sandbox-table :is(thead, tbody) :is(th, td):nth-child(4) { display: table-cell; }
-  .cw-sandbox-table th:nth-child(2) { width: 6.5rem; }
-  .cw-sandbox-table th:nth-child(4) { width: 5.25rem; }
+  .cw-sandbox-table :is(thead, tbody) :is(th, td):nth-child(5) { display: table-cell; }
+  .cw-sandbox-table :is(.cw-col-privacy, .cw-privacy-cell) { padding-inline: var(--space-1); }
+  .cw-sandbox-table th:nth-child(2) { width: var(--space-6); }
+  .cw-sandbox-table th:nth-child(3) { width: 6.25rem; }
+  .cw-sandbox-table th:nth-child(5) { width: 5.25rem; }
   .cw-sandbox-table th:last-child { width: var(--space-10); }
   .cw-create-resources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cw-port-form, .cw-port-row, .cw-snapshot-row { grid-template-columns: minmax(0, 1fr); }
@@ -313,6 +323,136 @@
   font-size: var(--text-small);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cw-sandbox-section-value--icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  overflow-x: clip;
+  overflow-y: visible;
+  line-height: var(--leading-none);
+}
+
+.cw-sandbox-section-value--icon > .cw-icon {
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+  flex: none;
+}
+
+.cw-sandbox-section-value--icon > span {
+  overflow-x: clip;
+  text-overflow: ellipsis;
+  text-box: trim-both cap alphabetic;
+}
+
+.cw-sandbox-subpage-header {
+  justify-content: flex-start;
+  gap: var(--space-2);
+}
+
+.cw-privacy-page {
+  gap: var(--space-3);
+}
+
+.cw-privacy-option-list {
+  display: grid;
+  overflow: hidden;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.cw-privacy-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  cursor: pointer;
+  text-align: start;
+}
+
+.cw-privacy-option + .cw-privacy-option {
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+
+.cw-privacy-option:is(:hover, :focus-within) {
+  background: var(--bg-surface-hover);
+}
+
+.cw-privacy-option:has(:checked) {
+  background: var(--bg-selected);
+}
+
+.cw-privacy-option:focus-within {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-width));
+}
+
+.cw-privacy-option-icon {
+  display: inline-grid;
+  width: var(--space-8);
+  height: var(--space-8);
+  place-items: center;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+}
+
+.cw-privacy-option:has(:checked) .cw-privacy-option-icon {
+  color: var(--fg-primary);
+}
+
+.cw-privacy-option-copy {
+  display: grid;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.cw-privacy-option-copy strong {
+  color: var(--fg-primary);
+  font-size: var(--text-body);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-ui);
+}
+
+.cw-privacy-option-copy small {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+
+.cw-privacy-warning {
+  margin: 0;
+}
+
+.cw-access-summary {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding-top: var(--space-3);
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+
+.cw-access-summary > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+.cw-access-summary dt {
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+}
+
+.cw-access-summary dd {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  text-align: end;
 }
 
 .cw-sandbox-section-chevron {

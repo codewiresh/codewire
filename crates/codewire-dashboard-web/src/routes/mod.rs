@@ -1065,6 +1065,10 @@ fn sandbox_routes() -> Router<AppState> {
             "/{slug}/{environment_id}/_actions/inbound-channels",
             post(sandbox_settings::update_inbound_channels).layer(DefaultBodyLimit::max(8 * 1024)),
         )
+        .route(
+            "/{slug}/{environment_id}/_actions/visibility",
+            post(sandbox_settings::update_visibility).layer(DefaultBodyLimit::max(2048)),
+        )
 }
 
 async fn slash_redirect(OriginalUri(uri): OriginalUri) -> Response {

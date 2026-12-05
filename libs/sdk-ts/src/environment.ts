@@ -32,6 +32,7 @@ import {
   type StartupScriptUpdate,
   type ExecRequest,
   type ExecResult,
+  type EnvironmentVisibility,
   type IsolationTier,
   type ResizeEnvironmentRequest,
   type UpdateEnvironmentSourcesRequest,
@@ -61,6 +62,7 @@ export class Environment implements EnvironmentData {
   readonly hibernate_fallback_reason: string | undefined;
   readonly error_reason: string | undefined;
   readonly isolation_tier: IsolationTier;
+  readonly visibility: EnvironmentVisibility;
   readonly protected: boolean;
   readonly recoverable: boolean;
   readonly state_changed_at: string;
@@ -120,6 +122,7 @@ export class Environment implements EnvironmentData {
     this.hibernate_fallback_reason = data.hibernate_fallback_reason ?? undefined;
     this.error_reason = data.error_reason ?? undefined;
     this.isolation_tier = data.isolation_tier;
+    this.visibility = data.visibility;
     this.protected = data.protected;
     this.recoverable = data.recoverable;
     this.state_changed_at = data.state_changed_at;

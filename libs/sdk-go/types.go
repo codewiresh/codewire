@@ -175,6 +175,8 @@ type EnvironmentData struct {
 	TotalRunningSeconds int64                       `json:"total_running_seconds"`
 	TtlSeconds          *int64                      `json:"ttl_seconds,omitempty"`
 	Type                string                      `json:"type"`
+	// Visibility is who in the organization can use this Sandbox: private or organization.
+	Visibility string `json:"visibility"`
 }
 
 // EnvironmentResources is a complete environment compute/storage allocation.
@@ -246,6 +248,7 @@ type CreateEnvironmentBody struct {
 	// 300 to 604800. Nil takes the source snapshot's, otherwise off.
 	IdleHibernateSeconds *int64 `json:"idle_hibernate_seconds,omitempty"`
 	IsolationTier              *string     `json:"isolation_tier,omitempty"`
+	Visibility                 *string     `json:"visibility,omitempty"`
 	ProjectSpec                ProjectSpec `json:"project_spec"`
 	ExpectedProfileRevision    *uint64     `json:"expected_profile_revision,omitempty"`
 	ConfirmPersonalCredentials bool        `json:"confirm_personal_credentials,omitempty"`

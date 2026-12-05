@@ -89,7 +89,12 @@ async fn a_watch_starts_with_a_resync_and_passes_on_only_its_organizations() {
     let notifications = LiveNotifications::new(4, MAX_WATCHES_PER_PROCESS);
     let permit = notifications.acquire_watch("account").unwrap();
     let mut events = start_live_watch(
-        organizations(&[ORG]),
+        Audience {
+            organizations: organizations(&[ORG]),
+            admin_organizations: HashSet::new(),
+            visible_environments: organizations(&[ENV]),
+            operator_environments: HashSet::new(),
+        },
         permit,
         Duration::from_secs(600),
         Duration::from_secs(15),
@@ -97,6 +102,8 @@ async fn a_watch_starts_with_a_resync_and_passes_on_only_its_organizations() {
     );
     assert_eq!(next(&mut events).await, Some(LiveEvent::Resync));
     notifications.notify("environment_changes", &format!("{OTHER_ORG}:{ENV}"));
+    notifications.notify("environment_changes", &format!("{ORG}:private-other-env"));
+    notifications.notify("resize_changes", &format!("{ORG}:private-other-env"));
     notifications.notify("credit_changes", OTHER_ORG);
     notifications.notify("environment_changes", &format!("{ORG}:{ENV}"));
     notifications.notify("resize_changes", &format!("{ORG}:{ENV}"));
@@ -260,22 +267,35 @@ fn an_audit_notice_is_parsed_and_passes_only_its_audience() {
     };
     let admin = Audience {
         organizations: set(&[ORG]),
-        audit_organizations: set(&[ORG]),
-        audit_environments: HashSet::new(),
+        admin_organizations: set(&[ORG]),
+        visible_environments: HashSet::new(),
+        operator_environments: HashSet::new(),
     };
     let granted = Audience {
         organizations: set(&[ORG]),
-        audit_organizations: HashSet::new(),
-        audit_environments: set(&[ENV]),
+        admin_organizations: HashSet::new(),
+        visible_environments: set(&[ENV]),
+        operator_environments: set(&[ENV]),
+    };
+    let viewer_only = Audience {
+        organizations: set(&[ORG]),
+        admin_organizations: HashSet::new(),
+        visible_environments: set(&[ENV]),
+        operator_environments: HashSet::new(),
     };
     let plain = Audience::from(set(&[ORG]));
     let elsewhere = Audience {
         organizations: set(&[OTHER_ORG]),
-        audit_organizations: set(&[OTHER_ORG]),
-        audit_environments: set(&[ENV]),
+        admin_organizations: set(&[OTHER_ORG]),
+        visible_environments: set(&[ENV]),
+        operator_environments: set(&[ENV]),
     };
     assert!(admin.passes(&notice));
     assert!(granted.passes(&notice));
+    assert!(
+        !viewer_only.passes(&notice),
+        "viewer-only cannot read audit"
+    );
     assert!(!plain.passes(&notice), "a member who can't open it");
     assert!(!elsewhere.passes(&notice), "another organization's caller");
     let other_sandbox = LiveSignal::Audit {
@@ -284,6 +304,57 @@ fn an_audit_notice_is_parsed_and_passes_only_its_audience() {
     };
     assert!(!granted.passes(&other_sandbox));
     assert!(plain.passes(&LiveSignal::Credit { org: ORG.into() }));
+}
+
+#[test]
+fn sandbox_and_resize_notices_respect_visibility_for_regular_members() {
+    let sandbox = LiveSignal::Sandbox {
+        org: ORG.into(),
+        environment: ENV.into(),
+    };
+    let resize = LiveSignal::Resize {
+        org: ORG.into(),
+        environment: ENV.into(),
+    };
+    let set = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| (*id).to_owned())
+            .collect::<HashSet<_>>()
+    };
+    let admin = Audience {
+        organizations: set(&[ORG]),
+        admin_organizations: set(&[ORG]),
+        visible_environments: HashSet::new(),
+        operator_environments: HashSet::new(),
+    };
+    let visible_member = Audience {
+        organizations: set(&[ORG]),
+        admin_organizations: HashSet::new(),
+        visible_environments: set(&[ENV]),
+        operator_environments: HashSet::new(),
+    };
+    let plain = Audience::from(set(&[ORG]));
+    let elsewhere = Audience {
+        organizations: set(&[OTHER_ORG]),
+        admin_organizations: set(&[OTHER_ORG]),
+        visible_environments: set(&[ENV]),
+        operator_environments: set(&[ENV]),
+    };
+    for signal in [&sandbox, &resize] {
+        assert!(admin.passes(signal), "org admin sees every Sandbox in org");
+        assert!(
+            visible_member.passes(signal),
+            "member sees visible/granted Sandbox"
+        );
+        assert!(
+            !plain.passes(signal),
+            "regular member must not receive private Sandbox/Resize notices"
+        );
+        assert!(
+            !elsewhere.passes(signal),
+            "other org must not receive notices"
+        );
+    }
 }
 
 #[test]
@@ -304,24 +375,47 @@ fn a_session_notice_is_parsed_and_passes_only_its_audience() {
             .map(|id| (*id).to_owned())
             .collect::<HashSet<_>>()
     };
-    let admin = Audience {
+    let admin_without_operator = Audience {
         organizations: set(&[ORG]),
-        audit_organizations: set(&[ORG]),
-        audit_environments: HashSet::new(),
+        admin_organizations: set(&[ORG]),
+        visible_environments: HashSet::new(),
+        operator_environments: HashSet::new(),
+    };
+    let admin_with_operator = Audience {
+        organizations: set(&[ORG]),
+        admin_organizations: set(&[ORG]),
+        visible_environments: HashSet::new(),
+        operator_environments: set(&[ENV]),
     };
     let granted = Audience {
         organizations: set(&[ORG]),
-        audit_organizations: HashSet::new(),
-        audit_environments: set(&[ENV]),
+        admin_organizations: HashSet::new(),
+        visible_environments: set(&[ENV]),
+        operator_environments: set(&[ENV]),
+    };
+    let viewer_only = Audience {
+        organizations: set(&[ORG]),
+        admin_organizations: HashSet::new(),
+        visible_environments: set(&[ENV]),
+        operator_environments: HashSet::new(),
     };
     let plain = Audience::from(set(&[ORG]));
     let elsewhere = Audience {
         organizations: set(&[OTHER_ORG]),
-        audit_organizations: set(&[OTHER_ORG]),
-        audit_environments: set(&[ENV]),
+        admin_organizations: set(&[OTHER_ORG]),
+        visible_environments: set(&[ENV]),
+        operator_environments: set(&[ENV]),
     };
-    assert!(admin.passes(&notice));
+    assert!(
+        !admin_without_operator.passes(&notice),
+        "org admin without operator access on a private Sandbox must not observe session activity"
+    );
+    assert!(admin_with_operator.passes(&notice));
     assert!(granted.passes(&notice));
+    assert!(
+        !viewer_only.passes(&notice),
+        "viewer-only member must not observe session activity"
+    );
     assert!(
         !plain.passes(&notice),
         "a member without Sandbox operator access must not observe session activity"

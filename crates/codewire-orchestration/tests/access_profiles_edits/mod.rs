@@ -89,11 +89,13 @@ async fn a_sign_in_edit_needs_confirmation_of_exactly_what_it_reaches() -> Resul
             )
             .await?;
 
-        // Another environment, stopped and shared, comes to select the profile
-        // after the listing: the earlier confirmation no longer matches.
+        // Another environment, stopped and organization-visible (shared), comes
+        // to select the profile after the listing: the earlier confirmation no
+        // longer matches. Promoting Bob to org admin does not make Alice's
+        // private ENV shared because admins cannot open private Sandboxes.
         sqlx::query(
-            "INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state,environment_operation_generation,project_spec) \
-             VALUES ($1,$2,$3,'sandbox','profile-preset','stopped','stopped',1, \
+            "INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state,visibility,environment_operation_generation,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','profile-preset','stopped','stopped','organization',1, \
              '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
         )
         .bind(SECOND_ENV)
@@ -115,8 +117,8 @@ async fn a_sign_in_edit_needs_confirmation_of_exactly_what_it_reaches() -> Resul
         };
         ensure!(ids(&second) == [ENV, SECOND_ENV]);
         ensure!(
-            second.iter().all(|environment| environment.shared),
-            "an admin can open both"
+            !second[0].shared && second[1].shared,
+            "private ENV stays unshared even with an org admin; organization-visible SECOND_ENV is shared: {second:?}"
         );
         ensure!(
             second

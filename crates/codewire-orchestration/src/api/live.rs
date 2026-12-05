@@ -85,17 +85,6 @@ pub(crate) enum LiveSignal {
 }
 
 impl LiveSignal {
-    fn org(&self) -> Option<&str> {
-        match self {
-            Self::Sandbox { org, .. }
-            | Self::Resize { org, .. }
-            | Self::Audit { org, .. }
-            | Self::Session { org, .. }
-            | Self::Credit { org } => Some(org),
-            Self::Resync => None,
-        }
-    }
-
     /// The signal a notice on `channel` carries, or `None` for a payload that
     /// is not one this migration's triggers send.
     pub(crate) fn from_notice(channel: &str, payload: &str) -> Option<Self> {
@@ -157,16 +146,30 @@ pub(crate) enum LiveEvent {
     },
 }
 
-/// Whose notices a watch passes on: its caller's organizations, and whose
-/// audit logs it may read (SPEC "Who reads what"): every Sandbox's in the
-/// organizations it is an owner or admin of, and the Sandboxes it can open
-/// in the others. Read once when the watch opens, as the organizations are,
-/// so a member does not learn when a Sandbox they can't open is used.
+/// Whose notices a watch passes on:
+/// - `organizations`: organizations the caller belonged to when the watch
+///   opened (`Credit` notices).
+/// - `admin_organizations`: organizations where the caller is an owner or
+///   admin, which grants org-wide `Sandbox`, `Resize`, and `Audit` notices.
+/// - `visible_environments`: Sandboxes visible to a regular member in their
+///   non-admin organizations (matching `list_environment_rows`: creator,
+///   `organization` visibility, or any explicit `environment_access` grant),
+///   gating `Sandbox` and `Resize` notices.
+/// - `operator_environments`: Sandboxes where the caller holds `operator` or
+///   `owner` access (creator, `organization` visibility, or an explicit
+///   `operator`/`owner` grant) across all of their organizations, gating
+///   `Audit` notices for regular members and `Session` notices for everyone
+///   (including owners and admins, who cannot open sessions on another
+///   member's `private` Sandbox without a grant).
+///
+/// Read once when the watch opens, so a member never learns about another
+/// member's `private` Sandbox from live events.
 #[derive(Default)]
 pub(crate) struct Audience {
     organizations: HashSet<String>,
-    audit_organizations: HashSet<String>,
-    audit_environments: HashSet<String>,
+    admin_organizations: HashSet<String>,
+    visible_environments: HashSet<String>,
+    operator_environments: HashSet<String>,
 }
 
 impl From<HashSet<String>> for Audience {
@@ -182,14 +185,21 @@ impl Audience {
     fn passes(&self, signal: &LiveSignal) -> bool {
         match signal {
             LiveSignal::Resync => true,
-            LiveSignal::Audit { org, environment } | LiveSignal::Session { org, environment } => {
+            LiveSignal::Credit { org } => self.organizations.contains(&**org),
+            LiveSignal::Sandbox { org, environment } | LiveSignal::Resize { org, environment } => {
                 self.organizations.contains(&**org)
-                    && (self.audit_organizations.contains(&**org)
-                        || self.audit_environments.contains(&**environment))
+                    && (self.admin_organizations.contains(&**org)
+                        || self.visible_environments.contains(&**environment))
             }
-            other => other
-                .org()
-                .is_some_and(|org| self.organizations.contains(org)),
+            LiveSignal::Audit { org, environment } => {
+                self.organizations.contains(&**org)
+                    && (self.admin_organizations.contains(&**org)
+                        || self.operator_environments.contains(&**environment))
+            }
+            LiveSignal::Session { org, environment } => {
+                self.organizations.contains(&**org)
+                    && self.operator_environments.contains(&**environment)
+            }
         }
     }
 }
@@ -374,31 +384,50 @@ pub(crate) async fn open_live_watch_with_heartbeat(
         .into_iter()
         .filter(|(org, _)| user.permits_organization(org))
         .collect();
+    let all_orgs: Vec<&str> = memberships.iter().map(|(org, _)| org.as_str()).collect();
     let member_of: Vec<&str> = memberships
         .iter()
         .filter(|(_, role)| role != "owner" && role != "admin")
         .map(|(org, _)| org.as_str())
         .collect();
-    // As `require_environment_access` decides for `operator`: the creator,
-    // or a grant of `operator` or `owner`.
-    let audit_environments: Vec<String> = sqlx::query_scalar(
+    // Matching `list_environment_rows`: in organizations where the caller is a
+    // regular member, only `organization` Sandboxes, Sandboxes they created,
+    // and Sandboxes with an explicit `environment_access` grant are visible.
+    let visible_environments: Vec<String> = sqlx::query_scalar(
         "SELECT e.id FROM environments e \
          WHERE e.org_id = ANY($2) AND e.state <> 'destroyed' AND (e.created_by = $1 \
+           OR e.visibility = 'organization' \
            OR EXISTS (SELECT 1 FROM environment_access a WHERE a.environment_id = e.id \
-                      AND a.user_id = $1 AND a.permission IN ('operator', 'owner')))",
+                      AND a.user_id = $1))",
     )
     .bind(&user.user_id)
     .bind(&member_of)
     .fetch_all(pool)
     .await?;
+    // As `require_environment_access` decides for `operator`: the creator,
+    // an `organization`-visible Sandbox, or a grant of `operator` or `owner`.
+    // Queried across all of the caller's organizations so even an owner or
+    // admin only receives `Session` notices for Sandboxes they can open.
+    let operator_environments: Vec<String> = sqlx::query_scalar(
+        "SELECT e.id FROM environments e \
+         WHERE e.org_id = ANY($2) AND e.state <> 'destroyed' AND (e.created_by = $1 \
+           OR e.visibility = 'organization' \
+           OR EXISTS (SELECT 1 FROM environment_access a WHERE a.environment_id = e.id \
+                      AND a.user_id = $1 AND a.permission IN ('operator', 'owner')))",
+    )
+    .bind(&user.user_id)
+    .bind(&all_orgs)
+    .fetch_all(pool)
+    .await?;
     let audience = Audience {
-        audit_organizations: memberships
+        admin_organizations: memberships
             .iter()
             .filter(|(_, role)| role == "owner" || role == "admin")
             .map(|(org, _)| org.clone())
             .collect(),
         organizations: memberships.into_iter().map(|(org, _)| org).collect(),
-        audit_environments: audit_environments.into_iter().collect(),
+        visible_environments: visible_environments.into_iter().collect(),
+        operator_environments: operator_environments.into_iter().collect(),
     };
     Ok(start_live_watch(
         audience,

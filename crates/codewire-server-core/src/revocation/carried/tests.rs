@@ -64,6 +64,7 @@ fn a_stream_already_ended_is_never_vouched_for() {
         key: super::super::Authority::Session("session".into()),
         revocation: Revocation::Session,
         xact: 5,
+        exempt_user_id: None,
     }]);
     assert_eq!(fence.carry(&admitted, &watch), None);
 }

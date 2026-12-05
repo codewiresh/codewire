@@ -575,6 +575,11 @@ pub(super) async fn get_context(
     let mut sandboxes = rail.unwrap_or_default();
     for environment in &mut sandboxes {
         super::environments::apply_confidential_visibility(state, environment);
+        super::environments::apply_sandbox_visibility_presentation(
+            &dashboard.account_id,
+            organization.can_admin,
+            environment,
+        );
     }
     dashboard.select_organization(&organization, sandboxes, rail_available);
     dashboard.sandbox_rail_loading = false;

@@ -711,6 +711,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         id: "env_1".into(),
         org_id: "org_1".into(),
         created_by: "usr_1".into(),
+        visibility: EnvironmentVisibility::Private,
         preset_id: None,
         env_type: "sandbox".into(),
         name: None,

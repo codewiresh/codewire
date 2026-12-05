@@ -21,6 +21,12 @@
 .cw-workspace-title h1:has(> .cw-workspace-title-trigger) { overflow: visible; }
 .cw-workspace-title-trigger { display: block; max-width: 100%; overflow: hidden; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; font: inherit; line-height: inherit; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .cw-workspace-title .cw-status { flex: none; }
+.cw-visibility-pill { display: inline-flex; align-items: center; gap: var(--space-1-5); flex: none; padding: var(--space-1) var(--space-2); border: var(--border-width) solid var(--border); border-radius: var(--radius-pill); background: transparent; color: var(--fg-secondary); font-family: var(--font-sans); font-size: var(--text-small); font-weight: var(--weight-medium); line-height: var(--leading-none); white-space: nowrap; }
+.cw-visibility-pill > .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); flex: none; }
+.cw-visibility-pill > span { text-box: trim-both cap alphabetic; }
+button.cw-visibility-pill { cursor: pointer; }
+button.cw-visibility-pill:hover { border-color: var(--border-hover); background: var(--bg-surface-hover); color: var(--fg-primary); }
+button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: var(--focus-ring-offset); }
 .cw-workspace-resources { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-tight); white-space: nowrap; }
 .cw-terminal-back { display: inline-grid; width: var(--icon-button-size); height: var(--icon-button-size); flex: none; place-items: center; border-radius: var(--radius-md); color: var(--fg-secondary); text-decoration: none; }
 .cw-terminal-back:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }

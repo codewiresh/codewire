@@ -52,6 +52,7 @@ fn row(key: Authority, revocation: Revocation, xact: u64) -> LogEntry {
         key,
         revocation,
         xact,
+        exempt_user_id: None,
     }
 }
 
@@ -87,6 +88,43 @@ fn a_row_ends_only_the_streams_it_names_that_did_not_already_see_it() {
 }
 
 #[test]
+fn environment_visibility_revocation_ends_only_non_creator_streams_on_that_environment() {
+    let fence = Fence::new();
+    let creator = fence.register(
+        &session("creator", "s1")
+            .in_organization("org-1")
+            .in_environment("env-1"),
+        snapshot("10:10:"),
+    );
+    let member = fence.register(
+        &session("member", "s2")
+            .in_organization("org-1")
+            .in_environment("env-1"),
+        snapshot("10:10:"),
+    );
+    let other_env = fence.register(
+        &session("member", "s3")
+            .in_organization("org-1")
+            .in_environment("env-2"),
+        snapshot("10:10:"),
+    );
+
+    fence.dispatch(&[LogEntry {
+        key: Authority::EnvironmentVisibility("env-1".into()),
+        revocation: Revocation::EnvironmentVisibility,
+        xact: 11,
+        exempt_user_id: Some("creator".into()),
+    }]);
+
+    assert_eq!(revoked_now(&creator), None);
+    assert_eq!(
+        revoked_now(&member),
+        Some(Revocation::EnvironmentVisibility)
+    );
+    assert_eq!(revoked_now(&other_env), None);
+}
+
+#[test]
 fn an_oauth_stream_ends_on_its_token_or_its_grant_and_an_api_key_stream_on_its_key() {
     let fence = Fence::new();
     let oauth = |hash: &str| Admitted {
@@ -96,6 +134,7 @@ fn an_oauth_stream_ends_on_its_token_or_its_grant_and_an_api_key_stream_on_its_k
             client_id: "cli".into(),
         },
         organization: None,
+        environment: None,
     };
     let token = fence.register(&oauth("h1"), snapshot("1:1:"));
     let grant = fence.register(&oauth("h2"), snapshot("1:1:"));
@@ -106,6 +145,7 @@ fn an_oauth_stream_ends_on_its_token_or_its_grant_and_an_api_key_stream_on_its_k
                 key_id: "k1".into(),
             },
             organization: None,
+            environment: None,
         },
         snapshot("1:1:"),
     );

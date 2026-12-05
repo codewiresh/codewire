@@ -117,6 +117,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(52, "labels", LOCAL),
     // Managed Tailscale attachment is hosted-only; a local VM reports none (#5741).
     field(53, "tailscale", ZERO),
+    // A local VM is single-user on this host, so visibility stays unspecified/private.
+    field(54, "visibility", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
@@ -487,6 +489,10 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
     rpc(
         proto::ENVIRONMENT_SERVICE_UPDATE_ENVIRONMENT_LABELS_SPEC,
         RpcBehavior::Local,
+    ),
+    rpc(
+        proto::ENVIRONMENT_SERVICE_SET_ENVIRONMENT_VISIBILITY_SPEC,
+        RpcBehavior::UnimplementedPlatformOnly,
     ),
     rpc(
         proto::ENVIRONMENT_SERVICE_GET_ENVIRONMENT_TRUST_REPORT_SPEC,

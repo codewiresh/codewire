@@ -39,6 +39,7 @@ pub enum CodeRunnerReason {
     OwnerGrant,
     OperatorGrant,
     OrganizationAdmin,
+    OrganizationMember,
 }
 
 /// A member who can run code in a Sandbox, and so use its groups.
@@ -207,9 +208,13 @@ pub async fn set_groups(
 }
 
 /// Everyone who can run code in the Sandbox: its creator, members granted
-/// `operator` or `owner`, and the organization's admins as `can_admin` counts
-/// them (an owner or admin role, or the `super_admin` assignment), each a
-/// current member, once each for the first reason that applies.
+/// `operator` or `owner`, and — when the Sandbox has `organization`
+/// visibility — the organization's admins as `can_admin` counts them (an owner
+/// or admin role, or the `super_admin` assignment) and every other current
+/// organization member, once each for the first reason that applies. On a
+/// `private` Sandbox, organization admins hold only `viewer` + lifecycle
+/// access and cannot run code unless they are the creator or hold an explicit
+/// `owner`/`operator` grant.
 async fn code_runners(
     connection: &mut PgConnection,
     org_id: &str,
@@ -229,10 +234,19 @@ async fn code_runners(
           WHERE a.environment_id = $1 AND a.permission IN ('owner', 'operator') \
          UNION ALL \
          SELECT u.id, u.email, 'organization_admin' \
-           FROM org_members m JOIN users u ON u.id = m.user_id \
-          WHERE m.org_id = $2 AND (m.role IN ('owner', 'admin') OR EXISTS ( \
-                SELECT 1 FROM org_member_assignments a \
-                 WHERE a.org_member_id = m.id AND a.assignment = 'super_admin'))",
+           FROM environments e \
+           JOIN org_members m ON m.org_id = e.org_id \
+           JOIN users u ON u.id = m.user_id \
+          WHERE e.id = $1 AND e.org_id = $2 AND e.visibility = 'organization' \
+            AND (m.role IN ('owner', 'admin') OR EXISTS ( \
+                 SELECT 1 FROM org_member_assignments a \
+                  WHERE a.org_member_id = m.id AND a.assignment = 'super_admin')) \
+         UNION ALL \
+         SELECT u.id, u.email, 'organization_member' \
+           FROM environments e \
+           JOIN org_members m ON m.org_id = e.org_id \
+           JOIN users u ON u.id = m.user_id \
+          WHERE e.id = $1 AND e.org_id = $2 AND e.visibility = 'organization'",
     )
     .bind(environment_id)
     .bind(org_id)
@@ -245,7 +259,8 @@ async fn code_runners(
                 "creator" => CodeRunnerReason::Creator,
                 "owner" => CodeRunnerReason::OwnerGrant,
                 "operator" => CodeRunnerReason::OperatorGrant,
-                _ => CodeRunnerReason::OrganizationAdmin,
+                "organization_admin" => CodeRunnerReason::OrganizationAdmin,
+                _ => CodeRunnerReason::OrganizationMember,
             };
             CodeRunner {
                 user_id: row.user_id,

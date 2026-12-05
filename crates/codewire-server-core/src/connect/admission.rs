@@ -258,6 +258,24 @@ pub async fn admit_stream(
     fence: &Fence,
     org_id: Option<&str>,
 ) -> Result<(Admitted, Watch), connectrpc::ConnectError> {
+    admit_stream_inner(ctx, fence, org_id, None).await
+}
+
+pub async fn admit_environment_stream(
+    ctx: &connectrpc::RequestContext,
+    fence: &Fence,
+    org_id: &str,
+    environment_id: &str,
+) -> Result<(Admitted, Watch), connectrpc::ConnectError> {
+    admit_stream_inner(ctx, fence, Some(org_id), Some(environment_id)).await
+}
+
+async fn admit_stream_inner(
+    ctx: &connectrpc::RequestContext,
+    fence: &Fence,
+    org_id: Option<&str>,
+    environment_id: Option<&str>,
+) -> Result<(Admitted, Watch), connectrpc::ConnectError> {
     let recheck = ctx
         .extensions()
         .get::<AdmissionRecheck>()
@@ -270,6 +288,10 @@ pub async fn admit_stream(
     .ok_or_else(|| connectrpc::ConnectError::unauthenticated("access revoked"))?;
     let admitted = match org_id {
         Some(org_id) => admitted.in_organization(org_id),
+        None => admitted,
+    };
+    let admitted = match environment_id {
+        Some(environment_id) => admitted.in_environment(environment_id),
         None => admitted,
     };
     let watch = fence

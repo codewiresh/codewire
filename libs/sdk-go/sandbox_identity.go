@@ -25,7 +25,8 @@ type EnvironmentIdentityGroups struct {
 
 // IdentityGroupUser is a member who can run code in a Sandbox, and so use its
 // groups. Reason is "creator", "owner_grant", "operator_grant",
-// "organization_admin", or "unknown" for a reason this SDK does not know yet.
+// "organization_admin", "organization_member", or "unknown" for a reason this
+// SDK does not know yet.
 type IdentityGroupUser struct {
 	UserID string `json:"user_id"`
 	Email  string `json:"email"`
@@ -113,7 +114,8 @@ var identityGroupUserReasons = map[codewirev1.IdentityGroupUserReason]string{
 	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_CREATOR:            "creator",
 	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OWNER_GRANT:        "owner_grant",
 	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT:     "operator_grant",
-	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN: "organization_admin",
+	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN:  "organization_admin",
+	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER: "organization_member",
 }
 
 // GetGroups returns a Sandbox's groups.

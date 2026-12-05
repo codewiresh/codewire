@@ -56,6 +56,26 @@
           const choice = form.querySelector('[name="tailscale_selection"]:checked');
           summary.textContent = choice?.closest("label")?.querySelector("[data-tailscale-option-name]")?.textContent || "Off";
         }
+        if (opener.dataset.sandboxOpen === "privacy") {
+          const choice = form.querySelector('[name="visibility"]:checked');
+          const isOrg = choice?.value === "organization";
+          const privacyScreen = form.querySelector('[data-sandbox-detail="privacy"]');
+          const orgName = privacyScreen?.dataset.orgName || "Organization";
+          const icon = opener.querySelector("[data-privacy-summary-icon]");
+          const text = opener.querySelector("[data-privacy-summary-text]");
+          if (icon) icon.setAttribute("href", `/assets/codewire/icons-v2.svg#${isOrg ? "icon-eye" : "icon-eye-off"}`);
+          if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
+          const hasPersonalCreds = Boolean(form.querySelector('[name="credential_profile"]')?.value);
+          const hasPersonalSecrets = Boolean(form.querySelector('[name="include_user_secrets"]:checked'));
+          const warning = privacyScreen?.querySelector("[data-privacy-warning]");
+          const helper = privacyScreen?.querySelector("[data-privacy-helper]");
+          const members = privacyScreen?.querySelector("[data-privacy-access-members]");
+          const admins = privacyScreen?.querySelector("[data-privacy-access-admins]");
+          if (warning) warning.hidden = !(isOrg && (hasPersonalCreds || hasPersonalSecrets));
+          if (helper) helper.hidden = isOrg;
+          if (members) members.textContent = isOrg ? "Open, terminal, files, ports, start" : "No access unless explicitly granted";
+          if (admins) admins.textContent = isOrg ? "Full access" : "Billing, audit logs, Stop and Delete only";
+        }
       }
       for (const choice of imageChoices.querySelectorAll("button")) {
         choice.setAttribute("aria-pressed", String(choice.dataset.image === image.value));
@@ -202,6 +222,7 @@
     form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
       if (event.target.name === "preset_id") render();
+      else refreshDescriptions();
     });
     form.addEventListener("invalid", (event) => {
       const detail = event.target.closest("[data-sandbox-detail]");
@@ -257,6 +278,38 @@
       save.hidden = event.target.value === initial;
       summary.textContent = event.target.closest("label").querySelector(".cw-sandbox-policy-copy span").textContent;
     });
+    const privacy = details.find((detail) => detail.dataset.workspaceDetail === "privacy");
+    const privacySave = privacy?.querySelector("[data-workspace-privacy-save]");
+    const initialPrivacy = privacy?.querySelector('[name="visibility"]:checked')?.value;
+    privacy?.addEventListener("change", (event) => {
+      if (event.target.name !== "visibility") return;
+      const isOrg = event.target.value === "organization";
+      const orgName = privacy.dataset.orgName || "Organization";
+      const hasPersonal = privacy.dataset.hasPersonalSources === "true";
+      if (privacySave) privacySave.hidden = event.target.value === initialPrivacy;
+      const icon = overview.querySelector("[data-workspace-privacy-icon]");
+      const text = overview.querySelector("[data-workspace-privacy-text]");
+      if (icon) icon.setAttribute("href", `/assets/codewire/icons-v2.svg#${isOrg ? "icon-eye" : "icon-eye-off"}`);
+      if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
+      const warning = privacy.querySelector("[data-workspace-privacy-warning]");
+      const helper = privacy.querySelector("[data-workspace-privacy-helper]");
+      const members = privacy.querySelector("[data-workspace-privacy-members]");
+      const admins = privacy.querySelector("[data-workspace-privacy-admins]");
+      if (warning) warning.hidden = !(isOrg && hasPersonal);
+      if (helper) {
+        helper.textContent = isOrg
+          ? "Switching to Private immediately ends other members' active sessions on this Sandbox."
+          : "Organization owners and admins can still see Private Sandboxes in billing and audit logs, and may Stop or Delete them, but cannot open sessions or edit settings.";
+      }
+      if (members) members.textContent = isOrg ? "Open, terminal, files, ports, start" : "No access unless explicitly granted";
+      if (admins) admins.textContent = isOrg ? "Full access" : "Billing, audit logs, Stop and Delete only";
+    });
+    const requested = content.closest("dialog")?.dataset.pendingWorkspaceDetail;
+    if (requested && details.some((detail) => detail.dataset.workspaceDetail === requested)) {
+      delete content.closest("dialog").dataset.pendingWorkspaceDetail;
+      show(requested);
+      details.find((detail) => detail.dataset.workspaceDetail === requested)?.querySelector("h3")?.focus();
+    }
     const ports = content.querySelector("#sandbox-ports-content");
     const portsValue = overview.querySelector("[data-workspace-ports-summary]");
     const countPorts = () => {
@@ -276,6 +329,13 @@
     document.querySelectorAll(".cw-sandbox-settings").forEach(mount);
     document.querySelectorAll("#sandbox-settings-content").forEach(mountWorkspace);
   };
+  document.addEventListener("click", (event) => {
+    const trigger = event.target.closest("[data-open-workspace-detail]");
+    if (!trigger) return;
+    const dialogId = trigger.dataset.dialogOpen;
+    const dialog = dialogId ? document.getElementById(dialogId) : null;
+    if (dialog) dialog.dataset.pendingWorkspaceDetail = trigger.dataset.openWorkspaceDetail;
+  }, true);
   document.addEventListener("htmx:afterSwap", wire);
   document.addEventListener("codewire:drawer-replaced", wire);
   wire();

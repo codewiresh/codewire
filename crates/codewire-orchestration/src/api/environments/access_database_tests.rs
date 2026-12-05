@@ -5,6 +5,8 @@
 use super::*;
 use crate::api::runtime_lease_test_support::LeaseFixture;
 
+mod visibility_tests;
+
 fn session(user_id: &str) -> AuthUser {
     AuthUser {
         user_id: user_id.to_string(),
@@ -102,7 +104,9 @@ async fn db_only_current_members_reach_an_environment() {
     .unwrap();
     assert_eq!(reasons, ["not a member", "not a member"]);
 
-    // A non-creator member reaches it as an admin or through a sufficient grant.
+    // On a private environment (the default), a non-creator admin only gets
+    // metadata (`viewer`) access and is refused `operator`/`owner`, while a
+    // regular member needs an explicit grant.
     execute(
         &fixture,
         "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($2, $1, $2, 'admin')",
@@ -110,7 +114,22 @@ async fn db_only_current_members_reach_an_environment() {
     )
     .await;
     let peer_key = api_key(peer, id);
+    assert!(allowed(&fixture, &peer_key, "viewer").await);
+    assert!(!allowed(&fixture, &peer_key, "operator").await);
+    assert!(!allowed(&fixture, &peer_key, "owner").await);
+    execute(
+        &fixture,
+        "UPDATE environments SET visibility = 'organization' WHERE id = $1",
+        &[id],
+    )
+    .await;
     assert!(allowed(&fixture, &peer_key, "owner").await);
+    execute(
+        &fixture,
+        "UPDATE environments SET visibility = 'private' WHERE id = $1",
+        &[id],
+    )
+    .await;
     execute(
         &fixture,
         "UPDATE org_members SET role = 'member' WHERE id = $1",

@@ -32,6 +32,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     51: "hibernate_fallback_reason", 52: "labels",
     # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
     53: "tailscale",
+    54: "visibility",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -53,6 +54,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     39: "labels",
     # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
     40: "tailscale",
+    41: "visibility",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -166,6 +168,10 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
     isolation_tier = _enum_suffix(message, "isolation_tier", "ISOLATION_TIER_")
     value["isolation_tier"] = (
         "standard" if isolation_tier in ("unspecified", "standard") else isolation_tier
+    )
+    visibility = _enum_suffix(message, "visibility", "ENVIRONMENT_VISIBILITY_")
+    value["visibility"] = (
+        "private" if visibility in ("unspecified", "private") else visibility
     )
     for field, prefix in (
         ("network_state", "NETWORK_ATTACHMENT_STATE_"),

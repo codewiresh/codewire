@@ -464,6 +464,11 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
     };
     for environment in &mut sandboxes {
         super::environments::apply_confidential_visibility(state, environment);
+        super::environments::apply_sandbox_visibility_presentation(
+            &view.account_id,
+            organization.can_admin,
+            environment,
+        );
     }
     view.select_organization(&organization, sandboxes, available);
     Ok(view)
@@ -499,6 +504,11 @@ pub(super) async fn select_shell_organization(
     let mut sandboxes = rail.unwrap_or_default();
     for environment in &mut sandboxes {
         super::environments::apply_confidential_visibility(state, environment);
+        super::environments::apply_sandbox_visibility_presentation(
+            &view.account_id,
+            organization.can_admin,
+            environment,
+        );
     }
     view.select_organization(&organization, sandboxes, rail_available);
     Ok(())

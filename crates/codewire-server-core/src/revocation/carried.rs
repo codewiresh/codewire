@@ -87,6 +87,7 @@ impl CarriedAdmission {
             user_id: bounded(&self.user_id)?,
             credential,
             organization,
+            environment: None,
         })
     }
 }
