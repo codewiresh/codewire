@@ -65,7 +65,7 @@ SERVICES_IMAGES = {"services", "codewire-services"}
 # privileged container's socket.
 KVM_DEVICE_PLUGIN = "codewire-kvm-device-plugin"
 KVM_DEVICE_PLUGIN_DIRECTORY = "/var/lib/kubelet/device-plugins"
-KVM_DEVICE_PLUGIN_COMMAND = ["/cw-kvm-device-plugin", "--devices", "110"]
+KVM_DEVICE_PLUGIN_COMMAND = ["/cw-kvm-device-plugin", "--devices", "240"]
 KVM_DEVICE_PLUGIN_CONTEXT = {
     "privileged": True, "runAsUser": 0, "runAsGroup": 0, "runAsNonRoot": False, "readOnlyRootFilesystem": True,
 }
