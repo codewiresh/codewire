@@ -1179,6 +1179,13 @@ run_paths_case ci_done_measures pull_request refs/pull/3144/head false \
   .gitea/workflows/ci-done-measures.yaml \
   scripts/ci/measure/ci-done-measures \
   scripts/ci/tests/test-ci-done-measures.py
+run_paths_case test_coverage_tooling pull_request refs/pull/6931/head false \
+  'policy security security_js' \
+  .gitea/workflows/coverage.yaml \
+  scripts/dev/coverage.py \
+  scripts/dev/coverage-sdk-ts.mjs \
+  scripts/dev/coverage_sdk_python.py \
+  scripts/ci/tests/test-coverage.py
 run_paths_case credential_canary_scanner pull_request refs/pull/3999/head false \
   'policy security security_js' \
   scripts/ci/verify/scan-credential-canaries.py \

@@ -948,6 +948,7 @@ run_ci_script_tests() {
   python3 -I -B scripts/ci/tests/test-scan-credential-canaries.py
   python3 -I -B scripts/ci/tests/test-scan-token-shapes.py
   python3 -I -B scripts/ci/tests/test-ci-done-measures.py
+  python3 -I -B scripts/ci/tests/test-coverage.py
   scripts/ci/tests/test-verify-tested-tree-receipt.sh
   scripts/ci/tests/test-ci-tests-wired.sh
   scripts/ci/tests/test-resolve-deployed-source.sh

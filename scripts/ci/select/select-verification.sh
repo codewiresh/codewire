@@ -1021,6 +1021,7 @@ if [ "$event_selected" = false ]; then
       .gitea/workflows/manual-diagnostics.yaml|\
       .gitea/workflows/ci-start-latency.yaml|\
       .gitea/workflows/ci-done-measures.yaml|\
+      .gitea/workflows/coverage.yaml|\
       .gitea/workflows/github-app-permissions.yaml|\
       .gitea/workflows/test-archive-measure.yaml|\
       .gitea/workflows/build-runner-measure.yaml|\
@@ -1052,6 +1053,8 @@ if [ "$event_selected" = false ]; then
       scripts/ci/select/last-scheduled-run.py|\
       scripts/ci/tests/test-last-scheduled-run.py|\
       scripts/ci/tests/test-ci-done-measures.py|\
+      scripts/dev/coverage.py|scripts/dev/coverage-sdk-ts.mjs|\
+      scripts/dev/coverage_sdk_python.py|scripts/ci/tests/test-coverage.py|\
       scripts/ci/verify/scan-credential-canaries.py|\
       scripts/ci/tests/test-scan-credential-canaries.py|\
       scripts/ci/verify/scan-token-shapes.py|\

@@ -31,6 +31,8 @@ help:
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test-ui      - Run Playwright UI tests"
+	@echo "  make coverage     - Collect unit test coverage (Rust workspace + Go/TS/Python SDKs)"
+	@echo "  make coverage-all - Collect unit + Postgres DB test coverage (Rust workspace + SDKs)"
 	@echo "  make test-ui-dashboard-ssr - Alias for the canonical Rust browser proof"
 	@echo "  make test-ui-kind - Run the complete Rust dashboard suite against interactive Kind"
 	@echo "  make e2e-kind     - Run the isolated Rust-owned Kind product gate"
@@ -695,3 +697,24 @@ sdk-e2e-ts:
 sdk-e2e-rust:
 	cargo run --locked -p codewire --example quickstart
 	cargo run --locked -p codewire --example run_agent
+
+# Test coverage (Rust workspace + Go/TS/Python SDKs; artifacts under .tmp/coverage)
+.PHONY: coverage coverage-all coverage-rust coverage-go coverage-ts coverage-python
+
+coverage:
+	python3 -B scripts/dev/coverage.py $(COVERAGE_ARGS)
+
+coverage-all:
+	python3 -B scripts/dev/coverage.py --include-db $(COVERAGE_ARGS)
+
+coverage-rust:
+	python3 -B scripts/dev/coverage.py --rust $(COVERAGE_ARGS)
+
+coverage-go:
+	python3 -B scripts/dev/coverage.py --go $(COVERAGE_ARGS)
+
+coverage-ts:
+	python3 -B scripts/dev/coverage.py --ts $(COVERAGE_ARGS)
+
+coverage-python:
+	python3 -B scripts/dev/coverage.py --python $(COVERAGE_ARGS)

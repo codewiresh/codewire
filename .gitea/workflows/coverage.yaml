@@ -1,0 +1,130 @@
+# zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this coverage measurement workflow has no secret, OIDC or write-capable integration.
+name: Test coverage
+
+# Manual and weekly coverage baseline off the PR and main CI critical path.
+# Measures line/function/region coverage for the Rust workspace (unit tests and
+# optionally Postgres database test suites) plus line/statement coverage for the
+# Go, TypeScript and Python SDKs.
+on:
+  workflow_dispatch:
+    inputs:
+      include_db:
+        description: Include Postgres database test suites in Rust coverage
+        required: false
+        default: true
+        type: boolean
+      components:
+        description: Components to measure (all, rust, sdks)
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - rust
+          - sdks
+  schedule:
+    - cron: '0 4 * * 0'
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  coverage:
+    # zizmor: ignore[excessive-permissions] This job has no OIDC or secret and only builds, tests and reports repository coverage.
+    name: Measure test coverage
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_HEAVY || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_HEAVY' }}
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-cache/coverage
+      CODEWIRE_CARGO_CI_TARGET_DIR: ${{ github.workspace }}/target/ci-cache/coverage
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select the warm Rust cache
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
+
+      - name: Bound cargo jobs by memory
+        run: scripts/ci/setup/bound-cargo-jobs.sh
+
+      - name: Verify sealed Rust toolchain
+        run: scripts/ci/setup/assert-ci-runner-image.sh
+
+      - name: Ensure LLVM coverage tools
+        env:
+          COMPONENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.components || 'all' }}
+        run: |
+          set -euo pipefail
+          if [ "$COMPONENTS" = sdks ]; then
+            exit 0
+          fi
+          sysroot="$(rustc --print sysroot)"
+          host="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          tool_dir="$sysroot/lib/rustlib/$host/bin"
+          if [ -x "$tool_dir/llvm-profdata" ] && [ -x "$tool_dir/llvm-cov" ]; then
+            echo "using rustc llvm-tools at $tool_dir"
+            exit 0
+          fi
+          if command -v llvm-profdata >/dev/null 2>&1 && command -v llvm-cov >/dev/null 2>&1; then
+            echo "using system llvm-profdata and llvm-cov"
+            exit 0
+          fi
+          rustup component add llvm-tools
+
+      - name: Install Go and Node toolchains for SDK coverage
+        env:
+          COMPONENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.components || 'all' }}
+        run: |
+          set -euo pipefail
+          if [ "$COMPONENTS" = rust ]; then
+            exit 0
+          fi
+          scripts/ci/setup/setup-go.sh 1.27.4
+          scripts/ci/setup/setup-node.sh 22.23.4
+
+      - name: Make Postgres fixture image present
+        env:
+          COMPONENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.components || 'all' }}
+          INCLUDE_DB: ${{ github.event_name == 'workflow_dispatch' && inputs.include_db || 'true' }}
+          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
+        run: |
+          set -euo pipefail
+          if [ "$COMPONENTS" != sdks ] && [ "$INCLUDE_DB" = true ]; then
+            scripts/ci/setup/load-fixture-images.sh postgres
+          fi
+
+      - name: Collect test coverage
+        env:
+          COMPONENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.components || 'all' }}
+          INCLUDE_DB: ${{ github.event_name == 'workflow_dispatch' && inputs.include_db || 'true' }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/coverage"
+          args=(--out "$out_dir" --target-dir "$CARGO_TARGET_DIR/coverage" --no-fail-fast)
+          case "$COMPONENTS" in
+            all) ;;
+            rust) args+=(--rust) ;;
+            sdks) args+=(--go --ts --python) ;;
+            *)
+              echo "::error::unsupported components value: $COMPONENTS"
+              exit 2
+              ;;
+          esac
+          if [ "$COMPONENTS" != sdks ] && [ "$INCLUDE_DB" = true ]; then
+            args+=(--include-db)
+          fi
+          python3 -B scripts/dev/coverage.py "${args[@]}"
+
+      - name: Upload coverage artifacts
+        if: ${{ always() }}
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: test-coverage-${{ github.run_id }}
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: error
+          retention-days: 30
