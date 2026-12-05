@@ -983,7 +983,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-ch-wb: 15ch; --bento-ch-browser: 42ch; --bento-ch-feat: 24ch;
   --bento-cur-w: .58em; --bento-cur-h: 1.15em;
   --bento-nav-pad: 5px 6px 5px 16px;
-  --bento-nav-pad-sm: 4px 5px 4px 10px;
+  --bento-nav-pad-sm: 4px;
+  --bento-nav-pad-sm-scrolled: 4px 4px 4px 10px;
   --bento-nav-cta-pad: 0 15px 1px;
   --bento-install-pad: 6px 6px 6px 16px;
   --bento-win-bar-pad: 11px 14px;
@@ -1144,7 +1145,6 @@ body[data-route="home"] .float-nav {
   z-index: 50;
   display: flex;
   align-items: center;
-  gap: var(--bento-6);
   padding: var(--bento-nav-pad);
   border-radius: var(--radius-pill);
   background: var(--bento-nav-bg);
@@ -1167,7 +1167,7 @@ body[data-route="home"] .float-nav.scrolled .nav-brand,
 body[data-route="home"] .float-nav .nav-brand:focus-visible {
   max-width: var(--bento-108);
   opacity: 1;
-  margin-right: var(--space-m);
+  margin-right: var(--bento-18);
 }
 body[data-route="home"] .float-nav .nav-brand svg {
   display: block;
@@ -1181,7 +1181,7 @@ body[data-route="home"] .float-nav .nav-links {
   align-items: center;
   height: var(--bento-32);
   gap: var(--space-l);
-  margin-right: var(--bento-6);
+  margin-right: var(--space-m);
 }
 body[data-route="home"] .float-nav .nav-links a {
   display: inline-flex;
@@ -1214,6 +1214,7 @@ body[data-route="home"] .cw-site-icon.icon-btn {
   place-items: center;
   width: var(--bento-32);
   height: var(--bento-32);
+  margin-left: var(--bento-6);
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
@@ -2110,6 +2111,8 @@ body[data-route="home"] .toast {
   body[data-route="home"] .pair-row,
   body[data-route="home"] .cw-proxy-pair { display: grid; grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .float-nav { top: var(--bento-14); right: var(--bento-14); padding: var(--bento-nav-pad-sm); }
+  body[data-route="home"] .float-nav.scrolled,
+  body[data-route="home"] .float-nav:has(.nav-brand:focus-visible) { padding: var(--bento-nav-pad-sm-scrolled); }
   body[data-route="home"] .float-nav .nav-links { display: none; }
   body[data-route="home"] .cw-site-icon.icon-btn.menuBtn { display: grid; }
   body[data-route="home"] .net-box { height: var(--bento-320); }

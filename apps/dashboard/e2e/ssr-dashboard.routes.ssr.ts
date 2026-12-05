@@ -40,7 +40,20 @@ test.describe("homepage", () => {
     expect(await page.locator("body").evaluate((body) => body.scrollWidth <= window.innerWidth)).toBe(true);
     await page.waitForLoadState("networkidle");
     expect(errors).toEqual([]);
-    if (isMobile) await page.getByRole("button", { name: "Menu" }).click();
+    if (isMobile) {
+      const ctaInsets = await page.evaluate(() => {
+        const header = document.querySelector("#floatNav")!.getBoundingClientRect();
+        const button = document.querySelector("#floatNav .nav-cta")!.getBoundingClientRect();
+        return {
+          top: button.top - header.top,
+          bottom: header.bottom - button.bottom,
+          left: button.left - header.left,
+        };
+      });
+      expect(Math.abs(ctaInsets.left - ctaInsets.top), "collapsed Get started left matches top inset").toBeLessThanOrEqual(1);
+      expect(Math.abs(ctaInsets.left - ctaInsets.bottom), "collapsed Get started left matches bottom inset").toBeLessThanOrEqual(1);
+      await page.getByRole("button", { name: "Menu" }).click();
+    }
     const main = page.getByRole("navigation", { name: isMobile ? "Menu" : "Main" });
     await expect(main.getByRole("link", { name: "Docs" })).toHaveAttribute("href", "/docs");
     await expect(main.getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");

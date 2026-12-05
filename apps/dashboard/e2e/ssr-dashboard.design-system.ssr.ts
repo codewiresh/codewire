@@ -666,6 +666,43 @@ test("a policy's Used by list opens beside its number and shows every name witho
   expect.soft(shape.height, "not a full-height panel").toBeLessThan(shape.viewport * 0.8);
 });
 
+// When the homepage floating nav collapses (<= 900 px) and is unscrolled, the
+// Get started pill is the leftmost visible item inside the pill bar: its left
+// inset must match its top and bottom inset without extra left padding or a
+// phantom flex gap after the collapsed brand mark.
+test("the collapsed homepage nav insets Get started equally on top, bottom, and left", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/home.html`);
+  await page.evaluate(() => document.fonts.ready);
+
+  const nav = page.locator("#floatNav");
+  const cta = nav.locator(".nav-cta");
+  await expect(cta).toBeVisible();
+
+  const width = page.viewportSize()!.width;
+  const insets = await page.evaluate(() => {
+    const header = document.querySelector("#floatNav")!.getBoundingClientRect();
+    const button = document.querySelector("#floatNav .nav-cta")!.getBoundingClientRect();
+    return {
+      top: button.top - header.top,
+      bottom: header.bottom - button.bottom,
+      left: button.left - header.left,
+    };
+  });
+
+  expect(insets.top, "top inset").toBeGreaterThan(0);
+  expect(Math.abs(insets.top - insets.bottom), "top matches bottom inset").toBeLessThanOrEqual(1);
+
+  if (width <= 900) {
+    expect(Math.abs(insets.left - insets.top), `collapsed left (${insets.left}) matches top (${insets.top})`).toBeLessThanOrEqual(1);
+    expect(Math.abs(insets.left - insets.bottom), `collapsed left (${insets.left}) matches bottom (${insets.bottom})`).toBeLessThanOrEqual(1);
+  } else {
+    await expect(nav.locator(".nav-links")).toBeVisible();
+    expect(insets.left, "desktop nav links sit to the left of Get started").toBeGreaterThan(insets.top);
+  }
+});
+
 // What draws every fixture: the browser's GPU process. A host GPU driver in it
 // can block, and then no frame arrives and every click waits out its timeout
 // for a stable element (#3019). playwright.config.ts keeps the browser off the
