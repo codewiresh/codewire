@@ -52,6 +52,12 @@ const designFixtureTrace = process.env.CODEWIRE_PLAYWRIGHT_FAILURE_TRACE === "1"
 const designFixtureProjects = [
   {
     name: "design-fixtures-desktop",
+    // Every design-fixture spec opens its own page against the read-only static
+    // design server and holds no shared state (run-design-fixtures.sh,
+    // design-fixtures.test.ts). Keep fullyParallel scoped to these two projects
+    // so large fixture files fan out across all workers without changing the
+    // serial live-application SSR projects below.
+    fullyParallel: true,
     testMatch: designFixtureSpecPattern,
     timeout: designFixtureTimeout,
     use: {
@@ -66,6 +72,7 @@ const designFixtureProjects = [
   // (e2e/helpers/design-fixtures-mobile.ts); the rest run once, above.
   {
     name: "design-fixtures-mobile",
+    fullyParallel: true,
     testMatch: designFixtureSpecPattern,
     grep: new RegExp(designFixtureMobileTag),
     timeout: designFixtureTimeout,

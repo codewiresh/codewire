@@ -50,3 +50,13 @@ test("the verification selector keeps exactly the fixture specs out of Kind", ()
   const named = [...selector.matchAll(/apps\/dashboard\/e2e\/(ssr-dashboard\.[\w.-]+\.ssr\.ts)/g)].map((match) => match[1]);
   assert.deepEqual(named.sort(), [...designFixtureSpecs].sort());
 });
+
+test("fixture specs stay stateless so design-fixtures projects can run fullyParallel", () => {
+  for (const name of designFixtureSpecs) {
+    assert.doesNotMatch(
+      source(name),
+      /\btest\.(?:describe\.serial|beforeAll|afterAll)\b/,
+      `${name} shares state across tests and cannot run fullyParallel`,
+    );
+  }
+});
