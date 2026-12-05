@@ -2097,6 +2097,22 @@
         sendBtn.disabled = !canSubmit();
       }
 
+      function publishSidebarSessionState(state, activity) {
+        if (!tab.agentSession?.sessionId || !environment) return;
+        const detail = {
+          environmentId: environment,
+          sessionId: tab.agentSession.sessionId,
+          kind: "agent",
+          app: tab.agentSession.agentId || "agy",
+          title: tab.label || tab.agentSession.agentName || "Agent",
+          state,
+          driverId: tab.agentSession.driverId,
+          launchGeneration: tab.agentSession.launchGeneration,
+        };
+        if (typeof activity === "string") detail.activity = activity;
+        document.dispatchEvent(new CustomEvent("codewire:workspace:session-state", { detail }));
+      }
+
       function lockSessionContext() {
         if (trigger) trigger.disabled = true;
         closeMenu(false);
@@ -2283,6 +2299,7 @@
           label: "Resuming…",
         });
         syncBusyControls();
+        publishSidebarSessionState("working", "Resuming…");
         try {
           const response = await fetch(`${basePrefix}/_actions/agents/control`, {
             method: "POST",
@@ -2408,6 +2425,7 @@
         if (activeTurn === turn) activeTurn = null;
         tab.busy = false;
         syncBusyControls();
+        publishSidebarSessionState(state === "error" || state === "failed" ? "error" : "idle", "");
         scrollThreadIfNearBottom();
       }
 
@@ -2548,6 +2566,7 @@
           if (!data || isSettledMessage(data.msg)) return;
           tab.busy = true;
           syncBusyControls();
+          publishSidebarSessionState("working", "");
           resolveTurn(data.msg);
         });
         source.addEventListener("delta", (event) => {
@@ -2557,6 +2576,7 @@
           if (turn.settled) return;
           tab.busy = true;
           syncBusyControls();
+          publishSidebarSessionState("working");
           if (turn.steps.size === 0) turn.summaryText.textContent = "Responding…";
           turn.text += data.text;
           scheduleProseRender(turn);
@@ -2566,7 +2586,9 @@
           if (!data || isSettledMessage(data.msg)) return;
           const turn = resolveTurn(data.msg);
           if (turn.settled) return;
-          upsertToolStep(turn, data.id, data.label || data.kind || "Tool", "running");
+          const label = data.label || data.kind || "Tool";
+          upsertToolStep(turn, data.id, label, "running");
+          publishSidebarSessionState("working", label);
         });
         source.addEventListener("tool_end", (event) => {
           const data = parseData(event);
@@ -2574,6 +2596,7 @@
           const turn = resolveTurn(data.msg);
           if (turn.settled) return;
           upsertToolStep(turn, data.id, data.summary || "", data.ok === false ? "failed" : "done");
+          publishSidebarSessionState("working", "");
         });
         source.addEventListener("turn_end", (event) => {
           const data = parseData(event);
@@ -2634,6 +2657,7 @@
         activateThreadView();
         const data = await fetchAgentThread();
         if (data && !tab.disposed) {
+          let restoredWorking = false;
           for (const msg of data.messages || []) {
             const msgAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
             if (msg.text || msgAttachments.length > 0) {
@@ -2646,9 +2670,19 @@
               settleTurn(turn, msg.state || "completed", msg.error);
             } else if (msg.state === "running" || msg.state === "accepted") {
               tab.busy = true;
+              restoredWorking = true;
               createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
               syncBusyControls();
             }
+          }
+          const driverPhase = data.current?.driver?.phase;
+          const hasActiveDriver = Boolean(data.current?.driver?.active_message_id);
+          if (restoredWorking || driverPhase === "busy" || driverPhase === "starting" || hasActiveDriver) {
+            tab.busy = true;
+            syncBusyControls();
+            publishSidebarSessionState("working", "");
+          } else {
+            publishSidebarSessionState(driverPhase === "failed" ? "error" : "idle", "");
           }
         }
         if (!tab.disposed) attachAgentStream(session.sessionId);
@@ -3125,6 +3159,7 @@
             { optimistic: true, label: "Thinking…" },
           );
           scrollToBottom(true);
+          if (!isLaunch) publishSidebarSessionState("working", "");
         }
         syncBusyControls();
 
@@ -3140,7 +3175,10 @@
             }
             if (activeTurn === optimisticTurn) activeTurn = null;
           }
-          if (action !== "steer") tab.busy = prevBusy;
+          if (action !== "steer") {
+            tab.busy = prevBusy;
+            if (!isLaunch) publishSidebarSessionState(prevBusy ? "working" : "idle", "");
+          }
           if (isLaunch) {
             unlockSessionContext();
             restoreTabTitle(prevTabLabel);
@@ -3222,6 +3260,12 @@
               durable: agent.id === "pi",
               queueFollowUps: agent.id === "pi",
             };
+            publishSidebarSessionState("working", "");
+            if (active === tab.id) {
+              document.dispatchEvent(new CustomEvent("codewire:workspace:active-session", {
+                detail: { environmentId: environment, kind: "agent", sessionId: payload.sessionId },
+              }));
+            }
             const serverMsgId = payload.messageId || requestId;
             confirmUserBubble(userEntry, serverMsgId);
             if (optimisticTurn) {

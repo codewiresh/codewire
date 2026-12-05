@@ -2204,11 +2204,14 @@ if (app) {
 
   const sessionCache = new Map();
   const inFlight = new Set();
+  const pendingRefetch = new Map();
+  const localSessionEpoch = new Map();
   const seenSessions = new Set();
   const activeSession = { environmentId: null, kind: null, sessionId: null };
   const NEW_SESSION_POPOVER_ID = "rail-new-session-popover";
   const NEW_SESSION_MARGIN = 8;
   const NEW_SESSION_GAP = 4;
+  let cacheEpoch = 0;
   let accountIdCache = "";
   let newSessionPopover = null;
   let newSessionAnchor = null;
@@ -2495,9 +2498,46 @@ if (app) {
     renderCollapsedRail();
   };
 
+  const mergeServerSessions = (envId, serverSessions, startedEpoch) => {
+    const existing = sessionCache.get(envId) || [];
+    const byId = new Map(existing.map((s) => [s.id, s]));
+    const seenIds = new Set();
+    const merged = serverSessions.map((server) => {
+      seenIds.add(server.id);
+      const prev = byId.get(server.id);
+      if (!prev) return server;
+      const key = `${envId}:${server.id}`;
+      const localEpoch = localSessionEpoch.get(key) || 0;
+      if (localEpoch > startedEpoch) {
+        return {
+          ...server,
+          state: prev.state,
+          activity: prev.state === "working" ? (prev.activity || server.activity || "") : "",
+        };
+      }
+      if (server.state === "working" && !server.activity && prev.state === "working" && prev.activity) {
+        return { ...server, activity: prev.activity };
+      }
+      return server;
+    });
+    for (const prev of existing) {
+      if (seenIds.has(prev.id)) continue;
+      const key = `${envId}:${prev.id}`;
+      if ((localSessionEpoch.get(key) || 0) > startedEpoch) {
+        merged.unshift(prev);
+      }
+    }
+    return merged;
+  };
+
   const fetchSandboxSessions = async (slug, envId) => {
-    if (!slug || !envId || inFlight.has(envId)) return;
+    if (!slug || !envId) return;
+    if (inFlight.has(envId)) {
+      pendingRefetch.set(envId, slug);
+      return;
+    }
     inFlight.add(envId);
+    const startedEpoch = cacheEpoch;
     try {
       const res = await window.fetch(`/${encodeURIComponent(slug)}/${encodeURIComponent(envId)}/_fragments/sidebar-sessions`, {
         credentials: "same-origin",
@@ -2507,13 +2547,18 @@ if (app) {
       const data = await res.json();
       if (data && typeof data.accountId === "string") accountIdCache = data.accountId;
       if (data && Array.isArray(data.sessions)) {
-        sessionCache.set(envId, data.sessions);
+        sessionCache.set(envId, mergeServerSessions(envId, data.sessions, startedEpoch));
         renderAllRails();
       }
     } catch {
       /* Sidebar session list is best-effort; never interrupt navigation. */
     } finally {
       inFlight.delete(envId);
+      const queuedSlug = pendingRefetch.get(envId);
+      if (queuedSlug) {
+        pendingRefetch.delete(envId);
+        void fetchSandboxSessions(queuedSlug, envId);
+      }
     }
   };
 
@@ -2941,6 +2986,45 @@ if (app) {
     activeSession.sessionId = detail.sessionId || null;
     if (detail.sessionId) markRead(detail.environmentId, detail.sessionId);
     else renderAllRails();
+  });
+
+  document.addEventListener("codewire:workspace:session-state", (event) => {
+    const detail = event.detail;
+    if (!detail?.environmentId || !detail?.sessionId || !detail?.state) return;
+    const envId = String(detail.environmentId);
+    const sessionId = String(detail.sessionId);
+    const nextState = String(detail.state);
+    const existing = sessionCache.get(envId) || [];
+    const idx = existing.findIndex((s) => s.id === sessionId);
+    const next = existing.slice();
+    if (idx >= 0) {
+      const prev = next[idx];
+      const nextActivity = nextState === "working"
+        ? (typeof detail.activity === "string" ? detail.activity : (prev.activity || ""))
+        : "";
+      localSessionEpoch.set(`${envId}:${sessionId}`, ++cacheEpoch);
+      if (prev.state === nextState && (prev.activity || "") === nextActivity) return;
+      next[idx] = {
+        ...prev,
+        state: nextState,
+        activity: nextActivity,
+      };
+    } else {
+      localSessionEpoch.set(`${envId}:${sessionId}`, ++cacheEpoch);
+      next.unshift({
+        id: sessionId,
+        kind: String(detail.kind || "agent"),
+        app: String(detail.app || "agy"),
+        title: String(detail.title || "Agent"),
+        state: nextState,
+        activity: nextState === "working" && typeof detail.activity === "string" ? detail.activity : "",
+        kindDetail: "",
+        driverId: detail.driverId ? String(detail.driverId) : undefined,
+        launchGeneration: detail.launchGeneration != null ? Number(detail.launchGeneration) : undefined,
+      });
+    }
+    sessionCache.set(envId, next);
+    renderAllRails();
   });
 
   document.body.addEventListener("codewire:live:session", (event) => {

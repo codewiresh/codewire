@@ -642,3 +642,109 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
     expect(entry.overflowY, `${entry.selector} overflow-y`).toBe("visible");
   }
 });
+
+test("managed Agent Chat working dots render on initial load and clear live on session events without refresh (#7076)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const envId = "00000000-0000-0000-0000-000000000001";
+  const agentSessionId = "session-00000000-0000-0000-0000-000000000901";
+  let agentState: "working" | "idle" | "error" = "working";
+  let fetchCount = 0;
+  let holdNextFetch = false;
+  let releaseHeldFetch: (() => void) | null = null;
+
+  // Serve the sidebar-sessions fixture with static seeding disabled so dashboard.js
+  // performs live /_fragments/sidebar-sessions fetches.
+  await page.route("**/reference/fixtures/sidebar-sessions.html", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text())
+      .replaceAll(' data-rail-static-sessions="true"', "")
+      .replaceAll(/ data-rail-sessions-seed='[^']*'/g, "");
+    await route.fulfill({ response, body: html });
+  });
+
+  await page.route(`**/personal/${envId}/_fragments/sidebar-sessions`, async (route) => {
+    fetchCount += 1;
+    const snapshotState = agentState;
+    if (holdNextFetch) {
+      holdNextFetch = false;
+      await new Promise<void>((resolve) => { releaseHeldFetch = resolve; });
+    }
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        environmentId: envId,
+        active: true,
+        sessions: [
+          {
+            id: agentSessionId,
+            kind: "agent",
+            app: "claude",
+            title: "Fix sidebar working dots",
+            state: snapshotState,
+            driverId: "00000000-0000-0000-0000-000000000901",
+            launchGeneration: 1,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.route("**/personal/00000000-0000-0000-0000-000000000002/_fragments/sidebar-sessions", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        environmentId: "00000000-0000-0000-0000-000000000002",
+        active: true,
+        sessions: [],
+      },
+    });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const sessionRow = sidebar.locator(`.cw-rail-session[data-session-id="${agentSessionId}"]`);
+
+  // Initial load reflects active Agent Chat working state with animated '...' dots.
+  await expect(sessionRow).toBeVisible();
+  await expect(sessionRow).toHaveAttribute("data-session-state", "working");
+  await expect(sessionRow.locator(".cw-rail-working-dots")).toBeVisible();
+  await expect(sessionRow.locator(".cw-rail-working-dots > span")).toHaveCount(3);
+
+  // LiveSession event transitions cleanly back to idle without page refresh.
+  agentState = "idle";
+  await page.evaluate((environment) => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:session", {
+      detail: { organization: "org_fixture", environment },
+    }));
+  }, envId);
+
+  await expect(sessionRow).toHaveAttribute("data-session-state", "idle");
+  await expect(sessionRow.locator(".cw-rail-working-dots")).toHaveCount(0);
+
+  // A session event arriving while a sidebar fetch is already in flight triggers
+  // one coalesced follow-up fetch so the final idle state is never dropped.
+  agentState = "working";
+  holdNextFetch = true;
+  await page.evaluate((environment) => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:session", {
+      detail: { organization: "org_fixture", environment },
+    }));
+  }, envId);
+  await expect.poll(() => releaseHeldFetch !== null).toBe(true);
+
+  agentState = "idle";
+  await page.evaluate((environment) => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:session", {
+      detail: { organization: "org_fixture", environment },
+    }));
+  }, envId);
+  const countBeforeRelease = fetchCount;
+  releaseHeldFetch!();
+  await expect.poll(() => fetchCount).toBe(countBeforeRelease + 1);
+  await expect(sessionRow).toHaveAttribute("data-session-state", "idle");
+  await expect(sessionRow.locator(".cw-rail-working-dots")).toHaveCount(0);
+});

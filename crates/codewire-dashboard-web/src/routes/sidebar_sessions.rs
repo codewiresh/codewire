@@ -13,7 +13,10 @@
 //! - Re-authorizes with the caller's session cookie and two-factor state on
 //!   every request.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use axum::{
     extract::{Path, State},
@@ -21,13 +24,15 @@ use axum::{
     response::Response,
 };
 use codewire_proto::codewire::v1::{
-    Environment, EnvironmentAgentServiceClient, EnvironmentDesktopServiceClient,
-    EnvironmentDesktopState, EnvironmentSession, EnvironmentSessionServiceClient,
-    EnvironmentSessionState, EnvironmentState, GetDesktopRequest, GetEnvironmentAgentInfoRequest,
-    GetEnvironmentRequest, ListEnvironmentAgentsRequest, ListSessionsRequest,
+    Environment, EnvironmentAgentRecordKind, EnvironmentAgentScope, EnvironmentAgentServiceClient,
+    EnvironmentDesktopServiceClient, EnvironmentDesktopState, EnvironmentSession,
+    EnvironmentSessionServiceClient, EnvironmentSessionState, EnvironmentState, GetDesktopRequest,
+    GetEnvironmentAgentInfoRequest, GetEnvironmentRequest, ListEnvironmentAgentsRequest,
+    ListSessionsRequest, ReadEnvironmentAgentRequest,
 };
 use connectrpc::client::ClientConfig;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 use super::{
     terminal::canonical_environment_id,
@@ -44,7 +49,104 @@ use crate::{
 
 const SIDEBAR_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SIDEBAR_SESSIONS: usize = 64;
+const AGENT_CURRENT_SUMMARY_LIMIT: u32 = 5;
 const DESKTOP_SESSION_NAME: &str = "codewire-desktop";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarSessionState {
+    Idle,
+    Working,
+    Error,
+}
+
+impl SidebarSessionState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentDriverPhase {
+    Starting,
+    Idle,
+    Busy,
+    Stopped,
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentDriverRecord {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    phase: Option<AgentDriverPhase>,
+    #[serde(default)]
+    active_message_id: Option<String>,
+    #[serde(default)]
+    queued: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentMessageSummary {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentCurrentRecord {
+    #[serde(default)]
+    driver: Option<AgentDriverRecord>,
+    #[serde(default)]
+    messages: Vec<AgentMessageSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentRuntimeStatus {
+    state: SidebarSessionState,
+    app: Option<String>,
+}
+
+fn parse_agent_runtime_status(record_json: &[u8]) -> Option<AgentRuntimeStatus> {
+    let record: AgentCurrentRecord = serde_json::from_slice(record_json).ok()?;
+    let has_active_message = record
+        .messages
+        .iter()
+        .any(|msg| matches!(msg.state.as_deref(), Some("running" | "accepted")));
+    let (phase, active_id, queued, app) = match record.driver {
+        Some(driver) => {
+            let app = driver
+                .agent
+                .as_deref()
+                .map(|raw| sanitize_display_text(raw, 32).to_ascii_lowercase())
+                .filter(|cleaned| !cleaned.is_empty());
+            let active_id = driver
+                .active_message_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+            (driver.phase, active_id, driver.queued > 0, app)
+        }
+        None => (None, false, false, None),
+    };
+    let state = if matches!(
+        phase,
+        Some(AgentDriverPhase::Busy | AgentDriverPhase::Starting)
+    ) || active_id
+        || queued
+        || has_active_message
+    {
+        SidebarSessionState::Working
+    } else if phase == Some(AgentDriverPhase::Failed) {
+        SidebarSessionState::Error
+    } else {
+        SidebarSessionState::Idle
+    };
+    Some(AgentRuntimeStatus { state, app })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +227,7 @@ fn normalize_app(raw: &str, fallback: &str) -> String {
 
 fn build_sidebar_items(
     agents: Vec<EnvironmentSession>,
+    agent_statuses: &BTreeMap<String, AgentRuntimeStatus>,
     terminals: Vec<EnvironmentSession>,
     desktop_state: Option<i32>,
 ) -> Vec<SidebarSessionItem> {
@@ -133,8 +236,8 @@ fn build_sidebar_items(
     let mut agent_index = 0usize;
 
     for session in agents {
-        if !is_live_session_state(session.state.to_i32()) || !valid_session_id(&session.session_id)
-        {
+        let session_state = session.state.to_i32();
+        if !is_live_session_state(session_state) || !valid_session_id(&session.session_id) {
             continue;
         }
         if !agent_ids.insert(session.session_id.clone()) {
@@ -146,6 +249,7 @@ fn build_sidebar_items(
             .strip_prefix("session-")
             .map(str::to_owned);
         let raw_name = sanitize_display_text(&session.name, 64);
+        let runtime = agent_statuses.get(&session.session_id);
         let ps = session
             .program_status
             .into_option()
@@ -161,8 +265,23 @@ fn build_sidebar_items(
             .as_ref()
             .filter(|s| !s.app.is_empty())
             .map(|s| normalize_app(&s.app, "agy"))
+            .or_else(|| {
+                runtime
+                    .and_then(|r| r.app.as_deref())
+                    .map(|raw| normalize_app(raw, "agy"))
+            })
             .unwrap_or_else(|| infer_agent_app(&raw_name));
-        let state = ps.as_ref().map(|s| s.state).unwrap_or("idle");
+        let state = ps
+            .as_ref()
+            .map(|s| s.state)
+            .or_else(|| runtime.map(|r| r.state.as_str()))
+            .unwrap_or_else(|| {
+                if session_state == EnvironmentSessionState::Starting as i32 {
+                    SidebarSessionState::Working.as_str()
+                } else {
+                    SidebarSessionState::Idle.as_str()
+                }
+            });
         let activity = ps
             .as_ref()
             .filter(|s| s.state == "working")
@@ -320,6 +439,67 @@ fn desktop_client(
     )
 }
 
+async fn fetch_agent_runtime_statuses(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    environment_id: &str,
+    scope: &EnvironmentAgentScope,
+    agents: &[EnvironmentSession],
+) -> BTreeMap<String, AgentRuntimeStatus> {
+    let mut join_set = JoinSet::new();
+    let mut seen = BTreeSet::new();
+    for session in agents {
+        if seen.len() >= MAX_SIDEBAR_SESSIONS {
+            break;
+        }
+        if !is_live_session_state(session.state.to_i32())
+            || session.program_status.as_option().is_some()
+            || session.launch_generation == 0
+            || !valid_session_id(&session.session_id)
+        {
+            continue;
+        }
+        let Some(driver_id) = session.session_id.strip_prefix("session-") else {
+            continue;
+        };
+        if !seen.insert(session.session_id.clone()) {
+            continue;
+        }
+        let rpc = agent_client(state, cookie.clone());
+        let request = ReadEnvironmentAgentRequest {
+            org_id: org_id.to_owned(),
+            environment_id: environment_id.to_owned(),
+            expected_scope: Some(scope.clone()).into(),
+            session_id: session.session_id.clone(),
+            driver_id: driver_id.to_owned(),
+            expected_launch_generation: session.launch_generation,
+            kind: EnvironmentAgentRecordKind::Current.into(),
+            limit: AGENT_CURRENT_SUMMARY_LIMIT,
+            ..Default::default()
+        };
+        let session_id = session.session_id.clone();
+        join_set.spawn(async move {
+            let status = rpc
+                .read_environment_agent(request)
+                .await
+                .ok()
+                .and_then(|response| {
+                    parse_agent_runtime_status(&response.into_owned().record_json)
+                });
+            (session_id, status)
+        });
+    }
+
+    let mut statuses = BTreeMap::new();
+    while let Some(result) = join_set.join_next().await {
+        if let Ok((session_id, Some(status))) = result {
+            statuses.insert(session_id, status);
+        }
+    }
+    statuses
+}
+
 pub(super) async fn list(
     State(state): State<AppState>,
     Path((slug, environment_id)): Path<(String, String)>,
@@ -416,7 +596,7 @@ pub(super) async fn list(
 
     let agent_fut = async {
         if !agent_chat {
-            return Vec::new();
+            return (Vec::new(), BTreeMap::new());
         }
         let rpc = agent_client(&state, cookie.clone());
         let Ok(info) = rpc
@@ -427,21 +607,32 @@ pub(super) async fn list(
             })
             .await
         else {
-            return Vec::new();
+            return (Vec::new(), BTreeMap::new());
         };
         let Some(scope) = info.into_owned().scope.into_option() else {
-            return Vec::new();
+            return (Vec::new(), BTreeMap::new());
         };
-        rpc.list_environment_agents(ListEnvironmentAgentsRequest {
-            org_id: org_id.clone(),
-            environment_id: environment_id.clone(),
-            expected_scope: Some(scope).into(),
-            ..Default::default()
-        })
-        .await
-        .ok()
-        .map(|r| r.into_owned().sessions)
-        .unwrap_or_default()
+        let sessions = rpc
+            .list_environment_agents(ListEnvironmentAgentsRequest {
+                org_id: org_id.clone(),
+                environment_id: environment_id.clone(),
+                expected_scope: Some(scope.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .ok()
+            .map(|r| r.into_owned().sessions)
+            .unwrap_or_default();
+        let statuses = fetch_agent_runtime_statuses(
+            &state,
+            cookie.clone(),
+            &org_id,
+            &environment_id,
+            &scope,
+            &sessions,
+        )
+        .await;
+        (sessions, statuses)
     };
 
     let desktop_fut = async {
@@ -457,8 +648,9 @@ pub(super) async fn list(
             .map(|d| d.state.to_i32())
     };
 
-    let (terminals, agents, desktop_state) = tokio::join!(term_fut, agent_fut, desktop_fut);
-    let sessions = build_sidebar_items(agents, terminals, desktop_state);
+    let (terminals, (agents, agent_statuses), desktop_state) =
+        tokio::join!(term_fut, agent_fut, desktop_fut);
+    let sessions = build_sidebar_items(agents, &agent_statuses, terminals, desktop_state);
 
     json(
         StatusCode::OK,
@@ -472,112 +664,4 @@ pub(super) async fn list(
 }
 
 #[cfg(test)]
-mod tests {
-    use buffa_types::Timestamp;
-    use codewire_proto::codewire::v1::{
-        EnvironmentSessionProgramStatus, EnvironmentSessionProgramStatusState,
-    };
-
-    use super::*;
-
-    const SID_1: &str = "session-00000000-0000-0000-0000-000000000001";
-    const SID_2: &str = "session-00000000-0000-0000-0000-000000000002";
-    const SID_3: &str = "session-00000000-0000-0000-0000-000000000003";
-
-    #[test]
-    fn suspended_and_hibernated_sandboxes_are_never_probed() {
-        let mut running = Environment {
-            state: EnvironmentState::Running.into(),
-            ..Default::default()
-        };
-        assert!(is_active_running_sandbox(&running));
-
-        running.suspended_at = Some(Timestamp::from_unix(1_700_000_000, 0)).into();
-        assert!(!is_active_running_sandbox(&running));
-
-        let hibernated = Environment {
-            state: EnvironmentState::Running.into(),
-            hibernated_at: Some(Timestamp::from_unix(1_700_000_000, 0)).into(),
-            ..Default::default()
-        };
-        assert!(!is_active_running_sandbox(&hibernated));
-
-        let stopped = Environment {
-            state: EnvironmentState::Stopped.into(),
-            ..Default::default()
-        };
-        assert!(!is_active_running_sandbox(&stopped));
-    }
-
-    #[test]
-    fn sidebar_items_merge_agents_osc7501_terminals_and_desktop_without_duplication() {
-        let agent = EnvironmentSession {
-            session_id: SID_1.into(),
-            state: EnvironmentSessionState::Running.into(),
-            pty: true,
-            name: "Claude · Refactor sidebar".into(),
-            launch_generation: 2,
-            program_status: Some(EnvironmentSessionProgramStatus {
-                state: EnvironmentSessionProgramStatusState::Working.into(),
-                app: "claude".into(),
-                title: "Refactor sidebar".into(),
-                message: "Editing dashboard.css".into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        };
-        let duplicate_driver_pty = EnvironmentSession {
-            session_id: SID_1.into(),
-            state: EnvironmentSessionState::Running.into(),
-            pty: true,
-            name: "driver".into(),
-            ..Default::default()
-        };
-        let desktop_pty = EnvironmentSession {
-            session_id: SID_2.into(),
-            state: EnvironmentSessionState::Running.into(),
-            pty: true,
-            name: DESKTOP_SESSION_NAME.into(),
-            ..Default::default()
-        };
-        let blocked_pty = EnvironmentSession {
-            session_id: SID_3.into(),
-            state: EnvironmentSessionState::Running.into(),
-            pty: true,
-            name: "shell".into(),
-            program_status: Some(EnvironmentSessionProgramStatus {
-                state: EnvironmentSessionProgramStatusState::Blocked.into(),
-                app: "codex".into(),
-                kind: "permission".into(),
-                title: "Run migration".into(),
-                message: "Approve?".into(),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        };
-
-        let items = build_sidebar_items(
-            vec![agent],
-            vec![duplicate_driver_pty, desktop_pty, blocked_pty],
-            Some(EnvironmentDesktopState::Running as i32),
-        );
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].kind, "agent");
-        assert_eq!(items[0].app, "claude");
-        assert_eq!(items[0].title, "Refactor sidebar");
-        assert_eq!(items[0].state, "working");
-        assert_eq!(items[0].activity, "Editing dashboard.css");
-
-        assert_eq!(items[1].kind, "terminal");
-        assert_eq!(items[1].app, "codex");
-        assert_eq!(items[1].title, "Run migration");
-        assert_eq!(items[1].state, "blocked");
-        assert_eq!(items[1].activity, "");
-        assert_eq!(items[1].kind_detail, "permission");
-
-        assert_eq!(items[2].kind, "desktop");
-        assert_eq!(items[2].state, "connected");
-    }
-}
+mod tests;

@@ -54,6 +54,135 @@ struct ObservedSessionStatus {
     program_status: Option<ObservedProgramStatus>,
 }
 
+const AGENT_STREAM_EVENT_PREFIX: &str = "\x1eCW_AGENT_V1 ";
+const LEGACY_AGENT_MESSAGE_PREFIX: &str = "cw agent driver: message ";
+const MAX_AGENT_LINE_BYTES: usize = 64 * 1024;
+const MAX_AGENT_EVENT_JSON_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservedAgentTurnState {
+    Working,
+    Idle,
+}
+
+#[derive(Default)]
+struct BoundedLineBuffer {
+    buffer: Vec<u8>,
+    dropping_oversized_line: bool,
+}
+
+impl BoundedLineBuffer {
+    fn push<F>(&mut self, bytes: &[u8], mut on_line: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if !self.dropping_oversized_line {
+                    on_line(&self.buffer);
+                }
+                self.buffer.clear();
+                self.dropping_oversized_line = false;
+                continue;
+            }
+            if self.dropping_oversized_line {
+                continue;
+            }
+            if self.buffer.len() >= MAX_AGENT_LINE_BYTES {
+                self.buffer.clear();
+                self.dropping_oversized_line = true;
+                continue;
+            }
+            self.buffer.push(byte);
+        }
+    }
+}
+
+/// Watches managed agent session stdout/stderr chunks for turn start/end
+/// transitions so `LiveService` emits `SessionChanged` without polling.
+#[derive(Default)]
+struct AgentTurnObserver {
+    stdout: BoundedLineBuffer,
+    stderr: BoundedLineBuffer,
+    seen_v1_events: bool,
+    state: Option<ObservedAgentTurnState>,
+}
+
+impl AgentTurnObserver {
+    fn observe(&mut self, stream: i32, bytes: &[u8]) -> bool {
+        let mut changed = false;
+        let state = &mut self.state;
+        let seen_v1 = &mut self.seen_v1_events;
+        if stream == v1::SessionOutputStream::Stdout as i32 {
+            self.stdout.push(bytes, |line| {
+                if let Some(transition) = parse_v1_agent_turn_line(line) {
+                    *seen_v1 = true;
+                    if let Some(next) = transition
+                        && *state != Some(next)
+                    {
+                        *state = Some(next);
+                        changed = true;
+                    }
+                }
+            });
+        } else if stream == v1::SessionOutputStream::Stderr as i32 {
+            if *seen_v1 {
+                self.stderr.push(bytes, |_| {});
+                return false;
+            }
+            self.stderr.push(bytes, |line| {
+                if let Some(next) = parse_legacy_agent_turn_line(line)
+                    && *state != Some(next)
+                {
+                    *state = Some(next);
+                    changed = true;
+                }
+            });
+        }
+        changed
+    }
+}
+
+/// Returns `Some(Some(state))` for a v1 turn lifecycle transition, `Some(None)`
+/// for other valid v1 events (marking v1 active without notifying), or `None`
+/// for non-v1 output.
+fn parse_v1_agent_turn_line(raw: &[u8]) -> Option<Option<ObservedAgentTurnState>> {
+    let line = std::str::from_utf8(raw).ok()?.trim_end_matches('\r');
+    let payload = line.strip_prefix(AGENT_STREAM_EVENT_PREFIX)?;
+    if payload.len() > MAX_AGENT_EVENT_JSON_BYTES {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if parsed.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    match parsed.get("t").and_then(serde_json::Value::as_str)? {
+        "turn_start" => Some(Some(ObservedAgentTurnState::Working)),
+        "turn_end" => Some(Some(ObservedAgentTurnState::Idle)),
+        "delta" | "tool_start" | "tool_end" | "inbox" => Some(None),
+        _ => None,
+    }
+}
+
+fn parse_legacy_agent_turn_line(raw: &[u8]) -> Option<ObservedAgentTurnState> {
+    let line = std::str::from_utf8(raw).ok()?.trim_end_matches('\r');
+    let rest = line.strip_prefix(LEGACY_AGENT_MESSAGE_PREFIX)?;
+    let (message_id, tail) = rest.split_once(' ')?;
+    if uuid::Uuid::parse_str(message_id).is_err() {
+        return None;
+    }
+    if tail == "running" || tail.starts_with("running:") {
+        Some(ObservedAgentTurnState::Working)
+    } else if matches!(
+        tail,
+        "completed" | "error" | "failed" | "interrupted" | "unknown"
+    ) {
+        Some(ObservedAgentTurnState::Idle)
+    } else {
+        None
+    }
+}
+
 struct PlatformSessionAttachment {
     inner: EnvironmentDaemonSessionAttachment,
     request_id: Option<String>,
@@ -61,6 +190,7 @@ struct PlatformSessionAttachment {
     org_id: String,
     environment_id: String,
     last_notified: Option<ObservedSessionStatus>,
+    agent_turns: AgentTurnObserver,
     /// The terminal session in the audit log, closed when the attachment
     /// ends.
     _audit: super::audit::AccessGuard,
@@ -279,6 +409,7 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
             org_id: org_id.to_owned(),
             environment_id: environment_id.to_owned(),
             last_notified: None,
+            agent_turns: AgentTurnObserver::default(),
             _audit: audit,
         })
     }
@@ -304,27 +435,42 @@ impl BridgeAttachment for PlatformSessionAttachment {
             .next_output()
             .await
             .map_err(|error| render_session_error(&error, self.request_id.as_deref()))?;
-        if let Some(v1::SessionAttachMessage {
-            payload: Some(v1::session_attach_message::Payload::Status(status)),
-        }) = &next
-        {
-            let fingerprint = ObservedSessionStatus {
-                state: status.state,
-                program_status: status
-                    .program_status
-                    .as_ref()
-                    .map(|ps| ObservedProgramStatus {
-                        state: ps.state,
-                        app: ps.app.clone(),
-                        kind: ps.kind.clone(),
-                        title: ps.title.clone(),
-                        message: ps.message.clone(),
+        match &next {
+            Some(v1::SessionAttachMessage {
+                payload: Some(v1::session_attach_message::Payload::Status(status)),
+            }) => {
+                let fingerprint = ObservedSessionStatus {
+                    state: status.state,
+                    program_status: status.program_status.as_ref().map(|ps| {
+                        ObservedProgramStatus {
+                            state: ps.state,
+                            app: ps.app.clone(),
+                            kind: ps.kind.clone(),
+                            title: ps.title.clone(),
+                            message: ps.message.clone(),
+                        }
                     }),
-            };
-            if self.last_notified.as_ref() != Some(&fingerprint) {
-                let had_prior = self.last_notified.is_some();
-                self.last_notified = Some(fingerprint);
-                if had_prior {
+                };
+                if self.last_notified.as_ref() != Some(&fingerprint) {
+                    let had_prior = self.last_notified.is_some();
+                    self.last_notified = Some(fingerprint);
+                    if had_prior {
+                        crate::api::live::notify_session_changed(
+                            &self.pool,
+                            &self.org_id,
+                            &self.environment_id,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Some(v1::SessionAttachMessage {
+                payload: Some(v1::session_attach_message::Payload::Output(chunk)),
+            }) => {
+                let turn_changed = self.agent_turns.observe(chunk.stream, &chunk.data);
+                // Suppress notifications during initial history replay before the
+                // daemon delivers its first Status frame.
+                if turn_changed && self.last_notified.is_some() {
                     crate::api::live::notify_session_changed(
                         &self.pool,
                         &self.org_id,
@@ -333,6 +479,7 @@ impl BridgeAttachment for PlatformSessionAttachment {
                     .await;
                 }
             }
+            _ => {}
         }
         Ok(next)
     }
@@ -357,3 +504,6 @@ fn request_id(ctx: &RequestContext) -> Option<&str> {
 fn render_session_error(error: &AppError, request_id: Option<&str>) -> connectrpc::ConnectError {
     wire_error(&rendered_workspace_error(error, request_id))
 }
+
+#[cfg(test)]
+mod tests;

@@ -439,16 +439,19 @@ pub async fn mutate(
                         .await?
                 }
             };
-            let saved = match admission {
-                Admission::Existing(request) => *request,
+            let (saved, notify_live) = match admission {
+                Admission::Existing(request) => (*request, false),
                 Admission::Owned { request: _, owner } => {
                     if captured.recheck(&state, &user).await.is_err() {
-                        journal
-                            .reject_before_issue(owner, "platform-agent-preissue-refused")
-                            .await?
+                        (
+                            journal
+                                .reject_before_issue(owner, "platform-agent-preissue-refused")
+                                .await?,
+                            false,
+                        )
                     } else {
                         let daemon = captured.daemon();
-                        issue_and_dispatch(
+                        let settled = issue_and_dispatch(
                             &journal,
                             owner,
                             &user,
@@ -461,10 +464,19 @@ pub async fn mutate(
                                     .and_then(|receipt| ManagedReceipt::from_private(&receipt).ok())
                             },
                         )
-                        .await?
+                        .await?;
+                        (settled, true)
                     }
                 }
             };
+            if notify_live && saved.phase != ManagedPhase::Rejected {
+                crate::api::live::notify_session_changed(
+                    &state.pool,
+                    &captured.incarnation().organization_id,
+                    &captured.incarnation().environment_id,
+                )
+                .await;
+            }
             if let Some(reason) = resume_rejection(&saved) {
                 return Err(self::model::resume_refused(reason));
             }

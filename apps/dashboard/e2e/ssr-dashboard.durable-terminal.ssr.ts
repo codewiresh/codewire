@@ -5748,3 +5748,131 @@ test("clicking the active Sandbox title in the sidebar preserves open session ta
   await expect(page.getByRole("tab", { name: "New agent", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(draftInput).toHaveValue("Keep this draft alive");
 });
+
+test("Agent Chat turn displays animated working '...' dots in the left sidebar and clears them on turn_end (#7076)", async ({ page }) => {
+  await transport(page);
+  const driverId = "66666666-6666-4666-8666-666666666666";
+  const agentSessionId = `session-${driverId}`;
+  const msg1Id = "77777777-7777-4777-8777-777777777777";
+  const msg2Id = "88888888-8888-4888-8888-888888888888";
+  let releaseFirstSse: (() => void) | null = null;
+  let releaseFollowUpControl: (() => void) | null = null;
+  let sseCalls = 0;
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({ json: { accountId: "account-a", supportedAgents: [], sessions: [] } });
+  });
+  await page.route("**/_fragments/sidebar-sessions", async (route) => {
+    await route.fulfill({
+      json: { accountId: "account-a", environmentId: environment, active: true, sessions: [] },
+    });
+  });
+  await page.route("**/_actions/agents/launch", async (route) => {
+    await route.fulfill({
+      json: {
+        requestId: msg1Id,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg1Id,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route("**/_actions/agents/control", async (route) => {
+    await new Promise<void>((resolve) => { releaseFollowUpControl = resolve; });
+    await route.fulfill({
+      json: {
+        requestId: msg2Id,
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        messageId: msg2Id,
+        phase: "completed",
+        state: "running",
+        reason: "",
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    sseCalls += 1;
+    if (sseCalls === 1) {
+      await new Promise<void>((resolve) => { releaseFirstSse = resolve; });
+      const sse = [
+        `id: 1\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1Id })}\n\n`,
+        `id: 2\nevent: tool_start\ndata: ${JSON.stringify({ v: 1, t: "tool_start", msg: msg1Id, id: "call-1", kind: "run", label: "Running tests" })}\n\n`,
+        `id: 3\nevent: tool_end\ndata: ${JSON.stringify({ v: 1, t: "tool_end", msg: msg1Id, id: "call-1", ok: true, summary: "Running tests" })}\n\n`,
+        `id: 4\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1Id, text: "All checks pass." })}\n\n`,
+        `id: 5\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1Id, state: "completed" })}\n\n`,
+      ].join("");
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+        body: sse,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: ": heartbeat\n\n",
+    });
+  });
+
+  await openFixture(page);
+
+  // Mount the matching production sidebar-sessions container for this Sandbox
+  // in the desktop sidebar so dashboard.js renders nested session pills.
+  await page.evaluate((envId) => {
+    const section = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-console-sandboxes");
+    if (section) section.dataset.railSlug = "fixture-org";
+    const list = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-rail-list");
+    if (!list) return;
+    const li = document.createElement("li");
+    li.className = "cw-rail-item";
+    li.dataset.railSandboxId = envId;
+    li.dataset.railSandboxName = "Fixture Sandbox";
+    li.dataset.railSandboxState = "running";
+    li.dataset.railSandboxSuspended = "false";
+    li.dataset.railSandboxHibernated = "false";
+    li.dataset.railSandboxDeleting = "false";
+    li.dataset.railExpanded = "true";
+    const ul = document.createElement("ul");
+    ul.className = "cw-rail-sessions";
+    ul.dataset.railSessions = "";
+    ul.hidden = true;
+    li.append(ul);
+    list.prepend(li);
+  }, environment);
+
+  await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  await agentPanel.locator("[data-agent-input]").fill("Check sidebar status");
+  await agentPanel.locator("[data-agent-send]").click();
+
+  // While the launched Agent Chat turn is working, the left sidebar session pill
+  // immediately renders data-session-state="working" and animated '...' dots.
+  const sidebarSession = page.locator(`.cw-sidebar-slot .cw-rail-session[data-session-id="${agentSessionId}"]`);
+  await expect(sidebarSession).toBeVisible();
+  await expect(sidebarSession).toHaveAttribute("data-session-state", "working");
+  await expect(sidebarSession.locator(".cw-rail-working-dots")).toBeVisible();
+  await expect(sidebarSession.locator(".cw-rail-working-dots > span")).toHaveCount(3);
+  await expect.poll(() => releaseFirstSse !== null).toBe(true);
+
+  // When SSE emits turn_end, the working dots clear cleanly without refresh.
+  releaseFirstSse!();
+  await expect(agentPanel.locator(".cw-agent-prose")).toContainText("All checks pass.");
+  await expect(sidebarSession).toHaveAttribute("data-session-state", "idle");
+  await expect(sidebarSession.locator(".cw-rail-working-dots")).toHaveCount(0);
+
+  // Sending a follow-up prompt immediately restores the working '...' indicator
+  // even before the control POST finishes.
+  await agentPanel.locator("[data-agent-input]").fill("Run a follow-up check");
+  await agentPanel.locator("[data-agent-send]").click();
+  await expect(sidebarSession).toHaveAttribute("data-session-state", "working");
+  await expect(sidebarSession.locator(".cw-rail-working-dots")).toBeVisible();
+  await expect.poll(() => releaseFollowUpControl !== null).toBe(true);
+  releaseFollowUpControl!();
+});
