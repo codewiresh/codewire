@@ -240,6 +240,22 @@ async fn db_the_relay_serves_exactly_the_live_bindings_of_its_namespace() -> Res
         }
         set_state(&db, &LIVE, "running", "started").await?;
 
+        // While the sleep/quiesce lock is held (e.g. during a live snapshot
+        // capture pause, #7116), the relay pauses new epochs without mutating
+        // `environments.suspended_at`, then resumes as soon as it releases.
+        let quiesce = crate::sleep_lock::lock_environment_sleep(&db.pool, LIVE.id).await?;
+        let quiesced = live_target(&db.pool, NAMESPACE, live_id).await?;
+        ensure!(
+            quiesced
+                == Some(Live {
+                    target: target(&LIVE, &live, 3),
+                    admissible: false,
+                }),
+            "held sleep/quiesce lock must pause relay admissibility: {quiesced:?}"
+        );
+        quiesce.release().await;
+        ensure!(live_target(&db.pool, NAMESPACE, live_id).await? == Some(running(&LIVE, &live, 3)));
+
         // A replaced Pod is a different relay target, and the released
         // binding before it is never served again.
         let replacement = bind(&db, &LIVE, 4).await?;

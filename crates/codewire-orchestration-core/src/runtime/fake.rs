@@ -59,6 +59,18 @@ pub struct FakeRuntimeDriver {
     pub member_facts: Mutex<Option<MemberFacts>>,
     /// Each step of a capture's keep asked for, in order.
     pub snapshot_calls: Mutex<Vec<String>>,
+    /// What `volume` answers; unscripted, it fails.
+    pub volume_identity: Mutex<Option<VolumeIdentity>>,
+    /// When set, `snapshot_volume` fails with this message after recording the call.
+    pub raw_snapshot_error: Mutex<Option<String>>,
+    /// What waiting for the raw snapshot answers, its restore size.
+    pub raw_size: Mutex<Option<String>>,
+    /// When set, waiting for the raw snapshot says it has begun on the sender,
+    /// then waits for the receiver before it returns.
+    pub raw_wait_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// When true, waiting for the raw snapshot pends forever so timeout cleanup
+    /// paths can be tested deterministically.
+    pub raw_wait_hang: Mutex<bool>,
     /// What waiting for the kept snapshot answers, its restore size.
     pub kept_size: Mutex<Option<String>>,
     /// When set, keeping the cleared volume says it has begun on the sender,
@@ -718,7 +730,11 @@ impl RuntimeStorage for FakeRuntimeDriver {
         _placement: &Placement,
         _volume: &VolumeRef,
     ) -> anyhow::Result<VolumeIdentity> {
-        anyhow::bail!("not scripted")
+        self.volume_identity
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("not scripted"))
     }
 
     async fn check_volume_growth(
@@ -765,12 +781,19 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
     async fn snapshot_volume(
         &self,
         _placement: &Placement,
-        _snapshot_id: &str,
+        snapshot_id: &str,
         _source: &VolumeIdentity,
-        _source_mode: VolumeMode,
-        _snapshot_class: &str,
+        source_mode: VolumeMode,
+        snapshot_class: &str,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("not scripted")
+        self.snapshot_calls.lock().unwrap().push(format!(
+            "raw {snapshot_id} {} {snapshot_class}",
+            source_mode.as_str()
+        ));
+        if let Some(error) = self.raw_snapshot_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
+        Ok(())
     }
 
     async fn keep_cleared_volume(
@@ -802,6 +825,19 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
             .lock()
             .unwrap()
             .push(format!("wait {snapshot_id} {stage:?}"));
+        if stage == CaptureStage::Raw {
+            let gate = self.raw_wait_gate.lock().unwrap().take();
+            if let Some((begun, release)) = gate {
+                begun.send(()).expect("the test waits for the raw snapshot");
+                release.await.expect("the test releases the raw snapshot");
+            }
+            if *self.raw_wait_hang.lock().unwrap() {
+                return std::future::pending().await;
+            }
+            if let Some(size) = self.raw_size.lock().unwrap().clone() {
+                return Ok(size);
+            }
+        }
         match (stage, self.kept_size.lock().unwrap().clone()) {
             (CaptureStage::Kept, Some(size)) => Ok(size),
             _ => anyhow::bail!("not scripted"),

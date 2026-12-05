@@ -300,9 +300,17 @@ fn create_refused(error: anyhow::Error, environment: &str, name: &str) -> anyhow
     let (environment, name) = (terminal_text(environment), terminal_text(name));
     let trace_id = crate::error_report::trace_id(&error);
     let text = match reason.as_deref() {
-        Some("invalid_state") => format!(
-            "{environment} is running; stop it first (`cw --cloud stop {environment}`), then snapshot it"
-        ),
+        Some("invalid_state") => {
+            if error.to_string().contains("must be running or stopped") {
+                format!(
+                    "{environment} must be running or stopped to snapshot it; check its state with `cw --cloud info {environment}`"
+                )
+            } else {
+                format!(
+                    "{environment} is running; stop it first (`cw --cloud stop {environment}`), then snapshot it"
+                )
+            }
+        }
         Some("snapshot_name_taken") => format!(
             "a snapshot named {name} already exists; choose another name or remove it first (`cw --cloud snapshot rm {name}`)"
         ),
@@ -548,5 +556,44 @@ mod tests {
         assert_eq!(json["state"], "capturing");
         assert_eq!(json["location"], "platform");
         assert!(json.get("failure_code").is_none());
+    }
+
+    #[test]
+    fn invalid_state_refusal_distinguishes_stopped_only_and_standard_sandboxes() {
+        let invalid_state = |message: &str| -> ClientError {
+            connectrpc::ConnectError::new(ErrorCode::FailedPrecondition, message)
+                .with_detail(connectrpc::ErrorDetail::from_message(
+                    "google.rpc.ErrorInfo",
+                    &codewire_proto::google::rpc::ErrorInfo {
+                        reason: "invalid_state".into(),
+                        domain: "codewire.sh".into(),
+                        ..Default::default()
+                    },
+                ))
+                .into()
+        };
+
+        let msg = create_refused(
+            invalid_state("environment must be stopped to snapshot it").into(),
+            "app",
+            "s1",
+        )
+        .to_string();
+        assert!(
+            msg.contains("is running; stop it first (`cw --cloud stop app`)"),
+            "{msg}"
+        );
+
+        let msg = create_refused(
+            invalid_state("environment must be running or stopped to snapshot it").into(),
+            "app",
+            "s1",
+        )
+        .to_string();
+        assert!(
+            msg.contains("must be running or stopped to snapshot it")
+                && msg.contains("cw --cloud info app"),
+            "{msg}"
+        );
     }
 }

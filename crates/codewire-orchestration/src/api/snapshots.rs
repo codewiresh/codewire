@@ -19,9 +19,10 @@ use sqlx::{FromRow, PgPool};
 
 use super::ApiState;
 use super::environments::{
-    check_credit_in, check_not_suspended_in, coded, fetch_env_summary, require_environment_access,
-    require_org_member, take_user_rate_limit,
+    EnvSummary, check_credit_in, check_not_suspended_in, coded, fetch_env_summary,
+    require_environment_access, require_org_member, take_user_rate_limit,
 };
+use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 use codewire_server_core::rate_limit;
 
 const MAX_NAME_CHARS: usize = 128;
@@ -170,6 +171,31 @@ async fn require_environment_creator(
     ))
 }
 
+/// Whether `env` may have a hosted disk snapshot captured (#3046, #7116,
+/// `docs/journeys/snapshots-and-forks.md` `snap-capture` and `snap-capture-live`).
+/// Stopped non-confidential Sandboxes and running `standard` Sandboxes (active
+/// or VM-paused) are eligible.
+fn check_snapshot_source(env: &EnvSummary) -> AppResult<()> {
+    if env.isolation_tier == "confidential" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "snapshots_unavailable",
+            "confidential environments do not support snapshots",
+        ));
+    }
+    if env.state == "stopped"
+        || (env.state == "running" && env.runtime_profile == RUNTIME_PROFILE_STANDARD)
+    {
+        return Ok(());
+    }
+    let detail = if env.runtime_profile == RUNTIME_PROFILE_STANDARD {
+        "environment must be running or stopped to snapshot it"
+    } else {
+        "environment must be stopped to snapshot it"
+    };
+    Err(coded(StatusCode::BAD_REQUEST, "invalid_state", detail))
+}
+
 /// The create API's span: the snapshot id is recorded once the row exists.
 #[tracing::instrument(
     level = "debug",
@@ -218,20 +244,7 @@ pub async fn create_snapshot_core(
     )
     .await?;
     let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
-    if env.isolation_tier == "confidential" {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "snapshots_unavailable",
-            "confidential environments do not support snapshots",
-        ));
-    }
-    if env.state != "stopped" {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "invalid_state",
-            "environment must be stopped to snapshot it",
-        ));
-    }
+    check_snapshot_source(&env)?;
 
     let dispatch_ambiguous = AtomicBool::new(false);
     let owned_state = state.clone();
@@ -940,6 +953,67 @@ mod tests {
             &"x".repeat(129),
         ] {
             assert!(!valid_snapshot_name(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_source_allows_stopped_and_running_standard_only() {
+        let env = |state: &str, isolation_tier: &str, runtime_profile: &str| EnvSummary {
+            id: "env-1".to_owned(),
+            state: state.to_owned(),
+            protected: false,
+            env_type: "sandbox".to_owned(),
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            isolation_tier: isolation_tier.to_owned(),
+            systemd_workspace: false,
+            runtime_profile: runtime_profile.to_owned(),
+            image: String::new(),
+        };
+
+        for (state, tier, profile) in [
+            ("stopped", "standard", "standard"),
+            ("stopped", "standard", "commodity"),
+            ("stopped", "standard", "runc"),
+            ("running", "standard", "standard"),
+        ] {
+            check_snapshot_source(&env(state, tier, profile)).unwrap_or_else(|err| {
+                panic!("expected ok for ({state}, {tier}, {profile}): {err:?}")
+            });
+        }
+
+        for (state, profile) in [
+            ("stopped", "confidential"),
+            ("running", "standard"),
+            ("running", "confidential"),
+        ] {
+            assert!(is_code(
+                check_snapshot_source(&env(state, "confidential", profile)).unwrap_err(),
+                "snapshots_unavailable"
+            ));
+        }
+
+        for (state, profile, expected_msg) in [
+            ("running", "commodity", "must be stopped"),
+            ("running", "runc", "must be stopped"),
+            ("running", "", "must be stopped"),
+            ("creating", "standard", "must be running or stopped"),
+            ("stopping", "standard", "must be running or stopped"),
+            ("error", "standard", "must be running or stopped"),
+            ("destroyed", "standard", "must be running or stopped"),
+        ] {
+            let err = check_snapshot_source(&env(state, "standard", profile)).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    AppError::Coded {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "invalid_state",
+                        detail,
+                    } if detail.contains(expected_msg)
+                ),
+                "({state}, {profile}): {err:?}"
+            );
         }
     }
 }

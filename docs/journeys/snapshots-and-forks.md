@@ -30,6 +30,7 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | ID | What | Dev | Production |
 | --- | --- | --- | --- |
 | `snap-capture` | a snapshot of a stopped cloud sandbox, and its refusals | observed 2026-11-13 with `v0.4.17` (#4370); the zero-credit refusal observed 2026-11-13 (#4379) | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); the refusals not yet observed |
+| `snap-capture-live` | a live disk snapshot of a running `standard` cloud sandbox (active and VM-paused) (#7116) | not yet observed | not yet observed |
 | `snap-manage` | `cw --cloud snapshot ls`, `inspect` and `rm` | observed 2026-11-13 with `v0.4.17` (#4370); a second `rm` refused (#4717) not yet observed | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
 | `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
 | `snap-fork-node-down` | a fork while the snapshot's node is unavailable | not yet observed (#4371) | not yet observed |
@@ -73,8 +74,9 @@ Issues: #4370 (hosted snapshots on Production; forks landed in #3754), #4379
   (`snap-dashboard`).
 - **States to exercise:**
   - a stopped sandbox: captured;
-  - a running sandbox: refused with "environment must be stopped to snapshot
-    it";
+  - a running non-`standard` sandbox: refused with "environment must be stopped
+    to snapshot it" (running `standard` sandboxes are captured live under
+    `snap-capture-live`);
   - zero credit, where credit is enforced: refused (#4379), and admitted once
     credit is restored;
   - a name the caller already uses: "you already have a snapshot with this
@@ -149,6 +151,49 @@ Issues: #4370 (hosted snapshots on Production; forks landed in #3754), #4379
     yet observed. The zero-credit refusal was not repeated there (#4370).
   - The limits of 32 snapshots and four captures at a time: not yet observed
     on any surface.
+
+## `snap-capture-live`: a live disk snapshot of a running `standard` cloud sandbox
+
+Issue: #7116.
+
+- **Entry points:** `cw --cloud snapshot create ENV [--name NAME]` and
+  `SnapshotService/CreateSnapshot` on a running non-confidential `standard`
+  Sandbox (active or already VM-paused).
+- **States to exercise:**
+  - an active running `standard` sandbox: guest writes are quiesced (workload
+    frozen, guest filesystems flushed via `syncfs`, vCPUs paused), the raw CSI
+    `VolumeSnapshot` is taken, and the VM resumes immediately afterwards without
+    stopping the sandbox or killing in-guest processes; `suspended_at` remains
+    unset; delivered sign-ins are stripped in the isolated `--standard-vm`
+    clearing Pod before the snapshot turns `ready`;
+  - an already VM-paused (`suspended_at` set) `standard` sandbox: host-observed
+    pause state is verified, the raw snapshot is captured without waking the
+    VM, and `suspended_at` remains set;
+  - a raw capture failure or timeout on an active running `standard` sandbox:
+    the VM is always resumed/thawed in the guaranteed cleanup path so the source
+    sandbox is never left stuck;
+  - a running non-`standard` sandbox: refused with `invalid_state`
+    ("environment must be stopped to snapshot it");
+  - a confidential sandbox: refused with `snapshots_unavailable`;
+  - a fork created from the live snapshot (`cw --cloud create --snapshot`):
+    boots cleanly with files written before capture intact and no leaked
+    credentials.
+- **Driving it:**
+
+  ```sh
+  cw exec --in live-snap-src sh -c 'sleep 600 & echo $! > /tmp/bg.pid; date > /workspace/live-marker'
+  cw --cloud snapshot create live-snap-src --name live-snap-1
+  cw exec --in live-snap-src sh -c 'kill -0 $(cat /tmp/bg.pid)'
+  cw --cloud create --snapshot live-snap-1 --name live-snap-fork
+  cw exec --in live-snap-fork cat /workspace/live-marker
+  ```
+
+- **Proof:** `live-snap-src` stays `running` with the background PID still
+  alive; `live-snap-1` reaches `ready`; `live-snap-fork` boots cleanly with
+  `/workspace/live-marker` intact and delivered sign-ins stripped. For an
+  already VM-paused source, `cw --cloud info` still shows `suspended` after
+  `snapshot create`.
+- **Observed:** not yet observed.
 
 ## `snap-manage`: list, inspect and remove cloud snapshots
 

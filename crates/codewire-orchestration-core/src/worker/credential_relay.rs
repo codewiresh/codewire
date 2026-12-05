@@ -113,14 +113,24 @@ type TargetRow = (String, String, i64, String, bool, bool, String, String);
 /// without which the bound daemon serves no bridge, and the interception its
 /// Pod's first bind stored, without which no epoch is made (#4001). `admissible`
 /// is the environment half of the broker's admission scope, which refuses
-/// every other state, and is false while the Sandbox is suspended: an epoch
-/// would wake it, and its daemon closed its own before the pause (#5529).
+/// every other state, and is false while the Sandbox is suspended or held
+/// under its sleep/quiesce lock (`codewire_env_quiesce:`): an epoch would wake
+/// it, and its daemon closed its own before the pause (#5529, #7116).
 macro_rules! live_targets {
     ($filter:literal) => {
         concat!(
             "SELECT b.environment_id, w.pod_uid, w.operation_generation, w.credential_scope, \
                     e.state = 'running' AND e.desired_state = 'started' \
-                    AND e.suspended_at IS NULL, w.interception, \
+                    AND e.suspended_at IS NULL \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM pg_locks l \
+                         WHERE l.locktype = 'advisory' \
+                           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                           AND l.objsubid = 1 \
+                           AND l.granted \
+                           AND ((l.classid::bigint << 32) | l.objid::bigint) \
+                               = hashtextextended('codewire_env_quiesce:' || e.id, 0) \
+                    ), w.interception, \
                     w.projection_selection_sha256, w.managed_credential_clients \
                FROM sandbox_environment_backend b \
                JOIN sandbox_workspace_bindings w \

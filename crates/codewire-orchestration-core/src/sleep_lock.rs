@@ -12,6 +12,11 @@ use tokio::sync::OwnedMutexGuard;
 
 const SLEEP_LOCK_TIMEOUT_MS: u64 = 10_000;
 
+/// SQL advisory-lock namespace held while an environment is quiesced or
+/// transitioning sleep state so background callers such as `credential_relay`
+/// skip dialing port 7777 without mutating `environments.suspended_at` (#7116).
+pub(crate) const QUIESCE_ADVISORY_LOCK_PREFIX: &str = "codewire_env_quiesce:";
+
 /// Per-environment in-process sleep mutex registry so concurrent requests on
 /// the same replica serialize in memory without occupying extra DB connections.
 #[derive(Default)]
@@ -95,6 +100,11 @@ pub async fn lock_environment_sleep(
         .bind(sleep_lock_key(environment_id))
         .execute(&mut *tx)
         .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        .bind(QUIESCE_ADVISORY_LOCK_PREFIX)
+        .bind(environment_id)
+        .execute(&mut *tx)
+        .await?;
     Ok(EnvironmentSleepGuard { _local: local, tx })
 }
 
@@ -113,6 +123,17 @@ pub async fn try_lock_environment_sleep(
         .fetch_one(&mut *tx)
         .await?;
     if !acquired {
+        // Dropping the transaction cleans up the connection if rollback fails.
+        let _ = tx.rollback().await;
+        return Ok(None);
+    }
+    let quiesce_acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+            .bind(QUIESCE_ADVISORY_LOCK_PREFIX)
+            .bind(environment_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !quiesce_acquired {
         // Dropping the transaction cleans up the connection if rollback fails.
         let _ = tx.rollback().await;
         return Ok(None);

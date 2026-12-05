@@ -20,8 +20,8 @@ pub(crate) struct SnapshotArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum SnapshotCommand {
     #[command(
-        about = "Save a stopped environment's disks as a snapshot",
-        after_help = "Examples:\n  cw stop app\n  cw snapshot create app --name good-toolchain\n  cw --cloud snapshot create app\n  cw create --local --snapshot good-toolchain --count 3\n\nThe VM must be stopped. Codewire's delivered sign-ins are removed from the copy; anything else on the disks, such as a .env file or shell history, is kept."
+        about = "Save an environment's disks as a snapshot",
+        after_help = "Examples:\n  cw --cloud snapshot create app --name good-toolchain\n  cw stop app\n  cw snapshot create app --name good-toolchain\n  cw create --local --snapshot good-toolchain --count 3\n\nCloud sandboxes on the standard runtime can be snapshotted while running without stopping them; local VMs and other runtimes must be stopped. Codewire's delivered sign-ins are removed from the copy; anything else on the disks, such as a .env file or shell history, is kept."
     )]
     Create(SnapshotCreateArgs),
     #[command(visible_alias = "list", about = "List this host's snapshots")]
@@ -34,7 +34,7 @@ pub(crate) enum SnapshotCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct SnapshotCreateArgs {
-    #[arg(help = "The stopped environment to snapshot; omit to choose interactively")]
+    #[arg(help = "The environment to snapshot; omit to choose interactively")]
     pub(crate) environment: Option<String>,
     #[arg(
         long,
@@ -70,12 +70,12 @@ pub(crate) async fn handle_snapshot_command(
     {
         super::guided::require_available(
             create.output,
-            "name a stopped environment: `cw snapshot create ENV [--name NAME]`",
+            "name an environment: `cw snapshot create ENV [--name NAME]`",
         )?;
         if effective.placement.is_none() {
             effective.placement = Some(
                 if super::guided::choose(
-                    "Where is the stopped environment?",
+                    "Where is the environment?",
                     &[
                         super::guided::Choice::new("On this computer", "Local disk snapshots"),
                         super::guided::Choice::new("In Codewire cloud", "Cloud disk snapshots"),
@@ -88,27 +88,37 @@ pub(crate) async fn handle_snapshot_command(
                 },
             );
         }
+        let is_platform = effective.placement == Some(EnvironmentPlacement::Platform);
         let inventory = super::inventory::environment_inventory(
             &effective,
             effective.placement,
             &super::inventory::InventoryOptions {
-                state: Some("stopped".to_owned()),
+                state: (!is_platform).then(|| "stopped".to_owned()),
                 ..Default::default()
             },
         )
         .await?;
-        let entries = snapshot_candidates(&inventory)?;
+        let entries = snapshot_candidates(&inventory, is_platform)?;
         let choices = entries
             .iter()
             .map(|entry| {
                 super::guided::Choice::new(
                     entry.name(),
-                    format!("{} · {}", entry.location.kind(), entry.id()),
+                    format!(
+                        "{} · {} · {}",
+                        entry.location.kind(),
+                        entry.state(),
+                        entry.id()
+                    ),
                 )
             })
             .collect::<Vec<_>>();
-        let entry =
-            &entries[super::guided::choose("Choose a stopped environment to snapshot", &choices)?];
+        let prompt = if is_platform {
+            "Choose an environment to snapshot"
+        } else {
+            "Choose a stopped environment to snapshot"
+        };
+        let entry = &entries[super::guided::choose(prompt, &choices)?];
         create.environment = Some(entry.id().to_owned());
         if create.name.is_none() {
             create.name = Some(super::guided::text(
@@ -149,22 +159,38 @@ pub(crate) async fn handle_snapshot_command(
 
 fn snapshot_candidates(
     inventory: &super::inventory::EnvironmentInventory,
-) -> anyhow::Result<&[super::inventory::InventoryEntry]> {
-    if inventory.entries.is_empty() {
+    allow_running: bool,
+) -> anyhow::Result<Vec<&super::inventory::InventoryEntry>> {
+    let eligible: Vec<&super::inventory::InventoryEntry> = inventory
+        .entries
+        .iter()
+        .filter(|entry| entry.state() == "stopped" || (allow_running && entry.state() == "running"))
+        .collect();
+    if eligible.is_empty() {
         let unavailable = inventory.unavailable();
         if !unavailable.is_empty() {
             for (_, reason) in unavailable {
                 eprintln!("{}", progress::terminal_text(reason));
             }
+            if allow_running {
+                anyhow::bail!(
+                    "environments could not be listed; resolve the error above and retry `cw snapshot create`"
+                );
+            }
             anyhow::bail!(
                 "stopped environments could not be listed; resolve the error above and retry `cw snapshot create`"
+            );
+        }
+        if allow_running {
+            anyhow::bail!(
+                "no eligible running or stopped environments; list environments with `cw --cloud ls`"
             );
         }
         anyhow::bail!(
             "no eligible stopped environments; list environments with `cw ls`, then stop one with `cw stop ENV`"
         );
     }
-    Ok(&inventory.entries)
+    Ok(eligible)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -623,16 +649,24 @@ mod tests {
         };
         let mut inventory = EnvironmentInventory::default();
         assert!(
-            snapshot_candidates(&inventory)
+            snapshot_candidates(&inventory, false)
                 .unwrap_err()
                 .to_string()
                 .contains("no eligible stopped environments")
+        );
+        assert!(
+            snapshot_candidates(&inventory, true)
+                .unwrap_err()
+                .to_string()
+                .contains("no eligible running or stopped environments")
         );
         inventory.locations.push(LocationReport {
             location: Location::Cloud,
             status: LocationStatus::Unavailable("synthetic inventory failure".to_owned()),
         });
-        let error = snapshot_candidates(&inventory).unwrap_err().to_string();
+        let error = snapshot_candidates(&inventory, false)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("could not be listed"));
         assert!(!error.contains("no eligible"));
     }

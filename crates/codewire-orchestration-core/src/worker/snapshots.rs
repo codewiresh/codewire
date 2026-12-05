@@ -1,25 +1,40 @@
-//! The activity bodies of a hosted disk snapshot (#3046 H1).
+//! The activity bodies of a hosted disk snapshot (#3046 H1, #7116).
 //!
-//! Capture: take a raw snapshot of a stopped environment's disk, clear a restore
-//! of it in a clearing Sandbox, keep a snapshot of that, delete the rest. Every
-//! step is idempotent and keyed by the snapshot's id, so a Temporal retry resumes
-//! it. The raw snapshot holds delivered sign-ins whole, so any failure ends in
-//! [`abandon_capture`], which retries until it is gone.
+//! Capture: take a raw snapshot of a stopped environment's disk — or a
+//! quiesced (frozen, `syncfs`-flushed, VM-paused) snapshot of a running
+//! `standard` Sandbox's disk, always resuming active sources afterwards —
+//! clear a restore of it in a clearing Sandbox, keep a snapshot of that, and
+//! delete the rest. Every step is idempotent and keyed by the snapshot's id,
+//! so a Temporal retry resumes it. The raw snapshot holds delivered sign-ins
+//! whole, so any failure ends in [`abandon_capture`], which retries until it
+//! is gone.
 //!
 //! The environment's row is only ever read here. Holding its lock while the raw
 //! snapshot is taken serializes with every lifecycle write the API commits, as
 //! [`super::activity_authority::ExternalMutationGuard`] does for other external
 //! mutations.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use tracing::Instrument as _;
+
+mod quiesce;
+#[cfg(test)]
+mod tests;
+
+use quiesce::{
+    CaptureMode, CaptureSourceRow, LiveQuiescer, QuiesceConfig, ResumeGuard, RuntimeLiveQuiescer,
+    ask_suspend_with_retry, classify_capture_source, latest_pause_state, wait_for_existing_pause,
+    wait_for_fresh_pause,
+};
 
 use super::WorkerContext;
 use super::activity_authority::EXTERNAL_MUTATION_TIMEOUT;
 use super::env_data::{load_backend_row, workspace_pvc_anchor};
+use crate::daemon_rpc::DaemonSuspend;
 use crate::runtime::{
     CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement, RuntimeDriver,
     VolumeMode,
@@ -119,12 +134,6 @@ async fn capturing_source(pool: &PgPool, snapshot_id: &str) -> anyhow::Result<Op
     .await?)
 }
 
-/// A disk may be captured only while nothing has it mounted or is about to. A
-/// confidential volume is a raw device only its guest can read.
-fn source_capturable(state: &str, desired_state: &str, isolation_tier: &str) -> bool {
-    state == "stopped" && desired_state == "stopped" && isolation_tier != "confidential"
-}
-
 /// The clearing layout recorded on a raw snapshot. A Block PVC is always a
 /// commodity guest-formatted disk; a Filesystem PVC belonging to a `standard`
 /// environment holds `state.raw` and must be cleared with `--standard-vm` so
@@ -150,66 +159,269 @@ fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
     }
 }
 
-/// Step 1: under the source's row lock, require it stopped and standard, and take
-/// the raw snapshot. Returns a failure code when the source can't be captured.
-/// The whole of it runs under one bound, because the lock is held throughout.
+/// Step 1: under the source's sleep lock and `FOR NO KEY UPDATE` row lock,
+/// require it stopped (or running on `standard`), quiesce active `standard`
+/// VMs before taking the raw snapshot, and always resume/thaw active sources
+/// afterwards — even on error or timeout (#3046, #7116,
+/// `docs/journeys/snapshots-and-forks.md` `snap-capture-live`).
+///
+/// Returns a terminal failure code when the source can't be captured. The raw
+/// capture itself runs under [`EXTERNAL_MUTATION_TIMEOUT`] because the row lock
+/// is held throughout; guaranteed resume runs outside that timeout so a slow
+/// CSI snapshot can never strand a paused VM.
 #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
 pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<Option<String>> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let runtime = ctx
+        .runtime
+        .clone()
+        .context("hosted snapshots require Kubernetes")?;
+    let placement = Placement::new(&ctx.sandbox_cfg.sandbox_namespace);
     let class = snapshot_class(ctx)?.to_owned();
-    tokio::time::timeout(EXTERNAL_MUTATION_TIMEOUT, async {
-        let mut tx = ctx.pool.begin().await?;
-        let Some(environment_id) = lock_capturing(&mut tx, snapshot_id).await? else {
+    let quiescer: Arc<dyn LiveQuiescer> = Arc::new(RuntimeLiveQuiescer::new(
+        ctx.pool.clone(),
+        runtime.clone(),
+        ctx.sandbox_cfg.session_secret.clone(),
+    ));
+    capture_raw_with(
+        &ctx.pool,
+        runtime.as_ref(),
+        quiescer,
+        RawCaptureOpts {
+            placement: &placement,
+            class: &class,
+            snapshot_id,
+            capture_timeout: EXTERNAL_MUTATION_TIMEOUT,
+            quiesce_cfg: QuiesceConfig::default(),
+        },
+    )
+    .await
+}
+
+struct QuiesceTarget<'a> {
+    namespace: &'a str,
+    environment_id: &'a str,
+    known_pod_name: &'a str,
+}
+
+/// Quiesces a running `standard` source according to `mode`. Returns
+/// `Ok(Some(FAILURE_NOT_STOPPED))` when an older running Pod cannot suspend.
+async fn quiesce_source(
+    quiescer: &dyn LiveQuiescer,
+    mode: CaptureMode,
+    target: QuiesceTarget<'_>,
+    quiesce_cfg: QuiesceConfig,
+    resume_guard: &mut ResumeGuard,
+    relay_notified: &mut bool,
+) -> anyhow::Result<Option<String>> {
+    match mode {
+        CaptureMode::Stopped => Ok(None),
+        CaptureMode::RunningAlreadyPaused { suspended_at } => {
+            let pod_name = quiescer
+                .resolve_pod_name(
+                    target.namespace,
+                    target.environment_id,
+                    target.known_pod_name,
+                )
+                .await?;
+            wait_for_existing_pause(
+                quiescer,
+                target.namespace,
+                &pod_name,
+                suspended_at,
+                quiesce_cfg,
+            )
+            .await?;
+            Ok(None)
+        }
+        CaptureMode::RunningActive => {
+            // Notify credential_relay immediately so it observes the held
+            // sleep/quiesce lock and does not dial port 7777 during capture.
+            quiescer
+                .notify_credential_relay(target.environment_id)
+                .await;
+            *relay_notified = true;
+            let pod_name = quiescer
+                .resolve_pod_name(
+                    target.namespace,
+                    target.environment_id,
+                    target.known_pod_name,
+                )
+                .await?;
+            let baseline = quiescer
+                .read_pause_records(target.namespace, &pod_name)
+                .await
+                .ok()
+                .and_then(|records| latest_pause_state(&records));
+            match ask_suspend_with_retry(
+                quiescer,
+                target.namespace,
+                target.environment_id,
+                quiesce_cfg,
+            )
+            .await?
+            {
+                DaemonSuspend::Accepted => {
+                    // Arm resume before waiting for the host pause record so
+                    // any error, timeout, or cancellation wakes the VM and
+                    // releases the daemon's held platform connections.
+                    resume_guard.arm(target.namespace.to_owned());
+                }
+                DaemonSuspend::CantSuspend => {
+                    return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
+                }
+                DaemonSuspend::NotAccepted => {
+                    anyhow::bail!(
+                        "sandbox daemon could not suspend for live snapshot; try again shortly"
+                    );
+                }
+            }
+            wait_for_fresh_pause(quiescer, target.namespace, &pod_name, baseline, quiesce_cfg)
+                .await?;
+            Ok(None)
+        }
+    }
+}
+
+struct RawCaptureOpts<'a> {
+    placement: &'a Placement,
+    class: &'a str,
+    snapshot_id: &'a str,
+    capture_timeout: Duration,
+    quiesce_cfg: QuiesceConfig,
+}
+
+/// [`capture_raw`] over its parts, so tests can drive every quiesce, error,
+/// timeout, and lock path with fakes against a disposable Postgres database.
+async fn capture_raw_with(
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    quiescer: Arc<dyn LiveQuiescer>,
+    opts: RawCaptureOpts<'_>,
+) -> anyhow::Result<Option<String>> {
+    let RawCaptureOpts {
+        placement,
+        class,
+        snapshot_id,
+        capture_timeout,
+        quiesce_cfg,
+    } = opts;
+    let Some(environment_id) = capturing_source(pool, snapshot_id).await? else {
+        return Ok(None);
+    };
+    // Lock ordering: `sleep_lock` -> `hosted_snapshots` -> `environments`,
+    // matching `api::environments::suspend` and `worker::idle_suspend` so
+    // concurrent manual/idle suspend or resume can never deadlock with capture.
+    let sleep_lock = crate::sleep_lock::lock_environment_sleep(pool, &environment_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("acquire environment sleep lock: {error}"))?;
+    let mut resume_guard = ResumeGuard::disarmed(
+        Arc::clone(&quiescer),
+        snapshot_id.to_owned(),
+        environment_id.clone(),
+        quiesce_cfg,
+    );
+    let mut relay_notified = false;
+
+    let capture_result = tokio::time::timeout(capture_timeout, async {
+        let mut tx = pool.begin().await?;
+        if lock_capturing(&mut tx, snapshot_id).await?.is_none() {
             return anyhow::Ok(None);
-        };
+        }
         // NO KEY UPDATE conflicts with every lifecycle write and still lets
         // other connections insert rows that reference the environment, as
         // `ExternalMutationGuard` does.
-        let row = sqlx::query(
-            "SELECT state, desired_state, isolation_tier, runtime_profile
+        let row: Option<CaptureSourceRow> = sqlx::query_as(
+            "SELECT state, desired_state, isolation_tier, runtime_profile, suspended_at
                FROM environments WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(&environment_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(runtime_profile) = row
-            .filter(|row| {
-                source_capturable(
-                    &row.get::<String, _>("state"),
-                    &row.get::<String, _>("desired_state"),
-                    &row.get::<String, _>("isolation_tier"),
-                )
-            })
-            .map(|row| row.get::<String, _>("runtime_profile"))
-        else {
+        let Some((mode, runtime_profile)) = row.and_then(|row| {
+            let mode = classify_capture_source(&row)?;
+            Some((mode, row.runtime_profile))
+        }) else {
             return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
         };
-        let backend = load_backend_row(&ctx.pool, &environment_id).await?;
+        let backend = load_backend_row(pool, &environment_id).await?;
         let source = runtime
-            .volume(&placement, &workspace_pvc_anchor(&backend))
+            .volume(placement, &workspace_pvc_anchor(&backend))
             .await?;
-        // A confidential source never reaches here (`source_capturable`), so
-        // a Block source is a commodity one the guest formats, and a standard
-        // source is a Filesystem volume holding `state.raw`.
+        let pod_namespace = if backend.namespace.trim().is_empty() {
+            placement.namespace.clone()
+        } else {
+            backend.namespace.clone()
+        };
+        if let Some(failure_code) = quiesce_source(
+            &*quiescer,
+            mode,
+            QuiesceTarget {
+                namespace: &pod_namespace,
+                environment_id: &environment_id,
+                known_pod_name: &backend.pod_name,
+            },
+            quiesce_cfg,
+            &mut resume_guard,
+            &mut relay_notified,
+        )
+        .await?
+        {
+            return Ok(Some(failure_code));
+        }
+        // A confidential source never reaches here (`classify_capture_source`),
+        // so a Block source is a commodity one the guest formats, and a
+        // standard source is a Filesystem volume holding `state.raw`.
         let source_mode = source_volume_mode(source.raw_block, &runtime_profile);
         runtime
-            .snapshot_volume(&placement, snapshot_id, &source, source_mode, &class)
+            .snapshot_volume(placement, snapshot_id, &source, source_mode, class)
             .await?;
-        // The lock is held until the snapshot exists, so a start can't mount the
-        // disk under it. Measured at about 1.2 s.
+        // The lock is held until the snapshot exists, so a start, stop,
+        // hibernate or destroy can't race the disk under it. Measured at ~1.2 s.
         runtime
-            .wait_snapshot(
-                &placement,
-                snapshot_id,
-                CaptureStage::Raw,
-                EXTERNAL_MUTATION_TIMEOUT,
-            )
+            .wait_snapshot(placement, snapshot_id, CaptureStage::Raw, capture_timeout)
             .await?;
         tx.rollback().await?;
         Ok(None)
     })
-    .await
-    .map_err(|_| anyhow::anyhow!("the raw snapshot was not taken in time"))?
+    .await;
+
+    // Guaranteed resume/thaw runs outside `capture_timeout` and after `tx` has
+    // rolled back (or dropped), so the source Sandbox is never left stuck
+    // paused on error or timeout.
+    let resume_result = resume_guard.resume_now().await;
+    sleep_lock.release().await;
+    if relay_notified {
+        quiescer.notify_credential_relay(&environment_id).await;
+    }
+
+    match capture_result {
+        Ok(Ok(failure_code)) => {
+            resume_result?;
+            Ok(failure_code)
+        }
+        Ok(Err(error)) => {
+            if let Err(wake_error) = resume_result {
+                tracing::error!(
+                    snapshot_id,
+                    environment_id,
+                    error = %wake_error,
+                    "hosted snapshot: failed to resume quiesced VM after capture error"
+                );
+            }
+            Err(error)
+        }
+        Err(_) => {
+            if let Err(wake_error) = resume_result {
+                tracing::error!(
+                    snapshot_id,
+                    environment_id,
+                    error = %wake_error,
+                    "hosted snapshot: failed to resume quiesced VM after capture timeout"
+                );
+            }
+            Err(anyhow::anyhow!("the raw snapshot was not taken in time"))
+        }
+    }
 }
 
 /// Step 2: clear a restore of the raw snapshot.
@@ -599,357 +811,4 @@ pub async fn delete_organization_snapshots(
         delete_snapshot(ctx, snapshot_id).await?;
     }
     Ok(snapshots.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::postgres::PgPoolOptions;
-
-    use super::*;
-
-    #[test]
-    fn a_block_clearing_has_time_to_overwrite_its_volume_and_never_outlives_its_activity() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(
-            clearing_timeout(VolumeMode::Filesystem, Some(80 * GIB)),
-            CLEARING_TIMEOUT
-        );
-        // 80 GiB at 128 MiB/s is 640 s, against 244 s measured on Dev.
-        assert_eq!(
-            clearing_timeout(VolumeMode::Block, Some(80 * GIB)),
-            Duration::from_secs(300 + 640)
-        );
-        assert_eq!(
-            clearing_timeout(VolumeMode::Block, Some(200 * GIB)),
-            BLOCK_CLEARING_TIMEOUT_CAP
-        );
-        assert_eq!(
-            clearing_timeout(VolumeMode::Block, None),
-            BLOCK_CLEARING_TIMEOUT_CAP
-        );
-        assert_eq!(
-            clearing_timeout(VolumeMode::StandardVm, Some(80 * GIB)),
-            Duration::from_secs(300 + 640)
-        );
-        assert_eq!(
-            clearing_timeout(VolumeMode::StandardVm, None),
-            BLOCK_CLEARING_TIMEOUT_CAP
-        );
-        assert!(BLOCK_CLEARING_TIMEOUT_CAP < Duration::from_secs(30 * 60));
-    }
-
-    #[test]
-    fn standard_sources_record_standard_vm_mode_and_clear_on_commodity_vm() {
-        assert_eq!(
-            source_volume_mode(false, "standard"),
-            VolumeMode::StandardVm
-        );
-        assert_eq!(
-            source_volume_mode(false, "commodity"),
-            VolumeMode::Filesystem
-        );
-        assert_eq!(source_volume_mode(true, "commodity"), VolumeMode::Block);
-        assert_eq!(source_volume_mode(true, "standard"), VolumeMode::Block);
-
-        assert_eq!(clearing_runtime_class("standard"), "commodity");
-        assert_eq!(clearing_runtime_class("commodity"), "commodity");
-        assert_eq!(clearing_runtime_class("runc"), "runc");
-        assert_eq!(clearing_runtime_class(""), "");
-
-        assert_eq!(
-            parse_standard_vm_report("cleared logins=2 trees=3 ms=415\n"),
-            Some(("2", "3", "415"))
-        );
-        for malformed in [
-            "",
-            "cleared logins=2 trees=3",
-            "cleared logins=2 trees=3 ms=abc",
-            "cleared logins=2 trees=3 ms=10 extra=1",
-            "other logins=2 trees=3 ms=10",
-            "cleared logins=0 trees=0 wiped ranges=1 bytes=4096 discard=true discarded=1 fallback=0 written=0 ms=5",
-        ] {
-            assert_eq!(parse_standard_vm_report(malformed), None, "{malformed}");
-        }
-    }
-
-    #[test]
-    fn only_a_stopped_standard_environment_may_be_captured() {
-        assert!(source_capturable("stopped", "stopped", "standard"));
-        for (state, desired, tier) in [
-            ("running", "running", "standard"),
-            ("stopped", "running", "standard"),
-            ("stopping", "stopped", "standard"),
-            ("stopped", "destroyed", "standard"),
-            ("destroyed", "destroyed", "standard"),
-            ("stopped", "stopped", "confidential"),
-        ] {
-            assert!(
-                !source_capturable(state, desired, tier),
-                "{state} {desired} {tier}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_the_sweep_finds_quiet_work_and_a_deleted_creators_snapshots_only() {
-        let database_url =
-            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user = format!("user_snapshot_sweep_{suffix}");
-        let org = format!("org-sweep-{suffix}");
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
-            .bind(&user)
-            .bind(format!("{user}@example.test"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $1, $1, $2)",
-        )
-        .bind(&org)
-        .bind(&user)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let gone = format!("deleted-user-{suffix}");
-        let rows = [
-            ("quiet-capture", &user, "capturing", None, 60),
-            ("busy-capture", &user, "capturing", None, 0),
-            ("quiet-delete", &user, "deleting", None, 60),
-            ("kept", &user, "ready", None, 60),
-            ("failed", &user, "failed", Some("capture_failed"), 60),
-            ("orphan-ready", &gone, "ready", None, 0),
-            ("orphan-failed", &gone, "failed", Some("capture_failed"), 0),
-            ("orphan-capture", &gone, "capturing", None, 0),
-        ];
-        for (name, creator, state, failure, age_minutes) in rows {
-            sqlx::query(
-                "INSERT INTO hosted_snapshots
-                   (id, org_id, created_by, source_environment_id, name, state, failure_code,
-                    updated_at)
-                 VALUES ($1, $2, $3, 'env', $4, $5, $6, now() - make_interval(mins => $7))",
-            )
-            .bind(format!("{name}-{suffix}"))
-            .bind(&org)
-            .bind(creator)
-            .bind(name)
-            .bind(state)
-            .bind(failure)
-            .bind(age_minutes)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-
-        let mut found: Vec<(String, String)> = unsettled_snapshots(&pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|(id, _)| id.ends_with(&suffix))
-            .map(|(id, state)| (id.trim_end_matches(&format!("-{suffix}")).to_owned(), state))
-            .collect();
-        found.sort();
-        let expected = [
-            ("orphan-failed", "deleting"),
-            ("orphan-ready", "deleting"),
-            ("quiet-capture", "capturing"),
-            ("quiet-delete", "deleting"),
-        ]
-        .map(|(id, state)| (id.to_owned(), state.to_owned()));
-        assert_eq!(found, expected);
-
-        // Its creator's own settled snapshots are untouched.
-        let kept: String = sqlx::query_scalar("SELECT state FROM hosted_snapshots WHERE id = $1")
-            .bind(format!("kept-{suffix}"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(kept, "ready");
-
-        // A failed capture admits no further create; a finished one stays ready.
-        let quiet = format!("quiet-capture-{suffix}");
-        let ran = create_while_capturing(&pool, &quiet, async { Ok(()) })
-            .await
-            .unwrap();
-        assert_eq!(ran, Some(()));
-        assert!(mark_failed(&pool, &quiet, FAILURE_CAPTURE).await.unwrap());
-        assert!(
-            mark_failed(&pool, &quiet, FAILURE_CLEARING).await.unwrap(),
-            "a retried abandonment still deletes"
-        );
-        let code: Option<String> =
-            sqlx::query_scalar("SELECT failure_code FROM hosted_snapshots WHERE id = $1")
-                .bind(&quiet)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(code.as_deref(), Some(FAILURE_CAPTURE));
-        let ran = create_while_capturing(&pool, &quiet, async {
-            panic!("no create runs once the capture has settled")
-        })
-        .await
-        .unwrap();
-        assert_eq!(ran, None);
-        assert!(
-            !mark_failed(&pool, &format!("kept-{suffix}"), FAILURE_CAPTURE)
-                .await
-                .unwrap(),
-            "a capture that finished keeps its snapshot"
-        );
-
-        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
-            .bind(&org)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(&org)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(&user)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    /// The kept snapshot is taken only after the clearing Pod has stopped, and
-    /// while the capture's row is held, so an abandonment can't finish its
-    /// deletes before it. `ready` comes last.
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL"]
-    async fn db_the_kept_snapshot_is_taken_after_the_clearing_stops_under_the_capture_lock() {
-        use crate::runtime::fake::FakeRuntimeDriver;
-        use tokio::sync::oneshot;
-
-        let database_url =
-            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let user = format!("user_snapshot_keep_{suffix}");
-        let org = format!("org-keep-{suffix}");
-        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
-            .bind(&user)
-            .bind(format!("{user}@example.test"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $1, $1, $2)",
-        )
-        .bind(&org)
-        .bind(&user)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let capturing = format!("capturing-{suffix}");
-        let settled = format!("settled-{suffix}");
-        for (id, state, failure) in [
-            (&capturing, "capturing", None),
-            (&settled, "failed", Some(FAILURE_CAPTURE)),
-        ] {
-            sqlx::query(
-                "INSERT INTO hosted_snapshots
-                   (id, org_id, created_by, source_environment_id, name, state, failure_code)
-                 VALUES ($1, $2, $3, 'env', $1, $4, $5)",
-            )
-            .bind(id)
-            .bind(&org)
-            .bind(&user)
-            .bind(state)
-            .bind(failure)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-
-        let (begun_tx, begun) = oneshot::channel();
-        let (release, release_rx) = oneshot::channel();
-        let runtime = FakeRuntimeDriver {
-            kept_size: Some("2Gi".to_owned()).into(),
-            keep_gate: Some((begun_tx, release_rx)).into(),
-            ..Default::default()
-        };
-        let placement = Placement::new("sandboxes");
-        let keep = keep_cleared(&pool, &runtime, &placement, "class", &capturing);
-        tokio::pin!(keep);
-        // A keep_cleared that returns before its keep fails here, never waits.
-        tokio::select! {
-            kept = &mut keep => panic!("the capture ended before its keep: {kept:?}"),
-            begun = begun => begun.unwrap(),
-        }
-        assert_eq!(
-            *runtime.snapshot_calls.lock().unwrap(),
-            [
-                format!("stop {capturing}"),
-                format!("keep {capturing} class")
-            ],
-            "the clearing Pod stops before the kept snapshot is taken"
-        );
-        let error = sqlx::query("SELECT 1 FROM hosted_snapshots WHERE id = $1 FOR UPDATE NOWAIT")
-            .bind(&capturing)
-            .execute(&pool)
-            .await
-            .expect_err("the kept snapshot is taken while the capture is held");
-        assert_eq!(
-            error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref(),
-            Some("55P03"),
-            "{error}"
-        );
-        release.send(()).unwrap();
-        keep.await.unwrap();
-        assert_eq!(
-            *runtime.snapshot_calls.lock().unwrap(),
-            [
-                format!("stop {capturing}"),
-                format!("keep {capturing} class"),
-                format!("wait {capturing} Kept"),
-                format!("delete {capturing} Retain"),
-            ]
-        );
-        let (state, size): (String, Option<i64>) =
-            sqlx::query_as("SELECT state, size_bytes FROM hosted_snapshots WHERE id = $1")
-                .bind(&capturing)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!((state.as_str(), size), ("ready", Some(2 << 30)));
-
-        // A retry of a capture that has settled touches nothing.
-        runtime.snapshot_calls.lock().unwrap().clear();
-        keep_cleared(&pool, &runtime, &placement, "class", &settled)
-            .await
-            .unwrap();
-        assert!(runtime.snapshot_calls.lock().unwrap().is_empty());
-
-        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
-            .bind(&org)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(&org)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(&user)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
 }
