@@ -368,6 +368,7 @@ impl BackendFacts {
         VolumeRef {
             claim_name: self.claim_name.clone(),
             claim_uid: self.claim_uid.clone(),
+            recorded_pvc_name: None,
             recorded_pvc_uid,
         }
     }
@@ -1386,6 +1387,7 @@ pub async fn adopt_restored_workspace_pvc(
     let volume = VolumeRef {
         claim_name: backend.claim_name.clone(),
         claim_uid: backend.claim_uid.clone(),
+        recorded_pvc_name: backend.workspace_pvc_name.clone(),
         recorded_pvc_uid: Some(restored_pvc_uid.to_owned()),
     };
     match runtime

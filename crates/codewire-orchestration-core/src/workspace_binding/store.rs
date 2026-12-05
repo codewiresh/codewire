@@ -320,6 +320,26 @@ pub trait BindingStore: Send + Sync {
     ) -> Result<Option<SandboxApiSubject>, BindingStoreUnavailable> {
         Ok(None)
     }
+
+    /// Refreshes `warm_pool_slots.daemon_parked_at` when an unclaimed direct
+    /// warm-Pod daemon parks on `BindWorkspace` (#7060). Returns the recorded
+    /// timestamp so disconnect clears cannot race a newer reconnect.
+    async fn record_direct_slot_parked(
+        &self,
+        _pod_uid: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, BindingStoreUnavailable> {
+        Ok(None)
+    }
+
+    /// Clears `warm_pool_slots.daemon_parked_at` if a parked `BindWorkspace`
+    /// stream disconnects before the slot is leased (#7060).
+    async fn clear_direct_slot_parked(
+        &self,
+        _pod_uid: &str,
+        _parked_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), BindingStoreUnavailable> {
+        Ok(())
+    }
 }
 
 /// Live subject facts for minting a `cwsb_` sandbox API token (#6978).
@@ -460,6 +480,32 @@ impl BindingStore for PgBindingStore {
             .await
             .map_err(|error| {
                 tracing::warn!(error = %error, "front-door host report write failed");
+                BindingStoreUnavailable
+            })
+    }
+
+    async fn record_direct_slot_parked(
+        &self,
+        pod_uid: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, BindingStoreUnavailable> {
+        crate::sandbox::direct_pool::store::record_daemon_parked(&self.pool, pod_uid)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "direct warm-pool daemon_parked_at update failed");
+                BindingStoreUnavailable
+            })
+    }
+
+    async fn clear_direct_slot_parked(
+        &self,
+        pod_uid: &str,
+        parked_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), BindingStoreUnavailable> {
+        crate::sandbox::direct_pool::store::clear_daemon_parked(&self.pool, pod_uid, parked_at)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                tracing::warn!(error = %error, "direct warm-pool daemon_parked_at clear failed");
                 BindingStoreUnavailable
             })
     }

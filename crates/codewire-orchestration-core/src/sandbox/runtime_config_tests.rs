@@ -382,9 +382,53 @@ fn validates_profiles_standard_disks_and_warm_pool_bounds() {
     ];
 
     for (label, value) in invalid_cases {
-        let result = SandboxRuntimeConfig::parse_json(&value.to_string());
+        let result = SandboxRuntimeConfig::parse_json_with_direct_pool(&value.to_string(), false);
         assert!(result.is_err(), "{label}: expected validation error");
     }
+
+    // With direct warm-Pod pools enabled (#7060), the same shape may coexist
+    // across distinct runtime profiles (e.g. `standard` + `gvisor`) and hold
+    // Burst-100+ members (`<= 256`), while duplicate `(shape, profile)` is
+    // still refused.
+    let multi_profile_burst = json!({
+        "default_profile": "standard",
+        "standard": {
+            "runtime_image": RUNTIME_IMAGE,
+            "workspace_disks": [{
+                "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                "disk_image": SYSTEMD_DISK_IMAGE,
+                "verity_root_hash": ROOT_HASH_A,
+                "verity_salt": SALT_A
+            }]
+        },
+        "warm_pool": {
+            "pools": [
+                { "cpu_millicores": 1000, "memory_mib": 2048, "disk_gib": 5, "members": 4, "profile": "standard" },
+                { "cpu_millicores": 1000, "memory_mib": 2048, "disk_gib": 5, "members": 128, "profile": "gvisor" }
+            ]
+        }
+    });
+    let parsed =
+        SandboxRuntimeConfig::parse_json_with_direct_pool(&multi_profile_burst.to_string(), true)
+            .expect(
+                "direct warm pool accepts same shape across standard and gvisor with 128 members",
+            );
+    assert_eq!(parsed.resolved_warm_pools().unwrap().pools.len(), 2);
+
+    let dup_same_profile = json!({
+        "default_profile": "gvisor",
+        "warm_pool": {
+            "pools": [
+                { "cpu_millicores": 1000, "memory_mib": 2048, "disk_gib": 5, "members": 10, "profile": "gvisor" },
+                { "cpu_millicores": 1000, "memory_mib": 2048, "disk_gib": 5, "members": 20, "profile": "gvisor" }
+            ]
+        }
+    });
+    assert!(
+        SandboxRuntimeConfig::parse_json_with_direct_pool(&dup_same_profile.to_string(), true)
+            .is_err(),
+        "duplicate (shape, profile) must still be refused"
+    );
 }
 
 #[test]

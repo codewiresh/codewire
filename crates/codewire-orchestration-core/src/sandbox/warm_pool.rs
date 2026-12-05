@@ -83,6 +83,16 @@ pub struct ConfiguredShape {
 /// sized in; members are 0 to [`MAX_POOL_MEMBERS`]. A shape may appear once.
 /// Empty or whitespace configures no pool.
 pub fn parse_warm_pool_shapes(value: &str) -> anyhow::Result<Vec<ConfiguredShape>> {
+    parse_warm_pool_shapes_with_cap(
+        value,
+        crate::sandbox::direct_pool::active_max_pool_members(),
+    )
+}
+
+pub fn parse_warm_pool_shapes_with_cap(
+    value: &str,
+    max_members: i32,
+) -> anyhow::Result<Vec<ConfiguredShape>> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(Vec::new());
@@ -90,10 +100,10 @@ pub fn parse_warm_pool_shapes(value: &str) -> anyhow::Result<Vec<ConfiguredShape
     let mut configured: Vec<ConfiguredShape> = Vec::new();
     for (index, entry) in value.split(',').enumerate() {
         let entry = entry.trim();
-        let parsed = parse_shape_entry(entry).ok_or_else(|| {
+        let parsed = parse_shape_entry(entry, max_members).ok_or_else(|| {
             anyhow::anyhow!(
                 "{WARM_POOL_SHAPES_ENV} entry {} must be <cpu>m/<memory>Mi/<disk>Gi=<members> \
-                 with members 0..={MAX_POOL_MEMBERS}",
+                 with members 0..={max_members}",
                 index + 1
             )
         })?;
@@ -107,7 +117,7 @@ pub fn parse_warm_pool_shapes(value: &str) -> anyhow::Result<Vec<ConfiguredShape
     Ok(configured)
 }
 
-fn parse_shape_entry(entry: &str) -> Option<ConfiguredShape> {
+fn parse_shape_entry(entry: &str, max_members: i32) -> Option<ConfiguredShape> {
     let (shape, members) = entry.split_once('=')?;
     let mut dimensions = shape.split('/');
     let cpu = positive_decimal(dimensions.next()?.strip_suffix('m')?)?;
@@ -120,7 +130,7 @@ fn parse_shape_entry(entry: &str) -> Option<ConfiguredShape> {
         "0" => 0,
         other => i32::try_from(positive_decimal(other)?).ok()?,
     };
-    (members <= MAX_POOL_MEMBERS).then_some(ConfiguredShape {
+    (members <= max_members).then_some(ConfiguredShape {
         shape: WorkspaceShape {
             cpu_millicores: cpu,
             memory_mib: memory,

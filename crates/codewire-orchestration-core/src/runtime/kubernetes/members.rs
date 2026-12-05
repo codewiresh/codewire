@@ -12,6 +12,136 @@ use crate::sandbox::{LABEL_ENV_ID, LABEL_ORG_ID};
 /// Stable SandboxClaim UID label.
 const LABEL_CLAIM_UID: &str = "agents.x-k8s.io/claim-uid";
 
+/// Reads a bound direct warm-Pod (`codewire.sh/direct-warm-pool` +
+/// `codewire.sh/environment-id`, zero `ownerReferences`) into a
+/// [`RuntimeMember`] so billing sessions track direct warm-Pod environments
+/// with full parity (#7060). Unclaimed warm-pool Pods are ignored (`None`).
+pub(super) fn direct_pod_runtime_member(
+    pod: &k8s_openapi::api::core::v1::Pod,
+) -> Option<RuntimeMember> {
+    if !pod
+        .metadata
+        .owner_references
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return None;
+    }
+    let labels = pod.metadata.labels.as_ref()?;
+    let pool_name = labels
+        .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+        .filter(|s| !s.is_empty())?;
+    let env_id = labels.get(LABEL_ENV_ID).filter(|s| !s.is_empty())?;
+    if labels.get(crate::sandbox::LABEL_TYPE).map(String::as_str) != Some("workspace") {
+        return None;
+    }
+    let org_id = labels.get(LABEL_ORG_ID).cloned().unwrap_or_default();
+    let uid = pod.metadata.uid.clone().unwrap_or_default();
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let namespace = pod.metadata.namespace.clone().unwrap_or_default();
+
+    let (phase, phase_reason) = if pod.metadata.deletion_timestamp.is_some() {
+        (Phase::Terminated, "deleting".to_owned())
+    } else if crate::sandbox::direct_pool::attest::pod_is_ready(pod) {
+        (Phase::Running, String::new())
+    } else if matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Failed" | "Succeeded")
+    ) {
+        let reason = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.reason.clone())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "PodFailed".to_owned());
+        (Phase::Terminated, reason)
+    } else {
+        (Phase::Pending, "PodNotReady".to_owned())
+    };
+    let stopped_at = (phase == Phase::Terminated)
+        .then(|| {
+            pod.metadata.deletion_timestamp.as_ref().and_then(|ts| {
+                chrono::DateTime::from_timestamp(
+                    ts.0.as_second(),
+                    ts.0.subsec_nanosecond().cast_unsigned(),
+                )
+            })
+        })
+        .flatten();
+
+    let spec_val = serde_json::to_value(&pod.spec).unwrap_or(Value::Null);
+    let disk_gib = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(crate::sandbox::template::WORKSPACE_DISK_GIB_ANNOTATION_KEY))
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|g| *g > 0)
+        .or_else(|| {
+            crate::sandbox::warm_pool::warm_pool_name_shape(pool_name)
+                .and_then(|s| i32::try_from(s.disk_gib).ok())
+        })
+        .unwrap_or_default();
+
+    let mut declared = Resources::default();
+    let mut workspace = Resources::default();
+    if let Some(containers) = spec_val.get("containers").and_then(Value::as_array) {
+        for c in containers {
+            let requests = c.pointer("/resources/requests");
+            let is_ws = c.get("name").and_then(Value::as_str) == Some("workspace");
+            let cpu = if is_ws {
+                workspace_billed_millicores(Some(&spec_val), c)
+            } else {
+                requests
+                    .and_then(|r| r.get("cpu"))
+                    .and_then(Value::as_str)
+                    .map(parse_quantity_millicores)
+            };
+            let mem = requests
+                .and_then(|r| r.get("memory"))
+                .and_then(Value::as_str)
+                .map(|m| i32::try_from(parse_quantity_bytes(m) >> 20).unwrap_or(i32::MAX));
+            if let Some(cpu) = cpu {
+                declared.cpu_millicores += cpu;
+                if is_ws {
+                    workspace.cpu_millicores = cpu;
+                }
+            }
+            if let Some(mem) = mem {
+                declared.memory_mib += mem;
+                if is_ws {
+                    workspace.memory_mib = mem;
+                }
+            }
+        }
+    }
+    declared.disk_gib = disk_gib;
+    workspace.disk_gib = disk_gib;
+    if let Some(rc) = spec_val
+        .get("runtimeClassName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        declared.runtime_class = Some(rc.to_owned());
+    }
+
+    Some(RuntimeMember {
+        namespace,
+        name,
+        claim_uid: uid.clone(),
+        uid,
+        environment_id: env_id.clone(),
+        organization_id: org_id,
+        snapshot_clearing: false,
+        phase,
+        phase_reason,
+        stopped_at,
+        declared,
+        workspace,
+    })
+}
+
 pub(super) fn runtime_member(sandbox: &DynamicObject) -> RuntimeMember {
     let value = match serde_json::to_value(sandbox) {
         Ok(value) => value,

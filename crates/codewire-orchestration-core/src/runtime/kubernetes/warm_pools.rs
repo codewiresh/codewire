@@ -684,7 +684,10 @@ pub(super) async fn reconcile_once(
 /// A2b's gate: whether every cacheable pool image is held and rolled out,
 /// read where the cache's writer writes it. With the cache disabled (Kind)
 /// it is open without a read.
-async fn image_cache_gate(client: &kube::Client, wanted: &RenderedPools) -> anyhow::Result<bool> {
+pub(crate) async fn image_cache_gate(
+    client: &kube::Client,
+    wanted: &RenderedPools,
+) -> anyhow::Result<bool> {
     let Some(namespace) = wanted.image_cache_namespace.as_deref() else {
         return Ok(true);
     };

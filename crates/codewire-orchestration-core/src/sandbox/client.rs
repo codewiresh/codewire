@@ -1610,7 +1610,21 @@ impl SandboxClient {
     /// name, exactly as the runtime identity chain resolves it. Never the
     /// Claim's name.
     pub async fn get_pod_name(&self, env_id: &str) -> anyhow::Result<String> {
-        let sandbox_name = self.bound_sandbox_name(env_id).await?;
+        let Some(claim) = self
+            .get_sandbox_claim(env_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("resolve sandbox name: {e}"))?
+        else {
+            if let Some(pod) = self.find_direct_warm_pod(env_id, None).await?
+                && let Some(name) = pod.metadata.name.filter(|n| !n.is_empty())
+            {
+                return Ok(name);
+            }
+            anyhow::bail!("resolve sandbox name: SandboxClaim not found for env {env_id}");
+        };
+        let sandbox_name = claim_bound_sandbox_name(&claim)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("resolve sandbox name: SandboxClaim is not bound"))?;
         let sandbox = self
             .sandboxes()
             .get(&sandbox_name)
@@ -1654,7 +1668,19 @@ impl SandboxClient {
     /// The current workspace Pod object through the same exact chain as
     /// [`Self::current_workspace_pod`], for callers that inspect its spec.
     pub async fn current_workspace_pod_object(&self, env_id: &str) -> anyhow::Result<Pod> {
-        let sandbox_name = self.bound_sandbox_name(env_id).await?;
+        let Some(claim) = self
+            .get_sandbox_claim(env_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("resolve sandbox name: {e}"))?
+        else {
+            if let Some(pod) = self.find_direct_warm_pod(env_id, None).await? {
+                return Ok(pod);
+            }
+            anyhow::bail!("resolve sandbox name: SandboxClaim not found for env {env_id}");
+        };
+        let sandbox_name = claim_bound_sandbox_name(&claim)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("resolve sandbox name: SandboxClaim is not bound"))?;
         let sandbox = self
             .sandboxes()
             .get(&sandbox_name)
@@ -3670,7 +3696,16 @@ impl SandboxClient {
                     });
                 let recorded_matches = recorded_pvc_uid
                     .is_some_and(|recorded| pvc.metadata.uid.as_deref() == Some(recorded));
-                environment_matches || owner_matches || recorded_matches
+                let direct_slot_matches = pvc
+                    .metadata
+                    .name
+                    .as_deref()
+                    .and_then(|name| name.strip_suffix("-workspace"))
+                    .is_some_and(|slot| {
+                        slot.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX)
+                            && sandbox_names.contains(slot)
+                    });
+                environment_matches || owner_matches || recorded_matches || direct_slot_matches
             })
             .filter_map(|pvc| pvc.metadata.name)
             .collect())
@@ -6985,6 +7020,7 @@ mod tests {
         WorkspacePvcAnchor {
             claim_name: "sandbox-env-test".into(),
             claim_uid: STORAGE_CLAIM_UID.into(),
+            recorded_pvc_name: None,
             recorded_pvc_uid: recorded.map(str::to_owned),
         }
     }

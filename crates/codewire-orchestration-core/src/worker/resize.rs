@@ -324,6 +324,13 @@ pub async fn handle_environment_resize(
         return Ok(());
     };
     let backend = load_backend_row(&ctx.pool, environment_id).await?;
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        return Err(TerminalResizeFailure {
+            code: "resize_unsupported",
+            message: "resizing a direct warm-pool environment is not supported yet".to_owned(),
+        }
+        .into());
+    }
     let runtime = require_runtime(ctx)?;
     let placement = Placement::new(&backend.namespace);
 

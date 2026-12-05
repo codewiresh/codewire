@@ -1,7 +1,8 @@
 //! Routing a create to a shared warm pool (Program #2238 C3).
 //!
-//! A create claims from a pool only when every condition holds: the standard
-//! tier, exactly the canonical workspace image, no dedicated CPU the pools do
+//! A create claims from a pool only when every condition holds: a poolable
+//! tier (`standard` or `gvisor`), exactly the canonical workspace image, no
+//! dedicated CPU the pools do
 //! not give (#3635), a binding listener, an
 //! exact configured shape with members, an own identity-free rendering equal
 //! to the pool's (design invariant 10, which covers CPU, memory, disk,
@@ -42,7 +43,7 @@ pub(crate) enum Route {
 pub enum ColdReason {
     /// No shape is configured (or the configuration is invalid).
     Unconfigured,
-    /// Not the standard tier: confidential is never pooled.
+    /// Not a poolable tier (`standard` or `gvisor`): confidential is never pooled.
     Tier,
     /// Not exactly the canonical workspace image.
     Image,
@@ -103,7 +104,7 @@ pub fn pool_candidate(
         Ok(Some(resolved)) if !resolved.pools.is_empty() => resolved,
         _ => return Err(ColdReason::Unconfigured),
     };
-    if env.isolation_tier != "standard" {
+    if !matches!(env.isolation_tier.as_str(), "standard" | "gvisor") {
         return Err(ColdReason::Tier);
     }
     if env.source_snapshot_id.is_some() {

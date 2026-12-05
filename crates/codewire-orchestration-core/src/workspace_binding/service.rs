@@ -573,7 +573,7 @@ impl WorkspaceBindingState {
             .max_wait
             .min(Duration::from_secs(u64::from(wait_seconds)));
         let binding = self
-            .wait_for_binding(&caller.identity, wait)
+            .wait_for_binding(&caller, wait)
             .await?
             .ok_or(BindError::NotFound)?;
 
@@ -1280,13 +1280,16 @@ impl WorkspaceBindingState {
 
     async fn wait_for_binding(
         &self,
-        identity: &VerifiedPodIdentity,
+        caller: &Caller,
         wait: Duration,
     ) -> Result<Option<LiveBinding>, BindError> {
+        let identity = &caller.identity;
         // Subscribe before the first query so a binding committed in between
         // leaves a stored wakeup.
         let subscription = self.notifications.subscribe(identity.pod_uid());
         let deadline = Instant::now() + wait;
+        let is_direct_warm = authorize::is_direct_warm_pod(&caller.member);
+        let mut parked_guard: Option<ParkedSlotGuard> = None;
         loop {
             if let Some(binding) = self
                 .store
@@ -1298,14 +1301,96 @@ impl WorkspaceBindingState {
                 .await
                 .map_err(|_| BindError::Unavailable)?
             {
+                if let Some(mut guard) = parked_guard {
+                    guard.mark_leased();
+                }
                 return Ok(Some(binding));
             }
             let now = Instant::now();
             if now >= deadline {
+                if let Some(mut guard) = parked_guard.take() {
+                    guard.clear_now().await;
+                }
                 return Ok(None);
+            }
+            if is_direct_warm {
+                const DIRECT_SLOT_PARKED_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+                let guard = parked_guard.get_or_insert_with(|| ParkedSlotGuard {
+                    store: Arc::clone(&self.store),
+                    pod_uid: identity.pod_uid().to_owned(),
+                    parked_at: None,
+                    last_refresh: None,
+                    disarmed: false,
+                });
+                let needs_refresh = guard.last_refresh.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= DIRECT_SLOT_PARKED_REFRESH_INTERVAL
+                });
+                // Best-effort heartbeat every 15s (well inside the 45s freshness window);
+                // retries on the next requery tick if the DB was transiently busy.
+                if needs_refresh
+                    && let Ok(Some(ts)) = self
+                        .store
+                        .record_direct_slot_parked(identity.pod_uid())
+                        .await
+                {
+                    guard.parked_at = Some(ts);
+                    guard.last_refresh = Some(now);
+                }
             }
             let tick = (deadline - now).min(self.requery_interval);
             let _ = tokio::time::timeout(tick, subscription.notified()).await;
+        }
+    }
+}
+
+/// Clears `warm_pool_slots.daemon_parked_at` if a parked direct warm-Pod's
+/// `BindWorkspace` stream ends or disconnects before a create leases the slot.
+/// The underlying SQL update only affects non-terminal (`warming`/`ready`) rows
+/// whose `daemon_parked_at <= parked_at`, so neither a concurrent lease nor a
+/// faster reconnect is ever cleared.
+struct ParkedSlotGuard {
+    store: Arc<dyn BindingStore>,
+    pod_uid: String,
+    parked_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_refresh: Option<Instant>,
+    disarmed: bool,
+}
+
+impl ParkedSlotGuard {
+    fn mark_leased(&mut self) {
+        self.disarmed = true;
+    }
+
+    async fn clear_now(&mut self) {
+        self.disarmed = true;
+        let Some(parked_at) = self.parked_at else {
+            return;
+        };
+        // Best-effort clear; stale parked timestamps also expire after 45s.
+        let _ = self
+            .store
+            .clear_direct_slot_parked(&self.pod_uid, Some(parked_at))
+            .await;
+    }
+}
+
+impl Drop for ParkedSlotGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let Some(parked_at) = self.parked_at else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let pod_uid = std::mem::take(&mut self.pod_uid);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                // Best-effort cleanup on client cancel; 45s freshness window bounds staleness.
+                let _ = store
+                    .clear_direct_slot_parked(&pod_uid, Some(parked_at))
+                    .await;
+            });
         }
     }
 }

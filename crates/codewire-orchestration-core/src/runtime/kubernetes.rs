@@ -735,13 +735,17 @@ impl RuntimeObservations for KubernetesDriver {
         placement: &Placement,
         volume: &VolumeRef,
     ) -> anyhow::Result<WorkspaceVolume> {
-        self.sandbox_client(placement)
-            .resolve_workspace_pvc(
-                &volume.claim_name,
-                &volume.claim_uid,
-                volume.recorded_pvc_uid.as_deref(),
-            )
-            .await
+        let anchor = crate::sandbox::client::WorkspacePvcAnchor {
+            claim_name: volume.claim_name.clone(),
+            claim_uid: volume.claim_uid.clone(),
+            recorded_pvc_name: volume.recorded_pvc_name.clone(),
+            recorded_pvc_uid: volume.recorded_pvc_uid.clone(),
+        };
+        Ok(self
+            .sandbox_client(placement)
+            .resolve_anchored_workspace_pvc(&anchor)
+            .await?
+            .map_or(WorkspaceVolume::VolumeLess, |(_, pvc)| pvc))
     }
 
     async fn wait_member_change(
@@ -896,8 +900,31 @@ impl RuntimeLifecycle for KubernetesDriver {
     }
 
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>> {
-        let sandboxes = self.sandbox_client(placement).list_sandboxes().await?;
-        Ok(sandboxes.iter().map(members::runtime_member).collect())
+        let client = self.sandbox_client(placement);
+        if !crate::sandbox::direct_pool::direct_warm_pool_enabled() {
+            let sandboxes = client.list_sandboxes().await?;
+            return Ok(sandboxes.iter().map(members::runtime_member).collect());
+        }
+        let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
+        let direct_selector = kube::api::ListParams::default().labels(&format!(
+            "{},{}",
+            crate::sandbox::DIRECT_WARM_POOL_LABEL,
+            crate::sandbox::LABEL_ENV_ID
+        ));
+        let (sandboxes, direct_pods) = tokio::try_join!(client.list_sandboxes(), async {
+            pods_api
+                .list(&direct_selector)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let mut out: Vec<RuntimeMember> = sandboxes.iter().map(members::runtime_member).collect();
+        out.extend(
+            direct_pods
+                .items
+                .iter()
+                .filter_map(members::direct_pod_runtime_member),
+        );
+        Ok(out)
     }
 
     async fn members(
@@ -2551,6 +2578,7 @@ mod tests {
         VolumeRef {
             claim_name: "sandbox-env-1".into(),
             claim_uid: CLAIM_UID.into(),
+            recorded_pvc_name: None,
             recorded_pvc_uid: None,
         }
     }

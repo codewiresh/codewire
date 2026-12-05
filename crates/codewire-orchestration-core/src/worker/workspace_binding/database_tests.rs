@@ -2696,6 +2696,7 @@ async fn each_observation_method_makes_the_reads_it_made_before() {
     let volume = crate::runtime::VolumeRef {
         claim_name: format!("sandbox-{ENV_A}"),
         claim_uid: claim_uid(ENV_A),
+        recorded_pvc_name: None,
         recorded_pvc_uid: Some(PVC.into()),
     };
     driver.workspace_volume(&placement, &volume).await.unwrap();

@@ -26,6 +26,7 @@ impl InlineWarmSeed {
             setup_complete: false,
             setup_error: String::new(),
             pod_uid: None,
+            workspace_pvc_name: None,
             workspace_pvc_uid: None,
         }
     }

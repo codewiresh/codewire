@@ -947,3 +947,63 @@ fn a_standard_systemd_pool_routes_the_systemd_disk_image_and_not_plain_workspace
         Some(ColdReason::Image)
     );
 }
+
+#[test]
+fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
+    use crate::sandbox::runtime_config::{
+        SandboxRuntimeConfig, WarmPoolEntryConfig, WarmPoolJsonConfig,
+    };
+    use crate::sandbox::template::RUNTIME_PROFILE_GVISOR;
+
+    let mut cfg = dev_cfg("");
+    cfg.runtime_config = Some(SandboxRuntimeConfig {
+        default_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        standard: None,
+        warm_pool: Some(WarmPoolJsonConfig {
+            max_node_percent: Some(50),
+            pools: vec![
+                WarmPoolEntryConfig {
+                    cpu_millicores: 1000,
+                    memory_mib: 4096,
+                    disk_gib: 10,
+                    members: 2,
+                    profile: None,
+                },
+                WarmPoolEntryConfig {
+                    cpu_millicores: 1000,
+                    memory_mib: 4096,
+                    disk_gib: 10,
+                    members: 2,
+                    profile: Some(RUNTIME_PROFILE_GVISOR.into()),
+                },
+            ],
+        }),
+    });
+
+    let standard = environment(1000, 4096, 10);
+    let mut gvisor = environment(1000, 4096, 10);
+    gvisor.isolation_tier = "gvisor".into();
+    gvisor.runtime_profile = RUNTIME_PROFILE_GVISOR.into();
+    let mut confidential = environment(1000, 4096, 10);
+    confidential.isolation_tier = "confidential".into();
+
+    let standard_wanted = candidate(&cfg, &standard).expect("standard shape matches standard pool");
+    assert_eq!(standard_wanted.profile, None);
+
+    let gvisor_wanted = candidate(&cfg, &gvisor).expect("gvisor shape matches gvisor pool");
+    assert_eq!(
+        gvisor_wanted.profile.as_deref(),
+        Some(RUNTIME_PROFILE_GVISOR)
+    );
+
+    assert_eq!(
+        pool_candidate(
+            &cfg,
+            &confidential,
+            canonical_workspace_runtime_image(),
+            &opts(&cfg, &standard, canonical_workspace_runtime_image()),
+        )
+        .err(),
+        Some(ColdReason::Tier)
+    );
+}

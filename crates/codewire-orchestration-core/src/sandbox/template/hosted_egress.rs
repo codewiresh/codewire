@@ -114,7 +114,7 @@ pub(super) fn egress_token_volume() -> Value {
     })
 }
 
-pub(super) fn egress_token_mount() -> Value {
+pub(crate) fn egress_token_mount() -> Value {
     json!({
         "name": EGRESS_TOKEN_VOLUME,
         "mountPath": EGRESS_TOKEN_MOUNT_PATH,

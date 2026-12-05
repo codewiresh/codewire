@@ -31,9 +31,28 @@ use super::create::{SandboxWorkerCfg, render_configured_warm_pool_for_profile};
 use super::image_cache::ImageCacheConfig;
 use super::loops::Leadership;
 use crate::runtime::{Placement, PoolPass, RuntimeDriver, WantedPool, WantedPools};
+use crate::sandbox::direct_pool::{
+    direct_warm_pool_enabled,
+    reconciler::{DirectPoolReconcilerState, reconcile_once as reconcile_direct_pools_once},
+};
 use crate::sandbox::runtime_config::DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+/// Faster reconcile cadence when `CODEWIRE_DIRECT_WARM_POOL=true` so leased
+/// slots promote and refill quickly without waiting 30 s.
+const DIRECT_RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
+
+static DIRECT_POOL_REFILL_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn direct_pool_refill_notify() -> &'static tokio::sync::Notify {
+    DIRECT_POOL_REFILL_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wake the local leader's direct warm-pool reconciler right after a create
+/// leases a slot so refill begins immediately.
+pub(crate) fn notify_direct_pool_refill() {
+    direct_pool_refill_notify().notify_one();
+}
 pub const MAX_NODE_PERCENT_ENV: &str = "SANDBOX_WARM_POOL_MAX_NODE_PERCENT";
 const DEFAULT_MAX_NODE_PERCENT: u8 = DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
 /// How long a starting replica waits for its own revision's pools before it
@@ -178,6 +197,10 @@ pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
         draining = config.wanted.draining,
         "warm pools: reconciling configured shapes"
     );
+    if direct_warm_pool_enabled() {
+        run_direct_warm_pool_loop(ctx, leadership, runtime, &config).await;
+        return;
+    }
     if !config.wanted.pools.is_empty() {
         let cache_runtime = runtime.clone();
         let cache_placement = config.placement.clone();
@@ -199,6 +222,85 @@ pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
         let pass = leadership.pass();
         if let Some(result) = tick(runtime.as_ref(), &config, pass.is_some()).await {
             record_result(result);
+        }
+        drop(pass);
+    }
+}
+
+/// Leader-gated direct warm-Pod pool loop active when `CODEWIRE_DIRECT_WARM_POOL=true`.
+/// Drains any leftover legacy `SandboxWarmPool`s alongside maintaining direct slots.
+async fn run_direct_warm_pool_loop(
+    ctx: Arc<WorkerContext>,
+    leadership: Arc<Leadership>,
+    runtime: Arc<dyn RuntimeDriver>,
+    config: &WarmPoolConfig,
+) {
+    let Some(kube) = ctx.kube.clone() else {
+        tracing::warn!("direct warm pools: Kubernetes client unavailable; not reconciling");
+        return;
+    };
+    tracing::info!(
+        namespace = %config.placement.namespace,
+        pools = config.wanted.pools.len(),
+        max_node_percent = config.wanted.max_host_percent,
+        "direct warm pools: enabled; reconciling direct Pod+PVC slots"
+    );
+    let legacy_drain_config = WarmPoolConfig {
+        placement: config.placement.clone(),
+        wanted: WantedPools {
+            pools: Vec::new(),
+            max_host_percent: config.wanted.max_host_percent,
+            image_cache_namespace: None,
+            draining: true,
+        },
+    };
+    let mut state = DirectPoolReconcilerState::default();
+    let mut ticker = tokio::time::interval(DIRECT_RECONCILE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut legacy_drain_ticker = tokio::time::interval(RECONCILE_INTERVAL);
+    legacy_drain_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let refill = direct_pool_refill_notify();
+    loop {
+        let mut run_legacy_drain = false;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = refill.notified() => {}
+            _ = legacy_drain_ticker.tick() => {
+                run_legacy_drain = true;
+            }
+        }
+        let pass = leadership.pass();
+        if pass.is_none() {
+            state.reset();
+            runtime.forget_pool_memory();
+            continue;
+        }
+        if let Err(error) = runtime.ensure_placement(&config.placement).await {
+            tracing::warn!(error = %format!("{error:#}"), "direct warm pools: the Sandbox namespace is not ready; nothing written");
+            record_result(PassResult::Error);
+            drop(pass);
+            continue;
+        }
+        let result = match reconcile_direct_pools_once(
+            &kube,
+            &ctx.pool,
+            runtime.as_ref(),
+            &ctx.sandbox_cfg,
+            &config.placement,
+            &config.wanted,
+            &mut state,
+        )
+        .await
+        {
+            Ok(outcome) => PassResult::from(outcome),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "direct warm pools: reconcile failed; retrying");
+                PassResult::Error
+            }
+        };
+        record_result(result);
+        if run_legacy_drain {
+            let _ = tick(runtime.as_ref(), &legacy_drain_config, true).await;
         }
         drop(pass);
     }
@@ -253,6 +355,10 @@ async fn tick(
 /// [`WARM_UP_BOUND`]. `ready` is also set on any error, and when telling
 /// whether this start rotates takes longer than [`ROTATION_CHECK_BOUND`].
 pub async fn warm_own_pools(ctx: Arc<WorkerContext>, ready: watch::Sender<bool>) {
+    if direct_warm_pool_enabled() {
+        ready.send_replace(true);
+        return;
+    }
     hold_until_warm(
         &ready,
         rotation(&ctx),

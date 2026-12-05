@@ -1,0 +1,601 @@
+use serde_json::json;
+
+use super::*;
+use crate::sandbox::template::{
+    DOCKER_MODE_NONE, GatewayPeer, HostedEgressTemplate, RUNTIME_PROFILE_GVISOR,
+    RUNTIME_PROFILE_RUNC, TemplateOpts,
+};
+use crate::sandbox::warm_pool::render_warm_pool;
+
+fn base_pool_opts(profile: &str) -> TemplateOpts {
+    let mut opts = TemplateOpts {
+        image: "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+        support_image: "ghcr.io/codewiresh/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+        runtime_profile: profile.to_owned(),
+        docker_mode: DOCKER_MODE_NONE.to_owned(),
+        cpu_millicores: 1000,
+        memory_mib: 2048,
+        disk_gib: 5,
+        workspace_storage_class: "standard".to_owned(),
+        server_namespace: "dev".to_owned(),
+        workspace_binding_url: "https://codewire-orchestration.dev.svc.cluster.local:8087".to_owned(),
+        ..TemplateOpts::default()
+    };
+    if profile == RUNTIME_PROFILE_GVISOR {
+        crate::egress::gateway_check::assume_verified();
+        opts.network_policy_management = "application".to_owned();
+        opts.hosted_egress = Some(HostedEgressTemplate {
+            stream_addr: "10.96.0.10:8089".to_owned(),
+            binding_addr: "10.96.0.11:8087".to_owned(),
+            gateway_addr: "10.96.0.12:443".to_owned(),
+            derp_addr: "derp.example.test=10.96.0.13:8443".to_owned(),
+            derp_tls_port: 8443,
+            cluster_dns_ip: "10.96.0.10".to_owned(),
+            fence_revision: "rev-1".to_owned(),
+            udp_relay_peers: Vec::new(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".to_owned(),
+                gateway_name: "codewire-public".to_owned(),
+                gateway_namespace: "dev".to_owned(),
+                port: 443,
+            },
+        });
+    }
+    opts
+}
+
+#[test]
+fn slot_name_validates_pool_and_hex_suffix() {
+    let pool = "cw-pool-1000m-2048mi-5gi-a1b2c3d4";
+    assert_eq!(
+        slot_name(pool, "deadbeef").unwrap(),
+        "cw-dpool-1000m-2048mi-5gi-a1b2c3d4-deadbeef"
+    );
+    assert_eq!(
+        slot_pvc_name("cw-dpool-1000m-2048mi-5gi-a1b2c3d4-deadbeef"),
+        "cw-dpool-1000m-2048mi-5gi-a1b2c3d4-deadbeef-workspace"
+    );
+    assert!(slot_name("not-a-pool", "deadbeef").is_err());
+    assert!(slot_name(pool, "DEADBEEF").is_err());
+    assert!(slot_name(pool, "short").is_err());
+}
+
+#[test]
+fn direct_pool_supports_at_least_128_members() {
+    const { assert!(MAX_DIRECT_POOL_MEMBERS >= 128) };
+}
+
+#[test]
+fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
+    for profile in [RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_GVISOR] {
+        let opts = base_pool_opts(profile);
+        let rendered = render_warm_pool("dev-sandboxes", &opts, 2, profile == RUNTIME_PROFILE_RUNC)
+            .expect("render warm pool");
+        let slot = slot_name(&rendered.name, "0123abcd").unwrap();
+
+        // Pool mode: unlabeled, 1:1 PVC tie, zero ownerReferences.
+        let pool_objs = render_direct_slot_objects(
+            "dev-sandboxes",
+            &rendered.name,
+            &rendered.revision,
+            &slot,
+            &rendered.template,
+            None,
+        )
+        .expect("render pool slot");
+
+        assert_eq!(pool_objs.pvc_name, format!("{slot}-workspace"));
+        assert!(pool_objs.pvc.metadata.owner_references.is_none());
+        assert!(pool_objs.pod.metadata.owner_references.is_none());
+
+        let pod_labels = pool_objs.pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(
+            pod_labels.get(DIRECT_WARM_POOL_LABEL).map(String::as_str),
+            Some(rendered.name.as_str())
+        );
+        assert_eq!(
+            pod_labels.get(LABEL_TYPE).map(String::as_str),
+            Some("workspace")
+        );
+        assert!(!pod_labels.contains_key(LABEL_ENV_ID));
+        assert!(!pod_labels.contains_key(LABEL_ORG_ID));
+        assert!(!pod_labels.contains_key(LABEL_OPERATION_GENERATION));
+        if profile == RUNTIME_PROFILE_GVISOR {
+            assert_eq!(
+                pod_labels.get("codewire.sh/egress").map(String::as_str),
+                Some("broker")
+            );
+        }
+
+        let volumes = pool_objs
+            .pod
+            .spec
+            .as_ref()
+            .unwrap()
+            .volumes
+            .as_ref()
+            .unwrap();
+        let ws_vol = volumes
+            .iter()
+            .find(|v| v.name == "workspace")
+            .expect("workspace volume");
+        assert_eq!(
+            ws_vol
+                .persistent_volume_claim
+                .as_ref()
+                .expect("pvc source")
+                .claim_name,
+            pool_objs.pvc_name
+        );
+
+        // Start-from-stopped mode: stamps all 3 identity labels.
+        let start_objs = render_direct_slot_objects(
+            "dev-sandboxes",
+            &rendered.name,
+            &rendered.revision,
+            &slot,
+            &rendered.template,
+            Some(StartIdentity {
+                environment_id: "11111111-1111-1111-1111-111111111111",
+                organization_id: "org-1",
+                operation_generation: 3,
+            }),
+        )
+        .expect("render start slot");
+        let start_labels = start_objs.pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(
+            start_labels.get(LABEL_ENV_ID).map(String::as_str),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+        assert_eq!(
+            start_labels.get(LABEL_ORG_ID).map(String::as_str),
+            Some("org-1")
+        );
+        assert_eq!(
+            start_labels
+                .get(LABEL_OPERATION_GENERATION)
+                .map(String::as_str),
+            Some("3")
+        );
+    }
+}
+
+#[test]
+fn identity_label_patch_fences_uid_and_escapes_slashes() {
+    let patch = identity_label_json_patch(
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "11111111-1111-1111-1111-111111111111",
+        "org-42",
+        2,
+    );
+    assert_eq!(
+        patch,
+        json!([
+            { "op": "test", "path": "/metadata/uid", "value": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" },
+            { "op": "add", "path": "/metadata/labels/codewire.sh~1environment-id", "value": "11111111-1111-1111-1111-111111111111" },
+            { "op": "add", "path": "/metadata/labels/codewire.sh~1org-id", "value": "org-42" },
+            { "op": "add", "path": "/metadata/labels/codewire.sh~1environment-operation-generation", "value": "2" },
+        ])
+    );
+}
+
+fn ready_direct_slot_fixture(
+    profile: &str,
+) -> (
+    store::WarmPoolSlotRow,
+    Pod,
+    PersistentVolumeClaim,
+    crate::runtime::RuntimeFacts,
+    TemplateOpts,
+) {
+    use k8s_openapi::api::core::v1::{
+        ContainerStatus, PersistentVolumeClaimStatus, PodCondition, PodStatus,
+    };
+
+    let opts = base_pool_opts(profile);
+    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, profile == RUNTIME_PROFILE_RUNC)
+        .expect("render warm pool");
+    let slot = slot_name(&rendered.name, "0123abcd").unwrap();
+    let mut objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        None,
+    )
+    .expect("render slot");
+
+    let pod_uid = "11111111-2222-4333-8444-555555555555".to_owned();
+    let pvc_uid = "66666666-7777-4888-8999-aaaaaaaaaaaa".to_owned();
+
+    objs.pod.metadata.uid = Some(pod_uid.clone());
+    let spec = objs.pod.spec.as_ref().unwrap();
+    let container_statuses = spec
+        .containers
+        .iter()
+        .map(|c| ContainerStatus {
+            name: c.name.clone(),
+            image: c.image.clone().unwrap_or_default(),
+            image_id: c.image.clone().unwrap_or_default(),
+            ready: true,
+            ..Default::default()
+        })
+        .collect();
+    let init_container_statuses = spec
+        .init_containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| ContainerStatus {
+            name: c.name.clone(),
+            image: c.image.clone().unwrap_or_default(),
+            image_id: c.image.clone().unwrap_or_default(),
+            ready: true,
+            ..Default::default()
+        })
+        .collect();
+    objs.pod.status = Some(PodStatus {
+        phase: Some("Running".to_owned()),
+        pod_ip: Some("10.42.0.99".to_owned()),
+        conditions: Some(vec![PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..Default::default()
+        }]),
+        container_statuses: Some(container_statuses),
+        init_container_statuses: Some(init_container_statuses),
+        ..Default::default()
+    });
+
+    objs.pvc.metadata.uid = Some(pvc_uid.clone());
+    objs.pvc.status = Some(PersistentVolumeClaimStatus {
+        phase: Some("Bound".to_owned()),
+        ..Default::default()
+    });
+
+    let row = store::WarmPoolSlotRow {
+        pod_uid,
+        namespace: "dev-sandboxes".to_owned(),
+        pod_name: objs.slot_name,
+        pod_ip: String::new(),
+        pool_name: rendered.name,
+        pool_revision: rendered.revision,
+        shape: "1000m-2048mi-5gi".to_owned(),
+        runtime_profile: profile.to_owned(),
+        workspace_pvc_name: objs.pvc_name,
+        workspace_pvc_uid: pvc_uid,
+        state: "warming".to_owned(),
+        daemon_parked_at: None,
+        leased_environment_id: None,
+    };
+    let expected_runtime = attest::expected_runtime_facts_from_template(&rendered.template);
+    (row, objs.pod, objs.pvc, expected_runtime, opts)
+}
+
+#[test]
+fn attest_warming_slot_accepts_valid_runc_and_gvisor_and_rejects_security_tampering() {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+
+    for (profile, hosted_egress) in [
+        (RUNTIME_PROFILE_RUNC, false),
+        (RUNTIME_PROFILE_GVISOR, true),
+    ] {
+        let (slot, pod, pvc, expected_runtime, opts) = ready_direct_slot_fixture(profile);
+
+        // Positive case: full attestation passes and returns live Pod IP.
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Ok("10.42.0.99".to_owned()),
+            "profile {profile} must pass attestation"
+        );
+
+        // Negative 1: hosted egress requires verified cw-direct-warm-pool NetworkPolicy.
+        if hosted_egress {
+            assert_eq!(
+                attest::attest_warming_slot(
+                    &slot,
+                    &pod,
+                    &pvc,
+                    &expected_runtime,
+                    &opts,
+                    true,
+                    false,
+                ),
+                Err("direct_pool_network_policy_unverified")
+            );
+        }
+
+        // Negative 2: Pod carrying ownerReferences is rejected.
+        let mut owned_pod = pod.clone();
+        owned_pod.metadata.owner_references = Some(vec![OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            name: "rs-1".to_owned(),
+            uid: "rs-uid-1".to_owned(),
+            controller: Some(true),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &owned_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("pod_has_owner_references")
+        );
+
+        // Negative 3: Unclaimed Pod carrying environment-id label is rejected.
+        let mut labeled_pod = pod.clone();
+        labeled_pod
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(LABEL_ENV_ID.to_owned(), "env-spoof".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &labeled_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("unclaimed_pod_carries_identity_or_forbidden_label")
+        );
+
+        // Negative 4: Node imageID digest mismatch is rejected.
+        let mut tampered_digest_pod = pod.clone();
+        tampered_digest_pod
+            .status
+            .as_mut()
+            .unwrap()
+            .container_statuses
+            .as_mut()
+            .unwrap()[0]
+            .image_id =
+            "ghcr.io/codewiresh/workspace@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                .to_owned();
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &tampered_digest_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("images_or_digests_mismatch")
+        );
+
+        // Negative 5: Unbound PVC is rejected.
+        let mut pending_pvc = pvc.clone();
+        pending_pvc.status.as_mut().unwrap().phase = Some("Pending".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &pod,
+                &pending_pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("pvc_not_bound")
+        );
+
+        // Negative 6: PVC UID mismatch is rejected.
+        let mut wrong_uid_pvc = pvc.clone();
+        wrong_uid_pvc.metadata.uid = Some("99999999-9999-4999-8999-999999999999".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &pod,
+                &wrong_uid_pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("pvc_uid_mismatch")
+        );
+
+        // Negative 7: Wrong serviceAccountName is rejected.
+        let mut wrong_sa_pod = pod.clone();
+        wrong_sa_pod.spec.as_mut().unwrap().service_account_name = Some("default".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &wrong_sa_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("service_account_mismatch")
+        );
+
+        // Negative 8: Wrong namespace on Pod or PVC is rejected.
+        let mut wrong_ns_pod = pod.clone();
+        wrong_ns_pod.metadata.namespace = Some("other-ns".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &wrong_ns_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("pod_namespace_mismatch")
+        );
+
+        // Negative 9: Arbitrary stray label on unclaimed Pod is rejected (strict allowlist).
+        let mut stray_label_pod = pod.clone();
+        stray_label_pod
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("app".to_owned(), "other-service".to_owned());
+        assert_eq!(
+            attest::attest_warming_slot(
+                &slot,
+                &stray_label_pod,
+                &pvc,
+                &expected_runtime,
+                &opts,
+                hosted_egress,
+                true,
+            ),
+            Err("unclaimed_pod_carries_identity_or_forbidden_label")
+        );
+    }
+}
+
+#[test]
+fn gvisor_isolation_rejects_egress_tunnel_tampering_and_renamed_or_mixed_egress_jwt() {
+    use crate::worker::workspace_binding::checks::pool_member_isolated;
+
+    let (_slot, pod, _pvc, _expected_runtime, opts) =
+        ready_direct_slot_fixture(RUNTIME_PROFILE_GVISOR);
+    let base_spec = serde_json::to_value(pod.spec.as_ref().unwrap()).unwrap();
+    assert_eq!(pool_member_isolated(&base_spec, &opts), Ok(()));
+
+    // 0. Kubernetes apiserver-defaulted fieldRef.apiVersion: "v1" is accepted,
+    // while unexpected fieldRef keys or non-v1 apiVersion are rejected.
+    let mut apiserver_defaulted = base_spec.clone();
+    apiserver_defaulted["initContainers"][0]["env"][2]["valueFrom"]["fieldRef"]["apiVersion"] =
+        serde_json::json!("v1");
+    assert_eq!(pool_member_isolated(&apiserver_defaulted, &opts), Ok(()));
+
+    let mut bad_field_ref = apiserver_defaulted;
+    bad_field_ref["initContainers"][0]["env"][2]["valueFrom"]["fieldRef"]["extra"] =
+        serde_json::json!("nope");
+    assert!(pool_member_isolated(&bad_field_ref, &opts).is_err());
+
+    // 1. Missing drop: ["ALL"] on egress-tunnel is rejected.
+    let mut no_drop = base_spec.clone();
+    no_drop["initContainers"][0]["securityContext"]["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("drop");
+    assert!(pool_member_isolated(&no_drop, &opts).is_err());
+
+    // 2. Extra LD_PRELOAD env on egress-tunnel is rejected.
+    let mut ld_preload = base_spec.clone();
+    ld_preload["initContainers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "LD_PRELOAD", "value": "/tmp/evil.so"}));
+    assert!(pool_member_isolated(&ld_preload, &opts).is_err());
+
+    // 3. Extra volumeMount on egress-tunnel is rejected.
+    let mut extra_mount = base_spec.clone();
+    extra_mount["initContainers"][0]["volumeMounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "workspace", "mountPath": "/usr/local/bin"}));
+    assert!(pool_member_isolated(&extra_mount, &opts).is_err());
+
+    // 4. Renamed projected volume carrying EGRESS_TOKEN_AUDIENCE mounted into workspace is rejected.
+    let mut renamed_jwt = base_spec.clone();
+    renamed_jwt["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "alt-egress-jwt",
+            "projected": {
+                "sources": [{
+                    "serviceAccountToken": {
+                        "audience": codewire_daemon_proto::EGRESS_TOKEN_AUDIENCE,
+                        "path": "token",
+                        "expirationSeconds": 3600,
+                    }
+                }]
+            }
+        }));
+    renamed_jwt["containers"][0]["volumeMounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "alt-egress-jwt", "mountPath": "/tmp/jwt"}));
+    assert!(pool_member_isolated(&renamed_jwt, &opts).is_err());
+
+    // 5. Mixed-audience projected volume (workspace + egress) is rejected.
+    let mut mixed_jwt = base_spec.clone();
+    for v in mixed_jwt["volumes"].as_array_mut().unwrap() {
+        if v["name"] == crate::sandbox::template::HOSTED_EGRESS_TOKEN_VOLUME {
+            v["projected"]["sources"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "serviceAccountToken": {
+                        "audience": codewire_daemon_proto::CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE,
+                        "path": "cred",
+                        "expirationSeconds": 3600,
+                    }
+                }));
+        }
+    }
+    assert!(pool_member_isolated(&mixed_jwt, &opts).is_err());
+
+    // 6. Writable egress-trust mount in workspace is rejected.
+    let mut writable_trust = base_spec;
+    for m in writable_trust["containers"][0]["volumeMounts"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if m["name"] == crate::sandbox::template::GVISOR_EGRESS_TRUST_VOLUME {
+            m.as_object_mut().unwrap().remove("readOnly");
+        }
+    }
+    assert!(pool_member_isolated(&writable_trust, &opts).is_err());
+}
+
+#[test]
+fn start_from_stopped_rendered_from_sandbox_template_includes_pool_revision_env() {
+    let opts = base_pool_opts(RUNTIME_PROFILE_RUNC);
+    let template = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &opts);
+    let rev = crate::sandbox::warm_pool::pool_revision(&template["spec"]);
+    let pool_name = "cw-pool-1000m-2048mi-5gi-12345678";
+    let slot = "cw-dpool-1000m-2048mi-5gi-12345678-deadbeef";
+    let objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        pool_name,
+        &rev,
+        slot,
+        &template,
+        Some(StartIdentity {
+            environment_id: "env-start-1",
+            organization_id: "org-1",
+            operation_generation: 3,
+        }),
+    )
+    .expect("render Start-from-stopped slot from render_sandbox_template");
+    let member = crate::runtime::kubernetes::observation::member_facts(&objs.pod).unwrap();
+    assert!(attest::workspace_has_exact_pool_revision_env(&member, &rev));
+    assert_eq!(
+        member
+            .annotations
+            .get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION)
+            .map(String::as_str),
+        Some(rev.as_str())
+    );
+}

@@ -23,13 +23,21 @@ mod kbs;
 /// The hosted-egress TUN init container, which runs as root from the support
 /// image, and its device volume; the bind's isolation check admits them only
 /// while hosted egress is on.
-pub(crate) use gvisor::EGRESS_TUNNEL_CONTAINER as GVISOR_EGRESS_TUNNEL_CONTAINER;
+pub(crate) use gvisor::{
+    EGRESS_TRUST_VOLUME as GVISOR_EGRESS_TRUST_VOLUME,
+    EGRESS_TUNNEL_COMMAND as GVISOR_EGRESS_TUNNEL_COMMAND,
+    EGRESS_TUNNEL_CONTAINER as GVISOR_EGRESS_TUNNEL_CONTAINER,
+    egress_trust_mount as gvisor_egress_trust_mount,
+    egress_trust_volume as gvisor_egress_trust_volume,
+};
+#[cfg(test)]
+pub(crate) use hosted_egress::EGRESS_TOKEN_VOLUME as HOSTED_EGRESS_TOKEN_VOLUME;
 pub(crate) use hosted_egress::{
     DEVNET_VOLUME as HOSTED_EGRESS_DEVNET_VOLUME,
     FENCE_REVISION_ANNOTATION as HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
     TUN_INIT_COMMAND as HOSTED_EGRESS_TUN_COMMAND,
     TUN_INIT_CONTAINER as HOSTED_EGRESS_TUN_CONTAINER, devnet_mount as hosted_egress_devnet_mount,
-    devnet_volume as hosted_egress_devnet_volume,
+    devnet_volume as hosted_egress_devnet_volume, egress_token_mount as hosted_egress_token_mount,
 };
 mod naming;
 mod network;

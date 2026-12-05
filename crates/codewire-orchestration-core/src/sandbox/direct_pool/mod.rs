@@ -1,0 +1,369 @@
+//! Direct warm-Pod pool object rendering and slot naming (#7060).
+//!
+//! When `CODEWIRE_DIRECT_WARM_POOL=true`, orchestration manages warm workspace
+//! Pods and their 1:1 workspace PVCs directly in the sandbox namespace instead
+//! of routing through `SandboxWarmPool` / `SandboxClaim`.
+
+pub mod attest;
+pub mod reconciler;
+pub mod store;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
+use serde_json::{Value, json};
+
+use crate::sandbox::template::{
+    HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, MOUNT_WORKSPACE_CONTAINER,
+};
+use crate::sandbox::warm_pool::{
+    MAX_POOL_MEMBERS, POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
+};
+use crate::sandbox::{
+    DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION,
+    LABEL_ORG_ID, LABEL_TYPE,
+};
+
+/// Opt-in feature flag enabling the direct warm-Pod pool (defaults to `false`).
+pub const DIRECT_WARM_POOL_ENV: &str = "CODEWIRE_DIRECT_WARM_POOL";
+
+/// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
+pub const DIRECT_SLOT_PREFIX: &str = "cw-dpool-";
+
+/// Maximum members per direct warm-Pod pool shape (supports Burst-100+ pools
+/// while legacy `SandboxWarmPool` keeps [`MAX_POOL_MEMBERS`] = 16).
+pub const MAX_DIRECT_POOL_MEMBERS: i32 = 256;
+
+const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+const MANAGED_BY_CODEWIRE: &str = "codewire";
+const WORKSPACE_VOLUME_NAME: &str = "workspace";
+const EGRESS_MODE_LABEL: &str = "codewire.sh/egress";
+
+/// Returns `true` when `CODEWIRE_DIRECT_WARM_POOL` is explicitly set to `"true"` or `"1"`.
+pub fn direct_warm_pool_enabled() -> bool {
+    std::env::var(DIRECT_WARM_POOL_ENV)
+        .ok()
+        .is_some_and(|value| {
+            let trimmed = value.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+}
+
+/// Active per-pool member cap (`256` with direct warm pools enabled, `16` otherwise).
+pub fn active_max_pool_members() -> i32 {
+    if direct_warm_pool_enabled() {
+        MAX_DIRECT_POOL_MEMBERS
+    } else {
+        MAX_POOL_MEMBERS
+    }
+}
+
+/// Synthetic `sandbox_claim_name` recorded for a direct warm-Pod environment.
+pub fn direct_claim_name(env_id: &str) -> String {
+    format!("{DIRECT_CLAIM_PREFIX}{env_id}")
+}
+
+/// Whether `claim_name` identifies a direct warm-Pod environment.
+pub fn is_direct_claim_name(claim_name: &str) -> bool {
+    claim_name.starts_with(DIRECT_CLAIM_PREFIX)
+}
+
+/// Build the exact slot name `cw-dpool-<cpu>m-<mem>mi-<disk>gi-<h8>-<rand8>`
+/// from a validated `cw-pool-...` name and an 8-character lowercase hex suffix.
+pub fn slot_name(pool_name: &str, rand_hex8: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        is_warm_pool_name(pool_name),
+        "direct warm pool name {pool_name:?} is not a valid cw-pool- name"
+    );
+    anyhow::ensure!(
+        rand_hex8.len() == 8
+            && rand_hex8
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "direct warm pool slot suffix {rand_hex8:?} must be 8 lowercase hex characters"
+    );
+    let suffix = pool_name
+        .strip_prefix(WARM_POOL_NAME_PREFIX)
+        .expect("validated by is_warm_pool_name");
+    Ok(format!("{DIRECT_SLOT_PREFIX}{suffix}-{rand_hex8}"))
+}
+
+/// Generate a fresh slot name with 8 random lowercase hex characters.
+pub fn generate_slot_name(pool_name: &str) -> anyhow::Result<String> {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    slot_name(pool_name, &raw[..8])
+}
+
+/// 1:1 workspace PVC name tied to `slot` by the Pod and PVC admission policies.
+pub fn slot_pvc_name(slot: &str) -> String {
+    format!("{slot}-workspace")
+}
+
+/// Identity stamped onto a direct warm-Pod at Start-from-stopped recreation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartIdentity<'a> {
+    pub environment_id: &'a str,
+    pub organization_id: &'a str,
+    pub operation_generation: i64,
+}
+
+/// Rendered direct warm-Pod slot pair (PVC + Pod) matching both admission policies.
+#[derive(Clone, Debug)]
+pub struct DirectSlotObjects {
+    pub slot_name: String,
+    pub pvc_name: String,
+    pub pvc: PersistentVolumeClaim,
+    pub pod: Pod,
+}
+
+/// Render the exact 1:1 PVC (`<slot>-workspace`) and Pod (`<slot>`) from a
+/// rendered identity-free warm-pool `SandboxTemplate` object (`WarmPoolObjects.template`).
+///
+/// When `start_identity` is `None`, renders pool mode (unlabeled, `new`/`new-subfolder`,
+/// `CODEWIRE_VM_STATE=new`). When `Some`, renders Start-from-stopped mode (all 3
+/// identity labels stamped at creation, `existing`/`existing-subfolder`,
+/// `CODEWIRE_VM_STATE=existing`).
+pub fn render_direct_slot_objects(
+    namespace: &str,
+    pool_name: &str,
+    pool_revision: &str,
+    slot: &str,
+    template: &Value,
+    start_identity: Option<StartIdentity<'_>>,
+) -> anyhow::Result<DirectSlotObjects> {
+    anyhow::ensure!(
+        is_warm_pool_name(pool_name),
+        "direct slot pool_name {pool_name:?} is invalid"
+    );
+    let expected_prefix = format!(
+        "{DIRECT_SLOT_PREFIX}{}-",
+        pool_name
+            .strip_prefix(WARM_POOL_NAME_PREFIX)
+            .expect("validated by is_warm_pool_name")
+    );
+    let suffix = slot.strip_prefix(&expected_prefix).ok_or_else(|| {
+        anyhow::anyhow!("direct slot name {slot:?} does not match pool {pool_name:?}")
+    })?;
+    anyhow::ensure!(
+        suffix.len() == 8
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "direct slot name {slot:?} must end with 8 lowercase hex characters"
+    );
+    let pvc_name = slot_pvc_name(slot);
+
+    let vct_spec = template
+        .pointer("/spec/volumeClaimTemplates/0/spec")
+        .ok_or_else(|| anyhow::anyhow!("warm pool template missing volumeClaimTemplates[0].spec"))?
+        .clone();
+
+    let pvc_json = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": pvc_name,
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+                DIRECT_WARM_POOL_LABEL: pool_name,
+            },
+        },
+        "spec": vct_spec,
+    });
+    let pvc: PersistentVolumeClaim = serde_json::from_value(pvc_json)
+        .map_err(|err| anyhow::anyhow!("deserialize direct warm-pool PVC {pvc_name}: {err}"))?;
+
+    let mut pod_spec = template
+        .pointer("/spec/podTemplate/spec")
+        .ok_or_else(|| anyhow::anyhow!("warm pool template missing podTemplate.spec"))?
+        .clone();
+
+    attach_workspace_pvc_volume(&mut pod_spec, &pvc_name)?;
+    ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;
+    if start_identity.is_some() {
+        switch_pod_spec_to_existing_volume(&mut pod_spec);
+    }
+
+    let mut labels = BTreeMap::new();
+    labels.insert(MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned());
+    labels.insert(LABEL_TYPE.to_owned(), "workspace".to_owned());
+    labels.insert(DIRECT_WARM_POOL_LABEL.to_owned(), pool_name.to_owned());
+    if let Some(egress_mode) = template
+        .pointer("/spec/podTemplate/metadata/labels")
+        .and_then(|m| m.get(EGRESS_MODE_LABEL))
+        .and_then(Value::as_str)
+    {
+        labels.insert(EGRESS_MODE_LABEL.to_owned(), egress_mode.to_owned());
+    }
+    if let Some(id) = start_identity {
+        labels.insert(LABEL_ENV_ID.to_owned(), id.environment_id.to_owned());
+        labels.insert(LABEL_ORG_ID.to_owned(), id.organization_id.to_owned());
+        labels.insert(
+            LABEL_OPERATION_GENERATION.to_owned(),
+            id.operation_generation.to_string(),
+        );
+    }
+
+    let mut annotations = BTreeMap::new();
+    annotations.insert(
+        POOL_REVISION_ANNOTATION.to_owned(),
+        pool_revision.to_owned(),
+    );
+    if let Some(fence_rev) = template
+        .pointer("/spec/podTemplate/metadata/annotations")
+        .and_then(|m| m.get(HOSTED_EGRESS_FENCE_REVISION_ANNOTATION))
+        .and_then(Value::as_str)
+    {
+        annotations.insert(
+            HOSTED_EGRESS_FENCE_REVISION_ANNOTATION.to_owned(),
+            fence_rev.to_owned(),
+        );
+    }
+
+    let pod_json = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": slot,
+            "namespace": namespace,
+            "labels": labels,
+            "annotations": annotations,
+        },
+        "spec": pod_spec,
+    });
+    let pod: Pod = serde_json::from_value(pod_json)
+        .map_err(|err| anyhow::anyhow!("deserialize direct warm-pool Pod {slot}: {err}"))?;
+
+    Ok(DirectSlotObjects {
+        slot_name: slot.to_owned(),
+        pvc_name,
+        pvc,
+        pod,
+    })
+}
+
+fn attach_workspace_pvc_volume(pod_spec: &mut Value, pvc_name: &str) -> anyhow::Result<()> {
+    let spec_obj = pod_spec
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec is not an object"))?;
+    let volumes = spec_obj
+        .entry("volumes")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec.volumes is not an array"))?;
+    volumes.retain(|v| v.get("name").and_then(Value::as_str) != Some(WORKSPACE_VOLUME_NAME));
+    volumes.push(json!({
+        "name": WORKSPACE_VOLUME_NAME,
+        "persistentVolumeClaim": {
+            "claimName": pvc_name,
+        },
+    }));
+    Ok(())
+}
+
+fn ensure_workspace_pool_revision_env(
+    pod_spec: &mut Value,
+    pool_revision: &str,
+) -> anyhow::Result<()> {
+    let containers = pod_spec
+        .get_mut("containers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec.containers is missing"))?;
+    let workspace = containers
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some("workspace"))
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec missing workspace container"))?;
+    let ws_obj = workspace
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("workspace container is not an object"))?;
+    let env = ws_obj
+        .entry("env")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("workspace container env is not an array"))?;
+    env.retain(|e| {
+        e.get("name").and_then(Value::as_str) != Some(crate::sandbox::warm_pool::POOL_REVISION_ENV)
+    });
+    env.push(json!({
+        "name": crate::sandbox::warm_pool::POOL_REVISION_ENV,
+        "value": pool_revision,
+    }));
+    Ok(())
+}
+
+fn switch_pod_spec_to_existing_volume(pod_spec: &mut Value) {
+    if let Some(inits) = pod_spec
+        .get_mut("initContainers")
+        .and_then(Value::as_array_mut)
+    {
+        for init in inits {
+            if init.get("name").and_then(Value::as_str) == Some(MOUNT_WORKSPACE_CONTAINER)
+                && let Some(cmd) = init.get_mut("command").and_then(Value::as_array_mut)
+                && let Some(arg) = cmd.get_mut(4)
+            {
+                match arg.as_str() {
+                    Some("new") => *arg = Value::from("existing"),
+                    Some("new-subfolder") => *arg = Value::from("existing-subfolder"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(containers) = pod_spec.get_mut("containers").and_then(Value::as_array_mut) {
+        for container in containers {
+            if container.get("name").and_then(Value::as_str) == Some("workspace")
+                && let Some(env) = container.get_mut("env").and_then(Value::as_array_mut)
+            {
+                for entry in env {
+                    if entry.get("name").and_then(Value::as_str) == Some("CODEWIRE_VM_STATE")
+                        && entry.get("value").and_then(Value::as_str) == Some("new")
+                    {
+                        entry["value"] = Value::from("existing");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// JSON Patch operations that stamp the three environment identity labels once
+/// on an unclaimed direct warm-Pod, fenced by the observed `pod_uid`.
+pub fn identity_label_json_patch(
+    pod_uid: &str,
+    env_id: &str,
+    org_id: &str,
+    operation_generation: i64,
+) -> Value {
+    let mut ops = Vec::with_capacity(4);
+    ops.push(json!({
+        "op": "test",
+        "path": "/metadata/uid",
+        "value": pod_uid,
+    }));
+    for (key, value) in [
+        (LABEL_ENV_ID, env_id.to_owned()),
+        (LABEL_ORG_ID, org_id.to_owned()),
+        (LABEL_OPERATION_GENERATION, operation_generation.to_string()),
+    ] {
+        let escaped = key.replace('~', "~0").replace('/', "~1");
+        ops.push(json!({
+            "op": "add",
+            "path": format!("/metadata/labels/{escaped}"),
+            "value": value,
+        }));
+    }
+    Value::Array(ops)
+}
+
+/// Extract `pod_uid` and `pod_ip` from a live Pod object returned by Kubernetes.
+pub fn pod_live_identity(pod: &Pod) -> Option<(String, String)> {
+    let uid = pod.metadata.uid.as_deref()?.trim();
+    let ip = pod.status.as_ref()?.pod_ip.as_deref()?.trim();
+    if uid.is_empty() || ip.is_empty() {
+        return None;
+    }
+    Some((uid.to_owned(), ip.to_owned()))
+}

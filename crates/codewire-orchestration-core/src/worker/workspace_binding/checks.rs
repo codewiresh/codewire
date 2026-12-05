@@ -232,6 +232,92 @@ fn single_source(object: &Value) -> Option<(&str, &Value)> {
     }
 }
 
+/// Verify the 3 `egress-tunnel` env entries structurally, allowing kube-apiserver's
+/// defaulted `fieldRef.apiVersion: "v1"` on `CODEWIRE_POD_UID` while forbidding any
+/// unexpected keys or values.
+fn gvisor_egress_tunnel_env_pinned(
+    env: Option<&Value>,
+    egress: &crate::sandbox::template::HostedEgressTemplate,
+) -> bool {
+    use codewire_daemon_proto::{
+        CLUSTER_DNS_IP_ENV, EGRESS_STREAM_ADDR_ENV, WORKSPACE_POD_UID_ENV,
+    };
+
+    let Some(entries) = env.and_then(Value::as_array) else {
+        return false;
+    };
+    if entries.len() != 3 {
+        return false;
+    }
+    let exact_kv = |entry: &Value, name: &str, value: &str| {
+        entry.as_object().is_some_and(|map| {
+            map.len() == 2
+                && map.get("name").and_then(Value::as_str) == Some(name)
+                && map.get("value").and_then(Value::as_str) == Some(value)
+        })
+    };
+    let pod_uid_field_ref = entries[2].as_object().is_some_and(|map| {
+        map.len() == 2
+            && map.get("name").and_then(Value::as_str) == Some(WORKSPACE_POD_UID_ENV)
+            && map
+                .get("valueFrom")
+                .and_then(Value::as_object)
+                .is_some_and(|vf| {
+                    vf.len() == 1
+                        && vf
+                            .get("fieldRef")
+                            .and_then(Value::as_object)
+                            .is_some_and(|fr| {
+                                fr.get("fieldPath").and_then(Value::as_str) == Some("metadata.uid")
+                                    && fr.iter().all(|(k, v)| {
+                                        k == "fieldPath"
+                                            || (k == "apiVersion" && v.as_str() == Some("v1"))
+                                    })
+                            })
+                })
+    });
+    exact_kv(&entries[0], EGRESS_STREAM_ADDR_ENV, &egress.stream_addr)
+        && exact_kv(&entries[1], CLUSTER_DNS_IP_ENV, &egress.cluster_dns_ip)
+        && pod_uid_field_ref
+}
+
+/// The gVisor `egress-tunnel` native sidecar as rendered (#6935): pinned
+/// support image, exact command, exact env, exact volumeMounts, `restartPolicy:
+/// Always`, non-privileged, read-only root filesystem, `drop: ["ALL"]`, and
+/// `NET_ADMIN` as its sole added capability.
+fn gvisor_egress_tunnel_pinned(
+    container: &Value,
+    support_image: &str,
+    egress: &crate::sandbox::template::HostedEgressTemplate,
+) -> bool {
+    let context = container.get("securityContext");
+    let set = |key: &str| context.and_then(|c| c.get(key));
+    let expected_mounts = serde_json::json!([
+        crate::sandbox::template::hosted_egress_token_mount(),
+        crate::sandbox::template::gvisor_egress_trust_mount(false),
+    ]);
+    container.get("name").and_then(Value::as_str)
+        == Some(crate::sandbox::template::GVISOR_EGRESS_TUNNEL_CONTAINER)
+        && container.get("image").and_then(Value::as_str) == Some(support_image)
+        && container.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+        && container.get("command")
+            == Some(&serde_json::json!(
+                crate::sandbox::template::GVISOR_EGRESS_TUNNEL_COMMAND
+            ))
+        && gvisor_egress_tunnel_env_pinned(container.get("env"), egress)
+        && container.get("volumeMounts") == Some(&expected_mounts)
+        && ["args", "envFrom", "volumeDevices"]
+            .iter()
+            .all(|key| absent_or_empty(container.get(*key)))
+        && set("privileged") != Some(&Value::Bool(true))
+        && set("allowPrivilegeEscalation") == Some(&Value::Bool(false))
+        && set("readOnlyRootFilesystem") == Some(&Value::Bool(true))
+        && set("capabilities").and_then(|caps| caps.get("drop"))
+            == Some(&serde_json::json!(["ALL"]))
+        && set("capabilities").and_then(|caps| caps.get("add"))
+            == Some(&serde_json::json!(["NET_ADMIN"]))
+}
+
 /// The hosted-egress TUN init as rendered: the support image's own `cw` with
 /// its one command, nothing appended to it, and the TUN device's volume its
 /// only mount.
@@ -249,20 +335,29 @@ fn tun_init_pinned(container: &Value) -> bool {
             .all(|key| absent_or_empty(container.get(*key)))
 }
 
+struct PoolMemberTokenVolumes<'a> {
+    workspace_token_volumes: std::collections::BTreeSet<&'a str>,
+    egress_token_volumes: std::collections::BTreeSet<&'a str>,
+}
+
 /// [`pool_member_isolated`]'s third part: the member's volumes, one source
-/// each, of the kinds the rendering uses. Returns the volumes that carry a
-/// projected token. With `standard_disk`, a `standard` member's workspace
-/// disk as rendered, that disk is the one image volume admitted, once.
+/// each, of the kinds the rendering uses. Returns the volumes that carry
+/// workspace/credential tokens separately from volumes carrying the egress
+/// broker JWT (forbidding mixed-audience projected volumes so `gvisor` token
+/// confinement is enforced by audience rather than volume name). With
+/// `standard_disk`, a `standard` member's workspace disk as rendered, that disk
+/// is the one image volume admitted, once.
 fn pool_member_volumes<'a>(
     spec: &'a Value,
     hosted_egress: bool,
     support_image: &str,
     standard_disk: Option<&Value>,
-) -> Result<std::collections::BTreeSet<&'a str>, String> {
+) -> Result<PoolMemberTokenVolumes<'a>, String> {
     use codewire_daemon_proto::{CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE};
 
     let mut disks = 0;
-    let mut token_volumes = std::collections::BTreeSet::new();
+    let mut workspace_token_volumes = std::collections::BTreeSet::new();
+    let mut egress_token_volumes = std::collections::BTreeSet::new();
     for (index, volume) in spec
         .get("volumes")
         .and_then(Value::as_array)
@@ -283,6 +378,13 @@ fn pool_member_volumes<'a>(
         {
             return Err(at);
         }
+        // The gVisor egress trust bundle volume is memory-backed (1Mi) and
+        // admitted only when hosted egress is on.
+        if name == Some(crate::sandbox::template::GVISOR_EGRESS_TRUST_VOLUME)
+            && (!hosted_egress || volume != &crate::sandbox::template::gvisor_egress_trust_volume())
+        {
+            return Err(at);
+        }
         match kind {
             "emptyDir" | "configMap" => {}
             // The workspace claim, which `volume_matches` resolves by UID.
@@ -298,6 +400,8 @@ fn pool_member_volumes<'a>(
                     && source.get("reference").and_then(Value::as_str) == Some(support_image) => {}
             "projected" => {
                 let sources = source.get("sources").and_then(Value::as_array);
+                let mut has_workspace_token = false;
+                let mut has_egress_token = false;
                 for (position, projection) in sources.into_iter().flatten().enumerate() {
                     match single_source(projection) {
                         Some(("serviceAccountToken", token))
@@ -305,21 +409,38 @@ fn pool_member_volumes<'a>(
                                 token.get("audience").and_then(Value::as_str),
                                 Some(WORKSPACE_BINDING_TOKEN_AUDIENCE)
                                     | Some(CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE)
-                            ) || (hosted_egress
-                                && token.get("audience").and_then(Value::as_str)
-                                    == Some(EGRESS_TOKEN_AUDIENCE)) =>
+                            ) =>
                         {
-                            token_volumes.extend(name);
+                            has_workspace_token = true;
+                        }
+                        Some(("serviceAccountToken", token))
+                            if hosted_egress
+                                && token.get("audience").and_then(Value::as_str)
+                                    == Some(EGRESS_TOKEN_AUDIENCE) =>
+                        {
+                            has_egress_token = true;
                         }
                         Some(("configMap" | "downwardAPI", _)) => {}
                         _ => return Err(format!("{at}/projected/sources/{position}")),
                     }
                 }
+                if has_workspace_token && has_egress_token {
+                    return Err(format!("{at}/projected/sources"));
+                }
+                if has_workspace_token {
+                    workspace_token_volumes.extend(name);
+                }
+                if has_egress_token {
+                    egress_token_volumes.extend(name);
+                }
             }
             other => return Err(format!("{at}/{other}")),
         }
     }
-    Ok(token_volumes)
+    Ok(PoolMemberTokenVolumes {
+        workspace_token_volumes,
+        egress_token_volumes,
+    })
 }
 
 /// Program #2238 C3, cw-confidential's #3628 PR 5c condition 3: the
@@ -411,6 +532,12 @@ pub(crate) fn pool_member_isolated(
             let root = set("privileged") == Some(&Value::Bool(true))
                 || set("runAsUser") == Some(&Value::from(0))
                 || set("runAsGroup") == Some(&Value::from(0));
+            let is_gvisor_egress_tunnel = profile.profile
+                == crate::sandbox::template::RUNTIME_PROFILE_GVISOR
+                && field == "initContainers"
+                && opts.hosted_egress.as_ref().is_some_and(|egress| {
+                    gvisor_egress_tunnel_pinned(container, support_image, egress)
+                });
             let root_image = match name {
                 "dind" => Some(crate::sandbox::template::dind_image(opts)),
                 name if ROOT_CONTAINERS.contains(&name) => Some(support_image),
@@ -421,6 +548,7 @@ pub(crate) fn pool_member_isolated(
                             profile.profile.as_str(),
                             crate::sandbox::template::RUNTIME_PROFILE_RUNC
                                 | crate::sandbox::template::RUNTIME_PROFILE_NONE
+                                | crate::sandbox::template::RUNTIME_PROFILE_GVISOR
                         ) =>
                 {
                     Some(support_image)
@@ -430,12 +558,15 @@ pub(crate) fn pool_member_isolated(
                 {
                     Some(support_image)
                 }
+                _ if is_gvisor_egress_tunnel => Some(support_image),
                 _ => None,
             };
             if root && (root_image.is_none() || image != root_image) {
                 return Err(format!("{at}/securityContext"));
             }
-            if !absent_or_empty(set("capabilities").and_then(|caps| caps.get("add"))) {
+            if !is_gvisor_egress_tunnel
+                && !absent_or_empty(set("capabilities").and_then(|caps| caps.get("add")))
+            {
                 return Err(format!("{at}/securityContext/capabilities/add"));
             }
             if set("allowPrivilegeEscalation") == Some(&Value::Bool(true)) {
@@ -458,7 +589,11 @@ pub(crate) fn pool_member_isolated(
                     return Err(format!("{at}/ports/{position}/hostPort"));
                 }
             }
-            // (a) A token is mounted only into the workspace container.
+            // (a) Token confinement by projected audience: workspace/credential
+            // tokens are mounted only into `workspace`; on `gvisor`, egress JWT
+            // volumes are owned exclusively by the pinned `egress-tunnel`
+            // native sidecar (#6935) and `egress-trust` is read-only in
+            // `workspace`.
             for (position, mount) in container
                 .get("volumeMounts")
                 .and_then(Value::as_array)
@@ -470,8 +605,31 @@ pub(crate) fn pool_member_isolated(
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if token_volumes.contains(volume) && name != "workspace" {
+                if token_volumes.workspace_token_volumes.contains(volume) && name != "workspace" {
                     return Err(format!("{at}/volumeMounts/{position}"));
+                }
+                if token_volumes.egress_token_volumes.contains(volume) {
+                    let allowed_egress_holder =
+                        if profile.profile == crate::sandbox::template::RUNTIME_PROFILE_GVISOR {
+                            is_gvisor_egress_tunnel
+                        } else {
+                            name == "workspace"
+                        };
+                    if !allowed_egress_holder {
+                        return Err(format!("{at}/volumeMounts/{position}"));
+                    }
+                }
+                if volume == crate::sandbox::template::GVISOR_EGRESS_TRUST_VOLUME {
+                    let expected_trust_mount = if is_gvisor_egress_tunnel {
+                        Some(crate::sandbox::template::gvisor_egress_trust_mount(false))
+                    } else if field == "containers" && name == "workspace" {
+                        Some(crate::sandbox::template::gvisor_egress_trust_mount(true))
+                    } else {
+                        None
+                    };
+                    if expected_trust_mount.as_ref() != Some(mount) {
+                        return Err(format!("{at}/volumeMounts/{position}"));
+                    }
                 }
                 // (b) The TUN device's volume only at /dev/net, as rendered,
                 // in the TUN init and the workspace container.

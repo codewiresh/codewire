@@ -47,6 +47,7 @@ use crate::sandbox::{
 };
 use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, StartStage};
 
+pub mod direct_warm;
 pub(super) mod front_door_hosts;
 pub mod inline_warm;
 pub mod pool_route;
@@ -1381,6 +1382,18 @@ async fn run_environment_create(
             StartPath::from_launch_type(Some(probe.launch_type.as_str())),
         );
         let mut action = next_create_action(&env.state, backend.as_ref(), setup_complete, &probe);
+        if env.state == "creating"
+            && backend.as_ref().is_some_and(|b| {
+                crate::sandbox::direct_pool::is_direct_claim_name(&b.claim_name)
+                    && b.pod_uid.is_none()
+            })
+        {
+            // A direct warm-Pod create whose TX1 leased a slot (and possibly
+            // patched Pod identity labels) but has not yet committed TX2's
+            // workspace binding must resume through `try_direct_warm_create`,
+            // never jump to `MarkRunning` unbound.
+            action = CreateAction::CreateClaim;
+        }
         if action == CreateAction::ResumeWorkspace && workspace_resumed {
             // One resume per attempt. A Sandbox suspended again meanwhile must
             // not loop here; the bounded readiness wait records the failure.
@@ -1832,6 +1845,72 @@ async fn run_environment_create(
                     }
                 };
                 let placement = Placement::new(&backend.namespace);
+
+                // #7060: if a prior attempt already leased a direct warm-Pod slot for
+                // this environment, resume it idempotently and never fall through to a
+                // cold SandboxClaim (which would overwrite the backend row and leak the
+                // leased direct Pod + PVC). Otherwise, when CODEWIRE_DIRECT_WARM_POOL=true,
+                // lease a pre-attested direct warm-Pod slot before falling back to cold.
+                let already_direct =
+                    crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name);
+                let direct_target = if already_direct {
+                    None
+                } else if !reclaimed_cold {
+                    direct_warm::match_direct_warm_pool(cfg, &env, &image_ref, &intent)
+                } else {
+                    None
+                };
+                if already_direct || direct_target.is_some() {
+                    match direct_warm::try_direct_warm_create(
+                        ctx,
+                        authority,
+                        &env,
+                        &intent,
+                        direct_target.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(Some(handover)) => return Ok(Some(handover)),
+                        Ok(None) if already_direct => {
+                            anyhow::bail!(
+                                "leased direct warm-Pod slot missing for environment {env_id}"
+                            );
+                        }
+                        Ok(None) => {
+                            if routes == Routes::WarmOnly {
+                                emit_create_log(authority, "create_claim", "deferred", "", None)
+                                    .await?;
+                                return Ok(None);
+                            }
+                        }
+                        Err(e) => {
+                            if direct_warm::direct_create_authority_lost(&e) {
+                                return Err(e);
+                            }
+                            emit_create_log(
+                                authority,
+                                "access_ready",
+                                "failed",
+                                &wait_failure_log(&e, env.never_ran),
+                                start_failure_text::log_meta(&e, None),
+                            )
+                            .await?;
+                            if env.never_ran
+                                && end_failed_create(ctx, &svc, authority, env_id, &e).await?
+                            {
+                                return Ok(None);
+                            }
+                            record_error(
+                                &svc,
+                                authority,
+                                env_id,
+                                &format!("direct warm create: {e:#}"),
+                            )
+                            .await?;
+                            return Err(e);
+                        }
+                    }
+                }
 
                 // Program #2238 C3: claim from a shared warm pool only when
                 // every routing condition holds; otherwise cold, unchanged.
@@ -3279,6 +3358,69 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
         name: claim_name,
         uid: claim_uid,
     };
+    if crate::sandbox::direct_pool::is_direct_claim_name(&claim.name) {
+        await_external_mutation(async {
+            let current = load_environment_in(guard.transaction(), &env.id).await?;
+            validate_template_metadata(&current, &intent)?;
+            anyhow::ensure!(
+                !backend.pod_name.is_empty(),
+                "direct workspace backend missing pod_name"
+            );
+            let member = runtime
+                .observe_member(&claim.placement, &backend.pod_name)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("direct workspace Pod not found"))?;
+            let member_name = member
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("direct workspace Pod missing name"))?;
+            let member_uid = member
+                .uid
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("direct workspace Pod missing uid"))?;
+            let member_identity = WorkspacePodIdentity {
+                name: member_name.to_owned(),
+                uid: member_uid.to_owned(),
+            };
+            anyhow::ensure!(
+                member_uid == claim.uid
+                    && member_name == backend.pod_name
+                    && expected_pod.is_none_or(|expected| &member_identity == expected),
+                "direct workspace Pod identity changed"
+            );
+            let binding = live_environment_binding(&mut **guard.transaction(), &env.id).await?;
+            anyhow::ensure!(
+                binding.as_ref().is_some_and(|b| b.pod_uid == member_uid),
+                "direct workspace Pod missing live workspace binding"
+            );
+            if !workspace_bootstrap_current(
+                runtime,
+                &claim.placement,
+                &intent,
+                &member_identity,
+                binding.as_ref(),
+            )
+            .await?
+            {
+                return Err(WorkspaceBootstrapMismatch.into());
+            }
+            Ok(())
+        })
+        .await?;
+        guard.commit().await?;
+        ensure_access_stack_for_environment(
+            ctx,
+            env,
+            &env.id,
+            &claim.placement.namespace,
+            authority,
+            states,
+        )
+        .await?;
+        return authority.ensure_for_states(states).await;
+    }
     let chain = await_external_mutation(async {
         let current = load_environment_in(guard.transaction(), &env.id).await?;
         validate_template_metadata(&current, &intent)?;

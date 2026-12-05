@@ -84,6 +84,7 @@ fn claim_for_runtime(
         setup_complete: false,
         setup_error: String::new(),
         pod_uid: Some(runtime.pod_uid.clone()),
+        workspace_pvc_name: None,
         workspace_pvc_uid: None,
     };
     claim_of(&runtime.environment, &backend, operation_generation)
@@ -406,6 +407,7 @@ mod tests {
             setup_complete: false,
             setup_error: String::new(),
             pod_uid: Some("pod-uid-1".into()),
+            workspace_pvc_name: None,
             workspace_pvc_uid: None,
         };
         let chain = VerifiedChain::for_test("sb-uid-1", "warm-pod-1", "pod-uid-1");

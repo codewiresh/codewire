@@ -63,6 +63,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
            WHERE e.idle_suspend_seconds > 0 AND e.runtime_profile = $1
              AND e.desired_state = 'started' AND e.state = 'running'
+             AND COALESCE(b.sandbox_claim_name, '') NOT LIKE 'direct-%'
              AND e.suspended_at IS NULL
              AND COALESCE(e.last_activity_at, e.started_at, e.created_at)
                  < NOW() - make_interval(secs => e.idle_suspend_seconds)

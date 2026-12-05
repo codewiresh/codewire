@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod daemon_exec;
+pub mod direct_pool;
 pub mod exec;
 pub mod host_keys;
 pub mod image_cache;

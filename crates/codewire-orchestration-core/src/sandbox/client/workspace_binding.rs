@@ -31,6 +31,7 @@ pub(crate) fn sandbox_name_hash(name: &str) -> String {
 pub struct WorkspacePvcAnchor {
     pub claim_name: String,
     pub claim_uid: String,
+    pub recorded_pvc_name: Option<String>,
     pub recorded_pvc_uid: Option<String>,
 }
 
@@ -723,12 +724,63 @@ impl SandboxClient {
         &self,
         anchor: &WorkspacePvcAnchor,
     ) -> anyhow::Result<Option<(PersistentVolumeClaim, WorkspacePvc)>> {
+        if crate::sandbox::direct_pool::is_direct_claim_name(&anchor.claim_name) {
+            return self.resolve_direct_workspace_pvc_object(anchor).await;
+        }
         self.resolve_workspace_pvc_object(
             &anchor.claim_name,
             &anchor.claim_uid,
             anchor.recorded_pvc_uid.as_deref(),
         )
         .await
+    }
+
+    async fn resolve_direct_workspace_pvc_object(
+        &self,
+        anchor: &WorkspacePvcAnchor,
+    ) -> anyhow::Result<Option<(PersistentVolumeClaim, WorkspacePvc)>> {
+        let pvc_name = anchor
+            .recorded_pvc_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("direct workspace PVC name is not recorded"))?;
+        let recorded_uid = anchor
+            .recorded_pvc_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("direct workspace PVC UID is not recorded"))?;
+        let pvc = self
+            .persistent_volume_claims()
+            .get_opt(pvc_name)
+            .await
+            .map_err(|_| anyhow::anyhow!("direct workspace PVC is unavailable"))?
+            .ok_or_else(|| anyhow::anyhow!("direct workspace PVC is missing"))?;
+        if pvc.metadata.namespace.as_deref() != Some(self.namespace.as_str())
+            || pvc.metadata.name.as_deref() != Some(pvc_name)
+            || pvc.metadata.uid.as_deref() != Some(recorded_uid)
+            || !pvc
+                .metadata
+                .owner_references
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+            || !pvc
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL))
+        {
+            anyhow::bail!("direct workspace PVC does not match recorded identity");
+        }
+        let bound = pvc.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound");
+        let identity = WorkspacePvc::Claim {
+            name: pvc_name.to_owned(),
+            uid: recorded_uid.to_owned(),
+            bound,
+        };
+        Ok(Some((pvc, identity)))
     }
 
     /// Marks the `standard` Sandbox `sandbox`, as its daemon's bind read it,
@@ -780,7 +832,18 @@ impl SandboxClient {
         };
         let claim_obj = match claim_res {
             Ok(obj) => obj,
-            Err(kube::Error::Api(e)) if e.code == 404 => return Ok(ProbeResult::default()),
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                let check_direct = crate::sandbox::direct_pool::direct_warm_pool_enabled()
+                    || hint.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX);
+                if check_direct
+                    && let Some(direct_probe) = self
+                        .probe_direct_warm_pod(env_id, hinted_pod.take())
+                        .await?
+                {
+                    return Ok(direct_probe);
+                }
+                return Ok(ProbeResult::default());
+            }
             Err(e) => return Err(anyhow::anyhow!("probe get claim status: {e}")),
         };
         let (ready, reason) = claim_ready_status(&claim_obj);
@@ -857,6 +920,76 @@ impl SandboxClient {
         }
 
         Ok(result)
+    }
+
+    /// Find the unique live direct warm-Pod bound to `env_id` (`direct-*`), if
+    /// one exists. Fails closed if multiple non-terminating direct Pods claim
+    /// the same environment.
+    pub async fn find_direct_warm_pod(
+        &self,
+        env_id: &str,
+        hinted: Option<Pod>,
+    ) -> anyhow::Result<Option<Pod>> {
+        if let Some(pod) = hinted
+            && is_valid_direct_warm_pod_for_env(&pod, &self.namespace, env_id)
+        {
+            return Ok(Some(pod));
+        }
+        let selector = format!(
+            "{LABEL_ENV_ID}={env_id},{LABEL_TYPE}=workspace,{}",
+            crate::sandbox::DIRECT_WARM_POOL_LABEL
+        );
+        let pods = self
+            .pods()
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(|error| anyhow::anyhow!("list direct warm Pods for {env_id}: {error}"))?
+            .items;
+        let mut live: Vec<Pod> = pods
+            .into_iter()
+            .filter(|pod| is_valid_direct_warm_pod_for_env(pod, &self.namespace, env_id))
+            .collect();
+        if live.len() > 1 {
+            anyhow::bail!("multiple live direct warm Pods found for environment {env_id}");
+        }
+        Ok(live.pop())
+    }
+
+    async fn probe_direct_warm_pod(
+        &self,
+        env_id: &str,
+        hinted: Option<Pod>,
+    ) -> anyhow::Result<Option<ProbeResult>> {
+        let Some(pod) = self.find_direct_warm_pod(env_id, hinted).await? else {
+            return Ok(None);
+        };
+        let ready = crate::sandbox::direct_pool::attest::pod_is_ready(&pod);
+        let mut result = ProbeResult {
+            claim_exists: true,
+            claim_ready: ready,
+            claim_reason: if ready {
+                String::new()
+            } else {
+                "DirectPodNotReady".to_owned()
+            },
+            replicas: 1,
+            launch_type: crate::sandbox::warm_pool::LAUNCH_TYPE_WARM.to_owned(),
+            pod_exists: true,
+            pod_timeline: PodStartTimeline::from_pod(&pod),
+            workspace_pvc_name: workspace_pvc_claim_name(&pod).unwrap_or_default(),
+            pod_uid: pod.metadata.uid.clone().unwrap_or_default(),
+            pod_deleting_at: pod.metadata.deletion_timestamp.as_ref().map(|time| time.0),
+            pod_name: pod.metadata.name.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(status) = &pod.status {
+            result.pod_phase = status.phase.clone().unwrap_or_default();
+            result.pod_ip = status.pod_ip.clone().unwrap_or_default();
+        }
+        if let Some(spec) = &pod.spec {
+            result.node_name = spec.node_name.clone().unwrap_or_default();
+        }
+        Ok(Some(result))
     }
 
     /// Sets or clears `CODEWIRE_VM_RESTORE_GENERATION` on a `standard`
@@ -1013,6 +1146,37 @@ pub(super) fn workspace_pvc_identity(
             .and_then(|status| status.phase.as_deref())
             == Some("Bound"),
     })
+}
+
+fn is_valid_direct_warm_pod_for_env(pod: &Pod, namespace: &str, env_id: &str) -> bool {
+    if pod.metadata.namespace.as_deref() != Some(namespace)
+        || pod.metadata.deletion_timestamp.is_some()
+        || pod.metadata.uid.as_deref().is_none_or(str::is_empty)
+        || !pod
+            .metadata
+            .owner_references
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return false;
+    }
+    let Some(labels) = pod.metadata.labels.as_ref() else {
+        return false;
+    };
+    let Some(pool) = labels.get(crate::sandbox::DIRECT_WARM_POOL_LABEL) else {
+        return false;
+    };
+    if pool.is_empty()
+        || labels.get(LABEL_ENV_ID).map(String::as_str) != Some(env_id)
+        || labels.get(LABEL_TYPE).map(String::as_str) != Some("workspace")
+    {
+        return false;
+    }
+    pod.spec
+        .as_ref()
+        .and_then(|s| s.service_account_name.as_deref())
+        == Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
 }
 
 #[cfg(test)]

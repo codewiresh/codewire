@@ -296,6 +296,17 @@ async fn build_resize_plan(
                 .as_ref()
                 .is_some_and(|rt| rt.uses_oci_pull(img))
         });
+    if claim_name
+        .as_deref()
+        .is_some_and(crate::sandbox::direct_pool::is_direct_claim_name)
+    {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "resize_unsupported",
+            "resizing a direct warm-pool environment is not supported yet",
+        ));
+    }
+
     let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
         previous.disk_gb,
@@ -341,6 +352,7 @@ async fn build_resize_plan(
         let volume = VolumeRef {
             claim_name: claim_name.unwrap_or_default(),
             claim_uid: claim_uid.unwrap_or_default(),
+            recorded_pvc_name: None,
             recorded_pvc_uid,
         };
         let (runtime, placement) = target.as_ref().expect("runtime required for disk growth");

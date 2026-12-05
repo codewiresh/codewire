@@ -4,6 +4,7 @@
 //! `Create` action runs create + setup inline (D3: the env-setup NATS
 //! publish is retired, so the recovery path chains setup itself).
 
+mod direct;
 mod hibernate;
 
 use std::collections::BTreeSet;
@@ -137,6 +138,22 @@ async fn reconcile_running_runtime_identity(
         .map_err(|_| anyhow::anyhow!("environment runtime backend is unavailable"))?;
     if backend.namespace.is_empty() {
         anyhow::bail!("environment runtime backend is unavailable");
+    }
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        let runtime = ctx
+            .runtime
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("environment runtime is unavailable"))?;
+        let probe = runtime
+            .probe(&Placement::new(&backend.namespace), &environment.id)
+            .await?;
+        anyhow::ensure!(
+            start_runtime_is_ready(&probe)
+                && backend.pod_uid.as_deref() == Some(probe.pod_uid.as_str())
+                && backend.pod_name == probe.pod_name,
+            "direct warm-Pod runtime is not current for running environment"
+        );
+        return Ok(());
     }
     let runtime = ctx
         .runtime
@@ -329,6 +346,13 @@ pub async fn handle_environment_stop(
         }
     };
 
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        return Box::pin(direct::stop_direct_environment(
+            ctx, &env, &backend, authority, &svc,
+        ))
+        .await;
+    }
+
     // Scale the sandbox down to 0 replicas (keeps the claim/sandbox, deletes pod).
     let runtime = ctx.require_runtime()?;
     let claim = workspace_claim(&env, &backend);
@@ -488,6 +512,25 @@ pub async fn handle_environment_restart_sources(
     }
     authority.ensure_for_states(STOP_MUTATION_STATES).await?;
     let backend = load_backend_row(&ctx.pool, &env.id).await?;
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        let svc = Service::for_activity(ctx.pool.clone(), authority.clone());
+        await_reconcile_or_cancel(
+            &activity_ctx,
+            Box::pin(direct::stop_direct_environment(
+                ctx, &env, &backend, authority, &svc,
+            )),
+        )
+        .await?;
+        authority.ensure_for_states(&["stopped"]).await?;
+        return Box::pin(handle_environment_start(
+            ctx,
+            payload,
+            authority,
+            setup_identity,
+            activity_ctx,
+        ))
+        .await;
+    }
     let runtime = ctx.require_runtime()?;
     let claim = workspace_claim(&env, &backend);
     let previous = await_reconcile_or_cancel(
@@ -760,6 +803,19 @@ pub async fn handle_environment_start(
             return Err(e);
         }
     };
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        return Box::pin(direct::start_direct_environment(
+            ctx,
+            &env,
+            &backend,
+            authority,
+            &svc,
+            payload,
+            setup_identity,
+            activity_ctx,
+        ))
+        .await;
+    }
     let ns = backend.namespace.clone();
     let runtime = ctx.require_runtime()?;
     let placement = Placement::new(&ns);
@@ -1321,6 +1377,13 @@ pub async fn handle_environment_destroy(
     {
         record_environment_error(&svc, authority, env_id, &format!("{error:#}")).await?;
         return Err(anyhow::anyhow!("release workspace binding: {error:#}"));
+    }
+
+    if backend
+        .as_ref()
+        .is_some_and(|row| crate::sandbox::direct_pool::is_direct_claim_name(&row.claim_name))
+    {
+        direct::cleanup_direct_slot_row(&ctx.pool, env_id).await;
     }
 
     if env.isolation_tier == "confidential" {

@@ -1,0 +1,808 @@
+//! Leader-gated direct warm-Pod pool reconciler (#7060).
+//!
+//! Active only when `CODEWIRE_DIRECT_WARM_POOL=true`. Maintains pre-warmed,
+//! identity-free workspace Pods paired 1:1 with workspace PVCs, backed by
+//! `public.warm_pool_slots` for atomic `FOR UPDATE SKIP LOCKED` leasing across
+//! orchestration replicas.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::jiff::Timestamp;
+use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
+use sqlx::PgPool;
+
+use super::attest::{
+    attest_warming_slot, expected_runtime_facts_from_template, pod_is_ready, pod_terminally_failed,
+};
+use super::store::{
+    DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
+    list_reconciler_slots, mark_slot_draining, promote_slot_ready,
+};
+use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
+use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+use crate::runtime::kubernetes::warm_pools::{
+    self, Budget, DesiredPool, RenderedPools, Reservation, clamp_members, image_cache_gate,
+    member_reservation, node_budget, node_unfit, plan::MEMBER_MAX_AGE, pod_overhead,
+    runtime_classes, selector_of, settle_budget,
+};
+use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPools};
+use crate::sandbox::template::TemplateOpts;
+use crate::sandbox::warm_pool::shape_label;
+use crate::sandbox::{DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID};
+use crate::worker::create::SandboxWorkerCfg;
+
+/// Maximum new direct warm-Pod slots created per reconcile pass.
+const MAX_CREATES_PER_PASS: usize = 16;
+
+/// Concurrency for parallel PVC+Pod creation during pool refill.
+const CREATE_CONCURRENCY: usize = 8;
+
+/// Maximum draining/orphan teardowns initiated per pass.
+const MAX_TEARDOWNS_PER_PASS: usize = 16;
+
+/// A warming slot that never becomes Ready within this window is drained and replaced.
+const WARMING_STUCK_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Unrecorded `cw-dpool-*` Pods/PVCs younger than this are skipped so in-flight
+/// creates or Start-from-stopped recreations are never raced.
+const UNRECORDED_ORPHAN_GRACE: Duration = Duration::from_secs(60);
+
+/// Leader memory across direct warm-pool passes; reset on leadership loss.
+#[derive(Default)]
+pub struct DirectPoolReconcilerState {
+    budget: Option<(Budget, u8)>,
+    clamped: BTreeMap<(String, String), i32>,
+}
+
+impl DirectPoolReconcilerState {
+    pub fn reset(&mut self) {
+        self.budget = None;
+        self.clamped.clear();
+    }
+}
+
+struct RenderedDirectPool {
+    desired: DesiredPool,
+    shape: String,
+    profile: String,
+    opts: TemplateOpts,
+    expected_runtime: RuntimeFacts,
+}
+
+/// Run one leader reconciliation pass for direct warm-Pod pools.
+pub async fn reconcile_once(
+    client: &kube::Client,
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    cfg: &SandboxWorkerCfg,
+    placement: &Placement,
+    wanted: &WantedPools,
+    state: &mut DirectPoolReconcilerState,
+) -> anyhow::Result<PoolPass> {
+    let namespace = placement.namespace.as_str();
+    let render_cfg = KubernetesRenderConfig::from(cfg);
+    let rendered = render_wanted_pools(&render_cfg, namespace, wanted)?;
+    let rendered_pools = RenderedPools {
+        pools: rendered.iter().map(|p| p.desired.clone()).collect(),
+        max_node_percent: wanted.max_host_percent,
+        image_cache_namespace: wanted.image_cache_namespace.clone(),
+        draining: wanted.draining,
+    };
+
+    let (nodes, allowed_targets) =
+        compute_targets(client, &rendered, &rendered_pools, state).await?;
+    let cache_warm = if wanted.draining || rendered.is_empty() {
+        false
+    } else {
+        image_cache_gate(client, &rendered_pools).await?
+    };
+
+    let hosted_egress = cfg.hosted_egress.enabled;
+    let direct_pool_policy_ok = if hosted_egress {
+        verify_direct_pool_network_policy(runtime, placement).await?
+    } else {
+        true
+    };
+
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    let label_selector = ListParams::default().labels(DIRECT_WARM_POOL_LABEL);
+
+    let (slots, live_pods_list, live_pvcs_list) = tokio::try_join!(
+        list_reconciler_slots(pool, namespace),
+        async {
+            pods_api
+                .list(&label_selector)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        async {
+            pvcs_api
+                .list(&label_selector)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+
+    let live_pods: BTreeMap<String, Pod> = live_pods_list
+        .items
+        .into_iter()
+        .filter_map(|p| Some((p.metadata.name.clone()?, p)))
+        .collect();
+    let live_pvcs: BTreeMap<String, PersistentVolumeClaim> = live_pvcs_list
+        .items
+        .into_iter()
+        .filter_map(|p| Some((p.metadata.name.clone()?, p)))
+        .collect();
+
+    let by_pool_key: BTreeMap<(String, String), (&RenderedDirectPool, i32)> = rendered
+        .iter()
+        .zip(allowed_targets.iter().copied())
+        .map(|(p, target)| ((p.shape.clone(), p.profile.clone()), (p, target)))
+        .collect();
+
+    let now = Timestamp::now();
+    let mut wrote = false;
+
+    // 1. Evaluate warming & ready slots: promote attested warming slots, drain unhealthy/stale/excess.
+    let mut active_by_key: BTreeMap<(String, String), Vec<&WarmPoolSlotRow>> = BTreeMap::new();
+    let mut to_teardown: Vec<&WarmPoolSlotRow> = Vec::new();
+
+    for slot in &slots {
+        let slot_state = slot.slot_state()?;
+        match slot_state {
+            DirectSlotState::Draining => {
+                to_teardown.push(slot);
+            }
+            DirectSlotState::Leased if slot.leased_environment_id.is_none() => {
+                to_teardown.push(slot);
+            }
+            DirectSlotState::Leased => {}
+            DirectSlotState::Warming => {
+                let key = (slot.shape.clone(), slot.runtime_profile.clone());
+                let matched = by_pool_key.get(&key).filter(|(p, target)| {
+                    *target > 0
+                        && p.desired.objects.name == slot.pool_name
+                        && p.desired.objects.revision == slot.pool_revision
+                });
+                let Some((pool_def, _)) = matched else {
+                    if mark_slot_draining(pool, &slot.pod_uid).await? {
+                        wrote = true;
+                        to_teardown.push(slot);
+                    }
+                    continue;
+                };
+                let pod = live_pods.get(&slot.pod_name);
+                let pvc = live_pvcs.get(&slot.workspace_pvc_name);
+                match (pod, pvc) {
+                    (Some(pod), Some(pvc)) => {
+                        if pod_terminally_failed(pod)
+                            || pod_older_than(pod, now, WARMING_STUCK_AGE)
+                            || pod_node_unfit(pod, &nodes)
+                        {
+                            tracing::warn!(
+                                slot = %slot.pod_name,
+                                pool = %slot.pool_name,
+                                "direct warm pool: draining failed or stuck warming slot"
+                            );
+                            if mark_slot_draining(pool, &slot.pod_uid).await? {
+                                wrote = true;
+                                to_teardown.push(slot);
+                            }
+                            continue;
+                        }
+                        match attest_warming_slot(
+                            slot,
+                            pod,
+                            pvc,
+                            &pool_def.expected_runtime,
+                            &pool_def.opts,
+                            hosted_egress,
+                            direct_pool_policy_ok,
+                        ) {
+                            Ok(pod_ip) => {
+                                if promote_slot_ready(pool, &slot.pod_uid, &pod_ip).await? {
+                                    wrote = true;
+                                    tracing::debug!(
+                                        slot = %slot.pod_name,
+                                        pool = %slot.pool_name,
+                                        "direct warm pool: promoted attested slot to ready"
+                                    );
+                                }
+                                active_by_key.entry(key).or_default().push(slot);
+                            }
+                            Err(reason) => {
+                                if reason != "pod_not_ready"
+                                    && reason != "pod_ip_missing"
+                                    && reason != "pvc_not_bound"
+                                {
+                                    tracing::warn!(
+                                        slot = %slot.pod_name,
+                                        pool = %slot.pool_name,
+                                        reason,
+                                        "direct warm pool: warming slot failed attestation"
+                                    );
+                                }
+                                active_by_key.entry(key).or_default().push(slot);
+                            }
+                        }
+                    }
+                    _ => {
+                        // Missing Pod or PVC for a warming row: drain and clean up.
+                        if mark_slot_draining(pool, &slot.pod_uid).await? {
+                            wrote = true;
+                            to_teardown.push(slot);
+                        }
+                    }
+                }
+            }
+            DirectSlotState::Ready => {
+                let key = (slot.shape.clone(), slot.runtime_profile.clone());
+                let wanted_current = by_pool_key.get(&key).is_some_and(|(p, target)| {
+                    *target > 0
+                        && p.desired.objects.name == slot.pool_name
+                        && p.desired.objects.revision == slot.pool_revision
+                });
+                let pod_healthy = live_pods.get(&slot.pod_name).is_some_and(|pod| {
+                    pod.metadata.uid.as_deref() == Some(slot.pod_uid.as_str())
+                        && pod.metadata.deletion_timestamp.is_none()
+                        && pod_is_ready(pod)
+                        && !pod_terminally_failed(pod)
+                        && !pod_node_unfit(pod, &nodes)
+                        && !pod_older_than(pod, now, MEMBER_MAX_AGE)
+                });
+                let pvc_present = live_pvcs.get(&slot.workspace_pvc_name).is_some_and(|pvc| {
+                    pvc.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str())
+                        && pvc.metadata.deletion_timestamp.is_none()
+                });
+                if !wanted_current
+                    || !pod_healthy
+                    || !pvc_present
+                    || (hosted_egress && !direct_pool_policy_ok)
+                {
+                    if mark_slot_draining(pool, &slot.pod_uid).await? {
+                        wrote = true;
+                        to_teardown.push(slot);
+                    }
+                } else {
+                    active_by_key.entry(key).or_default().push(slot);
+                }
+            }
+        }
+    }
+
+    // 2. Drain excess slots above clamped target (oldest first).
+    for (key, (_pool_def, target)) in &by_pool_key {
+        let target = usize::try_from((*target).max(0)).unwrap_or(0);
+        if let Some(active) = active_by_key.get_mut(key)
+            && active.len() > target
+        {
+            let excess = active.len() - target;
+            for slot in active.drain(..excess) {
+                if mark_slot_draining(pool, &slot.pod_uid).await? {
+                    wrote = true;
+                    to_teardown.push(slot);
+                }
+            }
+        }
+    }
+
+    // 3. Tear down draining / orphaned leased slots strictly: Pod -> absent -> PVC -> absent -> DB row.
+    for slot in to_teardown.into_iter().take(MAX_TEARDOWNS_PER_PASS) {
+        if teardown_slot(&pods_api, &pvcs_api, pool, slot, &live_pods, &live_pvcs).await? {
+            wrote = true;
+        }
+    }
+
+    // 4. Sweep unrecorded orphan `cw-dpool-*` Pods and PVCs older than grace period.
+    if sweep_unrecorded_orphans(
+        &pods_api, &pvcs_api, pool, namespace, &slots, &live_pods, &live_pvcs, now,
+    )
+    .await?
+    {
+        wrote = true;
+    }
+
+    // 5. Refill deficits behind the image-cache gate (and broker lockdown gate when enabled).
+    if !wanted.draining && cache_warm && direct_pool_policy_ok {
+        let mut create_queue: Vec<&RenderedDirectPool> = Vec::new();
+        for (pool_def, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
+            let target = usize::try_from(target.max(0)).unwrap_or(0);
+            let key = (pool_def.shape.clone(), pool_def.profile.clone());
+            let current = active_by_key.get(&key).map_or(0, Vec::len);
+            let needed = target.saturating_sub(current);
+            for _ in 0..needed {
+                if create_queue.len() >= MAX_CREATES_PER_PASS {
+                    break;
+                }
+                create_queue.push(pool_def);
+            }
+        }
+
+        if !create_queue.is_empty() {
+            let created =
+                create_slots_bounded(&pods_api, &pvcs_api, pool, namespace, &create_queue).await;
+            if created > 0 {
+                wrote = true;
+            }
+        }
+    }
+
+    Ok(if wrote {
+        PoolPass::Wrote
+    } else {
+        PoolPass::Unchanged
+    })
+}
+
+fn render_wanted_pools(
+    render_cfg: &KubernetesRenderConfig,
+    namespace: &str,
+    wanted: &WantedPools,
+) -> anyhow::Result<Vec<RenderedDirectPool>> {
+    let mut out = Vec::with_capacity(wanted.pools.len());
+    for entry in &wanted.pools {
+        let opts = render_cfg.pool_for_profile(entry.configured.shape, entry.profile.as_deref())?;
+        let profile = opts.runtime_profile_spec().profile;
+        let desired = warm_pools::render_pool_from(namespace, &opts, entry)?;
+        let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
+        out.push(RenderedDirectPool {
+            desired,
+            shape: shape_label(entry.configured.shape),
+            profile,
+            opts,
+            expected_runtime,
+        });
+    }
+    Ok(out)
+}
+
+async fn compute_targets(
+    client: &kube::Client,
+    rendered: &[RenderedDirectPool],
+    rendered_pools: &RenderedPools,
+    state: &mut DirectPoolReconcilerState,
+) -> anyhow::Result<(BTreeMap<String, Node>, Vec<i32>)> {
+    if rendered.is_empty() || rendered_pools.draining {
+        return Ok((BTreeMap::new(), vec![0; rendered.len()]));
+    }
+    let classes = runtime_classes(rendered_pools);
+    let (overheads, node_selectors) = read_all_runtime_classes(client, &classes).await?;
+    let mut nodes_by_name: BTreeMap<String, Node> = BTreeMap::new();
+    for node_selector in &node_selectors {
+        let items = Api::<Node>::all(client.clone())
+            .list(&ListParams::default().labels(&selector_of(node_selector)))
+            .await?
+            .items;
+        for node in items {
+            if let Some(name) = node.metadata.name.clone() {
+                nodes_by_name.insert(name, node);
+            }
+        }
+    }
+    let nodes_list: Vec<Node> = nodes_by_name.values().cloned().collect();
+    let reservations: Vec<Option<Reservation>> = rendered_pools
+        .pools
+        .iter()
+        .map(|pool| {
+            let pod_spec = &pool.objects.template["spec"]["podTemplate"]["spec"];
+            member_reservation(pod_spec, pod_overhead(pod_spec, &overheads)?)
+        })
+        .collect();
+    let kvm = reservations
+        .iter()
+        .flatten()
+        .any(|reservation| reservation.kvm_devices > 0);
+    let (budget, lower) = settle_budget(
+        state.budget,
+        node_budget(&nodes_list, rendered_pools.max_node_percent, kvm),
+    );
+    state.budget = Some((budget, lower));
+    let allowed = clamp_members(&rendered_pools.pools, &reservations, budget);
+    for (pool_def, &target) in rendered.iter().zip(&allowed) {
+        let key = (pool_def.shape.clone(), pool_def.profile.clone());
+        let configured = pool_def.desired.configured.members;
+        if target < configured && state.clamped.get(&key) != Some(&target) {
+            tracing::info!(
+                shape = %pool_def.shape,
+                profile = %pool_def.profile,
+                configured,
+                allowed = target,
+                max_node_percent = rendered_pools.max_node_percent,
+                "direct warm pool: clamped member count to node budget"
+            );
+            state.clamped.insert(key, target);
+        } else if target >= configured {
+            state.clamped.remove(&key);
+        }
+    }
+    Ok((nodes_by_name, allowed))
+}
+
+async fn read_all_runtime_classes(
+    client: &kube::Client,
+    names: &[&str],
+) -> kube::Result<(
+    crate::runtime::kubernetes::warm_pools::ClassOverheads,
+    Vec<BTreeMap<String, String>>,
+)> {
+    let api = Api::<k8s_openapi::api::node::v1::RuntimeClass>::all(client.clone());
+    let mut overheads = crate::runtime::kubernetes::warm_pools::ClassOverheads::new();
+    let mut selectors: Vec<BTreeMap<String, String>> = Vec::new();
+    for name in names {
+        let class = api.get(name).await?;
+        let overhead = class
+            .overhead
+            .and_then(|overhead| overhead.pod_fixed)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(resource, quantity)| (resource, quantity.0))
+            .collect();
+        overheads.insert((*name).to_owned(), overhead);
+        let selector = class
+            .scheduling
+            .and_then(|scheduling| scheduling.node_selector)
+            .unwrap_or_default();
+        if !selectors.contains(&selector) {
+            selectors.push(selector);
+        }
+    }
+    if selectors.is_empty() {
+        selectors.push(BTreeMap::new());
+    }
+    Ok((overheads, selectors))
+}
+
+async fn verify_direct_pool_network_policy(
+    runtime: &dyn RuntimeDriver,
+    placement: &Placement,
+) -> anyhow::Result<bool> {
+    let Some(expected) = runtime.rendered_direct_warm_pool_network_policy(Isolation::Standard)?
+    else {
+        tracing::warn!(
+            namespace = %placement.namespace,
+            "direct warm pool: hosted egress enabled but no direct-pool NetworkPolicy rendering available; holding promotions"
+        );
+        return Ok(false);
+    };
+    let live = runtime
+        .workspace_network_policies(&placement.namespace)
+        .await?;
+    let matches = live
+        .iter()
+        .find(|p| p.name == DIRECT_WARM_POOL_NETWORK_POLICY)
+        .is_some_and(|p| p.facts == expected);
+    if !matches {
+        tracing::warn!(
+            namespace = %placement.namespace,
+            policy = DIRECT_WARM_POOL_NETWORK_POLICY,
+            "direct warm pool: cluster NetworkPolicy missing or drifted from broker rendering; holding promotions"
+        );
+    }
+    Ok(matches)
+}
+
+async fn teardown_slot(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pool: &PgPool,
+    slot: &WarmPoolSlotRow,
+    live_pods: &BTreeMap<String, Pod>,
+    live_pvcs: &BTreeMap<String, PersistentVolumeClaim>,
+) -> anyhow::Result<bool> {
+    let mut wrote = false;
+    // Step 1: ensure Pod with exact UID is deleted and absent before deleting PVC.
+    let pod_still_present = live_pods
+        .get(&slot.pod_name)
+        .is_some_and(|p| p.metadata.uid.as_deref() == Some(slot.pod_uid.as_str()));
+    if pod_still_present {
+        let pod_deleting = live_pods
+            .get(&slot.pod_name)
+            .is_some_and(|p| p.metadata.deletion_timestamp.is_some());
+        if !pod_deleting {
+            delete_with_uid(pods_api, &slot.pod_name, &slot.pod_uid).await?;
+            wrote = true;
+        }
+        // Wait for next pass to confirm Pod absence before deleting PVC.
+        return Ok(wrote);
+    }
+
+    // Step 2: Pod is absent; ensure PVC with exact UID is deleted and absent.
+    let pvc_still_present = live_pvcs
+        .get(&slot.workspace_pvc_name)
+        .is_some_and(|p| p.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str()));
+    if pvc_still_present {
+        let pvc_deleting = live_pvcs
+            .get(&slot.workspace_pvc_name)
+            .is_some_and(|p| p.metadata.deletion_timestamp.is_some());
+        if !pvc_deleting {
+            delete_with_uid(pvcs_api, &slot.workspace_pvc_name, &slot.workspace_pvc_uid).await?;
+            wrote = true;
+        }
+        return Ok(wrote);
+    }
+
+    // Step 3: Both Pod and PVC are proven absent; remove slot row.
+    delete_slot_row(pool, &slot.pod_uid).await?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sweep_unrecorded_orphans(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pool: &PgPool,
+    namespace: &str,
+    slots: &[WarmPoolSlotRow],
+    live_pods: &BTreeMap<String, Pod>,
+    live_pvcs: &BTreeMap<String, PersistentVolumeClaim>,
+    now: Timestamp,
+) -> anyhow::Result<bool> {
+    let slot_pod_uids: BTreeSet<&str> = slots.iter().map(|s| s.pod_uid.as_str()).collect();
+    let slot_pvc_uids: BTreeSet<&str> =
+        slots.iter().map(|s| s.workspace_pvc_uid.as_str()).collect();
+
+    let candidate_pods: Vec<&Pod> = live_pods
+        .values()
+        .filter(|pod| {
+            let Some(name) = pod.metadata.name.as_deref() else {
+                return false;
+            };
+            let Some(uid) = pod.metadata.uid.as_deref() else {
+                return false;
+            };
+            name.starts_with(DIRECT_SLOT_PREFIX)
+                && !slot_pod_uids.contains(uid)
+                && pod.metadata.deletion_timestamp.is_none()
+                && !pod
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .is_some_and(|l| l.contains_key(LABEL_ENV_ID))
+                && pod_older_than(pod, now, UNRECORDED_ORPHAN_GRACE)
+        })
+        .collect();
+
+    let candidate_pvcs: Vec<&PersistentVolumeClaim> = live_pvcs
+        .values()
+        .filter(|pvc| {
+            let Some(name) = pvc.metadata.name.as_deref() else {
+                return false;
+            };
+            let Some(uid) = pvc.metadata.uid.as_deref() else {
+                return false;
+            };
+            let matching_slot_pod = name.strip_suffix("-workspace").unwrap_or_default();
+            name.starts_with(DIRECT_SLOT_PREFIX)
+                && !slot_pvc_uids.contains(uid)
+                && pvc.metadata.deletion_timestamp.is_none()
+                && !live_pods.contains_key(matching_slot_pod)
+                && pvc_older_than(pvc, now, UNRECORDED_ORPHAN_GRACE)
+        })
+        .collect();
+
+    if candidate_pods.is_empty() && candidate_pvcs.is_empty() {
+        return Ok(false);
+    }
+
+    // Load all referenced direct Pod/PVC UIDs from `sandbox_environment_backend`
+    // and `warm_pool_slots` so we never touch any leased or stopped environment's PVC/Pod.
+    let known_pod_uids: BTreeSet<String> = sqlx::query_scalar(
+        r#"SELECT pod_uid FROM sandbox_environment_backend
+            WHERE namespace = $1 AND pod_uid IS NOT NULL
+           UNION
+           SELECT pod_uid FROM warm_pool_slots WHERE namespace = $1"#,
+    )
+    .bind(namespace)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let known_pvc_uids: BTreeSet<String> = sqlx::query_scalar(
+        r#"SELECT workspace_pvc_uid FROM sandbox_environment_backend
+            WHERE namespace = $1 AND workspace_pvc_uid IS NOT NULL
+           UNION
+           SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1"#,
+    )
+    .bind(namespace)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut wrote = false;
+    for pod in candidate_pods.into_iter().take(MAX_TEARDOWNS_PER_PASS) {
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let uid = pod.metadata.uid.as_deref().unwrap_or_default();
+        if known_pod_uids.contains(uid) {
+            continue;
+        }
+        tracing::warn!(
+            pod = name,
+            uid,
+            "direct warm pool: sweeping unrecorded orphan Pod"
+        );
+        delete_with_uid(pods_api, name, uid).await?;
+        wrote = true;
+    }
+    for pvc in candidate_pvcs.into_iter().take(MAX_TEARDOWNS_PER_PASS) {
+        let name = pvc.metadata.name.as_deref().unwrap_or_default();
+        let uid = pvc.metadata.uid.as_deref().unwrap_or_default();
+        if known_pvc_uids.contains(uid) {
+            continue;
+        }
+        tracing::warn!(
+            pvc = name,
+            uid,
+            "direct warm pool: sweeping unrecorded orphan PVC"
+        );
+        delete_with_uid(pvcs_api, name, uid).await?;
+        wrote = true;
+    }
+    Ok(wrote)
+}
+
+async fn create_slots_bounded(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pool: &PgPool,
+    namespace: &str,
+    queue: &[&RenderedDirectPool],
+) -> usize {
+    let mut created = 0usize;
+    for chunk in queue.chunks(CREATE_CONCURRENCY) {
+        let futs = chunk
+            .iter()
+            .map(|pool_def| create_one_slot(pods_api, pvcs_api, pool, namespace, pool_def));
+        let results = futures::future::join_all(futs).await;
+        for result in results {
+            match result {
+                Ok(()) => created += 1,
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "direct warm pool: failed to create warming slot");
+                }
+            }
+        }
+    }
+    created
+}
+
+async fn create_one_slot(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pool: &PgPool,
+    namespace: &str,
+    pool_def: &RenderedDirectPool,
+) -> anyhow::Result<()> {
+    let pool_name = &pool_def.desired.objects.name;
+    let pool_revision = &pool_def.desired.objects.revision;
+    let slot = generate_slot_name(pool_name)?;
+    let objects = render_direct_slot_objects(
+        namespace,
+        pool_name,
+        pool_revision,
+        &slot,
+        &pool_def.desired.objects.template,
+        None,
+    )?;
+
+    let created_pvc = pvcs_api
+        .create(&PostParams::default(), &objects.pvc)
+        .await?;
+    let pvc_uid = created_pvc
+        .metadata
+        .uid
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "created direct warm-pool PVC {} missing UID",
+                objects.pvc_name
+            )
+        })?;
+
+    let created_pod = match pods_api.create(&PostParams::default(), &objects.pod).await {
+        Ok(pod) => pod,
+        Err(error) => {
+            // Best-effort rollback of the orphan PVC; unrecorded-orphan sweep catches retries.
+            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+            return Err(error.into());
+        }
+    };
+    let pod_uid = match created_pod.metadata.uid.filter(|u| !u.is_empty()) {
+        Some(uid) => uid,
+        None => {
+            // Best-effort rollback of the orphan PVC; unrecorded-orphan sweep catches retries.
+            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+            anyhow::bail!(
+                "created direct warm-pool Pod {} missing UID",
+                objects.slot_name
+            );
+        }
+    };
+
+    if let Err(error) = insert_warming_slot(
+        pool,
+        &NewWarmPoolSlot {
+            pod_uid: &pod_uid,
+            namespace,
+            pod_name: &objects.slot_name,
+            pod_ip: "",
+            pool_name,
+            pool_revision,
+            shape: &pool_def.shape,
+            runtime_profile: &pool_def.profile,
+            workspace_pvc_name: &objects.pvc_name,
+            workspace_pvc_uid: &pvc_uid,
+        },
+    )
+    .await
+    {
+        // Best-effort rollback of unrecorded Pod + PVC; orphan sweep cleans up after 60s if this fails.
+        let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
+        let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+        return Err(error);
+    }
+
+    tracing::debug!(
+        slot = %objects.slot_name,
+        pool = %pool_name,
+        shape = %pool_def.shape,
+        profile = %pool_def.profile,
+        "direct warm pool: created warming slot"
+    );
+    Ok(())
+}
+
+async fn delete_with_uid<K>(api: &Api<K>, name: &str, uid: &str) -> anyhow::Result<()>
+where
+    K: k8s_openapi::Resource + serde::de::DeserializeOwned + Clone + std::fmt::Debug,
+{
+    let params = DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    };
+    match api.delete(name, &params).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 || status.code == 409 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn pod_node_unfit(pod: &Pod, nodes: &BTreeMap<String, Node>) -> bool {
+    let Some(spec) = pod.spec.as_ref() else {
+        return false;
+    };
+    let Some(node_name) = spec.node_name.as_deref().filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let tolerations = spec.tolerations.as_deref().unwrap_or_default();
+    node_unfit(nodes.get(node_name), tolerations)
+}
+
+fn pod_older_than(pod: &Pod, now: Timestamp, max_age: Duration) -> bool {
+    let Some(created) = pod.metadata.creation_timestamp.as_ref() else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(created.0).try_into() else {
+        return false;
+    };
+    let age: Duration = age;
+    age >= max_age
+}
+
+fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration) -> bool {
+    let Some(created) = pvc.metadata.creation_timestamp.as_ref() else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(created.0).try_into() else {
+        return false;
+    };
+    let age: Duration = age;
+    age >= max_age
+}

@@ -151,10 +151,23 @@ pub struct ResolvedWarmPools {
 }
 
 impl SandboxRuntimeConfig {
-    /// Parse and validate a JSON configuration string.
+    /// Parse and validate a JSON configuration string using the active
+    /// `CODEWIRE_DIRECT_WARM_POOL` setting.
     pub fn parse_json(raw: &str) -> Result<Self, RuntimeConfigError> {
+        Self::parse_json_with_direct_pool(
+            raw,
+            crate::sandbox::direct_pool::direct_warm_pool_enabled(),
+        )
+    }
+
+    /// Parse and validate a JSON configuration string with explicit direct
+    /// warm-pool mode.
+    pub fn parse_json_with_direct_pool(
+        raw: &str,
+        direct_warm_pool: bool,
+    ) -> Result<Self, RuntimeConfigError> {
         let config: Self = serde_json::from_str(raw)?;
-        config.validate()?;
+        config.validate_with_direct_pool(direct_warm_pool)?;
         Ok(config)
     }
 
@@ -252,6 +265,10 @@ impl SandboxRuntimeConfig {
 
     /// Validate all invariants of this configuration.
     pub fn validate(&self) -> Result<(), RuntimeConfigError> {
+        self.validate_with_direct_pool(crate::sandbox::direct_pool::direct_warm_pool_enabled())
+    }
+
+    fn validate_with_direct_pool(&self, direct_warm_pool: bool) -> Result<(), RuntimeConfigError> {
         if !is_known_profile(&self.default_profile) {
             return Err(RuntimeConfigError::Validation(format!(
                 "default_profile {:?} must be one of {RUNTIME_PROFILE_COMMODITY}, \
@@ -278,7 +295,13 @@ impl SandboxRuntimeConfig {
                     "warm_pool.max_node_percent must be from 1 to 100, got {percent}"
                 )));
             }
+            let max_members = if direct_warm_pool {
+                crate::sandbox::direct_pool::MAX_DIRECT_POOL_MEMBERS
+            } else {
+                MAX_POOL_MEMBERS
+            };
             let mut seen_shapes: BTreeSet<WorkspaceShape> = BTreeSet::new();
+            let mut seen_pools: BTreeSet<(WorkspaceShape, &str)> = BTreeSet::new();
             for (index, pool) in warm_pool.pools.iter().enumerate() {
                 let entry_num = index + 1;
                 for (name, value) in [
@@ -292,9 +315,9 @@ impl SandboxRuntimeConfig {
                         )));
                     }
                 }
-                if !(0..=MAX_POOL_MEMBERS).contains(&pool.members) {
+                if !(0..=max_members).contains(&pool.members) {
                     return Err(RuntimeConfigError::Validation(format!(
-                        "warm_pool.pools[{entry_num}].members must be 0..={MAX_POOL_MEMBERS}, got {}",
+                        "warm_pool.pools[{entry_num}].members must be 0..={max_members}, got {}",
                         pool.members
                     )));
                 }
@@ -320,7 +343,13 @@ impl SandboxRuntimeConfig {
                         "warm_pool.pools[{entry_num}] uses profile \"standard\" but \"standard\" configuration is missing"
                     )));
                 }
-                if !seen_shapes.insert(pool.shape()) {
+                if direct_warm_pool {
+                    if !seen_pools.insert((pool.shape(), effective_profile)) {
+                        return Err(RuntimeConfigError::Validation(format!(
+                            "warm_pool.pools[{entry_num}] duplicates an earlier (shape, profile)"
+                        )));
+                    }
+                } else if !seen_shapes.insert(pool.shape()) {
                     return Err(RuntimeConfigError::Validation(format!(
                         "warm_pool.pools[{entry_num}] duplicates an earlier shape"
                     )));

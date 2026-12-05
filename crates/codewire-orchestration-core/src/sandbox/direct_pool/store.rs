@@ -1,0 +1,330 @@
+//! PostgreSQL backing store for `warm_pool_slots` (#7060).
+//!
+//! Slots are keyed by `(shape, runtime_profile, pool_name, pool_revision)` so
+//! `standard` and `gvisor` warm pools for the exact same shape coexist cleanly
+//! and multi-replica creates lease disjoint slots via `FOR UPDATE SKIP LOCKED`.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, PgPool};
+
+/// Closed lifecycle state of one row in `public.warm_pool_slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSlotState {
+    Warming,
+    Ready,
+    Leased,
+    Draining,
+}
+
+impl DirectSlotState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warming => "warming",
+            Self::Ready => "ready",
+            Self::Leased => "leased",
+            Self::Draining => "draining",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "warming" => Ok(Self::Warming),
+            "ready" => Ok(Self::Ready),
+            "leased" => Ok(Self::Leased),
+            "draining" => Ok(Self::Draining),
+            other => anyhow::bail!("unknown warm_pool_slots.state {other:?}"),
+        }
+    }
+}
+
+/// Typed row decoded from `public.warm_pool_slots`.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct WarmPoolSlotRow {
+    pub pod_uid: String,
+    pub namespace: String,
+    pub pod_name: String,
+    pub pod_ip: String,
+    pub pool_name: String,
+    pub pool_revision: String,
+    pub shape: String,
+    pub runtime_profile: String,
+    pub workspace_pvc_name: String,
+    pub workspace_pvc_uid: String,
+    pub state: String,
+    pub daemon_parked_at: Option<DateTime<Utc>>,
+    pub leased_environment_id: Option<String>,
+}
+
+impl WarmPoolSlotRow {
+    pub fn slot_state(&self) -> anyhow::Result<DirectSlotState> {
+        DirectSlotState::parse(&self.state)
+    }
+}
+
+/// Inputs required to record a freshly created direct warm-Pod slot.
+pub struct NewWarmPoolSlot<'a> {
+    pub pod_uid: &'a str,
+    pub namespace: &'a str,
+    pub pod_name: &'a str,
+    pub pod_ip: &'a str,
+    pub pool_name: &'a str,
+    pub pool_revision: &'a str,
+    pub shape: &'a str,
+    pub runtime_profile: &'a str,
+    pub workspace_pvc_name: &'a str,
+    pub workspace_pvc_uid: &'a str,
+}
+
+/// Insert a newly created Pod + PVC pair in `'warming'` state.
+pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO warm_pool_slots
+               (pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid, state)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'warming')
+           ON CONFLICT (pod_uid) DO NOTHING"#,
+    )
+    .bind(slot.pod_uid)
+    .bind(slot.namespace)
+    .bind(slot.pod_name)
+    .bind(slot.pod_ip)
+    .bind(slot.pool_name)
+    .bind(slot.pool_revision)
+    .bind(slot.shape)
+    .bind(slot.runtime_profile)
+    .bind(slot.workspace_pvc_name)
+    .bind(slot.workspace_pvc_uid)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Promote a `'warming'` slot to `'ready'` with its live `pod_ip` after the
+/// full pre-ready attestation gate has succeeded. Returns `true` when the row
+/// transitioned from `'warming'` to `'ready'`.
+pub async fn promote_slot_ready(
+    pool: &PgPool,
+    pod_uid: &str,
+    pod_ip: &str,
+) -> anyhow::Result<bool> {
+    let rows = sqlx::query(
+        r#"UPDATE warm_pool_slots
+              SET state = 'ready', pod_ip = $2, updated_at = now()
+            WHERE pod_uid = $1 AND state = 'warming'"#,
+    )
+    .bind(pod_uid)
+    .bind(pod_ip)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+/// Refresh `daemon_parked_at` when an unclaimed direct warm-Pod daemon parks on
+/// `WorkspaceBindingService.BindWorkspace`. Ignored once the slot is terminal.
+/// Returns the recorded `daemon_parked_at` timestamp when updated so the caller
+/// can fence its disconnect clear against a newer reconnect.
+pub async fn record_daemon_parked(
+    pool: &PgPool,
+    pod_uid: &str,
+) -> anyhow::Result<Option<DateTime<Utc>>> {
+    let parked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"UPDATE warm_pool_slots
+              SET daemon_parked_at = now(), updated_at = now()
+            WHERE pod_uid = $1 AND state IN ('warming', 'ready')
+        RETURNING daemon_parked_at"#,
+    )
+    .bind(pod_uid)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(parked_at)
+}
+
+/// Clear `daemon_parked_at` if a parked `BindWorkspace` stream disconnects
+/// before the slot is leased. Ignored once the slot is terminal (`'leased'`/`'draining'`)
+/// or if a newer stream already refreshed `daemon_parked_at` past `parked_at`.
+pub async fn clear_daemon_parked(
+    pool: &PgPool,
+    pod_uid: &str,
+    parked_at: Option<DateTime<Utc>>,
+) -> anyhow::Result<bool> {
+    let rows = sqlx::query(
+        r#"UPDATE warm_pool_slots
+              SET daemon_parked_at = NULL, updated_at = now()
+            WHERE pod_uid = $1
+              AND state IN ('warming', 'ready')
+              AND ($2::timestamptz IS NULL OR daemon_parked_at <= $2)"#,
+    )
+    .bind(pod_uid)
+    .bind(parked_at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+/// Atomically fence a non-terminal slot into `'draining'` before tearing down
+/// its Pod and PVC. Returns `true` only if this caller won the transition; if
+/// a concurrent create leased the slot first, returns `false` and the caller
+/// must NOT delete the Pod or PVC.
+pub async fn mark_slot_draining(pool: &PgPool, pod_uid: &str) -> anyhow::Result<bool> {
+    let rows = sqlx::query(
+        r#"UPDATE warm_pool_slots
+              SET state = 'draining', updated_at = now()
+            WHERE pod_uid = $1 AND state IN ('warming', 'ready')"#,
+    )
+    .bind(pod_uid)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+/// Delete a slot row after its Pod and PVC have been proven absent.
+pub async fn delete_slot_row(pool: &PgPool, pod_uid: &str) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM warm_pool_slots WHERE pod_uid = $1")
+        .bind(pod_uid)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// List all active/non-leased slots plus draining and orphaned slots for a namespace.
+pub async fn list_reconciler_slots(
+    pool: &PgPool,
+    namespace: &str,
+) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
+    let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
+                  state, daemon_parked_at, leased_environment_id
+             FROM warm_pool_slots
+            WHERE namespace = $1
+              AND (state IN ('warming', 'ready', 'draining')
+                   OR (state = 'leased' AND leased_environment_id IS NULL))
+            ORDER BY created_at ASC"#,
+    )
+    .bind(namespace)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Fast check whether at least one ready, recently parked slot exists for the
+/// exact `(shape, runtime_profile, pool_name, pool_revision)`.
+pub async fn has_ready_parked_slot(
+    pool: &PgPool,
+    shape: &str,
+    runtime_profile: &str,
+    pool_name: &str,
+    pool_revision: &str,
+) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1
+                 FROM warm_pool_slots
+                WHERE shape = $1
+                  AND runtime_profile = $2
+                  AND pool_name = $3
+                  AND pool_revision = $4
+                  AND state = 'ready'
+                  AND daemon_parked_at > now() - interval '45 seconds'
+           )"#,
+    )
+    .bind(shape)
+    .bind(runtime_profile)
+    .bind(pool_name)
+    .bind(pool_revision)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Atomically lease one ready, parked slot inside the caller's fenced create
+/// transaction using `FOR UPDATE SKIP LOCKED`, keyed by `(shape, runtime_profile,
+/// pool_name, pool_revision)`. Returns `None` on pool miss.
+pub async fn lease_ready_slot_in_tx(
+    tx: &mut PgConnection,
+    shape: &str,
+    runtime_profile: &str,
+    pool_name: &str,
+    pool_revision: &str,
+    env_id: &str,
+) -> anyhow::Result<Option<WarmPoolSlotRow>> {
+    let slot = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
+                  state, daemon_parked_at, leased_environment_id
+             FROM warm_pool_slots
+            WHERE shape = $1
+              AND runtime_profile = $2
+              AND pool_name = $3
+              AND pool_revision = $4
+              AND state = 'ready'
+              AND daemon_parked_at > now() - interval '45 seconds'
+            ORDER BY daemon_parked_at DESC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED"#,
+    )
+    .bind(shape)
+    .bind(runtime_profile)
+    .bind(pool_name)
+    .bind(pool_revision)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(mut slot) = slot else {
+        return Ok(None);
+    };
+
+    sqlx::query(
+        r#"UPDATE warm_pool_slots
+              SET state = 'leased', leased_environment_id = $2, updated_at = now()
+            WHERE pod_uid = $1"#,
+    )
+    .bind(&slot.pod_uid)
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await?;
+
+    slot.state = DirectSlotState::Leased.as_str().to_owned();
+    slot.leased_environment_id = Some(env_id.to_owned());
+    Ok(Some(slot))
+}
+
+/// Load the slot row leased to `env_id` inside an existing transaction, if any.
+pub async fn load_slot_for_environment_in_tx(
+    tx: &mut PgConnection,
+    env_id: &str,
+) -> anyhow::Result<Option<WarmPoolSlotRow>> {
+    let row = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
+                  state, daemon_parked_at, leased_environment_id
+             FROM warm_pool_slots
+            WHERE leased_environment_id = $1"#,
+    )
+    .bind(env_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(row)
+}
+
+/// Load the slot row leased to `env_id`, if any.
+pub async fn load_slot_for_environment(
+    pool: &PgPool,
+    env_id: &str,
+) -> anyhow::Result<Option<WarmPoolSlotRow>> {
+    let row = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
+                  state, daemon_parked_at, leased_environment_id
+             FROM warm_pool_slots
+            WHERE leased_environment_id = $1"#,
+    )
+    .bind(env_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}

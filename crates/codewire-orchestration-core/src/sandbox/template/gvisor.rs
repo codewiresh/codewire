@@ -231,14 +231,14 @@ fn egress_tunnel_sidecar(support_image: &str, egress: &HostedEgressTemplate) -> 
     })
 }
 
-fn egress_trust_volume() -> Value {
+pub(crate) fn egress_trust_volume() -> Value {
     json!({
         "name": EGRESS_TRUST_VOLUME,
         "emptyDir": { "medium": "Memory", "sizeLimit": EGRESS_TRUST_SIZE_LIMIT },
     })
 }
 
-fn egress_trust_mount(read_only: bool) -> Value {
+pub(crate) fn egress_trust_mount(read_only: bool) -> Value {
     if read_only {
         json!({
             "name": EGRESS_TRUST_VOLUME,

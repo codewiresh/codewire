@@ -275,7 +275,7 @@ pub(super) async fn insert_fresh_binding_and_notify(
 
 /// Computes `since_accepted` inside `tx` and inserts the `workspace_bind`
 /// completed log row + `pg_notify` in one SQL CTE atomically with `write_binding`.
-pub(super) async fn record_bind_log_in_tx(
+pub(in crate::worker) async fn record_bind_log_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     env: &EnvironmentRow,
     path: crate::start_metrics::StartPath,

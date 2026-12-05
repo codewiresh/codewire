@@ -201,6 +201,8 @@ pub struct BackendRow {
     /// The bound workspace Pod UID, set only by the generation-fenced binding
     /// writer (Program #2238 design §5.5) and cleared on release.
     pub pod_uid: Option<String>,
+    /// The workspace PVC name recorded for direct warm-Pod environments (#7060).
+    pub workspace_pvc_name: Option<String>,
     /// The workspace PVC UID recorded by its first resolution or a restore
     /// adoption (design §6, §12). The name is only a lookup key; this decides.
     pub workspace_pvc_uid: Option<String>,
@@ -211,6 +213,7 @@ pub fn workspace_pvc_anchor(backend: &BackendRow) -> crate::sandbox::client::Wor
     crate::sandbox::client::WorkspacePvcAnchor {
         claim_name: backend.claim_name.clone(),
         claim_uid: backend.claim_uid.clone(),
+        recorded_pvc_name: backend.workspace_pvc_name.clone(),
         recorded_pvc_uid: backend.workspace_pvc_uid.clone(),
     }
 }
@@ -223,7 +226,7 @@ pub async fn load_backend_row(pool: &PgPool, env_id: &str) -> anyhow::Result<Bac
                   COALESCE(setup_phase, 0) AS setup_phase,
                   COALESCE(setup_complete, false) AS setup_complete,
                   COALESCE(setup_error, '') AS setup_error,
-                  pod_uid, workspace_pvc_uid
+                  pod_uid, workspace_pvc_name, workspace_pvc_uid
            FROM sandbox_environment_backend WHERE environment_id = $1"#,
     )
     .bind(env_id)
@@ -239,6 +242,7 @@ pub async fn load_backend_row(pool: &PgPool, env_id: &str) -> anyhow::Result<Bac
         setup_complete: row.try_get("setup_complete")?,
         setup_error: row.try_get("setup_error")?,
         pod_uid: row.try_get("pod_uid")?,
+        workspace_pvc_name: row.try_get("workspace_pvc_name")?,
         workspace_pvc_uid: row.try_get("workspace_pvc_uid")?,
     })
 }
