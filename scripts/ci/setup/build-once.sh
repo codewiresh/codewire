@@ -199,8 +199,22 @@ merge_onto_base() {
   [[ "$tip" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[A-Za-z0-9._/-]+$ ]] ||
     die 'BUILD_ONCE_MERGE_ONTO, BUILD_ONCE_MERGED_TREE and BUILD_ONCE_BASE_REF must all be set and valid'
   [ ! -f "$checkout/.git/shallow" ] || die 'a merge build needs a checkout with its whole history'
+  if [ -f "$src/.git/shallow" ]; then
+    # An intervening shallow push (for example an mq/ build) records its commit
+    # in .git/shallow; if that commit's parents are absent from $checkout (or
+    # visible through $checkout's alternates to $src/.git/objects), git fetch
+    # --unshallow fails with "bad object". Detach HEAD away from the shallow
+    # commit and drop .git/shallow before fetching, keeping refs/ci/base when
+    # its ancestry is complete so the fetch negotiates only the delta.
+    "${git_src[@]}" symbolic-ref HEAD refs/heads/__ci_unborn
+    "${git_src[@]}" update-ref -d refs/ci/pull-head 2>/dev/null || true
+    rm -f "$src/.git/FETCH_HEAD" "$src/.git/ORIG_HEAD" "$src/.git/shallow"
+    if "${git_src[@]}" rev-parse --verify -q refs/ci/base >/dev/null &&
+      ! "${git_src[@]}" rev-list refs/ci/base >/dev/null 2>&1; then
+      "${git_src[@]}" update-ref -d refs/ci/base
+    fi
+  fi
   local -a fetch=("${git_src[@]}" fetch -q --no-tags)
-  [ ! -f "$src/.git/shallow" ] || fetch+=(--unshallow)
   "${fetch[@]}" "$checkout" "+HEAD:refs/ci/pull-head" "+refs/remotes/origin/$base:refs/ci/base" ||
     die 'the persistent clone could not fetch the head and its base branch from the checkout'
   [ "$("${git_src[@]}" rev-parse refs/ci/pull-head)" = "$head" ] || die 'the fetch did not bring the head'

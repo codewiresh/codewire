@@ -935,14 +935,16 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt == 'accepted' }}
         run: echo 'Rust compilation inherited from the exact tested PR-head tree'
 
-      # A pull request's merge build takes the whole history, its base branch
-      # with it, so build-once.sh merges from this checkout with no credential
-      # of its own (#5146); any other build keeps the one commit.
+      # Check out only the commit under test with persist-credentials: false;
+      # on a pull request merge build the trusted git-only step immediately
+      # below unshallows only source_sha and the base branch (reusing the
+      # persistent build clone's local objects) instead of fetching every remote
+      # branch and tag (infra#1534).
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
-          fetch-depth: ${{ needs.verification-selection.outputs.merge_onto == '' && 1 || 0 }}
+          fetch-depth: 1
           # Nothing in this job uses the remote after the checkout, so the
           # checkout's token does not stay where the PR's code can read it.
           persist-credentials: false
@@ -953,6 +955,66 @@ jobs:
         env:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
+
+      - name: Fetch merge base history without branch or tag sweep
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.verification-selection.outputs.source_sha }}
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_ONTO" =~ ^[0-9a-f]{40}$ && "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]]
+          server_root="${GITHUB_SERVER_URL%/}"
+          remote_url="$(git remote get-url origin)"
+          [[ "$remote_url" == "${server_root}/"* ]] || { echo '::error::origin remote does not match GITHUB_SERVER_URL' >&2; exit 2; }
+          auth="$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w 0)"
+          started=$SECONDS
+          warm_src="$BUILD_ONCE_TREE/src"
+          warm_ref=""
+          if [ -d "$warm_src/.git/objects" ]; then
+            warm_ref="$(git -c safe.directory="$warm_src" -C "$warm_src" rev-parse --verify refs/ci/base 2>/dev/null || true)"
+            if [ -z "$warm_ref" ] && [ ! -f "$warm_src/.git/shallow" ]; then
+              warm_ref="$(git -c safe.directory="$warm_src" -C "$warm_src" rev-parse --verify HEAD 2>/dev/null || true)"
+            fi
+          fi
+          warm_ok=false
+          if [[ "$warm_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            # Negotiate only the delta commits through a temporary non-shallow
+            # bare repo backed by the warm clone's objects, avoiding both the
+            # branch/tag sweep and a full-history --unshallow repack. Even when
+            # an intervening mq/ run left .git/shallow on HEAD, refs/ci/base
+            # retains full ancestry (verified by rev-list before fetching).
+            fetch_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/merge-fetch.XXXXXX")"
+            trap 'rm -rf -- "$fetch_dir"' EXIT
+            git init -q --bare "$fetch_dir"
+            printf '%s\n' "$warm_src/.git/objects" > "$fetch_dir/objects/info/alternates"
+            if git --git-dir="$fetch_dir" rev-list "$warm_ref" >/dev/null 2>&1; then
+              git --git-dir="$fetch_dir" update-ref "refs/remotes/origin/${BASE_REF}" "$warm_ref"
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${server_root}/.extraHeader" \
+                GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" \
+                git --git-dir="$fetch_dir" -c protocol.version=2 fetch -q --no-tags "$remote_url" \
+                  "$SOURCE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+              new_base="$(git --git-dir="$fetch_dir" rev-parse --verify "refs/remotes/origin/${BASE_REF}")"
+              cp -af "$fetch_dir/objects/." .git/objects/
+              git update-ref "refs/remotes/origin/${BASE_REF}" "$new_base"
+              rm -f .git/shallow
+              warm_ok=true
+              echo "merge-fetch: mode=warm base=${warm_ref:0:12}..${new_base:0:12} elapsed=$((SECONDS - started))s"
+            fi
+          fi
+          if [ "$warm_ok" != true ]; then
+            unshallow_args=()
+            [ ! -f .git/shallow ] || unshallow_args=(--unshallow)
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${server_root}/.extraHeader" \
+              GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" \
+              git -c protocol.version=2 fetch -q --no-tags "${unshallow_args[@]}" origin \
+                "$SOURCE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            echo "merge-fetch: mode=cold dir=$([ -d "$warm_src/.git/objects" ] && echo yes || echo no) ref=${warm_ref:0:12} elapsed=$((SECONDS - started))s"
+          fi
 
       - name: Verify sealed Rust toolchain
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
@@ -1055,7 +1117,7 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
-          fetch-depth: ${{ needs.verification-selection.outputs.merge_onto == '' && 1 || 0 }}
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Stop if a check of this run has already failed
@@ -1063,6 +1125,66 @@ jobs:
         env:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
+
+      - name: Fetch merge base history without branch or tag sweep
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.verification-selection.outputs.source_sha }}
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_ONTO" =~ ^[0-9a-f]{40}$ && "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]]
+          server_root="${GITHUB_SERVER_URL%/}"
+          remote_url="$(git remote get-url origin)"
+          [[ "$remote_url" == "${server_root}/"* ]] || { echo '::error::origin remote does not match GITHUB_SERVER_URL' >&2; exit 2; }
+          auth="$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w 0)"
+          started=$SECONDS
+          warm_src="$BUILD_ONCE_TREE/src"
+          warm_ref=""
+          if [ -d "$warm_src/.git/objects" ]; then
+            warm_ref="$(git -c safe.directory="$warm_src" -C "$warm_src" rev-parse --verify refs/ci/base 2>/dev/null || true)"
+            if [ -z "$warm_ref" ] && [ ! -f "$warm_src/.git/shallow" ]; then
+              warm_ref="$(git -c safe.directory="$warm_src" -C "$warm_src" rev-parse --verify HEAD 2>/dev/null || true)"
+            fi
+          fi
+          warm_ok=false
+          if [[ "$warm_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            # Negotiate only the delta commits through a temporary non-shallow
+            # bare repo backed by the warm clone's objects, avoiding both the
+            # branch/tag sweep and a full-history --unshallow repack. Even when
+            # an intervening mq/ run left .git/shallow on HEAD, refs/ci/base
+            # retains full ancestry (verified by rev-list before fetching).
+            fetch_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/merge-fetch.XXXXXX")"
+            trap 'rm -rf -- "$fetch_dir"' EXIT
+            git init -q --bare "$fetch_dir"
+            printf '%s\n' "$warm_src/.git/objects" > "$fetch_dir/objects/info/alternates"
+            if git --git-dir="$fetch_dir" rev-list "$warm_ref" >/dev/null 2>&1; then
+              git --git-dir="$fetch_dir" update-ref "refs/remotes/origin/${BASE_REF}" "$warm_ref"
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${server_root}/.extraHeader" \
+                GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" \
+                git --git-dir="$fetch_dir" -c protocol.version=2 fetch -q --no-tags "$remote_url" \
+                  "$SOURCE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+              new_base="$(git --git-dir="$fetch_dir" rev-parse --verify "refs/remotes/origin/${BASE_REF}")"
+              cp -af "$fetch_dir/objects/." .git/objects/
+              git update-ref "refs/remotes/origin/${BASE_REF}" "$new_base"
+              rm -f .git/shallow
+              warm_ok=true
+              echo "merge-fetch: mode=warm base=${warm_ref:0:12}..${new_base:0:12} elapsed=$((SECONDS - started))s"
+            fi
+          fi
+          if [ "$warm_ok" != true ]; then
+            unshallow_args=()
+            [ ! -f .git/shallow ] || unshallow_args=(--unshallow)
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${server_root}/.extraHeader" \
+              GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" \
+              git -c protocol.version=2 fetch -q --no-tags "${unshallow_args[@]}" origin \
+                "$SOURCE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            echo "merge-fetch: mode=cold dir=$([ -d "$warm_src/.git/objects" ] && echo yes || echo no) ref=${warm_ref:0:12} elapsed=$((SECONDS - started))s"
+          fi
 
       - name: Verify sealed Rust toolchain
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}

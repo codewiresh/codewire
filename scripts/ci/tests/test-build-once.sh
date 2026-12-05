@@ -96,6 +96,32 @@ two="$(merge_clone "$work/merge-b" "$merged_tree")" || fail 'the second clean me
 git clone -q --depth 1 "file://$mrepo" "$work/merge-shallow"
 ! merge_clone "$work/merge-e" "$merged_tree" "$work/merge-shallow" >/dev/null 2>&1 ||
   fail 'a shallow checkout was accepted for a merge build'
+# An intervening shallow mq/ push leaves an unrelated shallow commit in $src,
+# and a warm-alternate checkout points objects/info/alternates at $src/.git/objects.
+# merge_onto_base must clear the stale shallow boundary and still merge cleanly.
+git -C "$mrepo" checkout -q --orphan mq-temp
+echo mq1 > "$mrepo/mq.txt"; git -C "$mrepo" add mq.txt
+git -C "$mrepo" -c user.name=t -c user.email=t@t commit -q -m mq1
+echo mq2 > "$mrepo/mq.txt"; git -C "$mrepo" add mq.txt
+git -C "$mrepo" -c user.name=t -c user.email=t@t commit -q -m mq2
+git clone -q --depth 1 --branch mq-temp "file://$mrepo" "$work/mq-shallow"
+git -C "$mrepo" checkout -q main
+git -C "$work/merge-a" fetch -q --no-tags --update-shallow "$work/mq-shallow" HEAD
+git -C "$work/merge-a" checkout -q --force --detach FETCH_HEAD
+[ -f "$work/merge-a/.git/shallow" ] || fail 'expected shallow marker after mq fetch'
+git init -q "$work/merge-alt"
+printf '%s\n' "$work/merge-a/.git/objects" > "$work/merge-alt/.git/objects/info/alternates"
+git -C "$work/merge-alt" fetch -q --no-tags "file://$mrepo" "$pr_head" "+refs/heads/main:refs/remotes/origin/main"
+git -C "$work/merge-alt" checkout -q --force --detach "$pr_head"
+three="$(
+  src="$work/merge-a"
+  git_src=(git -c core.hooksPath=/dev/null -c advice.detachedHead=false -C "$src")
+  BUILD_ONCE_MERGE_ONTO="$main_tip" BUILD_ONCE_MERGED_TREE="$merged_tree" BUILD_ONCE_BASE_REF=main \
+    ROOT="$ROOT" merge_onto_base "$pr_head" "$work/merge-alt" >/dev/null
+  git -C "$src" rev-parse HEAD
+)" || fail 'merge_onto_base failed after intervening shallow mq fetch with alternates'
+[ "$three" = "$one" ] || fail 'merge after shallow mq fetch produced a different commit'
+[ ! -f "$work/merge-a/.git/shallow" ] || fail 'merge_onto_base left .git/shallow behind'
 # Selection's half: a clean head gives the tree; a conflicting one stops.
 sel="$work/merge-sel"
 git clone -q "file://$mrepo" "$sel"

@@ -647,8 +647,8 @@ TRUSTED_RUNNER = runners.MEDIUM
 UNTRUSTED_MEDIUM = "${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM' }}"
 # Each mutation is a failure an earlier text pin caught, or one it missed.
 MUTATIONS = {
-    "a pull request's merge build gets a one-commit checkout": lambda t: in_job(
-        t, "rust-compile", "merge_onto == '' && 1 || 0 }}", "merge_onto != '' && 0 || 1 }}"),
+    "a falsy value between && and || is always skipped": lambda t: in_job(
+        t, "rust-compile", "'true' || 'false' }}", "false || 'true' }}"),
     "selection starts without the admission gate": lambda t: in_job(
         t, SELECTION, "      - name: Wait for this run's admission\n", "      - name: Wait\n"),
     "the admission gate runs after the code under test is checked out": lambda t: move_step(

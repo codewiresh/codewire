@@ -5531,6 +5531,7 @@ SUPPORT = {
     "Verify Kind runner tools", "Select best-effort shared Rust cache", "Select existing compiler cache",
     "Select the warm Rust cache", "Report the warm Rust cache", "Bound cargo jobs by memory",
     "Declare a metal Kata guest",
+    "Fetch merge base history without branch or tag sweep",
     "Bring the warm build folder to this commit", "Put the build folder on disk", "Publish the test archives",
     "Fetch and verify the test archive", "Install pinned cargo-nextest",
     "Fetch and verify the feature-graph test archives", "Fetch and verify the local-vmm test archives",
