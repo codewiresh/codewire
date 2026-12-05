@@ -6,12 +6,12 @@ This file holds the Linux steps that differ from the Mac's
 
 ## Where it stands
 
-Updated 2026-12-01.
+Updated 2026-12-05.
 
 | ID | Linux |
 | --- | --- |
 | `linux-vm-image-disk` | not yet observed (#4646 trial branch) |
-| `linux-vm-systemd` | not yet observed (#6880) |
+| `linux-vm-systemd` | observed on v0.4.58 (`a52f17f14c`, #6880); macOS `mac-vm-systemd` still pending macOS host |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
 | `linux-vm-setup-logs` | not yet observed (#5475) |
@@ -59,14 +59,20 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   2. `cw run --in linux-systemd --no-tty -- sh -c 'ps -p 1 -o comm=; systemctl is-system-running; systemctl --user is-system-running; systemctl is-enabled codewire-daemon.service || true'`
   3. `cw --local stop linux-systemd && cw --local start linux-systemd`
   4. `cw run --in linux-systemd --no-tty -- systemctl --user is-system-running`
-  5. `cw create --local --name linux-custom --image alpine:3.20 --path-mode empty --yes && cw run --in linux-custom --no-tty -- echo custom-ok`
-  6. `cw --local rm linux-systemd linux-custom`
+  5. `cw create --local --name linux-custom --image alpine:3.20 --no-docker --path-mode empty --yes && cw run --in linux-custom --no-tty -- echo custom-ok`
+  6. `cw --local rm --yes <linux-systemd-id> && cw --local rm --yes <linux-custom-id>`
 - **Proof:**
   - `ps -p 1 -o comm=` prints `systemd`;
   - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;
   - `codewire-daemon.service` reports `masked`;
   - the custom `--image` VM creates and prints `custom-ok`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux `7.2.15-arch1-1 x86_64` (Cloud Hypervisor), 2026-12-05, in an isolated scratch `HOME` with released `cw v0.4.58` (`a52f17f14c4a55b7af6eb4fe834bf2ace65eb0b8`, signed local runtime `5269a726bb9b`, pinning the same `ghcr.io/codewiresh/workspace` digest `sha256:6a7d8587aba0` as `origin/main` `8061dce63a`):
+    - **Default systemd VM (`linux-systemd`, ID `c20b6162-dd7e-4cb0-a697-ebbd6e690a57`):** created in 150 s (143.6 s cold image pull and shared image disk build; workspace boot 921 ms). First-boot `cw run --no-tty` observed `ps -p 1 -o comm=` = `systemd` (`/sbin/init`), `uid=1000` (`codewire`), `XDG_RUNTIME_DIR=/run/user/1000`, `/run/user/1000/bus` present, `systemctl is-system-running` = `running` (0 failed units), `systemctl --user is-system-running` = `running` (0 failed units), `systemd-run --user --pipe --wait echo user-unit-ok` succeeded (`user-unit-ok`, exit 0), `codewire-daemon.service` = `masked`, `docker.service` = `masked-runtime`, `systemd-machine-id-commit.service` = `masked-runtime`, guest-managed Docker answered `29.9.2`, and `sudo -n systemctl is-system-running` = `running` with `CapBnd=00000000a80425fb` (`CAP_SYS_ADMIN` cleared).
+    - **Stop and restart:** `cw --local stop linux-systemd` stopped cleanly in 3.9 s (`state=stopped`); `cw --local start linux-systemd` restarted in 7 s (workspace boot 1.2 s, `state=running`), with `ps -p 1 -o comm=` = `systemd`, `XDG_RUNTIME_DIR=/run/user/1000`, `systemctl is-system-running` = `running`, and `systemctl --user is-system-running` = `running`.
+    - **Custom non-systemd `--image` fallback (`ghcr.io/linuxcontainers/alpine:3.20`, `sha256:28a33e0390da2b341d05e53803c6766977039baedfc8a82a4910d5acc4755b66`):** without `--no-docker`, create failed closed with `create_guest_docker_tooling_missing`; with `--no-docker`, `linux-custom` (ID `11c0d409-4627-4e7f-b6eb-6046511a64e4`) created in 5.6 s (workspace boot 566 ms), printed `custom-ok`, ran PID 1 `init` (ordinary `image` mode, not `systemd`), and left `XDG_RUNTIME_DIR` unset.
+    - **Exact-ID cleanup:** `cw --local rm --yes c20b6162-dd7e-4cb0-a697-ebbd6e690a57` (3.8 s) and `cw --local rm --yes 11c0d409-4627-4e7f-b6eb-6046511a64e4` (2.5 s) removed both VMs; `cw --local ls --output json` returned `[]`.
+    - **Not yet observed:** credential forwarding with a local profile in the systemd VM (this walk ran with `Credentials: none`), and macOS `mac-vm-systemd` (pending a macOS host).
 
 ## `linux-vm-wasm-runner`: KVM-less local VM under the Wasm Linux runner
 
