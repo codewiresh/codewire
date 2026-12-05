@@ -445,7 +445,9 @@ object and holds no credential.
 The `standard` RuntimeClass runs on the node's ordinary handler, `runc`. It
 carries the runtime nodes' toleration and no node selector: the resource
 already keeps the Pod on a node whose plugin advertises it. Its `podFixed`
-overhead (1 GiB and one CPU) is an estimate, to be measured on Dev.
+overhead (`250m` CPU and `256Mi` memory) is sized from live Dev measurements
+(~25m idle CPU and ~87 MiB VmRSS across `pod-runtime`, `cloud-hypervisor` host
+overhead, and the native egress/network workers).
 
 **Resources.** The container's requests are the size the user chose, as on
 the other profiles, because billing reads them. The VM process's own memory

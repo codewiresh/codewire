@@ -126,12 +126,13 @@ handler: runc
 # starts one non-root container, and the VM that container boots is the
 # boundary. The VM process runs inside the container, so its memory and CPU sit
 # beside the guest's in the container's limits, never its requests, and
-# podFixed reserves the same room for the scheduler. These values are an
-# estimate, to be measured on Dev before an organization moves to `standard`.
+# podFixed reserves the host-side VM process overhead for the scheduler
+# (measured on Dev: ~25m idle CPU and ~87 MiB total VmRSS across pod-runtime,
+# cloud-hypervisor host overhead, and native egress/network workers).
 overhead:
   podFixed:
-    cpu: "1"
-    memory: 1Gi
+    cpu: 250m
+    memory: 256Mi
 # No node selector: only a node whose device plugin advertises codewire.sh/kvm
 # can take the Pod, and the plugin's DaemonSet chooses those nodes.
 scheduling:
