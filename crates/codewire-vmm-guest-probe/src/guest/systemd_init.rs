@@ -295,24 +295,39 @@ const SYSTEMD_INIT_PATH: &str = "/sbin/init";
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 /// Linux `CAP_SYS_ADMIN` bit index (`<linux/capability.h>`).
 const CAP_SYS_ADMIN: libc::c_ulong = 21;
+/// Linux `CAP_SYS_PTRACE` bit index (`<linux/capability.h>`, word 0).
+const CAP_SYS_PTRACE_BIT: u32 = 19;
+/// Linux `CAP_CHECKPOINT_RESTORE` bit index (`<linux/capability.h>`, word 1).
+const CAP_CHECKPOINT_RESTORE_BIT: u32 = 40;
 
-/// Bitmask of `codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES` in
-/// capability word 0 (bits 0..31). Never includes `CAP_SYS_ADMIN`,
-/// `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
-pub(super) const WORKLOAD_ROOT_CAPABILITIES_MASK: u32 = (1 << 0)  // CAP_CHOWN
-    | (1 << 1)  // CAP_DAC_OVERRIDE
-    | (1 << 3)  // CAP_FOWNER
-    | (1 << 4)  // CAP_FSETID
-    | (1 << 5)  // CAP_KILL
-    | (1 << 6)  // CAP_SETGID
-    | (1 << 7)  // CAP_SETUID
-    | (1 << 8)  // CAP_SETPCAP
-    | (1 << 10) // CAP_NET_BIND_SERVICE
-    | (1 << 13) // CAP_NET_RAW
-    | (1 << 18) // CAP_SYS_CHROOT
-    | (1 << 27) // CAP_MKNOD
-    | (1 << 29) // CAP_AUDIT_WRITE
-    | (1 << 31); // CAP_SETFCAP
+/// Bitmask of `codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES` across
+/// Linux capability words 0 (bits 0..31) and 1 (bits 32..63). Never includes
+/// `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
+pub(super) const WORKLOAD_ROOT_CAPABILITIES_MASK: u64 = (1_u64 << 0)  // CAP_CHOWN
+    | (1_u64 << 1)  // CAP_DAC_OVERRIDE
+    | (1_u64 << 3)  // CAP_FOWNER
+    | (1_u64 << 4)  // CAP_FSETID
+    | (1_u64 << 5)  // CAP_KILL
+    | (1_u64 << 6)  // CAP_SETGID
+    | (1_u64 << 7)  // CAP_SETUID
+    | (1_u64 << 8)  // CAP_SETPCAP
+    | (1_u64 << 10) // CAP_NET_BIND_SERVICE
+    | (1_u64 << 13) // CAP_NET_RAW
+    | (1_u64 << 18) // CAP_SYS_CHROOT
+    | (1_u64 << CAP_SYS_PTRACE_BIT) // CAP_SYS_PTRACE
+    | (1_u64 << 27) // CAP_MKNOD
+    | (1_u64 << 29) // CAP_AUDIT_WRITE
+    | (1_u64 << 31) // CAP_SETFCAP
+    | (1_u64 << CAP_CHECKPOINT_RESTORE_BIT); // CAP_CHECKPOINT_RESTORE
+
+/// Split a 64-bit Linux capability bitmask into v3 ABI word 0 (bits 0..31)
+/// and word 1 (bits 32..63).
+pub(super) const fn capability_mask_words(mask: u64) -> [u32; 2] {
+    let bytes = mask.to_le_bytes();
+    let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let high = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    [low, high]
+}
 
 /// Guest-init side: mount a private `cgroup2` hierarchy outside `runc`'s v1
 /// mount and create the delegated `workspace` subtree.
@@ -495,23 +510,28 @@ fn drop_sys_admin_permanently() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn workload_root_capability_data() -> [LinuxCapabilityData; 2] {
+    let [low, high] = capability_mask_words(WORKLOAD_ROOT_CAPABILITIES_MASK);
+    [
+        LinuxCapabilityData {
+            effective: low,
+            permitted: low,
+            inheritable: 0,
+        },
+        LinuxCapabilityData {
+            effective: high,
+            permitted: high,
+            inheritable: 0,
+        },
+    ]
+}
+
 fn set_workload_root_capabilities() -> io::Result<()> {
     let mut header = LinuxCapabilityHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let data = [
-        LinuxCapabilityData {
-            effective: WORKLOAD_ROOT_CAPABILITIES_MASK,
-            permitted: WORKLOAD_ROOT_CAPABILITIES_MASK,
-            inheritable: 0,
-        },
-        LinuxCapabilityData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-    ];
+    let data = workload_root_capability_data();
     // SAFETY: `header` and `data` match the Linux v3 `capset` ABI layout.
     if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } == -1 {
         return Err(io::Error::last_os_error());

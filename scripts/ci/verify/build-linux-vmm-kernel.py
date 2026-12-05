@@ -5,9 +5,12 @@ Each architecture's baseline configuration came from its qualified codewire1
 build: x86_64 for Cloud Hypervisor, arm64 for Virtualization.framework. The
 admitted configuration changes are PROC_CHILDREN, required by managed-agent
 custody, FS_VERITY (with the CRYPTO_HASH_INFO it selects), which the cw
-runtime publisher's verity-measured cache needs (codewire#3694), and on x86_64
-only, IA32_EMULATION and COMPAT_32BIT_TIME (with the compat symbols olddefconfig
-selects, keeping X86_X32_ABI and arm64 COMPAT off; codewire#5602, #5638).
+runtime publisher's verity-measured cache needs (codewire#3694), CHECKPOINT_RESTORE
+(with KCMP and the UNIX/INET/TCP/UDP/RAW/NETLINK socket diagnostics, keeping
+INET_DIAG_DESTROY and x86_64 MEM_SOFT_DIRTY off), which in-VM CRIU requires
+(codewire#7119), and on x86_64 only, IA32_EMULATION and COMPAT_32BIT_TIME
+(with the compat symbols olddefconfig selects, keeping X86_X32_ABI and arm64
+COMPAT off; codewire#5602, #5638).
 Both architectures share the pinned source, DAX compatibility patch, bc and
 build identity. Recorded build metadata is reconstructed; this command does not
 claim to reproduce the original kernel or verify its historical signing
@@ -133,9 +136,24 @@ def configuration(raw, pins):
         (b"CONFIG_FS_VERITY=y\n# CONFIG_FS_VERITY_BUILTIN_SIGNATURES is not set\n",
          b"# CONFIG_FS_VERITY is not set\n"),
         (b"CONFIG_CRYPTO_HASH_INFO=y\n", b""),
+        (b"CONFIG_CHECKPOINT_RESTORE=y\n", b"# CONFIG_CHECKPOINT_RESTORE is not set\n"),
+        (b"CONFIG_KCMP=y\n", b"# CONFIG_KCMP is not set\n"),
+        (b"CONFIG_UNIX_DIAG=y\n", b"# CONFIG_UNIX_DIAG is not set\n"),
+        (b"CONFIG_INET_DIAG=y\n"
+         b"CONFIG_INET_TCP_DIAG=y\n"
+         b"CONFIG_INET_UDP_DIAG=y\n"
+         b"CONFIG_INET_RAW_DIAG=y\n"
+         b"# CONFIG_INET_DIAG_DESTROY is not set\n",
+         b"# CONFIG_INET_DIAG is not set\n"),
+        (b"CONFIG_NETLINK_DIAG=y\n", b"# CONFIG_NETLINK_DIAG is not set\n"),
+        (b"# CONFIG_PROC_MEM_NO_FORCE is not set\nCONFIG_SECURITY=y\n",
+         b"# CONFIG_PROC_MEM_NO_FORCE is not set\n"
+         b"# CONFIG_MSEAL_SYSTEM_MAPPINGS is not set\n"
+         b"CONFIG_SECURITY=y\n"),
     ]
     if pins["architecture"] == "x86_64":
         admitted.extend((
+            (b"# CONFIG_MEM_SOFT_DIRTY is not set\n", b""),
             (b"CONFIG_SYSVIPC_COMPAT=y\n", b""),
             (b"CONFIG_HAVE_UID16=y\n", b""),
             (b"CONFIG_UID16=y\n", b""),
@@ -167,8 +185,11 @@ def configuration(raw, pins):
         before = before.replace(change, baseline)
     require(hashlib.sha256(before).hexdigest() == pins["baseline_config_sha256"],
             "kernel config has more than the admitted changes")
-    require(b"CONFIG_PROC_FS=y\n" in raw and b"# CONFIG_CHECKPOINT_RESTORE is not set\n" in raw,
-            "kernel process-listing prerequisites differ")
+    require(b"CONFIG_PROC_FS=y\n" in raw
+            and b"CONFIG_CHECKPOINT_RESTORE=y\n" in raw
+            and b"CONFIG_KCMP=y\n" in raw
+            and b"# CONFIG_INET_DIAG_DESTROY is not set\n" in raw,
+            "kernel process-listing or checkpoint prerequisites differ")
     # pahole only reports its version to Kconfig: no BTF is generated.
     pahole = pins["pahole_version"]
     detected = 0 if pahole is None else int(pahole.removeprefix("v").replace(".", ""))
@@ -461,7 +482,7 @@ def build(args):
     environment.update({"PATH": str(tools) + ":/usr/bin:/bin", "KBUILD_BUILD_USER": "codewire",
                         "KBUILD_BUILD_HOST": "codewire", "KBUILD_BUILD_VERSION": "1",
                         "KBUILD_BUILD_TIMESTAMP": pins["build_timestamp"]})
-    make = ["make", *shape["make"], "LOCALVERSION=-codewire4", pahole_setting]
+    make = ["make", *shape["make"], "LOCALVERSION=-codewire5", pahole_setting]
     run([*make, "olddefconfig"], "configure", tree)
     require(regular(tree / ".config") == config, "processed kernel config drifted")
     run([*make, "-j" + str(args.jobs), shape["target"]], "compile", tree)

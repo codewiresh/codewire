@@ -419,4 +419,152 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn criu_capabilities_stay_isolated_from_guest_pid1_daemon_egress_and_host_mounts() {
+        let plan = super::super::tests::test_workspace_plan();
+        for (hosted, systemd, may_become_root) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, may_become_root, hosted, systemd)
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // Separate PID, network (pinned workspace netns), IPC, UTS, and
+            // mount namespaces prevent CAP_SYS_PTRACE / CAP_CHECKPOINT_RESTORE
+            // from inspecting, signalling, or checkpointing guest PID 1,
+            // guest-side codewire-daemon, or cw-egress.
+            let namespaces = config["linux"]["namespaces"].as_array().unwrap();
+            for ns_type in ["pid", "network", "ipc", "uts", "mount"] {
+                let ns = namespaces
+                    .iter()
+                    .find(|entry| entry["type"] == ns_type)
+                    .unwrap_or_else(|| panic!("missing {ns_type} namespace"));
+                if ns_type == "network" {
+                    assert_eq!(ns["path"], NETWORK_NAMESPACE_PATH);
+                } else {
+                    assert!(
+                        ns.get("path").is_none(),
+                        "{ns_type} namespace must be private, never joined to guest PID 1"
+                    );
+                }
+            }
+            assert_eq!(config["linux"]["rootfsPropagation"], "rslave");
+
+            // Container /proc is a fresh proc mount for the container's own PID
+            // namespace, and no mount exposes host /, guest /run/codewire
+            // private daemon/process/egress state, or writable control paths.
+            let mounts = config["mounts"].as_array().unwrap();
+            let proc_mount = mounts
+                .iter()
+                .find(|mount| mount["destination"] == "/proc")
+                .expect("container mounts its own /proc");
+            assert_eq!(proc_mount["type"], "proc");
+            assert_eq!(proc_mount["source"], "proc");
+
+            for mount in mounts {
+                let source = mount["source"].as_str().unwrap_or_default();
+                let destination = mount["destination"].as_str().unwrap_or_default();
+                assert_ne!(source, "/", "host rootfs must never be bind-mounted");
+                assert!(
+                    !source.starts_with("/run/codewire/processes"),
+                    "daemon private process directory must never be mounted: {source}"
+                );
+                assert!(
+                    !source.starts_with("/run/codewire/egress")
+                        && !destination.starts_with("/run/codewire/egress"),
+                    "cw-egress state must never be mounted into the workspace container"
+                );
+                if matches!(
+                    destination,
+                    CONTAINER_INIT_PATH
+                        | CONTAINER_PLAN_PATH
+                        | CONTAINER_INSTALL_STATE_PATH
+                        | CONTAINER_CONTROL_DESTINATION
+                        | CONTAINER_MACHINE_ID_DESTINATION
+                        | CONTAINER_HOSTS_DESTINATION
+                        | CONTAINER_RESOLV_CONF_DESTINATION
+                ) || (!hosted && destination == "/codewire/run")
+                {
+                    let options = mount["options"].as_array().unwrap();
+                    assert!(
+                        options.contains(&serde_json::json!("ro")),
+                        "guest runtime mount {destination} must be read-only"
+                    );
+                    assert!(
+                        options.contains(&serde_json::json!("nosuid")),
+                        "guest runtime mount {destination} must be nosuid"
+                    );
+                    assert!(
+                        options.contains(&serde_json::json!("nodev")),
+                        "guest runtime mount {destination} must be nodev"
+                    );
+                }
+                if hosted && destination == "/codewire/run" {
+                    let options = mount["options"].as_array().unwrap();
+                    for expected in ["nosuid", "nodev", "noexec"] {
+                        assert!(
+                            options.contains(&serde_json::json!(expected)),
+                            "hosted /codewire/run mount must include {expected}"
+                        );
+                    }
+                }
+            }
+
+            // Default device cgroup denies everything except standard char
+            // devices (never block devices, /dev/mem, /dev/kmem, or /dev/kvm).
+            let device_rules = config["linux"]["resources"]["devices"].as_array().unwrap();
+            assert_eq!(device_rules[0]["allow"], false);
+            for device in config["linux"]["devices"].as_array().unwrap() {
+                let path = device["path"].as_str().unwrap();
+                assert!(
+                    !matches!(path, "/dev/mem" | "/dev/kmem" | "/dev/kvm" | "/dev/port"),
+                    "sensitive host device {path} must never be exposed"
+                );
+                assert_eq!(device["type"], "c");
+            }
+
+            // Capability bounding check: CRIU caps appear only when root is
+            // allowed; CAP_SYS_MODULE/RAWIO/BOOT are never granted;
+            // CAP_SYS_ADMIN appears only transiently for sealed systemd-init
+            // before drop_sys_admin_permanently().
+            let bounding = config["process"]["capabilities"]["bounding"]
+                .as_array()
+                .unwrap();
+            let allow_root = may_become_root || systemd;
+            for criu_cap in ["CAP_SYS_PTRACE", "CAP_CHECKPOINT_RESTORE"] {
+                assert_eq!(
+                    bounding.contains(&serde_json::json!(criu_cap)),
+                    allow_root,
+                    "{criu_cap} presence mismatch for hosted={hosted} systemd={systemd} may_become_root={may_become_root}"
+                );
+            }
+            for always_forbidden in [
+                "CAP_SYS_MODULE",
+                "CAP_SYS_RAWIO",
+                "CAP_SYS_BOOT",
+                "CAP_DAC_READ_SEARCH",
+                "CAP_NET_ADMIN",
+            ] {
+                assert!(
+                    !bounding.contains(&serde_json::json!(always_forbidden)),
+                    "{always_forbidden} must never be in container bounding set"
+                );
+            }
+            assert_eq!(
+                bounding.contains(&serde_json::json!("CAP_SYS_ADMIN")),
+                systemd,
+                "CAP_SYS_ADMIN is only allowed transiently for sealed workspace-init --systemd"
+            );
+            if hosted {
+                assert!(config["linux"].get("seccomp").is_some());
+            }
+        }
+    }
 }

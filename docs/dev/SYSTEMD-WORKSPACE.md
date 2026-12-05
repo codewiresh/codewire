@@ -375,7 +375,9 @@ would be a gap to fix before either reaches Production.
 accidents away from guest init's own pieces, on these conditions:
 
 1. **Guest init out of reach.** The container's root cannot see guest init's
-   `/proc` (separate pid, mount and cgroup namespaces). Its bounding set has
+   `/proc` (separate pid, mount and cgroup namespaces). Its bounding set
+   includes least-privilege in-VM CRIU capabilities (`CAP_SYS_PTRACE` and
+   `CAP_CHECKPOINT_RESTORE`, scoped to the container's own namespaces) and has
    no `CAP_SYS_MODULE`, `CAP_SYS_RAWIO` or `CAP_SYS_BOOT`, and no
    `CAP_SYS_ADMIN` outside the delegated subtree. It has no device beyond the
    workspace's own.

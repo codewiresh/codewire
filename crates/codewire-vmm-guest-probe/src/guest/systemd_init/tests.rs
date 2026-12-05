@@ -13,22 +13,72 @@ fn populate_systemd_workspace_root(root: &Path) {
     .unwrap();
 }
 
+fn linux_capability_bit(name: &str) -> Option<u32> {
+    match name {
+        "CAP_CHOWN" => Some(0),
+        "CAP_DAC_OVERRIDE" => Some(1),
+        "CAP_FOWNER" => Some(3),
+        "CAP_FSETID" => Some(4),
+        "CAP_KILL" => Some(5),
+        "CAP_SETGID" => Some(6),
+        "CAP_SETUID" => Some(7),
+        "CAP_SETPCAP" => Some(8),
+        "CAP_NET_BIND_SERVICE" => Some(10),
+        "CAP_NET_RAW" => Some(13),
+        "CAP_SYS_CHROOT" => Some(18),
+        "CAP_SYS_PTRACE" => Some(19),
+        "CAP_MKNOD" => Some(27),
+        "CAP_AUDIT_WRITE" => Some(29),
+        "CAP_SETFCAP" => Some(31),
+        "CAP_CHECKPOINT_RESTORE" => Some(40),
+        _ => None,
+    }
+}
+
 #[test]
-fn workload_root_capabilities_mask_excludes_privileged_caps() {
-    // Must exclude CAP_SYS_ADMIN (21), CAP_SYS_MODULE (16),
-    // CAP_SYS_RAWIO (17), and CAP_SYS_BOOT (22).
-    for forbidden in [16_u32, 17, 21, 22] {
+fn workload_root_capabilities_mask_handles_word_1_and_excludes_privileged_caps() {
+    // Must exclude privileged capabilities across both word 0 and word 1:
+    // CAP_DAC_READ_SEARCH (2), CAP_NET_ADMIN (12), CAP_SYS_MODULE (16),
+    // CAP_SYS_RAWIO (17), CAP_SYS_ADMIN (21), CAP_SYS_BOOT (22),
+    // CAP_SYSLOG (34), CAP_PERFMON (38), CAP_BPF (39).
+    for forbidden in [2_u32, 12, 16, 17, 21, 22, 34, 38, 39] {
         assert_eq!(
-            WORKLOAD_ROOT_CAPABILITIES_MASK & (1 << forbidden),
+            WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << forbidden),
             0,
             "bit {forbidden} must not be in WORKLOAD_ROOT_CAPABILITIES_MASK"
         );
     }
-    // Must contain exactly 14 capabilities matching WORKLOAD_ROOT_CAPABILITIES.
+
+    // Must include least-privilege CRIU capabilities: CAP_SYS_PTRACE (19,
+    // word 0) and CAP_CHECKPOINT_RESTORE (40, word 1 bit 8).
+    let [low_mask, high_mask] = capability_mask_words(WORKLOAD_ROOT_CAPABILITIES_MASK);
+    assert_ne!(low_mask & (1 << 19), 0);
+    assert_eq!(high_mask, 1 << (40 - 32));
+    assert_ne!(WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << 19), 0);
+    assert_ne!(WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << 40), 0);
+
+    // Every name in WORKLOAD_ROOT_CAPABILITIES must map 1-to-1 to the mask.
+    let mut reconstructed = 0_u64;
+    for cap in codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES {
+        let bit = linux_capability_bit(cap)
+            .unwrap_or_else(|| panic!("unexpected capability {cap} in WORKLOAD_ROOT_CAPABILITIES"));
+        reconstructed |= 1_u64 << bit;
+    }
+    assert_eq!(reconstructed, WORKLOAD_ROOT_CAPABILITIES_MASK);
     assert_eq!(
         WORKLOAD_ROOT_CAPABILITIES_MASK.count_ones() as usize,
         codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES.len()
     );
+
+    // `capset(V3)` payload must populate both word 0 and word 1 effective and
+    // permitted sets while keeping inheritable clear in both words.
+    let data = workload_root_capability_data();
+    assert_eq!(data[0].effective, low_mask);
+    assert_eq!(data[0].permitted, low_mask);
+    assert_eq!(data[0].inheritable, 0);
+    assert_eq!(data[1].effective, high_mask);
+    assert_eq!(data[1].permitted, high_mask);
+    assert_eq!(data[1].inheritable, 0);
 }
 
 #[test]

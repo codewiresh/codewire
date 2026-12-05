@@ -118,9 +118,12 @@ pub struct RuncExecution {
 }
 
 /// The capability bounding set a workload that may become root keeps: the
-/// OCI runtime's default, as a hosted Sandbox's workspace container has.
-pub const WORKLOAD_ROOT_CAPABILITIES: [&str; 14] = [
+/// OCI runtime's default plus least-privilege in-VM CRIU checkpoint/restore
+/// capabilities (`CAP_SYS_PTRACE`, `CAP_CHECKPOINT_RESTORE`). Never includes
+/// `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
+pub const WORKLOAD_ROOT_CAPABILITIES: [&str; 16] = [
     "CAP_AUDIT_WRITE",
+    "CAP_CHECKPOINT_RESTORE",
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
     "CAP_FOWNER",
@@ -134,6 +137,7 @@ pub const WORKLOAD_ROOT_CAPABILITIES: [&str; 14] = [
     "CAP_SETPCAP",
     "CAP_SETUID",
     "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
 ];
 
 impl ProcessExecution {
@@ -815,7 +819,31 @@ mod tests {
             for held in ["effective", "permitted", "inheritable", "ambient"] {
                 assert_eq!(value["capabilities"][held], serde_json::json!([]), "{held}");
             }
-            assert!(!WORKLOAD_ROOT_CAPABILITIES.contains(&"CAP_SYS_ADMIN"));
+            for criu_cap in ["CAP_SYS_PTRACE", "CAP_CHECKPOINT_RESTORE"] {
+                assert!(
+                    WORKLOAD_ROOT_CAPABILITIES.contains(&criu_cap),
+                    "{criu_cap} must be in WORKLOAD_ROOT_CAPABILITIES"
+                );
+                let bounding = value["capabilities"]["bounding"].as_array().unwrap();
+                assert_eq!(
+                    bounding.contains(&serde_json::json!(criu_cap)),
+                    may_become_root,
+                    "{criu_cap} bounding presence must match may_become_root={may_become_root}"
+                );
+            }
+            for forbidden in [
+                "CAP_SYS_ADMIN",
+                "CAP_SYS_MODULE",
+                "CAP_SYS_RAWIO",
+                "CAP_SYS_BOOT",
+                "CAP_DAC_READ_SEARCH",
+                "CAP_NET_ADMIN",
+            ] {
+                assert!(
+                    !WORKLOAD_ROOT_CAPABILITIES.contains(&forbidden),
+                    "{forbidden} must never be in WORKLOAD_ROOT_CAPABILITIES"
+                );
+            }
             assert_eq!(value["user"]["uid"], 1000);
         }
     }
