@@ -1844,3 +1844,135 @@ fn platform_generation_records_without_the_resumed_mark_still_decode() {
     let generation: Generation = serde_json::from_slice(&bytes).unwrap();
     assert!(generation.resumed_from_pod_uid.is_none());
 }
+
+#[test]
+fn platform_control_persists_user_messages_and_image_attachments_across_status_and_get_message() {
+    let f = Fixture::new();
+    let att_dir = codewire_daemon_proto::platform_managed::ATTACHMENT_DIR;
+    let att1 = attachments::MessageAttachment {
+        path: format!("{att_dir}/11111111-1111-4111-8111-111111111111.png"),
+        media_type: "image/png".into(),
+        name: "screenshot.png".into(),
+    };
+    let att2 = attachments::MessageAttachment {
+        path: format!("{att_dir}/22222222-2222-4222-8222-222222222222.jpg"),
+        media_type: "image/jpeg".into(),
+        name: "diagram.jpg".into(),
+    };
+
+    let image_only_id = uuid::Uuid::new_v4().to_string();
+    let queued_image_only = handle_fixed(
+        &f.environment,
+        Envelope {
+            request: Request::Queue {
+                driver_id: f.origin.driver_id.clone(),
+                session_id: f.session.clone(),
+                message_id: image_only_id.clone(),
+                action: MessageAction::Message,
+                text: String::new(),
+                attachments: vec![att1.clone()],
+                reply_to: None,
+                expected_turn_id: None,
+                expected_active_message_id: None,
+            },
+            ..f.request()
+        },
+    )
+    .unwrap();
+    assert_eq!(queued_image_only["record"]["id"], image_only_id);
+    assert_eq!(queued_image_only["record"]["text"], "");
+    assert_eq!(
+        queued_image_only["record"]["attachments"],
+        json!([{"path": att1.path, "media_type": "image/png", "name": "screenshot.png"}])
+    );
+
+    let text_and_image_id = uuid::Uuid::new_v4().to_string();
+    let queued_both = handle_fixed(
+        &f.environment,
+        Envelope {
+            request: Request::Queue {
+                driver_id: f.origin.driver_id.clone(),
+                session_id: f.session.clone(),
+                message_id: text_and_image_id.clone(),
+                action: MessageAction::Message,
+                text: "Explain this diagram".into(),
+                attachments: vec![att2.clone()],
+                reply_to: None,
+                expected_turn_id: None,
+                expected_active_message_id: None,
+            },
+            ..f.request()
+        },
+    )
+    .unwrap();
+    assert_eq!(queued_both["record"]["id"], text_and_image_id);
+    assert_eq!(queued_both["record"]["text"], "Explain this diagram");
+
+    // Complete both turns as the driver does and verify text + attachments stay intact.
+    update_message(&f.dir, &image_only_id, |r| {
+        r.state = MessageState::Completed;
+        r.result = Some("I see the screenshot.".into());
+    })
+    .unwrap();
+    update_message(&f.dir, &text_and_image_id, |r| {
+        r.state = MessageState::Completed;
+        r.result = Some("The diagram shows the flow.".into());
+    })
+    .unwrap();
+
+    let status = handle_fixed(
+        &f.environment,
+        Envelope {
+            request: Request::Status {
+                driver_id: f.origin.driver_id.clone(),
+                session_id: f.session.clone(),
+                limit: 100,
+            },
+            ..f.request()
+        },
+    )
+    .unwrap();
+    let messages = status["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["id"], f.message);
+    assert_eq!(messages[0]["text"], "synthetic");
+    assert_eq!(messages[1]["id"], image_only_id);
+    assert_eq!(messages[1]["text"], "");
+    assert_eq!(messages[1]["attachments"][0]["path"], att1.path);
+    assert_eq!(messages[1]["attachments"][0]["media_type"], "image/png");
+    assert_eq!(messages[1]["attachments"][0]["name"], "screenshot.png");
+    assert_eq!(messages[1]["state"], "completed");
+    assert_eq!(messages[1]["result"], "I see the screenshot.");
+    assert_eq!(messages[2]["id"], text_and_image_id);
+    assert_eq!(messages[2]["text"], "Explain this diagram");
+    assert_eq!(messages[2]["attachments"][0]["path"], att2.path);
+    assert_eq!(messages[2]["attachments"][0]["media_type"], "image/jpeg");
+    assert_eq!(messages[2]["attachments"][0]["name"], "diagram.jpg");
+    assert_eq!(messages[2]["state"], "completed");
+    assert_eq!(messages[2]["result"], "The diagram shows the flow.");
+
+    for (id, expected_text, expected_path) in [
+        (&image_only_id, "", att1.path.as_str()),
+        (
+            &text_and_image_id,
+            "Explain this diagram",
+            att2.path.as_str(),
+        ),
+    ] {
+        let fetched = handle_fixed(
+            &f.environment,
+            Envelope {
+                request: Request::GetMessage {
+                    driver_id: f.origin.driver_id.clone(),
+                    message_id: id.clone(),
+                },
+                ..f.request()
+            },
+        )
+        .unwrap();
+        assert_eq!(fetched["record"]["id"], *id);
+        assert_eq!(fetched["record"]["text"], expected_text);
+        assert_eq!(fetched["record"]["attachments"][0]["path"], expected_path);
+        assert_eq!(fetched["record"]["state"], "completed");
+    }
+}

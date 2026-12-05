@@ -1233,3 +1233,40 @@ async fn platform_managed_resume_admits_only_the_named_earlier_pod_of_this_envir
     }
     let _ = restarted.shutdown().await;
 }
+
+#[test]
+fn platform_managed_attachments_json_preserves_path_media_type_and_name() {
+    let items = vec![
+        v1::PlatformManagedAttachment {
+            path: format!(
+                "{}/11111111-1111-4111-8111-111111111111.png",
+                wire::ATTACHMENT_DIR
+            ),
+            media_type: "image/png".into(),
+            name: "screen.png".into(),
+        },
+        v1::PlatformManagedAttachment {
+            path: format!(
+                "{}/22222222-2222-4222-8222-222222222222.webp",
+                wire::ATTACHMENT_DIR
+            ),
+            media_type: "image/webp".into(),
+            name: "diagram.webp".into(),
+        },
+    ];
+    assert_eq!(
+        attachments_json(&items),
+        json!([
+            {
+                "path": format!("{}/11111111-1111-4111-8111-111111111111.png", wire::ATTACHMENT_DIR),
+                "media_type": "image/png",
+                "name": "screen.png",
+            },
+            {
+                "path": format!("{}/22222222-2222-4222-8222-222222222222.webp", wire::ATTACHMENT_DIR),
+                "media_type": "image/webp",
+                "name": "diagram.webp",
+            },
+        ])
+    );
+}

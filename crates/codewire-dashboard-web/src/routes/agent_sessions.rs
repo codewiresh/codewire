@@ -58,7 +58,7 @@ const MAX_EVENT_JSON_BYTES: usize = 32 * 1024;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_WORKING_DIR_BYTES: usize = 512;
 const MAX_MODEL_BYTES: usize = 128;
-const MAX_READ_MESSAGES: usize = 20;
+const MAX_READ_MESSAGES: usize = 100;
 
 pub(super) struct AgentContext {
     pub(super) account_id: String,
@@ -735,11 +735,18 @@ pub(super) async fn read(
     };
     let mut messages = Vec::new();
     if let Some(items) = current.get("messages").and_then(Value::as_array) {
-        for summary in items.iter().take(MAX_READ_MESSAGES) {
-            let Some(message_id) = summary.get("id").and_then(Value::as_str) else {
+        for item in items.iter().take(MAX_READ_MESSAGES) {
+            let Some(candidate) = unwrap_message_record(item.clone()) else {
+                continue;
+            };
+            let Some(message_id) = candidate.get("id").and_then(Value::as_str) else {
                 continue;
             };
             if !canonical_environment_id(message_id) {
+                continue;
+            }
+            if is_complete_message_record(&candidate) {
+                messages.push(candidate);
                 continue;
             }
             if let Ok(record) = read_one_message(
@@ -770,6 +777,34 @@ pub(super) async fn read(
     )
 }
 
+/// Unwraps a daemon `get_message` envelope (`{"record": <MessageRecord>, "session": ...}`)
+/// into the inner `MessageRecord` object, or keeps an already-flat message object.
+fn unwrap_message_record(mut value: Value) -> Option<Value> {
+    if let Some(record) = value
+        .as_object_mut()
+        .and_then(|map| map.remove("record"))
+        .filter(Value::is_object)
+    {
+        return Some(record);
+    }
+    value
+        .as_object()
+        .and_then(|map| map.get("id"))
+        .and_then(Value::as_str)
+        .is_some()
+        .then_some(value)
+}
+
+/// Returns true when an entry in `current["messages"]` already holds the
+/// persisted `MessageRecord` fields needed by the browser thread renderer.
+fn is_complete_message_record(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.get("id").and_then(Value::as_str).is_some()
+            && map.get("state").and_then(Value::as_str).is_some()
+            && map.get("text").and_then(Value::as_str).is_some()
+    })
+}
+
 #[expect(clippy::too_many_arguments, reason = "explicit RPC coordinates")]
 async fn read_one_message(
     rpc: &EnvironmentAgentServiceClient<BrowserTransport>,
@@ -795,7 +830,12 @@ async fn read_one_message(
         })
         .await
         .map_err(|_| ())?;
-    serde_json::from_slice(&response.into_owned().record_json).map_err(|_| ())
+    let raw: Value = serde_json::from_slice(&response.into_owned().record_json).map_err(|_| ())?;
+    let record = unwrap_message_record(raw).ok_or(())?;
+    if record.get("id").and_then(Value::as_str) != Some(message_id) {
+        return Err(());
+    }
+    Ok(record)
 }
 
 /// Line-oriented extractor for raw session byte chunks. Keeps an independent
@@ -1288,3 +1328,7 @@ mod tests {
         assert!(modern_view.attachments);
     }
 }
+
+#[cfg(test)]
+#[path = "agent_sessions_tests.rs"]
+mod agent_sessions_tests;

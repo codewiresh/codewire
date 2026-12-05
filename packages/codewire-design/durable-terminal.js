@@ -561,6 +561,7 @@
     let desktopCloseReturn = null;
     let inventory = [];
     let agentInventory = [];
+    let agentInventoryLoaded = false;
     let agentSupportById = new Map();
     let initialAgentsHydrated = false;
     let desktopDismissed = false;
@@ -1473,6 +1474,7 @@
           if (current === epoch && !suspended) {
             account = null;
             agentInventory = [];
+            agentInventoryLoaded = false;
             agentSupportById = new Map();
             refreshHomes();
           }
@@ -1508,7 +1510,9 @@
         }
         if (Array.isArray(data?.sessions)) {
           agentInventory = data.sessions;
+          agentInventoryLoaded = true;
           refreshHomes();
+          applyPendingOpen();
         }
       } catch { /* Agents inventory is optional when older backends run. */ }
       finally {
@@ -2430,6 +2434,24 @@
       }
 
       const TERMINAL_AGENT_STATES = new Set(["completed", "error", "failed", "interrupted", "unknown"]);
+      const IN_FLIGHT_AGENT_STATES = new Set(["requested", "pipe_written", "accepted", "running", "paused"]);
+      const NON_CONVERSATIONAL_AGENT_ACTIONS = new Set(["interrupt", "cancel_queued", "fork"]);
+
+      function unwrapAgentMessage(entry) {
+        if (!entry || typeof entry !== "object") return null;
+        if (entry.record && typeof entry.record === "object") return entry.record;
+        return entry;
+      }
+
+      function threadMessagesFromPayload(data) {
+        if (Array.isArray(data?.messages) && data.messages.length > 0) {
+          return data.messages.map(unwrapAgentMessage).filter(Boolean);
+        }
+        if (Array.isArray(data?.current?.messages) && data.current.messages.length > 0) {
+          return data.current.messages.map(unwrapAgentMessage).filter(Boolean);
+        }
+        return [];
+      }
 
       async function fetchAgentThread() {
         if (!tab.agentSession || tab.disposed) return null;
@@ -2460,7 +2482,7 @@
         try {
           const data = await fetchAgentThread();
           if (tab.disposed || turn.settled) return;
-          const messages = Array.isArray(data?.messages) ? data.messages : [];
+          const messages = threadMessagesFromPayload(data);
           const match = messages.find((m) => m && m.id === msgId) || messages[messages.length - 1];
           if (match) {
             if (match.result && !turn.text) turn.text = match.result;
@@ -2484,7 +2506,7 @@
         try {
           const data = await fetchAgentThread();
           if (tab.disposed || turn.settled) return;
-          const messages = Array.isArray(data?.messages) ? data.messages : [];
+          const messages = threadMessagesFromPayload(data);
           const match = messages.find((m) => m && m.id === turn.messageId);
           if (match && (TERMINAL_AGENT_STATES.has(match.state) || match.result || match.error)) {
             if (match.result && !turn.text) turn.text = match.result;
@@ -2657,18 +2679,51 @@
         activateThreadView();
         const data = await fetchAgentThread();
         if (data && !tab.disposed) {
+          const configAgentId = typeof data?.current?.config?.agent === "string"
+            ? data.current.config.agent
+            : "";
+          const configAgent = agentCatalog.find((a) => a.id === configAgentId);
+          if (configAgent) {
+            selectedAgentId = configAgent.id;
+            const configModel = typeof data?.current?.config?.model === "string"
+              ? data.current.config.model
+              : "";
+            if (configModel && configAgent.models.some((m) => m.id === configModel)) {
+              selectedModelId = configModel;
+            } else {
+              selectedModelId = configAgent.models[0].id;
+            }
+            const support = agentSupportById.get(configAgent.id);
+            tab.agentSession.agentId = configAgent.id;
+            if (!session.name) tab.agentSession.agentName = configAgent.name;
+            tab.agentSession.steer = support ? Boolean(support.steer) : configAgent.id === "codex";
+            tab.agentSession.interrupt = support ? Boolean(support.interrupt) : true;
+            tab.agentSession.durable = configAgent.id === "pi";
+            tab.agentSession.queueFollowUps = configAgent.id === "pi";
+            syncTrigger();
+          }
           let restoredWorking = false;
-          for (const msg of data.messages || []) {
+          for (const msg of threadMessagesFromPayload(data)) {
+            const msgAction = typeof msg.action === "string" ? msg.action : "";
+            if (NON_CONVERSATIONAL_AGENT_ACTIONS.has(msgAction)) continue;
             const msgAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
-            if (msg.text || msgAttachments.length > 0) {
+            if (msgAction !== "continue" && (msg.text || msgAttachments.length > 0)) {
               appendUserMessage(msg.text || "", { key: msg.id || null, attachments: msgAttachments });
+            }
+            if (msgAction === "steer") {
+              if (msg.result || msg.error) {
+                const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
+                turn.text = msg.result || "";
+                settleTurn(turn, msg.state || "completed", msg.error);
+              }
+              continue;
             }
             const terminal = TERMINAL_AGENT_STATES.has(msg.state);
             if (msg.result || msg.error || terminal) {
               const turn = createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
               turn.text = msg.result || "";
               settleTurn(turn, msg.state || "completed", msg.error);
-            } else if (msg.state === "running" || msg.state === "accepted") {
+            } else if (IN_FLIGHT_AGENT_STATES.has(msg.state)) {
               tab.busy = true;
               restoredWorking = true;
               createAssistantTurn(msg.id || clientUuid(), tab.agentSession.agentName);
@@ -3660,6 +3715,15 @@
     function applyPendingOpen() {
       if (!pendingOpenSpec || !authorized) return;
       const spec = pendingOpenSpec;
+      if (spec.startsWith("agent:")) {
+        const targetId = spec.slice(6);
+        const alreadyOpen = [...tabs.values()].some(
+          (tab) => tab.kind === "agent" && tab.agentSession?.sessionId === targetId,
+        );
+        if (!alreadyOpen && !agentInventory.some((s) => s.sessionId === targetId) && !agentInventoryLoaded) {
+          return;
+        }
+      }
       pendingOpenSpec = null;
       if (spec === "desktop") focusOrOpenSession({ kind: "desktop" });
       else if (spec === "new-agent") focusOrOpenSession({ newKind: "agent" });

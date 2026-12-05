@@ -5876,3 +5876,163 @@ test("Agent Chat turn displays animated working '...' dots in the left sidebar a
   await expect.poll(() => releaseFollowUpControl !== null).toBe(true);
   releaseFollowUpControl!();
 });
+
+test("Reopening an Agent Chat session via deep link restores all user text messages and image attachments (#7077)", async ({ page }) => {
+  await transport(page);
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const driverId = "12121212-1212-4121-8121-121212121212";
+  const agentSessionId = `session-${driverId}`;
+  const msg1 = "13131313-1313-4131-8131-131313131313";
+  const msg2 = "14141414-1414-4141-8141-141414141414";
+  const msg3 = "15151515-1515-4151-8151-151515151515";
+  const msgInterrupt = "16161616-1616-4161-8161-161616161616";
+  const msgCancel = "17171717-1717-4171-8171-171717171717";
+  const att1Id = "18181818-1818-4181-8181-181818181818";
+  const att2Id = "19191919-1919-4191-8191-191919191919";
+  const attDir = "/home/codewire/.cache/codewire/agent-attachments";
+  const previewRequests: string[] = [];
+
+  await page.route("**/_fragments/agents", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        supportedAgents: [
+          { agent: "claude", version: "2.1.332", steer: false, interrupt: true, attachments: true },
+        ],
+        sessions: [
+          {
+            sessionId: agentSessionId,
+            driverId,
+            launchGeneration: 1,
+            name: "",
+            state: "running",
+            workingDir: "/workspace",
+          },
+        ],
+      },
+    });
+  });
+
+  await page.route(`**/_fragments/agents/${agentSessionId}*`, async (route) => {
+    await route.fulfill({
+      json: {
+        sessionId: agentSessionId,
+        driverId,
+        launchGeneration: 1,
+        current: {
+          config: { agent: "claude", model: "claude-sonnet-5-5" },
+        },
+        messages: [
+          {
+            id: msg1,
+            action: "prompt",
+            text: "",
+            attachments: [
+              { path: `${attDir}/${att1Id}.png`, media_type: "image/png", name: "first.png" },
+            ],
+            state: "completed",
+            result: "I see the first screenshot.",
+            error: null,
+          },
+          {
+            id: msg2,
+            action: "message",
+            text: "Compare this second shot",
+            attachments: [
+              { path: `${attDir}/${att2Id}.png`, media_type: "image/png", name: "second.png" },
+            ],
+            state: "completed",
+            result: "Both screenshots match.",
+            error: null,
+          },
+          // Defense-in-depth: wrapped daemon envelope shape still hydrates cleanly.
+          {
+            record: {
+              id: msg3,
+              action: "message",
+              text: "Thanks, ship it",
+              state: "completed",
+              result: "Shipped!",
+              error: null,
+            },
+            session: { session_id: agentSessionId, state: "running" },
+          },
+          // Non-conversational control records must not render as bubbles or empty turns.
+          {
+            id: msgInterrupt,
+            action: "interrupt",
+            text: "",
+            state: "completed",
+            result: null,
+            error: null,
+          },
+          {
+            id: msgCancel,
+            action: "cancel_queued",
+            text: "99999999-9999-4999-8999-999999999999",
+            state: "completed",
+            result: null,
+            error: null,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.route("**/_fragments/agents/attachments/*", async (route) => {
+    const filename = new URL(route.request().url()).pathname.split("/").pop() || "";
+    previewRequests.push(filename);
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "image/png", "Cache-Control": "no-store" },
+      body: tinyPng,
+    });
+  });
+
+  await page.route(`**/_events/agents/${agentSessionId}`, async (route) => {
+    const sse = [
+      `id: 10\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg1 })}\n\n`,
+      `id: 20\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg1, text: "I see the first screenshot." })}\n\n`,
+      `id: 30\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "completed" })}\n\n`,
+      `id: 40\nevent: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msg2 })}\n\n`,
+      `id: 50\nevent: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msg2, text: "Both screenshots match." })}\n\n`,
+      `id: 60\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg2, state: "completed" })}\n\n`,
+    ].join("");
+    await route.fulfill({
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+      body: sse,
+    });
+  });
+
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/terminal-tabs.html?open=agent:${agentSessionId}`);
+  await settleStartup(page);
+
+  const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  const userBubbles = agentPanel.locator(".cw-agent-turn-user");
+  const assistantTurns = agentPanel.locator(".cw-agent-turn-assistant");
+
+  await expect(userBubbles).toHaveCount(3);
+  await expect(userBubbles.nth(0).locator(".cw-agent-turn-user-image")).toHaveAttribute(
+    "src",
+    new RegExp(`/_fragments/agents/attachments/${att1Id}\\.png$`),
+  );
+  await expect(userBubbles.nth(1).locator(".cw-agent-turn-user-image")).toHaveAttribute(
+    "src",
+    new RegExp(`/_fragments/agents/attachments/${att2Id}\\.png$`),
+  );
+  await expect(userBubbles.nth(1)).toContainText("Compare this second shot");
+  await expect(userBubbles.nth(2)).toHaveText("Thanks, ship it");
+  await expect(agentPanel).not.toContainText("99999999-9999-4999-8999-999999999999");
+
+  await expect(assistantTurns).toHaveCount(3);
+  await expect(assistantTurns.nth(0).locator(".cw-agent-prose")).toHaveText("I see the first screenshot.");
+  await expect(assistantTurns.nth(1).locator(".cw-agent-prose")).toHaveText("Both screenshots match.");
+  await expect(assistantTurns.nth(2).locator(".cw-agent-prose")).toHaveText("Shipped!");
+  await expect.poll(() => previewRequests.includes(`${att1Id}.png`) && previewRequests.includes(`${att2Id}.png`)).toBe(true);
+});
