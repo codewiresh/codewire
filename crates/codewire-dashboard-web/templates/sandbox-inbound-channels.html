@@ -25,7 +25,7 @@
   </div>
   <div class="cw-field">
     <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="messaging_enabled" value="1"{% if channels.messaging_enabled %} checked{% endif %}> iMessage / SMS (Sendblue)</label>
-    <textarea class="cw-textarea" id="edit-inbound-messaging-senders" name="messaging_allowed_senders" rows="2" placeholder="Required E.164 phone number (+15551234567)">{{ channels.messaging_allowed_senders }}</textarea>
+    <textarea class="cw-textarea" id="edit-inbound-messaging-senders" name="messaging_allowed_senders" rows="2" placeholder="Phone number with country code (e.g. +15551234567)">{{ channels.messaging_allowed_senders }}</textarea>
     <p class="cw-field-help">Fail-closed: only messages from numbers in this allowlist can wake or prompt this Sandbox.</p>
   </div>
   <button class="cw-button cw-button--accent cw-button--pill" type="submit">Save inbound channels</button>

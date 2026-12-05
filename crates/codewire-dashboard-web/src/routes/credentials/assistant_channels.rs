@@ -35,6 +35,7 @@ pub(in crate::routes) struct AddMessagingCredentialForm {
     csrf: String,
     provider: String,
     name: String,
+    #[serde(default)]
     api_key: String,
     #[serde(default)]
     allowed_recipients: String,
@@ -144,6 +145,33 @@ fn handle_cookie_header(name: &str, value: &str, max_age_secs: u64, secure: bool
     .expect("valid Set-Cookie header")
 }
 
+fn normalize_phone_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('+') {
+        trimmed
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '\t' | '-' | '(' | ')' | '.'))
+            .collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_messaging_recipients(raw: &str, single_phone: bool) -> Vec<String> {
+    if single_phone {
+        let entries: Vec<String> = raw
+            .split([',', '\n', '\r'])
+            .map(normalize_phone_token)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return entries;
+    }
+    raw.split(|c: char| c == ',' || c == '\n' || c == '\r' || c.is_whitespace())
+        .map(normalize_phone_token)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub(in crate::routes) async fn add_messaging_credential_action(
     State(state): State<AppState>,
     CredentialQuery(query): CredentialQuery,
@@ -172,13 +200,7 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
     }
-    let recipients: Vec<String> = form
-        .allowed_recipients
-        .split(|c: char| c == ',' || c == '\n' || c == '\r' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let recipients = parse_messaging_recipients(&form.allowed_recipients, is_one_click_sendblue);
     if is_one_click_sendblue && recipients.len() != 1 {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
     }
@@ -610,6 +632,33 @@ mod tests {
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
             Some("no-store, max-age=0")
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_sendblue_form_deserializes_without_api_key() {
+        use axum::{
+            body::Body,
+            extract::{Form, FromRequest},
+            http::{Request, header},
+        };
+
+        let request = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(
+                "_csrf=tok&provider=sendblue&name=iMessage&allowed_recipients=%2B1+%28555%29+123-4567",
+            ))
+            .unwrap();
+        let Form(form) = Form::<super::AddMessagingCredentialForm>::from_request(request, &())
+            .await
+            .expect("1-click Sendblue form must deserialize without api_key");
+        assert_eq!(form.provider, "sendblue");
+        assert_eq!(form.name, "iMessage");
+        assert!(form.api_key.is_empty());
+        assert_eq!(
+            super::parse_messaging_recipients(&form.allowed_recipients, true),
+            vec!["+15551234567".to_owned()]
         );
     }
 }
