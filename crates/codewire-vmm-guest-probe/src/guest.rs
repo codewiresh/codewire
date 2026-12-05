@@ -65,6 +65,7 @@ use codewire_network_session::{
 mod bootstrap;
 mod daemon_log;
 mod disks;
+mod docker_root;
 mod gh_projection;
 use bootstrap::runtime_path_environment;
 use bootstrap::with_boot_selection;
@@ -88,12 +89,14 @@ mod systemd_init;
 mod vm_only;
 mod workload_execution;
 mod workspace_failure;
+mod workspace_tmp;
 use workspace_failure::{WORKSPACE_FAILURE_FRAMES, fail_workspace_init};
 
 use bootstrap::{BootstrapChild, BootstrapParent};
 use codewire_daemon::execution::BootstrapPhase;
 pub use disks::find_disk_by_serial;
 use disks::{validate_block_device, wait_for_disk_by_serial};
+use docker_root::{DOCKER_ROOT_PATH, docker_tooling_present, prepare_docker_root};
 use gh_projection::prepare_gh_projection;
 #[cfg(test)]
 use gh_projection::prepare_gh_projection_at;
@@ -160,7 +163,6 @@ const CONTAINER_POWEROFF_SOCKET: &str = "/run/codewire/container/poweroff.sock";
 const DOCKER_DATA_PATH: &str = "/var/lib/docker";
 const DOCKER_RUNTIME_PATH: &str = "/run/codewire/docker";
 const DOCKER_SOCKET_PATH: &str = "/run/codewire/docker/docker.sock";
-const DOCKER_ROOT_PATH: &str = "/run/codewire/docker-root";
 const DOCKER_ROOT_BINARY_PATH: &str = "/usr/local/bin/dockerd";
 /// The environment's own Docker, and nothing of the platform's: socket
 /// forwards may reach this one `/run/codewire-*` directory
@@ -3831,7 +3833,8 @@ fn expose_persistent_layout(plan: &WorkspacePlan) -> Result<()> {
         &persistent_home_overlay_options(&lower),
     )
     .context("mount persistent workspace home overlay")?;
-    bind_mount(HOME_MERGED_PATH, &plan.identity.home)
+    bind_mount(HOME_MERGED_PATH, &plan.identity.home)?;
+    workspace_tmp::prepare_workspace_tmp()
 }
 
 fn persistent_home_overlay_options(lower: &Path) -> String {
@@ -3981,245 +3984,6 @@ fn prepare_docker_runtime(seed: &Seed, workspace_identity: &WorkspaceIdentity) -
         0o444,
     )
     .context("publish isolated Docker resolver configuration")
-}
-
-/// The image paths the private Docker root needs before any validation of
-/// their metadata.
-const DOCKER_TOOLING_PATHS: [&str; 2] = ["usr/local/bin/dockerd", "usr/sbin/xtables-nft-multi"];
-
-fn docker_tooling_present(root: &Path) -> bool {
-    DOCKER_TOOLING_PATHS
-        .iter()
-        .all(|path| fs::symlink_metadata(root.join(path)).is_ok())
-}
-
-/// A musl image, such as Alpine's Docker-in-Docker image, keeps its dynamic loader and
-/// C library in a real `/lib` directory. Glibc images keep theirs beneath
-/// `/usr`, which the private Docker root already shares.
-fn musl_library_directory(root: &Path) -> bool {
-    let loader = format!("lib/ld-musl-{}.so.1", std::env::consts::ARCH);
-    fs::symlink_metadata(root.join("lib")).is_ok_and(|metadata| metadata.file_type().is_dir())
-        && fs::symlink_metadata(root.join(loader))
-            .is_ok_and(|metadata| metadata.file_type().is_file())
-}
-
-fn prepare_docker_root(plan: &WorkspacePlan) -> Result<()> {
-    create_dir(Path::new(DOCKER_ROOT_PATH), 0o700)?;
-    mount_fs(
-        "tmpfs",
-        DOCKER_ROOT_PATH,
-        "tmpfs",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "mode=0700,size=4m",
-    )
-    .context("mount private Docker daemon root")?;
-    for (relative, mode) in [
-        ("usr", 0o755),
-        ("etc", 0o755),
-        ("etc/ssl", 0o755),
-        ("var", 0o755),
-        ("var/lib", 0o755),
-        ("var/lib/docker", 0o700),
-        ("run", 0o755),
-        ("run/codewire", 0o700),
-        ("run/codewire/bin", 0o700),
-        ("run/codewire/docker", 0o750),
-        ("tmp", 0o1777),
-        ("workspace", 0o700),
-        ("home", 0o755),
-        ("root", 0o700),
-        ("proc", 0o555),
-        ("sys", 0o555),
-        ("dev", 0o755),
-    ] {
-        create_dir(&Path::new(DOCKER_ROOT_PATH).join(relative), mode)?;
-    }
-    let home = Path::new(&plan.identity.home);
-    let docker_home = Path::new(DOCKER_ROOT_PATH).join(
-        home.strip_prefix("/")
-            .context("derive private Docker daemon home path")?,
-    );
-    fs::create_dir_all(&docker_home).context("create private Docker daemon home path")?;
-    create_dir(&docker_home, 0o700)?;
-
-    bind_mount_read_only(
-        &format!("{ROOT_MERGED_PATH}/usr"),
-        &format!("{DOCKER_ROOT_PATH}/usr"),
-    )?;
-    bind_mount_read_only(
-        &format!("{ROOT_MERGED_PATH}/etc/ssl"),
-        &format!("{DOCKER_ROOT_PATH}/etc/ssl"),
-    )?;
-    bind_mount_confined(
-        DOCKER_DATA_PATH,
-        &format!("{DOCKER_ROOT_PATH}{DOCKER_DATA_PATH}"),
-        false,
-    )?;
-    bind_mount_confined(
-        DOCKER_RUNTIME_PATH,
-        &format!("{DOCKER_ROOT_PATH}{DOCKER_RUNTIME_PATH}"),
-        false,
-    )?;
-    bind_mount_confined(
-        WORKSPACE_PATH,
-        &format!("{DOCKER_ROOT_PATH}{WORKSPACE_PATH}"),
-        true,
-    )?;
-    bind_mount_confined(
-        home.to_str()
-            .context("Docker workspace home is not UTF-8")?,
-        docker_home
-            .to_str()
-            .context("private Docker daemon home is not UTF-8")?,
-        true,
-    )?;
-
-    for (link, target) in [
-        ("bin", "usr/bin"),
-        ("sbin", "usr/sbin"),
-        ("var/run", "/run"),
-    ] {
-        create_symlink(target, &format!("{DOCKER_ROOT_PATH}/{link}"))?;
-    }
-    let (library_directory, loader_link, loader_target) = match std::env::consts::ARCH {
-        "x86_64" => (
-            "x86_64-linux-gnu",
-            "lib64/ld-linux-x86-64.so.2",
-            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-        ),
-        "aarch64" => (
-            "aarch64-linux-gnu",
-            "lib/ld-linux-aarch64.so.1",
-            "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-        ),
-        _ => bail!("private Docker daemon architecture is unsupported"),
-    };
-    create_dir(&Path::new(DOCKER_ROOT_PATH).join("lib"), 0o755)?;
-    create_dir(&Path::new(DOCKER_ROOT_PATH).join("lib64"), 0o755)?;
-    if musl_library_directory(Path::new(ROOT_MERGED_PATH)) {
-        // The image's iptables tools load musl from /lib, outside /usr.
-        bind_mount_read_only(
-            &format!("{ROOT_MERGED_PATH}/lib"),
-            &format!("{DOCKER_ROOT_PATH}/lib"),
-        )?;
-    } else {
-        create_symlink(
-            &format!("/usr/lib/{library_directory}"),
-            &format!("{DOCKER_ROOT_PATH}/lib/{library_directory}"),
-        )?;
-        create_symlink(loader_target, &format!("{DOCKER_ROOT_PATH}/{loader_link}"))?;
-    }
-
-    let iptables = Path::new(DOCKER_ROOT_PATH).join("usr/sbin/xtables-nft-multi");
-    let metadata =
-        fs::symlink_metadata(&iptables).context("inspect sealed Docker iptables tool")?;
-    ensure!(
-        metadata.file_type().is_file()
-            && metadata.uid() == 0
-            && metadata.permissions().mode() & 0o111 != 0,
-        "sealed Docker iptables tool metadata is invalid"
-    );
-    for tool in [
-        "iptables",
-        "iptables-save",
-        "iptables-restore",
-        "ip6tables",
-        "ip6tables-save",
-        "ip6tables-restore",
-    ] {
-        create_symlink(
-            "/usr/sbin/xtables-nft-multi",
-            &format!("{DOCKER_ROOT_PATH}/run/codewire/bin/{tool}"),
-        )?;
-    }
-
-    write_durable(
-        &Path::new(DOCKER_ROOT_PATH).join("etc/resolv.conf"),
-        format!("nameserver {NETWORK_GATEWAY_ADDRESS}\noptions timeout:2 attempts:3\n").as_bytes(),
-        0o444,
-    )?;
-    mount_fs(
-        "proc",
-        &format!("{DOCKER_ROOT_PATH}/proc"),
-        "proc",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "",
-    )
-    .context("mount private Docker procfs")?;
-    mount_fs(
-        "sysfs",
-        &format!("{DOCKER_ROOT_PATH}/sys"),
-        "sysfs",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY,
-        "",
-    )
-    .context("mount private Docker sysfs")?;
-    bind_mount_confined(
-        CGROUP_ROOT_PATH,
-        &format!("{DOCKER_ROOT_PATH}{CGROUP_ROOT_PATH}"),
-        true,
-    )?;
-    prepare_docker_devices()?;
-    Ok(())
-}
-
-fn prepare_docker_devices() -> Result<()> {
-    let dev = format!("{DOCKER_ROOT_PATH}/dev");
-    mount_fs(
-        "tmpfs",
-        &dev,
-        "tmpfs",
-        libc::MS_NOSUID | libc::MS_NOEXEC,
-        "mode=0755,size=16m",
-    )
-    .context("mount private Docker device filesystem")?;
-    create_dir(&Path::new(&dev).join("pts"), 0o755)?;
-    create_dir(&Path::new(&dev).join("shm"), 0o1777)?;
-    mount_fs(
-        "devpts",
-        &format!("{dev}/pts"),
-        "devpts",
-        libc::MS_NOSUID | libc::MS_NOEXEC,
-        "newinstance,ptmxmode=0666,mode=0620,gid=5",
-    )
-    .context("mount private Docker devpts")?;
-    mount_fs(
-        "tmpfs",
-        &format!("{dev}/shm"),
-        "tmpfs",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "mode=1777,size=64m",
-    )
-    .context("mount private Docker shared memory")?;
-    create_symlink("pts/ptmx", &format!("{dev}/ptmx"))?;
-    for device in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let target = Path::new(&dev).join(device);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)
-            .with_context(|| format!("create private Docker device target {device}"))?;
-        mount_fs(
-            &format!("/dev/{device}"),
-            target
-                .to_str()
-                .context("private Docker device target is not UTF-8")?,
-            "none",
-            libc::MS_BIND,
-            "",
-        )
-        .with_context(|| format!("bind private Docker device {device}"))?;
-    }
-    for (link, target) in [
-        ("fd", "/proc/self/fd"),
-        ("stdin", "/proc/self/fd/0"),
-        ("stdout", "/proc/self/fd/1"),
-        ("stderr", "/proc/self/fd/2"),
-    ] {
-        create_symlink(target, &format!("{dev}/{link}"))?;
-    }
-    Ok(())
 }
 
 struct GuestNetworkAgent {
@@ -7845,41 +7609,6 @@ mod tests {
                 "index=off,metacopy=off,redirect_dir=off,xino=off,nfs_export=off"
             )
         );
-    }
-
-    #[test]
-    fn docker_tooling_requires_dockerd_and_iptables_in_the_image() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(!docker_tooling_present(root.path()));
-        fs::create_dir_all(root.path().join("usr/local/bin")).unwrap();
-        fs::write(root.path().join("usr/local/bin/dockerd"), b"").unwrap();
-        assert!(!docker_tooling_present(root.path()));
-        fs::create_dir_all(root.path().join("usr/sbin")).unwrap();
-        fs::write(root.path().join("usr/sbin/xtables-nft-multi"), b"").unwrap();
-        assert!(docker_tooling_present(root.path()));
-    }
-
-    #[test]
-    fn only_a_real_lib_directory_with_the_musl_loader_selects_the_musl_layout() {
-        let loader = format!("ld-musl-{}.so.1", std::env::consts::ARCH);
-        // Glibc (usr-merged): /lib is a symlink into /usr.
-        let glibc = tempfile::tempdir().unwrap();
-        fs::create_dir_all(glibc.path().join("usr/lib")).unwrap();
-        std::os::unix::fs::symlink("usr/lib", glibc.path().join("lib")).unwrap();
-        fs::write(glibc.path().join("usr/lib").join(&loader), b"").unwrap();
-        assert!(!musl_library_directory(glibc.path()));
-        // A real /lib without the musl loader.
-        let other = tempfile::tempdir().unwrap();
-        fs::create_dir_all(other.path().join("lib")).unwrap();
-        assert!(!musl_library_directory(other.path()));
-        // A symlinked loader is not admitted.
-        std::os::unix::fs::symlink("/elsewhere", other.path().join("lib").join(&loader)).unwrap();
-        assert!(!musl_library_directory(other.path()));
-        // Alpine: the loader is a regular file in a real /lib.
-        let musl = tempfile::tempdir().unwrap();
-        fs::create_dir_all(musl.path().join("lib")).unwrap();
-        fs::write(musl.path().join("lib").join(&loader), b"").unwrap();
-        assert!(musl_library_directory(musl.path()));
     }
 
     #[test]
