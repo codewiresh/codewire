@@ -704,10 +704,11 @@ pub(super) fn active() -> bool {
     ACTIVE.get().is_some()
 }
 
-/// The guest TUN's name. A hosted daemon binds its platform dials to the
-/// Pod interface's name, so a hosted guest's only interface takes it.
+/// The guest TUN's name. A hosted daemon (and the Phase 1 OCI pull helper)
+/// binds its platform dials to the Pod interface's name (`eth0`), so both
+/// hosted workspace boots and Phase 1 OCI pull boots take it.
 pub(super) fn network_interface(seed: &crate::seed::Seed) -> &'static str {
-    if seed.hosted() {
+    if seed.hosted() || seed.oci_pull() {
         codewire_network_session::hosted::HOSTED_POD_INTERFACE
     } else {
         super::NETWORK_INTERFACE
@@ -994,6 +995,34 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Both hosted workspace boots and Phase 1 OCI pull boots bring up
+    /// `cwegress0` routing against `eth0` (`HOSTED_POD_INTERFACE`), while local
+    /// VMs keep `cw0` (`NETWORK_INTERFACE`).
+    #[test]
+    fn network_interface_uses_pod_interface_for_hosted_and_oci_pull_seeds() {
+        let vm_id = uuid::Uuid::new_v4();
+        let synthetic_seed_auth = "a".repeat(64);
+        let catalog = crate::Sha256Value::calculate(b"catalog");
+
+        let local = crate::seed::Seed::new(vm_id, 1, 7777, &synthetic_seed_auth).unwrap();
+        assert_eq!(network_interface(&local), super::super::NETWORK_INTERFACE);
+
+        let hosted = crate::seed::Seed::new(vm_id, 1, 7777, &synthetic_seed_auth)
+            .unwrap()
+            .with_hosted();
+        assert_eq!(
+            network_interface(&hosted),
+            codewire_network_session::hosted::HOSTED_POD_INTERFACE
+        );
+
+        let oci_pull =
+            crate::seed::Seed::for_oci_pull(vm_id, 7777, &synthetic_seed_auth, catalog).unwrap();
+        assert_eq!(
+            network_interface(&oci_pull),
+            codewire_network_session::hosted::HOSTED_POD_INTERFACE
+        );
     }
 
     /// The broker-mode container adds exactly the TUN device, and no other

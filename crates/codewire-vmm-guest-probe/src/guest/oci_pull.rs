@@ -39,9 +39,17 @@ use crate::image_disk::{IMAGE_DISK_MOUNT, IMAGE_DISK_SERIAL};
 use crate::setup_apply::COMPLETION_FILE;
 use crate::{GuestBootStage, SCRATCH_DISK_SERIAL, Seed};
 
+const OCI_PULL_PARENT_DIR: &str = "/run/codewire";
 const OCI_PULL_RUNTIME_DIR: &str = "/run/codewire/oci-pull";
 const OCI_PULL_SCRATCH_MOUNT: &str = "/run/codewire/scratch";
 const OCI_PULL_TOKEN_PATH: &str = "/run/codewire/oci-pull/egress-token";
+const OCI_PULL_GUEST_DIRS: [&str; 5] = [
+    CONTROL_PATH,
+    OCI_PULL_PARENT_DIR,
+    OCI_PULL_RUNTIME_DIR,
+    IMAGE_DISK_MOUNT,
+    OCI_PULL_SCRATCH_MOUNT,
+];
 const CONTROL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -93,10 +101,9 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         "mode=0700,size=1m",
     )
     .context("mount the OCI pull guest's in-memory state")?;
-    create_dir(Path::new(CONTROL_PATH), 0o700)?;
-    create_dir(Path::new(OCI_PULL_RUNTIME_DIR), 0o700)?;
-    create_dir(Path::new(IMAGE_DISK_MOUNT), 0o700)?;
-    create_dir(Path::new(OCI_PULL_SCRATCH_MOUNT), 0o700)?;
+    for directory in OCI_PULL_GUEST_DIRS {
+        create_dir(Path::new(directory), 0o700)?;
+    }
 
     mount_fs(
         staging_device
@@ -285,4 +292,26 @@ fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::proces
     let mut child = cmd.spawn().context("spawn cw __guest-oci-pull")?;
     drop(netns);
     child.wait().context("wait for cw __guest-oci-pull")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Single-level `create_dir` in the Phase 1 initramfs starts with only
+    /// `/run` and `/state` mounted; every directory in `OCI_PULL_GUEST_DIRS`
+    /// must therefore have its parent created earlier in the list.
+    #[test]
+    fn oci_pull_guest_dirs_create_cleanly_without_preexisting_run_codewire() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("run")).unwrap();
+        std::fs::create_dir(root.path().join("state")).unwrap();
+        for directory in OCI_PULL_GUEST_DIRS {
+            let relative = directory.strip_prefix('/').unwrap();
+            let target = root.path().join(relative);
+            std::fs::create_dir(&target).unwrap_or_else(|err| {
+                panic!("create {directory} failed (missing parent?): {err}");
+            });
+        }
+    }
 }

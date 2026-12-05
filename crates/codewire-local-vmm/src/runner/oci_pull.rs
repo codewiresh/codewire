@@ -291,7 +291,17 @@ async fn run_pull_session(
     };
     let worker = tokio::select! {
         () = &mut stop => return Err(OciPullError::Cancelled),
-        started = spawn_network_stack_processes(&launch, net_key, NetworkWorkerMode::Product) => started?,
+        started = spawn_network_stack_processes(&launch, net_key, NetworkWorkerMode::Product) => {
+            match started {
+                Ok(worker) => worker,
+                Err(error) => {
+                    if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+                        return Err(OciPullError::Incomplete);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
     };
     *worker_slot = Some(worker);
 
