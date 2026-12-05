@@ -923,30 +923,12 @@ compile_batches() {
 }
 
 database_lane_core() {
+  # Each migration test creates its own disposable database and UUID-suffixed
+  # roles on this lane's dedicated tmpfs Postgres, so it scales cleanly beyond
+  # the 2-thread lane default (infra#1534: 109+ tests took 65.9 s at 2 threads).
   counted_suite "server-core migration matrix" server-core-migrate \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-server-core --lib migrate:: -- --ignored --nocapture
-
-  counted_suite "session hash-only matrix" session-hash-only \
-    DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-server-core --test session_auth -- --nocapture
-
-  counted_suite "Mesh migration ledger" mesh-migration-ledger \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-mesh --lib 'store::migration_tests::' \
-      -- --ignored --nocapture
-
-  # One thread: the race test times a wake-up on the shared channel.
-  counted_suite "server-core revocation fence matrix" server-core-revocation \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-server-core --lib revocation::database_tests:: \
-      -- --ignored --nocapture --test-threads=1
-
-  # #3586: an admission one replica carries for another to enforce.
-  counted_suite "server-core carried admission matrix" server-core-carried-admission \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-server-core --lib revocation::carried::database_tests:: \
-      -- --ignored --nocapture --test-threads=1
+    cargo test -p codewire-server-core --lib migrate:: -- --ignored --nocapture --test-threads=8
 }
 
 database_lane_credential_mutations() {
@@ -955,13 +937,8 @@ database_lane_credential_mutations() {
     cargo test --locked -p codewire-credential-service --features enrollment \
       --lib mutation::tests:: -- --ignored \
       --skip mutation::tests::provider_revocation:: --skip mutation::tests::github:: --skip mutation::tests::lifecycle:: --skip mutation::tests::ssh:: --skip mutation::tests::names:: \
+      --skip mutation::tests::additions:: --skip mutation::tests::claude:: --skip mutation::tests::drain:: \
       --nocapture --test-threads=1
-
-  counted_suite "owner-local delegation authority matrix" owner-local-delegation-authority \
-    TMPDIR="$RUN_DIR" TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-credential-service --features enrollment \
-      --lib delegation::authority::tests:: \
-      -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_credential_service() {
@@ -1063,6 +1040,29 @@ database_lane_broker_refresh() {
     cargo test --locked -p codewire-orchestration --lib \
       'connect::live::database_tests::' \
       -- --ignored --nocapture --test-threads=1
+
+  # Rebalanced from credential-mutations (infra#1534): broker-refresh finished
+  # in ~8 s while credential-mutations took ~63 s.
+  counted_suite "public credential mutation matrix: additions" public-credential-mutations-additions \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-credential-service --features enrollment \
+      --lib mutation::tests::additions:: -- --ignored --nocapture --test-threads=1
+
+  counted_suite "public credential mutation matrix: claude" public-credential-mutations-claude \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-credential-service --features enrollment \
+      --lib mutation::tests::claude:: -- --ignored --nocapture --test-threads=1
+
+  counted_suite "public credential mutation matrix: drain" public-credential-mutations-drain \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-credential-service --features enrollment \
+      --lib mutation::tests::drain:: -- --ignored --nocapture --test-threads=1
+
+  counted_suite "owner-local delegation authority matrix" owner-local-delegation-authority \
+    TMPDIR="$RUN_DIR" TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-credential-service --features enrollment \
+      --lib delegation::authority::tests:: \
+      -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_orchestration() {
@@ -1081,6 +1081,19 @@ database_lane_orchestration() {
     cargo test --locked -p codewire-orchestration-core --lib \
       'worker::sandbox_stopped_database_tests::' \
       -- --ignored --nocapture --test-threads=1
+
+  # Rebalanced from orchestration-workers (infra#1534).
+  counted_suite "Sandbox audit log writer matrix" sandbox-audit-writer \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'audit::store_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
+  counted_suite "Sandbox audit log refusal subject bound" sandbox-audit-bound \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'audit::bound_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_orchestration_journals() {
@@ -1095,6 +1108,28 @@ database_lane_orchestration_journals() {
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \
       'api::cw_runtime::setup_owner_tests::db_' \
+      -- --ignored --nocapture --test-threads=1
+
+  # Rebalanced from core so core runs only server-core-migrate (infra#1534).
+  counted_suite "session hash-only matrix" session-hash-only \
+    DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-server-core --test session_auth -- --nocapture
+
+  counted_suite "Mesh migration ledger" mesh-migration-ledger \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-mesh --lib 'store::migration_tests::' \
+      -- --ignored --nocapture
+
+  # One thread: the race test times a wake-up on the shared channel.
+  counted_suite "server-core revocation fence matrix" server-core-revocation \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-server-core --lib revocation::database_tests:: \
+      -- --ignored --nocapture --test-threads=1
+
+  # #3586: an admission one replica carries for another to enforce.
+  counted_suite "server-core carried admission matrix" server-core-carried-admission \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-server-core --lib revocation::carried::database_tests:: \
       -- --ignored --nocapture --test-threads=1
 }
 
@@ -1121,6 +1156,11 @@ database_lane_orchestration_workspaces() {
     cargo test --locked -p codewire-orchestration --lib \
       'api::identity::' \
       -- --ignored --nocapture --test-threads=1
+
+  # Rebalanced from core-platform (infra#1534): pool health takes ~22 s.
+  counted_suite "server-core pool health matrix" server-core-pool-health \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-server-core --lib db:: -- --ignored --nocapture --test-threads=1
 }
 
 # Split from orchestration-workspaces (codewire#5311): as one lane its 41 suites
@@ -1392,10 +1432,6 @@ database_lane_core_platform() {
     DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test -p codewire-billing --lib 'credit_purchase::tests::db_' \
       -- --nocapture
-
-  counted_suite "server-core pool health matrix" server-core-pool-health \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-server-core --lib db:: -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_orchestration_admin() {
@@ -1641,22 +1677,10 @@ database_lane_orchestration_workers() {
       'worker::create::projection_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
-  counted_suite "Sandbox audit log writer matrix" sandbox-audit-writer \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
-      'audit::store_database_tests::' \
-      -- --ignored --nocapture --test-threads=1
-
   counted_suite "Sandbox audit log read matrix" sandbox-audit-read \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \
       'api::audit_read_database_tests::' \
-      -- --ignored --nocapture --test-threads=1
-
-  counted_suite "Sandbox audit log refusal subject bound" sandbox-audit-bound \
-    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
-      'audit::bound_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "Sandbox audit credential use reports" sandbox-audit-credential-uses \
