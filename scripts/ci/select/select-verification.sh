@@ -2165,6 +2165,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration-core/src/worker/setup_lease.rs|\
       crates/codewire-orchestration-core/src/worker/setup_lease/*|\
       crates/codewire-orchestration-core/src/worker/snapshots.rs|\
+      crates/codewire-orchestration-core/src/worker/snapshots/*|\
       crates/codewire-orchestration/src/api/cw_runtime/owner.rs|\
       crates/codewire-orchestration/src/api/cw_runtime/setup_owner_tests.rs|\
       crates/codewire-orchestration/src/api/environment_daemon/session_mutation/tests.rs|\
